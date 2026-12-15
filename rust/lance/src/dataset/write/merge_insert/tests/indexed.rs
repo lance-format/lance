@@ -3944,7 +3944,7 @@ async fn sorted_rows(ds: &Dataset, columns: &[&str]) -> RecordBatch {
 #[tokio::test]
 async fn test_index_join_matches_hash_join(
     #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
-    #[values(false)] stable_row_ids: bool,
+    #[values(false, true)] stable_row_ids: bool,
     #[values(WhenMatched::UpdateAll, WhenMatched::DoNothing, WhenMatched::Delete)]
     when_matched: WhenMatched,
     #[values(false, true)] insert: bool,
@@ -4012,6 +4012,206 @@ async fn test_index_join_matches_hash_join(
         ));
     }
     assert_eq!(results[0], results[1]);
+}
+
+/// Legacy btree segments report row ids, which under stable row ids the
+/// join must translate to addresses. An update first moves the row with
+/// value 9 out of its indexed fragment, so its old posting must not match.
+/// The join translates only the row ids it matched, so it never builds a row
+/// id index of the whole table.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_index_join_legacy_row_id_segments(
+    #[values(WhenMatched::UpdateAll, WhenMatched::Delete)] when_matched: WhenMatched,
+) {
+    let source = record_batch!(("value", Int32, [3, 9, 100, 20])).unwrap();
+    let mut results = Vec::new();
+    for use_index in [true, false] {
+        let dir =
+            crate::utils::test::copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance")
+                .unwrap();
+        let ds = Dataset::open(&dir.path_str()).await.unwrap();
+        let ds = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+            .update_where("value = 9")
+            .unwrap()
+            .set("value", "100")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let job = MergeInsertBuilder::try_new(ds.clone(), vec!["value".to_string()])
+            .unwrap()
+            .when_matched(when_matched.clone())
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .use_index(use_index)
+            .try_build()
+            .unwrap();
+        let plan = job.explain_plan(None, false).await.unwrap();
+        assert_eq!(plan.contains("IndexJoin"), use_index, "{plan}");
+        let (merged, stats) = job
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                [Ok(source.clone())],
+                source.schema(),
+            )))
+            .await
+            .unwrap();
+        if use_index {
+            for with_deletions in [true, false] {
+                let key = crate::session::index_caches::RowIdIndexKey {
+                    version: ds.manifest.version,
+                    with_deletions,
+                    e_tag: ds.table_state.manifest_location.e_tag.as_deref(),
+                };
+                assert!(
+                    ds.index_cache.get_with_key(&key).await.is_none(),
+                    "the merge built a row id index of the whole table \
+                     (with_deletions={with_deletions})"
+                );
+            }
+        }
+        results.push((
+            sorted_rows(&merged, &["value"]).await,
+            stats.num_updated_rows,
+            stats.num_inserted_rows,
+            stats.num_deleted_rows,
+        ));
+    }
+    assert_eq!(results[0], results[1]);
+    // 3 and 100 match, 9 and 20 are inserted.
+    assert_eq!(results[0].2, 2);
+}
+
+/// On a table that spills row lineage, a merge that rewrites rows carries each
+/// matched row's created-at version. The index join supplies it for indexed
+/// and unindexed matches, including from a compacted fragment whose rows were
+/// created at different versions, and the table ends the same as through the
+/// hash join.
+#[tokio::test]
+async fn test_index_join_carries_created_at_versions() {
+    use crate::dataset::rowids::{
+        INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let batch = |ids: std::ops::Range<i64>, value: i64| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids.clone())),
+                Arc::new(Int64Array::from_iter_values(ids.map(|_| value))),
+            ],
+        )
+        .unwrap()
+    };
+    let params = WriteParams {
+        max_rows_per_file: 10,
+        enable_stable_row_ids: true,
+        ..Default::default()
+    };
+    let mut results = Vec::new();
+    for use_index in [true, false] {
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch(0..20, 0))], schema.clone()),
+            "memory://",
+            Some(params.clone()),
+        )
+        .await
+        .unwrap();
+        ds.update_config([
+            (SPILL_ROW_LINEAGE_CONFIG_KEY, "true"),
+            (INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, "0"),
+        ])
+        .await
+        .unwrap();
+        // Rows created at a later version, inside the index.
+        ds.append(
+            RecordBatchIterator::new([Ok(batch(20..30, 1))], schema.clone()),
+            Some(params.clone()),
+        )
+        .await
+        .unwrap();
+        // One fragment holding rows created at both versions.
+        crate::dataset::optimize::compact_files(
+            &mut ds,
+            crate::dataset::optimize::CompactionOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds.get_fragments().len(), 1);
+        ds.create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        ds.delete("id = 3").await.unwrap();
+        // Rows outside the index, created later still.
+        ds.append(
+            RecordBatchIterator::new([Ok(batch(30..35, 2))], schema.clone()),
+            Some(params.clone()),
+        )
+        .await
+        .unwrap();
+
+        let source = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 3, 25, 32, 50])),
+                Arc::new(Int64Array::from(vec![9, 9, 9, 9, 9])),
+            ],
+        )
+        .unwrap();
+        let job = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .use_index(use_index)
+            .try_build()
+            .unwrap();
+        let plan = job.explain_plan(None, false).await.unwrap();
+        assert_eq!(plan.contains("IndexJoin"), use_index, "{plan}");
+        let (ds, stats) = job
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                [Ok(source.clone())],
+                source.schema(),
+            )))
+            .await
+            .unwrap();
+
+        let mut scanner = ds.scan();
+        scanner
+            .project(&["id", "value", lance_core::ROW_CREATED_AT_VERSION])
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "id".to_string(),
+            )]))
+            .unwrap();
+        results.push((
+            scanner.try_into_batch().await.unwrap(),
+            stats.num_updated_rows,
+            stats.num_inserted_rows,
+        ));
+    }
+    assert_eq!(results[0], results[1]);
+    // 1, 25 and 32 are updated; 3 (deleted) and 50 are inserted.
+    assert_eq!((results[0].1, results[0].2), (3, 2));
+    // Updated rows keep the version they were created at.
+    let rows = &results[0].0;
+    let ids = rows["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let created = rows[lance_core::ROW_CREATED_AT_VERSION].as_primitive::<UInt64Type>();
+    let created_at =
+        |id| created.value(ids.values().iter().position(|&value| value == id).unwrap());
+    assert!(created_at(1) < created_at(25));
+    assert!(created_at(25) < created_at(32));
 }
 
 /// A string key joins through the index, including rows outside it, and
@@ -4267,7 +4467,7 @@ async fn test_index_join_with_paused_source_sharing_read_budget() {
 /// current key instead (#9861).
 #[rstest::rstest]
 #[tokio::test]
-async fn test_index_join_sees_overlaid_keys(#[values(false)] stable_row_ids: bool) {
+async fn test_index_join_sees_overlaid_keys(#[values(false, true)] stable_row_ids: bool) {
     use crate::dataset::WriteDestination;
     use crate::dataset::transaction::DataOverlayGroup;
     use lance_file::writer::FileWriterOptions;

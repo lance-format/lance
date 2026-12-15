@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Replaces a hash join against a Lance table with index lookups when the join
-//! reads nothing from the table but its keys and row locators.
+//! reads nothing from the table but its keys, row locators and created-at
+//! versions.
 
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -23,7 +24,7 @@ use datafusion_expr::{
     Expr, Extension, Join, LogicalPlan, TableScan, UserDefinedLogicalNode,
     UserDefinedLogicalNodeCore,
 };
-use lance_core::{ROW_ADDR, ROW_ID};
+use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use roaring::RoaringBitmap;
 
 use super::lookup_index::LookupIndex;
@@ -69,8 +70,8 @@ pub fn serves_key(
 }
 
 /// The rows an index join on `key` must hold in memory, or `None` when it
-/// cannot serve the key on this table. Stable row IDs, floating-point and
-/// dictionary keys, and maps over `max_uncovered_map_bytes` are ineligible.
+/// cannot serve the key: a float or dictionary key, or a map estimated above
+/// `max_uncovered_map_bytes`.
 fn uncovered_within(
     dataset: &Dataset,
     key: &LookupIndex,
@@ -81,10 +82,7 @@ fn uncovered_within(
     // compares encoded bits, so the two would match differently.
     // A valid dictionary index may point to a null. Row encoding also
     // expands each reference, so the dictionary width cannot bound the map.
-    if dataset.manifest.uses_stable_row_ids()
-        || key_type.is_floating()
-        || matches!(key_type, DataType::Dictionary(..))
-    {
+    if key_type.is_floating() || matches!(key_type, DataType::Dictionary(..)) {
         return None;
     }
     let fragments = uncovered_fragments(dataset, key);
@@ -187,7 +185,8 @@ fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
 /// The join must be an inner or right equi-join on one plain column with
 /// [`NullEquality::NullEqualsNothing`] and no extra filter, against this
 /// rule's table and key column, and the table scan must read only the key,
-/// `_rowid` and `_rowaddr`. Run it after projection pushdown has pruned the scan.
+/// `_rowid`, `_rowaddr` and `_row_created_at_version`. Run it after projection
+/// pushdown has pruned the scan.
 #[derive(Debug)]
 pub struct IndexJoinRule {
     dataset: Arc<Dataset>,
@@ -242,6 +241,7 @@ impl IndexJoinRule {
             .map(|field| match field.name().as_str() {
                 ROW_ID => Some(TargetColumn::RowId),
                 ROW_ADDR => Some(TargetColumn::RowAddr),
+                ROW_CREATED_AT_VERSION => Some(TargetColumn::RowCreatedAtVersion),
                 name if name == target_key.name => Some(TargetColumn::Key),
                 _ => None,
             })

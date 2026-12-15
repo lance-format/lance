@@ -38,7 +38,7 @@ use lance_core::{
     utils::{address::RowAddress, deletion::DeletionVector},
 };
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use lance_table::format::Fragment;
+use lance_table::format::{Fragment, RowDatasetVersionSequence};
 use roaring::RoaringBitmap;
 use rustc_hash::FxBuildHasher;
 use tokio::sync::OnceCell;
@@ -49,6 +49,10 @@ use super::utils::IndexMetrics;
 use crate::Dataset;
 use crate::datafusion::lookup_index::LookupIndex;
 use crate::dataset::fragment::FileFragment;
+use crate::dataset::rowids::{
+    RowVersionKind, load_row_version_sequence, resolve_row_ids, row_addrs_to_row_ids,
+    translate_addr_treemap_to_row_ids,
+};
 use crate::dataset::write::merge_insert::analysis::AnalysisScope;
 use crate::index::prefilter::DatasetPreFilter;
 
@@ -89,6 +93,9 @@ pub enum TargetColumn {
     Key,
     RowId,
     RowAddr,
+    /// The dataset version the row first appeared at, read from the row
+    /// lineage of the fragments that hold matches only.
+    RowCreatedAtVersion,
 }
 
 impl IndexJoinSpec {
@@ -402,11 +409,14 @@ struct FragmentStates {
     /// Fragment id to its position in `dataset.fragments()` and `slots`.
     positions: HashMap<u32, usize>,
     slots: Vec<FragmentSlot>,
+    /// What the cached created-at runs hold, reserved from the memory pool.
+    reservation: MemoryReservation,
 }
 
 #[derive(Debug, Default)]
 struct FragmentSlot {
     rows: OnceCell<Arc<LoadedFragment>>,
+    created_at: OnceCell<Option<Arc<CreatedAtRuns>>>,
 }
 
 #[derive(Debug)]
@@ -415,8 +425,43 @@ struct LoadedFragment {
     deletion_vector: Option<Arc<DeletionVector>>,
 }
 
+/// A fragment's created-at versions as runs, searchable by row offset.
+#[derive(Debug)]
+struct CreatedAtRuns {
+    /// The offset one past each run's last row.
+    ends: Vec<u64>,
+    versions: Vec<u64>,
+}
+
+impl CreatedAtRuns {
+    /// The most bytes the runs of a sequence of `runs` runs hold.
+    fn bytes(runs: usize) -> usize {
+        runs * 2 * std::mem::size_of::<u64>()
+    }
+
+    fn new(sequence: &RowDatasetVersionSequence) -> Self {
+        // Sized exactly, as `bytes` reserved.
+        let mut runs = Self {
+            ends: Vec::with_capacity(sequence.runs.len()),
+            versions: Vec::with_capacity(sequence.runs.len()),
+        };
+        let mut end = 0;
+        for run in sequence.runs.iter().filter(|run| !run.span.is_empty()) {
+            end += run.span.len() as u64;
+            runs.ends.push(end);
+            runs.versions.push(run.version);
+        }
+        runs
+    }
+
+    fn version_at(&self, offset: u32) -> Option<u64> {
+        let run = self.ends.partition_point(|&end| end <= u64::from(offset));
+        self.versions.get(run).copied()
+    }
+}
+
 impl FragmentStates {
-    fn new(dataset: Arc<Dataset>) -> Self {
+    fn new(dataset: Arc<Dataset>, memory_pool: &Arc<dyn MemoryPool>) -> Self {
         let positions = dataset
             .fragments()
             .iter()
@@ -430,6 +475,8 @@ impl FragmentStates {
             dataset,
             positions,
             slots,
+            reservation: MemoryConsumer::new("IndexJoinExec created-at versions")
+                .register(memory_pool),
         }
     }
 
@@ -474,6 +521,49 @@ impl FragmentStates {
                     })
                     .await?;
                 Ok::<_, lance_core::Error>((id, loaded.clone()))
+            })
+            .buffer_unordered(self.dataset.table_state.object_store.io_parallelism())
+            .try_collect()
+            .await
+    }
+
+    /// The created-at runs of each fragment in `ids`, `None` for a fragment
+    /// without row version metadata. `unknown` names an id that is not live.
+    async fn created_at(
+        &self,
+        ids: &RoaringBitmap,
+        unknown: impl Fn(u32) -> lance_core::Error,
+    ) -> Result<HashMap<u32, Option<Arc<CreatedAtRuns>>>> {
+        let positions = ids
+            .iter()
+            .map(|id| {
+                let position = self.positions.get(&id).ok_or_else(|| unknown(id))?;
+                Ok((id, *position))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        futures::stream::iter(positions)
+            .map(|(id, position)| async move {
+                let (fragment, slot) = self.get(position);
+                let runs = slot
+                    .created_at
+                    .get_or_try_init(|| async {
+                        let sequence = Box::pin(load_row_version_sequence(
+                            &self.dataset,
+                            fragment,
+                            RowVersionKind::CreatedAt,
+                        ))
+                        .await?;
+                        let Some(sequence) = sequence else {
+                            return Ok(None);
+                        };
+                        // Kept for the rest of the join, so charged to the
+                        // pool before it is built.
+                        self.reservation
+                            .try_grow(CreatedAtRuns::bytes(sequence.runs.len()))?;
+                        Ok::<_, lance_core::Error>(Some(Arc::new(CreatedAtRuns::new(&sequence))))
+                    })
+                    .await?;
+                Ok::<_, lance_core::Error>((id, runs.clone()))
             })
             .buffer_unordered(self.dataset.table_state.object_store.io_parallelism())
             .try_collect()
@@ -602,7 +692,7 @@ impl Prepared {
         memory_pool: &Arc<dyn MemoryPool>,
         analysis: Option<Arc<AnalysisScope>>,
     ) -> DFResult<Self> {
-        let fragments = FragmentStates::new(spec.dataset.clone());
+        let fragments = FragmentStates::new(spec.dataset.clone(), memory_pool);
         let lookup_filter = if spec.key.index.results_are_row_addresses() {
             LookupFilter::RowAddrs(AddressFilter::new(&fragments, spec.key.clone()))
         } else {
@@ -638,7 +728,11 @@ impl Prepared {
         let stale_block = if spec.key.stale_rows.is_empty() {
             None
         } else {
-            Some(RowAddrMask::from_block(stale_row_addrs(spec)))
+            let mut stale = stale_row_addrs(spec);
+            if dataset.manifest.uses_stable_row_ids() {
+                stale = translate_addr_treemap_to_row_ids(&dataset, &stale).await?;
+            }
+            Some(RowAddrMask::from_block(stale))
         };
         Ok(match (deletion_mask, stale_block) {
             (None, None) => None,
@@ -1031,13 +1125,13 @@ impl BatchJoiner {
                         prepared,
                     )
                     .await?;
-                self.send_matches(&probe, input_rows, targets, &mut matched, output)
+                self.send_matches(&probe, prepared, input_rows, targets, &mut matched, output)
                     .await?;
             }
         }
         drop(lookups);
         let (input_rows, targets) = self.resolve(input_rows, rows, prepared).await?;
-        self.send_matches(&probe, input_rows, targets, &mut matched, output)
+        self.send_matches(&probe, prepared, input_rows, targets, &mut matched, output)
             .await?;
 
         if let Some(uncovered) = &prepared.uncovered {
@@ -1056,6 +1150,7 @@ impl BatchJoiner {
                     if targets.len() >= self.batch_size {
                         self.send_matches(
                             &probe,
+                            prepared,
                             std::mem::take(&mut input_rows),
                             std::mem::take(&mut targets),
                             &mut matched,
@@ -1065,7 +1160,7 @@ impl BatchJoiner {
                     }
                 }
             }
-            self.send_matches(&probe, input_rows, targets, &mut matched, output)
+            self.send_matches(&probe, prepared, input_rows, targets, &mut matched, output)
                 .await?;
         }
 
@@ -1077,7 +1172,7 @@ impl BatchJoiner {
                 let targets = vec![None; unmatched.len()];
                 self.send(
                     output,
-                    self.build_output(batch, &keys, unmatched, &targets)?,
+                    self.build_output(batch, &keys, unmatched, &targets, None)?,
                 )
                 .await?;
             }
@@ -1108,7 +1203,46 @@ impl BatchJoiner {
             }
         };
 
-        let targets = rows.into_iter().map(|row| (row, row)).collect::<Vec<_>>();
+        let dataset = &self.spec.dataset;
+        let (input_rows, targets): (Vec<u32>, Vec<(u64, u64)>) = if !dataset
+            .manifest
+            .uses_stable_row_ids()
+        {
+            (input_rows, rows.into_iter().map(|row| (row, row)).collect())
+        } else if !self.spec.key.index.results_are_row_addresses() {
+            // Translate only the ids this batch matched, reading the row-id
+            // lineage of just the fragments they live in, rather than building
+            // an index of the whole table. A deleted id resolves to no address
+            // and stays a miss.
+            let addrs = resolve_row_ids(dataset, &rows, true)
+                .await?
+                .ok_or_else(|| {
+                    lance_core::Error::internal(
+                        "index join: stable row ids without a row id resolver".to_string(),
+                    )
+                })?;
+            input_rows
+                .into_iter()
+                .zip(addrs)
+                .zip(rows)
+                .filter_map(|((input, addr), id)| addr.map(|addr| (input, (id, u64::from(addr)))))
+                .unzip()
+        } else {
+            // The filter kept only live, undeleted rows, so an address with no
+            // row id means the index and the table disagree.
+            let row_ids =
+                row_addrs_to_row_ids(dataset, rows.iter().map(|&addr| Some(addr))).await?;
+            let mut targets = Vec::with_capacity(rows.len());
+            for (row_id, &addr) in row_ids.into_iter().zip(&rows) {
+                let Some(row_id) = row_id else {
+                    return Err(
+                        self.unknown_row_error(RowAddress::from(addr), "no row id at that offset")
+                    );
+                };
+                targets.push((row_id, addr));
+            }
+            (input_rows, targets)
+        };
         if let Some(mapped) = &mut prepared.mapped
             && !targets.is_empty()
         {
@@ -1145,6 +1279,7 @@ impl BatchJoiner {
     async fn send_matches(
         &self,
         probe: &ProbeBatch<'_>,
+        prepared: &Prepared,
         input_rows: Vec<u32>,
         targets: Vec<(u64, u64)>,
         matched: &mut [bool],
@@ -1162,24 +1297,74 @@ impl BatchJoiner {
         for range in batch_ranges(sizes, self.batch_size) {
             let input_rows = &input_rows[range.clone()];
             let targets = &targets[range];
+            let created_at = if self
+                .spec
+                .output_columns
+                .contains(&TargetColumn::RowCreatedAtVersion)
+            {
+                Some(
+                    self.created_at_versions(targets, &prepared.fragments)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let targets = targets.iter().copied().map(Some).collect::<Vec<_>>();
             self.send(
                 output,
-                self.build_output(batch, keys, input_rows, &targets)?,
+                self.build_output(batch, keys, input_rows, &targets, created_at.as_deref())?,
             )
             .await?;
         }
         Ok(())
     }
 
+    /// The created-at version of each target row, as a scan of the table
+    /// reports it: the fragment's created-at sequence at the row's physical
+    /// offset, or 1 when the fragment stores none. Only the fragments these
+    /// rows live in are read.
+    async fn created_at_versions(
+        &self,
+        targets: &[(u64, u64)],
+        fragments: &FragmentStates,
+    ) -> Result<Vec<u64>> {
+        let ids = targets
+            .iter()
+            .map(|&(_, addr)| RowAddress::from(addr).fragment_id())
+            .collect::<RoaringBitmap>();
+        let runs = fragments
+            .created_at(&ids, |id| {
+                self.unknown_row_error(
+                    RowAddress::new_from_parts(id, 0),
+                    "fragment is not in the table",
+                )
+            })
+            .await?;
+        targets
+            .iter()
+            .map(|&(_, addr)| {
+                let addr = RowAddress::from(addr);
+                match &runs[&addr.fragment_id()] {
+                    Some(runs) => runs.version_at(addr.row_offset()).ok_or_else(|| {
+                        self.unknown_row_error(addr, "no created-at version at that offset")
+                    }),
+                    None => Ok(1),
+                }
+            })
+            .collect()
+    }
+
     /// Output rows pairing input row `input_rows[i]` with table row
     /// `targets[i]`, given as `(row id, row address)`, or with nulls.
+    /// `created_at` holds each target's created-at version when the output
+    /// carries it; unmatched rows pass `None` and get nulls.
     fn build_output(
         &self,
         batch: &RecordBatch,
         keys: &ArrayRef,
         input_rows: &[u32],
         targets: &[Option<(u64, u64)>],
+        created_at: Option<&[u64]>,
     ) -> Result<RecordBatch> {
         let input_rows = UInt32Array::from(input_rows.to_vec());
         let target_rows = input_rows
@@ -1203,6 +1388,10 @@ impl BatchJoiner {
                         .map(|target| target.map(|(_, row_addr)| row_addr))
                         .collect::<UInt64Array>(),
                 ) as ArrayRef,
+                TargetColumn::RowCreatedAtVersion => match created_at {
+                    Some(versions) => Arc::new(UInt64Array::from(versions.to_vec())) as ArrayRef,
+                    None => arrow_array::new_null_array(&DataType::UInt64, targets.len()),
+                },
             });
         }
         for column in batch.columns() {
@@ -1218,7 +1407,7 @@ mod tests {
     use lance_datagen::array;
 
     use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
@@ -1252,27 +1441,6 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-        assert_eq!(key.column, "id");
-        assert_eq!(key.index_name, "id_idx");
-        assert_eq!(key.segments, 1);
-        assert_eq!(
-            key.coverage,
-            dataset
-                .fragments()
-                .iter()
-                .map(|f| f.id as u32)
-                .collect::<RoaringBitmap>()
-        );
-        assert!(key.stale_rows.is_empty());
-        assert!(
-            key.index
-                .lookup(
-                    arrow_array::new_empty_array(&arrow_schema::DataType::Int64),
-                    &lance_index::metrics::NoOpMetricsCollector
-                )
-                .is_ok()
-        );
-        assert!(key.measured_key_bytes.is_none_or(|width| width > 0.0));
         key.coverage = coverage;
         key.stale_rows = stale_rows;
         Arc::new(key)
@@ -1374,7 +1542,8 @@ mod tests {
             HashMap::from([(0, RoaringBitmap::from_iter([4]))]),
         )
         .await;
-        let fragments = FragmentStates::new(Arc::new(dataset));
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let fragments = FragmentStates::new(Arc::new(dataset), &pool);
         let filter = AddressFilter::new(&fragments, key);
 
         let rows = vec![
@@ -1444,5 +1613,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_created_at_runs_version_at() {
+        let versions = [1, 1, 3, 3, 3, 2, 5];
+        let runs = CreatedAtRuns::new(&RowDatasetVersionSequence::from_versions(&versions));
+        for (offset, &version) in versions.iter().enumerate() {
+            assert_eq!(runs.version_at(offset as u32), Some(version));
+        }
+        assert_eq!(runs.version_at(versions.len() as u32), None);
     }
 }

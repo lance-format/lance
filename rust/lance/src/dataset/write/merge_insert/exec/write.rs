@@ -9,7 +9,7 @@ use std::sync::{
 use arrow_array::{Array, RecordBatch, UInt8Array, UInt64Array, cast::AsArray, types::UInt64Type};
 use arrow_schema::Schema;
 use arrow_select;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{
@@ -45,6 +45,7 @@ use crate::dataset::write::merge_insert::{
     InsertedKeyTracker, MERGE_SOURCE_SENTINEL, SourceDedupeBehavior, canonical_source_schema,
     create_duplicate_row_error, format_key_values_on_columns, resolve_target_bases,
 };
+use crate::io::exec::index_join::IndexJoinExec;
 use crate::{
     Dataset,
     dataset::{
@@ -118,6 +119,7 @@ struct MergeState {
     delete_row_addrs: RoaringTreemap,
     /// Shared collection to capture row ids that need to be updated
     updating_row_ids: Arc<Mutex<CapturedRowIds>>,
+    pending_update_ids: Vec<u64>,
     /// Track keys of newly inserted rows (not updates).
     inserted_rows_filter: KeyExistenceFilterBuilder,
     /// Merge operation metrics
@@ -143,6 +145,7 @@ impl MergeState {
         Self {
             delete_row_addrs: RoaringTreemap::new(),
             updating_row_ids: Arc::new(Mutex::new(CapturedRowIds::new(stable_row_ids))),
+            pending_update_ids: Vec::new(),
             inserted_rows_filter: KeyExistenceFilterBuilder::new(field_ids),
             metrics,
             stable_row_ids,
@@ -150,6 +153,18 @@ impl MergeState {
             on_columns,
             source_dedupe_behavior,
         }
+    }
+
+    // Capturing sparse IDs individually stores a full sequence segment per row.
+    fn capture_update_ids(&mut self) -> DFResult<()> {
+        if !self.pending_update_ids.is_empty() {
+            self.updating_row_ids
+                .lock()
+                .unwrap()
+                .capture(&self.pending_update_ids)?;
+            self.pending_update_ids.clear();
+        }
+        Ok(())
     }
 
     /// Process a single row based on its action, updating internal state
@@ -218,7 +233,7 @@ impl MergeState {
                     }
 
                     if self.stable_row_ids {
-                        self.updating_row_ids.lock().unwrap().capture(&[row_id])?;
+                        self.pending_update_ids.push(row_id);
                     }
                     // Don't count as actual delete - this is an update
                 }
@@ -403,7 +418,7 @@ impl FullSchemaMergeInsertExec {
         }
     }
 
-    /// High-performance streaming implementation for non-stable row ID scenarios
+    /// Stream writes when updates and inserts need no reordering.
     ///
     /// It processes batches one at a time as they arrive from the input stream,
     /// immediately filtering and transforming each batch without buffering.
@@ -448,6 +463,7 @@ impl FullSchemaMergeInsertExec {
                 }
             }
 
+            merge_state.capture_update_ids()?;
             Self::create_filtered_batch(
                 &batch,
                 keep_rows,
@@ -1058,6 +1074,7 @@ impl FullSchemaMergeInsertExec {
                     }
                 }
             }
+            merge_state.capture_update_ids()?;
         }
 
         let update_batch = if !update_indices.is_empty() {
@@ -1273,19 +1290,34 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             field_ids,
             self.params.source_dedupe_behavior,
         )));
-        let (write_data_streams, splitter) = if spill_budget.is_some() {
-            // A spilled sequence must cover every row in its fragment. Inserts
-            // need commit-assigned ids and creation versions that can change on
-            // rebase, so they cannot share a fragment with spilled updates.
-            let (updates, inserts, splitter) =
-                self.split_updates_and_inserts(input_stream, merge_state.clone(), true)?;
-            (vec![updates, inserts], Some(splitter))
-        } else {
-            (
-                vec![self.create_filtered_write_stream(input_stream, merge_state.clone())?],
-                None,
-            )
-        };
+        // The index join can interleave inserts and updates across batches.
+        // A serial stable-ID writer would queue every insert until updates
+        // finish. Drain both groups concurrently, preserving update-first
+        // fragment order, or stream a single group directly.
+        let stable_index_join = self.dataset.manifest.uses_stable_row_ids()
+            && self.input.exists(|node| Ok(node.is::<IndexJoinExec>()))?;
+        let mixed = self.params.insert_not_matched
+            && matches!(
+                self.params.when_matched,
+                crate::dataset::write::merge_insert::WhenMatched::UpdateAll
+            );
+        let (write_data_streams, splitter) =
+            if spill_budget.is_some() || (stable_index_join && mixed) {
+                // Spilled updates always need their own complete lineage per fragment.
+                let (updates, inserts, splitter) =
+                    self.split_updates_and_inserts(input_stream, merge_state.clone(), true)?;
+                (vec![updates, inserts], Some(splitter))
+            } else if stable_index_join {
+                (
+                    vec![self.create_streaming_write_stream(input_stream, merge_state.clone())?],
+                    None,
+                )
+            } else {
+                (
+                    vec![self.create_filtered_write_stream(input_stream, merge_state.clone())?],
+                    None,
+                )
+            };
 
         // Use flat_map to handle the async write operation
         let dataset = self.dataset.clone();
@@ -1960,7 +1992,7 @@ mod tests {
         let metrics = MergeInsertMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
         let mut merge_state = MergeState::new(
             metrics,
-            false,
+            true,
             Vec::new(),
             Vec::new(),
             SourceDedupeBehavior::FirstSeen,
@@ -2016,5 +2048,10 @@ mod tests {
             "Third call with different _rowid should succeed"
         );
         assert_eq!(result3.unwrap(), Some(2), "Third row should be kept");
+        merge_state.capture_update_ids().unwrap();
+        let captured = merge_state.updating_row_ids.lock().unwrap();
+        let ids = captured.row_id_sequence().unwrap();
+        assert_eq!(ids.iter().collect::<Vec<_>>(), vec![100, 300]);
+        assert_eq!(ids.segments().len(), 1);
     }
 }
