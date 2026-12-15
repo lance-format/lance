@@ -289,8 +289,6 @@ impl<'a> CleanupTask<'a> {
         inspect_lineage: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<()> {
-        // Read the index section before a checkout, which may finalize a detached
-        // version and delete the staging copy this location names.
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
@@ -311,7 +309,9 @@ impl<'a> CleanupTask<'a> {
             Err(error) => return Err(error),
         };
         let manifest = Arc::new(manifest);
-        let managed_referenced = if inspect_lineage && manifest.has_managed_blobs() {
+        // Even an untagged branch can register a new base inside the parent's
+        // _blobs directory after the fork, independently of source expiry.
+        let managed_referenced = if manifest.has_managed_blobs() {
             self.inspect_manifest_blobs(&manifest, &location, true, inspection)
                 .await?
         } else {

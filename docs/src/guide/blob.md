@@ -183,19 +183,32 @@ to enable new Blob v2 writes.
 
 ### Managed objects and client compatibility
 
-Set schema metadata `lance.blob.managed` to `"true"` to store out-of-line Blob v2
-payloads in independently named `_blobs/<uuid>.blob` objects. Without this
-opt-in, writes and compaction keep Inline/Packed/Dedicated placement, and
-prepared Managed references are rejected. This works with file formats 2.2
-and 2.3; it does not require choosing 2.3.
+Newly created Blob v2 tables in file formats 2.2 and 2.3 enable Managed Blobs
+by default: Lance records schema metadata `lance.blob.managed = "true"`,
+stores out-of-line Blob v2 payloads in independently named
+`_blobs/<uuid>.blob` objects, and preserves them across compaction without
+copying. Set schema metadata `lance.blob.managed` to `"false"` when creating a
+table to opt out and keep Inline/Packed/Dedicated file-relative sidecars
+(prepared Managed references are rejected while `lance.blob.managed` is not
+`"true"`). This works with file formats 2.2 and 2.3; it does not require
+choosing 2.3.
 
-Committing the opt-in immediately publishes the Managed Blob reader and writer
-capability, even without new blob files. Clients that do not understand the
-capability must refuse to open a flagged snapshot. The capability remains set
-across later writes and restores, including after removing the opt-in.
+Existing unflagged Blob v2 tables remain conservative: when
+`lance.blob.managed` is absent, appends, overwrites, and compactions keep
+file-relative Packed and Dedicated sidecars until the table explicitly opts in
+by committing schema metadata `lance.blob.managed = "true"`.
 
-With the opt-in, compaction preserves Managed payload objects and can adopt
-existing Packed or Dedicated sidecars in place. For example, it can replace
+Enabling `lance.blob.managed = "true"` (automatically on new v2.2+ Blob v2
+tables, or explicitly on an existing table) sets the Managed Blob reader and
+writer capability flags (`FLAG_MANAGED_BLOBS`). Clients that do not understand
+the capability (Lance v13.0.0 and earlier) must refuse to open a flagged
+snapshot. Once activated, the capability remains set across later writes and
+restores, including after setting `lance.blob.managed` to `"false"`, removing
+it, or dropping Blob columns.
+
+With Managed storage enabled, compaction preserves Managed payload
+objects and adopts existing Packed or Dedicated sidecars in place. For example,
+it can replace
 `data/A.lance` with `data/B.lance` while B's Managed descriptor records the base and path of
 the existing `data/A/0001.blob`. Cleanup can then delete `data/A.lance` without
 copying or deleting the blob that B still references. The blob's path may retain
@@ -204,6 +217,10 @@ Cleanup retains objects referenced by protected snapshots; a partially live
 packed object is retained as a whole. Blob reads continue to return the same
 bytes. Raw descriptor scans report `kind = 4` for a Managed object relative to
 the data file's table base, or `kind = 5` with an explicit registered base ID.
+Python, Java, and Rust callers that inspect raw descriptor `kind` values
+directly (rather than using `take_blobs`, `read_blobs`, or
+`blob_handling="all_binary"`) should accept kinds `4` and `5` alongside `0`–`3`
+for newly created tables, or opt out with `lance.blob.managed = "false"`.
 The default table base is implicit: moving the complete dataset moves its local
 Managed objects without retaining a URI to the old location. Explicit base IDs
 must already be registered before writing references to them. A shallow clone
@@ -249,9 +266,7 @@ for _ in range(4):
     builder.append(shared)
 references = pa.Table.from_arrays(
     [builder.finish()],
-    schema=pa.schema(
-        [builder.field], metadata={"lance.blob.managed": "true"}
-    ),
+    schema=pa.schema([builder.field]),
 )
 ds = lance.write_dataset(
     references, uri, data_storage_version="2.2", max_rows_per_file=2
@@ -310,8 +325,11 @@ including unused byte ranges within the same object.
 
 Rust callers use `ManagedBlobWriter::try_new(store, base_path, base_id)`,
 then `write_blob`, `finish`, and `BlobDescriptorArrayBuilder::push` / `extend`.
-Write the resulting record batches through `Dataset::write` with the same
-schema opt-in. The method's Rustdoc includes a complete write, commit, compaction
+Write the resulting record batches through `Dataset::write` (newly created
+v2.2+ Blob v2 tables enable `lance.blob.managed = "true"` automatically unless
+opted out with `"false"`; existing unflagged tables must commit
+`lance.blob.managed = "true"` first). The method's Rustdoc includes a complete
+write, commit, compaction
 and read example. These APIs preserve the existing Packed/Dedicated sidecar
 preparation APIs for callers preparing a specific data file.
 

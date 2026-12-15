@@ -19,6 +19,7 @@ use lance_core::{
 };
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::stream::SendableRecordBatchStream;
+use lance_table::feature_flags::enable_managed_blobs_for_new_table;
 use lance_table::transaction::{Operation, resolve_arrow_field_ids};
 
 use super::file::writes_blob_v2;
@@ -165,6 +166,7 @@ pub(super) fn prepare_write_schema(
     let schema = if dataset.is_none() {
         let mut schema = normalized_converted_schema;
         assign_new_table_field_ids(&mut schema, inherited_field_ids)?;
+        enable_managed_blobs_for_new_table(&mut schema, version)?;
         schema
     } else if let Some(dataset) = dataset
         && matches!(params.mode, WriteMode::Append | WriteMode::Create)

@@ -1555,7 +1555,9 @@ mod tests {
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
     use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::covering;
-    use crate::utils::test::{DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount};
+    use crate::utils::test::{
+        DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount, copy_test_data_to_tmp,
+    };
     use arrow::datatypes::{Float32Type, Int32Type, Int64Type};
     use arrow_array::cast::AsArray;
     use arrow_array::{
@@ -3734,7 +3736,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_range_based_btree_index_create() {
+    async fn test_legacy_range_btree_search() {
+        let dir = copy_test_data_to_tmp("v7.1.0/btree_range.lance").unwrap();
+        let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        let index = crate::index::scalar_logical::open_named_scalar_index(
+            &dataset,
+            "id",
+            "id_idx",
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+
+        // Key 2 ends the first file's short page and starts the second file.
+        let query = SargableQuery::Equals(ScalarValue::Int32(Some(2)));
+        let SearchResult::Exact(matches) =
+            index.search(&query, &NoOpMetricsCollector).await.unwrap()
+        else {
+            panic!("expected an exact BTree result");
+        };
+        let rows = matches.true_rows().row_addrs().unwrap().collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                RowAddress::new_from_parts(0, 2),
+                RowAddress::new_from_parts(1, 0)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_presorted_btree_index_create() {
         use crate::dataset::scanner::ColumnOrdering;
         use futures::TryStreamExt;
 

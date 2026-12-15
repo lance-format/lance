@@ -970,7 +970,13 @@ fn reject_incomplete_segment_contributors(
 // granularity because ListElement queries require an explicit field path.
 async fn fts_indexed_columns(dataset: Arc<Dataset>) -> Result<Vec<String>> {
     let mut indexed_columns = Vec::new();
-    for index in dataset.load_indices().await?.iter() {
+    let indices = dataset.load_indices().await?;
+    // Tagged reuse hides withdrawn segments from query planning. Their fields
+    // still participate in implicit column selection, just as an explicit
+    // query on the same field can scan it without reading stale postings.
+    let stored = crate::index::loading::load_all_indices(&dataset).await?;
+    let withdrawn = crate::index::scalar::inverted::withdrawn_fts_definitions(&stored);
+    for index in indices.iter().chain(withdrawn) {
         let Some(field_id) = index.fields.first().copied() else {
             continue;
         };

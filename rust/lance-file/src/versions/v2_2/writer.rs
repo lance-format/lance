@@ -241,6 +241,10 @@ impl Writer {
         self.encoding.add_schema_metadata(key, value);
     }
 
+    pub(crate) fn set_blob_ref_summary_index(&mut self, index: u32) {
+        self.encoding.set_blob_ref_summary_index(index);
+    }
+
     /// Prepare the writer for encoded column data produced externally.
     pub fn initialize_with_external_metadata(
         &mut self,

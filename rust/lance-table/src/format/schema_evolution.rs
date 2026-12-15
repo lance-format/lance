@@ -8,6 +8,7 @@ use lance_arrow::DataTypeExt;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
+use std::collections::HashSet;
 
 use super::{Fragment, Manifest};
 
@@ -150,6 +151,61 @@ fn exclude_schema(version: ConcreteFileVersion, source: &Schema, other: &Schema)
     exclude_with(source, other, exclude)
 }
 
+/// A surviving packed column needs its full child layout while its file is reused.
+pub fn validate_packed_struct_drop(manifest: &Manifest, schema: &Schema) -> Result<()> {
+    fn drops_child(original: &[Field], projected: &[Field]) -> bool {
+        original.iter().any(|child| {
+            projected
+                .iter()
+                .find(|remaining| remaining.id == child.id)
+                .is_none_or(|remaining| drops_child(&child.children, &remaining.children))
+        })
+    }
+
+    let partial_drops: HashSet<_> = manifest
+        .schema
+        .fields_pre_order()
+        .filter(|field| {
+            field.is_packed_struct()
+                && schema
+                    .field_by_id(field.id)
+                    .is_some_and(|remaining| drops_child(&field.children, &remaining.children))
+        })
+        .map(|field| field.id)
+        .collect();
+    if partial_drops.is_empty() {
+        return Ok(());
+    }
+
+    for file in manifest
+        .fragments
+        .iter()
+        .flat_map(Fragment::referenced_lance_files)
+    {
+        // A packed schema flag alone is insufficient. Older files can mark
+        // structs as packed while storing their children in separate columns.
+        if let Some((&id, _)) = file
+            .fields
+            .iter()
+            .zip(file.column_indices.iter())
+            .find(|&(id, &index)| index >= 0 && partial_drops.contains(id))
+        {
+            let version = file.file_version()?;
+            if matches!(
+                version,
+                ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
+            ) {
+                let path = manifest.schema.field_path(id)?;
+                return Err(Error::not_supported(format!(
+                    "Cannot drop part of packed struct '{}' in Lance {} data file '{}'. Drop the entire packed struct instead.",
+                    path, version, file.path
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compute and validate the resulting schema for dropping `columns` from `manifest`.
 pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema> {
     for col in columns {
@@ -217,6 +273,7 @@ pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema
         ));
     }
 
+    validate_packed_struct_drop(manifest, &new_schema)?;
     Ok(new_schema)
 }
 

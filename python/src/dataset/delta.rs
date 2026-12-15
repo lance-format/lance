@@ -3,8 +3,13 @@
 
 //! Python dataset delta bindings.
 
+use std::future::Future;
+
+use arrow::pyarrow::IntoPyArrow;
+use arrow_array::RecordBatchReader;
 use chrono::{DateTime, Utc};
 use lance::dataset::delta::DeltaScanOptions;
+use lance::dataset::scanner::DatasetRecordBatchStream;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 
@@ -18,6 +23,23 @@ use crate::utils::PyLance;
 #[pyclass(name = "DatasetDelta", module = "_lib", subclass)]
 pub struct DatasetDelta {
     inner: lance::dataset::delta::DatasetDelta,
+}
+
+fn delta_scan_options(columns: Option<Vec<String>>) -> DeltaScanOptions {
+    let options = DeltaScanOptions::default();
+    match columns {
+        Some(columns) => options.with_columns(columns),
+        None => options,
+    }
+}
+
+fn read_rows(
+    py: Python<'_>,
+    scan: impl Future<Output = lance::Result<DatasetRecordBatchStream>> + Send,
+) -> PyResult<Bound<'_, PyAny>> {
+    let stream = rt().block_on(None, scan)?.infer_error()?;
+    let reader: Box<dyn RecordBatchReader + Send> = Box::new(LanceReader::from_stream(stream));
+    reader.into_pyarrow(py)
 }
 
 #[pymethods]
@@ -39,54 +61,39 @@ impl DatasetDelta {
         py: Python<'py>,
         columns: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        use arrow::pyarrow::IntoPyArrow;
-        use arrow_array::RecordBatchReader;
-        let mut options = DeltaScanOptions::default();
-        if let Some(columns) = columns {
-            options = options.with_columns(columns);
-        }
-        let stream = rt()
-            .block_on(None, self.inner.get_inserted_rows_with_options(&options))?
-            .infer_error()?;
-        let reader: Box<dyn RecordBatchReader + Send> = Box::new(LanceReader::from_stream(stream));
-        reader.into_pyarrow(py)
+        let options = delta_scan_options(columns);
+        read_rows(py, self.inner.get_inserted_rows_with_options(&options))
     }
 
     /// Get updated rows between begin_version (exclusive) and end_version (inclusive) as a stream reader.
-    fn get_updated_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        use arrow::pyarrow::IntoPyArrow;
-        use arrow_array::RecordBatchReader;
-        let stream = rt()
-            .block_on(None, self.inner.get_updated_rows())?
-            .infer_error()?;
-        let reader: Box<dyn RecordBatchReader + Send> = Box::new(LanceReader::from_stream(stream));
-        reader.into_pyarrow(py)
+    #[pyo3(signature = (columns=None))]
+    fn get_updated_rows<'py>(
+        &self,
+        py: Python<'py>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = delta_scan_options(columns);
+        read_rows(py, self.inner.get_updated_rows_with_options(&options))
     }
 
     /// Get inserted and updated rows between begin_version (exclusive) and end_version (inclusive).
     ///
     /// Requires stable row ids on the dataset.
-    fn get_upserted_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        use arrow::pyarrow::IntoPyArrow;
-        use arrow_array::RecordBatchReader;
-        let stream = rt()
-            .block_on(None, self.inner.get_upserted_rows())?
-            .infer_error()?;
-        let reader: Box<dyn RecordBatchReader + Send> = Box::new(LanceReader::from_stream(stream));
-        reader.into_pyarrow(py)
+    #[pyo3(signature = (columns=None))]
+    fn get_upserted_rows<'py>(
+        &self,
+        py: Python<'py>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = delta_scan_options(columns);
+        read_rows(py, self.inner.get_upserted_rows_with_options(&options))
     }
 
     /// Get the row ids deleted between begin_version (exclusive) and end_version (inclusive) as a stream reader.
     ///
     /// Requires stable row ids on the dataset.
     fn get_deleted_row_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        use arrow::pyarrow::IntoPyArrow;
-        use arrow_array::RecordBatchReader;
-        let stream = rt()
-            .block_on(None, self.inner.get_deleted_row_ids())?
-            .infer_error()?;
-        let reader: Box<dyn RecordBatchReader + Send> = Box::new(LanceReader::from_stream(stream));
-        reader.into_pyarrow(py)
+        read_rows(py, self.inner.get_deleted_row_ids())
     }
 }
 

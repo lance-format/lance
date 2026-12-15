@@ -2730,6 +2730,11 @@ impl LanceNamespace for DirectoryNamespace {
         })
     }
 
+    fn versions_derived_from_storage(&self) -> bool {
+        // Listing and describing versions read the table's manifests directly.
+        true
+    }
+
     fn namespace_id(&self) -> String {
         format!("DirectoryNamespace {{ root: {:?} }}", self.root)
     }

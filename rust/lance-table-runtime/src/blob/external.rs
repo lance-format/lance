@@ -38,6 +38,7 @@ pub struct ExternalBaseCandidate {
 pub struct ExternalBaseResolver {
     candidates: Vec<ExternalBaseCandidate>,
     pub(crate) registered_base_ids: RoaringBitmap,
+    pub(crate) nested_managed_bases: std::collections::HashMap<u32, String>,
     pub(crate) unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
     store_registry: Arc<ObjectStoreRegistry>,
 }
@@ -48,11 +49,16 @@ impl ExternalBaseResolver {
         store_registry: Arc<ObjectStoreRegistry>,
     ) -> Self {
         Self {
+            nested_managed_bases: Default::default(),
             registered_base_ids: candidates.iter().map(|base| base.base_id).collect(),
             candidates,
             store_registry,
             unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
         }
+    }
+
+    pub(super) fn is_dataset_root(&self, id: u32) -> bool {
+        !self.candidates.iter().any(|base| base.base_id == id)
     }
 
     pub(super) async fn resolve_external_uri(

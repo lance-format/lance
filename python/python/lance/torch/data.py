@@ -355,6 +355,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
             ``use_blob_api``.
         auto_detect_rank: bool = True, optional
             If set true, the rank and world_size will be detected automatically.
+            With DataLoader workers, the distributed rank and worker ID together
+            determine the shard. Use the same number of workers on each rank.
         """
         super().__init__()
         if isinstance(dataset, (str, Path)):
@@ -429,6 +431,28 @@ class LanceDataset(torch.utils.data.IterableDataset):
             sampler._share_epoch_with_workers()
         self._sampler = sampler
 
+    def __getstate__(self) -> Any:
+        # Spawned workers do not inherit the training process's group. Capture
+        # it here because the group may be initialized after dataset construction.
+        state = super().__getstate__()
+        state, slots = state if isinstance(state, tuple) else (state, None)
+        state = dict(state or {})
+        if (
+            state.get("_auto_detect_rank")
+            and state.get("_sampler") is None
+            and state.get("rank") is None
+            and state.get("world_size") is None
+            and torch.distributed.is_initialized()
+        ):
+            state["_parent_dist"] = (
+                torch.distributed.get_rank(),
+                torch.distributed.get_world_size(),
+            )
+        elif torch.utils.data.get_worker_info() is None:
+            # A copy in the same worker still belongs to the original rank.
+            state.pop("_parent_dist", None)
+        return (state, slots) if slots is not None else state
+
     def __setstate__(self, state: Any) -> None:
         # A subclass with __slots__ pickles as (__dict__, slots).
         state, slots = state if isinstance(state, tuple) else (state, None)
@@ -456,21 +480,30 @@ class LanceDataset(torch.utils.data.IterableDataset):
         fields = [self.dataset.schema.field(col) for col in self.columns]
         return pa.schema(fields, metadata=self.dataset.schema.metadata)
 
+    def _resolve_shard(self):
+        if not self._auto_detect_rank:
+            return self.rank, self.world_size
+
+        parent = getattr(self, "_parent_dist", None)
+        if parent is not None and not torch.distributed.is_initialized():
+            worker = torch.utils.data.get_worker_info()
+            if worker is not None and self.rank is None and self.world_size is None:
+                rank, world_size = parent
+                # Split each rank's shard among its workers. Giving consecutive
+                # shards to a rank can leave another rank with no data.
+                return (
+                    worker.id * world_size + rank,
+                    world_size * worker.num_workers,
+                )
+
+        return (
+            self.rank if self.rank is not None else get_global_rank(),
+            self.world_size if self.world_size is not None else get_global_world_size(),
+        )
+
     def __iter__(self):
         if self.sampler is None:
-            if self.rank is not None:
-                rank = self.rank
-            elif self._auto_detect_rank:
-                rank = get_global_rank()
-            else:
-                rank = None
-
-            if self.world_size is not None:
-                world_size = self.world_size
-            elif self._auto_detect_rank:
-                world_size = get_global_world_size()
-            else:
-                world_size = None
+            rank, world_size = self._resolve_shard()
             if self.shard_granularity is None:
                 if rank is not None and world_size is not None:
                     sampler = ShardedFragmentSampler(rank=rank, world_size=world_size)

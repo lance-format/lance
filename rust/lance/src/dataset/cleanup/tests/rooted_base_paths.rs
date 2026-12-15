@@ -200,13 +200,15 @@ async fn cleanup_keeps_blob_sidecar_directory_aliases(#[case] primary_listing_al
     let payload = b"live blob payload";
     let mut blobs = BlobArrayBuilder::new(1);
     blobs.push_bytes(payload.as_slice()).unwrap();
-    let schema = Arc::new(ArrowSchema::new(vec![blob_field_with_options(
-        "blob",
-        true,
-        BlobFieldOptions::default()
-            .with_inline_size_threshold(1)
-            .with_dedicated_size_threshold(NonZeroUsize::new(2).unwrap()),
-    )]));
+    let schema = Arc::new(crate::dataset::blob::test_util::unmanaged_blob_schema(
+        vec![blob_field_with_options(
+            "blob",
+            true,
+            BlobFieldOptions::default()
+                .with_inline_size_threshold(1)
+                .with_dedicated_size_threshold(NonZeroUsize::new(2).unwrap()),
+        )],
+    ));
     let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
     let uri = "file://primary/events.lance";
     let base_uri = "file://secondary/archive";

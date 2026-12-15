@@ -24,7 +24,7 @@ use lance_table::system_index::frag_reuse::{CompactFragReuseIndex, FragReuseInde
 use lance_table::{
     format::{
         BasePath, DataFile, DeletionFile, DeletionFileType, IndexMetadata, Manifest,
-        RowDatasetVersionSequence, RowIdMeta,
+        ROW_ID_FIELD_ID, RowDatasetVersionSequence, RowIdMeta,
     },
     io::deletion::relative_deletion_file_path,
     rowids::{RowIdIndex, RowIdSequence},
@@ -381,7 +381,7 @@ impl CacheKey for RowIdSequenceKey<'_> {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.row-id-sequence-key", 2)
+        CacheKeySchema::new("lance.dataset.row-id-sequence-key", 3)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
@@ -391,20 +391,59 @@ impl CacheKey for RowIdSequenceKey<'_> {
                 builder.write_variant(0);
                 builder.write_fixed_bytes(data.digest());
             }
-            // The sequence lives in one of the fragment's data files, which is
-            // named freshly per rewrite; the file identifies the contents the
-            // way the inline digest does.
+            // Manifest-specific keys also include the resolved base binding.
             RowIdMeta::Column => {
                 builder.write_variant(1);
                 match self.lineage_file {
                     Some(file) => {
                         builder.write_str(&file.path);
                         builder.write_u64(file.base_id.map_or(u64::MAX, u64::from));
+                        // The same file may be projected through a different physical column.
+                        for (field, column) in file.fields.iter().zip(file.column_indices.iter()) {
+                            if *field == ROW_ID_FIELD_ID {
+                                builder.write_u32(*column as u32);
+                            }
+                        }
                     }
                     None => builder.write_str(""),
                 }
             }
         }
+    }
+}
+
+/// A manifest view may rebind a base ID or change the expected row count.
+/// Neither is part of the dataset URI that scopes the metadata cache.
+#[derive(Debug)]
+pub(crate) struct ResolvedRowIdSequenceKey<'a> {
+    pub sequence: RowIdSequenceKey<'a>,
+    pub base: Option<&'a BasePath>,
+    pub physical_rows: Option<usize>,
+}
+
+impl CacheKey for ResolvedRowIdSequenceKey<'_> {
+    type ValueType = RowIdSequence;
+
+    fn key(&self) -> Cow<'_, str> {
+        self.sequence.key()
+    }
+
+    fn type_name() -> &'static str {
+        RowIdSequenceKey::type_name()
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.dataset.spilled-row-id-sequence-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        self.sequence.write_key(builder);
+        if let Some(base) = self.base {
+            builder.write_str(&base.path);
+            builder.write_bool(base.is_dataset_root);
+        }
+        // A hit must not bypass the spilled reader's row count validation.
+        builder.write_u64(self.physical_rows.map_or(u64::MAX, |rows| rows as u64));
     }
 }
 

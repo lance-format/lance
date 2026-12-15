@@ -960,6 +960,19 @@ pub trait VersionTagResolver: Send + Sync {
     /// Namespace identity, table identifier and storage root used for commits.
     fn table_identity(&self) -> (String, &[String], &Path);
 
+    /// Whether storage alone accounts for all versions and their files.
+    /// Return false if deleting a manifest can leave a catalog record behind.
+    ///
+    /// ```
+    /// use lance_table::io::commit::VersionTagResolver;
+    /// fn requires_catalog_retirement(resolver: &dyn VersionTagResolver) -> bool {
+    ///     !resolver.versions_derived_from_storage()
+    /// }
+    /// ```
+    fn versions_derived_from_storage(&self) -> bool {
+        false
+    }
+
     /// Merge catalog tags into the storage inventory and resolve each pinned
     /// snapshot once. An incomplete inventory must fail maintenance.
     async fn resolve_version_tags(

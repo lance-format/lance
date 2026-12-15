@@ -114,9 +114,11 @@ pub const FLAG_INDEPENDENT_COVERING_FIELDS: u64 = 1 << 13;
 /// This capability is sticky, including across restore, and requires both words.
 pub const FLAG_MANAGED_BLOBS: u64 = 1 << 14;
 
-/// Schema metadata that explicitly opts writes and compaction into Managed blobs.
-/// Set `lance.blob.managed` to `true` to activate the sticky table capability.
-/// This requires Managed-aware readers and maintenance clients thereafter.
+/// Schema metadata controlling Managed blob storage for Blob v2 writes and compaction.
+/// Newly created v2.2+ tables containing Blob v2 fields set this to `"true"` by
+/// default unless `"false"` is explicitly supplied. On existing tables, absent or
+/// `"false"` keeps Packed/Dedicated sidecars, while committing `"true"` immediately
+/// activates [`FLAG_MANAGED_BLOBS`], even without new blob files.
 pub const MANAGED_BLOBS_META_KEY: &str = "lance.blob.managed";
 
 /// Field IDs are allocated from a persistent high-water mark and are never reused.
@@ -869,8 +871,11 @@ pub fn inherit_sticky_feature_flags(destination: &mut Manifest, source: &Manifes
     Ok(())
 }
 
-/// Whether a schema explicitly requests Managed blob storage. Absent or `false`
-/// keeps the existing Inline/Packed/Dedicated storage layout, in all build profiles.
+/// Whether a schema enables Managed blob storage. `"true"` enables Managed
+/// blobs; absent or `"false"` keeps Inline/Packed/Dedicated storage. Newly
+/// created v2.2+ Blob v2 tables automatically set `lance.blob.managed = "true"`
+/// via [`enable_managed_blobs_for_new_table`] unless the caller explicitly sets
+/// `"false"`.
 ///
 /// ```
 /// use lance_core::datatypes::Schema;
@@ -893,6 +898,27 @@ pub fn managed_blobs_enabled(schema: &Schema) -> Result<bool> {
             "Schema metadata {MANAGED_BLOBS_META_KEY} must be true or false, got {value:?}"
         ))),
     }
+}
+
+/// Enable Managed blob storage by default on a newly created v2.2+ table whose
+/// schema contains Blob v2 fields, unless the caller already specified
+/// [`MANAGED_BLOBS_META_KEY`] (for example `"false"` to opt out).
+pub fn enable_managed_blobs_for_new_table(
+    schema: &mut Schema,
+    version: ConcreteFileVersion,
+) -> Result<()> {
+    let _ = managed_blobs_enabled(schema)?;
+    if matches!(
+        version,
+        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+    ) && !schema.metadata.contains_key(MANAGED_BLOBS_META_KEY)
+        && schema.fields_pre_order().any(|field| field.is_blob_v2())
+    {
+        schema
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
+    }
+    Ok(())
 }
 
 /// Whether this build understands data overlay files: always in debug builds,
@@ -1306,7 +1332,10 @@ mod tests {
     #[case::absent(None, false)]
     #[case::disabled(Some("false"), false)]
     #[case::enabled(Some("true"), true)]
-    fn managed_blobs_require_explicit_opt_in(#[case] value: Option<&str>, #[case] enabled: bool) {
+    fn managed_blobs_enabled_parses_schema_metadata(
+        #[case] value: Option<&str>,
+        #[case] enabled: bool,
+    ) {
         let mut schema = empty_manifest().schema;
         if let Some(value) = value {
             schema
@@ -1328,6 +1357,71 @@ mod tests {
             error
                 .to_string()
                 .contains("lance.blob.managed must be true or false")
+        );
+    }
+
+    #[test]
+    fn enable_managed_blobs_for_new_table_sets_default_only_for_new_v2_2_blob_v2_tables() {
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+        use lance_core::datatypes::BLOB_V2_DESC_FIELDS;
+
+        let blob_schema = || {
+            let field =
+                ArrowField::new("blob", DataType::Struct(BLOB_V2_DESC_FIELDS.clone()), true)
+                    .with_metadata(HashMap::from([(
+                        ARROW_EXT_NAME_KEY.to_string(),
+                        BLOB_V2_EXT_NAME.to_string(),
+                    )]));
+            Schema::try_from(&ArrowSchema::new(vec![field])).unwrap()
+        };
+
+        // 1. Non-Blob table stays untouched.
+        let mut non_blob = empty_manifest().schema;
+        enable_managed_blobs_for_new_table(&mut non_blob, ConcreteFileVersion::V2_2).unwrap();
+        assert!(!non_blob.metadata.contains_key(MANAGED_BLOBS_META_KEY));
+
+        // 2. New v2.2 / v2.3 Blob v2 table gets lance.blob.managed = "true".
+        for version in [ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3] {
+            let mut schema = blob_schema();
+            enable_managed_blobs_for_new_table(&mut schema, version).unwrap();
+            assert_eq!(
+                schema
+                    .metadata
+                    .get(MANAGED_BLOBS_META_KEY)
+                    .map(String::as_str),
+                Some("true")
+            );
+            assert!(managed_blobs_enabled(&schema).unwrap());
+        }
+
+        // 3. v2.1 stays untouched.
+        let mut v21 = blob_schema();
+        enable_managed_blobs_for_new_table(&mut v21, ConcreteFileVersion::V2_1).unwrap();
+        assert!(!v21.metadata.contains_key(MANAGED_BLOBS_META_KEY));
+
+        // 4. Explicit opt-out ("false") is preserved.
+        let mut opted_out = blob_schema();
+        opted_out
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string());
+        enable_managed_blobs_for_new_table(&mut opted_out, ConcreteFileVersion::V2_2).unwrap();
+        assert_eq!(
+            opted_out
+                .metadata
+                .get(MANAGED_BLOBS_META_KEY)
+                .map(String::as_str),
+            Some("false")
+        );
+        assert!(!managed_blobs_enabled(&opted_out).unwrap());
+
+        // 5. Invalid metadata value is rejected.
+        let mut invalid = blob_schema();
+        invalid
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "maybe".to_string());
+        assert!(
+            enable_managed_blobs_for_new_table(&mut invalid, ConcreteFileVersion::V2_2).is_err()
         );
     }
 

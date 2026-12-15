@@ -17,10 +17,10 @@ use crate::feature_flags::{
     ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_minor_versions,
     apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
     apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
-    ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
-    managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
-    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
-    validate_zone_write_seeds_config,
+    enable_managed_blobs_for_new_table, ensure_can_read_manifest, ensure_can_write_manifest,
+    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
+    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -2263,6 +2263,11 @@ impl Transaction {
         if final_indices.iter().any(is_tagged) {
             manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
             manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        }
+
+        if current_manifest.is_none() {
+            let version = manifest.data_storage_format.lance_file_format();
+            enable_managed_blobs_for_new_table(&mut manifest.schema, version)?;
         }
 
         if managed_blobs_enabled(&manifest.schema)? {

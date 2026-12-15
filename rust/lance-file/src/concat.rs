@@ -389,6 +389,7 @@ fn validate_blob_field(
                         positions.value(row),
                         sizes.value(row),
                     )?;
+                    lance_core::utils::blob::validate_managed_payload_path(uris.value(row), None)?;
                 }
                 BlobKind::Inline | BlobKind::External => {}
             }
@@ -655,11 +656,12 @@ fn check_compatibility(
         ));
     };
     let baseline_columns = &first.metadata.column_infos;
-    let expected_schema = if allow_blob_columns {
+    let mut expected_schema = if allow_blob_columns {
         descriptor_projection_schema(target.schema.as_ref())
     } else {
         target.schema.as_ref().clone()
     };
+    crate::blob_ref_summary::strip(&mut expected_schema);
     let baseline_encodings = baseline_columns
         .iter()
         .map(|column| encoded_column_encoding(column))
@@ -1596,6 +1598,10 @@ mod tests {
                 "fixture must interleave physical buffers from different columns"
             );
         }
+        let mut schema = schema;
+        Arc::make_mut(&mut schema)
+            .metadata
+            .insert(crate::blob_ref_summary::KEY.into(), "1".into());
         let result = concat_files(
             &FileConcatTarget::new(version, schema),
             &inputs,
@@ -1628,6 +1634,12 @@ mod tests {
         let metadata = FileReader::read_all_metadata(&output.scheduler)
             .await
             .unwrap();
+        assert!(
+            !metadata
+                .file_schema
+                .metadata
+                .contains_key(crate::blob_ref_summary::KEY)
+        );
         assert_eq!(
             metadata.file_schema.metadata.get("review-key"),
             Some(&"review-value".to_string())
@@ -1656,6 +1668,48 @@ mod tests {
             rows += actual.num_rows();
         }
         assert_eq!(rows as u64, rows_per_file * 2);
+    }
+
+    #[tokio::test]
+    async fn concat_rejects_summary_inputs_without_creating_output() {
+        let store = Arc::new(ObjectStore::memory());
+        let version = ConcreteFileVersion::V2_3;
+        let batch = arrow_array::record_batch!(("value", Int32, [1])).unwrap();
+        let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let mut inputs = Vec::new();
+        for name in ["first.lance", "second.lance"] {
+            let path = Path::from(name);
+            let mut writer = versions::create_writer(
+                version,
+                store.create(&path).await.unwrap(),
+                schema.clone(),
+                Default::default(),
+            )
+            .unwrap();
+            writer.write_batch(&batch).await.unwrap();
+            writer
+                .finish_with_managed_blob_ref_summary(&[(0, Default::default())].into())
+                .await
+                .unwrap();
+            inputs.push(input(store.clone(), &path, 1).await);
+        }
+        let output = Path::from("out.lance");
+        let result = concat_files(
+            &FileConcatTarget::new(version, Arc::new(schema)),
+            &inputs,
+            || store.create(&output),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            FileConcatResult::Unsupported(
+                FileConcatReason::SchemaMismatch { input_index: 0 }
+                    | FileConcatReason::ExtraGlobalBuffers { input_index: 0, .. }
+            )
+        ));
+        assert!(!store.exists(&output).await.unwrap());
     }
 
     #[tokio::test]

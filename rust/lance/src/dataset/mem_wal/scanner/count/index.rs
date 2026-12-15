@@ -363,3 +363,114 @@ impl IndexReader for CountIndexReader {
         &self.metadata.data.file_schema
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{StringArray, UInt64Array};
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use futures::stream;
+    use lance_index::scalar::btree::train_btree_index;
+    use lance_index::scalar::lance_format::LanceIndexStore;
+
+    /// Regression test: `CountIndex::open` uses a custom `CountIndexStore` with
+    /// `LanceCache::no_cache()` and strict 128x metadata reservations. Opening
+    /// the BTree directory must NOT speculatively read `page_data.lance` or
+    /// exhaust a directory-only budget.
+    #[tokio::test]
+    async fn test_count_index_open_tight_budget_does_not_prefetch_page_data() {
+        let (os, root) = ObjectStore::from_uri("memory://").await.unwrap();
+        assert!(
+            os.io_parallelism() >= 2,
+            "test requires io_parallelism >= 2 so speculation would be eligible on LanceIndexStore, got {}",
+            os.io_parallelism()
+        );
+        let base = root.join("wal_gen_count_test");
+        let idx_dir = base.clone().join(PK_INDEX_DIR);
+        let build_store =
+            LanceIndexStore::new(os.clone(), idx_dir, Arc::new(LanceCache::no_cache()));
+
+        let keys: Vec<String> = (0..256u32).map(|i| format!("pk-{i:06}")).collect();
+        let ids: Vec<u64> = (0..256u64).collect();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("value", DataType::Utf8, false),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(keys)),
+                Arc::new(UInt64Array::from(ids)),
+            ],
+        )
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter([Ok(batch)]),
+        ));
+        train_btree_index(input, &build_store, 64, None, None)
+            .await
+            .unwrap();
+
+        // First measure the exact reservation consumed by directory-only open.
+        let probe_budget = CountBudget::from_session(
+            &crate::session::Session::default().with_read_memory_limit(16 << 20),
+        )
+        .unwrap();
+        os.io_stats_incremental();
+        let opened = CountIndex::open(os.clone(), &base, &probe_budget)
+            .await
+            .unwrap();
+        let probe_stats = os.io_stats_incremental();
+        let lookup_reads = probe_stats
+            .requests
+            .iter()
+            .filter(|req| req.path.filename() == Some("page_lookup.lance"))
+            .count();
+        let page_reads = probe_stats
+            .requests
+            .iter()
+            .filter(|req| req.path.filename() == Some("page_data.lance"))
+            .count();
+        assert!(
+            lookup_reads > 0,
+            "io_tracker must observe real page_lookup.lance reads during CountIndex::open"
+        );
+        assert_eq!(
+            page_reads, 0,
+            "CountIndex::open must never speculatively read page_data.lance"
+        );
+        let dir_only_used = probe_budget.limit.saturating_sub(probe_budget.available());
+        drop(opened);
+
+        // Now enforce a tight budget just above directory-only usage (far below
+        // adding a 128x `page_data.lance` metadata reservation) and assert open succeeds!
+        let tight_limit = dir_only_used.saturating_add(64 * 1024);
+        let tight_budget = CountBudget::from_session(
+            &crate::session::Session::default().with_read_memory_limit(tight_limit),
+        )
+        .unwrap();
+        os.io_stats_incremental();
+        let tight_opened = CountIndex::open(os.clone(), &base, &tight_budget)
+            .await
+            .expect("directory-only CountIndex::open must succeed under tight budget");
+        let tight_stats = os.io_stats_incremental();
+        let tight_lookup_reads = tight_stats
+            .requests
+            .iter()
+            .filter(|req| req.path.filename() == Some("page_lookup.lance"))
+            .count();
+        let tight_page_reads = tight_stats
+            .requests
+            .iter()
+            .filter(|req| req.path.filename() == Some("page_data.lance"))
+            .count();
+        assert!(
+            tight_lookup_reads > 0,
+            "io_tracker must observe real page_lookup.lance reads on tight-budget open"
+        );
+        assert_eq!(tight_page_reads, 0);
+        drop(tight_opened);
+    }
+}
