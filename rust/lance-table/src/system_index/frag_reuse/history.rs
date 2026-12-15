@@ -98,7 +98,7 @@ impl HistoryFormat {
 
 /// One record of a history, decoded.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Record {
+pub(crate) enum Record {
     /// A compaction version (`InlineContent.legacy_versions`).
     LegacyVersion(FragReuseVersion),
     /// A tagged transition (`InlineContent.transitions`) whose fields this
@@ -116,13 +116,13 @@ pub enum Record {
 
 /// A record together with its exact wire bytes: key, length and payload.
 #[derive(Debug, Clone, PartialEq)]
-pub struct StoredRecord {
+pub(crate) struct StoredRecord {
     raw: Bytes,
     record: Record,
 }
 
 impl StoredRecord {
-    pub fn record(&self) -> &Record {
+    pub(crate) fn record(&self) -> &Record {
         &self.record
     }
 
@@ -256,7 +256,7 @@ impl FragReuseHistory {
     }
 
     /// The records in serialized order.
-    pub fn records(&self) -> &[StoredRecord] {
+    pub(crate) fn records(&self) -> &[StoredRecord] {
         self.0.records()
     }
 
