@@ -420,6 +420,8 @@ impl MergeLedger {
         } else {
             None
         };
+        // Capturing sparse IDs individually can create a sequence segment per row.
+        let mut update_ids = Vec::new();
         let mut selection = RowSelection::default();
         for row_idx in 0..batch.num_rows() {
             match columns.action(row_idx)? {
@@ -456,7 +458,7 @@ impl MergeLedger {
                                 selection.inserts.push(row_idx as u32);
                                 continue;
                             }
-                            self.captured_row_ids.capture(&[id])?;
+                            update_ids.push(id);
                         }
                     }
                     self.metrics.num_updated_rows.add(1);
@@ -491,6 +493,9 @@ impl MergeLedger {
                 Action::Nothing => {}
                 Action::Fail => return Err(create_matched_row_error(batch, row_idx, &self.on)),
             }
+        }
+        if !update_ids.is_empty() {
+            self.captured_row_ids.capture(&update_ids)?;
         }
         Ok(selection)
     }

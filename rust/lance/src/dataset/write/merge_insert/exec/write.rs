@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use arrow_select;
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::{
@@ -42,8 +42,9 @@ use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::rowids::place_carried_row_lineage;
 use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilter;
 use crate::dataset::write::merge_insert::{
-    MERGE_SOURCE_SENTINEL, canonical_source_schema, resolve_target_bases,
+    MERGE_SOURCE_SENTINEL, WhenMatched, canonical_source_schema, resolve_target_bases,
 };
+use crate::io::exec::index_join::IndexJoinExec;
 use crate::{
     Dataset,
     dataset::write::{
@@ -236,7 +237,7 @@ impl FullSchemaMergeInsertExec {
         }
     }
 
-    /// High-performance streaming implementation for non-stable row ID scenarios
+    /// Stream writes when updates and inserts need no reordering.
     ///
     /// It processes batches one at a time as they arrive from the input stream,
     /// immediately filtering and transforming each batch without buffering.
@@ -959,8 +960,16 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             .as_ref()
             .and_then(|context| context.preserve_row_lineage_below);
         let ledger: SharedLedger = Arc::new(Mutex::new(ledger));
+        let stable = self.dataset.manifest.uses_stable_row_ids();
+        let stable_index_join =
+            stable && self.input.exists(|node| Ok(node.is::<IndexJoinExec>()))?;
+        // Index joins can interleave inserts and updates across batches. Drain
+        // both concurrently so inserts do not queue behind all the updates.
+        let mixed = self.params.insert_not_matched
+            && matches!(self.params.when_matched, WhenMatched::UpdateAll);
         let separate_streams = spill_budget.is_some()
-            || (self.staged_context.is_some() && self.dataset.manifest.uses_stable_row_ids());
+            || (self.staged_context.is_some() && stable)
+            || (stable_index_join && mixed);
         let (write_data_streams, splitter) = if separate_streams {
             // A spilled sequence must cover every row in its fragment. Inserts
             // need commit-assigned ids and creation versions that can change on
@@ -969,6 +978,11 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             let (updates, inserts, splitter) =
                 self.split_updates_and_inserts(input_stream, ledger.clone(), true)?;
             (vec![updates, inserts], Some(splitter))
+        } else if stable_index_join {
+            (
+                vec![self.create_streaming_write_stream(input_stream, ledger.clone())?],
+                None,
+            )
         } else {
             (
                 vec![self.create_filtered_write_stream(input_stream, ledger.clone())?],
