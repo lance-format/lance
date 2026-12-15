@@ -215,13 +215,13 @@ async fn test_direct_take_fires_on_clustered_cold_and_matches_flat_with_bad_vect
     let dim = 32usize;
 
     // 4 fragments × 512 rows = 2,048 rows.
-    // Fragment 0 has clustered tenant == 42 on rows 0..60 (with rows 0..4 containing outer null,
+    // Fragment 0 has clustered tenant == 42 on rows 0..130 (with rows 0..4 containing outer null,
     // inner child null, NaN, and Inf to prove KeepFiniteVectors bit-for-bit parity!).
     let b0 = make_f32_batch(
         0,
         512,
         dim,
-        |i| if i < 60 { 42 } else { 100 + (i as i32 % 50) },
+        |i| if i < 130 { 42 } else { 100 + (i as i32 % 50) },
         true,
     );
     let schema = b0.schema();
@@ -308,21 +308,21 @@ async fn test_direct_take_fires_on_clustered_cold_and_matches_flat_with_bad_vect
     let q_vals: Vec<f32> = (0..dim).map(|d| (d as f32 + 1.0) / dim as f32).collect();
     let q_arr = Float32Array::from(q_vals);
 
-    // 1. Exact top-40 parity vs flat (k=40 < 58 indexed rows so M > k does not invoke the
-    // unbounded `<= k` unseen-row shortcut, while Cosine AutoProbePolicy min_probes >= 20 > 14
-    // deterministically triggers Tier 1 regardless of k-means seed, testing bad vectors,
+    // 1. Exact top-120 parity vs flat (k=120 < 128 indexed rows so M > k does not invoke the
+    // unbounded `<= k` unseen-row shortcut, while Cosine AutoProbePolicy min_probes >= 28 >> 14.1
+    // deterministically triggers Tier 1 across all k-means seeds, testing bad vectors,
     // deletions, unindexed tail, and Cosine 2.0/0.5 scaling!).
     let (ann, flat, direct_rows, parts) = run_ann_and_flat_parity(
         &cold_ds,
         &q_arr,
         "tenant = 42",
-        40,
+        120,
         DistanceType::Cosine,
         None,
         None,
     )
     .await;
-    assert_eq!(direct_rows, 58, "60 indexed rows minus 2 deleted rows");
+    assert_eq!(direct_rows, 128, "130 indexed rows minus 2 deleted rows");
     assert_eq!(parts, 0, "direct take must issue 0 IVF partition searches");
     // Row 0 = outer null, row 1 = inner child null, row 2 = NaN, row 3 = Inf.
     // `KeepFiniteVectors` excludes all 4 (while raw flat KNN admits inner child null row 1).
@@ -333,8 +333,8 @@ async fn test_direct_take_fires_on_clustered_cold_and_matches_flat_with_bad_vect
         );
     }
     let flat_finite: Vec<(u64, f32)> = flat.into_iter().filter(|(r, _)| *r != 1).collect();
-    assert_eq!(ann.len(), 40);
-    assert!(flat_finite.len() >= 39 && flat_finite.len() <= 40);
+    assert_eq!(ann.len(), 120);
+    assert!(flat_finite.len() >= 119 && flat_finite.len() <= 120);
     for ((ar, ad), (fr, fd)) in ann.iter().zip(flat_finite.iter()) {
         assert_eq!(ar, fr, "row id mismatch vs exact flat oracle");
         assert!(
@@ -344,20 +344,20 @@ async fn test_direct_take_fires_on_clustered_cold_and_matches_flat_with_bad_vect
     }
 
     // 2. Distance range [lower_bound, upper_bound) parity on quantized Cosine scale!
-    // Even with k=120 >= 58, distance_range disables the unseen-row shortcut so O6A fires.
+    // Even with k=200 >= 128, distance_range disables the unseen-row shortcut so O6A fires.
     let lb = flat_finite[2].1;
     let ub = flat_finite[7].1;
     let (ann_r, flat_r, direct_rows_r, parts_r) = run_ann_and_flat_parity(
         &cold_ds,
         &q_arr,
         "tenant = 42",
-        120,
+        200,
         DistanceType::Cosine,
         Some((Some(lb), Some(ub))),
         None,
     )
     .await;
-    assert_eq!(direct_rows_r, 58);
+    assert_eq!(direct_rows_r, 128);
     assert_eq!(parts_r, 0);
     let flat_r_finite: Vec<(u64, f32)> = flat_r.into_iter().filter(|(r, _)| *r != 1).collect();
     assert_eq!(
