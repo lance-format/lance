@@ -59,11 +59,6 @@ async fn do_commit_detached_transaction(
     }
     let mut transaction = transaction.clone();
     canonicalize_non_reusable_field_ids(Some(&dataset.manifest), &mut transaction.operation, None)?;
-    Box::pin(crate::packed_struct::normalize_replacements(
-        dataset,
-        &mut transaction.operation,
-    ))
-    .await?;
     let transaction = &transaction;
     validate_detached_non_reusable_field_ids(&dataset.manifest, &transaction.operation)?;
     validate_operation(Some(&dataset.manifest), &transaction.operation)?;

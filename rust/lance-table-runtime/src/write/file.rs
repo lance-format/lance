@@ -519,7 +519,6 @@ pub struct WriterOptions {
     pub(super) file_writer_options: FileWriterOptions,
     pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
     pub(super) sidecar_rewrite: Option<Arc<SidecarRewrite>>,
-    pub(super) is_rewrite: bool,
 }
 
 impl WriterOptions {
@@ -675,7 +674,6 @@ where
         file_writer_options,
         created_blob_payloads,
         sidecar_rewrite,
-        ..
     } = options;
     let (data_file_key, filename, data_dir, final_path) = prepare_data_file_path(
         base_dir,
@@ -767,13 +765,8 @@ fn create_current_file_writer(
     filename: String,
     base_id: Option<u32>,
     options: FileWriterOptions,
-    is_rewrite: bool,
 ) -> Result<(FileWriter, DataFile)> {
-    let writer = if is_rewrite {
-        file_versions::create_writer_for_rewrite(version, object_writer, schema, options)?
-    } else {
-        file_versions::create_writer(version, object_writer, schema, options)?
-    };
+    let writer = file_versions::create_writer(version, object_writer, schema, options)?;
     let mut data_file = DataFile::new_unstarted(filename, version);
     data_file.base_id = base_id;
     Ok((writer, data_file))
@@ -787,7 +780,6 @@ pub async fn open_writer(
     options: WriterOptions,
 ) -> Result<Box<dyn GenericWriter>> {
     validate_decimal32_and_decimal64(schema, version)?;
-    let is_rewrite = options.is_rewrite;
     match version {
         ConcreteFileVersion::V1 => open_v1_writer(object_store, schema, base_dir, options).await,
         ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
@@ -800,7 +792,6 @@ pub async fn open_writer(
                         filename,
                         base_id,
                         options,
-                        is_rewrite,
                     )
                 },
                 object_store,
@@ -819,7 +810,6 @@ pub async fn open_writer(
                     filename,
                     base_id,
                     options,
-                    is_rewrite,
                 )
             };
             if schema.fields_pre_order().any(Field::is_blob_v2) {

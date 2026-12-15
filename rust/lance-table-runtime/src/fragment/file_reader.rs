@@ -459,12 +459,11 @@ impl FragmentReadContext {
         state: &FileOpenState,
         legacy_blobs: HashSet<i32>,
     ) -> Result<PhysicalProjection> {
-        let reader_projection = v2::read_projection(
+        let physical_schema = v2::legacy_blob_read_schema(&state.schema_per_file, &legacy_blobs);
+        let reader_projection = file_versions::reader_projection_from_field_ids(
             file_version,
-            &state.schema_per_file,
+            physical_schema.as_ref(),
             state.field_id_to_column_idx.as_ref(),
-            &legacy_blobs,
-            &v2::PackedStructLayouts::new(),
         )?;
         Ok(PhysicalProjection {
             legacy_blobs: Arc::new(legacy_blobs),
@@ -671,50 +670,11 @@ impl FragmentReadContext {
             }
         }
 
-        let replacement_schema = if matches!(
-            file_version,
-            ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
-        ) && schema_per_file.fields_pre_order().any(|field| {
-            field.is_packed_struct()
-                && !field.is_blob()
-                && field_id_to_column_idx.contains_key(&(field.id as u32))
-        }) {
-            self.packed_replacement_schema(fragment, data_file).await?
-        } else {
-            None
-        };
-        // This layout belongs to the file, even when fragments share the same
-        // manifest mapping and cached open state.
-        let projection_for_file = |stored_schema: Option<&Schema>, num_columns| {
-            let layouts = v2::packed_struct_layouts(
-                &schema_per_file,
-                &field_id_to_column_idx,
-                stored_schema,
-                num_columns,
-                data_file,
-                replacement_schema.as_ref(),
-                &path,
-            )?;
-            let projection = if layouts.is_empty() {
-                physical.reader_projection.clone()
-            } else {
-                v2::read_projection(
-                    file_version,
-                    &schema_per_file,
-                    &field_id_to_column_idx,
-                    &physical.legacy_blobs,
-                    &layouts,
-                )?
-            };
-            Ok::<_, Error>((projection, layouts))
-        };
         let indexed_reader = if let Some(index) = metadata_index {
-            let (projection, layouts) =
-                projection_for_file(index.stored_schema(), index.num_columns() as usize)?;
             match ProjectedFileReader::try_open_with_metadata_index(
                 encodings_io.clone(),
                 path.clone(),
-                Some(projection),
+                Some(physical.reader_projection.clone()),
                 Arc::<DecoderPlugins>::default(),
                 index,
                 &metadata_cache,
@@ -722,7 +682,7 @@ impl FragmentReadContext {
             )
             .await
             {
-                Ok(reader) => Some((reader, layouts)),
+                Ok(reader) => Some(reader),
                 // Older packing flags may not describe the actual file layout.
                 // The full reader can still use the manifest's column mapping.
                 Err(Error::NotSupported { .. }) => None,
@@ -731,28 +691,23 @@ impl FragmentReadContext {
         } else {
             None
         };
-        let (reader, packed_structs) = match indexed_reader {
-            Some(opened) => opened,
+        let reader = match indexed_reader {
+            Some(reader) => reader,
             None => {
                 let file_metadata = match full_metadata {
                     Some(metadata) => metadata,
                     None => self.get_file_metadata(&full_metadata_scheduler).await?,
                 };
-                let (projection, layouts) = projection_for_file(
-                    Some(file_metadata.file_schema.as_ref()),
-                    file_metadata.column_infos.len(),
-                )?;
-                let reader = ProjectedFileReader::try_open_with_file_metadata(
+                ProjectedFileReader::try_open_with_file_metadata(
                     encodings_io,
                     path,
-                    Some(projection),
+                    Some(physical.reader_projection),
                     Arc::<DecoderPlugins>::default(),
                     file_metadata,
                     &metadata_cache,
                     file_reader_options,
                 )
-                .await?;
-                (reader, layouts)
+                .await?
             }
         };
         // Attribute I/O during open to its caller, then keep the reusable
@@ -777,10 +732,7 @@ impl FragmentReadContext {
             schema_per_file,
             field_id_to_column_idx,
             stats_field_slots,
-            v2::FileLayouts {
-                legacy_blobs: physical.legacy_blobs,
-                packed_structs,
-            },
+            physical.legacy_blobs,
             reader_priority,
             file_scheduler,
         );

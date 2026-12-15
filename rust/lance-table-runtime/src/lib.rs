@@ -33,7 +33,6 @@ pub mod paths;
 #[cfg(test)]
 mod cold_open_tests;
 mod manifest;
-mod packed_struct;
 mod table;
 #[cfg(test)]
 mod test_util;

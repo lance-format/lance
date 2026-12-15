@@ -896,11 +896,6 @@ async fn commit_transaction_inner(
             Operation::Update { .. } | Operation::Delete { .. }
         );
     let mut transaction = transaction.clone();
-    Box::pin(crate::packed_struct::normalize_replacements(
-        &read_version_dataset,
-        &mut transaction.operation,
-    ))
-    .await?;
     // What a rewrite on a tagged fragment reuse history assembled for the
     // attempt; handed to the manifest build, never written back into
     // `transaction`.

@@ -2,834 +2,107 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Dataset;
-use crate::dataset::builder::DatasetBuilder;
-use crate::dataset::optimize::{CompactionMode, CompactionOptions, compact_files};
-use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
-use crate::dataset::write::CommitBuilder;
 use crate::dataset::{
     ColumnAlteration, MergeInsertBuilder, NewColumnTransform, WhenMatched, WhenNotMatched,
-    WriteMode, WriteParams, write_manifest_file,
+    WriteMode, WriteParams,
 };
-use crate::utils::test::copy_test_data_to_tmp;
-use arrow_array::types::Int32Type;
 use arrow_array::{
     Array, ArrayRef, Decimal32Array, Decimal64Array, FixedSizeListArray, Int32Array, Int64Array,
     ListArray, NullArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
-    TimestampMicrosecondArray, UInt32Array, cast::AsArray,
 };
 use arrow_schema::{
     DataType, Field as ArrowField, Field, Fields as ArrowFields, Fields, Schema as ArrowSchema,
 };
-use futures::TryStreamExt;
-use lance_arrow::RecordBatchExt;
 use lance_core::datatypes::{
     LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
 };
 use lance_core::utils::tempfile::TempStrDir;
-use lance_encoding::decoder::FilterExpression;
-use lance_file::reader::FileReader;
 use lance_file::version::LanceFileVersion;
-use lance_file::versions::create_writer;
-use lance_io::ReadBatchParams;
-use lance_io::object_store::ObjectStore;
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use lance_table::format::ManifestBuildConfig;
-use object_store::path::Path;
 use rstest::rstest;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-async fn packed_struct_drop_fixture(
-    uri: &str,
-    version: LanceFileVersion,
-    include_empty: bool,
-) -> crate::Result<(Dataset, RecordBatch)> {
-    let children = ArrowFields::from(
-        ["a", "b", "c"]
-            .map(|name| ArrowField::new(name, DataType::Int32, false))
-            .to_vec(),
-    );
+#[rstest]
+#[tokio::test]
+async fn test_drop_columns_from_packed_struct(
+    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+) -> crate::Result<()> {
+    let dir = TempStrDir::default();
+    let children = Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
     let packed = StructArray::new(
         children.clone(),
         vec![
             Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
             Arc::new(Int32Array::from(vec![11, 22, 33, 44])),
-            Arc::new(Int32Array::from(vec![111, 222, 333, 444])),
         ],
-        Some(vec![true, false, true, true].into()),
+        None,
     );
-    let packed_field = ArrowField::new("s", DataType::Struct(children), true)
-        .with_metadata(HashMap::from([("packed".to_string(), "true".to_string())]));
-    let mut fields = vec![packed_field];
-    let mut columns = vec![Arc::new(packed) as ArrayRef];
-    // Keep a single packed column selective enough for indexed metadata.
-    for name in ["id", "x", "y", "z"] {
-        fields.push(ArrowField::new(name, DataType::Int32, false));
-        columns.push(Arc::new(Int32Array::from(vec![0, 1, 2, 3])));
-    }
-    if include_empty {
-        let empty = StructArray::new_empty_fields(4, None);
-        fields.push(ArrowField::new("empty", empty.data_type().clone(), false));
-        columns.push(Arc::new(empty));
-    }
-    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns)?;
-    let dataset = write_two_fragments(uri, &batch, version).await?;
-    Ok((dataset, batch))
-}
-
-async fn write_two_fragments(
-    uri: &str,
-    batch: &RecordBatch,
-    version: LanceFileVersion,
-) -> crate::Result<Dataset> {
-    let dataset = Dataset::write(
-        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-        uri,
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("s", DataType::Struct(children), false)
+            .with_metadata(HashMap::from([("packed".into(), "true".into())])),
+    ]));
+    let original = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            Arc::new(packed),
+        ],
+    )?;
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(original.slice(0, 0))], original.schema()),
+        &dir,
         Some(WriteParams {
             data_storage_version: Some(version),
-            max_rows_per_file: 2,
             ..Default::default()
         }),
     )
     .await?;
+    assert!(dataset.fragments().is_empty());
+    let mut stale = dataset.clone();
+    let stale_version = stale.version().version;
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(original.clone())], original.schema()),
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
     assert_eq!(dataset.fragments().len(), 2);
-    Ok(dataset)
-}
+    let before = dataset.version().version;
 
-#[rstest]
-#[case::first("s.a", "s.c", [111, 333, 444], "s.b = 11")]
-#[case::middle("s.b", "s.c", [111, 333, 444], "s.c = 111")]
-#[case::last("s.c", "s.b", [11, 33, 44], "s.b = 11")]
-#[tokio::test]
-async fn test_packed_struct_after_drop(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
-    #[case] dropped: &str,
-    #[case] projected: &str,
-    #[case] values: [i32; 3],
-    #[case] predicate: &str,
-) -> crate::Result<()> {
-    let dir = TempStrDir::default();
-    let (mut dataset, original) = packed_struct_drop_fixture(&dir, version, false).await?;
-    let original_version = dataset.version().version;
-    dataset.drop_columns(&[dropped]).await?;
-    let dataset = DatasetBuilder::from_uri(dir.as_ref())
-        .with_block_size(64)
-        .load()
-        .await?;
-    let file = &dataset.fragments()[0].files[0];
-    let path = dataset.data_dir().join(file.path.as_str());
-    let file_bytes = std::fs::read(
-        std::path::Path::new(dir.as_ref())
-            .join("data")
-            .join(&file.path),
-    )
-    .unwrap();
-    let region = super::dataset_common::column_metadata_region(&file_bytes);
-    let read_full_column_metadata = || {
-        dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .requests
-            .iter()
-            .any(|request| {
-                request.path == path
-                    && request
-                        .range
-                        .as_ref()
-                        .is_some_and(|range| range.start <= region.start && range.end >= region.end)
-            })
-    };
-
-    let narrow = dataset
-        .scan()
-        .project(&[projected])?
-        .try_into_batch()
-        .await?;
-    assert_eq!(
-        narrow[projected].as_ref(),
-        &Int32Array::from(vec![
-            Some(values[0]),
-            None,
-            Some(values[1]),
-            Some(values[2])
-        ])
-    );
-    assert!(!read_full_column_metadata());
-
-    let expected = original.project_by_schema(&ArrowSchema::from(dataset.schema()))?;
-    assert_eq!(dataset.scan().try_into_batch().await?, expected);
-    assert!(read_full_column_metadata());
-    let reversed = dataset
-        .take(&[3, 2, 1, 0], Arc::new(dataset.schema().clone()))
-        .await?;
-    assert_eq!(
-        reversed,
-        expected.take(&UInt32Array::from(vec![3, 2, 1, 0]))?
-    );
-
-    let filtered = dataset
-        .scan()
-        .project(&["id"])?
-        .filter(predicate)?
-        .with_row_id()
-        .try_into_batch()
-        .await?;
-    assert_eq!(filtered["id"].as_ref(), &Int32Array::from(vec![0]));
-    assert_eq!(
-        filtered["_rowid"].as_ref(),
-        &arrow_array::UInt64Array::from(vec![0])
-    );
-    let historical = dataset.checkout_version(original_version).await?;
-    assert_eq!(historical.scan().try_into_batch().await?, original);
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_packed_struct_after_drop_append_and_rename(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
-) -> crate::Result<()> {
-    let dir = TempStrDir::default();
-    let (mut dataset, original) = packed_struct_drop_fixture(&dir, version, true).await?;
-    dataset.drop_columns(&["s.a"]).await?;
-    dataset
-        .alter_columns(&[ColumnAlteration::new("s.b".into()).rename("a".into())])
-        .await?;
-
-    let schema = Arc::new(ArrowSchema::from(dataset.schema()));
-    let DataType::Struct(children) = schema.field(0).data_type() else {
-        unreachable!("s must remain a struct");
-    };
-    let appended = StructArray::new(
-        children.clone(),
-        vec![
-            Arc::new(Int32Array::from(vec![55, 66])),
-            Arc::new(Int32Array::from(vec![555, 666])),
-        ],
-        Some(vec![true, false].into()),
-    );
-    let mut columns = original.slice(0, 2).columns().to_vec();
-    columns[0] = Arc::new(appended);
-    columns[1] = Arc::new(Int32Array::from(vec![4, 5]));
-    let batch = RecordBatch::try_new(schema.clone(), columns)?;
-    dataset
-        .append(RecordBatchIterator::new([Ok(batch)], schema), None)
-        .await?;
-    assert_eq!(dataset.fragments().len(), 3);
-
-    let actual = dataset.scan().try_into_batch().await?;
-    let empty = actual["empty"].as_struct();
-    assert_eq!(empty.len(), 6);
-    assert_eq!(empty.null_count(), 0);
-    let packed = actual["s"].as_struct();
-    assert_eq!(
-        packed.nulls(),
-        Some(&vec![true, false, true, true, true, false].into())
-    );
-    for (name, values) in [
-        (
-            "a",
-            vec![Some(11), None, Some(33), Some(44), Some(55), None],
-        ),
-        (
-            "c",
-            vec![Some(111), None, Some(333), Some(444), Some(555), None],
-        ),
-    ] {
-        let child = packed
-            .column_by_name(name)
-            .unwrap()
-            .as_primitive::<arrow_array::types::Int32Type>();
-        let actual = (0..packed.len())
-            .map(|row| packed.is_valid(row).then(|| child.value(row)))
-            .collect::<Vec<_>>();
-        assert_eq!(actual, values);
-    }
-    assert_eq!(
-        actual["id"].as_ref(),
-        &Int32Array::from(vec![0, 1, 2, 3, 4, 5])
-    );
-    Ok(())
-}
-
-#[rstest]
-#[case::reencode(None, false)]
-#[case::try_binary_copy(Some(CompactionMode::TryBinaryCopy), false)]
-#[case::force_binary_copy(Some(CompactionMode::ForceBinaryCopy), false)]
-#[case::literal_dot(Some(CompactionMode::TryBinaryCopy), true)]
-#[tokio::test]
-async fn test_packed_struct_after_drop_compaction(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
-    #[case] mode: Option<CompactionMode>,
-    #[case] literal_dot: bool,
-) -> crate::Result<()> {
-    let dir = TempStrDir::default();
-    let (mut dataset, original) = packed_struct_drop_fixture(&dir, version, false).await?;
-    dataset.drop_columns(&["s.a"]).await?;
-    let expected = original.project_by_schema(&ArrowSchema::from(dataset.schema()))?;
-    let expected = if literal_dot {
-        // Seed an existing manifest with a literal name after dropping the
-        // child, because new schemas reject top-level dots.
-        let mut manifest = dataset.manifest.as_ref().clone();
-        manifest.schema.fields[0].name = "s.v".into();
-        manifest.version += 1;
-        write_manifest_file(
-            dataset.table_state.object_store.as_ref(),
-            dataset.table_state.commit_handler.as_ref(),
-            &dataset.table_state.base,
-            &mut manifest,
-            None,
-            &ManifestBuildConfig::default().with_auto_set_feature_flags(false),
-            dataset.table_state.manifest_location.naming_scheme,
-            None,
-            false,
-        )
-        .await?;
-        dataset = Dataset::open(&dir).await?;
-        let store = ObjectStore::memory();
-        let object_writer = store.create(&Path::from("ordinary.lance")).await?;
-        let error = create_writer(
-            version.resolve(),
-            object_writer,
-            dataset.schema().clone(),
-            Default::default(),
-        )
-        .err()
-        .unwrap();
-        assert!(matches!(error, crate::Error::Schema { .. }), "{error}");
-        assert!(error.to_string().contains("s.v cannot contain"), "{error}");
-        RecordBatch::try_new(
-            Arc::new(ArrowSchema::from(dataset.schema())),
-            expected.columns().to_vec(),
-        )?
-    } else {
-        expected
-    };
-    let previous_version = dataset.version().version;
-    let previous_fragments = dataset.fragments().to_vec();
-    let result = compact_files(
-        &mut dataset,
-        CompactionOptions {
-            compaction_mode: mode,
-            ..Default::default()
-        },
-        None,
-    )
-    .await;
-
-    if mode == Some(CompactionMode::ForceBinaryCopy) {
-        let error = result.unwrap_err();
+    // The stale handle planned its drop before any packed data files existed.
+    for (handle, version) in [(&mut dataset, before), (&mut stale, stale_version)] {
+        let error = handle.drop_columns(&["s.a"]).await.unwrap_err();
         assert!(
             matches!(error, crate::Error::NotSupported { .. }),
             "{error}"
         );
-        let message = error.to_string();
         assert!(
-            message.contains("field 's'") && message.contains(&previous_fragments[0].files[0].path),
-            "{message}"
+            error
+                .to_string()
+                .contains("Cannot drop part of packed struct 's'"),
+            "{error}"
         );
-        let reopened = Dataset::open(&dir).await?;
-        assert_eq!(reopened.version().version, previous_version);
-        assert_eq!(reopened.fragments().as_ref(), &previous_fragments);
-        return Ok(());
+        assert_eq!(handle.version().version, version);
     }
+    let reopened = Dataset::open(&dir).await?;
+    assert_eq!(reopened.version().version, before);
+    assert_eq!(reopened.scan().try_into_batch().await?, original);
 
-    let metrics = result?;
-    assert_eq!(metrics.fragments_removed, 2);
-    assert_eq!(metrics.fragments_added, 1);
-    assert_eq!(read_compacted_file(&dataset).await?, expected);
-    Ok(())
-}
-
-async fn read_compacted_file(dataset: &Dataset) -> crate::Result<RecordBatch> {
-    assert_eq!(dataset.fragments().len(), 1);
-    assert_eq!(dataset.fragments()[0].files.len(), 1);
-    let data_file = &dataset.fragments()[0].files[0];
-    let path = dataset.data_dir().join(data_file.path.as_str());
-    let object_store = dataset.object_store(data_file.base_id).await?;
-    let scheduler = ScanScheduler::new(
-        object_store.clone(),
-        SchedulerConfig::max_bandwidth(&object_store),
-    );
-    let reader = FileReader::try_open(
-        scheduler
-            .open_file(&path, &data_file.file_size_bytes)
-            .await?,
-        None,
-        Default::default(),
-        &lance_file::testing::test_cache(),
-        Default::default(),
-    )
-    .await?;
-    let batches: Vec<RecordBatch> = reader
-        .read_stream(
-            ReadBatchParams::RangeFull,
-            16,
-            1,
-            FilterExpression::no_filter(),
-        )
-        .await?
-        .try_collect()
-        .await?;
-    Ok(arrow::compute::concat_batches(
-        &batches[0].schema(),
-        &batches,
-    )?)
-}
-
-#[rstest]
-#[case::drop(true)]
-#[case::widen_nullability(false)]
-#[tokio::test]
-async fn test_packed_struct_nested_schema_evolution(#[case] drop: bool) -> crate::Result<()> {
-    let dir = TempStrDir::default();
-    let inner = StructArray::new(
-        vec![
-            ArrowField::new("a", DataType::Int32, false),
-            ArrowField::new("b", DataType::Utf8, false),
-        ]
-        .into(),
-        vec![
-            Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
-            Arc::new(StringArray::from(vec!["alpha", "b", "charlie", "d"])),
-        ],
-        None,
-    );
-    let packed = StructArray::from(vec![(
-        Arc::new(ArrowField::new("inner", inner.data_type().clone(), false)),
-        Arc::new(inner) as ArrayRef,
-    )]);
-    let field = ArrowField::new("s", packed.data_type().clone(), false)
-        .with_metadata(HashMap::from([("packed".into(), "true".into())]));
-    let original = RecordBatch::try_new(
-        Arc::new(ArrowSchema::new(vec![field])),
-        vec![Arc::new(packed)],
-    )?;
-    let mut dataset = write_two_fragments(&dir, &original, LanceFileVersion::V2_2).await?;
-    let original_version = dataset.version().version;
-    if drop {
-        dataset.drop_columns(&["s.inner.a"]).await?;
-        assert!(dataset.schema().field("s.inner.a").is_none());
-    } else {
-        dataset
-            .alter_columns(&[ColumnAlteration::new("s.inner.a".into()).set_nullable(true)])
-            .await?;
-        assert!(dataset.schema().field("s.inner.a").unwrap().nullable);
-    }
-
-    let schema = ArrowSchema::from(dataset.schema());
-    let expected = original.project_by_schema(&schema)?;
-    assert_eq!(dataset.scan().try_into_batch().await?, expected);
-    let historical = dataset.checkout_version(original_version).await?;
-    assert_eq!(historical.scan().try_into_batch().await?, original);
-    Ok(())
-}
-
-#[rstest]
-#[case::drop(true)]
-#[case::rename(false)]
-#[tokio::test]
-async fn test_packed_struct_fixed_size_list_schema_evolution(
-    #[case] drop: bool,
-) -> crate::Result<()> {
-    let dir = TempStrDir::default();
-    let items = StructArray::new(
-        ["a", "b"]
-            .into_iter()
-            .map(|name| ArrowField::new(name, DataType::Int32, false))
-            .collect(),
-        vec![
-            Arc::new(Int32Array::from_iter_values(0..8)),
-            Arc::new(Int32Array::from_iter_values(10..18)),
-        ],
-        Some(vec![true, true, true, true, true, false, true, true].into()),
-    );
-    let item = ArrowField::new("item", items.data_type().clone(), true)
-        .with_metadata(HashMap::from([("packed".into(), "true".into())]));
-    let lists = FixedSizeListArray::new(
-        Arc::new(item),
-        2,
-        Arc::new(items.clone()),
-        Some(vec![true, false, true, true].into()),
-    );
-    let field = ArrowField::new("lists", lists.data_type().clone(), true);
-    let original = RecordBatch::try_new(
-        Arc::new(ArrowSchema::new(vec![field])),
-        vec![Arc::new(lists.clone())],
-    )?;
-    let mut dataset = write_two_fragments(&dir, &original, LanceFileVersion::V2_2).await?;
-    if drop {
-        dataset.drop_columns(&["lists.item.a"]).await?;
-        assert!(dataset.schema().field("lists.item.a").is_none());
-    } else {
-        dataset
-            .alter_columns(&[ColumnAlteration::new("lists.item.a".into()).rename("renamed".into())])
-            .await?;
-        assert!(dataset.schema().field("lists.item.renamed").is_some());
-    }
-
-    let schema = Arc::new(ArrowSchema::from(dataset.schema()));
-    let DataType::FixedSizeList(item, size) = schema.field(0).data_type() else {
-        unreachable!("lists must remain a fixed-size list");
-    };
-    let DataType::Struct(fields) = item.data_type() else {
-        unreachable!("list items must remain structs");
-    };
-    let columns = if drop {
-        vec![items.column(1).clone()]
-    } else {
-        items.columns().to_vec()
-    };
-    let expected_items = StructArray::new(fields.clone(), columns, items.nulls().cloned());
-    let expected_lists = FixedSizeListArray::new(
-        item.clone(),
-        *size,
-        Arc::new(expected_items),
-        lists.nulls().cloned(),
-    );
-    let expected = RecordBatch::try_new(schema, vec![Arc::new(expected_lists)])?;
-    assert_eq!(dataset.scan().try_into_batch().await?, expected);
-
-    let metrics = compact_files(
-        &mut dataset,
-        CompactionOptions {
-            compaction_mode: Some(if drop {
-                CompactionMode::TryBinaryCopy
-            } else {
-                CompactionMode::Reencode
-            }),
-            ..Default::default()
-        },
-        None,
-    )
-    .await?;
-    assert_eq!(metrics.fragments_removed, 2);
-    assert_eq!(read_compacted_file(&dataset).await?, expected);
-    Ok(())
-}
-
-async fn replace_packed_fragments(
-    dataset: Dataset,
-    version: LanceFileVersion,
-    file_schema: &lance_core::datatypes::Schema,
-    batch: &RecordBatch,
-) -> crate::Result<Dataset> {
-    let mut replacements = Vec::with_capacity(2);
-    for (index, fragment) in dataset.fragments().iter().enumerate() {
-        let name = format!("replacement-{index}.lance");
-        let object_writer = dataset
-            .table_state
-            .object_store
-            .create(&dataset.data_dir().join(name.as_str()))
-            .await?;
-        let mut writer = create_writer(
-            version.resolve(),
-            object_writer,
-            file_schema.clone(),
-            Default::default(),
-        )?;
-        writer.write_batch(&batch.slice(index * 2, 2)).await?;
-        writer.finish().await?;
-        let data_file = dataset.create_data_file(&name, None).await?;
-        replacements.push(DataReplacementGroup(fragment.id, data_file));
-    }
-    let version = dataset.version().version;
-    CommitBuilder::new(Arc::new(dataset))
-        .execute(Transaction::new(
-            version,
-            Operation::DataReplacement {
-                replacements,
-                data_change: true,
-            },
-            None,
-        ))
-        .await
-}
-
-#[rstest]
-#[case::colliding("colliding", 0, [2, 1])]
-#[case::independent("independent", 10, [11, 12])]
-#[tokio::test]
-async fn test_v15_0_0_packed_struct_replacement(
-    #[case] name: &str,
-    #[case] parent_id: i32,
-    #[case] child_ids: [i32; 2],
-    #[values(false, true)] evolve: bool,
-) -> crate::Result<()> {
-    let dir = copy_test_data_to_tmp(&format!("v15.0.0/packed_struct_replacement/{name}"))?;
-    let mut dataset = Dataset::open(&dir.path_str()).await?;
-    assert_eq!(dataset.version().version, 4);
-    let replaced = dataset.checkout_version(2).await?;
-    let file = &replaced.fragments()[0].files[0];
-    let store = replaced.object_store(file.base_id).await?;
-    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
-    let file = scheduler
-        .open_file(
-            &replaced.data_dir().join(file.path.as_str()),
-            &file.file_size_bytes,
-        )
-        .await?;
-    let metadata = FileReader::read_all_metadata(&file).await?;
-    let stored = &metadata.file_schema.fields[0];
-    assert_eq!(stored.id, parent_id);
+    dataset.drop_columns(&["s"]).await?;
+    let reopened = Dataset::open(&dir).await?;
+    assert_eq!(reopened.version().version, before + 1);
     assert_eq!(
-        stored
-            .children
-            .iter()
-            .map(|field| field.id)
-            .collect::<Vec<_>>(),
-        child_ids
+        reopened.scan().try_into_batch().await?,
+        original.project(&[0])?
     );
-
-    let full = replaced.scan().try_into_batch().await?;
-    let packed = full["s"].as_struct();
-    assert_eq!(
-        packed
-            .column(0)
-            .as_primitive::<Int32Type>()
-            .values()
-            .as_ref(),
-        &[5, 6, 7, 8]
-    );
-    assert_eq!(
-        packed
-            .column(1)
-            .as_primitive::<Int32Type>()
-            .values()
-            .as_ref(),
-        &[50, 60, 70, 80]
-    );
-    let dropped = dataset
-        .checkout_version(3)
-        .await?
-        .scan()
-        .try_into_batch()
-        .await?;
-    let renamed = dataset.scan().try_into_batch().await?;
-    assert_eq!(dropped["s"].as_struct().fields()[0].name(), "b");
-    assert_eq!(renamed["s"].as_struct().fields()[0].name(), "a");
-    for batch in [&dropped, &renamed] {
-        assert_eq!(
-            batch["s"].as_struct().column(0).as_ref(),
-            packed.column(1).as_ref()
-        );
-    }
-
-    dataset.checkout_version(2).await?.restore().await?;
-    dataset = Dataset::open(&dir.path_str()).await?;
-    if evolve {
-        dataset.drop_columns(&["s.a"]).await?;
-        assert_eq!(dataset.scan().try_into_batch().await?, dropped);
-        dataset
-            .alter_columns(&[ColumnAlteration::new("s.b".into()).rename("a".into())])
-            .await?;
-        assert_eq!(dataset.scan().try_into_batch().await?, renamed);
-        let result = compact_files(
-            &mut dataset,
-            CompactionOptions {
-                compaction_mode: Some(CompactionMode::TryBinaryCopy),
-                ..Default::default()
-            },
-            None,
-        )
-        .await?;
-        assert_eq!(result.fragments_removed, 2);
-        assert_eq!(read_compacted_file(&dataset).await?, renamed);
-    } else {
-        assert_packed_binary_copy(&mut dataset, &full).await?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_packed_struct_project_keeps_field_identity() -> crate::Result<()> {
-    let dir = TempStrDir::default();
-    let (dataset, original) =
-        packed_struct_drop_fixture(&dir, LanceFileVersion::V2_2, false).await?;
-    let mut schema = dataset.schema().clone();
-    let children = &mut schema.fields[0].children;
-    children.swap(0, 1);
-    children[0].name = "a".into();
-    children[1].name = "b".into();
-
-    let dataset = CommitBuilder::new(Arc::new(dataset))
-        .execute(Transaction::new(
-            1,
-            Operation::Project {
-                schema,
-                preserves_nullability: true,
-            },
-            None,
-        ))
-        .await?;
-    let scan = dataset.scan().try_into_batch().await?;
-    let packed = scan["s"].as_struct();
-    let old = original["s"].as_struct();
-    assert_eq!(packed.fields()[0].name(), "a");
-    assert_eq!(packed.fields()[1].name(), "b");
-    assert_eq!(packed.nulls(), old.nulls());
-    for row in (0..old.len()).filter(|&row| old.is_valid(row)) {
-        let value = |column: &ArrayRef| column.as_primitive::<Int32Type>().value(row);
-        assert_eq!(value(packed.column(0)), value(old.column(1)));
-        assert_eq!(value(packed.column(1)), value(old.column(0)));
-    }
-    Ok(())
-}
-
-#[rstest]
-#[case::colliding_child_ids(false)]
-#[case::independent_ids(true)]
-#[tokio::test]
-async fn test_packed_struct_replacement_field_identity(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
-    #[case] remap_parent: bool,
-    #[values(false, true)] evolve: bool,
-) -> crate::Result<()> {
-    let dir = TempStrDir::default();
-    let (dataset, original) = packed_struct_drop_fixture(&dir, version, false).await?;
-    let expected = original.take(&UInt32Array::from(vec![3, 2, 1, 0]))?;
-    let metadata_key = format!("lance.packed_replacement.{}", dataset.schema().fields[0].id);
-    let mut manifest = dataset.manifest.as_ref().clone();
-    manifest.version += 1;
-    for fragment in Arc::make_mut(&mut manifest.fragments) {
-        fragment
-            .metadata
-            .insert(metadata_key.clone(), "user metadata".into());
-    }
-    write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
-        dataset.table_state.commit_handler.as_ref(),
-        &dataset.table_state.base,
-        &mut manifest,
-        None,
-        &ManifestBuildConfig::default().with_auto_set_feature_flags(false),
-        dataset.table_state.manifest_location.naming_scheme,
-        None,
-        false,
-    )
-    .await?;
-    let dataset = Dataset::open(&dir).await?;
-
-    fn offset_ids(fields: &mut [lance_core::datatypes::Field]) {
-        for field in fields {
-            field.id += 100;
-            if field.parent_id >= 0 {
-                field.parent_id += 100;
-            }
-            offset_ids(&mut field.children);
-        }
-    }
-    let mut file_schema = dataset.schema().clone();
-    if remap_parent {
-        offset_ids(&mut file_schema.fields);
-    } else {
-        let children = &mut file_schema.fields[0].children;
-        let first = children[0].id;
-        children[0].id = children[1].id;
-        children[1].id = first;
-    }
-    let dataset = replace_packed_fragments(dataset, version, &file_schema, &expected).await?;
-    let replacement_version = dataset.version().version;
-    let mut dataset = Dataset::open(&dir).await?;
-    for fragment in dataset.fragments().iter() {
-        assert_eq!(
-            fragment.metadata.get(&metadata_key).map(String::as_str),
-            Some("user metadata")
-        );
-        let file = &fragment.files[0];
-        assert!(
-            !file.path.starts_with("replacement-"),
-            "published the original footer"
-        );
-        let store = dataset.object_store(file.base_id).await?;
-        let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
-        let file = scheduler
-            .open_file(
-                &dataset.data_dir().join(file.path.as_str()),
-                &file.file_size_bytes,
-            )
-            .await?;
-        let metadata = FileReader::read_all_metadata(&file).await?;
-        assert_eq!(metadata.file_schema.fields[0], dataset.schema().fields[0]);
-    }
-    assert_eq!(dataset.scan().try_into_batch().await?, expected);
-    if evolve {
-        dataset.drop_columns(&["s.a"]).await?;
-        let dropped = expected.project_by_schema(&ArrowSchema::from(dataset.schema()))?;
-        assert_eq!(dataset.scan().try_into_batch().await?, dropped);
-
-        dataset
-            .alter_columns(&[ColumnAlteration::new("s.b".into()).rename("a".into())])
-            .await?;
-        let dataset = Dataset::open(&dir).await?;
-        let schema = Arc::new(ArrowSchema::from(dataset.schema()));
-        let DataType::Struct(fields) = schema.field(0).data_type() else {
-            unreachable!("s must remain a struct");
-        };
-        let packed = dropped["s"].as_struct();
-        let mut columns = dropped.columns().to_vec();
-        columns[0] = Arc::new(StructArray::new(
-            fields.clone(),
-            packed.columns().to_vec(),
-            packed.nulls().cloned(),
-        ));
-        let renamed = RecordBatch::try_new(schema, columns)?;
-        assert_eq!(dataset.scan().try_into_batch().await?, renamed);
-        let historical = dataset.checkout_version(replacement_version).await?;
-        assert_eq!(historical.scan().try_into_batch().await?, expected);
-    } else {
-        assert_packed_binary_copy(&mut dataset, &expected).await?;
-    }
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_packed_struct_replacement_timestamp_time_zone(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
-) -> crate::Result<()> {
-    let dir = TempStrDir::default();
-    let batch = |values: Vec<i64>, zone| {
-        let time = TimestampMicrosecondArray::from(values).with_timezone(zone);
-        let packed = StructArray::from(vec![(
-            Arc::new(ArrowField::new("time", time.data_type().clone(), false)),
-            Arc::new(time) as ArrayRef,
-        )]);
-        let field = ArrowField::new("s", packed.data_type().clone(), false)
-            .with_metadata(HashMap::from([("packed".into(), "true".into())]));
-        RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![field])),
-            vec![Arc::new(packed)],
-        )
-    };
-    let original = batch(vec![0, 1, 2, 3], "UTC")?;
-    let dataset = write_two_fragments(&dir, &original, version).await?;
-    let values = vec![-61_000_001, 1_234_567, 5_555_555_555, 10_000_001];
-    let replacement = batch(values.clone(), "+00:00")?;
-    let file_schema = lance_core::datatypes::Schema::try_from(replacement.schema_ref().as_ref())?;
-    let mut dataset =
-        replace_packed_fragments(dataset, version, &file_schema, &replacement).await?;
-    let expected = batch(values, "UTC")?;
-    assert_eq!(dataset.scan().try_into_batch().await?, expected);
-    assert_packed_binary_copy(&mut dataset, &expected).await
-}
-
-async fn assert_packed_binary_copy(
-    dataset: &mut Dataset,
-    expected: &RecordBatch,
-) -> crate::Result<()> {
-    let metrics = compact_files(
-        dataset,
-        CompactionOptions {
-            compaction_mode: Some(CompactionMode::ForceBinaryCopy),
-            ..Default::default()
-        },
-        None,
-    )
-    .await?;
-    assert_eq!(metrics.fragments_removed, 2);
-    assert_eq!(&read_compacted_file(dataset).await?, expected);
     Ok(())
 }
 

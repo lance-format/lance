@@ -300,26 +300,6 @@ fn visit_physical_fields<'a>(fields: &'a [Field], visit: &mut impl FnMut(&'a Fie
     }
 }
 
-/// Return the v2.1+ footer fields in physical column order.
-///
-/// Packed structs and blobs occupy one slot each. Older file descriptors may
-/// mark separate child columns as packed, so compare the result's length with
-/// the actual column count before using it to locate fields.
-///
-/// ```
-/// # use lance_core::datatypes::Schema;
-/// use lance_file::reader::structural_fields_by_column;
-///
-/// fn physical_column_count(schema: &Schema) -> usize {
-///     structural_fields_by_column(schema).len()
-/// }
-/// ```
-pub fn structural_fields_by_column(schema: &Schema) -> Vec<&Field> {
-    let mut fields = Vec::new();
-    visit_physical_fields(&schema.fields, &mut |field| fields.push(field));
-    fields
-}
-
 /// Build persisted field-to-column entries for the v2.1+ leaf layout.
 pub fn data_file_columns(schema: &Schema) -> (Vec<i32>, Vec<i32>) {
     let mut field_ids = Vec::new();
@@ -415,7 +395,10 @@ fn validate_indexed_opaque_fields(
 
     // A conforming file descriptor lists the physical leaves in column order.
     // Resolve slots from that order even when table fields have changed.
-    let stored_fields = structural_fields_by_column(&metadata_index.file_schema);
+    let mut stored_fields = Vec::with_capacity(metadata_index.num_columns as usize);
+    visit_physical_fields(&metadata_index.file_schema.fields, &mut |field| {
+        stored_fields.push(field);
+    });
     if stored_fields.len() != metadata_index.num_columns as usize {
         // Older writers could persist a packed flag while storing separate
         // children. When the stored schema cannot resolve the physical slots,
@@ -504,7 +487,8 @@ impl ReaderProjection {
         }
 
         let requested = Arc::new(arrow_schema::Schema::from(self.schema.as_ref()));
-        let stored_fields = structural_fields_by_column(file_schema);
+        let mut stored_fields = Vec::new();
+        visit_physical_fields(&file_schema.fields, &mut |field| stored_fields.push(field));
         expand(
             &mut Arc::make_mut(&mut self.schema).fields,
             &mut self.column_indices.iter(),

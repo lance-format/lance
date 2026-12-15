@@ -1250,7 +1250,7 @@ impl EncodingPipeline {
     }
 }
 
-pub(super) fn make_file_descriptor(schema: &Schema, num_rows: u64) -> Result<pb::FileDescriptor> {
+fn make_file_descriptor(schema: &Schema, num_rows: u64) -> Result<pb::FileDescriptor> {
     let fields_with_meta = FieldsWithMeta::from(schema);
     Ok(pb::FileDescriptor {
         schema: Some(pb::Schema {

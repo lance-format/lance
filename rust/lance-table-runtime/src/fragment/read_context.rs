@@ -81,15 +81,14 @@ impl ReadMetadata {
     }
 }
 
-/// Read-only metadata and storage bindings retained by a reader for its
+/// Commit-free metadata and storage bindings retained by a reader for its
 /// lifetime, including deferred row-ID, version, and overlay reads.
 ///
-/// Standalone contexts require only storage and metadata. Contexts derived
-/// from a table can also resolve historical data replacements.
+/// Holds no [`CommitHandler`](lance_table::io::commit::CommitHandler), branch/tag
+/// refs, [`TableSession`](crate::TableSession), or [`Table`] handle.
 #[derive(Clone, Debug)]
 pub struct FragmentReadContext {
     storage: Arc<TableStorage>,
-    history: Option<Arc<Table>>,
     metadata: ReadMetadata,
     version: u64,
     uses_stable_row_ids: bool,
@@ -151,7 +150,6 @@ impl FragmentReadContext {
         let manifest_path = storage.base.clone();
         Self {
             storage,
-            history: None,
             metadata: ReadMetadata::Standalone { schema, base_paths },
             version,
             uses_stable_row_ids,
@@ -174,7 +172,6 @@ impl FragmentReadContext {
         let data_storage_format = manifest.data_storage_format.lance_file_format();
         Self {
             storage,
-            history: None,
             metadata: ReadMetadata::Manifest(manifest),
             version,
             uses_stable_row_ids,
@@ -183,22 +180,6 @@ impl FragmentReadContext {
             manifest_path,
             file_reader_options: None,
             read_budget: None,
-        }
-    }
-
-    pub(crate) async fn packed_replacement_schema(
-        &self,
-        fragment: Option<&Fragment>,
-        file: &lance_table::format::DataFile,
-    ) -> Result<Option<Schema>> {
-        match (&self.history, fragment) {
-            (Some(snapshot), Some(fragment)) => {
-                Box::pin(crate::packed_struct::replacement_schema(
-                    snapshot, fragment, file,
-                ))
-                .await
-            }
-            _ => Ok(None),
         }
     }
 
@@ -651,12 +632,11 @@ pub async fn scan_fragments(
 }
 
 impl TableView<'_> {
-    /// Extract a [`FragmentReadContext`] capturing this view's
+    /// Extract a commit-free [`FragmentReadContext`] capturing this view's
     /// metadata and storage bindings for fragment reads and deferred loads.
     pub fn read_context(&self) -> FragmentReadContext {
         FragmentReadContext {
             storage: Arc::new(self.storage()),
-            history: Some(Arc::new(self.to_table())),
             metadata: ReadMetadata::Manifest(self.manifest.clone()),
             version: self.manifest.version,
             uses_stable_row_ids: self.manifest.uses_stable_row_ids(),
@@ -670,7 +650,7 @@ impl TableView<'_> {
 }
 
 impl Table {
-    /// Extract a [`FragmentReadContext`] capturing this table's
+    /// Extract a commit-free [`FragmentReadContext`] capturing this table's
     /// metadata and storage bindings for fragment reads and deferred loads.
     pub fn read_context(&self) -> FragmentReadContext {
         self.view().read_context()

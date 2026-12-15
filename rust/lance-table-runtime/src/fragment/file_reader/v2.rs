@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::types::UInt64Type;
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, GenericListArray, MapArray, OffsetSizeTrait, RecordBatch,
-    StructArray, UInt32Array, cast::AsArray, make_array,
+    Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, StructArray, UInt32Array,
+    cast::AsArray,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::future::BoxFuture;
@@ -22,26 +22,24 @@ use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
 use lance_encoding::decoder::{ColumnInfo, FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
-use lance_file::reader::{
-    ProjectedFileReader, ReadEstimate, ReadEstimates, ReaderProjection, structural_fields_by_column,
-};
+use lance_file::reader::{ProjectedFileReader, ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::ReadBatchParams;
 use lance_io::scheduler::FileScheduler;
-use lance_table::format::DataFile;
 use lance_table::utils::stream::{ReadBatchTask, ReadBatchTaskStream};
-use object_store::path::Path;
 
 use super::GenericFileReader;
 use super::decoded_width::FileWidths;
-use crate::packed_struct;
 use crate::read_budget::DecodedColumnWidths;
 
 /// Request the legacy descriptor layout for the blobs a file stores that way.
 /// Adaptation belongs at the dataset boundary so the released file readers
 /// retain their original behavior.
-fn legacy_blob_read_schema<'a>(schema: &'a Schema, legacy_blobs: &HashSet<i32>) -> Cow<'a, Schema> {
+pub(super) fn legacy_blob_read_schema<'a>(
+    schema: &'a Schema,
+    legacy_blobs: &HashSet<i32>,
+) -> Cow<'a, Schema> {
     fn adapt(field: &mut LanceField, legacy_blobs: &HashSet<i32>) {
         if field.is_blob_v2() && legacy_blobs.contains(&field.id) {
             // Drop the Blob v2 packing marker along with its descriptor children.
@@ -70,115 +68,16 @@ fn legacy_blob_read_schema<'a>(schema: &'a Schema, legacy_blobs: &HashSet<i32>) 
     Cow::Owned(schema)
 }
 
-pub(super) type PackedStructLayouts = HashMap<i32, Vec<LanceField>>;
-
-/// The manifest maps packed parents to columns without describing their children.
-/// Validate their identity and keep layouts that differ from the requested shape.
-pub(super) fn packed_struct_layouts(
-    projection: &Schema,
-    field_id_to_column_idx: &BTreeMap<u32, u32>,
-    stored_schema: Option<&Schema>,
-    num_columns: usize,
-    data_file: &DataFile,
-    replacement_schema: Option<&Schema>,
-    path: &Path,
-) -> Result<PackedStructLayouts> {
-    let mut layouts = HashMap::new();
-    if !matches!(
-        data_file.file_version()?,
-        ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
-    ) {
-        return Ok(layouts);
-    }
-    let mut packed_fields = projection
-        .fields_pre_order()
-        .filter_map(|field| {
-            // Historical files with a packing flag but separate child columns have
-            // no physical mapping for the parent.
-            if field.is_packed_struct() && !field.is_blob() {
-                field_id_to_column_idx
-                    .get(&(field.id as u32))
-                    .map(|&index| (field, index as usize))
-            } else {
-                None
-            }
-        })
-        .peekable();
-    if packed_fields.peek().is_none() {
-        return Ok(layouts);
-    }
-    let stored_fields = stored_schema.map(structural_fields_by_column);
-    for (field, index) in packed_fields {
-        let corrupt = |detail| {
-            Error::corrupt_file(
-                path.clone(),
-                format!(
-                    "packed struct '{}' (field ID {}, physical column {index}): {detail}",
-                    field.name, field.id
-                ),
-            )
-        };
-        let stored = match &stored_fields {
-            Some(fields) if fields.len() != num_columns => {
-                // Historical packing flags can make footer-derived slots
-                // unreliable. Preserve the manifest ID lookup for those files.
-                stored_schema.and_then(|schema| schema.field_by_id(field.id))
-            }
-            fields => fields
-                .as_ref()
-                .and_then(|fields| fields.get(index).copied()),
-        }
-        .ok_or_else(|| corrupt("stored parent is missing".into()))?;
-        let original = replacement_schema.and_then(|schema| schema.field_by_id(field.id));
-        let (children, _) =
-            packed_struct::resolve_children(field, stored, original).map_err(corrupt)?;
-        if children.as_ref() != field.children.as_slice() {
-            layouts.insert(field.id, children.into_owned());
-        }
-    }
-    Ok(layouts)
-}
-
-pub(super) fn read_projection(
-    version: ConcreteFileVersion,
-    schema: &Schema,
-    field_id_to_column_idx: &BTreeMap<u32, u32>,
-    legacy_blobs: &HashSet<i32>,
-    packed_layouts: &PackedStructLayouts,
-) -> Result<ReaderProjection> {
-    fn restore(fields: &mut [LanceField], packed_layouts: &PackedStructLayouts) {
-        for field in fields {
-            if let Some(layout) = packed_layouts.get(&field.id) {
-                field.children.clone_from(layout);
-            } else {
-                restore(&mut field.children, packed_layouts);
-            }
-        }
-    }
-
-    let mut schema = legacy_blob_read_schema(schema, legacy_blobs);
-    if !packed_layouts.is_empty() {
-        restore(&mut schema.to_mut().fields, packed_layouts);
-    }
-    file_versions::reader_projection_from_field_ids(
-        version,
-        schema.as_ref(),
-        field_id_to_column_idx,
-    )
-}
-
-/// Restore dataset fields before batches from different file layouts are combined.
-/// Legacy blob payloads become inline extents in the same file.
-fn normalize_batch(
+/// A legacy payload is an Inline Blob v2 extent in the same data file. Normalize
+/// before batches from different file versions are concatenated or materialized.
+fn normalize_legacy_blob_batch(
     batch: RecordBatch,
     schema: &Schema,
-    decoded_schema: &Schema,
     legacy_blobs: &HashSet<i32>,
 ) -> Result<RecordBatch> {
     fn adapt(
         array: &ArrayRef,
         field: &LanceField,
-        decoded_field: &LanceField,
         legacy_blobs: &HashSet<i32>,
     ) -> Result<ArrayRef> {
         if field.is_blob_v2() {
@@ -214,97 +113,34 @@ fn normalize_batch(
                 Some(arrow_buffer::NullBuffer::from(valid)),
             )?));
         }
-        if field == decoded_field {
-            return Ok(array.clone());
-        }
         match field.data_type() {
-            DataType::Struct(fields) => {
+            DataType::Struct(_) => {
                 let values = array.as_struct();
-                if fields.is_empty() {
-                    return Ok(Arc::new(StructArray::new_empty_fields(
-                        values.len(),
-                        values.nulls().cloned(),
-                    )));
-                }
-                let decoded_by_id: HashMap<_, _> = decoded_field
-                    .children
+                let columns = values
+                    .columns()
                     .iter()
-                    .enumerate()
-                    .map(|(index, field)| (field.id, (index, field)))
-                    .collect();
-                let columns = field
-                    .children
-                    .iter()
-                    .map(|child| {
-                        let &(index, decoded_child) =
-                            decoded_by_id.get(&child.id).ok_or_else(|| {
-                                Error::internal(format!(
-                                    "decoded struct '{}' is missing child field ID {}",
-                                    field.name, child.id
-                                ))
-                            })?;
-                        adapt(values.column(index), child, decoded_child, legacy_blobs)
-                    })
+                    .zip(&field.children)
+                    .map(|(array, field)| adapt(array, field, legacy_blobs))
                     .collect::<Result<Vec<_>>>()?;
+                let fields = field
+                    .children
+                    .iter()
+                    .map(ArrowField::from)
+                    .collect::<Vec<_>>();
                 Ok(Arc::new(StructArray::try_new(
-                    fields,
+                    fields.into(),
                     columns,
                     values.nulls().cloned(),
                 )?))
             }
-            DataType::List(_) => adapt_list::<i32>(array, field, decoded_field, legacy_blobs),
-            DataType::LargeList(_) => adapt_list::<i64>(array, field, decoded_field, legacy_blobs),
-            DataType::FixedSizeList(item, size) if !field.children.is_empty() => {
-                let list = array.as_fixed_size_list();
-                let values = adapt(
-                    list.values(),
-                    &field.children[0],
-                    &decoded_field.children[0],
-                    legacy_blobs,
-                )?;
-                Ok(Arc::new(FixedSizeListArray::try_new_with_length(
-                    item,
-                    size,
-                    values,
-                    list.nulls().cloned(),
-                    list.len(),
-                )?))
-            }
-            DataType::Map(entries, sorted) => {
-                let map = array.as_map();
-                let entries_array = Arc::new(map.entries().clone()) as ArrayRef;
-                let values = adapt(
-                    &entries_array,
-                    &field.children[0],
-                    &decoded_field.children[0],
-                    legacy_blobs,
-                )?;
-                Ok(Arc::new(MapArray::try_new(
-                    entries,
-                    map.offsets().clone(),
-                    values.as_struct().clone(),
-                    map.nulls().cloned(),
-                    sorted,
-                )?))
-            }
-            data_type @ DataType::Timestamp(..) if array.data_type() != &data_type => {
-                // The validated timestamp has the same unit and epoch. Only
-                // its Arrow time zone annotation changes.
-                Ok(make_array(
-                    array
-                        .to_data()
-                        .into_builder()
-                        .data_type(data_type)
-                        .build()?,
-                ))
-            }
+            DataType::List(_) => adapt_list::<i32>(array, field, legacy_blobs),
+            DataType::LargeList(_) => adapt_list::<i64>(array, field, legacy_blobs),
             _ => Ok(array.clone()),
         }
     }
     fn adapt_list<O: OffsetSizeTrait>(
         array: &ArrayRef,
         field: &LanceField,
-        decoded_field: &LanceField,
         legacy_blobs: &HashSet<i32>,
     ) -> Result<ArrayRef> {
         let list = array.as_list::<O>();
@@ -312,20 +148,15 @@ fn normalize_batch(
         Ok(Arc::new(GenericListArray::<O>::try_new(
             Arc::new(ArrowField::from(child)),
             list.offsets().clone(),
-            adapt(
-                list.values(),
-                child,
-                &decoded_field.children[0],
-                legacy_blobs,
-            )?,
+            adapt(list.values(), child, legacy_blobs)?,
             list.nulls().cloned(),
         )?))
     }
     let columns = batch
         .columns()
         .iter()
-        .zip(schema.fields.iter().zip(&decoded_schema.fields))
-        .map(|(array, (field, decoded_field))| adapt(array, field, decoded_field, legacy_blobs))
+        .zip(&schema.fields)
+        .map(|(array, field)| adapt(array, field, legacy_blobs))
         .collect::<Result<Vec<_>>>()?;
     Ok(RecordBatch::try_new(
         Arc::new(ArrowSchema::from(schema)),
@@ -365,12 +196,6 @@ pub(super) fn legacy_blob_fields<'a>(
         .collect()
 }
 
-#[derive(Debug)]
-pub(super) struct FileLayouts {
-    pub(super) legacy_blobs: Arc<HashSet<i32>>,
-    pub(super) packed_structs: PackedStructLayouts,
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct Reader {
     reader: Arc<ProjectedFileReader>,
@@ -382,7 +207,8 @@ pub(super) struct Reader {
     /// id, so the read map cannot reconstruct those column boundaries, and
     /// only storage statistics need them.
     stats_field_slots: Option<Arc<[(i32, i32)]>>,
-    layouts: Arc<FileLayouts>,
+    /// The blob fields this file stores in the legacy layout.
+    legacy_blobs: Arc<HashSet<i32>>,
     default_priority: u32,
     file_scheduler: FileScheduler,
     decoded_widths: Option<Arc<FileWidths>>,
@@ -395,7 +221,7 @@ impl Reader {
         projection: Arc<Schema>,
         mut field_id_to_column_idx: Arc<BTreeMap<u32, u32>>,
         stats_field_slots: Option<Arc<[(i32, i32)]>>,
-        layouts: FileLayouts,
+        legacy_blobs: Arc<HashSet<i32>>,
         default_priority: u32,
         file_scheduler: FileScheduler,
     ) -> Self {
@@ -430,7 +256,7 @@ impl Reader {
             projection,
             field_id_to_column_idx,
             stats_field_slots,
-            layouts: Arc::new(layouts),
+            legacy_blobs,
             default_priority,
             file_scheduler,
             decoded_widths: None,
@@ -450,20 +276,16 @@ impl Reader {
         batch_size: u32,
         output_schema: Arc<Schema>,
     ) -> Result<ReadBatchTaskStream> {
-        let projection = read_projection(
+        let physical_schema = legacy_blob_read_schema(&output_schema, &self.legacy_blobs);
+        let has_legacy_blobs = matches!(&physical_schema, Cow::Owned(_));
+        let projection = file_versions::reader_projection_from_field_ids(
             reader.version(),
-            &output_schema,
+            physical_schema.as_ref(),
             self.field_id_to_column_idx.as_ref(),
-            &self.layouts.legacy_blobs,
-            &self.layouts.packed_structs,
         )?;
-        let decoded_schema = projection.schema.clone();
-        let legacy_blobs = self.layouts.legacy_blobs.clone();
-        let needs_normalization = (!self.layouts.packed_structs.is_empty()
-            || !legacy_blobs.is_empty())
-            && decoded_schema.as_ref() != output_schema.as_ref();
+        let legacy_blobs = self.legacy_blobs.clone();
         let mut observation = self.decoded_widths.as_ref().and_then(|widths| {
-            if needs_normalization || !Arc::ptr_eq(&output_schema, &self.projection) {
+            if has_legacy_blobs || !Arc::ptr_eq(&output_schema, &self.projection) {
                 return None;
             }
             let range = widths.contiguous_range(&params, self.observe_units)?;
@@ -479,7 +301,6 @@ impl Reader {
             .await?
             .map(move |task| {
                 let output_schema = output_schema.clone();
-                let decoded_schema = decoded_schema.clone();
                 let legacy_blobs = legacy_blobs.clone();
                 let measured_batch = observation.as_mut().map(|(widths, next_row)| {
                     let start = *next_row;
@@ -492,8 +313,8 @@ impl Reader {
                         if let Some((widths, range)) = measured_batch {
                             widths.observe(range, &batch).await;
                         }
-                        if needs_normalization {
-                            normalize_batch(batch, &output_schema, &decoded_schema, &legacy_blobs)
+                        if has_legacy_blobs {
+                            normalize_legacy_blob_batch(batch, &output_schema, &legacy_blobs)
                         } else {
                             Ok(batch)
                         }
@@ -685,14 +506,12 @@ impl GenericFileReader for Reader {
         widths: Option<&'a DecodedColumnWidths>,
     ) -> BoxFuture<'a, Result<ReadEstimates>> {
         async move {
-            let projection = read_projection(
+            let physical_schema = legacy_blob_read_schema(&projection, &self.legacy_blobs);
+            let projection = file_versions::reader_projection_from_field_ids(
                 self.reader.version(),
-                &projection,
+                physical_schema.as_ref(),
                 self.field_id_to_column_idx.as_ref(),
-                &self.layouts.legacy_blobs,
-                &self.layouts.packed_structs,
             )?;
-            let physical_schema = &projection.schema;
             let mut widths = widths.map_or_else(BTreeMap::new, |hints| {
                 hints.for_projection(physical_schema.as_ref())
             });
@@ -724,105 +543,8 @@ impl GenericFileReader for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rstest::rstest;
 
     const TOMBSTONE: u32 = -2i32 as u32;
-
-    #[rstest]
-    #[case::missing_child(0, [1, 3], DataType::Int32, "child field ID 2 is missing")]
-    #[case::duplicate_child(0, [2, 2], DataType::Int32, "duplicate stored child field ID 2")]
-    #[case::incompatible_type(0, [1, 2], DataType::Int64, "child field ID 2 has stored type Int64")]
-    #[case::wrong_parent(4, [1, 2], DataType::Int32, "stored parent ID does not match")]
-    fn test_packed_struct_layout_validation(
-        #[case] stored_parent_id: i32,
-        #[case] stored_child_ids: [i32; 2],
-        #[case] stored_type: DataType,
-        #[case] expected_message: &str,
-    ) {
-        let field = ArrowField::new(
-            "s",
-            DataType::Struct(
-                vec![
-                    ArrowField::new("a", DataType::Int32, true),
-                    ArrowField::new("b", stored_type, true),
-                ]
-                .into(),
-            ),
-            true,
-        )
-        .with_metadata(HashMap::from([("packed".to_string(), "true".to_string())]));
-        let mut stored = Schema::try_from(&ArrowSchema::new(vec![field])).unwrap();
-        let mut requested = stored.clone();
-        requested.fields[0].id = 0;
-        requested.fields[0].children.remove(0);
-        requested.fields[0].children[0].id = 2;
-        requested.fields[0].children[0].logical_type =
-            stored.fields[0].children[0].logical_type.clone();
-        stored.fields[0].id = stored_parent_id;
-        for (child, id) in stored.fields[0].children.iter_mut().zip(stored_child_ids) {
-            child.id = id;
-        }
-
-        let path = Path::from("data/packed.lance");
-        let error = packed_struct_layouts(
-            &requested,
-            &BTreeMap::from([(0, 0)]),
-            Some(&stored),
-            1,
-            &DataFile::new(
-                "packed.lance",
-                vec![0],
-                vec![0],
-                ConcreteFileVersion::V2_2,
-                None,
-                None,
-            ),
-            None,
-            &path,
-        )
-        .unwrap_err();
-        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
-        let message = error.to_string();
-        assert!(message.contains(path.as_ref()), "{message}");
-        assert!(
-            message.contains("packed struct 's' (field ID 0, physical column 0)"),
-            "{message}"
-        );
-        assert!(message.contains(expected_message), "{message}");
-    }
-
-    #[test]
-    fn test_normalize_packed_struct_preserves_empty_struct_validity() {
-        let child = Arc::new(ArrowField::new("old", DataType::UInt32, false));
-        let packed = StructArray::from(vec![(
-            child,
-            Arc::new(UInt32Array::from(vec![11, 22])) as ArrayRef,
-        )]);
-        let empty = Arc::new(StructArray::new_empty_fields(
-            2,
-            Some(vec![true, false].into()),
-        )) as ArrayRef;
-        let packed_field = ArrowField::new("s", packed.data_type().clone(), false)
-            .with_metadata(HashMap::from([("packed".into(), "true".into())]));
-        let batch = RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![
-                packed_field,
-                ArrowField::new("empty", empty.data_type().clone(), true),
-            ])),
-            vec![Arc::new(packed), empty.clone()],
-        )
-        .unwrap();
-
-        let decoded = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
-        let mut output = decoded.clone();
-        output.fields[0].children[0].name = "renamed".into();
-        let normalized = normalize_batch(batch, &output, &decoded, &HashSet::new()).unwrap();
-        assert_eq!(normalized["s"].as_struct().column_names(), ["renamed"]);
-        assert!(Arc::ptr_eq(normalized.column(1), &empty));
-        assert_eq!(normalized["empty"].len(), 2);
-        assert!(normalized["empty"].is_valid(0));
-        assert!(normalized["empty"].is_null(1));
-    }
 
     #[test]
     fn repeated_tombstone_slots_do_not_extend_the_previous_field() {

@@ -651,7 +651,6 @@ pub async fn write_fragments(
         params,
         options,
         None,
-        false,
     )
     .await
 }
@@ -667,7 +666,6 @@ pub async fn write_fragments_with_v1_buffer_accounting(
     mut params: WriteParams,
     options: FragmentWriteOptions<'_>,
     v1_buffer_accounting: Option<crate::optimize::budget::V1ChunkedBufferAccounting>,
-    is_rewrite: bool,
 ) -> Result<(Vec<Fragment>, Schema)> {
     let FragmentWriteOptions {
         target_bases_info,
@@ -723,7 +721,6 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         disable_dictionary_split,
         sidecar_rewrite,
         v1_buffer_accounting,
-        is_rewrite,
     ))
     .await?;
     Ok((fragments, schema))
@@ -762,7 +759,6 @@ pub async fn write_fragments_direct(
         disable_dictionary_split,
         sidecar_rewrite,
         None,
-        false,
     )
     .await
 }
@@ -784,7 +780,6 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     disable_dictionary_split: bool,
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     v1_buffer_accounting: Option<crate::optimize::budget::V1ChunkedBufferAccounting>,
-    is_rewrite: bool,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
@@ -878,7 +873,6 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
             async move {
                 let mut options = options;
                 options.sidecar_rewrite = sidecar_rewrite;
-                options.is_rewrite = is_rewrite;
                 open_writer(version, &object_store, &schema, &base_dir, options).await
             }
         },
