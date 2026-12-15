@@ -1029,7 +1029,7 @@ impl MergeInsertJob {
         &self,
         source: SendableRecordBatchStream,
     ) -> Result<(Arc<dyn TableProvider>, SourceProviderMode)> {
-        if self.params.conflict_retries > 0 && self.params.spill_for_retry {
+        if self.stream_source_mode() == SourceProviderMode::RetryReplay {
             // Replay buffers live outside the DataFusion pool. When a caller
             // supplies the budget, spool from the first batch instead of keeping
             // the default in-memory allowance on top of it.
@@ -1227,16 +1227,23 @@ impl MergeInsertJob {
         }
     }
 
+    /// Plans the merge as `execute` runs a streamed source: replayed when
+    /// retries can spill, one-shot otherwise.
     async fn create_plan(self, provider: Arc<dyn TableProvider>) -> Result<Arc<dyn ExecutionPlan>> {
+        let source_mode = self.stream_source_mode();
         Ok(self
-            .create_plan_with_source(
-                provider,
-                SourceProviderMode::Rescannable,
-                None,
-                BuildSideChoice::Auto,
-            )
+            .create_plan_with_source(provider, source_mode, None, BuildSideChoice::Auto)
             .await?
             .plan)
+    }
+
+    /// How [`Self::stream_source_to_provider`] wraps a streamed source.
+    fn stream_source_mode(&self) -> SourceProviderMode {
+        if self.params.conflict_retries > 0 && self.params.spill_for_retry {
+            SourceProviderMode::RetryReplay
+        } else {
+            SourceProviderMode::OneShot
+        }
     }
 
     /// Plans the merge; execute the plan with the returned budget's task context.
@@ -1318,7 +1325,7 @@ impl MergeInsertJob {
 
         let (budget, logical_plan, can_retry_target_build) = match build_side {
             BuildSideChoice::Target => {
-                let budget = MergeBudget::new(&self, None, false);
+                let budget = MergeBudget::fixed_target(&self);
                 let logical_plan = self.merge_logical_plan(&inputs, &budget).await?;
                 let logical_plan = self
                     .prepare_streaming_source(
@@ -1350,12 +1357,19 @@ impl MergeInsertJob {
                     target_bytes,
                     source_bytes,
                     source_budget.build_bytes,
-                    source_mode.supports_retries(),
+                    source_mode.has_stable_snapshot(),
                 );
                 match side {
                     BuildSide::Source => (source_budget, source_plan, can_retry),
                     BuildSide::Target => {
-                        let budget = MergeBudget::new(&self, None, false);
+                        let keep_target = target_bytes.is_some_and(|target| {
+                            source_bytes.is_some() || target <= source_budget.build_bytes
+                        });
+                        let budget = if keep_target {
+                            MergeBudget::fixed_target(&self)
+                        } else {
+                            MergeBudget::new(&self, None, false)
+                        };
                         let logical_plan = self.merge_logical_plan(&inputs, &budget).await?;
                         (budget, logical_plan, can_retry)
                     }
@@ -1553,11 +1567,11 @@ impl MergeInsertJob {
     }
 
     /// Plans and runs one v2 attempt, retrying once with the target as the
-    /// build side when the plan chose a replayable source of unknown size and
-    /// that build exhausted the memory pool. The retry discards the
-    /// first attempt before it produced a transaction; stable snapshots replay
-    /// the same rows and rescannable providers are scanned again from the
-    /// beginning.
+    /// build side when the plan chose a stable source of unknown size and
+    /// that build exhausted the memory pool. The retry discards the first
+    /// attempt before it produced a transaction and replays the same source
+    /// rows. A rescannable provider never takes this retry (see
+    /// [`choose_build_side`]), so it is scanned once per attempt.
     async fn execute_uncommitted_v2(
         self,
         provider: Arc<dyn TableProvider>,
@@ -2372,15 +2386,15 @@ impl MergeInsertJob {
     ///
     /// * `source` - The source data stream that would be used in the merge insert
     ///
-    /// A small stream consumed entirely during source preparation can give
-    /// the optimizer exact statistics. For other streams, the plan uses the
-    /// statistics available from the target.
+    /// As in [`Self::execute`], a stream is staged for replay when conflict
+    /// retries and spilling are enabled. This lets a source build that exhausts
+    /// the pool retry with the target when the planner allows it.
     ///
     /// # Errors
     ///
-    /// See [`Self::analyze_plan_provider`], which this delegates to.
+    /// See [`Self::analyze_plan_provider`] for planning and execution errors.
     pub async fn analyze_plan(&self, source: SendableRecordBatchStream) -> Result<String> {
-        self.analyze_plan_with_provider(one_shot_provider(source)?, SourceProviderMode::OneShot)
+        self.analyze_plan_with_source(AnalysisSource::Stream(source))
             .await
     }
 
@@ -2401,7 +2415,7 @@ impl MergeInsertJob {
     ///
     /// [`MemTable`]: datafusion::datasource::MemTable
     pub async fn analyze_plan_batches(&self, batches: Vec<RecordBatch>) -> Result<String> {
-        self.analyze_plan_provider(self.batches_to_provider(batches)?)
+        self.analyze_plan_with_source(AnalysisSource::Batches(batches))
             .await
     }
 
@@ -2426,8 +2440,7 @@ impl MergeInsertJob {
         &self,
         source: SendableRecordBatchStream,
     ) -> Result<MergeInsertAnalysis> {
-        self.analyze_report(one_shot_provider(source)?, SourceProviderMode::OneShot)
-            .await
+        self.analyze_report(AnalysisSource::Stream(source)).await
     }
 
     /// [`Self::analyze_plan_report`] for materialized input, preserving its statistics.
@@ -2435,11 +2448,7 @@ impl MergeInsertJob {
         &self,
         batches: Vec<RecordBatch>,
     ) -> Result<MergeInsertAnalysis> {
-        self.analyze_report(
-            self.batches_to_provider(batches)?,
-            SourceProviderMode::StableSnapshot,
-        )
-        .await
+        self.analyze_report(AnalysisSource::Batches(batches)).await
     }
 
     /// [`Self::analyze_plan_report`] for a re-scannable provider.
@@ -2453,7 +2462,7 @@ impl MergeInsertJob {
         &self,
         provider: Arc<dyn TableProvider>,
     ) -> Result<MergeInsertAnalysis> {
-        self.analyze_report(provider, SourceProviderMode::Rescannable)
+        self.analyze_report(AnalysisSource::Provider(provider))
             .await
     }
 
@@ -2478,16 +2487,27 @@ impl MergeInsertJob {
             .await
     }
 
-    async fn analyze_report(
+    async fn prepare_analysis_source(
         &self,
-        provider: Arc<dyn TableProvider>,
-        source_mode: SourceProviderMode,
-    ) -> Result<MergeInsertAnalysis> {
+        source: AnalysisSource,
+    ) -> Result<(Arc<dyn TableProvider>, SourceProviderMode)> {
+        let (provider, mode) = match source {
+            AnalysisSource::Stream(stream) => self.stream_source_to_provider(stream).await?,
+            AnalysisSource::Batches(batches) => (
+                self.batches_to_provider(batches)?,
+                SourceProviderMode::StableSnapshot,
+            ),
+            AnalysisSource::Provider(provider) => (provider, SourceProviderMode::Rescannable),
+        };
         let provider = source_in_table_representation(
             provider,
             self.dataset.schema(),
             self.params.write_version(&self.dataset),
         )?;
+        Ok((provider, mode))
+    }
+
+    async fn analyze_report(&self, source: AnalysisSource) -> Result<MergeInsertAnalysis> {
         let operation_id = Uuid::new_v4();
         let scope = Arc::new(analysis::AnalysisScope::new(self.dataset.uri()));
         let mut job = self.clone();
@@ -2505,6 +2525,9 @@ impl MergeInsertJob {
         if job.uses_caller_runtime {
             lance_datafusion::udf::register_functions(&job.spill_session_context);
         }
+        // Create replay in the reporting session so it shares the disk quota
+        // and its spill traffic is attributed to this analysis.
+        let (provider, source_mode) = job.prepare_analysis_source(source).await?;
         let can_plan = job.can_use_create_plan(provider.schema().as_ref()).await?;
         let indexed = !can_plan;
         if indexed {
@@ -2527,12 +2550,22 @@ impl MergeInsertJob {
         let started = std::time::Instant::now();
         let span = tracing::info_span!("merge_insert_analysis", operation_id = %operation_id);
         let (mut execution, mut stats, output, write_mode, mut joins) = if can_plan {
-            if source_mode == SourceProviderMode::OneShot {
+            if matches!(
+                source_mode,
+                SourceProviderMode::OneShot | SourceProviderMode::RetryReplay
+            ) {
                 job.validate_source(provider.schema().as_ref())?;
             }
+            let prepared =
+                (source_mode == SourceProviderMode::RetryReplay).then(PreparedSource::new);
             let mut planned = job
                 .clone_for_retry()
-                .create_plan_with_source(provider.clone(), source_mode, None, BuildSideChoice::Auto)
+                .create_plan_with_source(
+                    provider.clone(),
+                    source_mode,
+                    prepared.as_ref(),
+                    BuildSideChoice::Auto,
+                )
                 .instrument(span.clone())
                 .await?;
             let (mut execution, error) = analyze_plan_report_with_error(
@@ -2557,7 +2590,12 @@ impl MergeInsertJob {
                 }
                 planned = job
                     .clone_for_retry()
-                    .create_plan_with_source(provider, source_mode, None, BuildSideChoice::Target)
+                    .create_plan_with_source(
+                        provider,
+                        source_mode,
+                        prepared.as_ref(),
+                        BuildSideChoice::Target,
+                    )
                     .instrument(span.clone())
                     .await?;
                 execution = analyze_plan_report_with_context(
@@ -2817,43 +2855,49 @@ impl MergeInsertJob {
     /// * Any error from building or executing the plan. This method runs the merge
     ///   to collect metrics, so I/O and source-deduplication failures surface here.
     pub async fn analyze_plan_provider(&self, provider: Arc<dyn TableProvider>) -> Result<String> {
-        self.analyze_plan_with_provider(provider, SourceProviderMode::Rescannable)
+        self.analyze_plan_with_source(AnalysisSource::Provider(provider))
             .await
     }
 
-    async fn analyze_plan_with_provider(
-        &self,
-        provider: Arc<dyn TableProvider>,
-        source_mode: SourceProviderMode,
-    ) -> Result<String> {
-        let provider = source_in_table_representation(
-            provider,
-            self.dataset.schema(),
-            self.params.write_version(&self.dataset),
-        )?;
+    async fn analyze_plan_with_source(&self, source: AnalysisSource) -> Result<String> {
+        let job = self.clone();
+        let (provider, source_mode) = job.prepare_analysis_source(source).await?;
         // Check if we can use create_plan
-        if !self.can_use_create_plan(provider.schema().as_ref()).await? {
+        if !job.can_use_create_plan(provider.schema().as_ref()).await? {
             return Err(Error::not_supported_source("This merge insert configuration does not support plan reporting: either the source schema is not one the plan path accepts, or the join takes the scalar-index execution path.".into()));
         }
 
-        // Clone self since create_plan consumes the job
-        if source_mode == SourceProviderMode::OneShot {
-            self.validate_source(provider.schema().as_ref())?;
+        if matches!(
+            source_mode,
+            SourceProviderMode::OneShot | SourceProviderMode::RetryReplay
+        ) {
+            job.validate_source(provider.schema().as_ref())?;
         }
         // Report the plan that completes the merge: like execution, a source
         // build that exhausts the pool retries once with the target.
-        let planned = self
-            .clone()
-            .create_plan_with_source(provider.clone(), source_mode, None, BuildSideChoice::Auto)
+        let prepared = (source_mode == SourceProviderMode::RetryReplay).then(PreparedSource::new);
+        let planned = job
+            .clone_for_retry()
+            .create_plan_with_source(
+                provider.clone(),
+                source_mode,
+                prepared.as_ref(),
+                BuildSideChoice::Auto,
+            )
             .await?;
         let can_retry = planned.can_retry_target_build;
-        let full_analysis = match self.analyze_and_clean_up(planned).await {
+        let full_analysis = match job.analyze_and_clean_up(planned).await {
             Err(error) if can_retry && is_hash_join_resource_exhausted(&error) => {
-                let planned = self
-                    .clone()
-                    .create_plan_with_source(provider, source_mode, None, BuildSideChoice::Target)
+                let planned = job
+                    .clone_for_retry()
+                    .create_plan_with_source(
+                        provider,
+                        source_mode,
+                        prepared.as_ref(),
+                        BuildSideChoice::Target,
+                    )
                     .await?;
-                self.analyze_and_clean_up(planned).await
+                job.analyze_and_clean_up(planned).await
             }
             result => result,
         }?;
@@ -3037,12 +3081,16 @@ struct PlannedMerge {
 /// `LANCE_MEM_POOL_SIZE` and one temporary-directory quota. An oversized
 /// hash-join build fails with `ResourcesExhausted` instead of growing.
 ///
-/// When the source is the build side, join reordering and join repartitioning
-/// are disabled: DataFusion must not move a target with fewer (but wider) rows
-/// back onto the build side, and the source is collected once into one hash
-/// table that every probe partition shares. Round-robin repartitioning stays
-/// on, so the target probe runs on several partitions; `RepartitionExec`
-/// charges the batches it buffers to the pool.
+/// In the plan path, DataFusion may reorder a target build only when Lance
+/// cannot compare both sizes and cannot place the target within half the pool.
+/// Otherwise an underestimated source could displace a target that fits.
+/// A retry always keeps the target because the source already exhausted the pool.
+///
+/// Join and round-robin repartitioning are disabled on either side, so the
+/// plan has no `RepartitionExec`: the build side is collected once into one
+/// hash table and the probe runs on the scan's own partitions. Under the
+/// bounded pool a `RepartitionExec` spills, and until DataFusion 56 spilling
+/// from two inputs can deadlock it (apache/datafusion#24883).
 ///
 /// The target scan is not pool-tracked, so it gets a quarter of the pool for
 /// its I/O buffer and a quarter for decoded batches, one per decode task;
@@ -3062,6 +3110,22 @@ struct MergeBudget {
 impl MergeBudget {
     /// A `target_partitions` of `None` keeps the job's default.
     fn new(job: &MergeInsertJob, target_partitions: Option<usize>, build_source: bool) -> Self {
+        Self::with_build_side(job, target_partitions, build_source, build_source)
+    }
+
+    /// Keep the target on the build side even if DataFusion underestimates the source.
+    fn fixed_target(job: &MergeInsertJob) -> Self {
+        Self::with_build_side(job, None, false, true)
+    }
+
+    /// `keep_build_side` disables join reordering, so DataFusion keeps the
+    /// planned build side whatever its statistics suggest.
+    fn with_build_side(
+        job: &MergeInsertJob,
+        target_partitions: Option<usize>,
+        build_source: bool,
+        keep_build_side: bool,
+    ) -> Self {
         let mut config = job
             .spill_session_context
             .copied_config()
@@ -3085,10 +3149,11 @@ impl MergeBudget {
             .read_budget()
             .is_none()
             .then_some(scan_bytes);
-        if build_source {
-            let optimizer = &mut config.options_mut().optimizer;
+        let optimizer = &mut config.options_mut().optimizer;
+        optimizer.repartition_joins = false;
+        optimizer.enable_round_robin_repartition = false;
+        if keep_build_side {
             optimizer.join_reordering = false;
-            optimizer.repartition_joins = false;
         }
         // Derive from the job's session rather than its config and runtime
         // alone, so the functions registered on it, such as Lance's UDFs,
@@ -3124,27 +3189,29 @@ fn scan_io_bytes(pool_bytes: u64, configured_io_bytes: u64) -> u64 {
 ///
 /// With a known target, two known sides build the smaller one. Against an
 /// unknown source, the target builds if it fits `build_bytes`. Otherwise a
-/// replayable source builds and falls back to the target if its build exhausts
-/// the pool; a one-shot source cannot be replayed, so the target builds.
+/// stable source builds and falls back to the target if its build exhausts
+/// the pool. Any other source builds the target: a one-shot source cannot be
+/// read again, and a rescannable provider may return different rows to the
+/// fallback's second scan, so running out of memory could change the merge.
 ///
 /// Without a known target the size of the target build cannot be bounded: a
-/// known source that fits `build_bytes` builds, final; otherwise a replayable
-/// source builds first and may fall back to the target, and a one-shot source
-/// cannot be replayed and builds the target.
+/// known source that fits `build_bytes` builds, final; otherwise a stable
+/// source builds first and may fall back to the target, and any other source
+/// builds the target.
 fn choose_build_side(
     target_bytes: Option<u64>,
     source_bytes: Option<u64>,
     build_bytes: u64,
-    source_replayable: bool,
+    source_stable: bool,
 ) -> (BuildSide, bool) {
     match (target_bytes, source_bytes) {
         (Some(target), Some(source)) if source <= target => (BuildSide::Source, false),
         (Some(_), Some(_)) => (BuildSide::Target, false),
         (Some(target), None) if target <= build_bytes => (BuildSide::Target, false),
-        (Some(_), None) if source_replayable => (BuildSide::Source, true),
+        (Some(_), None) if source_stable => (BuildSide::Source, true),
         (Some(_), None) => (BuildSide::Target, false),
         (None, Some(source)) if source <= build_bytes => (BuildSide::Source, false),
-        (None, _) if source_replayable => (BuildSide::Source, true),
+        (None, _) if source_stable => (BuildSide::Source, true),
         (None, _) => (BuildSide::Target, false),
     }
 }
@@ -3315,6 +3382,12 @@ pub(super) fn fragment_update_session_context(
         .copied_config()
         .with_target_partitions(target_partitions);
     SessionContext::new_with_config_rt(config, spill_session_context.runtime_env())
+}
+
+enum AnalysisSource {
+    Stream(SendableRecordBatchStream),
+    Batches(Vec<RecordBatch>),
+    Provider(Arc<dyn TableProvider>),
 }
 
 /// How repeated scans of a merge source relate to one another.

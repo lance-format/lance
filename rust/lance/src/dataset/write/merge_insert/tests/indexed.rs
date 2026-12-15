@@ -3207,6 +3207,100 @@ async fn test_plan_merge_provider_scans_must_share_a_snapshot(
     assert_eq!(batch["value"].as_primitive::<UInt32Type>().value(0), 200);
 }
 
+/// Running out of memory must not change which source rows a merge sees. A
+/// rescannable provider may return different rows to a second scan, so it never
+/// builds the hash join with the in-attempt fallback to a target build, which
+/// would scan it again. Here the target's size is unknown (a string key) and the
+/// source is far larger than the pool, so a source build would exhaust it; a
+/// second scan of this provider is empty, which would delete every target row.
+#[tokio::test]
+async fn test_rescannable_source_is_scanned_once_under_a_small_pool() {
+    const MIB: usize = 1024 * 1024;
+    const POOL_BYTES: u64 = 16 * MIB as u64;
+    const SOURCE_ROWS: usize = 64;
+    let test_dir = TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("payload", DataType::Binary, false),
+    ]));
+    let target = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["k0", "k1", "k2", "k3"])),
+            Arc::new(arrow_array::BinaryArray::from(vec![b"t".as_slice(); 4])),
+        ],
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(target)], schema.clone()),
+        test_dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    // k0 and k1 match; the other 62 keys are new. 1 MiB per row puts the
+    // source at four times the pool.
+    let keys = (0..SOURCE_ROWS)
+        .map(|row| {
+            if row < 2 {
+                format!("k{row}")
+            } else {
+                format!("new-{row}")
+            }
+        })
+        .collect::<Vec<_>>();
+    let payload = vec![7u8; MIB];
+    let source = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(keys)),
+            Arc::new(arrow_array::BinaryArray::from(vec![
+                payload.as_slice();
+                SOURCE_ROWS
+            ])),
+        ],
+    )
+    .unwrap();
+    let scan_count = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn TableProvider> = Arc::new(ChangingScanProvider {
+        first_batch: source,
+        scan_count: scan_count.clone(),
+    });
+
+    let mut job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .conflict_retries(0)
+        .try_build()
+        .unwrap();
+    job.spill_execution_options.mem_pool_size = Some(POOL_BYTES);
+    job.spill_session_context = new_session_context(&job.spill_execution_options);
+    let (dataset, stats) = job.execute_provider(provider).await.unwrap();
+
+    assert_eq!(scan_count.load(Ordering::SeqCst), 1);
+    assert_eq!(stats.num_updated_rows, 2);
+    assert_eq!(stats.num_inserted_rows, (SOURCE_ROWS - 2) as u64);
+    assert_eq!(stats.num_deleted_rows, 2);
+    let batch = dataset
+        .scan()
+        .project(&["key"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut keys = batch["key"]
+        .as_string::<i32>()
+        .iter()
+        .map(|key| key.unwrap().to_string())
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys.len(), SOURCE_ROWS);
+    assert!(keys.contains(&"k0".to_string()) && keys.contains(&"k1".to_string()));
+    assert!(!keys.contains(&"k2".to_string()) && !keys.contains(&"k3".to_string()));
+}
+
 #[rstest::rstest]
 #[case::single_key(vec!["key".to_string()], Some(1))]
 #[case::null_key(vec!["key".to_string()], None)]

@@ -62,9 +62,9 @@ fn test_choose_build_side() {
         choose_build_side(Some(10), Some(500), budget, true),
         (Target, false)
     );
-    // Only the target known: it builds when it fits. Otherwise a replayable
-    // source builds and may fall back to the target; a one-shot source cannot,
-    // so the target builds.
+    // Only the target known: it builds when it fits. Otherwise a stable source
+    // builds and may fall back to the target; any other source cannot be read
+    // again with the same rows, so the target builds.
     assert_eq!(
         choose_build_side(Some(100), None, budget, true),
         (Target, false)
@@ -86,13 +86,13 @@ fn test_choose_build_side() {
         choose_build_side(None, Some(100), budget, false),
         (Source, false)
     );
-    // ... a replayable source that does not fit, or is unknown, builds and may fall back.
+    // ... a stable source that does not fit, or is unknown, builds and may fall back.
     assert_eq!(
         choose_build_side(None, Some(101), budget, true),
         (Source, true)
     );
     assert_eq!(choose_build_side(None, None, budget, true), (Source, true));
-    // ... and a one-shot source cannot be replayed for that fallback.
+    // ... and any other source cannot be replayed for that fallback.
     assert_eq!(
         choose_build_side(None, None, budget, false),
         (Target, false)
@@ -202,7 +202,7 @@ async fn test_merge_budget_shares_the_job_pool() {
     let config = budget.session_ctx.state().config().clone();
     assert!(!config.options().optimizer.join_reordering);
     assert!(!config.options().optimizer.repartition_joins);
-    assert!(config.options().optimizer.enable_round_robin_repartition);
+    assert!(!config.options().optimizer.enable_round_robin_repartition);
     assert_eq!(config.batch_size(), SessionConfig::default().batch_size());
 
     // One pool and one disk manager for the whole merge.
@@ -225,17 +225,18 @@ async fn test_merge_budget_shares_the_job_pool() {
             .target_partitions(),
         1
     );
+    // Only an unconstrained target build lets DataFusion swap the inputs.
     let target_build = MergeBudget::new(&job, None, false);
     assert!(!target_build.build_source);
-    assert!(
-        target_build
-            .session_ctx
-            .state()
-            .config()
-            .options()
-            .optimizer
-            .join_reordering
-    );
+    let target_config = target_build.session_ctx.state().config().clone();
+    let optimizer = &target_config.options().optimizer;
+    assert!(optimizer.join_reordering);
+    assert!(!optimizer.repartition_joins);
+    assert!(!optimizer.enable_round_robin_repartition);
+    let fixed = MergeBudget::fixed_target(&job);
+    assert!(!fixed.build_source);
+    let fixed_config = fixed.session_ctx.state().config().clone();
+    assert!(!fixed_config.options().optimizer.join_reordering);
 
     let narrow = lance_datagen::gen_batch()
         .col("key", array::step::<UInt32Type>())
@@ -340,18 +341,15 @@ async fn test_variable_width_target_builds_on_replayable_source() {
         .unwrap();
     assert!(!builds_on_target(planned.plan.as_ref()));
     assert!(planned.can_retry_target_build);
-    // The target has fewer rows than a batch, so DataFusion splits the join's
-    // output rather than its probe input.
     assert_plan_node_equals(
         planned.plan,
         "MergeInsert: on=[key], when_matched=UpdateAll, when_not_matched=DoNothing, when_not_matched_by_source=Keep
-  CoalescePartitionsExec
-    ProjectionExec: expr=[key@0 as key, value@1 as value, __merge_source_sentinel@2 as __merge_source_sentinel, other@4 as other, _rowid@5 as _rowid, _rowaddr@6 as _rowaddr, CASE WHEN _rowaddr@6 IS NOT NULL THEN 1 ELSE 0 END as __action]
-      RepartitionExec: partitioning=RoundRobinBatch(...), input_partitions=1
-        HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(key@0, key@0)]
-          ProjectionExec: expr=[key@0 as key, value@1 as value, true as __merge_source_sentinel]
-            StreamingTableExec: partition_sizes=1, projection=[key, value]
-          LanceRead: uri=data, projection=[key, other], num_fragments=2, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--",
+  ProjectionExec: expr=[key@0 as key, value@1 as value, __merge_source_sentinel@2 as __merge_source_sentinel, other@3 as other, _rowid@4 as _rowid, _rowaddr@5 as _rowaddr, CASE WHEN _rowaddr@5 IS NOT NULL THEN 1 ELSE 0 END as __action]
+    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(key@0, key@0)], projection=[key@0, value@1, __merge_source_sentinel@2, other@4, _rowid@5, _rowaddr@6]
+      ProjectionExec: expr=[key@0 as key, value@1 as value, true as __merge_source_sentinel]
+        StreamingTableExec: partition_sizes=1, projection=[key, value]
+      CooperativeExec
+        LanceRead: uri=data, projection=[key, other], num_fragments=2, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--",
     )
     .await
     .unwrap();
@@ -367,6 +365,47 @@ async fn test_variable_width_target_builds_on_replayable_source() {
         .unwrap();
     assert!(builds_on_target(planned.plan.as_ref()));
     assert!(!planned.can_retry_target_build);
+}
+
+/// A string key leaves the target size unknown and this small target skips
+/// the source probe. Only a replayable stream can build first in this case.
+#[rstest::rstest]
+#[case::replay(true, JoinType::Left)]
+#[case::one_shot(false, JoinType::Right)]
+#[tokio::test]
+async fn test_stream_analysis_uses_execution_replay(
+    #[case] replay: bool,
+    #[case] expected: JoinType,
+) {
+    let ds = lance_datagen::gen_batch()
+        .col("key", array::cycle_utf8_literals(&["a", "b"]))
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(1))
+        .await
+        .unwrap();
+    // A caller runtime forces replay to disk, making it visible in the report.
+    let runtime = new_session_context(&merge_insert_execution_options()).runtime_env();
+    let job = MergeInsertBuilder::try_new(Arc::new(ds), vec!["key".into()])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .spill_for_retry(replay)
+        .with_runtime_env(runtime)
+        .try_build()
+        .unwrap();
+    let batch = record_batch!(("key", Utf8, ["a", "c"])).unwrap();
+    let source = || {
+        reader_to_stream(Box::new(RecordBatchIterator::new(
+            [Ok(batch.clone())],
+            batch.schema(),
+        )))
+    };
+    let text = job.analyze_plan(source()).await.unwrap();
+    assert!(text.contains(&format!("join_type={expected:?},")), "{text}");
+    let report = job.analyze_plan_report(source()).await.unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
+    assert_eq!(report.joins[0].join_type, expected);
+    assert_eq!(report.replay_spills.bytes_written > 0, replay);
+    assert_eq!(report.stats.unwrap().num_inserted_rows, 1);
 }
 
 /// A one-shot source that the probe reads to its end has an exact size, so it
@@ -407,15 +446,17 @@ async fn test_measured_one_shot_source_builds_on_unknown_size_target() {
     assert!(!rendered.contains("StreamingTableExec"), "{rendered}");
 }
 
-/// With the source as the build side, the target probe is split round-robin
-/// across partitions that share one source hash table. Under a pool no larger
-/// than the target, the batches those partitions buffer are charged to the
-/// same pool as the build, and the merge still completes.
+/// Neither orientation plans a `RepartitionExec`: the build side is collected
+/// once and the probe runs on the target scan's own partitions. Under the
+/// bounded pool a `RepartitionExec` would spill, which can deadlock DataFusion
+/// 55 (apache/datafusion#24883). A source build still completes under a pool
+/// no larger than the target; a target build needs room for the target.
+#[rstest::rstest]
 #[tokio::test]
-async fn test_partitioned_probe_shares_a_tight_pool() {
+async fn test_merge_plans_have_no_repartition(#[values(false, true)] build_target: bool) {
     const PARTITIONS: usize = 4;
-    // DataFusion splits the probe input only when the target may hold more
-    // rows than a batch (8192), so: 16384 rows of 1 KiB, 16 MiB in all.
+    // Round-robin repartitioning would split the probe input here: the target
+    // may hold more rows than a batch (8192). 16384 rows of 1 KiB, 16 MiB in all.
     let ds = lance_datagen::gen_batch()
         .col("key", array::step::<UInt32Type>())
         .col("value", array::step::<UInt32Type>())
@@ -436,38 +477,32 @@ async fn test_partitioned_probe_shares_a_tight_pool() {
         Arc::new(MemTable::try_new(source.schema(), vec![vec![source]]).unwrap());
 
     let mut job = update_job(Arc::new(ds));
-    job.spill_execution_options.mem_pool_size = Some(16 * MIB);
+    job.spill_execution_options.mem_pool_size = Some(if build_target { 64 } else { 16 } * MIB);
     job.spill_execution_options.target_partition = Some(PARTITIONS);
     job.spill_session_context = new_session_context(&job.spill_execution_options);
 
+    let build_side = if build_target {
+        BuildSideChoice::Target
+    } else {
+        BuildSideChoice::Auto
+    };
     let planned = job
         .clone_for_retry()
         .create_plan_with_source(
             provider.clone(),
             SourceProviderMode::StableSnapshot,
             None,
-            BuildSideChoice::Auto,
+            build_side,
         )
         .await
         .unwrap();
-    assert!(planned.budget.build_source);
-    assert!(!planned.can_retry_target_build);
+    assert_eq!(planned.budget.build_source, !build_target);
+    assert_eq!(builds_on_target(planned.plan.as_ref()), build_target);
     let rendered = datafusion::physical_plan::displayable(planned.plan.as_ref())
         .indent(true)
         .to_string();
-    assert!(
-        rendered.contains(&format!("RoundRobinBatch({PARTITIONS})")),
-        "{rendered}"
-    );
+    assert!(!rendered.contains("RepartitionExec"), "{rendered}");
     assert!(rendered.contains("mode=CollectLeft"), "{rendered}");
-    let probe = find_hash_join(planned.plan.as_ref())
-        .unwrap()
-        .right()
-        .clone();
-    let probe = datafusion::physical_plan::displayable(probe.as_ref())
-        .indent(true)
-        .to_string();
-    assert!(probe.contains("RoundRobinBatch"), "{rendered}");
 
     let stats = MergeInsertJob::execute_planned(planned)
         .await
@@ -546,9 +581,9 @@ async fn test_source_build_exhaustion_retries_with_target() {
             )
             .unwrap()
         })
-        .collect();
+        .collect::<Vec<_>>();
     let provider: Arc<dyn TableProvider> =
-        Arc::new(MemTable::try_new(source_schema, vec![batches]).unwrap());
+        Arc::new(MemTable::try_new(source_schema, vec![batches.clone()]).unwrap());
 
     let ds = Arc::new(ds);
     let mut job = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
@@ -578,13 +613,10 @@ async fn test_source_build_exhaustion_retries_with_target() {
 
     // Both kinds of analysis follow the same fallback and report the target
     // build.
-    let analysis = job.analyze_plan_provider(provider.clone()).await.unwrap();
+    let analysis = job.analyze_plan_batches(batches.clone()).await.unwrap();
     assert!(analysis.contains("build_input_rows=4,"), "{analysis}");
     assert!(analysis.contains("num_updated_rows=2,"), "{analysis}");
-    let report = job
-        .analyze_plan_report_provider(provider.clone())
-        .await
-        .unwrap();
+    let report = job.analyze_plan_report_batches(batches).await.unwrap();
     assert_eq!(
         report.execution.outcome,
         ExecutionOutcome::Complete,
@@ -610,6 +642,250 @@ async fn test_source_build_exhaustion_retries_with_target() {
         .stats;
     assert_eq!(stats.num_updated_rows, 2);
     assert_eq!(stats.num_inserted_rows, 0);
+}
+
+/// Passes its input through but reports a single row and byte, inexact: a
+/// source whose estimate is far below its real size.
+#[derive(Debug)]
+struct UnderestimatedExec {
+    input: Arc<dyn ExecutionPlan>,
+}
+
+impl datafusion::physical_plan::DisplayAs for UnderestimatedExec {
+    fn fmt_as(
+        &self,
+        _t: datafusion::physical_plan::DisplayFormatType,
+        f: &mut std::fmt::Formatter,
+    ) -> std::fmt::Result {
+        write!(f, "UnderestimatedExec")
+    }
+}
+
+impl ExecutionPlan for UnderestimatedExec {
+    fn name(&self) -> &str {
+        "UnderestimatedExec"
+    }
+
+    fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> datafusion::common::Result<TreeNodeRecursion>,
+    ) -> datafusion::common::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self {
+            input: children[0].clone(),
+        }))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::common::Result<SendableRecordBatchStream> {
+        self.input.execute(partition, context)
+    }
+
+    fn partition_statistics(
+        &self,
+        _partition: Option<usize>,
+    ) -> datafusion::common::Result<Arc<datafusion::common::Statistics>> {
+        let mut statistics = datafusion::common::Statistics::new_unknown(&self.schema());
+        statistics.num_rows = datafusion::common::stats::Precision::Inexact(1);
+        statistics.total_byte_size = datafusion::common::stats::Precision::Inexact(1);
+        Ok(Arc::new(statistics))
+    }
+}
+
+/// A source provider whose scans report [`UnderestimatedExec`] statistics.
+#[derive(Debug)]
+struct UnderestimatedProvider {
+    inner: Arc<dyn TableProvider>,
+}
+
+#[lance_derive::async_trait]
+impl TableProvider for UnderestimatedProvider {
+    fn schema(&self) -> Arc<Schema> {
+        self.inner.schema()
+    }
+
+    fn table_type(&self) -> datafusion::logical_expr::TableType {
+        self.inner.table_type()
+    }
+
+    async fn scan(
+        &self,
+        session: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let input = self.inner.scan(session, projection, filters, limit).await?;
+        Ok(Arc::new(UnderestimatedExec { input }))
+    }
+}
+
+/// An inexact source estimate must not displace a target within budget.
+/// Above the threshold the optimizer can still choose the smaller source.
+#[rstest::rstest]
+#[case::within_budget(true)]
+#[case::over_budget(false)]
+#[tokio::test]
+async fn test_target_build_with_underestimated_source(#[case] within_budget: bool) {
+    let rows = 20_000;
+    let ds = lance_datagen::gen_batch()
+        .col("key", array::step::<UInt32Type>())
+        .col("value", array::step::<UInt32Type>())
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(rows / 2))
+        .await
+        .unwrap();
+    let mut job = update_job(Arc::new(ds));
+    let threshold = key_only_target_estimate(rows as u64);
+    job.spill_execution_options.mem_pool_size = Some(if within_budget {
+        2 * threshold
+    } else {
+        2 * threshold - 2
+    });
+    job.spill_session_context = new_session_context(&job.spill_execution_options);
+    let source = record_batch!(("key", UInt32, [1, 2]), ("value", UInt32, [7, 8])).unwrap();
+    let provider = Arc::new(UnderestimatedProvider {
+        inner: Arc::new(MemTable::try_new(source.schema(), vec![vec![source]]).unwrap()),
+    });
+    let planned = job
+        .create_plan_with_source(
+            provider,
+            SourceProviderMode::Rescannable,
+            None,
+            BuildSideChoice::Auto,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        builds_on_target(planned.plan.as_ref()),
+        within_budget,
+        "{}",
+        render(planned.plan.as_ref())
+    );
+    assert!(!planned.can_retry_target_build);
+}
+
+/// The fallback after a source build exhausted the pool builds the target,
+/// even when the source's statistics claim it is far smaller than the target.
+/// DataFusion must not swap the join back onto the source, which would exhaust
+/// the pool again with no fallback left.
+#[tokio::test]
+async fn test_target_build_fallback_ignores_underestimated_source() {
+    let ds = lance_datagen::gen_batch()
+        .col("key", array::rand_pseudo_uuid_hex())
+        .col(
+            "payload",
+            array::rand_varbin(ByteCount::from(8), ByteCount::from(8)),
+        )
+        .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+        .await
+        .unwrap();
+    let schema = Arc::new(Schema::from(ds.schema()));
+    let keys = ds
+        .scan()
+        .project(&["key"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap()["key"]
+        .clone();
+    // The target's four keys, then 60 new ones, at 1 MiB per row against a
+    // 16 MiB pool. One row per batch lets the source build fill the pool.
+    let rows = 64;
+    let mut key_values = keys
+        .as_string::<i32>()
+        .iter()
+        .map(|key| key.unwrap().to_string())
+        .collect::<Vec<_>>();
+    key_values.extend((key_values.len()..rows).map(|row| format!("new-{row}")));
+    let payload = vec![7u8; MIB as usize];
+    let batches = key_values
+        .iter()
+        .map(|key| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec![key.as_str()])),
+                    Arc::new(arrow_array::BinaryArray::from(vec![payload.as_slice()])),
+                ],
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let provider: Arc<dyn TableProvider> = Arc::new(UnderestimatedProvider {
+        inner: Arc::new(MemTable::try_new(schema, vec![batches]).unwrap()),
+    });
+
+    let ds = Arc::new(ds);
+    let mut job = MergeInsertBuilder::try_new(ds, vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .try_build()
+        .unwrap();
+    job.spill_execution_options.mem_pool_size = Some(16 * MIB);
+    job.spill_session_context = new_session_context(&job.spill_execution_options);
+
+    // The source's size is unknown to the build-side choice, so it builds
+    // first and runs out of memory.
+    let planned = job
+        .clone_for_retry()
+        .create_plan_with_source(
+            provider.clone(),
+            SourceProviderMode::StableSnapshot,
+            None,
+            BuildSideChoice::Auto,
+        )
+        .await
+        .unwrap();
+    assert!(planned.budget.build_source);
+    assert!(planned.can_retry_target_build);
+    let error = MergeInsertJob::execute_planned(planned).await.unwrap_err();
+    assert!(is_hash_join_resource_exhausted(&error), "{error}");
+
+    // The fallback keeps the target on the build side.
+    let fallback = job
+        .clone_for_retry()
+        .create_plan_with_source(
+            provider.clone(),
+            SourceProviderMode::StableSnapshot,
+            None,
+            BuildSideChoice::Target,
+        )
+        .await
+        .unwrap();
+    assert!(
+        builds_on_target(fallback.plan.as_ref()),
+        "{}",
+        datafusion::physical_plan::displayable(fallback.plan.as_ref()).indent(true)
+    );
+
+    let stats = job
+        .execute_uncommitted_v2(provider, SourceProviderMode::StableSnapshot, None)
+        .await
+        .unwrap()
+        .stats;
+    assert_eq!(stats.num_updated_rows, 4);
+    assert_eq!(stats.num_inserted_rows, (rows - 4) as u64);
 }
 
 /// A delete of unmatched target rows deletes the same rows whichever side of
