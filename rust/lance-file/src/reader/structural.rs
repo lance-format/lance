@@ -705,7 +705,7 @@ impl ReadProjection for StructuralReadProjection {
         validate_indexed_opaque_fields(projection, metadata_index)
     }
 
-    fn indexed_column_decoder(&self) -> Option<DecodeColumn> {
+    fn structural_column_decoder(&self) -> Option<DecodeColumn> {
         Some(self.decode_column)
     }
 

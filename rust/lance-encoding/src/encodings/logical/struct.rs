@@ -23,7 +23,7 @@ use crate::{
     repdef::{CompositeRepDefUnraveler, RepDefBuilder},
 };
 use arrow_array::{Array, ArrayRef, StructArray, cast::AsArray};
-use arrow_schema::{DataType, Fields};
+use arrow_schema::{DataType, Fields, SchemaRef};
 use futures::{
     FutureExt, StreamExt, TryStreamExt,
     future::BoxFuture,
@@ -385,6 +385,7 @@ pub struct StructuralStructDecoder {
     children: Vec<Box<dyn StructuralFieldDecoder>>,
     data_type: DataType,
     child_fields: Fields,
+    pub(crate) view_schema: Option<SchemaRef>,
     // The root decoder is slightly different because it cannot have nulls
     is_root: bool,
     // Includes inherited Struct nulls, which do not change the child schema.
@@ -400,16 +401,53 @@ impl StructuralStructDecoder {
         is_root: bool,
         nullable: bool,
     ) -> Result<Self> {
+        Self::new_with_output(fields, None, should_validate, is_root, nullable)
+    }
+
+    pub(crate) fn new_with_output(
+        fields: Fields,
+        view_schema: Option<SchemaRef>,
+        should_validate: bool,
+        is_root: bool,
+        nullable: bool,
+    ) -> Result<Self> {
         let nullable = !is_root && nullable;
+        let output = view_schema
+            .as_ref()
+            .map_or_else(|| fields.clone(), |schema| schema.fields.clone());
+        if fields.len() != output.len() {
+            return Err(Error::internal(format!(
+                "Expected {} output fields, got {}",
+                fields.len(),
+                output.len()
+            )));
+        }
         let children = fields
             .iter()
-            .map(|field| Self::field_to_decoder(field, should_validate, nullable))
+            .zip(output.iter())
+            .map(|(field, projected)| {
+                if is_root
+                    && matches!(
+                        projected.data_type(),
+                        DataType::BinaryView | DataType::Utf8View
+                    )
+                    && field.data_type() != projected.data_type()
+                {
+                    return Ok(Box::new(
+                        StructuralPrimitiveFieldDecoder::new(field, should_validate)
+                            .with_byte_views(),
+                    ) as Box<dyn StructuralFieldDecoder>);
+                }
+                Self::field_to_decoder(field, should_validate, nullable)
+            })
             .collect::<Result<Vec<_>>>()?;
-        let data_type = DataType::Struct(fields.clone());
         Ok(Self {
-            data_type,
+            // Width estimates and scheduling use the physical type, while
+            // the final StructArray must advertise the projected children.
+            data_type: DataType::Struct(fields),
             children,
-            child_fields: fields,
+            child_fields: output,
+            view_schema,
             is_root,
             nullable,
             column_contexts: None,
