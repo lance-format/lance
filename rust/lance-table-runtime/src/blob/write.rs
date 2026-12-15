@@ -50,6 +50,12 @@ use crate::blob::thresholds::{
 // Some Reader implementations buffer a whole requested range.
 const BLOB_SOURCE_MAX_REQUEST_SIZE: usize = 8 * 1024 * 1024;
 
+#[derive(Debug, Default)]
+struct BlobPayloadInventoryState {
+    payloads: Mutex<Vec<(ObjectStore, Path)>>,
+    cleanup_on_write_error: bool,
+}
+
 /// The `_blobs/<uuid>.blob` payload objects a write created.
 ///
 /// Nothing else records them: they are not part of any fragment's file list,
@@ -58,22 +64,24 @@ const BLOB_SOURCE_MAX_REQUEST_SIZE: usize = 8 * 1024 * 1024;
 /// A caller that discards the write's result uses this inventory to delete
 /// exactly what the write created. Clones share the same inventory.
 #[derive(Debug, Clone, Default)]
-pub struct BlobPayloadInventory {
-    payloads: Arc<Mutex<Vec<(ObjectStore, Path)>>>,
-    cleanup_on_write_error: bool,
-}
+pub struct BlobPayloadInventory(Arc<BlobPayloadInventoryState>);
 
 impl BlobPayloadInventory {
     /// Use when the caller deletes the inventory after a failed write.
     pub(crate) fn for_write_failure_cleanup() -> Self {
-        Self {
+        Self(Arc::new(BlobPayloadInventoryState {
+            payloads: Mutex::new(Vec::new()),
             cleanup_on_write_error: true,
-            ..Self::default()
-        }
+        }))
+    }
+
+    fn cleanup_on_write_error(&self) -> bool {
+        self.0.cleanup_on_write_error
     }
 
     fn record(&self, object_store: &ObjectStore, path: &Path) {
-        self.payloads
+        self.0
+            .payloads
             .lock()
             .unwrap()
             .push((object_store.clone(), path.clone()));
@@ -83,8 +91,8 @@ impl BlobPayloadInventory {
     ///
     /// Deletion failures are logged so the caller can preserve the original error.
     pub async fn delete_all(&self) {
-        let payloads = std::mem::take(&mut *self.payloads.lock().unwrap());
-        let parallelism = if self.cleanup_on_write_error {
+        let payloads = std::mem::take(&mut *self.0.payloads.lock().unwrap());
+        let parallelism = if self.cleanup_on_write_error() {
             payloads
                 .iter()
                 .map(|(store, _)| store.io_parallelism())
@@ -93,8 +101,9 @@ impl BlobPayloadInventory {
         } else {
             1
         };
-        futures::stream::iter(payloads)
-            .for_each_concurrent(parallelism, |(object_store, path)| async move {
+        Box::pin(futures::stream::iter(payloads).for_each_concurrent(
+            parallelism,
+            |(object_store, path)| async move {
                 match object_store.delete(&path).await {
                     // A writer that failed to open may have left nothing behind.
                     Ok(()) | Err(Error::NotFound { .. }) => {}
@@ -102,8 +111,9 @@ impl BlobPayloadInventory {
                         log::warn!("Failed to clean up orphaned blob payload '{}': {}", path, e);
                     }
                 }
-            })
-            .await;
+            },
+        ))
+        .await;
     }
 }
 
@@ -190,7 +200,7 @@ async fn collect_dedicated_uploads(
     created_payloads: Option<&BlobPayloadInventory>,
 ) -> Result<Vec<BlobDescriptor>> {
     let uploads = futures::stream::iter(uploads);
-    if !created_payloads.is_some_and(|payloads| payloads.cleanup_on_write_error) {
+    if !created_payloads.is_some_and(BlobPayloadInventory::cleanup_on_write_error) {
         return uploads.buffered(parallelism).try_collect().await;
     }
 
@@ -1617,7 +1627,7 @@ mod tests {
         gate.add_permits(3);
         cleanup.await;
         assert_eq!(backend.started_blob_requests.load(Ordering::Relaxed), 3);
-        assert!(inventory.payloads.lock().unwrap().is_empty());
+        assert!(inventory.0.payloads.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1708,7 +1718,7 @@ mod tests {
             .unwrap();
         drop(unstarted);
 
-        let entries = inventory.payloads.lock().unwrap();
+        let entries = inventory.0.payloads.lock().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1, started_path);
     }
