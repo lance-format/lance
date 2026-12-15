@@ -4,8 +4,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{StringArray, StructArray, UInt8Array, UInt32Array, UInt64Array};
-use arrow_buffer::NullBuffer;
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ListArray, RecordBatch, RecordBatchIterator, StringArray, StructArray, UInt8Array,
+    UInt32Array, UInt64Array,
+};
+use arrow_buffer::{NullBuffer, OffsetBuffer};
 use lance_core::datatypes::{BLOB_V2_DESC_FIELDS, BlobKind};
 use lance_core::utils::blob::blob_path;
 use lance_core::utils::tempfile::TempStdDir;
@@ -19,6 +23,169 @@ use crate::Dataset;
 use lance_table_runtime::blob::thresholds::INLINE_MAX;
 
 mod policies;
+
+#[tokio::test]
+async fn selected_list_blob_descriptors_keep_root_fragment_and_leaf_identity() {
+    let mut values = crate::blob::BlobArrayBuilder::new(4);
+    values.push_bytes(b"first").unwrap();
+    values.push_bytes(b"selected").unwrap();
+    values.push_null().unwrap();
+    values.push_bytes(Vec::new()).unwrap();
+    let item = Arc::new(crate::blob::blob_field("item", true));
+    let list = ListArray::try_new(
+        item.clone(),
+        OffsetBuffer::new(vec![0, 2, 2, 4].into()),
+        values.finish().unwrap(),
+        Some(NullBuffer::from(vec![true, false, true])),
+    )
+    .unwrap();
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "attachments",
+        arrow_schema::DataType::List(item),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list)]).unwrap();
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &dir,
+        Some(crate::dataset::WriteParams {
+            max_rows_per_file: 1,
+            data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), 3);
+    let field_id = dataset.schema().field("attachments").unwrap().children[0].id as u32;
+    let batch = dataset
+        .scan()
+        .project(&["attachments"])
+        .unwrap()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let list = batch["attachments"].as_list::<i32>();
+    assert!(list.is_null(1));
+    let selected = arrow_select::take::take(
+        list.values().as_ref(),
+        &UInt32Array::from(vec![1, 2, 3, 1]),
+        None,
+    )
+    .unwrap();
+    let addresses = batch["_rowaddr"].as_primitive::<arrow_array::types::UInt64Type>();
+    let fragments = [0, 2, 2, 0].map(|row| {
+        lance_core::utils::address::RowAddress::from(addresses.value(row)).fragment_id()
+    });
+    let handles = dataset
+        .open_blob_files(field_id, &fragments, selected.as_struct())
+        .await
+        .unwrap();
+    let results = lance_table_runtime::blob::read_blob_files(handles.iter().map(Option::as_ref))
+        .execute()
+        .await
+        .unwrap();
+    let actual = results
+        .iter()
+        .map(|result| result.data.as_deref())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        vec![
+            Some(b"selected".as_slice()),
+            None,
+            Some(b"".as_slice()),
+            Some(b"selected".as_slice())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn scanned_descriptors_open_handles_without_descriptor_or_payload_io() {
+    let fixture = create_multi_base_blob_v2_fixture(b"abcdefgh".to_vec(), None, false).await;
+    let dataset = &fixture.dataset;
+    let field_id = dataset.schema().field("blob").unwrap().id as u32;
+    let batch = dataset
+        .scan()
+        .project(&["blob"])
+        .unwrap()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let descriptions = batch["blob"].as_struct();
+    let addresses = batch["_rowaddr"].as_primitive::<arrow_array::types::UInt64Type>();
+    let selected =
+        arrow_select::take::take(descriptions, &UInt32Array::from(vec![1, 0, 1]), None).unwrap();
+    let fragments = [1, 0, 1]
+        .map(|i| lance_core::utils::address::RowAddress::from(addresses.value(i)).fragment_id());
+    let store = dataset.object_store(Some(1)).await.unwrap();
+    let _ = store.io_stats_incremental();
+    let handles = dataset
+        .open_blob_files(field_id, &fragments, selected.as_struct())
+        .await
+        .unwrap();
+    assert!(store.io_stats_incremental().requests.is_empty());
+    let bytes = lance_table_runtime::blob::read_blob_file_ranges(handles.iter().map(|handle| {
+        (
+            handle.as_ref(),
+            lance_table_runtime::blob::BlobReadRange::new(2, 3),
+        )
+    }))
+    .execute()
+    .await
+    .unwrap();
+    assert_eq!(bytes.len(), 3);
+    for (index, result) in bytes.iter().enumerate() {
+        assert_eq!(result.request_index, index);
+        assert_eq!(result.data.as_deref(), Some(b"cde".as_slice()));
+    }
+}
+
+#[tokio::test]
+async fn scanned_descriptors_validate_inputs_and_preserve_null_empty() {
+    let fixture = create_multi_base_blob_v2_fixture(vec![1], None, false).await;
+    let dataset = &fixture.dataset;
+    let field_id = dataset.schema().field("blob").unwrap().id as u32;
+    for (kind, valid, is_null) in [
+        (None, true, true),
+        (Some(BlobKind::Inline), false, true),
+        (Some(BlobKind::Inline), true, false),
+    ] {
+        let descriptions = descriptor(kind, 0, 0, 0, "", valid);
+        let handles = dataset
+            .open_blob_files(field_id, &[0], &descriptions)
+            .await
+            .unwrap();
+        assert_eq!(handles[0].is_none(), is_null);
+        if let Some(handle) = &handles[0] {
+            assert!(handle.read().await.unwrap().is_empty());
+        }
+    }
+    let descriptions = descriptor(Some(BlobKind::Inline), 0, 0, 0, "", true);
+    for (field, fragments, message) in [
+        (field_id, vec![], "fragment_ids length"),
+        (field_id, vec![99], "missing fragment_id"),
+        (u32::MAX, vec![0], "field_id"),
+        (0, vec![0], "not a Blob V2 field"),
+    ] {
+        let error = dataset
+            .open_blob_files(field, &fragments, &descriptions)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    let malformed = descriptor(Some(BlobKind::Dedicated), 1, 0, 0, "", true);
+    let error = dataset
+        .open_blob_files(field_id, &[0], &malformed)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("nonzero position"));
+}
 
 fn descriptor(
     kind: Option<BlobKind>,

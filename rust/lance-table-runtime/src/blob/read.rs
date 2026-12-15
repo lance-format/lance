@@ -290,6 +290,12 @@ impl ReadBlobsBuilder {
         self
     }
 
+    /// Set the positive maximum number of concurrent physical reads.
+    pub fn with_io_parallelism(mut self, parallelism: usize) -> Self {
+        self.options.io_parallelism = Some(parallelism);
+        self
+    }
+
     /// Whether results must follow the caller's requested row order.
     pub fn preserve_order(mut self, preserve: bool) -> Self {
         self.options.preserve_order = preserve;
@@ -342,6 +348,48 @@ impl ReadBlobsBuilder {
         self.try_into_stream().await?.try_collect().await
     }
 
+    /// Execute whole-blob reads with the original request index on every result.
+    ///
+    /// This is useful when ordering is disabled or the same row is requested
+    /// more than once. Null values and empty payloads retain their distinction.
+    ///
+    /// ```
+    /// # use lance_table_runtime::Table;
+    /// # async fn example(table: &Table) -> lance_core::Result<()> {
+    /// let stream = table.read_blobs("images")?.with_row_indices(vec![2, 2, 0])
+    ///     .preserve_order(false).try_into_indexed_stream().await?;
+    /// # let _ = stream;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn try_into_indexed_stream(self) -> Result<ReadBlobFilesStream> {
+        self.validate()?;
+        let collected = collect_blob_selection(
+            &self.table,
+            self.blob_field_id,
+            &self.column,
+            self.selection.as_take_selection()?,
+        )
+        .await?;
+        let partitioned = partition_blob_selections(collected, |request_index, _, _| {
+            Ok(ReadBlobFile {
+                request_index,
+                data: None,
+            })
+        })?;
+        read_partitioned_blob_selection(
+            Some(self.table.state.object_store.as_ref()),
+            &self.options,
+            partitioned,
+            |blob| {
+                Ok(ReadBlobFile {
+                    request_index: blob.selection_index,
+                    data: Some(blob.data),
+                })
+            },
+        )
+    }
+
     fn validate(&self) -> Result<()> {
         match self.selection {
             ReadBlobsSelection::None => Err(Error::invalid_input(
@@ -349,6 +397,9 @@ impl ReadBlobsBuilder {
             )),
             _ if self.options.io_buffer_size_bytes == Some(0) => Err(Error::invalid_input(
                 "ReadBlobsBuilder io_buffer_size must be greater than 0".to_string(),
+            )),
+            _ if self.options.io_parallelism == Some(0) => Err(Error::invalid_input(
+                "ReadBlobsBuilder io_parallelism must be greater than 0".to_string(),
             )),
             _ => Ok(()),
         }
@@ -404,6 +455,12 @@ impl ReadBlobRangesBuilder {
     /// Set the scheduler I/O buffer size used while materializing ranges.
     pub fn with_io_buffer_size_bytes(mut self, bytes: u64) -> Self {
         self.inner.options.io_buffer_size_bytes = Some(bytes);
+        self
+    }
+
+    /// Set the positive maximum number of concurrent physical reads.
+    pub fn with_io_parallelism(mut self, parallelism: usize) -> Self {
+        self.inner.options.io_parallelism = Some(parallelism);
         self
     }
 
@@ -488,6 +545,11 @@ impl ReadBlobRangesBuilder {
         if self.inner.options.io_buffer_size_bytes == Some(0) {
             return Err(Error::invalid_input(
                 "ReadBlobRangesBuilder io_buffer_size must be greater than 0".to_string(),
+            ));
+        }
+        if self.inner.options.io_parallelism == Some(0) {
+            return Err(Error::invalid_input(
+                "ReadBlobRangesBuilder io_parallelism must be greater than 0".to_string(),
             ));
         }
         for (request_index, request) in requests.iter().enumerate() {
