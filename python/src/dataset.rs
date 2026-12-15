@@ -43,7 +43,7 @@ use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
 use lance::dataset::refs::{BranchLocation, Ref, TagContents};
-use lance::dataset::rowids::{row_addrs_to_row_ids, row_ids_to_row_addrs};
+use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
     FragmentSlice, MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
@@ -61,6 +61,7 @@ use lance::dataset::{
     transaction::{Operation, Transaction},
 };
 use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
 };
@@ -1318,13 +1319,15 @@ impl Dataset {
         Ok(PyArrowType(result.to_data()))
     }
 
-    /// Look up the current row id of each row address. Null addresses, and
-    /// addresses whose row is no longer live in this version, come back as
-    /// null. Without stable row ids, row addresses are row ids, so non-null
-    /// addresses are returned unchanged.
-    fn row_addrs_to_row_ids(
+    /// Translate the identifiers a vector index stores into live row ids,
+    /// exactly as a search's hits are translated. An identifier whose row has
+    /// been deleted, or whose fragment is gone, comes back as null, since no
+    /// search reports such a row either. For an index that stores row ids the
+    /// input is returned unchanged.
+    fn vector_index_row_addrs_to_row_ids(
         &self,
         py: Python,
+        index_name: String,
         row_addrs: PyArrowType<ArrayData>,
     ) -> PyResult<PyArrowType<ArrayData>> {
         let array = make_array(row_addrs.0);
@@ -1340,7 +1343,7 @@ impl Dataset {
         let ids = rt()
             .block_on(
                 Some(py),
-                row_addrs_to_row_ids(self.ds.as_ref(), row_addrs.iter()),
+                vector_index_row_addrs_to_row_ids(self.ds.as_ref(), &index_name, row_addrs.iter()),
             )?
             .infer_error()?;
         Ok(PyArrowType(UInt64Array::from_iter(ids).to_data()))

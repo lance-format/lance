@@ -165,9 +165,10 @@ class VectorIndexReader:
         no-op for an index that stores row IDs already, so a caller does not
         have to branch on :attr:`results_are_row_addrs` itself.
 
-        An address whose row has since been deleted or rewritten comes back as
-        null: the row it named is gone, and its slot may now hold an unrelated
-        row, so there is no row ID to report.
+        Identifiers are translated exactly as a search's hits are, so the two
+        agree: an identifier whose row has since been deleted comes back as
+        null, because no search reports a deleted row either, and so does one
+        whose fragment the dataset no longer has.
 
         Parameters
         ----------
@@ -177,7 +178,7 @@ class VectorIndexReader:
         Returns
         -------
         pyarrow.UInt64Array
-            Row IDs in input order, null where an address no longer resolves.
+            Row IDs in input order, null where an identifier names no live row.
         """
 
         import pyarrow as pa
@@ -185,9 +186,11 @@ class VectorIndexReader:
         if isinstance(identifiers, pa.ChunkedArray):
             identifiers = identifiers.combine_chunks()
         identifiers = identifiers.cast(pa.uint64())
-        if not self.results_are_row_addrs:
-            return identifiers
-        return pa.array(self.dataset._ds.row_addrs_to_row_ids(identifiers))
+        return pa.array(
+            self.dataset._ds.vector_index_row_addrs_to_row_ids(
+                self.index_name, identifiers
+            )
+        )
 
     def read_partition(
         self, partition_id: int, *, with_vector: bool = False

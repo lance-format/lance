@@ -410,6 +410,104 @@ async fn index_statistics_report_each_segment_identity_domain() {
     );
 }
 
+/// Translating a partition's stored identifiers answers what a search would,
+/// so a deleted row drops out rather than being reported.
+///
+/// `row_addrs_to_row_ids` is positional by design -- it resolves a deleted
+/// slot to the id that slot held, which is what a remap needs. A caller
+/// reporting rows to a user needs the other answer, and a whole-fragment
+/// deletion does not tell the two apart: the fragment is gone either way. One
+/// deleted row among live neighbours does.
+#[rstest]
+#[tokio::test]
+async fn partition_identifiers_translate_to_live_row_ids(
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    const ROWS: usize = 128;
+    let dir = TempStrDir::default();
+    let (batch, schema) = make_seeded_vector_batch(ROWS);
+    // `make_seeded_vector_batch` numbers its rows in `id`, which is what the
+    // deletion predicate below selects by.
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            max_rows_per_file: 32,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".to_owned()),
+            &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let stored: Vec<Option<u64>> = {
+        let batches: Vec<_> = dataset
+            .read_index_partition("vec_idx", 0, false)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                // `read_partition` presents the identity column as `_rowid`
+                // whichever domain the file names it in.
+                batch[ROW_ID]
+                    .as_primitive::<arrow::datatypes::UInt64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .map(Some)
+            .collect()
+    };
+    assert_eq!(stored.len(), ROWS);
+
+    // One row, in a fragment that keeps its other rows.
+    dataset.delete("id = 33").await.unwrap();
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+
+    let translated = crate::index::vector::vector_index_row_addrs_to_row_ids(
+        &dataset,
+        "vec_idx",
+        stored.clone(),
+    )
+    .await
+    .unwrap();
+
+    if !stable_row_ids {
+        assert_eq!(
+            translated, stored,
+            "without stable row ids there is nothing to translate"
+        );
+        return;
+    }
+    let live: Vec<u64> = translated.iter().copied().flatten().collect();
+    assert_eq!(
+        live.len(),
+        ROWS - 1,
+        "the deleted row must not be reported: got {translated:?}"
+    );
+    assert!(
+        !live.contains(&33),
+        "row 33 was deleted but came back as a live row id"
+    );
+    let mut sorted = live.clone();
+    sorted.sort_unstable();
+    let expected: Vec<u64> = (0..ROWS as u64).filter(|id| *id != 33).collect();
+    assert_eq!(sorted, expected);
+}
+
 /// A legacy row-id-domain vector index keeps taking new data incrementally,
 /// and everything it writes while doing so stays in its own domain.
 ///

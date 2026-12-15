@@ -264,6 +264,40 @@ pub(crate) async fn vector_segments_row_addr_to_row_id(
     )))
 }
 
+/// Translate identifiers a vector index stores into live row ids, in input
+/// order.
+///
+/// This is the bulk form of the translation the exec boundary applies to a
+/// vector search's hits, for a caller that reads a segment's stored
+/// identifiers itself -- Python's `VectorIndexReader.read_partition`, say --
+/// rather than receiving already-translated ones. It therefore gives the same
+/// answers a search would: an address whose row has been deleted yields
+/// `None`, because no search reports a deleted row either, and so does one in
+/// a fragment the dataset no longer has.
+///
+/// Returns the input unchanged for an index that stores row ids, so a caller
+/// does not have to decide which kind it has.
+///
+/// Note this is deliberately *not* [`crate::dataset::rowids::row_addrs_to_row_ids`],
+/// which is positional and resolves a deleted slot to the id it held -- right
+/// for a remap, wrong for anything reporting rows to a user.
+pub async fn vector_index_row_addrs_to_row_ids(
+    dataset: &Dataset,
+    index_name: &str,
+    addrs: impl IntoIterator<Item = Option<u64>>,
+) -> Result<Vec<Option<u64>>> {
+    let addrs: Vec<Option<u64>> = addrs.into_iter().collect();
+    use crate::index::DatasetIndexExt;
+    let segments = dataset.load_indices_by_name(index_name).await?;
+    let Some(to_row_id) = vector_segments_row_addr_to_row_id(dataset, &segments).await? else {
+        return Ok(addrs);
+    };
+    Ok(addrs
+        .into_iter()
+        .map(|addr| addr.and_then(|addr| to_row_id(addr)))
+        .collect())
+}
+
 /// Whether a build of `params` over `dataset` stores each vector's row address
 /// rather than its row id.
 ///
