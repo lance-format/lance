@@ -549,11 +549,12 @@ async fn standalone_v1_commit_lists_history_once(
     );
 }
 
-/// Tracing the catch-up for coverage repair reads no manifest the untraced
-/// catch-up would not. A session can keep a version's transaction after
-/// evicting its manifest; the trace then waits for the repair to need it.
+/// A session can keep a version's transaction after evicting its manifest.
+/// Tracing the catch-up for coverage repair then reads each such manifest
+/// during the catch-up, from this store, so the trace holds no manifest
+/// waiting on one that arrives later.
 #[tokio::test]
-async fn tracing_a_catch_up_reads_no_evicted_manifest() {
+async fn tracing_a_catch_up_reads_each_evicted_manifest() {
     let mut table = test_commit_table(4, 2).await;
     let read_version = table.version_id();
     for version in 0..4 {
@@ -622,16 +623,10 @@ async fn tracing_a_catch_up_reads_no_evicted_manifest() {
 
     assert_eq!(untraced, committed);
     assert_eq!(traced, committed);
-    assert_eq!(manifest_gets.load(Ordering::Relaxed), untraced_gets);
     // Every version but the latest, which the catch-up always reads.
-    let unseen = tracer.take_unseen();
-    assert_eq!(
-        unseen
-            .iter()
-            .map(|location| location.version)
-            .collect::<Vec<_>>(),
-        (read_version + 1..read_version + 4).collect::<Vec<_>>()
-    );
+    assert_eq!(manifest_gets.load(Ordering::Relaxed), untraced_gets + 3);
+    // Each append created one fragment, all seen by the trace.
+    assert_eq!(tracer.finish().traced_fragments(), 4);
 }
 
 #[rstest::rstest]

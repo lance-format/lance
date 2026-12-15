@@ -270,11 +270,16 @@ async fn load_transaction_input(
             .as_ref()
             .filter(|_| is_latest)
             .and_then(|_| cached.indices.as_ref().and_then(Weak::upgrade));
-        if !is_latest
-            || manifest
+        // A trace needs every manifest, so one the session evicted is read
+        // below, bound to this store like any other read, rather than later.
+        let complete = match keep {
+            Keep::Transaction => true,
+            Keep::Manifest => manifest.is_some(),
+            Keep::Snapshot => manifest
                 .as_ref()
-                .is_some_and(|manifest| manifest.index_section.is_none() || indices.is_some())
-        {
+                .is_some_and(|manifest| manifest.index_section.is_none() || indices.is_some()),
+        };
+        if complete {
             if let Some(manifest) = &manifest {
                 ensure_can_read_manifest(manifest)?;
             }
@@ -701,7 +706,8 @@ type CaughtUp = (
 /// It can be the current version after migration; it is absent if no retained
 /// manifest satisfies the listing bound, so a commit must use its resolver.
 ///
-/// With `tracer`, also fold into it the manifests the catch-up reads anyway.
+/// With `tracer`, also fold every new version's manifest into it, reading
+/// the ones the session no longer holds.
 pub(super) async fn load_and_sort_new_transactions_with_location(
     dataset: &Table,
     source: TransactionReadSource,
@@ -718,10 +724,13 @@ pub(super) async fn load_and_sort_new_transactions_with_location(
         let mut txns = Vec::new();
         while let Some((finished, location)) = new_transactions.try_next().await? {
             if let Some(tracer) = &mut tracer {
-                match finished.manifest {
-                    Some(manifest) => tracer.arrive(manifest),
-                    None => tracer.miss(location),
-                }
+                let manifest = finished.manifest.ok_or_else(|| {
+                    Error::internal(format!(
+                        "the catch-up kept no manifest of version {} to trace",
+                        location.version
+                    ))
+                })?;
+                tracer.arrive(manifest);
             }
             // The read base can omit its transaction. Every successor needs one for rebase.
             let transaction = finished
