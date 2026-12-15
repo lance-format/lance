@@ -958,6 +958,8 @@ pub struct ManifestBuildConfig {
     /// last-updated-at versions; the build cannot read a data file itself. Only
     /// consulted for fragments whose sequences are spilled.
     spilled_row_lineage: Arc<crate::rowids::version::SpilledRowLineage>,
+    /// Physical counts from the replacement files, in transaction order.
+    pub(crate) replacement_rows: Option<Arc<[u64]>>,
 }
 
 impl Default for ManifestBuildConfig {
@@ -970,12 +972,20 @@ impl Default for ManifestBuildConfig {
             disable_transaction_file: false,
             activate_non_reusable_field_ids: false,
             clustering_definitions: None,
+            replacement_rows: None,
             spilled_row_lineage: Default::default(),
         }
     }
 }
 
 impl ManifestBuildConfig {
+    /// File footer row counts in transaction order, loaded by the commit runtime.
+    #[doc(hidden)]
+    pub fn with_replacement_rows(mut self, rows: Vec<u64>) -> Self {
+        self.replacement_rows = Some(rows.into());
+        self
+    }
+
     /// Create a new [`ManifestBuildConfig`] with default settings.
     pub fn new() -> Self {
         Self::default()

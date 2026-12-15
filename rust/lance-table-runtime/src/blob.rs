@@ -4,6 +4,8 @@
 //! Lazy handles and planned reads for blob payloads stored by a table.
 
 mod clone;
+#[doc(hidden)]
+pub mod evacuation;
 mod external;
 mod file;
 #[doc(hidden)]

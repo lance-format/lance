@@ -117,6 +117,11 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     /// Return the number of rows in the file
     fn len(&self) -> u32;
 
+    /// File row count before narrowing to the fragment address space.
+    fn footer_rows(&self) -> u64 {
+        u64::from(self.len())
+    }
+
     /// Schema of the reader
     fn projection(&self) -> &Arc<Schema>;
 
