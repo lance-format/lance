@@ -3577,22 +3577,37 @@ impl StorageOptions {
     }
 
     /// Create a new instance of [`StorageOptions`]
+    ///
+    /// Environment variables supply `allow_http`, `client_max_retries` and
+    /// `client_retry_timeout` only when the caller has not set them, in any case
+    /// or spelling the readers accept.
     pub fn new(options: HashMap<String, String>) -> Self {
         let mut options = options;
-        if let Ok(value) = std::env::var("AZURE_STORAGE_ALLOW_HTTP") {
-            options.insert("allow_http".into(), value);
+        if !options
+            .keys()
+            .any(|key| key.to_ascii_lowercase().contains("allow_http"))
+        {
+            // AWS_ALLOW_HTTP wins over the Azure variables, as before.
+            let env_value = [
+                "AWS_ALLOW_HTTP",
+                "AZURE_STORAGE_USE_HTTP",
+                "AZURE_STORAGE_ALLOW_HTTP",
+            ]
+            .into_iter()
+            .find_map(|key| std::env::var(key).ok());
+            if let Some(value) = env_value {
+                options.insert("allow_http".into(), value);
+            }
         }
-        if let Ok(value) = std::env::var("AZURE_STORAGE_USE_HTTP") {
-            options.insert("allow_http".into(), value);
-        }
-        if let Ok(value) = std::env::var("AWS_ALLOW_HTTP") {
-            options.insert("allow_http".into(), value);
-        }
-        if let Ok(value) = std::env::var("OBJECT_STORE_CLIENT_MAX_RETRIES") {
-            options.insert("client_max_retries".into(), value);
-        }
-        if let Ok(value) = std::env::var("OBJECT_STORE_CLIENT_RETRY_TIMEOUT") {
-            options.insert("client_retry_timeout".into(), value);
+        for (option, env_key) in [
+            ("client_max_retries", "OBJECT_STORE_CLIENT_MAX_RETRIES"),
+            ("client_retry_timeout", "OBJECT_STORE_CLIENT_RETRY_TIMEOUT"),
+        ] {
+            if !options.keys().any(|key| key.eq_ignore_ascii_case(option))
+                && let Ok(value) = std::env::var(env_key)
+            {
+                options.insert(option.into(), value);
+            }
         }
         Self(options)
     }
@@ -6642,6 +6657,51 @@ mod tests {
             store.read_one_all(&destination).await.unwrap().as_ref(),
             contents
         );
+    }
+
+    #[test]
+    fn test_explicit_storage_options_override_environment_defaults() {
+        // Other tests read the process environment, so instead of setting these variables here
+        // the test re-runs itself in a child process that starts with them. libtest names the
+        // thread after the running test, so the child's filter cannot drift from this test's name.
+        const CHILD_ENV: &str = "LANCE_TEST_STORAGE_OPTIONS_ENV_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("OBJECT_STORE_CLIENT_MAX_RETRIES", "1")
+                .env("OBJECT_STORE_CLIENT_RETRY_TIMEOUT", "5")
+                .env("AWS_ALLOW_HTTP", "true")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let explicit = StorageOptions::new(HashMap::from([
+            ("CLIENT_MAX_RETRIES".to_string(), "10".to_string()),
+            ("client_retry_timeout".to_string(), "60".to_string()),
+            ("aws_allow_http".to_string(), "false".to_string()),
+        ]));
+        let defaulted = StorageOptions::new(HashMap::new());
+
+        assert_eq!(explicit.client_max_retries(), 10);
+        assert_eq!(explicit.client_retry_timeout(), 60);
+        assert!(!explicit.allow_http());
+        // The environment still supplies values the caller did not set.
+        assert_eq!(defaulted.client_max_retries(), 1);
+        assert_eq!(defaulted.client_retry_timeout(), 5);
+        assert!(defaulted.allow_http());
     }
 
     #[test]
