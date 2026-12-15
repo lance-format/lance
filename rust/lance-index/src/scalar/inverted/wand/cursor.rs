@@ -422,7 +422,7 @@ impl<'a, D: WandDocuments> WandCursor<'a, D> {
         let phrase_slop = self.phrase_slop.ok_or_else(|| {
             Error::internal("posting FTS scorer requires phrase slop for position confirmation")
         })?;
-        let confirmed = self.wand.check_positions(phrase_slop as i32)?;
+        let confirmed = self.wand.check_positions(phrase_slop)?;
         self.confirmation = Some(confirmed);
         Ok(confirmed)
     }
