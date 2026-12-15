@@ -728,6 +728,30 @@ objects and truncated ranges may fail only when read.</p>
 <p>Both Managed kinds use a non-empty canonical relative <code>blob_uri</code>: no <code>://</code>,
 backslashes, leading or trailing slash, empty components, or <code>.</code> or <code>..</code>
 components.</p>
+<p>Every Managed reference must use one of these canonical payload paths
+relative to the resolved base.</p>
+<ul>
+<li><code>_blobs/&lt;path&gt;.blob</code>, including nested object names.</li>
+<li>An adopted sidecar, <code>data/&lt;stem&gt;/&lt;encoded_blob_id&gt;.blob</code> at a dataset
+  root or <code>&lt;stem&gt;/&lt;encoded_blob_id&gt;.blob</code> at a non-dataset base. The encoded
+  ID is exactly 32 binary digits with at least one <code>1</code>, as specified in <a href="#sidecar-resolution">Sidecar Resolution</a>.</li>
+<li>The transitional upload path <code>_blobs/&lt;namespace&gt;/&lt;attempt&gt;/&lt;object&gt;.payload</code>.</li>
+</ul>
+<p>Every top-level directory beginning with <code>_</code> except <code>_blobs/</code> is reserved,
+including <code>_versions/</code>, <code>_indices/</code>, <code>_deletions/</code>, <code>_transactions/</code> and <code>_fri/</code>.</p>
+<p>Registering a base inside the owning table root for Managed payloads is
+unsupported. Writers and committers must reject Managed references to such
+bases even when <code>blob_uri</code> is canonical relative to the base. For a table
+rooted at <code>T</code>, base <code>T/_blobs</code> is invalid both for <code>receipt.blob</code> and for
+<code>_blobs/&lt;uuid&gt;.blob</code> written via <code>target_bases</code>. Use base <code>T</code> with <code>blob_uri</code>
+<code>_blobs/receipt.blob</code> for the first object.</p>
+<p>Cleanup must validate Managed paths and base bindings in all participating
+snapshots, including every branch in a cleanup cascade. If any Managed path
+is noncanonical or any Managed reference uses a registered base nested inside
+the owning table root, cleanup must report an error and abort the entire
+operation before deleting anything, even if only an older snapshot contains
+the invalid reference.</p>
+<p>Resolve the base according to the descriptor kind.</p>
 <ul>
 <li><strong>Kind 4:</strong> locate the row's fragment and the <code>DataFile</code> supplying the blob
   field. Use that file's <code>base_id</code> binding, or the current dataset root if absent.</li>
@@ -859,17 +883,35 @@ or reclaim their unused ranges. Without the opt-in, compaction uses byte-input
 placement for Lance-owned payloads.</p>
 <h3 id="garbage-collection">Garbage Collection<a class="headerlink" href="#garbage-collection" title="Permanent link">&para;</a></h3>
 <p>Protected snapshots include the latest version, retained history, tags, and
-branch references under the table's cleanup policy. Managed liveness is the
-union of references from their live rows. Cleanup follows each snapshot's
-schema, descriptor files, deletion state, and base bindings, including nested
-fields. It needs no payload reads or per-object manifest inventory.</p>
+branch references, including untagged descendants using parent storage.
+Managed liveness is the
+union of references in active physical file-column pairs across those snapshots.
+For each Blob v2 leaf in the snapshot schema, including leaves under Struct,
+List and LargeList, follow its physical column mapping in every base data file
+and overlay that contains the field. Resolve descriptors with that snapshot's
+base bindings. A missing mapping for such a field in a 2.2 or 2.3 file is an
+error. Earlier files and legacy Inline columns contribute no Managed references.</p>
+<p>Read all slots without applying deletion vectors or merging overlay coverage.
+A deletion vector alone leaves the payload readable with <code>include_deleted_rows</code>
+while the fragment is unchanged. Both <code>drop_columns</code> and <code>replace_column</code>
+immediately release the old mapping in the new snapshot, even if sibling
+columns keep the same file. Cleanup can reclaim exclusive objects once no
+protected snapshot uses that mapping or otherwise references those objects.</p>
 <p>Inline lifetime follows its data file. Packed and Dedicated sidecars remain
 protected by their owning data files, and adopted sidecars also remain
 protected by Managed references. Any live range retains the whole object;
 removing the producing data file or deleting other ranges does not free it.
 External objects are never deleted by Lance.</p>
+<p>For a compliance purge, compact affected columns to remove deleted Inline
+values and release dedicated objects and fully dead packs. Ordinary compaction
+preserves the live ranges of a shared pack in place. Force pack evacuation
+(rewrite all surviving ranges into new objects) to purge holes in such packs.
+Remove tags and branches that pin the old data, expire the old snapshots, and
+run cleanup to remove the released objects and files.</p>
 <p>Cleanup may delete unreferenced objects only within its own storage namespace
-and under the rules for expired versions and uncommitted objects. References
+and under the rules for expired versions and uncommitted objects. An ambiguous
+store match protects a retained object but cannot prove that an object was
+committed in an expired version. References
 must be established before deletion; failures reading required manifests or
 descriptors must stop cleanup. Referencing another dataset's base does not grant
 deletion authority, and a missing source manifest does not prove descendant
@@ -878,10 +920,14 @@ branches have released their references.</p>
 <p>A shallow clone preserves source locations, including kind 4's implicit base
 through <code>DataFile.base_id</code>. It relies on continued source retention, such as a
 source tag, and does not independently extend object lifetime.</p>
-<p>A deep clone copies Lance-owned payloads into destination storage. Local Managed
-objects keep their relative paths, allowing their descriptor files to be copied
-unchanged. Registered-base objects are copied and their references rebound to
-the destination. The clone must survive removal of the source dataset. External
+<p>A deep clone guarantees payload fidelity only for rows live after applying
+source deletion vectors. Deleted slots may be blank in the clone and must not
+retain references to uncopied Managed objects in base files or overlays.
+The clone must validate Managed payload paths and base bindings even when
+copying descriptor files unchanged. Local Managed objects keep their relative
+paths, allowing files without deletions to be copied unchanged.
+Registered-base objects are copied and their references rebound to the
+destination. The clone must survive removal of the source dataset. External
 references remain externally owned in both clone modes.</p>
 <h2 id="capability-and-compatibility">Capability and Compatibility<a class="headerlink" href="#capability-and-compatibility" title="Permanent link">&para;</a></h2>
 <p>Schema metadata <code>lance.blob.managed = "true"</code> opts writes and compaction into
