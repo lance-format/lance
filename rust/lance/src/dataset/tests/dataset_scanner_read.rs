@@ -337,7 +337,12 @@ async fn test_list_structure_element_types(
         .try_into_batch()
         .await
         .unwrap();
-    assert_eq!(actual, expected, "{kind}, {version:?}");
+    assert_eq!(
+        actual.schema().fields(),
+        expected.schema().fields(),
+        "{kind}, {version:?}"
+    );
+    assert_eq!(actual.columns(), expected.columns(), "{kind}, {version:?}");
     let inner_expression = [("inner_length", "array_length(items, 2)")];
     let inner_projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
         Arc::new(Schema::try_from(stored_baseline.schema().as_ref()).unwrap()),

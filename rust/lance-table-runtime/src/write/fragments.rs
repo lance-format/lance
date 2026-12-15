@@ -927,11 +927,14 @@ mod tests {
                 .with_inline_size_threshold(1)
                 .with_dedicated_size_threshold(NonZeroUsize::new(2).unwrap()),
         );
-        RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![field])),
-            vec![blobs.finish().unwrap()],
-        )
-        .unwrap()
+        let schema = ArrowSchema::new_with_metadata(
+            vec![field],
+            std::collections::HashMap::from([(
+                lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                "false".to_string(),
+            )]),
+        );
+        RecordBatch::try_new(Arc::new(schema), vec![blobs.finish().unwrap()]).unwrap()
     }
 
     async fn data_file_paths(store: &ObjectStore, dir: &Path) -> BTreeSet<Path> {

@@ -30,7 +30,9 @@ use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Writer;
 use lance_io::utils::CachedFileSize;
 use lance_table::{
-    feature_flags::managed_blobs_enabled, format::DataFile, io::manifest::ManifestDescribing,
+    feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled},
+    format::DataFile,
+    io::manifest::ManifestDescribing,
 };
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
@@ -1001,19 +1003,44 @@ pub async fn open_update_writer_in_base_with_options(
     // Blob v1 columns are stored as Blob v2 from 2.2 on, as `Dataset::write`
     // does. The promoted children take ids above the table's so the file's
     // schema reuses none of them; the commit assigns the manifest's own.
-    let promoted;
-    let schema = if writes_blob_v2(version)
+    // On unflagged tables, force `lance.blob.managed` to match the committed
+    // table schema so update/column writers cannot stage Managed payloads that
+    // cleanup would miss. On already-flagged tables, inherit the table setting
+    // when omitted while allowing explicit overrides (such as deep-clone
+    // rebinding of existing Managed descriptors after an opt-out).
+    let needs_promotion = writes_blob_v2(version)
         && schema
             .fields_pre_order()
-            .any(|field| field.is_blob() && !field.is_blob_v2())
-    {
+            .any(|field| field.is_blob() && !field.is_blob_v2());
+    let dataset_managed = dataset.schema().metadata.get(MANAGED_BLOBS_META_KEY);
+    let sync_managed_policy = if dataset.manifest.has_managed_blobs() {
+        !schema.metadata.contains_key(MANAGED_BLOBS_META_KEY) && dataset_managed.is_some()
+    } else {
+        schema.metadata.get(MANAGED_BLOBS_META_KEY) != dataset_managed
+    };
+    let adjusted;
+    let schema = if needs_promotion || sync_managed_policy {
         let mut schema = schema.clone();
-        for field in &mut schema.fields {
-            field.promote_blob_v2()?;
+        if needs_promotion {
+            for field in &mut schema.fields {
+                field.promote_blob_v2()?;
+            }
+            schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
         }
-        schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
-        promoted = schema;
-        &promoted
+        if sync_managed_policy {
+            match dataset_managed {
+                Some(value) => {
+                    schema
+                        .metadata
+                        .insert(MANAGED_BLOBS_META_KEY.to_string(), value.clone());
+                }
+                None => {
+                    schema.metadata.remove(MANAGED_BLOBS_META_KEY);
+                }
+            }
+        }
+        adjusted = schema;
+        &adjusted
     } else {
         schema
     };

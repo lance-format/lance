@@ -15,10 +15,12 @@ fn blob_v2_batch(blob_len: usize) -> Box<dyn RecordBatchReader + Send> {
     let mut blobs = BlobArrayBuilder::new(1);
     blobs.push_bytes(vec![0u8; blob_len]).unwrap();
 
-    let schema = Arc::new(ArrowSchema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        blob_field("blob", true),
-    ]));
+    let schema = Arc::new(crate::dataset::blob::test_util::unmanaged_blob_schema(
+        vec![
+            Field::new("id", DataType::Int32, false),
+            blob_field("blob", true),
+        ],
+    ));
 
     let batch = RecordBatch::try_new(
         schema.clone(),
