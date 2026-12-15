@@ -50,23 +50,26 @@ pub use take::{
 };
 pub use validate::validate_stable_row_ids;
 
+fn row_id_sequence_key(fragment: &Fragment) -> Result<RowIdSequenceKey<'_>> {
+    let Some(row_id_meta) = &fragment.row_id_meta else {
+        return Err(Error::internal("Missing row id meta"));
+    };
+    Ok(RowIdSequenceKey {
+        fragment_id: fragment.id,
+        row_id_meta,
+        lineage_file: fragment.row_lineage_file(ROW_ID_FIELD_ID)?,
+    })
+}
+
 /// Load a row id sequence from the fragment's metadata and commit-free [`FragmentReadContext`].
 pub async fn load_row_id_sequence_from_context(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<Arc<RowIdSequence>> {
-    let Some(row_id_meta) = &fragment.row_id_meta else {
-        return Err(Error::internal("Missing row id meta"));
-    };
-    let lineage_file = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
-    if let RowIdMeta::Inline(ids) = row_id_meta {
+    let key = row_id_sequence_key(fragment)?;
+    if let RowIdMeta::Inline(ids) = key.row_id_meta {
         return load_inline_row_ids(&ctx.storage().metadata_cache, fragment.id, ids).await;
     }
-    let key = RowIdSequenceKey {
-        fragment_id: fragment.id,
-        row_id_meta,
-        lineage_file,
-    };
     ctx.storage()
         .metadata_cache
         .get_or_insert_with_key(key, || read_row_id_sequence_from_context(ctx, fragment))
@@ -108,9 +111,24 @@ async fn read_row_id_sequence_from_context(
     }
 }
 
-/// Decode the row id sequence of `fragment`, bypassing every cache.
-async fn read_row_id_sequence(table: &Table, fragment: &Fragment) -> Result<RowIdSequence> {
-    read_row_id_sequence_from_context(&table.read_context(), fragment).await
+/// An index owns its sequences so each cache pays for its own allocations.
+/// Copy a warm spilled sequence to save a file read. On a miss, decode directly
+/// so building an index does not also populate the sequence cache.
+async fn read_row_id_sequence_for_index(
+    table: &Table,
+    fragment: &Fragment,
+) -> Result<RowIdSequence> {
+    let ctx = table.read_context();
+    if matches!(fragment.row_id_meta, Some(RowIdMeta::Column))
+        && let Some(sequence) = ctx
+            .storage()
+            .metadata_cache
+            .get_with_key(&row_id_sequence_key(fragment)?)
+            .await
+    {
+        return Ok((*sequence).clone());
+    }
+    read_row_id_sequence_from_context(&ctx, fragment).await
 }
 
 /// Which of a fragment's two per-row version sequences is meant.
@@ -294,13 +312,8 @@ pub async fn get_row_id_index_with_cache(
     Ok(Some(index))
 }
 
-/// Build the index from freshly decoded sequences. The index then owns their
-/// memory alone, so its cache charge is exact and it stays cached whenever it
-/// fits; reading them through the sequence cache instead would charge each
-/// sequence twice and leave a large table's index too heavy to keep. A scan
-/// that needs a sequence still caches its own copy under `RowIdSequenceKey`,
-/// keyed by the fragment's content; the index is keyed by manifest generation
-/// and cannot stand in for it.
+/// The index is keyed by manifest generation. Only sequences identified by
+/// fragment content can be reused across versions; visibility is rebuilt.
 async fn load_row_id_index(table: &Table, with_deletions: bool) -> Result<RowIdIndex> {
     load_row_id_index_for_fragments(table, &table.manifest.fragments, with_deletions).await
 }
@@ -322,7 +335,7 @@ async fn load_row_id_index_for_fragments(
     // its argument trips the higher-ranked lifetime check on the outer future.
     let mut loads = Vec::with_capacity(fragments.len());
     for fragment in fragments.iter() {
-        loads.push(read_row_id_sequence(table, fragment).map_ok(Arc::new));
+        loads.push(read_row_id_sequence_for_index(table, fragment).map_ok(Arc::new));
     }
     let sequences: Vec<Arc<RowIdSequence>> = futures::stream::iter(loads)
         .buffered(table.state.object_store.io_parallelism())
