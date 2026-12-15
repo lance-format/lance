@@ -23,6 +23,7 @@ use super::read_blob_files;
 use super::{BlobDescriptor, BlobDescriptorArrayBuilder};
 use crate::Table;
 use crate::optimize::budget::ActiveBatchReservation;
+use crate::session::UnregisteredExternalBlobPolicy;
 
 #[doc(hidden)]
 pub fn field_contains_blob(field: &LanceField) -> bool {
@@ -227,15 +228,12 @@ enum StoreIdentity {
     /// Deprecated caller-injected `params.object_store = Some((store, _))`,
     /// matched strictly by underlying `Arc` pointer identity.
     CustomStore { store_ptr: usize },
-    /// Instance-local `memory://` store. Two tables share the same in-memory
-    /// backend only when they share the same `ObjectStoreRegistry`, provider,
-    /// prefix, and full `ObjectStoreParams` cache key.
-    Memory {
-        registry_ptr: usize,
-        provider_ptr: usize,
-        store_prefix: String,
-        params: Box<ObjectStoreParams>,
-    },
+    /// Instance-local or custom-provider store (`memory://` or any unrecognized
+    /// scheme). Candidate matches by `(scheme, path)` must verify `Arc::ptr_eq`
+    /// against the resolved `Arc<ObjectStore>`s at transform time so distinct
+    /// sessions, distinct cache-slot params, or replaced providers can never
+    /// silently rebind payloads.
+    InstanceLocal { scheme: String },
     /// Known remote store (S3, GCS, Azure, OSS, HF, HTTP/HTTPS) matched by
     /// canonical scheme, provider prefix, location-defining storage options
     /// (endpoint, region, virtual-hosted style, etc.), and dynamic provider ID.
@@ -245,14 +243,12 @@ enum StoreIdentity {
         location_options: Vec<(String, String)>,
         dynamic_accessor_id: Option<String>,
     },
-    /// Unrecognized / custom provider scheme: requires the exact same
-    /// `ObjectStoreProvider` instance plus matching prefix and options.
-    CustomProvider {
-        provider_ptr: usize,
-        store_prefix: String,
-        location_options: Vec<(String, String)>,
-        dynamic_accessor_id: Option<String>,
-    },
+}
+
+impl StoreIdentity {
+    fn requires_runtime_store_ptr_eq(&self) -> bool {
+        matches!(self, Self::InstanceLocal { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -343,17 +339,14 @@ fn store_identity_for_uri(
     let scoped = params.scoped_to_base(None);
     let params = scoped.as_ref();
     let options = params.storage_options();
-    let store_prefix = registry.calculate_object_store_prefix(uri, options).ok()?;
-    if scheme == "memory" {
-        let provider = registry.get_provider(scheme)?;
-        return Some(StoreIdentity::Memory {
-            registry_ptr: Arc::as_ptr(registry) as usize,
-            provider_ptr: Arc::as_ptr(&provider) as *const () as usize,
-            store_prefix,
-            params: Box::new(params.clone()),
-        });
-    }
 
+    let Some(canonical_scheme) = canonical_known_remote_scheme(scheme) else {
+        return Some(StoreIdentity::InstanceLocal {
+            scheme: scheme.to_string(),
+        });
+    };
+
+    let store_prefix = registry.calculate_object_store_prefix(uri, options).ok()?;
     let location_options = normalize_location_options(options);
     let dynamic_accessor_id = params
         .storage_options_accessor
@@ -361,22 +354,12 @@ fn store_identity_for_uri(
         .filter(|a| a.has_provider())
         .map(|a| a.accessor_id());
 
-    if let Some(canonical_scheme) = canonical_known_remote_scheme(scheme) {
-        Some(StoreIdentity::Remote {
-            canonical_scheme: canonical_scheme.to_string(),
-            store_prefix,
-            location_options,
-            dynamic_accessor_id,
-        })
-    } else {
-        let provider = registry.get_provider(scheme)?;
-        Some(StoreIdentity::CustomProvider {
-            provider_ptr: Arc::as_ptr(&provider) as *const () as usize,
-            store_prefix,
-            location_options,
-            dynamic_accessor_id,
-        })
-    }
+    Some(StoreIdentity::Remote {
+        canonical_scheme: canonical_scheme.to_string(),
+        store_prefix,
+        location_options,
+        dynamic_accessor_id,
+    })
 }
 
 fn table_primary_location_key(
@@ -408,15 +391,21 @@ fn registered_base_location_key(
     Some(BaseLocationKey { store, path })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TargetBaseCandidate {
+    target_base_id: Option<u32>,
+    verify_store_ptr_eq: bool,
+}
+
 /// Maps a source table's storage bases (`None` for source primary, `Some(id)`
 /// for registered bases) onto a target table's storage bases (`None` for target
 /// primary, `Some(id)` for target registered bases) so managed blob descriptors
 /// can be adopted into `target` without copying payloads.
 #[derive(Clone, Debug)]
 pub(super) struct TargetBaseMapping {
-    source_to_target: HashMap<Option<u32>, Option<u32>>,
+    source_to_target: HashMap<Option<u32>, Vec<TargetBaseCandidate>>,
     target_allows_managed: bool,
-    target_uri: String,
+    target: Table,
 }
 
 impl TargetBaseMapping {
@@ -427,37 +416,181 @@ impl TargetBaseMapping {
         // Prefer an explicit registered base ID when `target` registers its own
         // primary root, so adopted descriptors stay pinned to primary storage
         // even when written into another `target_bases` destination.
-        let mut target_by_location: HashMap<BaseLocationKey, Option<u32>> = HashMap::new();
+        let mut target_by_location: HashMap<BaseLocationKey, Vec<TargetBaseCandidate>> =
+            HashMap::new();
         let mut target_bases: Vec<(&u32, &BasePath)> = target.base_paths().iter().collect();
         target_bases.sort_by_key(|(id, _)| **id);
         for (&id, base) in target_bases {
             if let Some(key) = registered_base_location_key(target, &target_registry, base) {
-                target_by_location.entry(key).or_insert(Some(id));
+                let verify_store_ptr_eq = key.store.requires_runtime_store_ptr_eq();
+                target_by_location
+                    .entry(key)
+                    .or_default()
+                    .push(TargetBaseCandidate {
+                        target_base_id: Some(id),
+                        verify_store_ptr_eq,
+                    });
             }
         }
         if let Some(primary_key) = table_primary_location_key(target, &target_registry) {
-            target_by_location.entry(primary_key).or_insert(None);
+            let verify_store_ptr_eq = primary_key.store.requires_runtime_store_ptr_eq();
+            target_by_location
+                .entry(primary_key)
+                .or_default()
+                .push(TargetBaseCandidate {
+                    target_base_id: None,
+                    verify_store_ptr_eq,
+                });
         }
 
         let mut source_to_target = HashMap::new();
         if let Some(primary_key) = table_primary_location_key(source, &source_registry)
-            && let Some(&mapped) = target_by_location.get(&primary_key)
+            && let Some(candidates) = target_by_location.get(&primary_key)
         {
-            source_to_target.insert(None, mapped);
+            source_to_target.insert(None, candidates.clone());
         }
         for (&id, base) in source.base_paths() {
             if let Some(key) = registered_base_location_key(source, &source_registry, base)
-                && let Some(&mapped) = target_by_location.get(&key)
+                && let Some(candidates) = target_by_location.get(&key)
             {
-                source_to_target.insert(Some(id), mapped);
+                source_to_target.insert(Some(id), candidates.clone());
             }
         }
 
         Ok(Self {
             source_to_target,
             target_allows_managed: managed_blobs_enabled(target.schema())?,
-            target_uri: target.uri().to_string(),
+            target: target.clone(),
         })
+    }
+
+    async fn resolve_base(
+        &self,
+        source: &Table,
+        source_base_id: Option<u32>,
+        field_name: &str,
+        verified_cache: &mut HashMap<Option<u32>, Option<u32>>,
+    ) -> Result<Option<u32>> {
+        if let Some(&cached) = verified_cache.get(&source_base_id) {
+            return Ok(cached);
+        }
+        let candidates = self.source_to_target.get(&source_base_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Cannot adopt blob field '{field_name}' referencing source base \
+                 {source_base_id:?} into target '{}': base is not owned by or registered on the \
+                 target dataset",
+                self.target.uri(),
+            ))
+        })?;
+        for candidate in candidates {
+            if !candidate.verify_store_ptr_eq {
+                verified_cache.insert(source_base_id, candidate.target_base_id);
+                return Ok(candidate.target_base_id);
+            }
+            let src_store = source.object_store(source_base_id).await?;
+            let tgt_store = self.target.object_store(candidate.target_base_id).await?;
+            if Arc::ptr_eq(&src_store, &tgt_store)
+                || Arc::ptr_eq(&src_store.inner, &tgt_store.inner)
+            {
+                verified_cache.insert(source_base_id, candidate.target_base_id);
+                return Ok(candidate.target_base_id);
+            }
+        }
+        Err(Error::invalid_input(format!(
+            "Cannot adopt blob field '{field_name}' referencing source base {source_base_id:?} \
+             into target '{}': base is not owned by or registered on the target dataset's object \
+             store",
+            self.target.uri(),
+        )))
+    }
+}
+
+struct BasePreserver<'a> {
+    dataset: &'a Table,
+    field_name: &'a str,
+    target_base_id: Option<u32>,
+    primary_base_id: Option<u32>,
+    target_mapping: Option<&'a TargetBaseMapping>,
+    verified_target_bases: HashMap<Option<u32>, Option<u32>>,
+}
+
+impl BasePreserver<'_> {
+    async fn preserve_managed(&mut self, source_base_id: Option<u32>) -> Result<Option<u32>> {
+        if let Some(mapping) = self.target_mapping {
+            if !mapping.target_allows_managed {
+                return Err(Error::invalid_input(format!(
+                    "Cannot adopt managed blob field '{}' into target '{}' without schema \
+                     metadata {}=true",
+                    self.field_name,
+                    mapping.target.uri(),
+                    MANAGED_BLOBS_META_KEY,
+                )));
+            }
+            return mapping
+                .resolve_base(
+                    self.dataset,
+                    source_base_id,
+                    self.field_name,
+                    &mut self.verified_target_bases,
+                )
+                .await;
+        }
+        match (source_base_id, self.target_base_id) {
+            (None, Some(target)) => self.primary_base_id.map(Some).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Cannot preserve primary-storage blob references in target base {target}: \
+                     dataset URI '{}' has no registered base",
+                    self.dataset.uri()
+                ))
+            }),
+            _ => Ok(source_base_id),
+        }
+    }
+
+    async fn preserve_external(&mut self, base_id: u32, uri: &str) -> Result<u32> {
+        let Some(mapping) = self.target_mapping else {
+            return Ok(base_id);
+        };
+        if base_id == 0 {
+            if mapping.target.session().unregistered_external_blob_policy()
+                == UnregisteredExternalBlobPolicy::Deny
+            {
+                return Err(Error::invalid_input(format!(
+                    "Cannot adopt unregistered external blob field '{}' ('{uri}') with base_id=0 \
+                     into target '{}': unregistered external blobs are disallowed by the target \
+                     session",
+                    self.field_name,
+                    mapping.target.uri(),
+                )));
+            }
+            if !mapping.target.state.allow_external_blob_outside_bases {
+                return Err(Error::invalid_input(format!(
+                    "Cannot adopt unregistered external blob field '{}' ('{uri}') with base_id=0 \
+                     into target '{}': target does not allow external blobs outside registered \
+                     storage bases (`allow_external_blob_outside_bases=true`)",
+                    self.field_name,
+                    mapping.target.uri(),
+                )));
+            }
+            return Ok(0);
+        }
+        match mapping
+            .resolve_base(
+                self.dataset,
+                Some(base_id),
+                self.field_name,
+                &mut self.verified_target_bases,
+            )
+            .await?
+        {
+            Some(id) => Ok(id),
+            None => Err(Error::invalid_input(format!(
+                "Cannot adopt external blob field '{}' referencing source base_id \
+                 {base_id}: target '{}' has no matching registered base",
+                self.field_name,
+                mapping.target.uri(),
+            ))),
+        }
     }
 }
 
@@ -523,41 +656,13 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
         .values()
         .find(|base| base.path == dataset.uri())
         .map(|base| base.id);
-    let preserve_base = |source_base_id: Option<u32>| -> Result<Option<u32>> {
-        if let Some(mapping) = target_mapping {
-            if !mapping.target_allows_managed {
-                return Err(Error::invalid_input(format!(
-                    "Cannot adopt managed blob field '{}' into target '{}' without schema \
-                     metadata {}=true",
-                    field.name(),
-                    mapping.target_uri,
-                    MANAGED_BLOBS_META_KEY,
-                )));
-            }
-            return mapping
-                .source_to_target
-                .get(&source_base_id)
-                .copied()
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "Cannot adopt blob field '{}' referencing source base {:?} into target \
-                         '{}': base is not owned by or registered on the target dataset",
-                        field.name(),
-                        source_base_id,
-                        mapping.target_uri,
-                    ))
-                });
-        }
-        match (source_base_id, target_base_id) {
-            (None, Some(target)) => primary_base_id.map(Some).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Cannot preserve primary-storage blob references in target base {target}: \
-                     dataset URI '{}' has no registered base",
-                    dataset.uri()
-                ))
-            }),
-            _ => Ok(source_base_id),
-        }
+    let mut preserver = BasePreserver {
+        dataset,
+        field_name: field.name(),
+        target_base_id,
+        primary_base_id,
+        target_mapping,
+        verified_target_bases: HashMap::new(),
     };
     let mut builder = BlobDescriptorArrayBuilder::new_with_metadata(
         field.name(),
@@ -599,8 +704,9 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
                 // Reject descriptors whose base cannot be resolved before
                 // making their base explicit.
                 locator.locate(&blob, row_addr).await?;
+                let source_base_id = locator.managed_base(base_id, row_addr)?;
                 builder.push(BlobDescriptor::Managed {
-                    base_id: preserve_base(locator.managed_base(base_id, row_addr)?)?,
+                    base_id: preserver.preserve_managed(source_base_id).await?,
                     uri: uri.to_string(),
                     offset: position,
                     size,
@@ -613,7 +719,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
             } => {
                 let (base_id, uri) = locator.sidecar(row_addr, blob_id)?;
                 builder.push(BlobDescriptor::Managed {
-                    base_id: preserve_base(base_id)?,
+                    base_id: preserver.preserve_managed(base_id).await?,
                     uri: uri.to_string(),
                     offset: position,
                     size,
@@ -622,7 +728,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
             StoredBlob::Dedicated { blob_id, size } => {
                 let (base_id, uri) = locator.sidecar(row_addr, blob_id)?;
                 builder.push(BlobDescriptor::Managed {
-                    base_id: preserve_base(base_id)?,
+                    base_id: preserver.preserve_managed(base_id).await?,
                     uri: uri.to_string(),
                     offset: 0,
                     size,
@@ -634,23 +740,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
                 position,
                 size,
             } => {
-                let target_ext_base_id = if base_id == 0 {
-                    0
-                } else if let Some(mapping) = target_mapping {
-                    match mapping.source_to_target.get(&Some(base_id)) {
-                        Some(Some(id)) => *id,
-                        _ => {
-                            return Err(Error::invalid_input(format!(
-                                "Cannot adopt external blob field '{}' referencing source base_id \
-                                 {base_id}: target '{}' has no matching registered base",
-                                field.name(),
-                                mapping.target_uri,
-                            )));
-                        }
-                    }
-                } else {
-                    base_id
-                };
+                let target_ext_base_id = preserver.preserve_external(base_id, uri).await?;
                 builder.push(BlobDescriptor::External {
                     base_id: target_ext_base_id,
                     uri: uri.to_string(),
@@ -679,29 +769,21 @@ mod tests {
     use lance_io::object_store::StorageOptionsAccessor;
 
     #[test]
-    fn store_identity_distinguishes_memory_registries_and_remote_endpoints() {
-        let reg_a = Arc::new(ObjectStoreRegistry::default());
-        let reg_b = Arc::new(ObjectStoreRegistry::default());
+    fn store_identity_marks_instance_local_and_distinguishes_remote_endpoints() {
+        let reg = Arc::new(ObjectStoreRegistry::default());
         let params = ObjectStoreParams::default();
 
-        // Distinct registries own distinct InMemory stores for the same memory:// URI.
-        let mem_a = store_identity_for_uri(&reg_a, "memory://table", "memory", &params).unwrap();
-        let mem_b = store_identity_for_uri(&reg_b, "memory://table", "memory", &params).unwrap();
-        assert_ne!(mem_a, mem_b);
+        // Instance-local and custom-provider schemes require runtime `Arc::ptr_eq`
+        // verification against the resolved `ObjectStore`s rather than trusting
+        // URI/scheme equality alone.
+        let mem = store_identity_for_uri(&reg, "memory://table", "memory", &params).unwrap();
+        assert!(mem.requires_runtime_store_ptr_eq());
+        let custom = store_identity_for_uri(&reg, "custom://table", "custom", &params).unwrap();
+        assert!(custom.requires_runtime_store_ptr_eq());
+        assert_ne!(mem, custom);
 
-        // Same registry + same params resolves to the same cached InMemory store.
-        let mem_a2 = store_identity_for_uri(&reg_a, "memory://table", "memory", &params).unwrap();
-        assert_eq!(mem_a, mem_a2);
-
-        // Same registry with different ObjectStoreParams (e.g. list_is_lexically_ordered)
-        // selects a distinct InMemory cache entry and must not match.
-        let lex_params = ObjectStoreParams {
-            list_is_lexically_ordered: Some(true),
-            ..Default::default()
-        };
-        let mem_a_lex =
-            store_identity_for_uri(&reg_a, "memory://table", "memory", &lex_params).unwrap();
-        assert_ne!(mem_a, mem_a_lex);
+        let local = store_identity_for_uri(&reg, "file:///tmp/table", "file", &params).unwrap();
+        assert!(!local.requires_runtime_store_ptr_eq());
 
         // Different S3 endpoints for the same bucket must not match.
         let params_ep_a = ObjectStoreParams {
@@ -739,15 +821,11 @@ mod tests {
             ..Default::default()
         };
         if let (Some(s3_a), Some(s3_b), Some(s3_a_tok)) = (
-            store_identity_for_uri(&reg_a, "s3://bucket/table", "s3", &params_ep_a),
-            store_identity_for_uri(&reg_a, "s3://bucket/table", "s3", &params_ep_b),
-            store_identity_for_uri(
-                &reg_a,
-                "s3://bucket/table",
-                "s3",
-                &params_ep_a_rotated_token,
-            ),
+            store_identity_for_uri(&reg, "s3://bucket/table", "s3", &params_ep_a),
+            store_identity_for_uri(&reg, "s3://bucket/table", "s3", &params_ep_b),
+            store_identity_for_uri(&reg, "s3://bucket/table", "s3", &params_ep_a_rotated_token),
         ) {
+            assert!(!s3_a.requires_runtime_store_ptr_eq());
             assert_ne!(s3_a, s3_b);
             assert_eq!(s3_a, s3_a_tok);
         }

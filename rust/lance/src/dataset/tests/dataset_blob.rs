@@ -7121,18 +7121,28 @@ async fn test_compaction_reads_inline_blob_payloads_in_batches(#[case] managed: 
     }
 }
 
+#[derive(Clone, Copy)]
+enum DistinctMemoryStoreCase {
+    DistinctSessions,
+    SharedSessionDistinctParams,
+    SharedSessionReplacedProvider,
+}
+
 /// Adopting managed blobs across two independent `memory://` stores (distinct
-/// `Session` registries or distinct `ObjectStoreParams` within one shared
-/// session) must be rejected rather than silently rebinding the URI to the
-/// target store's unrelated object.
+/// `Session` registries, distinct `ObjectStoreParams` within one shared
+/// session, or a replaced `MemoryStoreProvider` on the same session while the
+/// source still retains its original handle) must be rejected rather than
+/// silently rebinding the URI to the target store's unrelated object.
 #[rstest]
-#[case::distinct_sessions(false)]
-#[case::shared_session_distinct_params(true)]
+#[case::distinct_sessions(DistinctMemoryStoreCase::DistinctSessions)]
+#[case::shared_session_distinct_params(DistinctMemoryStoreCase::SharedSessionDistinctParams)]
+#[case::shared_session_replaced_provider(DistinctMemoryStoreCase::SharedSessionReplacedProvider)]
 #[tokio::test]
 async fn cross_dataset_adoption_rejects_distinct_memory_stores_with_same_uri(
-    #[case] shared_session: bool,
+    #[case] case: DistinctMemoryStoreCase,
 ) {
     use crate::dataset::Session;
+    use lance_io::object_store::providers::memory::MemoryStoreProvider;
     use lance_table_runtime::blob::prepared_blob_batch_to_descriptors;
     use object_store::ObjectStoreExt;
 
@@ -7186,19 +7196,32 @@ async fn cross_dataset_adoption_rejects_distinct_memory_stores_with_same_uri(
     };
 
     let source_session = Arc::new(Session::default());
-    let (target_session, target_params) = if shared_session {
-        (
+    let source = Arc::new(
+        create_mem_dataset(
+            b"source",
+            source_session.clone(),
+            ObjectStoreParams::default(),
+        )
+        .await,
+    );
+    let (target_session, target_params) = match case {
+        DistinctMemoryStoreCase::DistinctSessions => {
+            (Arc::new(Session::default()), ObjectStoreParams::default())
+        }
+        DistinctMemoryStoreCase::SharedSessionDistinctParams => (
             source_session.clone(),
             ObjectStoreParams {
                 list_is_lexically_ordered: Some(true),
                 ..Default::default()
             },
-        )
-    } else {
-        (Arc::new(Session::default()), ObjectStoreParams::default())
+        ),
+        DistinctMemoryStoreCase::SharedSessionReplacedProvider => {
+            source_session
+                .store_registry()
+                .insert("memory", Arc::new(MemoryStoreProvider));
+            (source_session.clone(), ObjectStoreParams::default())
+        }
     };
-    let source =
-        Arc::new(create_mem_dataset(b"source", source_session, ObjectStoreParams::default()).await);
     let target = create_mem_dataset(b"TARGET", target_session, target_params).await;
     let descriptors = prepared_blob_batch_to_descriptors(&make_prepared(true)).unwrap();
     let err =
@@ -7364,5 +7387,173 @@ async fn cross_dataset_adoption_rejects_already_prepared_input() {
     assert!(
         err.to_string().contains("prepared input layout"),
         "expected prepared input rejection, got: {err}"
+    );
+}
+
+/// Adopting an unregistered external blob (`base_id = 0`) must enforce the
+/// target dataset's unregistered external blob settings both during
+/// `prepare_blob_descriptors_for_target` and during write preprocessing.
+#[tokio::test]
+async fn cross_dataset_adoption_enforces_unregistered_external_blob_policy() {
+    use crate::dataset::Session;
+    use lance_table_runtime::session::UnregisteredExternalBlobPolicy;
+
+    let ext_dir = TempStrDir::default();
+    let ext_file = std::path::Path::new(ext_dir.as_str()).join("ext.bin");
+    std::fs::write(&ext_file, b"unregistered-ext").unwrap();
+    let ext_uri = url::Url::from_file_path(&ext_file).unwrap().to_string();
+
+    let source_dir = TempStrDir::default();
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_uri(&ext_uri).unwrap();
+    let source_schema = Arc::new(managed_blob_schema(vec![
+        Field::new("id", DataType::Int32, false),
+        blob_field("blob", true),
+    ]));
+    let source_batch = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![1])), blobs.finish().unwrap()],
+    )
+    .unwrap();
+    let source = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(source_batch)], source_schema),
+            source_dir.as_str(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                allow_external_blob_outside_bases: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+
+    let target_dir = TempStrDir::default();
+    let default_target = seed_blob_table(
+        &target_dir,
+        false,
+        BlobAt::Top,
+        true,
+        WriteParams::default(),
+    )
+    .await;
+
+    let mut scan = source.scan();
+    scan.with_row_address();
+    let descriptors = scan.try_into_batch().await.unwrap();
+
+    // Default target (`allow_external_blob_outside_bases=false`) rejects adoption.
+    let err = crate::dataset::prepare_blob_descriptors_for_target(
+        &source,
+        &default_target,
+        descriptors.clone(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("allow_external_blob_outside_bases=true"),
+        "expected default target rejection, got: {err}"
+    );
+
+    // Session policy `Deny` rejects adoption even when the table handle sets
+    // `allow_external_blob_outside_bases=true`.
+    let deny_session = Arc::new(
+        Session::default()
+            .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny),
+    );
+    let deny_target = DatasetBuilder::from_uri(target_dir.as_str())
+        .with_session(deny_session)
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap();
+    let err = crate::dataset::prepare_blob_descriptors_for_target(
+        &source,
+        &deny_target,
+        descriptors.clone(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("disallowed by the target session"),
+        "expected session Deny rejection, got: {err}"
+    );
+
+    // Target opened with `allow_external_blob_outside_bases=true` allows adoption;
+    // writing still requires `allow_external_blob_outside_bases=true` on WriteParams.
+    let allowed_target = DatasetBuilder::from_uri(target_dir.as_str())
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap();
+    let adopted = crate::dataset::prepare_blob_descriptors_for_target(
+        &source,
+        &allowed_target,
+        descriptors,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let adopted_schema = adopted.schema();
+    let write_err = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(adopted.clone())], adopted_schema.clone()),
+        Arc::new(allowed_target.clone()),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        write_err.to_string().contains("base_id=0"),
+        "expected writer rejection without allow_external_blob_outside_bases, got: {write_err}"
+    );
+
+    // `merge_insert` with default WriteParams also rejects a prepared batch
+    // carrying an unregistered external blob (`base_id=0`).
+    let merge_err = try_merge_by_id(
+        allowed_target.clone(),
+        adopted.clone(),
+        crate::dataset::WhenMatched::UpdateAll,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        merge_err.to_string().contains("base_id=0"),
+        "expected merge_insert rejection without allow_external_blob_outside_bases, got: {merge_err}"
+    );
+
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(adopted)], adopted_schema),
+        Arc::new(allowed_target),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            allow_external_blob_outside_bases: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let reopened = Arc::new(
+        DatasetBuilder::from_uri(target_dir.as_str())
+            .with_allow_external_blob_outside_bases(true)
+            .load()
+            .await
+            .unwrap(),
+    );
+    let last_row = reopened.count_rows(None).await.unwrap() as u64 - 1;
+    let blobs = reopened
+        .take_blobs_by_indices(&[last_row], "blob")
+        .await
+        .unwrap();
+    assert_eq!(
+        blobs[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"unregistered-ext"
     );
 }

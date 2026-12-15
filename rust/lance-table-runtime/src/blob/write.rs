@@ -691,9 +691,14 @@ impl BlobPreprocessor {
                     })?;
                 }
                 BlobKind::External => {
+                    let base_id = blob_ids.value(row);
+                    let uri = uris.value(row);
+                    if base_id == 0 {
+                        self.ensure_prepared_unregistered_external_allowed(field.name(), uri)?;
+                    }
                     output.push(BlobDescriptor::External {
-                        base_id: blob_ids.value(row),
-                        uri: uris.value(row).to_string(),
+                        base_id,
+                        uri: uri.to_string(),
                         offset: positions.value(row),
                         size: sizes.value(row),
                     })?;
@@ -924,10 +929,38 @@ impl BlobPreprocessor {
         )))
     }
 
+    fn ensure_prepared_unregistered_external_allowed(
+        &self,
+        field_name: &str,
+        uri: &str,
+    ) -> Result<()> {
+        if self
+            .external_base_resolver
+            .as_ref()
+            .is_some_and(|resolver| {
+                resolver.unregistered_external_blob_policy
+                    == crate::session::UnregisteredExternalBlobPolicy::Deny
+            })
+        {
+            return Err(Error::invalid_input(
+                "Remote tables only support external blobs under registered storage bases",
+            ));
+        }
+        if !self.allow_external_blob_outside_bases {
+            return Err(Error::invalid_input(format!(
+                "External blob URI '{uri}' in field '{field_name}' has base_id=0 (outside \
+                 registered external bases). Set allow_external_blob_outside_bases=true to store \
+                 it as an absolute external URI."
+            )));
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub async fn validate_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         let selected_rows = vec![true; batch.num_rows()];
         let mut external_uris = Vec::new();
+        let mut unregistered_prepared = Vec::new();
         for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
             collect_external_blob_uris(
                 field,
@@ -935,7 +968,12 @@ impl BlobPreprocessor {
                 &selected_rows,
                 field.name(),
                 &mut external_uris,
+                Some(&mut unregistered_prepared),
             )?;
+        }
+
+        for (field_path, uri) in unregistered_prepared {
+            self.ensure_prepared_unregistered_external_allowed(&field_path, &uri)?;
         }
 
         if self.external_blob_mode == ExternalBlobMode::Reference {
