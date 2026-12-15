@@ -77,28 +77,39 @@ async fn test_drop_columns_from_packed_struct(
     assert_eq!(dataset.fragments().len(), 2);
     let before = dataset.version().version;
 
-    // The stale handle planned its drop before any packed data files existed.
+    let plan_error = dataset.plan_drop_columns(&["s.a"]).unwrap_err();
+    assert!(
+        matches!(plan_error, crate::Error::NotSupported { .. }),
+        "{plan_error}"
+    );
+    assert!(
+        plan_error
+            .to_string()
+            .contains("Cannot drop part of packed struct 's'"),
+        "{plan_error}"
+    );
+
+    // Planning uses the stale snapshot, which has no packed data files.
+    // The commit must check again after rebasing over the append.
+    assert!(stale.plan_drop_columns(&["s.a"])?.field("s.a").is_none());
     for (handle, version) in [(&mut dataset, before), (&mut stale, stale_version)] {
         let error = handle.drop_columns(&["s.a"]).await.unwrap_err();
         assert!(
             matches!(error, crate::Error::NotSupported { .. }),
             "{error}"
         );
-        assert!(
-            error
-                .to_string()
-                .contains("Cannot drop part of packed struct 's'"),
-            "{error}"
-        );
+        assert_eq!(error.to_string(), plan_error.to_string());
         assert_eq!(handle.version().version, version);
     }
     let reopened = Dataset::open(&dir).await?;
     assert_eq!(reopened.version().version, before);
     assert_eq!(reopened.scan().try_into_batch().await?, original);
 
+    let planned = dataset.plan_drop_columns(&["s"])?;
     dataset.drop_columns(&["s"]).await?;
     let reopened = Dataset::open(&dir).await?;
     assert_eq!(reopened.version().version, before + 1);
+    assert_eq!(reopened.schema(), &planned);
     assert_eq!(
         reopened.scan().try_into_batch().await?,
         original.project(&[0])?

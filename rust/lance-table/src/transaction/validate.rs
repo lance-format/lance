@@ -7,7 +7,7 @@
 //! a fragment list that disagrees with the schema, a merge that silently dropped
 //! or rewrote data files — before any manifest is written.
 
-use crate::format::{Fragment, Manifest};
+use crate::format::{Fragment, Manifest, validate_packed_struct_drop};
 use crate::io::deletion::relative_deletion_file_path;
 use crate::transaction::action::Action;
 use crate::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
@@ -410,6 +410,7 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
             schema_fragments_valid(Some(manifest), &manifest.schema, fragments)
         }
         Operation::Project { schema, .. } => {
+            // Recheck the actual input files after rebasing over other commits.
             validate_packed_struct_drop(manifest, schema)?;
             schema_fragments_valid(Some(manifest), schema, manifest.fragments.as_ref())
         }
@@ -463,62 +464,6 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
     };
     result?;
     validate_non_reusable_field_id_operation(manifest, operation)
-}
-
-/// A Project can rebase over newly written files, so check the manifest to
-/// which it will apply. A surviving packed column needs its full child layout.
-fn validate_packed_struct_drop(manifest: &Manifest, schema: &Schema) -> Result<()> {
-    fn drops_child(original: &[Field], projected: &[Field]) -> bool {
-        original.iter().any(|child| {
-            projected
-                .iter()
-                .find(|remaining| remaining.id == child.id)
-                .is_none_or(|remaining| drops_child(&child.children, &remaining.children))
-        })
-    }
-
-    let partial_drops: HashSet<_> = manifest
-        .schema
-        .fields_pre_order()
-        .filter(|field| {
-            field.is_packed_struct()
-                && schema
-                    .field_by_id(field.id)
-                    .is_some_and(|remaining| drops_child(&field.children, &remaining.children))
-        })
-        .map(|field| field.id)
-        .collect();
-    if partial_drops.is_empty() {
-        return Ok(());
-    }
-
-    for file in manifest
-        .fragments
-        .iter()
-        .flat_map(Fragment::referenced_lance_files)
-    {
-        // A packed schema flag alone is insufficient. Older files can mark
-        // structs as packed while storing their children in separate columns.
-        if let Some((&id, _)) = file
-            .fields
-            .iter()
-            .zip(file.column_indices.iter())
-            .find(|&(id, &index)| index >= 0 && partial_drops.contains(id))
-        {
-            let version = file.file_version()?;
-            if matches!(
-                version,
-                ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
-            ) {
-                let path = manifest.schema.field_path(id)?;
-                return Err(Error::not_supported(format!(
-                    "Cannot drop part of packed struct '{}' in Lance {} data file '{}'. Drop the entire packed struct instead.",
-                    path, version, file.path
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Validate non-reusable-field-ID invariants that are independent of one operation.
@@ -1284,7 +1229,6 @@ mod tests {
             .iter()
             .map(|child| child.id)
             .collect();
-        let projected = schema.project(&["s.b"]).unwrap();
         let manifest = Manifest::new(
             schema,
             Arc::new(vec![Fragment {
@@ -1302,6 +1246,7 @@ mod tests {
             Default::default(),
         );
 
+        let projected = crate::format::plan_drop_columns(&manifest, &["s.a"]).unwrap();
         validate_operation(
             Some(&manifest),
             &Operation::Project {
