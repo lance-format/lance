@@ -22,6 +22,7 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
+import org.apache.arrow.vector.types.pojo.Schema;
 
 import java.util.List;
 import java.util.Map;
@@ -160,6 +161,31 @@ public class WriteFragmentBuilder {
    */
   public WriteFragmentBuilder schema(LanceSchema schema) {
     this.schema = schema;
+    return this;
+  }
+
+  /**
+   * Set the target schema as an Arrow schema whose fields carry Lance field IDs in their {@code
+   * lance:field_id} metadata, as returned by {@link LanceSchema#asArrowSchemaWithFieldIds()}.
+   *
+   * <p>Use this instead of {@link #schema(LanceSchema)} when the schema is resolved on a driver and
+   * the write runs on other workers. {@link LanceSchema} is not serializable, while an Arrow {@link
+   * Schema} serializes to Arrow IPC bytes with {@link Schema#toByteArray()} or {@link
+   * Schema#serializeAsMessage()}, so the driver can read the schema of the pinned version once and
+   * pass those bytes to every task, instead of reopening the dataset at each one.
+   *
+   * <p>Every field must carry a Lance field ID: an Arrow schema rebuilt from column names alone
+   * gets fresh positional IDs, which only match the target dataset if its IDs happen to be {@code
+   * 0..n-1}.
+   *
+   * @param schema the target schema, with a Lance field ID in the metadata of every field
+   * @return this builder
+   * @throws IllegalArgumentException if a field carries no Lance field ID, or one that is not an
+   *     integer
+   * @see LanceSchema#fromArrowSchemaWithFieldIds(Schema)
+   */
+  public WriteFragmentBuilder schema(Schema schema) {
+    this.schema = LanceSchema.fromArrowSchemaWithFieldIds(schema);
     return this;
   }
 
