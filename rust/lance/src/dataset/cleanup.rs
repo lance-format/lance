@@ -626,6 +626,9 @@ impl<'a> CleanupOperation<'a> {
     }
 
     /// Execute cleanup by re-evaluating the current dataset state.
+    ///
+    /// File removal returns `NotSupported` if the namespace cannot guarantee
+    /// that version history is derived from storage. [`Self::explain`] remains available.
     pub async fn execute(&self) -> Result<RemovalStats> {
         info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&self.dataset.table_state.uri);
         let cleanup = CleanupTask::new(self, CleanupAction::Execute)?;

@@ -1255,14 +1255,24 @@ def test_managed_tag_retention(managed_tag_history, monkeypatch, operation):
 
     options["error_if_tagged_old_versions"] = False
     plan = preview(**options)
-    stats = execute(**options)
+    with pytest.raises(OSError, match="independent version records"):
+        execute(**options)
+    assert tokens == [None, "more"] * 4
+    assert [v["version"] for v in lance.dataset(**table).versions()] == [1, 2, 3, 4]
+    assert lance.dataset(**table, version=3).to_table()["id"].to_pylist() == [3]
+
+    # Mirror both pins in storage before using the native directory provider.
+    native = lance.dataset(
+        namespace_client=namespace._inner, table_id=table["table_id"]
+    )
+    native.tags.create("catalog_pin", 1)
+    stats = getattr(native, operation)(**options)
     if operation == "cleanup_old_versions":
         assert plan.stats.old_versions == stats.old_versions == 1
     else:
         assert plan.versions == [3]
         assert plan.tagged_but_kept == [1, 2]
         assert stats.versions_removed == 1
-    assert tokens == [None, "more"] * 4
     assert [v["version"] for v in lance.dataset(**table).versions()] == [1, 2, 4]
     for version in (1, 2, 4):
         assert lance.dataset(**table, version=version).to_table()["id"].to_pylist() == [
@@ -1304,7 +1314,25 @@ def test_incomplete_managed_tag_inventory(
     assert lance.dataset(**table, version=1).to_table()["id"].to_pylist() == [1]
 
     monkeypatch.setattr(namespace, "list_table_tags", lambda _: {"tags": {}})
-    assert dataset.cleanup_old_versions(versions=[1]).old_versions == 1
+    with pytest.raises(OSError, match="independent version records"):
+        dataset.cleanup_old_versions(versions=[1])
+
+
+def test_rest_cleanup_preserves_version_files(managed_tag_history, tmp_path):
+    _, table, _ = managed_tag_history
+    config = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
+    with lance.namespace.RestAdapter("dir", config, port=0) as adapter:
+        rest = lance.namespace.RestNamespace(uri=f"http://127.0.0.1:{adapter.port}")
+        table = {**table, "namespace_client": rest}
+        dataset = lance.dataset(**table)
+        before = {p for p in tmp_path.rglob("*") if p.is_file()}
+        assert dataset.explain_expire_versions(before_version=2).versions == [1]
+        with pytest.raises(OSError, match="independent version records"):
+            dataset.expire_versions(before_version=2)
+        with pytest.raises(OSError, match="independent version records"):
+            dataset.cleanup_old_versions(versions=[1])
+        assert {p for p in tmp_path.rglob("*") if p.is_file()} == before
+        assert lance.dataset(**table, version=1).to_table()["id"].to_pylist() == [1]
 
 
 def test_managed_tag_retention_rebound_table(
@@ -1418,8 +1446,15 @@ def test_managed_tag_off_directory_manifest(
     for run in (dataset.explain_cleanup_old_versions, dataset.cleanup_old_versions):
         with pytest.raises(OSError, match="tagged version"):
             run(versions=[1], delete_unverified=True)
-        run(versions=[1, 2], delete_unverified=True, error_if_tagged_old_versions=False)
-        assert pinned_rows() == [1]
+    cleanup = {
+        "versions": [1, 2],
+        "delete_unverified": True,
+        "error_if_tagged_old_versions": False,
+    }
+    assert dataset.explain_cleanup_old_versions(**cleanup).stats.old_versions == 1
+    with pytest.raises(OSError, match="independent version records"):
+        dataset.cleanup_old_versions(**cleanup)
+    assert pinned_rows() == [1]
     assert lance.dataset(**table).to_table()["id"].to_pylist() == [4]
 
 
@@ -1445,21 +1480,23 @@ def test_managed_tag_retention_detached(
 
     assert staged_rows() == [4, 7]
     plan = dataset.explain_cleanup_old_versions(versions=[1], delete_unverified=True)
-    stats = dataset.cleanup_old_versions(versions=[1], delete_unverified=True)
-    assert plan.stats.old_versions == stats.old_versions == 1
+    assert plan.stats.old_versions == 1
+    with pytest.raises(OSError, match="independent version records"):
+        dataset.cleanup_old_versions(versions=[1], delete_unverified=True)
     assert staged_rows() == [4, 7]
     config = {"root": str(tmp_path), "table_version_tracking_enabled": "true"}
     with lance.namespace.RestAdapter("dir", config, port=0) as adapter:
         rest = lance.namespace.RestNamespace(uri=f"http://127.0.0.1:{adapter.port}")
         monkeypatch.setattr(namespace, "_inner", rest)
         plan = dataset.explain_expire_versions(before_version=3)
-        assert plan.versions == [2]
+        assert plan.versions == [1, 2]
         assert plan.stats.versions_retained == 2
         page = rest.list_table_tags(
             ListTableTagsRequest(id=table["table_id"])
         ).to_dict()
         monkeypatch.setattr(namespace, "list_table_tags", lambda _: page)
-        assert dataset.expire_versions(before_version=3).versions_removed == 1
+        with pytest.raises(OSError, match="independent version records"):
+            dataset.expire_versions(before_version=3)
         assert page["tags"]["staged"]["version"] == detached.version
         assert staged_rows() == [4, 7]
 
