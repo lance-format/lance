@@ -351,6 +351,16 @@ pub struct CompositeOperation {
     pub steps: Vec<UserStep>,
 }
 
+/// What merging an operation's deletions on a fragment with those committed
+/// since it read leaves, when it differs from the file the operation wrote.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettledDeletions {
+    /// Some rows are left: this file holds every deleted one.
+    File(DeletionFile),
+    /// No row is left, so the fragment is removed.
+    AllRows,
+}
+
 impl CompositeOperation {
     pub fn new(steps: Vec<UserStep>) -> Self {
         Self { steps }
@@ -387,48 +397,48 @@ impl CompositeOperation {
         }
     }
 
-    /// Install `merged`, a deletion file holding the rows this operation
-    /// deletes from `fragment` and every row deleted from it since it read, in
-    /// place of the one it set. `None` means every row of the fragment is now
-    /// deleted, so the fragment is removed instead.
-    pub fn set_merged_deletions(
-        &mut self,
-        fragment: u64,
-        merged: Option<DeletionFile>,
-    ) -> Result<()> {
+    /// Install the deletions merged for committed `fragment` in the last
+    /// action that sets its deletion file, the one whose file lands.
+    pub fn set_merged_deletions(&mut self, fragment: u64, merged: SettledDeletions) -> Result<()> {
         let action = self.deletion_file_set_on(fragment)?;
         match merged {
-            Some(deletion_file) => {
+            SettledDeletions::File(deletion_file) => {
                 if let Action::SetDeletionFile(set) = action {
                     set.install_merged(deletion_file);
                 }
             }
-            None => {
+            SettledDeletions::AllRows => {
                 *action = Action::RemoveFragment(RemoveFragment::new(Ref::Committed(fragment)));
             }
         }
         Ok(())
     }
 
-    /// The action that sets committed `fragment`'s deletion file, if any.
+    /// The last action that sets committed `fragment`'s deletion file, which
+    /// is the one a reader sees once this operation lands.
     pub fn deletion_file_on(&self, fragment: u64) -> Option<&SetDeletionFile> {
-        self.iter_actions().find_map(|action| match action {
-            Action::SetDeletionFile(set) if set.fragment() == Ref::Committed(fragment) => Some(set),
-            _ => None,
-        })
+        self.iter_actions()
+            .filter_map(|action| match action {
+                Action::SetDeletionFile(set) if set.fragment() == Ref::Committed(fragment) => {
+                    Some(set)
+                }
+                _ => None,
+            })
+            .last()
     }
 
-    /// The action that sets `fragment`'s deletion file.
+    /// The last action that sets `fragment`'s deletion file.
     fn deletion_file_set_on(&mut self, fragment: u64) -> Result<&mut Action> {
         self.steps
             .iter_mut()
             .flat_map(|step| step.actions.iter_mut())
-            .find(
+            .filter(
                 |action| matches!(action, Action::SetDeletionFile(set) if set.fragment() == Ref::Committed(fragment)),
             )
+            .last()
             .ok_or_else(|| {
                 Error::internal(format!(
-                    "an overlap names the deletions of fragment {fragment}, which this \
+                    "merged deletions name fragment {fragment}, whose deletion file this \
                      operation does not set"
                 ))
             })
