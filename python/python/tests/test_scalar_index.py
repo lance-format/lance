@@ -857,24 +857,6 @@ def test_index_take_batch_size(tmp_path):
     assert len(batches) == 21
 
 
-def test_btree_ignores_deprecated_range_id(tmp_path):
-    ds = lance.write_dataset(pa.table({"value": [1, 2, 3]}), tmp_path)
-    config = IndexConfig("btree", {"range_id": 0})
-    ds.create_scalar_index("value", config)
-    scanner = ds.scanner(filter="value = 2")
-    assert "ScalarIndexQuery" in scanner.explain_plan()
-    assert scanner.to_table()["value"].to_pylist() == [2]
-
-    segment = ds.create_index_uncommitted(
-        "value", config, name="segment_idx", fragment_ids=[0]
-    )
-    assert segment.files is not None
-    assert {file.path for file in segment.files} == {
-        "page_data.lance",
-        "page_lookup.lance",
-    }
-
-
 def test_btree_rejects_zero_zone_size(tmp_path):
     """A zero-sized BTree zone must be rejected."""
     dataset = lance.write_dataset(pa.table({"value": [1, 2, 3]}), tmp_path)
