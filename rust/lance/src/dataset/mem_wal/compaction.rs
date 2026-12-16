@@ -23,10 +23,10 @@
 //! ```
 //!
 //! Index segments the SSTables carry are adopted afterwards, best effort,
-//! when they are compatible with the base index; every other index catches up
-//! through `optimize_indices`.
+//! when they are compatible with the base index, as one merged segment per
+//! index and pass; every other index catches up through `optimize_indices`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -123,7 +123,8 @@ pub struct CompactByReferenceStats {
     /// SSTable rows hidden because a newer generation superseded them or they
     /// are tombstones.
     pub deleted_sstable_rows: u64,
-    /// SSTable index segments adopted into base indexes.
+    /// SSTable index segments adopted into base indexes. The segments a pass
+    /// adopts for one index are merged, so each index gains one segment.
     pub adopted_index_segments: usize,
     /// Commit attempts, counting the one that succeeded.
     pub attempts: u32,
@@ -944,6 +945,33 @@ async fn adopt_index_segments(
         return Ok(None);
     }
     let count = new_indices.len();
+    // A key probe searches every segment of the index, so one segment per
+    // SSTable would make each later pass's base lookup slower by the number
+    // of SSTables adopted. Adopt a pass's segments of one index as one.
+    let mut by_name: BTreeMap<String, Vec<IndexMetadata>> = BTreeMap::new();
+    for segment in new_indices {
+        by_name
+            .entry(segment.name.clone())
+            .or_default()
+            .push(segment);
+    }
+    let mut new_indices = Vec::with_capacity(by_name.len());
+    for (_, segments) in by_name {
+        if segments.len() == 1 {
+            new_indices.extend(segments);
+            continue;
+        }
+        match dataset
+            .merge_existing_index_segments(segments.clone())
+            .await
+        {
+            Ok(merged) => new_indices.push(merged),
+            Err(error) => {
+                warn!("merging adopted index segments failed; adopting them separately: {error}");
+                new_indices.extend(segments);
+            }
+        }
+    }
     let transaction = Transaction::new(
         dataset.manifest().version,
         Operation::CreateIndex {

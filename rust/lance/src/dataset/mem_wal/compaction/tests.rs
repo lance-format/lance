@@ -410,6 +410,86 @@ async fn test_adopts_compatible_btree_segment() {
 }
 
 #[tokio::test]
+async fn test_merges_a_pass_s_btree_segments_into_one() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["name"],
+        IndexType::BTree,
+        Some("name_idx".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let mut sstables = Vec::new();
+    for (generation, rows) in [
+        (1, vec![(3, Some("gen1_3")), (4, Some("gen1_4"))]),
+        (2, vec![(5, Some("gen2_5")), (6, Some("gen2_6"))]),
+    ] {
+        let sstable = fixture.sstable(generation, &rows).await;
+        let uri = sstable_uri(
+            &fixture.base_uri,
+            &fixture.dir_id,
+            &fixture.shard_id,
+            &sstable.path,
+        );
+        Dataset::open(&uri)
+            .await
+            .unwrap()
+            .create_index(
+                &["name"],
+                IndexType::BTree,
+                Some("name_idx".to_string()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        sstables.push(sstable);
+    }
+
+    let outcome = fixture.compact(sstables).await.unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.adopted_fragments, 2);
+    assert_eq!(stats.adopted_index_segments, 2);
+
+    // The base segment plus one segment for the whole pass.
+    let base = fixture.base().await;
+    let segments = base.load_indices_by_name("name_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    let covered: RoaringBitmap = segments
+        .iter()
+        .filter_map(|segment| segment.fragment_bitmap.clone())
+        .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap);
+    let all: RoaringBitmap = base
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect();
+    assert_eq!(covered, all);
+
+    for (name, id) in [("gen1_4", 4), ("gen2_5", 5), ("base_1", 1)] {
+        let batch = base
+            .scan()
+            .filter(&format!("name = '{name}'"))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().to_vec(),
+            vec![id],
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_table_without_primary_key_adopts_every_row() {
     let dir = tempfile::tempdir().unwrap();
     let base_uri = format!("{}/base", dir.path().to_str().unwrap());
