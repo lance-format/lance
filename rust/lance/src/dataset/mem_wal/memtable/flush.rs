@@ -1630,6 +1630,94 @@ mod tests {
         assert_eq!(manifest_store.latest().await.unwrap().unwrap(), published);
     }
 
+    /// A generation flushed behind a pending predecessor writes its files,
+    /// then commits only after the predecessor, and never after a failed one.
+    #[tokio::test]
+    async fn a_flush_behind_a_predecessor_commits_after_it() {
+        let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+        let shard_id = Uuid::new_v4();
+        let manifest_store = Arc::new(ShardManifestStore::new(
+            store.clone(),
+            &base_path,
+            "",
+            shard_id,
+            2,
+        ));
+        let (epoch, _manifest) = manifest_store.claim_epoch(0).await.unwrap();
+        let flusher = Arc::new(MemTableFlusher::new(
+            store.clone(),
+            base_path,
+            base_uri,
+            "",
+            shard_id,
+            manifest_store.clone(),
+        ));
+        let schema = create_test_schema();
+        let mut first = MemTable::new(schema.clone(), 1, vec![]).unwrap();
+        let durable = first.insert(create_test_batch(&schema, 10)).await.unwrap() + 1;
+        let mut second = MemTable::new(schema.clone(), 2, vec![]).unwrap();
+        second.insert(create_test_batch(&schema, 10)).await.unwrap();
+        let mut third = MemTable::new(schema.clone(), 3, vec![]).unwrap();
+        third.insert(create_test_batch(&schema, 10)).await.unwrap();
+
+        let (first_tx, first_rx) = watch::channel(None);
+        let second_flush = tokio::spawn({
+            let flusher = flusher.clone();
+            async move {
+                flusher
+                    .flush_after(
+                        &second,
+                        epoch,
+                        2,
+                        durable,
+                        &PredecessorCommit::new(Some(first_rx)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!second_flush.is_finished());
+        assert_eq!(
+            manifest_store
+                .latest()
+                .await
+                .unwrap()
+                .unwrap()
+                .current_generation,
+            1
+        );
+
+        flusher.flush(&first, epoch, 1, durable).await.unwrap();
+        first_tx.send_replace(Some(true));
+        second_flush.await.unwrap().unwrap();
+        let published = manifest_store.latest().await.unwrap().unwrap();
+        assert_eq!(published.current_generation, 3);
+        assert_eq!(
+            published
+                .sstables
+                .iter()
+                .map(|sstable| sstable.generation)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(published.replay_after_wal_entry_position, 2);
+
+        let (failed_tx, failed_rx) = watch::channel(None);
+        failed_tx.send_replace(Some(false));
+        let refused = flusher
+            .flush_after(
+                &third,
+                epoch,
+                3,
+                durable,
+                &PredecessorCommit::new(Some(failed_rx)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::Internal { .. }), "{refused}");
+        assert_eq!(manifest_store.latest().await.unwrap().unwrap(), published);
+    }
+
     /// A flushed generation records what it holds, read back off storage.
     ///
     /// The read goes through the persisted protobuf on purpose: a consumer

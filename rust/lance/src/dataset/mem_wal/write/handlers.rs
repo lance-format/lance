@@ -337,11 +337,11 @@ const FLUSH_RETRY_MAX_DELAY: Duration = Duration::from_secs(10 * 60);
 /// Freezing is done by the writer (via SharedWriterState::freeze_memtable) to ensure
 /// immediate memtable switching, so writes can continue on the new memtable while this
 /// handler flushes in the background.
-/// Flushes frozen memtables, up to `max_concurrent` at a time.
 ///
-/// Concurrent flushes write their data, index, and filter files in parallel,
-/// but each commits the shard manifest only after the generation before it,
-/// so the manifest and its WAL replay position still advance in order.
+/// Up to `max_concurrent` frozen memtables flush at a time. Concurrent flushes
+/// write their data, index, and filter files in parallel, but each commits the
+/// shard manifest only after the generation before it, so the manifest and its
+/// WAL replay position still advance in order.
 pub(super) struct MemTableFlushHandler {
     worker: Arc<MemTableFlushWorker>,
     max_concurrent: usize,
@@ -644,7 +644,7 @@ impl MemTableFlushWorker {
                 }
                 warn!(
                     "MemTable generation {generation} failed to flush; retrying in {delay:?} \
-                     before any later generation flushes: {error}"
+                     before any later generation commits: {error}"
                 );
                 tokio::select! {
                     _ = self.stop_retrying.cancelled() => return Err(error),
