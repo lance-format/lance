@@ -15,10 +15,13 @@ package org.lance.schema;
 
 import org.apache.arrow.c.ArrowArray;
 import org.apache.arrow.c.ArrowSchema;
+import org.apache.arrow.c.CDataDictionaryProvider;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.util.Preconditions;
+import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.util.VectorSchemaRootAppender;
 
 /** Called from native code to run a {@link BatchUdf} over Arrow C Data batches. */
 public final class BatchUdfBridge {
@@ -32,10 +35,11 @@ public final class BatchUdfBridge {
 
   // Invoked by JNI: imports the input batch, runs the UDF, exports the result.
   @SuppressWarnings("unused")
-  private void apply(long inArray, long inSchema, long outArray, long outSchema) {
-    try (VectorSchemaRoot input =
-        Data.importVectorSchemaRoot(
-            allocator, ArrowArray.wrap(inArray), ArrowSchema.wrap(inSchema), null)) {
+  void apply(long inArray, long inSchema, long outArray, long outSchema) {
+    try (CDataDictionaryProvider dictionaries = new CDataDictionaryProvider();
+        VectorSchemaRoot input =
+            Data.importVectorSchemaRoot(
+                allocator, ArrowArray.wrap(inArray), ArrowSchema.wrap(inSchema), dictionaries)) {
       try (VectorSchemaRoot output = udf.apply(input)) {
         Preconditions.checkNotNull(output, "UDF returned null");
         Preconditions.checkArgument(
@@ -43,9 +47,34 @@ public final class BatchUdfBridge {
             "UDF returned %s rows for %s input rows",
             output.getRowCount(),
             input.getRowCount());
-        Data.exportVectorSchemaRoot(
-            allocator, output, null, ArrowArray.wrap(outArray), ArrowSchema.wrap(outSchema));
+        VectorSchemaRoot exportable = inAllocatorTree(output);
+        try {
+          Data.exportVectorSchemaRoot(
+              allocator, exportable, null, ArrowArray.wrap(outArray), ArrowSchema.wrap(outSchema));
+        } finally {
+          if (exportable != output) {
+            exportable.close();
+          }
+        }
       }
     }
+  }
+
+  // Export retains buffers in this allocator, which fails for a UDF output built with an
+  // allocator from another root, so copy such output.
+  private VectorSchemaRoot inAllocatorTree(VectorSchemaRoot output) {
+    for (FieldVector vector : output.getFieldVectors()) {
+      if (vector.getAllocator().getRoot() != allocator.getRoot()) {
+        VectorSchemaRoot copy = VectorSchemaRoot.create(output.getSchema(), allocator);
+        try {
+          VectorSchemaRootAppender.append(copy, output);
+        } catch (RuntimeException e) {
+          copy.close();
+          throw e;
+        }
+        return copy;
+      }
+    }
+    return output;
   }
 }

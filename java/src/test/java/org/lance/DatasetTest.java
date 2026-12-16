@@ -1103,10 +1103,7 @@ public class DatasetTest {
               return output;
             };
         dataset.addColumns(
-            udf,
-            outputSchema,
-            Optional.of(Collections.singletonList("id")),
-            Optional.empty());
+            udf, outputSchema, Optional.of(Collections.singletonList("id")), Optional.empty());
 
         try (LanceScanner scanner = dataset.newScan();
             ArrowReader reader = scanner.scanBatches()) {
@@ -5232,6 +5229,112 @@ public class DatasetTest {
           () ->
               Dataset.create(
                   allocator, stream, tempDir.resolve("missing").toString(), appendNext()));
+    }
+  }
+
+  @Test
+  void testAddColumnsByBatchUdfReadsNarrowDecimal(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("batch-udf-decimal").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      createDecimal32Dataset(path, allocator);
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        Schema schema =
+            new Schema(
+                Collections.singletonList(
+                    Field.nullable("first_d", new ArrowType.Decimal(38, 2, 128))));
+        dataset.addColumns(
+            input -> {
+              DecimalVector decimals = (DecimalVector) input.getVector("d");
+              BigDecimal first = decimals.getObject(0);
+              VectorSchemaRoot output = VectorSchemaRoot.create(schema, allocator);
+              output.allocateNew();
+              DecimalVector copy = (DecimalVector) output.getVector("first_d");
+              for (int i = 0; i < input.getRowCount(); i++) {
+                copy.setSafe(i, first);
+              }
+              output.setRowCount(input.getRowCount());
+              return output;
+            },
+            schema,
+            Optional.empty(),
+            Optional.of(4L));
+        try (LanceScanner scanner = dataset.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          while (reader.loadNextBatch()) {
+            VectorSchemaRoot root = reader.getVectorSchemaRoot();
+            IntVector ids = (IntVector) root.getVector("id");
+            DecimalVector copy = (DecimalVector) root.getVector("first_d");
+            for (int i = 0; i < root.getRowCount(); i++) {
+              assertEquals(
+                  BigDecimal.valueOf(ids.get(i) <= 4 ? 1 : 5).setScale(2), copy.getObject(i));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testAddColumnsByBatchUdfRejectsOutputSchemaMismatch(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("batch-udf-schema").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset fixture = new TestUtils.SimpleTestDataset(allocator, path);
+      fixture.createEmptyDataset().close();
+      try (Dataset dataset = fixture.write(1, 5)) {
+        Field a = Field.nullable("a", new ArrowType.Int(32, true));
+        Field b = Field.nullable("b", new ArrowType.Int(32, true));
+        Schema declared = new Schema(Arrays.asList(a, b));
+        Schema actual = new Schema(Arrays.asList(b, a));
+        RuntimeException error =
+            assertThrows(
+                RuntimeException.class,
+                () ->
+                    dataset.addColumns(
+                        input -> {
+                          VectorSchemaRoot output = VectorSchemaRoot.create(actual, allocator);
+                          output.allocateNew();
+                          for (int i = 0; i < input.getRowCount(); i++) {
+                            ((IntVector) output.getVector("a")).setSafe(i, 100);
+                            ((IntVector) output.getVector("b")).setSafe(i, 200);
+                          }
+                          output.setRowCount(input.getRowCount());
+                          return output;
+                        },
+                        declared,
+                        Optional.empty(),
+                        Optional.of(2L)));
+        assertTrue(error.getMessage().contains("declared output schema"), error.getMessage());
+        assertFalse(
+            dataset.getSchema().getFields().stream().anyMatch(f -> f.getName().equals("a")));
+      }
+    }
+  }
+
+  @Test
+  @org.junit.jupiter.api.Timeout(60)
+  void testAddColumnsByBatchUdfAllowsReentrantRead(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("batch-udf-reentry").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset fixture = new TestUtils.SimpleTestDataset(allocator, path);
+      fixture.createEmptyDataset().close();
+      try (Dataset dataset = fixture.write(1, 1)) {
+        Schema schema =
+            new Schema(
+                Collections.singletonList(Field.nullable("copy", new ArrowType.Int(32, true))));
+        dataset.addColumns(
+            input -> {
+              dataset.getSchema();
+              VectorSchemaRoot output = VectorSchemaRoot.create(schema, allocator);
+              output.allocateNew();
+              output.setRowCount(input.getRowCount());
+              return output;
+            },
+            schema,
+            Optional.empty(),
+            Optional.empty());
+        assertTrue(
+            dataset.getSchema().getFields().stream().anyMatch(f -> f.getName().equals("copy")));
+      }
     }
   }
 }

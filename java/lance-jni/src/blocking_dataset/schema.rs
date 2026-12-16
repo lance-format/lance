@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET};
-use crate::arrow_compat::{reject_java_narrow_decimals, reject_java_narrow_decimals_in_type};
+use crate::arrow_compat::{
+    reject_java_narrow_decimals, reject_java_narrow_decimals_in_type, widen_batch_for_java,
+};
 use crate::block_on;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -309,12 +311,15 @@ fn inner_add_columns_by_batch_udf(
 
     let jvm = env.get_java_vm()?;
     let bridge = env.new_global_ref(bridge)?;
+    let declared_schema = output_schema.clone();
 
     let mapper = move |batch: &RecordBatch| -> lance_core::Result<RecordBatch> {
         let mut env = jvm.attach_current_thread().map_err(|e| {
             lance_core::Error::internal(format!("BatchUdf failed to attach JVM thread: {e}"))
         })?;
-        let data = StructArray::from(batch.clone()).into_data();
+        let batch = widen_batch_for_java(batch.clone())
+            .map_err(|e| lance_core::Error::internal(format!("BatchUdf export failed: {e}")))?;
+        let data = StructArray::from(batch).into_data();
         let (mut in_array, mut in_schema) = to_ffi(&data)
             .map_err(|e| lance_core::Error::internal(format!("BatchUdf export failed: {e}")))?;
         let mut out_array = FFI_ArrowArray::empty();
@@ -342,6 +347,25 @@ fn inner_add_columns_by_batch_udf(
             .map_err(|e| lance_core::Error::internal(format!("BatchUdf import failed: {e}")))?;
         reject_java_narrow_decimals_in_type(&data_type)
             .map_err(|e| lance_core::Error::invalid_input(e.to_string()))?;
+        // Field IDs are inferred from the returned layout, so a mismatch would persist
+        // values under the wrong columns.
+        let layout_matches = match &data_type {
+            DataType::Struct(fields) => {
+                fields.len() == declared_schema.fields().len()
+                    && fields
+                        .iter()
+                        .zip(declared_schema.fields())
+                        .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type())
+            }
+            _ => false,
+        };
+        if !layout_matches {
+            return Err(lance_core::Error::invalid_input(format!(
+                "BatchUdf returned {data_type:?}, which does not match the declared output \
+                 schema {:?}",
+                declared_schema.fields()
+            )));
+        }
         let array_data = unsafe { from_ffi_and_data_type(out_array, data_type) }
             .map_err(|e| lance_core::Error::internal(format!("BatchUdf import failed: {e}")))?;
         Ok(RecordBatch::from(StructArray::from(array_data)))
@@ -353,13 +377,17 @@ fn inner_add_columns_by_batch_udf(
         result_checkpoint: None,
     });
 
+    // The UDF may re-enter this Dataset. Run on a clone so the native field guard is not held,
+    // then publish the result.
+    let mut working_dataset = {
+        let dataset_guard =
+            unsafe { env.get_rust_field::<_, _, BlockingDataset>(&java_dataset, NATIVE_DATASET) }?;
+        dataset_guard.inner.clone()
+    };
+    block_on(working_dataset.add_columns(transform, read_columns, batch_size))?;
     let mut dataset_guard =
-        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
-    block_on(
-        dataset_guard
-            .inner
-            .add_columns(transform, read_columns, batch_size),
-    )?;
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(&java_dataset, NATIVE_DATASET) }?;
+    dataset_guard.inner = working_dataset;
     Ok(())
 }
 
