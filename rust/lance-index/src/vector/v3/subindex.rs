@@ -220,6 +220,16 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
     where
         Self: Sized;
 
+    /// Clone the immutable sub-index for a query that attaches its own storage.
+    /// Implementations with shared backing allocations should override this.
+    #[doc(hidden)]
+    fn clone_for_query(&self) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        Self::load(self.to_batch()?)
+    }
+
     /// Encode the sub index into a record batch
     fn to_batch(&self) -> Result<RecordBatch>;
 }
