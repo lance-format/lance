@@ -123,12 +123,18 @@ mod tests {
     use super::super::{MiniBlockBuffers, MiniBlockCacheableState, MiniBlockScheduler};
     use super::*;
     use crate::EncodingsIo;
+    use crate::decoder::{FilterExpression, SchedulerContext, StructuralFieldScheduler};
+    use crate::encodings::logical::list::StructuralListScheduler;
     use crate::encodings::logical::primitive::{
-        StructuralPageScheduler,
+        PageSchedulingContext, StructuralPageScheduler, StructuralPrimitiveFieldScheduler,
         chunk_index::{PrefixSums, RowMapping},
     };
+    use crate::encodings::logical::r#struct::StructuralStructScheduler;
     use crate::encodings::physical::value::ValueDecompressor;
     use crate::format::metadata;
+    use crate::repdef::DefinitionInterpretation::{AllValidItem, AllValidList, NullableItem};
+    use arrow_schema::{DataType, Field as ArrowField, Fields};
+    use lance_core::cache::LanceCache;
     use std::{
         ops::Range,
         sync::{Arc, Mutex},
@@ -323,7 +329,6 @@ mod tests {
 
     #[test]
     fn test_miniblock_keeps_variable_width_leaves_together() {
-        use arrow_schema::DataType;
         let io: Arc<dyn EncodingsIo> = Arc::new(RecordingIo::default());
         let mut page = large_page();
         let ranges = [0..3, 4..18, 19..24];
@@ -346,23 +351,80 @@ mod tests {
 
     #[test]
     fn test_miniblock_keeps_fixed_size_list_children_together() {
-        use crate::repdef::DefinitionInterpretation::{AllValidItem, AllValidList, NullableItem};
         let mut page = large_page();
         let io: Arc<dyn EncodingsIo> = Arc::new(RecordingIo::default());
         // The first two chunks hold eight child rows, which would cut a
         // parent of dimension three in the middle. An intervening list
         // layer still leaves the outer fixed-size-list grouping unknown.
-        for layers in [
-            vec![AllValidItem, NullableItem],
-            vec![AllValidItem, AllValidList, AllValidItem],
+        for (layers, struct_depth) in [
+            (vec![AllValidItem, NullableItem], 0),
+            (vec![AllValidItem, AllValidList, AllValidItem], 0),
+            // FixedSizeList<Struct<List<Int16>>, 3> still scales child rows.
+            (
+                vec![AllValidItem, AllValidList, NullableItem, AllValidItem],
+                1,
+            ),
         ] {
             page.def_meaning = layers.into();
             let tasks = page
-                .schedule_ranges(std::slice::from_ref(&(0..24)), &io)
+                .schedule_ranges_with_context(
+                    std::slice::from_ref(&(0..24)),
+                    &io,
+                    PageSchedulingContext {
+                        struct_depth,
+                        ..Default::default()
+                    },
+                )
                 .unwrap();
             assert_eq!(tasks.len(), 1);
             assert_eq!(tasks[0].num_rows, 24);
         }
+    }
+
+    #[rstest::rstest]
+    #[case::single_page(1)]
+    #[case::multiple_pages(2)]
+    fn test_struct_list_miniblock_shards_through_field_scheduler(#[case] pages: u64) {
+        const PAGE_ROWS: u64 = 24;
+        let leaf = StructuralPrimitiveFieldScheduler::from_test_pages((0..pages).map(|i| {
+            let mut page = large_page();
+            page.def_meaning = Arc::from([AllValidItem, AllValidList, NullableItem]);
+            (i * PAGE_ROWS..(i + 1) * PAGE_ROWS, page)
+        }));
+        let list = StructuralListScheduler::new(Box::new(leaf));
+        let fields = Fields::from(vec![ArrowField::new(
+            "values",
+            DataType::new_list(DataType::UInt8, false),
+            false,
+        )]);
+        let nested = StructuralStructScheduler::new(vec![Box::new(list)], fields.clone());
+        // The synthetic root contributes a path index but no definition layer.
+        let root = StructuralStructScheduler::new(
+            vec![Box::new(nested)],
+            vec![ArrowField::new(
+                "observation",
+                DataType::Struct(fields),
+                true,
+            )]
+            .into(),
+        );
+        let mut context = SchedulerContext::new(
+            Arc::new(RecordingIo::default()),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let mut job = root
+            .schedule_ranges(
+                std::slice::from_ref(&(0..pages * PAGE_ROWS)),
+                &FilterExpression::no_filter(),
+            )
+            .unwrap();
+        let first = job.schedule_next(&mut context).unwrap();
+        assert_eq!(first.len(), 1);
+        let rows = first[0].rows_scheduled;
+        assert!(
+            (1..PAGE_ROWS).contains(&rows),
+            "first shard scheduled {rows} rows"
+        );
     }
 
     #[tokio::test]
@@ -443,11 +505,21 @@ mod tests {
         assert_eq!(buffer.bypass.0.lock().unwrap().len(), 1);
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum ListShape {
+        Direct,
+        Struct,
+        ListOfStruct,
+    }
+
+    #[rstest::rstest]
+    #[case::direct(ListShape::Direct)]
+    #[case::struct_list(ListShape::Struct)]
+    #[case::list_struct_list(ListShape::ListOfStruct)]
     #[tokio::test]
-    async fn test_miniblock_split_load_round_trip_and_midstream_fault() {
-        use arrow_array::{Array, ArrayRef, Int16Array, ListArray};
+    async fn test_miniblock_split_load_round_trip_and_midstream_fault(#[case] shape: ListShape) {
+        use arrow_array::{Array, ArrayRef, Int16Array, ListArray, StructArray, cast::AsArray};
         use arrow_buffer::{NullBuffer, OffsetBuffer};
-        use arrow_schema::{DataType, Field as ArrowField};
         use arrow_select::concat::concat;
         use std::collections::{HashSet, VecDeque};
 
@@ -456,9 +528,7 @@ mod tests {
         use crate::encoder::{
             ColumnIndexSequence, EncodingOptions, MIN_PAGE_BUFFER_ALIGNMENT, OutOfLineBuffers,
         };
-        use crate::encodings::logical::{
-            list::StructuralListDecoder, primitive::StructuralPrimitiveFieldDecoder,
-        };
+        use crate::encodings::logical::r#struct::StructuralStructDecoder;
         use crate::format::metadata::page_layout::Layout;
         use crate::repdef::RepDefBuilder;
         use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
@@ -535,6 +605,12 @@ mod tests {
             (true, 1900),
         ];
         for (row_idx, &(is_valid, len)) in row_specs.iter().enumerate() {
+            // The outer list needs more bits per level. Keep its rep/def stream in one page.
+            let len = if shape == ListShape::ListOfStruct {
+                len * 3 / 5
+            } else {
+                len
+            };
             valid.push(is_valid);
             lengths.push(len);
             for j in 0..len {
@@ -543,15 +619,39 @@ mod tests {
         }
         let item_field = Arc::new(ArrowField::new("item", DataType::Int16, true));
         let list_field = ArrowField::new("series", DataType::List(item_field.clone()), true);
-        let input = Arc::new(ListArray::new(
-            item_field.clone(),
+        let mut input: ArrayRef = Arc::new(ListArray::new(
+            item_field,
             OffsetBuffer::from_lengths(lengths),
             Arc::new(Int16Array::from(values)),
             Some(NullBuffer::from(valid)),
         ));
 
+        if shape != ListShape::Direct {
+            input = Arc::new(StructArray::new(
+                vec![list_field].into(),
+                vec![input],
+                Some(NullBuffer::from_iter((0..row_specs.len()).map(|i| i != 7))),
+            ));
+        }
+        if shape == ListShape::ListOfStruct {
+            // Keep the same row count while exercising empty and multi-item outer lists.
+            input = Arc::new(ListArray::new(
+                Arc::new(ArrowField::new("item", input.data_type().clone(), true)),
+                OffsetBuffer::from_lengths([2, 0, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+                input,
+                None,
+            ));
+        }
+        let path = match shape {
+            ListShape::Direct => VecDeque::from([0]),
+            ListShape::Struct | ListShape::ListOfStruct => VecDeque::from([0, 0]),
+        };
+        let field = ArrowField::new("data", input.data_type().clone(), true);
+        let make_decoder =
+            || StructuralStructDecoder::new(vec![field.clone()].into(), true, true, false).unwrap();
+
         // Encode into a single 2.2 dense MiniBlock page.
-        let lance_field = lance_core::datatypes::Field::try_from(&list_field).unwrap();
+        let lance_field = lance_core::datatypes::Field::try_from(&field).unwrap();
         let strategy = test_encoding_strategy(TestEncoding::StructuralU32);
         let mut col_seq = ColumnIndexSequence::default();
         let options = EncodingOptions {
@@ -566,7 +666,7 @@ mod tests {
         let mut external = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
         let mut tasks = encoder
             .maybe_encode(
-                input.clone() as ArrayRef,
+                input.clone(),
                 &mut external,
                 RepDefBuilder::default(),
                 0,
@@ -640,9 +740,7 @@ mod tests {
         for &ranges in selections {
             let expected_parts: Vec<ArrayRef> = ranges
                 .iter()
-                .map(|r| {
-                    Arc::new(input.slice(r.start as usize, (r.end - r.start) as usize)) as ArrayRef
-                })
+                .map(|r| input.slice(r.start as usize, (r.end - r.start) as usize))
                 .collect();
             let expected_refs: Vec<&dyn Array> =
                 expected_parts.iter().map(|a| a.as_ref()).collect();
@@ -652,7 +750,7 @@ mod tests {
                 let rec = BytesRecordingIo::new(raw_bytes.clone(), None);
                 let io: Arc<dyn EncodingsIo> = rec.clone();
                 let load_tasks = scheduler
-                    .schedule_ranges_with_policy(ranges, &io, 512, 512)
+                    .schedule_ranges_with_policy(ranges, &io, path.len() - 1, 512, 512)
                     .unwrap();
                 assert!(
                     load_tasks.len() >= 3,
@@ -666,10 +764,7 @@ mod tests {
                 );
                 assert!(!rec.calls.lock().unwrap()[0].1);
 
-                let mut field_decoder = StructuralListDecoder::new(
-                    Box::new(StructuralPrimitiveFieldDecoder::new(&item_field, true)),
-                    list_field.data_type().clone(),
-                );
+                let mut field_decoder = make_decoder();
                 let mut prev_calls = 1;
                 for (idx, task) in load_tasks.into_iter().enumerate() {
                     let decoder = task.decoder_fut.await.unwrap();
@@ -691,7 +786,7 @@ mod tests {
                     field_decoder
                         .accept_page(LoadedPageShard {
                             decoder,
-                            path: VecDeque::new(),
+                            path: path.clone(),
                         })
                         .unwrap();
                 }
@@ -715,7 +810,7 @@ mod tests {
                 while remaining > 0 {
                     let take = remaining.min(drain_step);
                     let arr = field_decoder.drain(take).unwrap().decode().unwrap().array;
-                    batches.push(arr);
+                    batches.push(arr.as_struct().column(0).clone());
                     remaining -= take;
                 }
                 let batch_refs: Vec<&dyn Array> = batches.iter().map(|a| a.as_ref()).collect();
@@ -744,6 +839,7 @@ mod tests {
             .schedule_ranges_with_policy(
                 std::slice::from_ref(&(0..input.len() as u64)),
                 &failing_io,
+                path.len() - 1,
                 512,
                 512,
             )
@@ -752,14 +848,11 @@ mod tests {
         let first_task = tasks.next().unwrap();
         let first_rows = first_task.num_rows;
         assert!(first_rows > 0 && (first_rows as usize) < input.len());
-        let mut prefix_decoder = StructuralListDecoder::new(
-            Box::new(StructuralPrimitiveFieldDecoder::new(&item_field, true)),
-            list_field.data_type().clone(),
-        );
+        let mut prefix_decoder = make_decoder();
         prefix_decoder
             .accept_page(LoadedPageShard {
                 decoder: first_task.decoder_fut.await.unwrap(),
-                path: VecDeque::new(),
+                path,
             })
             .unwrap();
         let prefix = prefix_decoder
@@ -769,7 +862,7 @@ mod tests {
             .unwrap()
             .array;
         assert_eq!(
-            prefix.to_data(),
+            prefix.as_struct().column(0).to_data(),
             input.slice(0, first_rows as usize).to_data()
         );
         let Err(err) = tasks.next().unwrap().decoder_fut.await else {

@@ -1666,15 +1666,16 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
     ) -> Result<Vec<PageLoadTask>> {
-        self.schedule_ranges_with_tile_budget(ranges, io, None)
+        self.schedule_ranges_with_context(ranges, io, Default::default())
     }
 
-    fn schedule_ranges_with_tile_budget(
+    fn schedule_ranges_with_context(
         &self,
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
-        tile_fill_budget: Option<&Arc<std::sync::atomic::AtomicU64>>,
+        context: super::super::PageSchedulingContext<'_>,
     ) -> Result<Vec<PageLoadTask>> {
+        let tile_fill_budget = context.tile_fill_budget;
         let state = self
             .state
             .as_ref()
