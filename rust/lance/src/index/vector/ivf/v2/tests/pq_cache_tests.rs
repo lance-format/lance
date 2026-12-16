@@ -417,3 +417,61 @@ async fn pq_cache_respects_read_budget(
     drop(holder);
     assert_eq!(budget.reserved_bytes(), 0);
 }
+
+#[rstest]
+#[tokio::test]
+async fn gate_pq_resident_partitions_admit_together(#[values(false, true)] hnsw: bool) {
+    use std::sync::Arc;
+
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    use crate::index::vector::ivf::search_memory::{PartitionSearchMemory, SegmentSearchMemory};
+
+    let (_dir, dataset, uuid) = make_pq_index(8, DistanceType::L2, hnsw).await;
+    let index = dataset
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let cold = index
+        .ivf_partition_load_bytes(0)
+        .await
+        .unwrap()
+        .expect("PQ partitions report their load size");
+    assert!(cold > 0);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * cold as usize));
+    let search = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let segment = SegmentSearchMemory::new(search.clone(), &index);
+    let first = segment.try_reserve(0).await.expect("cold partition fits");
+    assert_eq!(pool.reserved(), cold as usize);
+
+    if hnsw {
+        let ivf = index
+            .as_any()
+            .downcast_ref::<super::super::IVFIndex<HNSW, ProductQuantizer>>()
+            .unwrap();
+        ivf.load_partition(0, true, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+    } else {
+        let ivf = index.as_any().downcast_ref::<IvfPq>().unwrap();
+        ivf.load_partition(0, true, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+    }
+    drop(first);
+    assert_eq!(
+        index.ivf_partition_load_bytes(0).await.unwrap(),
+        Some(0),
+        "a warm PQ partition brings no new memory into the search"
+    );
+    let first = segment
+        .try_reserve(0)
+        .await
+        .expect("warm partition admitted");
+    let second = segment
+        .try_reserve(0)
+        .await
+        .expect("warm partition must not serialize probes behind the first");
+    assert_eq!(pool.reserved(), 0);
+    drop((first, second));
+}

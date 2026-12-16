@@ -4453,9 +4453,18 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         {
             return Ok(None);
         }
-        let key = IVFPartitionKey::<S, Q>::new(partition_id);
-        if is_resident(&self.index_cache, &key).await {
-            return Ok(Some(0));
+        if Q::quantization_type() == QuantizationType::Product {
+            // Product partitions are cached as PQ code bodies, not as full
+            // partition entries, so residency lives under `PqPartitionKey`.
+            let key = PqPartitionKey::<S>::new(partition_id);
+            if is_resident(&self.index_cache, &key).await {
+                return Ok(Some(0));
+            }
+        } else {
+            let key = IVFPartitionKey::<S, Q>::new(partition_id);
+            if is_resident(&self.index_cache, &key).await {
+                return Ok(Some(0));
+            }
         }
         if let Some(bytes) = self
             .payload_bytes()?
