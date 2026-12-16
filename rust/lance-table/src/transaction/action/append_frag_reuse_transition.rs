@@ -569,25 +569,46 @@ mod tests {
         );
     }
 
+    fn vector_details() -> Option<Arc<prost_types::Any>> {
+        Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.index.pb.VectorIndexDetails".to_string(),
+            value: vec![],
+        }))
+    }
+
     /// The history translates row addresses, so it cannot record moves on a
     /// table holding an index of stable row ids.
-    #[test]
-    fn test_a_transition_is_rejected_beside_a_row_id_index() {
+    #[rstest]
+    #[case::legacy_without_details(None, 1, false)]
+    #[case::legacy_vector(vector_details(), 3, false)]
+    #[case::vector(vector_details(), 4, true)]
+    fn test_a_transition_needs_every_index_to_store_row_addresses(
+        #[case] index_details: Option<Arc<prost_types::Any>>,
+        #[case] index_version: i32,
+        #[case] is_allowed: bool,
+    ) {
         let manifest = table(3, true);
-        let mut row_id_index = sample_index_metadata("by_id");
-        row_id_index.index_details = None;
+        let index = IndexMetadata {
+            index_details,
+            index_version,
+            ..sample_index_metadata("idx")
+        };
 
-        let error = commit(
+        let result = commit(
             &manifest,
             compaction(&[0], 0, true, Some(ordered(survivors(&[0], &[])))),
-            vec![row_id_index],
-        )
-        .unwrap_err();
-
-        assert!(
-            error.to_string().contains("stores stable row ids"),
-            "{error}"
+            vec![index],
         );
+
+        if is_allowed {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("stores stable row ids"),
+                "{error}"
+            );
+        }
     }
 
     /// A compaction may move covered rows without recording a transition:
