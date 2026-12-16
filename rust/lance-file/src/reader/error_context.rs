@@ -15,7 +15,7 @@ use super::CachedProjectionPlan;
 
 #[derive(Debug)]
 struct ReadFileError {
-    path: Arc<Path>,
+    path: Path,
     source: Box<dyn std::error::Error + Send + Sync>,
 }
 
@@ -31,7 +31,7 @@ impl std::error::Error for ReadFileError {
     }
 }
 
-pub(super) fn with_file_context(path: &Arc<Path>, error: Error) -> Error {
+pub(super) fn with_file_context(path: &Path, error: Error) -> Error {
     let context = |source| {
         Box::new(ReadFileError {
             path: path.clone(),
@@ -46,7 +46,7 @@ pub(super) fn with_file_context(path: &Arc<Path>, error: Error) -> Error {
             source,
             location,
             backtrace,
-        } if section != **path => Error::CorruptFile {
+        } if section != *path && !source.is::<ReadFileError>() => Error::CorruptFile {
             path: section,
             source: context(source),
             location,
@@ -111,47 +111,4 @@ pub(super) fn map_blocking(
         }),
         plan.arrow_schema.clone(),
     ))
-}
-
-#[cfg(test)]
-pub(super) async fn check_decode_errors(
-    reader: super::FileReader,
-    path: &Path,
-    stream_error: &Error,
-) {
-    let check = |error: &Error| {
-        assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
-        assert_eq!(
-            error.to_string().matches(path.as_ref()).count(),
-            1,
-            "{error}"
-        );
-    };
-    check(stream_error);
-    let mut tasks = reader
-        .read_tasks(
-            lance_io::ReadBatchParams::RangeFull,
-            1024,
-            None,
-            super::FilterExpression::no_filter(),
-        )
-        .await
-        .unwrap();
-    check(&tasks.next().await.unwrap().task.await.unwrap_err());
-    let error = tokio::task::spawn_blocking(move || {
-        reader
-            .read_stream_projected_blocking(
-                lance_io::ReadBatchParams::RangeFull,
-                1024,
-                None,
-                super::FilterExpression::no_filter(),
-            )
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap_err()
-    })
-    .await
-    .unwrap();
-    check(&Error::from(error));
 }

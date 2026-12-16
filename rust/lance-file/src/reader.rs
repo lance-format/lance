@@ -316,6 +316,7 @@ impl FileMetadataIndex {
             decode_column,
         )
         .await
+        .map_err(|error| with_file_context(path, error))
     }
 
     fn validate_column_indices(&self, column_indices: &[u32]) -> Result<()> {
@@ -2182,7 +2183,8 @@ impl DecodeEngine {
                 &self.scheduler,
                 &self.cache,
             )
-            .await?;
+            .await
+            .map_err(|error| with_file_context(&self.path, error))?;
         let projection = &prepared.decoder_projection;
         let mut leaves = Vec::new();
         let list_structure = &self.options.decoder_config.list_structure;
@@ -2406,7 +2408,8 @@ impl DecodeEngine {
                 &self.scheduler,
                 &self.cache,
             )
-            .await?;
+            .await
+            .map_err(|error| with_file_context(&self.path, error))?;
         let plan = self.build_plan(original, prepared, read_len, output_schema)?;
         self.store_cached_plan(is_base, plan.clone());
         Ok(plan)
@@ -3691,6 +3694,8 @@ impl EncodedBatchReaderExt for EncodedBatch {
     }
 }
 
+#[cfg(test)]
+mod error_context_tests;
 #[cfg(test)]
 mod metadata_tests;
 #[cfg(test)]
