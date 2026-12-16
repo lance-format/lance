@@ -412,15 +412,22 @@ impl ByReferenceCompactionPlan {
         self.batch_keys
     }
 
-    /// Run every join task in this process, `concurrency` at a time, reading
-    /// the batch's keys once for all of them. `dataset` is the table, at any
-    /// version.
+    /// Run `tasks` of this plan in this process, `concurrency` at a time,
+    /// reading the batch's keys once for all of them. `dataset` is the table,
+    /// at any version. A worker given several tasks runs them this way.
     pub async fn execute_tasks(
         &self,
         dataset: &Dataset,
+        tasks: &[ByReferenceCompactionTask],
         concurrency: usize,
     ) -> Result<Vec<ByReferenceTaskResult>> {
-        if self.tasks.is_empty() {
+        if let Some(task) = tasks.iter().find(|task| task.plan_id != self.plan_id) {
+            return Err(Error::invalid_input(format!(
+                "join task {} does not belong to this plan",
+                task.task_index
+            )));
+        }
+        if tasks.is_empty() {
             return Ok(Vec::new());
         }
         let dataset = dataset.checkout_version(self.read_version).await?;
@@ -428,7 +435,7 @@ impl ByReferenceCompactionPlan {
             read_batch_keys(&dataset, &self.sstable_uris(), &self.key_field_ids, false).await?;
         join_in_process(
             Arc::new(dataset),
-            self.tasks.clone(),
+            tasks.to_vec(),
             Arc::new(keys),
             concurrency,
         )

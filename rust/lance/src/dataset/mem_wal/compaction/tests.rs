@@ -759,7 +759,7 @@ async fn test_distributed_plan_tasks_and_commit() {
         results.push(serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap());
     }
     // One process may run every task, sharing one read of the keys.
-    let mut shared = plan.execute_tasks(&worker, 2).await.unwrap();
+    let mut shared = plan.execute_tasks(&worker, plan.tasks(), 2).await.unwrap();
     shared.sort_by_key(|result| result.task_index);
     assert_eq!(
         shared
