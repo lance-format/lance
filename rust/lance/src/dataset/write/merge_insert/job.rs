@@ -1469,8 +1469,19 @@ impl MergeInsertJob {
 
         // Assert that the execution produces no output (this is a write operation)
         if let Some(batch) = stream.next().await {
-            let batch = batch?;
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(error) => {
+                    if let Some(payloads) = created_blob_payloads(plan.as_ref()) {
+                        payloads.delete_all().await;
+                    }
+                    return Err(error.into());
+                }
+            };
             if batch.num_rows() > 0 {
+                if let Some(payloads) = created_blob_payloads(plan.as_ref()) {
+                    payloads.delete_all().await;
+                }
                 return Err(Error::invalid_input(format!(
                     "Expected no output from write operation, got {} rows",
                     batch.num_rows()
