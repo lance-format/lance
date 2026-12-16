@@ -514,13 +514,26 @@ def _coerce_query_vector(
             _check_for_numpy(query)
             and type(query) is np.ndarray
             and query.ndim == 2
-            and query.dtype == np.float32
+            and (
+                query.dtype in (np.float16, np.float32)
+                or (query.dtype == np.float64 and query.flags.c_contiguous)
+            )
             and dim > 0
             # The Arrow cast advances its int32 offset once past the last row.
             and query.size + dim <= np.iinfo(np.int32).max
         ):
-            # Keep the query independent of subsequent writes to the input matrix.
-            values = pa.array(query.copy(order="C").reshape(-1), from_pandas=True)
+            if query.dtype == np.float64:
+                # Narrow in Arrow like a single query. A NumPy cast can raise
+                # under strict error settings. Only flatten doubles without a copy.
+                values = pa.array(
+                    query.reshape(-1), type=pa.float32(), from_pandas=True
+                )
+            else:
+                # PyArrow 14 cannot widen float16. Copy float32 inputs too so
+                # later writes to the matrix cannot change the query.
+                values = pa.array(
+                    query.astype(np.float32, order="C").reshape(-1), from_pandas=True
+                )
             vectors = pa.FixedSizeListArray.from_arrays(values, dim)
             return vectors.cast(pa.list_(pa.float32())), dim
         multivector_query = []

@@ -60,8 +60,9 @@ def test_valid_vector_inputs(value):
 
 
 @pytest.mark.parametrize("contiguous", [False, True], ids=["strided", "contiguous"])
-def test_coerce_numpy_batch_owns_values(contiguous):
-    matrix = np.array([[1, 9, np.nan], [2, 9, 3]], dtype=np.float32)[::-1, ::2]
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+def test_coerce_numpy_batch_owns_values(contiguous, dtype):
+    matrix = np.array([[1, 9, np.nan], [2, 9, 3]], dtype=dtype)[::-1, ::2]
     if contiguous:
         matrix = np.ascontiguousarray(matrix)
     query, dim = _coerce_query_vector(matrix)
@@ -69,6 +70,14 @@ def test_coerce_numpy_batch_owns_values(contiguous):
     matrix[:] = 0
     assert dim == 2
     assert query.equals(pa.array([[2, 3], [1, None]], type=pa.list_(pa.float32())))
+
+
+def test_float64_batch_matches_individual_queries_with_strict_numpy_errors():
+    matrix = np.array([[1e100, 1e-80], [-1e100, 1.0 + 2**-24]], dtype=np.float64)
+    with np.errstate(all="raise"):
+        query, _ = _coerce_query_vector(matrix)
+        for vector, row in zip(query, matrix):
+            assert vector.values.equals(_coerce_query_vector(row)[0])
 
 
 QUERIES = [[1, 0], [0, 1]]
