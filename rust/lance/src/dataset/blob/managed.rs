@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+#[cfg(test)]
+use std::collections::HashSet;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -70,9 +72,9 @@ pub(in crate::dataset) async fn managed_paths(
     dataset: &Dataset,
     owner: &Dataset,
     owner_base_ids: &BTreeSet<Option<u32>>,
-    references: &HashSet<(Option<u32>, String)>,
+    references: &HashMap<(Option<u32>, String), u64>,
     retained: bool,
-) -> Result<HashSet<Option<String>>> {
+) -> Result<Vec<(Option<String>, Path, u64)>> {
     let local_root = tokio::sync::OnceCell::new();
     let retained_key =
         async |store: &ObjectStore, path: &Path| match store.resolve_local_reference(path).await {
@@ -96,10 +98,10 @@ pub(in crate::dataset) async fn managed_paths(
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         })
     };
-    let mut paths = HashSet::with_capacity(references.len());
+    let mut paths = Vec::with_capacity(references.len());
     let mut resolution_by_base = HashMap::new();
     let primary = primary_root(dataset, owner, retained);
-    for &(base_id, ref uri) in references {
+    for (&(base_id, ref uri), &size) in references {
         let root = match base_id {
             Some(id) => {
                 registered_root(
@@ -121,7 +123,7 @@ pub(in crate::dataset) async fn managed_paths(
                     // Each adapter decodes its own base and relative path.
                     let key = store.object_key(&path);
                     if in_scope(&key) {
-                        paths.insert(Some(key.into_owned()));
+                        paths.push((Some(key.into_owned()), path, size));
                         continue;
                     }
                 } else if retained {
@@ -133,21 +135,25 @@ pub(in crate::dataset) async fn managed_paths(
                         .await?;
                     match (physical_base, key) {
                         (Some(root), Some(key)) => {
-                            let path = std::path::Path::new(&key);
-                            if path.starts_with(root.join("_blobs"))
-                                || path.starts_with(root.join("data"))
+                            let physical = std::path::Path::new(&key);
+                            if physical.starts_with(root.join("_blobs"))
+                                || physical.starts_with(root.join("data"))
                             {
-                                paths.insert(Some(key));
+                                paths.push((Some(key), path, size));
                                 continue;
                             }
                         }
                         _ => {
-                            paths.insert(None);
+                            paths.push((None, path, size));
                             continue;
                         }
                     }
                 } else if in_scope(path.as_ref()) {
-                    paths.insert(crate::dataset::cleanup::payload_key(store, &path).await?);
+                    paths.push((
+                        crate::dataset::cleanup::payload_key(store, &path).await?,
+                        path,
+                        size,
+                    ));
                     continue;
                 }
             }
@@ -157,11 +163,12 @@ pub(in crate::dataset) async fn managed_paths(
         if retained && owner_base_ids.contains(&base_id) {
             let path = join_base_and_relative_path(base, uri)?;
             if in_scope(&owner_store.object_key(&path)) {
-                if crate::dataset::cleanup::is_local_scheme(owner_store.scheme()) {
-                    paths.insert(retained_key(owner_store, &path).await);
+                let key = if crate::dataset::cleanup::is_local_scheme(owner_store.scheme()) {
+                    retained_key(owner_store, &path).await
                 } else {
-                    paths.insert(crate::dataset::cleanup::payload_key(owner_store, &path).await?);
-                }
+                    crate::dataset::cleanup::payload_key(owner_store, &path).await?
+                };
+                paths.push((key, path, size));
             }
         }
     }

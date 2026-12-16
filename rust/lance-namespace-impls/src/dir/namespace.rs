@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use lance::dataset::refs::{check_valid_branch, tag_name_from_selector};
-use lance::dataset::statistics::DatasetStatisticsExt;
 use lance::dataset::{
     Dataset, MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched,
     WhenNotMatchedBySource, WriteMode,
@@ -61,6 +60,8 @@ use super::{
     manifest_feature_flags,
 };
 use crate::merge_insert_on_columns;
+
+mod data_file_sizes;
 
 fn check_branch_cursor(token: &str) -> Result<()> {
     // OpenDAL lists a native flat branch key with its escaping intact.
@@ -1741,26 +1742,13 @@ impl LanceNamespace for DirectoryNamespace {
     ) -> Result<GetTableStatsResponse> {
         let table_uri = self.resolve_table_location(&request.id).await?;
         let branch = request.branch.as_deref();
-        let dataset = Arc::new(
-            self.load_branch_dataset(&table_uri, branch, None, "get_table_stats")
-                .await?,
-        );
+        let dataset = self
+            .load_branch_dataset(&table_uri, branch, None, "get_table_stats")
+            .await?;
 
-        // Compute total bytes on disk using field-level statistics
-        let data_stats = dataset.calculate_data_stats().await.map_err(|e| {
-            Error::namespace_source(
-                format!(
-                    "Failed to calculate data statistics for table at '{}': {}",
-                    table_uri, e
-                )
-                .into(),
-            )
+        let total_bytes = data_file_sizes::total(&dataset).await.map_err(|e| {
+            Error::namespace_source(format!("Cannot size data files at '{table_uri}': {e}").into())
         })?;
-        let total_bytes: i64 = data_stats
-            .fields
-            .iter()
-            .map(|f| f.bytes_on_disk as i64)
-            .sum();
 
         // Collect per-fragment row counts, excluding deleted rows
         let fragment_row_futures: Vec<_> = dataset

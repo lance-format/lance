@@ -1279,6 +1279,18 @@ pub struct ManagedBlobWriter {
 }
 
 impl ManagedBlobWriter {
+    pub(super) async fn copy_range(
+        &mut self,
+        reader: &dyn Reader,
+        range: Range<u64>,
+    ) -> Result<BlobDescriptor> {
+        let written = self
+            .upload
+            .write_blob_from_reader(reader, range, 8 * 1024 * 1024)
+            .await?;
+        Ok(self.location.descriptor(written))
+    }
+
     /// Create an independently addressed object under `base_path/_blobs`.
     ///
     /// `base_path` must be the table's primary root when `base_id` is `None`, or

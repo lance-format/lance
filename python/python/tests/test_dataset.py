@@ -1622,7 +1622,7 @@ def test_get_row_addresses(tmp_path: Path):
     with pytest.raises(pa.ArrowInvalid):
         ds.get_row_addresses(pa.array([-1], type=pa.int64()))
 
-    plain = lance.write_dataset(table, tmp_path / "plain")
+    plain = lance.write_dataset(table, tmp_path / "plain", max_rows_per_file=3)
     assert plain.get_row_addresses([0, None, 1 << 32]).to_pylist() == [
         0,
         None,
@@ -1632,8 +1632,14 @@ def test_get_row_addresses(tmp_path: Path):
     values = np.array([7, 2**64 - 1, 9, 1 << 32, 1 << 32], dtype=np.uint64)
     row_ids = pa.array(values, mask=np.array([False, False, True, False, False]))
     addresses = plain.get_row_addresses(row_ids.slice(1))
+    single_chunk = plain.get_row_addresses(pa.chunked_array([row_ids.slice(1)]))
+    chunks = pa.chunked_array([row_ids.slice(1, 2), row_ids.slice(3)])
+    chunked_addresses = plain.get_row_addresses(chunks)
     values[1] = 0
     assert addresses.to_pylist() == [2**64 - 1, None, 1 << 32, 1 << 32]
+    assert single_chunk.equals(addresses)
+    assert chunked_addresses.equals(addresses)
+    assert len(plain.get_row_addresses(pa.chunked_array([], type=pa.uint64()))) == 0
 
 
 def _list_manifests(versions_dir):
@@ -5849,6 +5855,8 @@ def test_scan_fragment_slices(tmp_path: Path, filter_options, expected_ids):
     assert sliced["id"].to_pylist() == expected_ids
     batches = dataset.to_batches(**options, fragment_slices=iter(slices))
     assert pa.Table.from_batches(batches, sliced.schema) == sliced
+    frame = dataset.to_pandas(**options, fragment_slices=iter(slices))
+    tm.assert_frame_equal(frame, sliced.to_pandas())
     scoped = dataset.scanner(**options, fragments=[first], fragment_slices=slices)
     assert scoped.to_table() == restrict(slices[:2])
     empty = [lance.FragmentSlice(first.fragment_id, 6, 0)]
@@ -13543,6 +13551,36 @@ def test_create_table_from_pylist(tmp_path):
     assert ds.to_table() == pa.Table.from_pylist(data)
 
 
+@pytest.mark.parametrize("operation", ["create", "append", "merge"])
+def test_pylist_keeps_keys_from_later_rows(tmp_path, operation):
+    rows = [{"id": 1}, {"id": 2, "score": 42}, {"id": 3, "label": "new"}]
+    expected = pa.table(
+        {"id": [1, 2, 3], "score": [None, 42, None], "label": [None, None, "new"]}
+    )
+
+    if operation == "create":
+        ds = lance.write_dataset(rows, tmp_path)
+    elif operation == "append":
+        ds = lance.write_dataset(expected.slice(0, 0), tmp_path)
+        ds.insert(rows)
+    else:
+        original = pa.table(
+            {"id": [1, 2, 3], "score": [None, 10, None], "label": [None, None, "old"]}
+        )
+        ds = lance.write_dataset(original, tmp_path)
+        ds.merge_insert("id").when_matched_update_all().execute(rows)
+
+    assert ds.to_table().sort_by("id") == expected
+    assert rows[0] == {"id": 1}
+
+
+def test_pylist_with_schema_ignores_extra_keys(tmp_path):
+    rows = [{"id": 1}, {"id": 2, "score": 42, "other": 5}]
+    schema = pa.schema([("score", pa.int32()), ("id", pa.int64())])
+    ds = lance.write_dataset(rows, tmp_path, schema=schema)
+    assert ds.to_table() == pa.Table.from_pylist(rows, schema=schema)
+
+
 def test_create_table_from_pydict(tmp_path):
     dat = {
         "foo": [1, 3],
@@ -15295,10 +15333,17 @@ class TestLanceScannerTake:
         positions = [2, 3, 4, 5, 7, 8, 19]
         assert scanner.take(positions)["id"].to_pylist() == positions
 
-    def test_take_duplicates_and_unsorted(self, tmp_path):
+    @pytest.mark.parametrize(
+        "positions",
+        [
+            [8, 0, 5, 2, 8, 1, 0, 7],
+            np.array([7, 0, 1, 8, 2, 5, 0, 8], dtype=np.int64)[::-1],
+        ],
+        ids=["list", "strided-numpy"],
+    )
+    def test_take_duplicates_and_unsorted(self, tmp_path, positions):
         ds = self._make_dataset(tmp_path, max_rows_per_file=4)
         scanner = ds.scanner(filter="id % 2 = 0", batch_size=1, strict_batch_size=True)
-        positions = [8, 0, 5, 2, 8, 1, 0, 7]
         actual = scanner.take(positions)
         assert actual.equals(scanner.to_table().take(positions))
         assert actual["id"].to_pylist() == [16, 0, 10, 4, 16, 2, 0, 14]

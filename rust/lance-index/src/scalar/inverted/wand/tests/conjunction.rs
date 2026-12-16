@@ -3,10 +3,13 @@
 
 use std::cell::Cell;
 
+use arrow::array::{Array, LargeBinaryArray};
+use arrow::buffer::NullBuffer;
 use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
 use super::*;
 use crate::scalar::inverted::FtsSearchMemory;
+use crate::scalar::inverted::impact::ImpactSkipData;
 use crate::scalar::inverted::wand::conjunction::member_split_may_shorten;
 
 struct CandidateOnlyBm25ShapeScorer {
@@ -1671,11 +1674,52 @@ fn score_first_and_selection_stays_within_modern_four_or_five_clause_path() {
 
 // The member split of a same-position group (`wand/posting/member_split.rs`).
 
-/// Documents and, for term `t{i}`, its documents and frequencies.
-struct SplitCorpus {
+/// Documents and, for term `t{i}`, its documents and frequencies, in posting
+/// lists of `block_size`.
+pub(super) struct SplitCorpus {
     docs: DocSet,
     lengths: Vec<u32>,
     terms: Vec<(Vec<u32>, Vec<u32>)>,
+    block_size: usize,
+    /// A term whose impact entries are all null, so each of its block bounds
+    /// is infinite, as for a malformed entry.
+    pub(super) unbounded_term: Option<usize>,
+}
+
+impl SplitCorpus {
+    pub(super) fn new(
+        lengths: Vec<u32>,
+        terms: Vec<(Vec<u32>, Vec<u32>)>,
+        block_size: usize,
+    ) -> Self {
+        let mut docs = DocSet::default();
+        for (doc, length) in lengths.iter().enumerate() {
+            docs.append(doc as u64, *length);
+        }
+        Self {
+            docs,
+            lengths,
+            terms,
+            block_size,
+            unbounded_term: None,
+        }
+    }
+}
+
+#[cfg_attr(coverage, coverage(off))]
+fn with_null_impact_entries(list: PostingList) -> PostingList {
+    let PostingList::Compressed(mut list) = list else {
+        unreachable!("only compressed lists hold impact entries");
+    };
+    let impacts = list.impacts.take().unwrap();
+    let entries = impacts.entries();
+    let entries = LargeBinaryArray::new(
+        entries.offsets().clone(),
+        entries.values().clone(),
+        Some(NullBuffer::new_null(entries.len())),
+    );
+    list.impacts = Some(ImpactSkipData::new(entries, impacts.level0_len()).unwrap());
+    PostingList::Compressed(list)
 }
 
 /// `(modulus, is_rare, max_frequency)`: a term on the documents whose draw is
@@ -1712,21 +1756,13 @@ fn split_corpus(seed: u64) -> SplitCorpus {
                 .unzip()
         })
         .collect();
-    let mut docs = DocSet::default();
-    for (doc, length) in lengths.iter().enumerate() {
-        docs.append(doc as u64, *length);
-    }
-    SplitCorpus {
-        docs,
-        lengths,
-        terms,
-    }
+    SplitCorpus::new(lengths, terms, crate::scalar::inverted::LEGACY_BLOCK_SIZE)
 }
 
 /// The AND of `clauses` (terms of `corpus`; two or more form a same-position
 /// group), each group with or without its member split.
 #[cfg_attr(coverage, coverage(off))]
-fn split_conjunction<'a>(
+pub(super) fn split_conjunction<'a>(
     corpus: &'a SplitCorpus,
     clauses: &[&[usize]],
     is_split_enabled: bool,
@@ -1741,7 +1777,15 @@ fn split_conjunction<'a>(
     let posting = |id: usize, term_index: usize| {
         let (docs, frequencies) = corpus.terms[id].clone();
         let lengths = docs.iter().map(|doc| all_lengths[*doc as usize]).collect();
-        let list = generate_impact_posting_list_with_freqs(docs, frequencies, lengths);
+        let mut list = generate_impact_posting_list_with_freqs_and_block_size(
+            docs,
+            frequencies,
+            lengths,
+            corpus.block_size,
+        );
+        if corpus.unbounded_term == Some(id) {
+            list = with_null_impact_entries(list);
+        }
         let (token, weight) = (format!("t{id}"), scorer.query_weight(&format!("t{id}")));
         let term_index = term_index as u32;
         PostingIterator::with_query_weight(token, id as u32, term_index, weight, list, num_docs)
@@ -1769,20 +1813,21 @@ fn split_conjunction<'a>(
 
 /// Each candidate's document, `(term_index, frequency)` pairs and length, the
 /// number of candidates scored, and the floor left shared with siblings.
-type SplitSearch = (Vec<(u64, Vec<(u32, u32)>, u32)>, usize, Option<u32>);
+pub(super) type SplitSearch = (Vec<(u64, Vec<(u32, u32)>, u32)>, usize, Option<u32>);
 
-/// Search `clauses` at `limit`, sharing a floor with sibling partitions from
-/// `shared_floor` when one is given; also returns the window stats and the
-/// number of clause bound slots.
+/// Search `clauses` at `limit` in `mode`, sharing a floor with sibling
+/// partitions from `shared_floor` when one is given; also returns the window
+/// stats and the number of clause bound slots.
 #[cfg_attr(coverage, coverage(off))]
-fn split_search(
+pub(super) fn split_search(
     corpus: &SplitCorpus,
     clauses: &[&[usize]],
     limit: Option<usize>,
     is_split_enabled: bool,
     shared_floor: Option<f32>,
+    mode: BulkAndMode,
 ) -> (SplitSearch, AndWindowStats, usize) {
-    let mut wand = split_conjunction(corpus, clauses, is_split_enabled);
+    let mut wand = split_conjunction(corpus, clauses, is_split_enabled).with_bulk_and_mode(mode);
     let shared = shared_floor.map(|floor| Arc::new(AtomicU32::new(floor.to_bits())));
     if let Some(shared) = &shared {
         wand = wand.with_shared_threshold(shared.clone());
@@ -1802,9 +1847,15 @@ fn split_search(
 
 /// The floor a search of `clauses` at limit 10 publishes to its siblings.
 #[cfg_attr(coverage, coverage(off))]
-fn published_floor(corpus: &SplitCorpus, clauses: &[&[usize]]) -> f32 {
-    let ((_, _, floor_bits), _, _) =
-        split_search(corpus, clauses, Some(10), false, Some(f32::NEG_INFINITY));
+pub(super) fn published_floor(corpus: &SplitCorpus, clauses: &[&[usize]]) -> f32 {
+    let ((_, _, floor_bits), _, _) = split_search(
+        corpus,
+        clauses,
+        Some(10),
+        false,
+        Some(f32::NEG_INFINITY),
+        BulkAndMode::Off,
+    );
     f32::from_bits(floor_bits.unwrap())
 }
 
@@ -1827,7 +1878,16 @@ fn test_member_split_matches_unsplit_group(
     let sibling_floor = published_floor(&corpus, clauses);
     for shared_floor in [None, Some(sibling_floor)] {
         for limit in [None, Some(100), Some(10), Some(3), Some(1)] {
-            let search = |is_split| split_search(&corpus, clauses, limit, is_split, shared_floor);
+            let search = |is_split| {
+                split_search(
+                    &corpus,
+                    clauses,
+                    limit,
+                    is_split,
+                    shared_floor,
+                    BulkAndMode::Off,
+                )
+            };
             let ((split, stats, num_bounds), (unsplit, unsplit_stats, _)) =
                 (search(true), search(false));
             assert_eq!(split, unsplit, "{limit:?} {shared_floor:?}");
@@ -1905,7 +1965,17 @@ fn test_member_split_needs_the_window_within_the_non_essential_members_blocks() 
 fn test_member_split_reads_no_member_where_the_other_clauses_alone_can_compete() {
     let corpus = split_corpus(0);
     let clauses: &[&[usize]] = &[&[0, 1], &[3]];
-    let stats_under = |floor| split_search(&corpus, clauses, Some(1_000), true, Some(floor)).1;
+    let stats_under = |floor| {
+        split_search(
+            &corpus,
+            clauses,
+            Some(1_000),
+            true,
+            Some(floor),
+            BulkAndMode::Off,
+        )
+        .1
+    };
     let stats = stats_under(f32::MIN_POSITIVE);
     let num_split = stats.windows_with_non_essential_members;
     assert_eq!((stats.groups_read_for_a_split, num_split), (0, 0));

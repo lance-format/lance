@@ -41,14 +41,20 @@ def _call_with_dataset_version(backend, api, dataset_uri, column, version, **kwa
             dataset_uri, column, dataset_version=version, **kwargs
         )
     except TypeError as exc:
-        message = f"{api}() got an unexpected keyword argument 'dataset_version'"
-        if not str(exc).endswith(message):
-            raise
-        raise ImportError(
-            "Upgrade 'pylance-cuvs' and its backend to versions compatible with "
-            "this Lance build. The backend must accept 'dataset_version' to read "
-            "the dataset snapshot being indexed."
-        ) from exc
+        unexpected = f"{api}() got an unexpected keyword argument"
+        if str(exc).endswith(f"{unexpected} 'dataset_version'"):
+            raise ImportError(
+                "Upgrade 'pylance-cuvs' and its backend to versions compatible with "
+                "this Lance build. The backend must accept 'dataset_version' to read "
+                "the dataset snapshot being indexed."
+            ) from exc
+        if "direct_io" in kwargs and str(exc).endswith(f"{unexpected} 'direct_io'"):
+            raise ImportError(
+                "Upgrade 'pylance-cuvs' and its backend to versions compatible with "
+                "this Lance build. The backend must accept 'direct_io' to honor "
+                "cuvs_direct_io=True."
+            ) from exc
+        raise
 
 
 def _validate_model_array(
@@ -108,6 +114,7 @@ def build_vector_index_on_cuvs(
     batch_size: int,
     filter_nan: bool,
     storage_options: dict[str, str] | None,
+    direct_io: bool = False,
 ) -> tuple[str, pa.FixedSizeListArray, pa.FixedSizeListArray]:
     """Encode a snapshot and return its artifact URI, IVF centroids and PQ codebook.
 
@@ -123,8 +130,13 @@ def build_vector_index_on_cuvs(
     ``artifact_uri`` scratch directory before returning. Lance owns the directory,
     keeps it available through native finalization and removes it when that call
     finishes or the build fails.
+
+    ``direct_io`` asks the backend to read the dataset with O_DIRECT. It is only
+    passed to the backend when true, so backends that predate the option keep
+    working until it is requested.
     """
     backend = _require_lance_cuvs()
+    backend_options = {"direct_io": True} if direct_io else {}
     training = _call_with_dataset_version(
         backend,
         "train_ivf_pq",
@@ -139,6 +151,7 @@ def build_vector_index_on_cuvs(
         num_bits=num_bits,
         filter_nan=filter_nan,
         storage_options=storage_options,
+        **backend_options,
     )
     ivf_centroids, pq_codebook = _model_arrays(
         training,
@@ -158,6 +171,7 @@ def build_vector_index_on_cuvs(
         batch_size=batch_size,
         filter_nan=filter_nan,
         storage_options=storage_options,
+        **backend_options,
     )
     return artifact.artifact_uri, ivf_centroids, pq_codebook
 

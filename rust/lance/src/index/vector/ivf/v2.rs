@@ -117,9 +117,12 @@ mod partition_bytes;
 mod partition_search;
 #[cfg(test)]
 use partition_search::balanced_query_ranges;
+mod pq_cache;
 mod rabit_direct;
 pub mod rabit_scan;
 mod request_planning;
+
+use pq_cache::{PqPartitionData, PqPartitionKey};
 
 use partition_search::{
     BatchPartition, NativeRabitScan, PartitionSearchRequest, PartitionSearchSource,
@@ -689,10 +692,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PrewarmCache
 {
     fn is_cached(&self, partition_id: usize) -> BoxFuture<'_, bool> {
         async move {
-            self.index_cache
-                .get_with_key(&IVFPartitionKey::<S, Q>::new(partition_id))
-                .await
-                .is_some()
+            if Q::quantization_type() == QuantizationType::Product {
+                self.index_cache
+                    .get_with_key(&PqPartitionKey::<S>::new(partition_id))
+                    .await
+                    .is_some()
+            } else {
+                self.index_cache
+                    .get_with_key(&IVFPartitionKey::<S, Q>::new(partition_id))
+                    .await
+                    .is_some()
+            }
         }
         .boxed()
     }
@@ -703,6 +713,19 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> PrewarmCache
         load: BoxFuture<'a, Result<PartitionPrewarmBatches>>,
     ) -> BoxFuture<'a, Result<bool>> {
         async move {
+            if Q::quantization_type() == QuantizationType::Product {
+                let (_, was_cached) = self
+                    .index_cache
+                    .get_or_insert_with_key_hit(PqPartitionKey::<S>::new(partition_id), || async {
+                        PqPartitionData::from_entry(
+                            self.index
+                                .materialize_prewarm_partition(partition_id, load.await?)
+                                .await?,
+                        )
+                    })
+                    .await?;
+                return Ok(was_cached);
+            }
             let (_, was_cached) = self
                 .index_cache
                 .get_or_insert_with_key_hit(IVFPartitionKey::<S, Q>::new(partition_id), || async {
@@ -1986,7 +2009,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         partition_id: usize,
         partition: &Arc<PartitionEntry<S, Q>>,
     ) -> Result<Arc<RowAddrTreeMap>> {
-        if !partition.cache_whole_partition {
+        if Q::quantization_type() == QuantizationType::Product || !partition.cache_whole_partition {
             let partition = partition.clone();
             let reservation = partition_memory();
             return index_cache
@@ -2954,6 +2977,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
         self.validate_partition_id(partition_id)?;
 
+        if Q::quantization_type() == QuantizationType::Product {
+            return self
+                .load_pq_partition(partition_id, write_cache, metrics)
+                .await;
+        }
         if self.caches_partition_codes() {
             return self
                 .load_code_only_partition(partition_id, write_cache, attach, metrics)
@@ -3659,6 +3687,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> Index for IVFIndex<S, 
                         .raw_cache
                         .peek_resident_with_key(&self.storage.plane_key(partition, 1))
                         .await
+            } else if Q::quantization_type() == QuantizationType::Product {
+                self.index_cache
+                    .peek_resident_with_key(&PqPartitionKey::<S>::new(partition))
+                    .await
             } else if self.caches_partition_codes() {
                 self.raw_cache
                     .peek_resident_with_key(&PartitionCodesKey { partition })
@@ -4475,9 +4507,18 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         {
             return Ok(None);
         }
-        let key = IVFPartitionKey::<S, Q>::new(partition_id);
-        if is_resident(&self.index_cache, &key).await {
-            return Ok(Some(0));
+        if Q::quantization_type() == QuantizationType::Product {
+            // Product partitions are cached as PQ code bodies, not as full
+            // partition entries, so residency lives under `PqPartitionKey`.
+            let key = PqPartitionKey::<S>::new(partition_id);
+            if is_resident(&self.index_cache, &key).await {
+                return Ok(Some(0));
+            }
+        } else {
+            let key = IVFPartitionKey::<S, Q>::new(partition_id);
+            if is_resident(&self.index_cache, &key).await {
+                return Ok(Some(0));
+            }
         }
         if let Some(bytes) = self
             .payload_bytes()?

@@ -254,6 +254,12 @@ struct AndWindowStats {
     member_catch_ups: usize,
     // Groups whose members a window read for a split, past the zero-bound test.
     groups_read_for_a_split: usize,
+    // Bulk windows a group's split skipped for want of an essential document.
+    group_windows_without_essential: usize,
+    // Bulk windows a group's union ended early at one block's worth.
+    group_union_cuts: usize,
+    // Bulk windows under a floor merged without the frequency prune.
+    windows_floor_unpruned: usize,
 }
 
 impl Eq for TailPosting {}
@@ -772,13 +778,26 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // Top-k conjunctions (AND and phrase) over compressed lists use the
         // bulk path: the same block-max window pruning, but candidates come
         // from a slice-level merge over decompressed blocks instead of per-doc
-        // `next()` leapfrogging through boxed iterators.
+        // `next()` leapfrogging through boxed iterators. An AND may hold one
+        // same-position group of two members beside other clauses (an
+        // identifier and its subword under `preserve_original`, or a fuzzy
+        // term with two expansions), which the bulk path reads through its
+        // members.
         if self.operator == Operator::And
             && !self.lead.is_empty()
-            && self
-                .lead
-                .iter()
-                .all(|posting| posting.is_compressed() && !posting.has_grouped_terms())
+            && self.lead.iter().all(|posting| {
+                posting.is_compressed()
+                    && (!posting.has_grouped_terms() || posting.group_members().len() == 2)
+            })
+            && (!self.has_grouped_terms
+                || (params.phrase_slop.is_none()
+                    && self.lead.len() >= 2
+                    && self
+                        .lead
+                        .iter()
+                        .filter(|posting| posting.has_grouped_terms())
+                        .count()
+                        == 1))
             && {
                 let mode = self
                     .bulk_and_mode_override

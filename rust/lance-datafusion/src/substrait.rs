@@ -1407,6 +1407,13 @@ async fn parse_measures(
                 agg_func.invocation,
                 i if i == datafusion_substrait::substrait::proto::aggregate_function::AggregationInvocation::Distinct as i32
             );
+            // DataFusion rewrites zero-argument COUNT to COUNT(1). Doing that
+            // for DISTINCT would silently turn a missing argument into a value.
+            if distinct && agg_func.arguments.is_empty() {
+                return Err(Error::invalid_input(
+                    "DISTINCT aggregate requires an argument",
+                ));
+            }
 
             // Convert Substrait AggregateFunction to DataFusion Expr
             let df_expr =
@@ -2977,6 +2984,56 @@ mod tests {
             agg_expr.schema_name().to_string().contains("count"),
             "Expected COUNT aggregate, got: {}",
             agg_expr.schema_name()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_parse_distinct_measure_with_filter() {
+        let mut measure = simple_agg_measure(0, 0);
+        measure.measure.as_mut().unwrap().invocation = AggregationInvocation::Distinct as i32;
+        measure.filter = Some(agg_field_ref(1));
+        let bytes =
+            create_aggregate_plan(vec![measure], vec![], vec![], vec![agg_extension(0, "sum")]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("keep", DataType::Boolean, true),
+        ]));
+        let agg = crate::substrait::parse_substrait_aggregate(&bytes, schema, &session_state())
+            .await
+            .unwrap();
+        let [Expr::AggregateFunction(function)] = agg.aggregates.as_slice() else {
+            panic!("expected one aggregate function, got {:?}", agg.aggregates);
+        };
+        assert!(function.params.distinct);
+        assert_eq!(function.params.args, [col("x")]);
+        assert_eq!(function.params.filter.as_deref(), Some(&col("keep")));
+    }
+
+    #[tokio::test]
+    async fn test_parse_distinct_count_requires_argument() {
+        let mut measure = count_star_measure(0);
+        measure.measure.as_mut().unwrap().invocation = AggregationInvocation::Distinct as i32;
+        let bytes = create_aggregate_plan(
+            vec![measure],
+            vec![],
+            vec![],
+            vec![agg_extension(0, "count")],
+        );
+        let err = crate::substrait::parse_substrait_aggregate(
+            &bytes,
+            Arc::new(Schema::empty()),
+            &session_state(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::InvalidInput { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("DISTINCT aggregate requires an argument"),
+            "{err}"
         );
     }
 

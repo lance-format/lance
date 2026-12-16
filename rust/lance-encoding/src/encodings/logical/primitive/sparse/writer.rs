@@ -1948,6 +1948,42 @@ mod tests {
         );
     }
 
+    /// Dropping the masked null in `required` must not let the visible null in `visible` through.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_sparse_rejects_visible_null_beside_masked_required_child(
+        #[values(true, false)] explicit: bool,
+    ) {
+        const STRIDE: usize = 30_000;
+        let values = Arc::new(StructArray::new(
+            Fields::from(vec![
+                ArrowField::new("required", DataType::Int64, false),
+                ArrowField::new("visible", DataType::Int64, true),
+            ]),
+            vec![
+                Arc::new(Int64Array::from(vec![None, Some(1), Some(3)])),
+                Arc::new(Int64Array::from(vec![None, None, Some(30)])),
+            ],
+            Some(null_buffer(vec![false, true, true])),
+        )) as ArrayRef;
+        let item_field = packed_item_field(&values);
+        let array = sparse_list_values(3 * STRIDE, STRIDE, values, item_field);
+        let metadata = if explicit {
+            sparse_metadata()
+        } else {
+            HashMap::new()
+        };
+
+        let error = encode_pages(array, TestEncoding::StructuralSparse, metadata)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Packed struct field 'item' has a null in child 'visible'"),
+            "unexpected error: {error}"
+        );
+    }
+
     #[rstest::rstest]
     #[case::fixed_width(Arc::new(Int64Array::from(vec![Some(1), None, Some(3), None])))]
     #[case::variable_width(Arc::new(StringArray::from(vec![Some("a"), None, Some("c"), None])))]

@@ -87,6 +87,7 @@ impl<'a> CleanupTask<'a> {
                                 &state.object_store.inner,
                             )
                             .await?;
+                        super::telemetry::record_manifest_open();
                         read_manifest(&state.object_store, &location.path, location.size)
                             .await
                             .map(Arc::new)
@@ -150,6 +151,9 @@ impl<'a> CleanupTask<'a> {
                     },
                 )
                 .await?;
+        }
+        if self.fast_path {
+            self.scan_branch_lineage(&inspection).await?;
         }
         Ok(inspection.into_inner().unwrap())
     }
@@ -249,8 +253,19 @@ impl<'a> CleanupTask<'a> {
         // Even an untagged branch can register a new base inside the parent's
         // _blobs directory after the fork, independently of source expiry.
         let managed_referenced = if manifest.has_managed_blobs() {
-            self.inspect_manifest_blobs(&manifest, &location, true, inspection)
-                .await?
+            if self.fast_path {
+                inspection.lock().unwrap().column_plan.add(
+                    branch_root,
+                    &manifest,
+                    &location,
+                    true,
+                    inspect_lineage.then_some(referenced_version),
+                )?;
+                false
+            } else {
+                self.inspect_manifest_blobs(&manifest, &location, true, inspection)
+                    .await?
+            }
         } else {
             false
         };

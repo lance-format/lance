@@ -14,6 +14,7 @@ use lance_core::{
     Error, ROW_ADDR, Result,
     datatypes::{BlobHandling, BlobV2Layout, Field as LanceField, Schema},
 };
+use lance_file::blob_ref_summary::{ManagedBlobExtent, ManagedBlobObject};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStore, canonical_storage_scheme};
 use lance_io::stream::SendableRecordBatchStream;
@@ -141,7 +142,7 @@ fn stored_blob_slots<'a, I: Iterator<Item = u64> + Send + 'a>(
 }
 
 // Resolve links in existing ancestors even before the writer creates the leaf.
-async fn physical_directory(
+pub(super) async fn physical_directory(
     store: &ObjectStore,
     path: &Path,
 ) -> Result<Option<std::path::PathBuf>> {
@@ -303,7 +304,7 @@ pub async fn validate_commit_bases(
         }
         let mut batches = managed_batches(&context, fragment, file, column.field_id).await?;
         while let Some(batch) = batches.try_next().await? {
-            for (base_id, uri) in batch {
+            for ((base_id, uri), _) in batch {
                 if let Some(reason) = base_id.and_then(|id| nested.get(&id)) {
                     return Err(Error::invalid_input(format!("{reason}, blob_uri {uri:?}")));
                 }
@@ -338,7 +339,7 @@ fn reference_error(
     ))
 }
 
-async fn validate_payload_path(
+pub(super) async fn validate_payload_path(
     checked: &mut HashSet<u32>,
     storage: &TableStorage,
     bases: &HashMap<u32, BasePath>,
@@ -382,7 +383,7 @@ pub async fn managed_column_references(
     Ok(references)
 }
 
-type ReferenceBatch = HashSet<(Option<u32>, String)>;
+type ReferenceBatch = HashMap<(Option<u32>, String), u64>;
 
 /// Stream validated references one physical read batch at a time, so cleanup
 /// can spill large columns without first collecting every URI in memory.
@@ -391,16 +392,48 @@ pub async fn managed_column_reference_batches<'a>(
     fragment: &'a FileFragment,
     file: &DataFile,
     field_id: i32,
+) -> Result<BoxStream<'a, Result<HashSet<(Option<u32>, String)>>>> {
+    Ok(managed_column_extents(fragment, file, field_id, None)
+        .await?
+        .map_ok(|batch| batch.into_keys().collect())
+        .boxed())
+}
+
+/// Validate both file-local summaries and decoded descriptors against the snapshot.
+/// Each value is the object size or the largest observed exclusive end.
+#[doc(hidden)]
+pub async fn managed_column_extents<'a>(
+    fragment: &'a FileFragment,
+    file: &DataFile,
+    field_id: i32,
+    summary: Option<std::collections::BTreeMap<ManagedBlobObject, ManagedBlobExtent>>,
 ) -> Result<BoxStream<'a, Result<ReferenceBatch>>> {
     let ctx = fragment.read_context();
-    let batches = managed_batches(ctx, fragment.metadata(), file, field_id).await?;
+    let batches = if let Some(objects) = summary {
+        let base = file.base_id;
+        stream::iter(objects)
+            .chunks(1024)
+            .map(move |chunk| {
+                let mut batch = ReferenceBatch::new();
+                for (object, extent) in chunk {
+                    let size = batch
+                        .entry((object.base_id.or(base), object.blob_uri))
+                        .or_default();
+                    *size = (*size).max(extent.object_size.unwrap_or(extent.max_end));
+                }
+                Ok(batch)
+            })
+            .boxed()
+    } else {
+        managed_batches(ctx, fragment.metadata(), file, field_id).await?
+    };
     Ok(stream::try_unfold(
         (batches, HashSet::new()),
         move |(mut batches, mut checked)| async move {
             let Some(batch) = batches.try_next().await? else {
                 return Ok(None);
             };
-            for (id, uri) in &batch {
+            for (id, uri) in batch.keys() {
                 validate_payload_path(&mut checked, ctx.storage(), ctx.base_paths(), *id, uri)
                     .await?;
             }
@@ -457,7 +490,7 @@ async fn managed_batches<'a>(
                     "Expected one Blob leaf for field {field_id}"
                 )));
             };
-            let mut references = HashSet::new();
+            let mut references = ReferenceBatch::new();
             let mut bytes = 0;
             for slot in stored_blob_slots(
                 &batch,
@@ -468,12 +501,18 @@ async fn managed_batches<'a>(
                 if let (
                     _,
                     StoredBlob::Managed {
-                        base_id: id, uri, ..
+                        base_id: id,
+                        uri,
+                        position,
+                        size,
                     },
                 ) = slot?
                 {
                     bytes += uri.len() + size_of::<(Option<u32>, String)>();
-                    references.insert((id.or(base_id), uri.to_owned()));
+                    let end = references
+                        .entry((id.or(base_id), uri.to_owned()))
+                        .or_default();
+                    *end = (*end).max(position + size);
                     if references.len() >= 1024 || bytes >= 256 * 1024 {
                         if sender
                             .send(Ok(std::mem::take(&mut references)))
@@ -618,10 +657,12 @@ pub async fn preserve_managed_descriptors(
         field,
         target_base_id,
         None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn preserve_managed_descriptors_with_reservation(
     dataset: &Table,
     field_id: u32,
@@ -630,6 +671,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
     field: &ArrowField,
     target_base_id: Option<u32>,
     batch_reservation: Option<&ActiveBatchReservation>,
+    slots: Option<&super::evacuation::SlotRewrite>,
 ) -> Result<ArrayRef> {
     if values.len() != row_addrs.len() {
         return Err(Error::invalid_input(format!(
@@ -682,6 +724,9 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
     let mut inline_files = Vec::new();
     let mut inline_total_bytes: u64 = 0;
     for (row, row_addr) in row_addrs.iter().copied().enumerate() {
+        if slots.is_some_and(|s| s.deleted(row_addr)) {
+            continue;
+        }
         if let Some(blob @ (StoredBlob::Empty | StoredBlob::Inline { .. })) =
             StoredBlob::parse(values, row)?
         {
@@ -697,10 +742,24 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
         .try_into_stream()
         .await?;
     for (row, row_addr) in row_addrs.iter().copied().enumerate() {
+        if slots.is_some_and(|s| s.deleted(row_addr)) {
+            if field.is_nullable() {
+                builder.push_null()?;
+            } else {
+                builder.push_inline(bytes::Bytes::new())?;
+            }
+            continue;
+        }
         let Some(blob) = StoredBlob::parse(values, row)? else {
             builder.push_null()?;
             continue;
         };
+        if let Some(slots) = slots
+            && let Some(replacement) = slots.replacement(&mut locator, row_addr, blob)?
+        {
+            builder.push(replacement)?;
+            continue;
+        }
         match blob {
             StoredBlob::Managed {
                 base_id,
