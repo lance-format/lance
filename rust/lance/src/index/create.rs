@@ -14,7 +14,7 @@ use crate::{
         field_dependencies::{fields_with_dependencies, input_field_ids},
         frag_reuse::OpenPurpose,
         frag_reuse_with_stable_row_ids::{
-            ensure_index_allowed_with_frag_reuse, ensure_index_kind_allowed_with_frag_reuse,
+            ensure_index_allowed_with_frag_reuse, ensure_vector_build_allowed_with_frag_reuse,
         },
         lifecycle::build_index_metadata_from_segments,
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
@@ -24,7 +24,7 @@ use crate::{
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
             build_empty_vector_index, build_filtered_vector_index, build_vector_index,
-            vector_build_stores_row_addrs, vector_index_version_for,
+            vector_index_version_for,
         },
     },
 };
@@ -901,20 +901,16 @@ impl<'a> CreateIndexBuilder<'a> {
             // manifest carries: one this build cannot read still owns its name, and
             // handing that name out again commits two indices under it.
             let indices = load_all_indices(self.dataset).await?;
-            // A vector build whose inputs are row ids is known to store them
-            // before it trains, so refuse it before the expensive part. The
-            // committed metadata is checked again once the build finishes.
             if let Some(params) = self
                 .options
                 .params
                 .as_any()
                 .downcast_ref::<VectorIndexParams>()
-                && !vector_build_stores_row_addrs(self.dataset, params)
             {
-                ensure_index_kind_allowed_with_frag_reuse(
-                    &self.dataset.manifest,
+                ensure_vector_build_allowed_with_frag_reuse(
+                    self.dataset,
                     &indices,
-                    "vector",
+                    params,
                     &self.options.columns[0],
                 )?;
             }

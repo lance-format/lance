@@ -15,6 +15,8 @@ use prost_types::Any;
 
 use super::scalar::IndexDetails;
 use super::segment::{index_details_have_reader, index_is_usable, unsupported_index_version};
+use super::vector::{VectorIndexParams, vector_build_stores_row_addrs};
+use crate::Dataset;
 
 pub mod history;
 
@@ -179,19 +181,24 @@ pub fn ensure_index_allowed_with_frag_reuse(
     }
 }
 
-pub fn ensure_index_kind_allowed_with_frag_reuse(
-    manifest: &Manifest,
+/// Refuses, before training, a vector build that would store stable row IDs.
+/// The built index's metadata is checked again by
+/// [`ensure_index_allowed_with_frag_reuse`] once the build finishes.
+pub fn ensure_vector_build_allowed_with_frag_reuse(
+    dataset: &Dataset,
     existing_indices: &[IndexMetadata],
-    index_kind: &str,
+    params: &VectorIndexParams,
     column: &str,
 ) -> Result<()> {
-    if !has_frag_reuse_with_stable_row_ids(manifest, existing_indices) {
+    if vector_build_stores_row_addrs(dataset, params)
+        || !has_frag_reuse_with_stable_row_ids(&dataset.manifest, existing_indices)
+    {
         return Ok(());
     }
     Err(Error::invalid_input(format!(
-        "Cannot create a {index_kind} index on column `{column}`: the dataset uses stable row \
-         IDs and carries a fragment reuse index, which would be applied to the index as \
-         row-address moves, and this {index_kind} build would store stable row IDs. On such a \
+        "Cannot create a vector index on column `{column}`: the dataset uses stable row IDs \
+         and carries a fragment reuse index, which would be applied to the index as \
+         row-address moves, and this vector build would store stable row IDs. On such a \
          dataset only indices that store row addresses and apply the fragment reuse index can \
          be created"
     )))
