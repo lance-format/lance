@@ -779,7 +779,7 @@ manifests from Lance 0.16 and earlier can contain. A plan holds at most
 <p>Use <code>Scanner::plan_aggregate_splits</code> for <code>COUNT(*)</code>, <code>COUNT(column)</code>,
 <code>SUM</code>, <code>MIN</code>, <code>MAX</code> and <code>AVG</code>, with or without <code>GROUP BY</code>. The byte cap
 counts files needed by the group keys, aggregate inputs and filters.
-The other restrictions on scan splits still apply. Aggregates with
+Other scan split restrictions still apply. Aggregates with multi-argument
 <code>DISTINCT</code> or <code>ORDER BY</code> are unsupported. Floating-point sums and means
 can round differently across splits.</p>
 <p>Each worker opens the same dataset version and configures the same
@@ -788,6 +788,20 @@ coordinator, which calls <code>merge</code> once for the whole plan. For example
 a group with values <code>[2, 4]</code> on one worker and <code>[12]</code> on another has
 a total of 18 and a mean of 6. The intermediate batches carry the sum
 and count needed to compute that mean.</p>
+<p>You can mix ordinary aggregates with single-argument <code>DISTINCT</code> measures.
+For example, if two workers see <code>[2, 4, 2]</code> and <code>[4, 12]</code> in one group,
+<code>SUM(price)</code> returns 24. The distinct values are <code>2</code>, <code>4</code> and <code>12</code>, so
+<code>COUNT(DISTINCT price)</code> returns 3, <code>SUM(DISTINCT price)</code> returns 18 and
+<code>AVG(DISTINCT price)</code> returns 6. Each measure applies its own filter
+before deduplication.</p>
+<p>As in a single scan, <code>DISTINCT</code> compares values after type conversion.
+For example, <code>AVG</code> converts integers to <code>Float64</code>, so two large integers
+above 2^53 can count as one value. <code>AVG(DISTINCT duration)</code> and averages
+of decimals with a negative scale are unsupported.</p>
+<p>For distinct counts, sums and means, workers send unique values to
+the coordinator. Memory use and network traffic grow with the number
+of distinct values per group and measure. Split caps only limit the
+input. <code>MIN</code> and <code>MAX</code> send just the extrema.</p>
 <div class="language-rust highlight"><pre><span></span><code><span id="__span-37-1"><a id="__codelineno-37-1" name="__codelineno-37-1" href="#__codelineno-37-1"></a><span class="k">use</span><span class="w"> </span><span class="n">futures</span><span class="p">::{</span><span class="n">stream</span><span class="p">,</span><span class="w"> </span><span class="n">StreamExt</span><span class="p">,</span><span class="w"> </span><span class="n">TryStreamExt</span><span class="p">};</span>
 </span><span id="__span-37-2"><a id="__codelineno-37-2" name="__codelineno-37-2" href="#__codelineno-37-2"></a><span class="k">use</span><span class="w"> </span><span class="n">lance</span><span class="p">::</span><span class="n">dataset</span><span class="p">::</span><span class="n">scanner</span><span class="p">::{</span><span class="n">AggregateExpr</span><span class="p">,</span><span class="w"> </span><span class="n">SplitOptions</span><span class="p">};</span>
 </span><span id="__span-37-3"><a id="__codelineno-37-3" name="__codelineno-37-3" href="#__codelineno-37-3"></a>
@@ -797,21 +811,22 @@ and count needed to compute that mean.</p>
 </span><span id="__span-37-7"><a id="__codelineno-37-7" name="__codelineno-37-7" href="#__codelineno-37-7"></a><span class="w">        </span><span class="p">.</span><span class="n">group_by</span><span class="p">(</span><span class="s">"category"</span><span class="p">)</span>
 </span><span id="__span-37-8"><a id="__codelineno-37-8" name="__codelineno-37-8" href="#__codelineno-37-8"></a><span class="w">        </span><span class="p">.</span><span class="n">sum</span><span class="p">(</span><span class="s">"price"</span><span class="p">).</span><span class="n">alias</span><span class="p">(</span><span class="s">"total"</span><span class="p">)</span>
 </span><span id="__span-37-9"><a id="__codelineno-37-9" name="__codelineno-37-9" href="#__codelineno-37-9"></a><span class="w">        </span><span class="p">.</span><span class="n">avg</span><span class="p">(</span><span class="s">"price"</span><span class="p">).</span><span class="n">alias</span><span class="p">(</span><span class="s">"mean"</span><span class="p">)</span>
-</span><span id="__span-37-10"><a id="__codelineno-37-10" name="__codelineno-37-10" href="#__codelineno-37-10"></a><span class="w">        </span><span class="p">.</span><span class="n">build</span><span class="p">(),</span>
-</span><span id="__span-37-11"><a id="__codelineno-37-11" name="__codelineno-37-11" href="#__codelineno-37-11"></a><span class="p">)</span><span class="o">?</span><span class="p">;</span>
-</span><span id="__span-37-12"><a id="__codelineno-37-12" name="__codelineno-37-12" href="#__codelineno-37-12"></a><span class="kd">let</span><span class="w"> </span><span class="n">plan</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">scan</span><span class="p">.</span><span class="n">plan_aggregate_splits</span><span class="p">(</span><span class="o">&amp;</span><span class="n">SplitOptions</span><span class="p">::</span><span class="n">default</span><span class="p">()).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
-</span><span id="__span-37-13"><a id="__codelineno-37-13" name="__codelineno-37-13" href="#__codelineno-37-13"></a>
-</span><span id="__span-37-14"><a id="__codelineno-37-14" name="__codelineno-37-14" href="#__codelineno-37-14"></a><span class="c1">// Run the workers locally for this example.</span>
-</span><span id="__span-37-15"><a id="__codelineno-37-15" name="__codelineno-37-15" href="#__codelineno-37-15"></a><span class="kd">let</span><span class="w"> </span><span class="n">partials</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">stream</span><span class="p">::</span><span class="n">iter</span><span class="p">(</span><span class="n">plan</span><span class="p">.</span><span class="n">splits</span><span class="p">().</span><span class="n">to_vec</span><span class="p">())</span>
-</span><span id="__span-37-16"><a id="__codelineno-37-16" name="__codelineno-37-16" href="#__codelineno-37-16"></a><span class="w">    </span><span class="p">.</span><span class="n">then</span><span class="p">(</span><span class="k">move</span><span class="w"> </span><span class="o">|</span><span class="n">split</span><span class="o">|</span><span class="w"> </span><span class="p">{</span>
-</span><span id="__span-37-17"><a id="__codelineno-37-17" name="__codelineno-37-17" href="#__codelineno-37-17"></a><span class="w">        </span><span class="kd">let</span><span class="w"> </span><span class="n">worker</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">scan</span><span class="p">.</span><span class="n">clone</span><span class="p">();</span>
-</span><span id="__span-37-18"><a id="__codelineno-37-18" name="__codelineno-37-18" href="#__codelineno-37-18"></a><span class="w">        </span><span class="k">async</span><span class="w"> </span><span class="k">move</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">worker</span><span class="p">.</span><span class="n">execute_aggregate_split</span><span class="p">(</span><span class="o">&amp;</span><span class="n">split</span><span class="p">).</span><span class="k">await</span><span class="w"> </span><span class="p">}</span>
-</span><span id="__span-37-19"><a id="__codelineno-37-19" name="__codelineno-37-19" href="#__codelineno-37-19"></a><span class="w">    </span><span class="p">})</span>
-</span><span id="__span-37-20"><a id="__codelineno-37-20" name="__codelineno-37-20" href="#__codelineno-37-20"></a><span class="w">    </span><span class="p">.</span><span class="n">try_flatten</span><span class="p">();</span>
-</span><span id="__span-37-21"><a id="__codelineno-37-21" name="__codelineno-37-21" href="#__codelineno-37-21"></a><span class="kd">let</span><span class="w"> </span><span class="k">mut</span><span class="w"> </span><span class="n">results</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">plan</span><span class="p">.</span><span class="n">merge</span><span class="p">(</span><span class="n">partials</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
-</span><span id="__span-37-22"><a id="__codelineno-37-22" name="__codelineno-37-22" href="#__codelineno-37-22"></a><span class="k">while</span><span class="w"> </span><span class="kd">let</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">results</span><span class="p">.</span><span class="n">try_next</span><span class="p">().</span><span class="k">await</span><span class="o">?</span><span class="w"> </span><span class="p">{</span>
-</span><span id="__span-37-23"><a id="__codelineno-37-23" name="__codelineno-37-23" href="#__codelineno-37-23"></a><span class="w">    </span><span class="n">compute_on_batch</span><span class="p">(</span><span class="n">batch</span><span class="p">);</span>
-</span><span id="__span-37-24"><a id="__codelineno-37-24" name="__codelineno-37-24" href="#__codelineno-37-24"></a><span class="p">}</span>
+</span><span id="__span-37-10"><a id="__codelineno-37-10" name="__codelineno-37-10" href="#__codelineno-37-10"></a><span class="w">        </span><span class="p">.</span><span class="n">count_distinct</span><span class="p">(</span><span class="s">"price"</span><span class="p">).</span><span class="n">alias</span><span class="p">(</span><span class="s">"price_count"</span><span class="p">)</span>
+</span><span id="__span-37-11"><a id="__codelineno-37-11" name="__codelineno-37-11" href="#__codelineno-37-11"></a><span class="w">        </span><span class="p">.</span><span class="n">build</span><span class="p">(),</span>
+</span><span id="__span-37-12"><a id="__codelineno-37-12" name="__codelineno-37-12" href="#__codelineno-37-12"></a><span class="p">)</span><span class="o">?</span><span class="p">;</span>
+</span><span id="__span-37-13"><a id="__codelineno-37-13" name="__codelineno-37-13" href="#__codelineno-37-13"></a><span class="kd">let</span><span class="w"> </span><span class="n">plan</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">scan</span><span class="p">.</span><span class="n">plan_aggregate_splits</span><span class="p">(</span><span class="o">&amp;</span><span class="n">SplitOptions</span><span class="p">::</span><span class="n">default</span><span class="p">()).</span><span class="k">await</span><span class="o">?</span><span class="p">;</span>
+</span><span id="__span-37-14"><a id="__codelineno-37-14" name="__codelineno-37-14" href="#__codelineno-37-14"></a>
+</span><span id="__span-37-15"><a id="__codelineno-37-15" name="__codelineno-37-15" href="#__codelineno-37-15"></a><span class="c1">// Run the workers locally for this example.</span>
+</span><span id="__span-37-16"><a id="__codelineno-37-16" name="__codelineno-37-16" href="#__codelineno-37-16"></a><span class="kd">let</span><span class="w"> </span><span class="n">partials</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">stream</span><span class="p">::</span><span class="n">iter</span><span class="p">(</span><span class="n">plan</span><span class="p">.</span><span class="n">splits</span><span class="p">().</span><span class="n">to_vec</span><span class="p">())</span>
+</span><span id="__span-37-17"><a id="__codelineno-37-17" name="__codelineno-37-17" href="#__codelineno-37-17"></a><span class="w">    </span><span class="p">.</span><span class="n">then</span><span class="p">(</span><span class="k">move</span><span class="w"> </span><span class="o">|</span><span class="n">split</span><span class="o">|</span><span class="w"> </span><span class="p">{</span>
+</span><span id="__span-37-18"><a id="__codelineno-37-18" name="__codelineno-37-18" href="#__codelineno-37-18"></a><span class="w">        </span><span class="kd">let</span><span class="w"> </span><span class="n">worker</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">scan</span><span class="p">.</span><span class="n">clone</span><span class="p">();</span>
+</span><span id="__span-37-19"><a id="__codelineno-37-19" name="__codelineno-37-19" href="#__codelineno-37-19"></a><span class="w">        </span><span class="k">async</span><span class="w"> </span><span class="k">move</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">worker</span><span class="p">.</span><span class="n">execute_aggregate_split</span><span class="p">(</span><span class="o">&amp;</span><span class="n">split</span><span class="p">).</span><span class="k">await</span><span class="w"> </span><span class="p">}</span>
+</span><span id="__span-37-20"><a id="__codelineno-37-20" name="__codelineno-37-20" href="#__codelineno-37-20"></a><span class="w">    </span><span class="p">})</span>
+</span><span id="__span-37-21"><a id="__codelineno-37-21" name="__codelineno-37-21" href="#__codelineno-37-21"></a><span class="w">    </span><span class="p">.</span><span class="n">try_flatten</span><span class="p">();</span>
+</span><span id="__span-37-22"><a id="__codelineno-37-22" name="__codelineno-37-22" href="#__codelineno-37-22"></a><span class="kd">let</span><span class="w"> </span><span class="k">mut</span><span class="w"> </span><span class="n">results</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">plan</span><span class="p">.</span><span class="n">merge</span><span class="p">(</span><span class="n">partials</span><span class="p">)</span><span class="o">?</span><span class="p">;</span>
+</span><span id="__span-37-23"><a id="__codelineno-37-23" name="__codelineno-37-23" href="#__codelineno-37-23"></a><span class="k">while</span><span class="w"> </span><span class="kd">let</span><span class="w"> </span><span class="nb">Some</span><span class="p">(</span><span class="n">batch</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">results</span><span class="p">.</span><span class="n">try_next</span><span class="p">().</span><span class="k">await</span><span class="o">?</span><span class="w"> </span><span class="p">{</span>
+</span><span id="__span-37-24"><a id="__codelineno-37-24" name="__codelineno-37-24" href="#__codelineno-37-24"></a><span class="w">    </span><span class="n">compute_on_batch</span><span class="p">(</span><span class="n">batch</span><span class="p">);</span>
+</span><span id="__span-37-25"><a id="__codelineno-37-25" name="__codelineno-37-25" href="#__codelineno-37-25"></a><span class="p">}</span>
 </span></code></pre></div>
 <p>The engine must deliver each worker batch exactly once and propagate
 worker errors. Batches may arrive in any order. Use the same Lance build
@@ -821,18 +836,21 @@ returns zero, other global aggregates return NULL, and a grouped query
 returns no rows.</p>
 <h3 id="aggregate-results-across-languages">Aggregate results across languages<a class="headerlink" href="#aggregate-results-across-languages" title="Permanent link">&para;</a></h3>
 <p>Single-stage scans in Python, Java and Rust share the following rules
-with distributed scans in Rust. Existing queries and result schemas are
-unchanged. When upgrading, check expected results for two cases where
-the aggregate uses neither <code>DISTINCT</code> nor <code>ORDER BY</code>.</p>
+with distributed scans in Rust. Result schemas are unchanged. When
+upgrading, check the following cases for aggregates without <code>ORDER BY</code>.
+The <code>MIN</code> and <code>MAX</code> rules apply with or without <code>DISTINCT</code>.</p>
 <ul>
 <li>Grouped floating-point <code>MIN</code> and <code>MAX</code> use Arrow's total order for NaNs,
   infinities and signed zeros. For example, <code>MIN</code> over a group of positive
   infinities now returns positive infinity. Earlier versions could return
   the largest finite value.</li>
-<li>With or without <code>GROUP BY</code>, <code>AVG</code> of durations now uses a 128-bit sum.
-  Averaging two copies of the largest signed 64-bit duration returns that
-  same duration without overflowing. The result keeps the input unit and
-  truncates fractional units toward zero.</li>
+<li><code>MIN</code> and <code>MAX</code> ignore null structs and compare fields in order, with
+  null fields sorting first. Previously, a null field could make the
+  result depend on the order of the input rows.</li>
+<li>For durations, <code>AVG</code> without <code>DISTINCT</code> uses a 128-bit sum with or
+  without <code>GROUP BY</code>. Averaging two copies of the largest signed 64-bit
+  duration returns that same duration without overflowing. The result
+  keeps the input unit and truncates fractional units toward zero.</li>
 </ul>
 <h3 id="count-matches-while-reading-a-page-in-rust">Count matches while reading a page in Rust<a class="headerlink" href="#count-matches-while-reading-a-page-in-rust" title="Permanent link">&para;</a></h3>
 <p>Use <code>Scanner::try_into_stream_with_metadata</code> when a caller needs both a page
