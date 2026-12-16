@@ -9,6 +9,7 @@ use futures::{StreamExt, stream::BoxStream};
 use lance_arrow::RecordBatchExt;
 use lance_core::{Error, error::CorruptFileSnafu};
 use lance_encoding::decoder::{DecodeColumnError, ReadBatchTask};
+use lance_io::scheduler::FileScheduler;
 use object_store::path::Path;
 use snafu::IntoError as _;
 
@@ -62,22 +63,26 @@ pub(super) fn with_file_context(path: &Path, error: Error) -> Error {
             location,
             backtrace,
         },
-        // Concurrent requests receive one failure behind an `Arc`, so the
-        // inner error cannot be moved. Rebuild the same variant around it.
-        Error::Shared { source: shared } => match shared.find_root() {
-            Error::CorruptFile {
-                path: section,
-                source,
-                ..
-            } if section != path && !source.is::<ReadFileError>() => {
-                let section = section.clone();
-                CorruptFileSnafu { path: section }
-                    .into_error(context(Box::new(SharedCause(shared))))
-            }
-            Error::Wrapped { error, .. } if error.is::<DecodeColumnError>() => {
-                Error::wrapped(context(Box::new(SharedCause(shared))))
-            }
-            _ => Error::Shared { source: shared },
+        // Concurrent requests receive one failure behind an `Arc`. While other
+        // requests still hold it, the inner error cannot be moved, so rebuild
+        // the same variant around it.
+        Error::Shared { source: shared } => match Arc::try_unwrap(shared) {
+            Ok(error) => with_file_context(path, error),
+            Err(shared) => match shared.find_root() {
+                Error::CorruptFile {
+                    path: section,
+                    source,
+                    ..
+                } if section != path && !source.is::<ReadFileError>() => {
+                    let section = section.clone();
+                    CorruptFileSnafu { path: section }
+                        .into_error(context(Box::new(SharedCause(shared))))
+                }
+                Error::Wrapped { error, .. } if error.is::<DecodeColumnError>() => {
+                    Error::wrapped(context(Box::new(SharedCause(shared))))
+                }
+                _ => Error::Shared { source: shared },
+            },
         },
         other => other,
     }
@@ -103,6 +108,11 @@ impl std::error::Error for SharedCause {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.0.as_ref())
     }
+}
+
+/// Adds the scheduler's file path to errors from the file's metadata reads.
+pub(super) fn file_context(scheduler: &FileScheduler) -> impl Fn(Error) -> Error + Copy + '_ {
+    move |error| with_file_context(scheduler.reader().path(), error)
 }
 
 pub(super) fn map_tasks(

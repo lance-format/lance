@@ -312,6 +312,14 @@ async fn test_file_version_from_footer_rejects_decimal32_below_v2_3(#[case] entr
         error.to_string().contains("File version 2.2 has field 'd'"),
         "{entry}: {error}"
     );
+    if entry != "self_described_lance" {
+        let message = error.to_string();
+        assert_eq!(
+            message.matches(fs.tmp_path.as_ref().as_ref()).count(),
+            1,
+            "{entry}: {error}"
+        );
+    }
 }
 
 /// An out-of-range or non-canonical `decimal:32` stored by another writer fails to

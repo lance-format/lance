@@ -142,6 +142,24 @@ async fn indexed_metadata_corruption_names_file_during_projection_preparation() 
     bytes[start..start + original.len()].copy_from_slice(&layout.encode_to_vec());
     fs.object_store.put(&fs.tmp_path, &bytes).await.unwrap();
 
+    let section = "miniblock repetition index";
+    let all_metadata = FileReader::read_all_metadata(&open().await)
+        .await
+        .unwrap_err();
+    check_corruption(&all_metadata, &fs.tmp_path, section);
+    let Err(opened) = FileReader::try_open(
+        open().await,
+        None,
+        Arc::new(DecoderPlugins::default()),
+        &test_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    else {
+        panic!("invalid index depth accepted on open");
+    };
+    check_corruption(&opened, &fs.tmp_path, section);
+
     let scheduler = open().await;
     let index = Arc::new(FileReader::read_metadata_index(&scheduler).await.unwrap());
     let io = Arc::new(crate::LanceEncodingsIo::new(scheduler));
@@ -228,6 +246,7 @@ fn file_context_names_file_for_shared_errors() {
     }));
     let _other_waiter = column.clone();
     let error = with_file_context(&path, Error::Shared { source: column });
+    let error = with_file_context(&path, error);
     let message = error.to_string();
     assert_eq!(message.matches("data.lance").count(), 1, "{message}");
     assert!(message.contains("column 'age' (id 7)"), "{message}");

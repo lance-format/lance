@@ -67,7 +67,7 @@ pub(crate) mod structural;
 #[cfg(test)]
 mod blocking_list_tests;
 
-use error_context::with_file_context;
+use error_context::{file_context, with_file_context};
 pub use read_estimate::{ReadEstimate, ReadEstimates};
 
 /// Default chunk size for reading large pages (8MiB)
@@ -1530,7 +1530,9 @@ impl FileReader {
     pub async fn read_schema_and_global_buffers(
         scheduler: &FileScheduler,
     ) -> Result<(Schema, Vec<BufferDescriptor>)> {
-        let (schema, buffers, _, _) = Self::read_schema_layout(scheduler).await?;
+        let (schema, buffers, _, _) = Self::read_schema_layout(scheduler)
+            .await
+            .map_err(file_context(scheduler))?;
         Ok((schema, buffers))
     }
 
@@ -2882,7 +2884,11 @@ impl FileReader {
                 .with_block_size(0)
                 .with_metadata_read_size(FOOTER_LEN)?
         };
-        let metadata = match Self::read_raw_metadata_for_dispatch(&scheduler).await? {
+        let context = file_context(&scheduler);
+        let metadata = match Self::read_raw_metadata_for_dispatch(&scheduler)
+            .await
+            .map_err(context)?
+        {
             RawFileMetadataOpen::Legacy {
                 major_version,
                 minor_version,
@@ -2893,7 +2899,7 @@ impl FileReader {
                 });
             }
             RawFileMetadataOpen::Current { version, metadata } => {
-                Arc::new(versions::finish_metadata(version, metadata)?)
+                Arc::new(versions::finish_metadata(version, metadata).map_err(context)?)
             }
         };
         let path = scheduler.reader().path().clone();
@@ -2951,7 +2957,11 @@ impl FileReader {
     }
 
     pub async fn read_all_metadata(scheduler: &FileScheduler) -> Result<CachedFileMetadata> {
-        match Self::read_raw_metadata_for_dispatch(scheduler).await? {
+        let context = file_context(scheduler);
+        match Self::read_raw_metadata_for_dispatch(scheduler)
+            .await
+            .map_err(context)?
+        {
             RawFileMetadataOpen::Legacy {
                 major_version,
                 minor_version,
@@ -2961,14 +2971,17 @@ impl FileReader {
                 minor_version,
             )),
             RawFileMetadataOpen::Current { version, metadata } => {
-                versions::finish_metadata(version, metadata)
+                versions::finish_metadata(version, metadata).map_err(context)
             }
         }
     }
 
     pub async fn read_metadata_index(scheduler: &FileScheduler) -> Result<FileMetadataIndex> {
-        let index = Self::read_raw_metadata_index(scheduler).await?;
-        versions::finish_metadata_index(index)
+        let context = file_context(scheduler);
+        let index = Self::read_raw_metadata_index(scheduler)
+            .await
+            .map_err(context)?;
+        versions::finish_metadata_index(index).map_err(context)
     }
 
     pub async fn read_metadata_index_with_schema(
@@ -2976,9 +2989,11 @@ impl FileReader {
         file_schema: Arc<Schema>,
         num_rows: u64,
     ) -> Result<FileMetadataIndex> {
-        let index =
-            Self::read_raw_metadata_index_with_schema(scheduler, file_schema, num_rows).await?;
-        versions::finish_metadata_index(index)
+        let context = file_context(scheduler);
+        let index = Self::read_raw_metadata_index_with_schema(scheduler, file_schema, num_rows)
+            .await
+            .map_err(context)?;
+        versions::finish_metadata_index(index).map_err(context)
     }
 
     pub fn version(&self) -> ConcreteFileVersion {
