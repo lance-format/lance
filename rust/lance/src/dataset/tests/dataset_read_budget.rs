@@ -248,15 +248,23 @@ async fn rebuilt_nodes_use_decoded_widths_in_a_cold_session(#[case] filtered: bo
             .unwrap();
         let rebuilt = build(&target);
         assert!(rebuilt.decoded_column_widths().is_none());
-        collect(&rebuilt.with_decoded_column_widths(read.decoded_column_widths().unwrap().clone()))
-            .await
+        let rebuilt = read.carry_read_estimates(rebuilt);
+        assert_eq!(
+            rebuilt.decoded_column_widths().unwrap().get(value),
+            Some(mean)
+        );
+        collect(&rebuilt).await
     } else {
         let build = |ds: &Arc<Dataset>| fragment_scan(ds, None, LanceScanConfig::default());
         let scan = build(&source).with_decoded_column_widths(widths);
         let rebuilt = build(&target);
         assert!(rebuilt.decoded_column_widths().is_none());
-        collect(&rebuilt.with_decoded_column_widths(scan.decoded_column_widths().unwrap().clone()))
-            .await
+        let rebuilt = scan.carry_read_estimates(rebuilt);
+        assert_eq!(
+            rebuilt.decoded_column_widths().unwrap().get(value),
+            Some(mean)
+        );
+        collect(&rebuilt).await
     };
     let read = concat_batches(&batches[0].schema(), &batches).unwrap();
     assert_eq!(
@@ -347,13 +355,25 @@ async fn decoded_width_requires_a_complete_file_and_survives_append() {
     let initial = warm.with_widths.unwrap();
     assert_eq!(initial.bytes, warm.baseline.bytes);
     assert!(initial.decoded_bytes >= 2 * 4096);
-    let mean = cached(0).get(value).unwrap();
+    let learned = cached(0);
+    let mean = learned.get(value).unwrap();
     assert!(mean >= 8192.0 / 3.0);
     assert!(cached(1).is_empty());
 
     assert!(estimate(&dataset, 1).await.with_widths.is_none());
 
+    let scan =
+        |ds: &Dataset| fragment_scan(&Arc::new(ds.clone()), None, LanceScanConfig::default());
+    let previous = scan(&dataset).with_decoded_column_widths(learned);
     dataset.append(input(), None).await.unwrap();
+    let current = scan(&dataset);
+    assert_eq!(previous.schema(), current.schema());
+    assert!(
+        previous
+            .carry_read_estimates(current)
+            .decoded_column_widths()
+            .is_none()
+    );
     assert_eq!(estimate(&dataset, 0).await, warm);
     assert!(estimate(&dataset, 2).await.with_widths.is_none());
 
