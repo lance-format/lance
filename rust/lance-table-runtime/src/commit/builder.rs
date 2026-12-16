@@ -167,6 +167,7 @@ pub struct CommitBuilder<'a> {
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
     expected_latest_version: Option<u64>,
+    expected_absent_indices: Option<Arc<Vec<String>>>,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -203,6 +204,7 @@ impl<'a> CommitBuilder<'a> {
             inherited_field_ids: false,
             allow_composite_operations: false,
             expected_latest_version: None,
+            expected_absent_indices: None,
         }
     }
 
@@ -617,6 +619,15 @@ impl<'a> CommitBuilder<'a> {
     /// new datasets ignore it.
     pub fn with_expected_latest_version(mut self, version: u64) -> Self {
         self.expected_latest_version = Some(version);
+        self
+    }
+
+    /// Fail with a retryable conflict if any named index already exists at commit time.
+    ///
+    /// Used by staged `create_index` until composite actions encode index-absence preconditions.
+    #[doc(hidden)]
+    pub fn with_expected_absent_indices(mut self, index_names: Vec<String>) -> Self {
+        self.expected_absent_indices = (!index_names.is_empty()).then(|| Arc::new(index_names));
         self
     }
 
@@ -1204,6 +1215,9 @@ impl<'a> CommitBuilder<'a> {
                 options.publication = Some(publication);
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);
+                }
+                if let Some(index_names) = self.expected_absent_indices.as_deref() {
+                    options = options.with_expected_absent_indices(index_names);
                 }
                 commit_transaction(
                     dataset,

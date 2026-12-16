@@ -1,39 +1,56 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Append-only staged transactions.
+//! Staged transactions for atomic append and index publication.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use lance_core::utils::tokio::with_compute_concurrency;
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
+use lance_index::optimize::OptimizeOptions;
+use lance_index::{IndexParams, IndexType};
+use lance_table::format::{Fragment, IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
+use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::transaction::StagedChanges;
+use lance_table::transaction::action::{Action, AddIndexSegment, Ref, UserStep};
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use super::write::WrittenFragments;
 use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
+use crate::index::create::{IndexSegmentBuilder, resolve_staged_index_name};
+use crate::index::frag_reuse_with_stable_row_ids::{
+    ensure_index_allowed_with_frag_reuse, ensure_index_kind_allowed_with_frag_reuse,
+};
 use crate::index::loading::load_all_indices;
+use crate::index::scalar::{
+    IndexDetails, ensure_index_can_rebase_local_fragments,
+    ensure_segment_can_rebase_local_fragments, load_scalar_segment_params,
+};
 use crate::{Dataset, Error, Result};
 
 pub use lance_table::format::STAGED_VERSION;
 
-/// An experimental append transaction committed as one dataset version.
+/// An experimental staged transaction committed as one dataset version.
 ///
-/// Each append sees the base plus the appends before it. Appends that have not
-/// been scanned can rebase over concurrent commits, though a concurrent legacy
-/// `Append` still conflicts until `CompositeOperation` rebases over it.
-/// [`Self::scan`] pins the
-/// base, and [`Self::commit`] then requires that version to still be the
-/// latest, so the row ids and addresses the scanner returned stay valid. That
-/// commit gets one attempt. A commit with no staged appends returns the base
-/// snapshot and does not check for a newer version. Retries reuse the files
-/// already written.
+/// Each step sees the base snapshot plus the steps staged before it. Appends
+/// stage new fragments, index builds cover the visible fragments, scans read
+/// the uncommitted snapshot, and committing publishes every step atomically.
 ///
-/// A failed append leaves the previous snapshot in place. Aborting or dropping
+/// Steps that have not been scanned can rebase over concurrent commits, though
+/// a concurrent legacy `Append` still conflicts until `CompositeOperation`
+/// rebases over it. [`Self::scan`] pins the base, and [`Self::commit`] then
+/// requires that version to still be the latest, so the row ids and addresses
+/// the scanner returned stay valid. That commit gets one attempt. A commit with
+/// no staged steps returns the base snapshot and does not check for a newer
+/// version. Retries reuse the data and index files already written.
+///
+/// A failed step leaves the previous snapshot in place. Aborting or dropping
 /// the transaction deletes nothing, so an earlier scanner can finish. Nothing
 /// protects the uncommitted files from cleanup. `delete_unverified` removes
 /// them, and any cleanup removes a staged file older than seven days. A later
@@ -49,9 +66,12 @@ pub use lance_table::format::STAGED_VERSION;
 /// ```
 /// # use lance::{Dataset, Result};
 /// # use arrow_array::RecordBatch;
+/// # use lance_index::IndexType;
+/// # use lance_index::scalar::ScalarIndexParams;
 /// # async fn example(dataset: &Dataset, batches: Vec<RecordBatch>) -> Result<()> {
 /// let mut tx = dataset.begin_experimental_transaction().await?;
 /// tx.append(batches).await?;
+/// tx.create_index(&["id"], IndexType::BTree, None, &ScalarIndexParams::default()).await?;
 /// let rows = tx.scan()?.try_into_batch().await?;
 /// let committed = tx.commit().await?;
 /// # let _ = (rows, committed);
@@ -113,10 +133,10 @@ impl StagedCommitBuilder {
         self
     }
 
-    /// Publish every staged append as one version.
+    /// Publish every staged step as one version.
     ///
     /// See [`StagedTransaction::commit`] for a transaction with no staged
-    /// writes, and for a commit whose outcome is unknown.
+    /// steps, and for a commit whose outcome is unknown.
     pub async fn execute(self) -> Result<Dataset> {
         let StagedTransaction { base, id, state } = self.transaction;
         let requires_original_version = state.changes.requires_original_version();
@@ -131,6 +151,9 @@ impl StagedCommitBuilder {
         if requires_original_version {
             commit = commit.with_expected_latest_version(base.manifest.version);
         }
+        if !state.created_index_names.is_empty() {
+            commit = commit.with_expected_absent_indices(state.created_index_names);
+        }
         commit.execute(transaction).await
     }
 }
@@ -142,6 +165,8 @@ struct StagedState {
     /// `base` and advances when a staged step changes the effective write
     /// schema (for example, legacy blob promotion).
     append_base: Arc<Dataset>,
+    /// Index names introduced by `create_index` in this transaction.
+    created_index_names: Vec<String>,
 }
 
 pub struct StagedIndices {
@@ -167,6 +192,14 @@ impl Dataset {
         indices: Vec<IndexMetadata>,
     ) -> Self {
         manifest.version = STAGED_VERSION;
+        self.with_private_manifest(manifest, indices)
+    }
+
+    fn with_private_manifest(
+        self: &Arc<Self>,
+        manifest: Manifest,
+        indices: Vec<IndexMetadata>,
+    ) -> Self {
         // Not a committed manifest. A fresh location keeps the snapshot out of
         // the committed manifest cache.
         let identity = format!("private-{}", Uuid::new_v4());
@@ -193,7 +226,7 @@ impl Dataset {
         dataset
     }
 
-    /// Begin an experimental append transaction from this committed version.
+    /// Begin an experimental staged transaction from this committed version.
     ///
     /// See [`StagedTransaction`].
     pub async fn begin_experimental_transaction(&self) -> Result<StagedTransaction> {
@@ -217,6 +250,7 @@ impl Dataset {
                 changes,
                 staged_dataset: None,
                 append_base: base.clone(),
+                created_index_names: Vec::new(),
             },
             base,
         })
@@ -372,6 +406,325 @@ impl StagedTransaction {
         Ok(())
     }
 
+    /// Build a new index over all fragments visible in this transaction.
+    ///
+    /// Fails if an index with the same name already exists. Use
+    /// [`Self::optimize_indices`] to extend an existing index.
+    ///
+    /// Staged fragments use local fragment ids starting above the base
+    /// manifest's max fragment id so uncontended commits need no aliases. If a
+    /// concurrent commit shifts those ids on retry,
+    /// [`IndexMetadata::local_fragment_aliases`] remaps them without rewriting
+    /// index files. Index types that cannot rebase through aliases are rejected
+    /// when staged fragments are present.
+    pub async fn create_index(
+        &mut self,
+        columns: &[&str],
+        index_type: IndexType,
+        name: Option<String>,
+        params: &dyn IndexParams,
+    ) -> Result<()> {
+        let snapshot = self.staged_dataset()?;
+        let indices = load_all_indices(&snapshot).await?;
+        let index_name = resolve_staged_index_name(
+            snapshot.schema(),
+            &indices,
+            columns,
+            name.as_deref(),
+            index_type,
+            params,
+        )?;
+        let Some(plan) = self
+            .unindexed_segment_plan(&index_name, &indices, &[], &snapshot)
+            .await?
+        else {
+            return Err(Error::invalid_input(format!(
+                "Index '{index_name}' has no fragments to cover in this transaction"
+            )));
+        };
+        let action = self
+            .build_staged_index_action(
+                &snapshot,
+                &indices,
+                columns,
+                index_type,
+                params,
+                &index_name,
+                false,
+                plan,
+            )
+            .await?;
+        self.apply_index_step("create_index", vec![action])?;
+        self.state.created_index_names.push(index_name);
+        Ok(())
+    }
+
+    /// Extend existing indices over uncovered fragments visible in this
+    /// transaction without rebuilding existing segments.
+    ///
+    /// Currently only [`OptimizeOptions::append`] is supported. If
+    /// `options.index_names` is `None`, all non-system indices with uncovered
+    /// fragments are extended. Returns `Ok(())` without staging a step when
+    /// every selected index is already covered.
+    pub async fn optimize_indices(&mut self, options: &OptimizeOptions) -> Result<()> {
+        let num_threads = validate_staged_optimize_options(options)?;
+        let optimize = async {
+            let snapshot = self.staged_dataset()?;
+            let indices = load_all_indices(&snapshot).await?;
+            let (target_names, explicit) = match &options.index_names {
+                Some(names) => {
+                    let mut seen = HashSet::new();
+                    let unique = names
+                        .iter()
+                        .filter(|name| seen.insert((*name).clone()))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    (unique, true)
+                }
+                None => {
+                    let mut seen = HashSet::new();
+                    let names = indices
+                        .iter()
+                        .filter(|idx| !lance_table::system_index::is_system_index(idx))
+                        .filter(|idx| seen.insert(idx.name.clone()))
+                        .map(|idx| idx.name.clone())
+                        .collect::<Vec<_>>();
+                    (names, false)
+                }
+            };
+
+            let base_indices = load_all_indices(&self.base).await?;
+            let mut actions = Vec::new();
+            for name in target_names {
+                let existing = indices
+                    .iter()
+                    .find(|idx| idx.name == name)
+                    .ok_or_else(|| Error::index(format!("Index '{name}' does not exist")))?;
+                if lance_table::system_index::is_system_index(existing) {
+                    return Err(Error::not_supported(format!(
+                        "Staged optimize_indices cannot extend system index '{name}'"
+                    )));
+                }
+                if explicit {
+                    validate_staged_extendable_index(existing)?;
+                }
+                let Some(plan) = self
+                    .unindexed_segment_plan(&name, &indices, &base_indices, &snapshot)
+                    .await?
+                else {
+                    continue;
+                };
+                if !explicit {
+                    validate_staged_extendable_index(existing)?;
+                }
+                let field_id = existing.keyed_field().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Index '{name}' must have one keyed field, got {:?}",
+                        existing.keyed_fields()
+                    ))
+                })?;
+                let column = snapshot.schema().field_path(field_id)?;
+                let params = load_scalar_segment_params(&snapshot, existing).await?;
+                let action = self
+                    .build_staged_index_action(
+                        &snapshot,
+                        &indices,
+                        &[column.as_str()],
+                        IndexType::Scalar,
+                        &params,
+                        &name,
+                        true,
+                        plan,
+                    )
+                    .await?;
+                actions.push(action);
+            }
+
+            if !actions.is_empty() {
+                self.apply_index_step("optimize_indices", actions)?;
+            }
+            Ok(())
+        };
+        match num_threads {
+            Some(num_threads) => Box::pin(with_compute_concurrency(num_threads, optimize)).await,
+            None => optimize.await,
+        }
+    }
+
+    fn apply_index_step(&mut self, step_name: &'static str, actions: Vec<Action>) -> Result<()> {
+        self.state
+            .changes
+            .apply_step(UserStep::new(step_name, actions))?;
+        self.state.staged_dataset = None;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_staged_index_action(
+        &self,
+        snapshot: &Dataset,
+        indices: &[IndexMetadata],
+        columns: &[&str],
+        index_type: IndexType,
+        params: &dyn IndexParams,
+        index_name: &str,
+        copy_of_existing: bool,
+        mut plan: SegmentPlan,
+    ) -> Result<Action> {
+        match index_type {
+            IndexType::FragmentReuse => {
+                return Err(Error::invalid_input(
+                    "Fragment reuse index can only be created through compaction",
+                ));
+            }
+            IndexType::MemWal => {
+                return Err(Error::not_supported(
+                    "Staged create_index cannot build the MemWAL system index",
+                ));
+            }
+            _ => {}
+        }
+        let has_local_fragments = plan.has_local_fragments();
+        if has_local_fragments {
+            ensure_index_can_rebase_local_fragments(index_type, params)?;
+        }
+        if index_type.is_vector() && !columns.is_empty() {
+            ensure_index_kind_allowed_with_frag_reuse(
+                &self.base.manifest,
+                indices,
+                "vector",
+                columns[0],
+            )?;
+        }
+        plan.fragments.sort_unstable_by_key(|fragment| fragment.id);
+        let expected_coverage: RoaringBitmap = plan
+            .fragments
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        let mut manifest = Manifest::new_from_previous(
+            &self.base.manifest,
+            snapshot.manifest.schema.clone(),
+            Arc::new(plan.fragments),
+        );
+        manifest.version = self.base.manifest.version;
+        manifest.reader_feature_flags = snapshot.manifest.reader_feature_flags;
+        manifest.writer_feature_flags = snapshot.manifest.writer_feature_flags;
+        manifest.next_row_id = snapshot.manifest.next_row_id;
+        manifest.base_paths = snapshot.manifest.base_paths.clone();
+        // Keep the committed base version and fragment-reuse index visible on this
+        // private handle without colliding with `index_name`.
+        let frag_reuse_indices: Vec<IndexMetadata> = indices
+            .iter()
+            .filter(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+            .cloned()
+            .collect();
+        let index_dataset = self
+            .base
+            .with_private_manifest(manifest, frag_reuse_indices);
+        let mut builder = IndexSegmentBuilder::new(&index_dataset, columns, index_type, params)
+            .name_hint(index_name.to_string());
+        if copy_of_existing {
+            builder = builder.copy_of_existing();
+        }
+        let segment = builder.execute().await?;
+        let metadata = segment.clone().into_metadata(index_name);
+        ensure_index_allowed_with_frag_reuse(&self.base.manifest, indices, &metadata)?;
+        if has_local_fragments {
+            ensure_segment_can_rebase_local_fragments(&self.base.manifest, &metadata)?;
+        }
+        if segment.fragment_bitmap() != &expected_coverage {
+            return Err(Error::not_supported(format!(
+                "Staged index '{index_name}' covered {:?} instead of expected fragments {:?}",
+                segment.fragment_bitmap(),
+                expected_coverage
+            )));
+        }
+        let mut parts = segment
+            .into_add_index_segment_unchecked(index_name)?
+            .into_parts();
+        parts.covered_fragments = Some(plan.covered_fragments);
+        parts.dataset_version = None;
+        Ok(Action::AddIndexSegment(AddIndexSegment::try_new_unchecked(
+            parts,
+        )?))
+    }
+
+    async fn unindexed_segment_plan(
+        &self,
+        index_name: &str,
+        indices: &[IndexMetadata],
+        base_indices: &[IndexMetadata],
+        snapshot: &Dataset,
+    ) -> Result<Option<SegmentPlan>> {
+        let matching: Vec<&IndexMetadata> = indices
+            .iter()
+            .filter(|idx| idx.name == index_name)
+            .collect();
+        for segment in &matching {
+            if segment.fragment_bitmap.is_none() {
+                return Err(Error::not_supported(format!(
+                    "Staged optimize_indices cannot extend index '{index_name}' because segment {} has unknown fragment coverage",
+                    segment.uuid
+                )));
+            }
+        }
+        let mut covered_ids = RoaringBitmap::new();
+        if !matching.is_empty() {
+            let base_segments: Vec<&IndexMetadata> = matching
+                .iter()
+                .copied()
+                .filter(|segment| base_indices.iter().any(|base| base.uuid == segment.uuid))
+                .collect();
+            let tagged_coverage = if base_segments.is_empty() {
+                None
+            } else {
+                crate::index::append::tagged_segment_coverage(&self.base, &base_segments, None)
+                    .await?
+            };
+            for segment in &matching {
+                if let Some(bitmap) = tagged_coverage
+                    .as_ref()
+                    .and_then(|derived| derived.get(&segment.uuid))
+                {
+                    covered_ids |= bitmap;
+                } else if let Some(bitmap) = &segment.fragment_bitmap {
+                    covered_ids |= bitmap;
+                }
+            }
+        }
+        let local_fragment_ids = self.state.changes.local_fragment_ids()?;
+        let mut plan = SegmentPlan::default();
+        for fragment in snapshot.manifest.fragments.iter() {
+            let already_covered = u32::try_from(fragment.id)
+                .ok()
+                .is_some_and(|id| covered_ids.contains(id));
+            if already_covered {
+                continue;
+            }
+            if let Some(&local_id) = local_fragment_ids.get(&fragment.id) {
+                let mut local_fragment = fragment.clone();
+                local_fragment.id = u64::from(local_id);
+                plan.fragments.push(local_fragment);
+                plan.covered_fragments.push(Ref::Local(local_id));
+            } else {
+                u32::try_from(fragment.id).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "Committed fragment {} does not fit in an index fragment id",
+                        fragment.id
+                    ))
+                })?;
+                plan.fragments.push(fragment.clone());
+                plan.covered_fragments.push(Ref::Committed(fragment.id));
+            }
+        }
+        if plan.fragments.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(plan))
+        }
+    }
+
     /// Set retries, timeout, properties, or a commit handler, then publish.
     pub fn commit_with(self) -> StagedCommitBuilder {
         let commit =
@@ -383,10 +736,11 @@ impl StagedTransaction {
         }
     }
 
-    /// Publish every append as one version.
+    /// Publish every staged step as one version.
     ///
-    /// The transaction is consumed on failure. No staged appends returns the
-    /// original snapshot, including after a scan or a concurrent commit.
+    /// The transaction is consumed on failure. A transaction with no staged
+    /// steps returns the original snapshot, including after a scan or a
+    /// concurrent commit.
     pub async fn commit(self) -> Result<Dataset> {
         self.commit_with().execute().await
     }
@@ -398,11 +752,86 @@ impl StagedTransaction {
     pub fn abort(self) {}
 }
 
+#[derive(Default)]
+struct SegmentPlan {
+    fragments: Vec<Fragment>,
+    covered_fragments: Vec<Ref>,
+}
+
+impl SegmentPlan {
+    fn has_local_fragments(&self) -> bool {
+        self.covered_fragments
+            .iter()
+            .any(|reference| matches!(reference, Ref::Local(_)))
+    }
+}
+
 fn append_params() -> WriteParams {
     WriteParams {
         mode: WriteMode::Append,
         ..Default::default()
     }
+}
+
+fn validate_staged_optimize_options(options: &OptimizeOptions) -> Result<Option<NonZeroUsize>> {
+    if options.retrain {
+        return Err(Error::not_supported(
+            "Staged optimize_indices does not support retraining indices",
+        ));
+    }
+    if options.num_indices_to_merge != Some(0) {
+        return Err(Error::not_supported(
+            "Staged optimize_indices only supports OptimizeOptions::append()",
+        ));
+    }
+    if options.enable_partition_rebalancing {
+        return Err(Error::not_supported(
+            "Staged optimize_indices does not support partition rebalancing",
+        ));
+    }
+    if options.max_rows_per_task.is_some() || options.max_rows_per_segment.is_some() {
+        return Err(Error::not_supported(
+            "Staged optimize_indices does not support row bounds",
+        ));
+    }
+    if options.max_rows_to_consolidate.is_some() || options.segments_to_consolidate.is_some() {
+        return Err(Error::not_supported(
+            "Staged optimize_indices does not support consolidating segments",
+        ));
+    }
+    if options.transaction_properties.is_some() {
+        return Err(Error::invalid_input(
+            "Set transaction properties on StagedCommitBuilder::with_transaction_properties instead of OptimizeOptions",
+        ));
+    }
+    options
+        .num_threads
+        .map(|num_threads| {
+            NonZeroUsize::new(num_threads).ok_or_else(|| {
+                Error::invalid_input("OptimizeOptions::num_threads must be greater than 0")
+            })
+        })
+        .transpose()
+}
+
+fn validate_staged_extendable_index(existing: &IndexMetadata) -> Result<()> {
+    if !existing.covering_fields.is_empty() {
+        return Err(Error::not_supported(format!(
+            "Staged optimize_indices cannot extend covering index '{}'",
+            existing.name
+        )));
+    }
+    if existing
+        .index_details
+        .as_ref()
+        .is_some_and(|details| IndexDetails(details.clone()).is_vector())
+    {
+        return Err(Error::not_supported(format!(
+            "Staged optimize_indices does not support vector index '{}'",
+            existing.name
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
