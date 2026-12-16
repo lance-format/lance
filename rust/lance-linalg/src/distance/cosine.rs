@@ -106,6 +106,12 @@ impl Cosine for f16 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn cosine_f16_uses_f16c() -> bool {
+    COSINE_F16.selected().name() == x86::COSINE_F16_F16C.name()
+}
+
 lance_core::dispatch! {
     pub(super) static COSINE_F16: Dispatch<CosineKernel<f16>> = &[
         #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
@@ -1145,7 +1151,7 @@ pub(super) mod x86 {
         #[target_features("avx", "fma", "f16c")]
         #[candidate(pub(super) COSINE_F16_F16C: CosineKernel<f16>)]
         #[inline]
-        pub(super) fn cosine_f16_f16c(x: &[f16], x_norm: f32, y: &[f16]) -> f32 {
+        pub(in crate::distance) fn cosine_f16_f16c(x: &[f16], x_norm: f32, y: &[f16]) -> f32 {
             let (d, mut o) = (x.len().min(y.len()), 0.0f32);
             // SAFETY: AVX, FMA, and F16C are enabled.
             unsafe { cosine_f16_batch_impl(&x[..d], x_norm, &y[..d], d, std::slice::from_mut(&mut o)) };

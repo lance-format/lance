@@ -2,11 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Duration;
 
+use arrow_array::{Array, FixedSizeListArray, Float16Array, ListArray};
+use arrow_buffer::OffsetBuffer;
+use arrow_schema::Field;
 use criterion::{Criterion, criterion_group, criterion_main};
 use half::f16;
-use lance_linalg::distance::{Cosine, Dot, L2, norm_l2};
+use lance_linalg::distance::{Cosine, DistanceType, Dot, L2, norm_l2};
 
 const DIMENSION: usize = 8;
 const TOTAL_VALUES: usize = 1024 * 1024;
@@ -87,6 +91,40 @@ fn bench_batch_distance(c: &mut Criterion) {
                     *s = norm_l2(black_box(r));
                 }
                 black_box(&mut out);
+            })
+        });
+    }
+
+    for &dim in &[128usize, 768] {
+        let (nq, nd, rows) = (32usize, 128usize, 4usize);
+        let mk = |n, m, off| {
+            Float16Array::from(
+                (0..n)
+                    .map(|i| f16::from_f32((i % m) as f32 * 0.03125 + off))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let query = mk(nq * dim, 29, -0.4);
+        let values = Arc::new(mk(rows * nd * dim, 31, -0.5));
+        let tokens = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new("item", values.data_type().clone(), false)),
+            dim as i32,
+            values,
+            None,
+        ));
+        let docs = ListArray::new(
+            Arc::new(Field::new("item", tokens.data_type().clone(), false)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(nd, rows)),
+            tokens,
+            None,
+        );
+        c.bench_function(&format!("Multivec cosine f16 dim {dim}"), |bn| {
+            bn.iter(|| {
+                black_box(
+                    DistanceType::Cosine
+                        .multivec(black_box(&query), black_box(&docs))
+                        .unwrap(),
+                )
             })
         });
     }
