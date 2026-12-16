@@ -669,6 +669,22 @@ impl FullSchemaMergeInsertExec {
             .map_err(datafusion::error::DataFusionError::from)
     }
 
+    async fn cleanup_failed_write(
+        dataset: &Dataset,
+        target_bases: Option<&[TargetBaseInfo]>,
+        fragments: &[Fragment],
+        created_blob_payloads: &BlobPayloadInventory,
+    ) {
+        cleanup_data_fragments(
+            &dataset.table_state.object_store,
+            &dataset.table_state.base,
+            target_bases,
+            fragments,
+        )
+        .await;
+        created_blob_payloads.delete_all().await;
+    }
+
     /// Consume all output groups concurrently, retaining update-first order.
     /// A failed writer closes the splitter and waits for its sibling so every
     /// completed file is available for cleanup before the error is returned.
@@ -773,11 +789,11 @@ impl FullSchemaMergeInsertExec {
             }
         }
         if let Some(error) = write_error {
-            cleanup_data_fragments(
-                &dataset.table_state.object_store,
-                &dataset.table_state.base,
+            Self::cleanup_failed_write(
+                dataset,
                 target_bases.as_deref(),
                 &fragments,
+                created_blob_payloads,
             )
             .await;
             return Err(error);
@@ -1364,11 +1380,11 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             }
             .await;
             if let Err(error) = lineage_result {
-                cleanup_data_fragments(
-                    &dataset.table_state.object_store,
-                    &dataset.table_state.base,
+                Self::cleanup_failed_write(
+                    &dataset,
                     cleanup_bases.as_deref(),
                     &new_fragments,
+                    &created_blob_payloads,
                 )
                 .await;
                 return Err(error.into());
@@ -1400,11 +1416,11 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                 Err(e) => {
                     // The new data files are not committed; remove them (including
                     // ones routed to target bases) before surfacing the error.
-                    cleanup_data_fragments(
-                        &dataset.table_state.object_store,
-                        &dataset.table_state.base,
+                    Self::cleanup_failed_write(
+                        &dataset,
                         cleanup_bases.as_deref(),
                         &new_fragments,
+                        &created_blob_payloads,
                     )
                     .await;
                     return Err(e.into());
