@@ -2666,16 +2666,14 @@ impl FilteredReadExec {
     }
 
     /// Returns the initial hints supplied to this node, excluding session measurements.
-    /// Carry them across a rebuild for the same dataset. Only matching field IDs
-    /// and layouts apply, and measured file widths take precedence.
+    /// Prefer [`Self::carry_read_estimates`] when rebuilding a node. It checks
+    /// the snapshot and also preserves compatible statistics.
     ///
     /// ```
     /// # use lance::io::exec::filtered_read::FilteredReadExec;
     /// # fn example(source: &FilteredReadExec, rebuilt: FilteredReadExec) -> FilteredReadExec {
-    /// match source.decoded_column_widths() {
-    ///     Some(widths) => rebuilt.with_decoded_column_widths(widths.clone()),
-    ///     None => rebuilt,
-    /// }
+    /// let hints = source.decoded_column_widths();
+    /// source.carry_read_estimates(rebuilt)
     /// # }
     /// ```
     pub fn decoded_column_widths(&self) -> Option<&Arc<DecodedColumnWidths>> {

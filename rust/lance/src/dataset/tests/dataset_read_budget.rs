@@ -50,6 +50,7 @@ use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
+use mock_instant::thread_local::MockClock;
 use rand::{Rng, RngCore, SeedableRng};
 use rstest::rstest;
 
@@ -206,6 +207,8 @@ fn compressed_strings() -> RecordBatch {
 #[case::filtered_read(true)]
 #[tokio::test]
 async fn rebuilt_nodes_use_decoded_widths_in_a_cold_session(#[case] filtered: bool) {
+    // Reopened snapshots need a nonzero commit timestamp to establish identity.
+    MockClock::set_system_time(Duration::from_secs(1));
     let dir = TempStrDir::default();
     let batch = compressed_strings();
     let params = WriteParams {
@@ -221,6 +224,7 @@ async fn rebuilt_nodes_use_decoded_widths_in_a_cold_session(#[case] filtered: bo
     .unwrap();
     let limit = Some(16 * 1024 * 1024);
     let source = open(&dir, limit).await;
+    assert!(source.snapshot_identity().is_some());
     source.scan().batch_size(1).try_into_batch().await.unwrap();
     let widths = source
         .get_fragment(0)
@@ -281,6 +285,7 @@ async fn rebuilt_nodes_use_decoded_widths_in_a_cold_session(#[case] filtered: bo
 
 #[tokio::test]
 async fn decoded_width_requires_a_complete_file_and_survives_append() {
+    MockClock::set_system_time(Duration::from_secs(1));
     let dir = TempStrDir::default();
     let batch = compressed_strings();
     let schema = batch.schema();
