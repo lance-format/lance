@@ -1109,6 +1109,27 @@ mod tests {
                 });
             }
         });
+        // Racing initializers can temporarily reserve multiple slots for one chunk,
+        // leaving other chunks uncached even after the extra reservations are released.
+        let initialized_chunks = || {
+            concurrent_slots
+                .chunks
+                .iter()
+                .filter(|chunk| chunk.get().is_some())
+                .count()
+        };
+        let allocated = concurrent_slots.allocated_chunks.load(Ordering::Relaxed);
+        assert!(allocated <= MAX_PAGE_KEY_CHUNKS);
+        assert_eq!(allocated, initialized_chunks());
+
+        // With no competing reservations, a second pass must fill the remaining capacity.
+        for chunk_idx in 0..concurrent_slots.chunks.len() {
+            let page_id = (chunk_idx * PAGE_KEY_CHUNK_SIZE) as u32;
+            concurrent_slots
+                .get_or_prepare(page_id, &weak_cache)
+                .unwrap();
+        }
+        assert_eq!(initialized_chunks(), MAX_PAGE_KEY_CHUNKS);
         assert_eq!(
             concurrent_slots.allocated_chunks.load(Ordering::Relaxed),
             MAX_PAGE_KEY_CHUNKS

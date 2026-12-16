@@ -20,6 +20,9 @@ use lance_core::{Error, Result};
 #[doc(hidden)]
 pub struct FtsSearchMemory {
     consumer: MemoryReservation,
+    // Shared by every physical segment, even when the segments run in
+    // separate execution streams. No partition peak is known before loading.
+    partition: Arc<tokio::sync::Mutex<()>>,
     backing: Mutex<HashMap<usize, Weak<MemoryReservation>>>,
 }
 
@@ -31,6 +34,7 @@ impl FtsSearchMemory {
         }
         Some(Arc::new(Self {
             consumer: MemoryConsumer::new("FTS search").register(pool),
+            partition: Arc::default(),
             backing: Mutex::default(),
         }))
     }
@@ -64,11 +68,40 @@ impl FtsSearchMemory {
         Ok(pin)
     }
 
+    pub(super) async fn admit_partition(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.partition.clone().lock_owned().await
+    }
+
+    pub(super) fn pin_lengths(
+        &self,
+        allocations: PostingAllocations,
+    ) -> Result<Vec<Arc<MemoryReservation>>> {
+        let mut pins = self.pin_allocations(&[allocations], |pending, bytes| {
+            reserve_bytes(Some(pending), bytes)
+        })?;
+        Ok(pins.pop().unwrap_or_default())
+    }
+
     // The entire leaf is admitted together. The weak registrations allow
     // another partition to reuse a charge without keeping any of its data alive.
     pub(super) fn pin_postings(
         &self,
         postings: &[PostingAllocations],
+    ) -> Result<Vec<Vec<Arc<MemoryReservation>>>> {
+        self.pin_allocations(postings, |pending, bytes| {
+            // The partition holds the search's only permit. Its match or phrase
+            // cursors advance together, so none can release to admit another.
+            if bytes != 0 && pending.try_grow(bytes).is_err() {
+                pending.grow(bytes);
+            }
+            Ok(())
+        })
+    }
+
+    fn pin_allocations(
+        &self,
+        postings: &[PostingAllocations],
+        reserve: impl FnOnce(&MemoryReservation, usize) -> Result<()>,
     ) -> Result<Vec<Vec<Arc<MemoryReservation>>>> {
         let mut backing = self
             .backing
@@ -88,8 +121,8 @@ impl FtsSearchMemory {
             }
         }
         let pending = self.reservation();
-        reserve_bytes(
-            Some(&pending),
+        reserve(
+            &pending,
             new.values()
                 .fold(0usize, |sum, size| sum.saturating_add(*size)),
         )?;
@@ -404,4 +437,33 @@ pub fn reserve_heap<T: Ord>(
 ) -> Result<()> {
     reserve_capacity!(heap, 1, reservation, T);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion_execution::memory_pool::GreedyMemoryPool;
+
+    #[tokio::test]
+    async fn posting_admission_overdraws_only_the_active_leaf() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let allocation = |address| {
+            let mut allocation = PostingAllocations::default();
+            allocation.add(address, 4);
+            allocation
+        };
+        let permit = memory.admit_partition().await;
+        let pins = memory
+            .pin_postings(&[allocation(1), allocation(2)])
+            .unwrap();
+        assert_eq!(pool.reserved(), 8);
+        let error = memory.pin_lengths(allocation(3)).unwrap_err();
+        assert!(
+            matches!(error, Error::External { source } if source.to_string().contains("FTS search"))
+        );
+        drop(pins);
+        assert_eq!(pool.reserved(), 0);
+        drop(permit);
+    }
 }

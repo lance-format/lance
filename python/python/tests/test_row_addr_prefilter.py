@@ -86,6 +86,33 @@ def test_allowlist_and_blocklist_combine(tmp_path: Path) -> None:
     assert got["_rowid"].to_pylist() == addrs[5:]
 
 
+@pytest.mark.parametrize("stable", [False, True])
+def test_default_row_id_masks(tmp_path: Path, stable: bool) -> None:
+    ds = lance.write_dataset(
+        pa.table({"id": range(6)}),
+        tmp_path,
+        max_rows_per_file=3,
+        enable_stable_row_ids=stable,
+    )
+    ids = _rowids(ds)
+    scoped = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "row_addr_allowlist": serialize_row_addrs(ids[1:5]),
+            "row_addr_blocklist": serialize_row_addrs(ids[2:4]),
+        },
+    )
+    assert scoped.schema == ds.schema
+    assert scoped.to_table()["id"].to_pylist() == [1, 4]
+
+    # Overriding one mask must leave the other default in effect.
+    allowed = scoped.scanner(row_addr_allowlist=serialize_row_addrs(ids[2:]))
+    assert allowed.to_table()["id"].to_pylist() == [4, 5]
+    blocked = scoped.scanner(row_addr_blocklist=serialize_row_addrs(ids[:2]))
+    assert blocked.to_table()["id"].to_pylist() == [2, 3, 4]
+    assert scoped.to_table()["id"].to_pylist() == [1, 4]
+
+
 def test_no_mask_reads_everything(tmp_path: Path) -> None:
     # Guards the "no mask" vs "empty mask" distinction: omitting both must not
     # be read as an allowlist of nothing.

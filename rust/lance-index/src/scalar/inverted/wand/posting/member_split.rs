@@ -100,6 +100,27 @@ impl PostingIterator {
             !self.has_non_essential_members,
             "a window's split ends before the next window is entered"
         );
+        let is_in_window = |member: &Self| {
+            member
+                .current_doc_id()
+                .is_some_and(|doc_id| doc_id <= up_to)
+        };
+        self.has_non_essential_members =
+            self.split_members_in_window(scorer, up_to, is_in_window, cannot_compete);
+        self.has_non_essential_members
+    }
+
+    /// The split of the members `is_in_window` counts, without putting it in
+    /// force: the doc-at-a-time loop counts a member by its current document
+    /// (`split_members`); the bulk AND path, which does not move the members'
+    /// cursors, counts both and reads `split_essential_members`.
+    pub(in crate::scalar::inverted::wand) fn split_members_in_window<S: Scorer + ?Sized>(
+        &mut self,
+        scorer: &S,
+        up_to: u64,
+        is_in_window: impl Fn(&Self) -> bool,
+        cannot_compete: impl Fn(f32) -> bool,
+    ) -> bool {
         let (Some(members), Some(split)) =
             (self.members.as_deref(), self.member_split.as_deref_mut())
         else {
@@ -118,10 +139,7 @@ impl PostingIterator {
         );
         split.by_bound.clear();
         for (index, member) in members.iter().enumerate() {
-            if member
-                .current_doc_id()
-                .is_some_and(|doc_id| doc_id <= up_to)
-            {
+            if is_in_window(member) {
                 split.by_bound.push((member.block_max_score(scorer), index));
             }
         }
@@ -180,8 +198,14 @@ impl PostingIterator {
             .essential
             .extend(essential.iter().map(|(_, index)| *index));
         split.up_to = up_to;
-        self.has_non_essential_members = true;
         true
+    }
+
+    /// The essential members of the last split taken, in member order.
+    pub(in crate::scalar::inverted::wand) fn split_essential_members(&self) -> &[usize] {
+        self.member_split
+            .as_deref()
+            .map_or(&[], |split| split.essential.as_slice())
     }
 
     /// `next_doc_id` of a split group: only the essential members move. Out of

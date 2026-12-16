@@ -16,9 +16,18 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use futures::{Stream, StreamExt};
 
+use crate::dataset::Dataset;
 use crate::session::caches::DSMetadataCache;
 use lance_core::cache::{CacheKey, LanceCache};
 use lance_core::deepsize::DeepSizeOf;
+
+// A shared manifest also covers older snapshots without a transaction UUID.
+pub(super) fn same_snapshot(source: &Dataset, target: &Dataset) -> bool {
+    std::ptr::eq(source.manifest(), target.manifest())
+        || source
+            .snapshot_identity()
+            .is_some_and(|id| target.snapshot_identity().as_ref() == Some(&id))
+}
 
 /// Arrow bytes and rows observed for one column, summed over batches.
 ///

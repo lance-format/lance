@@ -140,9 +140,9 @@ impl ReferencedFiles {
     pub(super) fn contains(&self, reference: &FileReference) -> bool {
         match reference {
             Ref::Unreferenceable | Ref::StagingManifest { .. } => false,
-            Ref::DataFile(path) => self.data_paths.contains(path),
+            Ref::DataFile(path) => self.data_paths.contains_key(path),
             Ref::BlobSidecar { data_file, .. } => {
-                self.data_paths.contains(data_file) || self.sidecar_owners.contains(data_file)
+                self.data_paths.contains_key(data_file) || self.sidecar_owners.contains(data_file)
             }
             // Individual descriptor references are joined after listing.
             Ref::ManagedBlob(_) => false,
@@ -326,7 +326,7 @@ mod tests {
     /// Manifests that name one file of every kind.
     fn manifests_naming_one_of_each() -> ReferencedFiles {
         ReferencedFiles {
-            data_paths: [path("data/abc.lance")].into(),
+            data_paths: [(path("data/abc.lance"), 0)].into(),
             sidecar_owners: [path("data/nested.lance")].into(),
             delete_paths: [path("_deletions/0-1-2.arrow")].into(),
             tx_paths: [path("_transactions/1-abc.txn")].into(),
@@ -379,7 +379,7 @@ mod tests {
             expected
         );
 
-        retained.data_paths.insert(target.object_path(&data_dir));
+        retained.data_paths.insert(target.object_path(&data_dir), 0);
         assert_eq!(
             Verdict::decide(
                 retained.contains(&file.reference),

@@ -42,7 +42,10 @@ use crate::repdef::{DefinitionInterpretation, LevelBuffer, RepDefUnraveler, max_
 
 mod binary_slices;
 mod load;
+mod repdef_cursor;
 mod structure;
+
+use repdef_cursor::ChunkRepDefCursor;
 
 use super::chunk_index::{ItemCounts, MiniBlockChunkIndex, PrefixSums, RowMapping};
 use super::repetition_index::RepetitionIndex;
@@ -1406,7 +1409,8 @@ impl DecodePageTask for DecodeMiniBlockTask {
         let map_instruction = |instructions: &ChunkDrainInstructions,
                                chunk: &LoadedChunk,
                                rep: Option<&ScalarBuffer<u16>>,
-                               def: Option<&ScalarBuffer<u16>>|
+                               def: Option<&ScalarBuffer<u16>>,
+                               cursor: &mut ChunkRepDefCursor|
          -> Result<(Range<u64>, Range<u64>)> {
             let row_range_start = instructions
                 .rows_to_skip
@@ -1418,13 +1422,10 @@ impl DecodePageTask for DecodeMiniBlockTask {
                 .checked_add(instructions.rows_to_take)
                 .ok_or_else(|| Error::corrupt_file_named("mini-block", "selection end overflow"))?;
 
-            let (item_range, level_range) = Self::map_range(
+            let (item_range, level_range) = cursor.map_range(
                 row_range_start..row_range_end,
-                rep,
-                def,
-                max_rep,
-                max_visible_level,
-                chunk.items_in_chunk,
+                rep.map(AsRef::as_ref),
+                def.map(AsRef::as_ref),
                 instructions.preamble_action,
             );
             if item_range.end > chunk.items_in_chunk || item_range.start > item_range.end {
@@ -1478,8 +1479,15 @@ impl DecodePageTask for DecodeMiniBlockTask {
                 Error::internal("Missing mini-block input for a single selection")
             })?;
             let (rep, def, value_buffers) = self.decode_chunk_sections(&chunk.data)?;
-            let (item_range, level_range) =
-                map_instruction(instructions, &chunk, rep.as_ref(), def.as_ref())?;
+            let mut cursor =
+                ChunkRepDefCursor::new(max_rep, max_visible_level, chunk.items_in_chunk);
+            let (item_range, level_range) = map_instruction(
+                instructions,
+                &chunk,
+                rep.as_ref(),
+                def.as_ref(),
+                &mut cursor,
+            )?;
             Self::extend_levels(level_range.clone(), &mut repbuf, &rep, 0);
             Self::extend_levels(level_range, &mut defbuf, &def, 0);
             let num_values = item_range.end - item_range.start;
@@ -1537,9 +1545,16 @@ impl DecodePageTask for DecodeMiniBlockTask {
             let mut total_items = 0_u64;
             for (chunk, group) in self.groups() {
                 let (rep, def, _value_buffers) = self.decode_chunk_sections(&chunk.data)?;
+                let mut cursor =
+                    ChunkRepDefCursor::new(max_rep, max_visible_level, chunk.items_in_chunk);
                 for instructions in group {
-                    let (item_range, level_range) =
-                        map_instruction(instructions, chunk, rep.as_ref(), def.as_ref())?;
+                    let (item_range, level_range) = map_instruction(
+                        instructions,
+                        chunk,
+                        rep.as_ref(),
+                        def.as_ref(),
+                        &mut cursor,
+                    )?;
                     Self::extend_levels(level_range.clone(), &mut repbuf, &rep, level_offset);
                     Self::extend_levels(level_range.clone(), &mut defbuf, &def, level_offset);
                     level_offset += (level_range.end - level_range.start) as usize;
@@ -1559,6 +1574,8 @@ impl DecodePageTask for DecodeMiniBlockTask {
             let mut ranges = Vec::new();
             for (chunk, group) in self.groups() {
                 let (rep, def, value_buffers) = self.decode_chunk_sections(&chunk.data)?;
+                let mut cursor =
+                    ChunkRepDefCursor::new(max_rep, max_visible_level, chunk.items_in_chunk);
                 // Keep the common single-range case on the stack.
                 let mut single = 0..0;
                 let item_ranges = if group.len() == 1 {
@@ -1570,8 +1587,13 @@ impl DecodePageTask for DecodeMiniBlockTask {
                 let mut min_item = u64::MAX;
                 let mut max_item = 0_u64;
                 for (instructions, selection) in group.iter().zip(item_ranges.iter_mut()) {
-                    let (item_range, level_range) =
-                        map_instruction(instructions, chunk, rep.as_ref(), def.as_ref())?;
+                    let (item_range, level_range) = map_instruction(
+                        instructions,
+                        chunk,
+                        rep.as_ref(),
+                        def.as_ref(),
+                        &mut cursor,
+                    )?;
                     Self::extend_levels(level_range.clone(), &mut repbuf, &rep, level_offset);
                     Self::extend_levels(level_range.clone(), &mut defbuf, &def, level_offset);
                     level_offset += (level_range.end - level_range.start) as usize;
@@ -2050,50 +2072,76 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 });
         }
 
+        struct DecodedChunkPlanState {
+            chunk_idx: usize,
+            value_buffers: Vec<LanceBuffer>,
+            rep: Option<ScalarBuffer<u16>>,
+            def: Option<ScalarBuffer<u16>>,
+            cursor: ChunkRepDefCursor,
+        }
+
         let max_rep = self
             .def_meaning
             .iter()
             .filter(|level| level.is_list())
             .count() as u16;
         let max_visible_level = max_visible_level(&self.def_meaning);
-        let mut previous_chunk_idx = None;
+        let mut current_chunk: Option<DecodedChunkPlanState> = None;
         let mut total_bytes = 0u64;
 
         self.visit_planned_chunks(num_rows, |drain_inst, chunk| {
-            let first_selection =
-                previous_chunk_idx.replace(chunk.chunk_idx) != Some(chunk.chunk_idx);
-            let sections = DecodeMiniBlockTask::split_miniblock_chunk(
-                &chunk.data,
-                self.rep_decompressor.is_some(),
-                self.def_decompressor.is_some(),
-                self.num_buffers,
-                self.has_large_chunk,
-            )?;
-            let num_levels = DecodeMiniBlockTask::resolve_num_levels(
-                self.rep_decompressor.as_deref(),
-                sections.rep.as_ref(),
-                self.def_decompressor.as_deref(),
-                sections.def.as_ref(),
-                sections.num_levels,
-            )?;
-            let rep = sections
-                .rep
-                .map(|rep| {
-                    let decompressor = self.rep_decompressor.as_ref().ok_or_else(|| {
-                        Error::internal("miniblock repetition decompressor is missing")
-                    })?;
-                    DecodeMiniBlockTask::decode_levels(decompressor.as_ref(), rep, num_levels)
+            let first_selection = current_chunk
+                .as_ref()
+                .is_none_or(|state| state.chunk_idx != chunk.chunk_idx);
+            let state = if first_selection {
+                let sections = DecodeMiniBlockTask::split_miniblock_chunk(
+                    &chunk.data,
+                    self.rep_decompressor.is_some(),
+                    self.def_decompressor.is_some(),
+                    self.num_buffers,
+                    self.has_large_chunk,
+                )?;
+                let num_levels = DecodeMiniBlockTask::resolve_num_levels(
+                    self.rep_decompressor.as_deref(),
+                    sections.rep.as_ref(),
+                    self.def_decompressor.as_deref(),
+                    sections.def.as_ref(),
+                    sections.num_levels,
+                )?;
+                let rep = sections
+                    .rep
+                    .map(|rep| {
+                        let decompressor = self.rep_decompressor.as_ref().ok_or_else(|| {
+                            Error::internal("miniblock repetition decompressor is missing")
+                        })?;
+                        DecodeMiniBlockTask::decode_levels(decompressor.as_ref(), rep, num_levels)
+                    })
+                    .transpose()?;
+                let def = sections
+                    .def
+                    .map(|def| {
+                        let decompressor = self.def_decompressor.as_ref().ok_or_else(|| {
+                            Error::internal("miniblock definition decompressor is missing")
+                        })?;
+                        DecodeMiniBlockTask::decode_levels(decompressor.as_ref(), def, num_levels)
+                    })
+                    .transpose()?;
+                current_chunk.insert(DecodedChunkPlanState {
+                    chunk_idx: chunk.chunk_idx,
+                    value_buffers: sections.value_buffers,
+                    rep,
+                    def,
+                    cursor: ChunkRepDefCursor::new(
+                        max_rep,
+                        max_visible_level,
+                        chunk.items_in_chunk,
+                    ),
                 })
-                .transpose()?;
-            let def = sections
-                .def
-                .map(|def| {
-                    let decompressor = self.def_decompressor.as_ref().ok_or_else(|| {
-                        Error::internal("miniblock definition decompressor is missing")
-                    })?;
-                    DecodeMiniBlockTask::decode_levels(decompressor.as_ref(), def, num_levels)
-                })
-                .transpose()?;
+            } else {
+                current_chunk.as_mut().ok_or_else(|| {
+                    Error::internal("miniblock decoded chunk state missing for repeated selection")
+                })?
+            };
 
             let row_range_start = drain_inst
                 .rows_to_skip
@@ -2110,13 +2158,10 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                         "decoded_bytes: miniblock row range end overflowed u64".to_string(),
                     )
                 })?;
-            let (item_range, _) = DecodeMiniBlockTask::map_range(
+            let (item_range, _) = state.cursor.map_range(
                 row_range_start..row_range_end,
-                rep.as_ref(),
-                def.as_ref(),
-                max_rep,
-                max_visible_level,
-                chunk.items_in_chunk,
+                state.rep.as_deref(),
+                state.def.as_deref(),
                 drain_inst.preamble_action,
             );
             if item_range.end > chunk.items_in_chunk {
@@ -2141,7 +2186,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 })?;
             let chunk_bytes = self
                 .value_decompressor
-                .decoded_bytes_from_range(&sections.value_buffers, chunk.items_in_chunk, item_range)
+                .decoded_bytes_from_range(&state.value_buffers, chunk.items_in_chunk, item_range)
                 .ok_or_else(|| {
                     Error::not_supported(
                         "decoded_bytes is not implemented for this value decompressor".to_string(),
@@ -3435,7 +3480,7 @@ mod tests {
 
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Int32Array,
-        LargeBinaryArray, LargeStringArray, StringArray,
+        LargeBinaryArray, LargeStringArray, ListArray, StringArray,
     };
     use arrow_schema::{DataType, Field};
     use bytes::Bytes;
@@ -3451,7 +3496,9 @@ mod tests {
         MiniBlockDecompressor, PlanarDecompressionStrategy,
     };
     use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock, VariableWidthBlock};
-    use crate::decoder::{CANDIDATE_BATCH_SIZES, LoadedPageShard, StructuralFieldDecoder};
+    use crate::decoder::{
+        CANDIDATE_BATCH_SIZES, ListReadMode, LoadedPageShard, StructuralFieldDecoder,
+    };
     use crate::decoder::{DecodePageTask, StructuralPageDecoder};
     use crate::encodings::logical::primitive::chunk_index::{
         MiniBlockChunkIndex, PrefixSums, RowMapping,
@@ -3484,12 +3531,13 @@ mod tests {
     use crate::encodings::physical::rle::{RleDecompressor, RunLengthWidth};
     use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
     use crate::format::{EncodingUtils, metadata};
-    use crate::repdef::DefinitionInterpretation;
+    use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation};
     use crate::testing::SimulatedScheduler;
 
     use super::{
-        ChunkDrainInstructions, ChunkInstructions, DecodeMiniBlockTask, MiniBlockDecoder,
-        PreambleAction, RepetitionIndex, Words, build_chunk_index,
+        ChunkDrainInstructions, ChunkInstructions, ChunkRepDefCursor, DecodeMiniBlockTask,
+        MiniBlockDecoder, PreambleAction, RepetitionIndex, StructuralProjection, Words,
+        build_chunk_index,
     };
 
     #[rstest]
@@ -7984,5 +8032,743 @@ mod tests {
                 .contains("repetition index covers 1 chunks but the page has 2 chunks"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn test_chunk_repdef_cursor_edge_cases() {
+        let assert_sequence =
+            |rep: Option<&[u16]>,
+             def: Option<&[u16]>,
+             max_rep: u16,
+             max_visible_def: u16,
+             total_items: u64,
+             queries: &[(std::ops::Range<u64>, PreambleAction)]| {
+                let mut cursor = ChunkRepDefCursor::new(max_rep, max_visible_def, total_items);
+                for (idx, (range, action)) in queries.iter().enumerate() {
+                    let actual = cursor.map_range(range.clone(), rep, def, *action);
+                    let expected = DecodeMiniBlockTask::map_range(
+                        range.clone(),
+                        rep.as_ref(),
+                        def.as_ref(),
+                        max_rep,
+                        max_visible_def,
+                        total_items,
+                        *action,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch at query {idx} ({range:?}, {action:?})"
+                    );
+                }
+            };
+
+        // No repetition levels: identity mapping across monotonic, empty, and non-monotonic queries.
+        assert_sequence(
+            None,
+            Some(&[0, 1, 0, 0]),
+            0,
+            0,
+            4,
+            &[
+                (0..0, PreambleAction::Absent),
+                (0..2, PreambleAction::Absent),
+                (2..4, PreambleAction::Absent),
+                (1..3, PreambleAction::Absent),
+            ],
+        );
+
+        // Absent preamble with nullable lists: adjacent, empty, sparse, duplicate, backwards, EOF.
+        // [[A, B, C], [D, E], NULL, [F, G, H]]
+        assert_sequence(
+            Some(&[1, 0, 0, 1, 0, 1, 1, 0, 0]),
+            Some(&[0, 0, 0, 0, 0, 1, 0, 0, 0]),
+            1,
+            0,
+            8,
+            &[
+                (0..0, PreambleAction::Absent),
+                (0..1, PreambleAction::Absent),
+                (1..1, PreambleAction::Absent),
+                (1..2, PreambleAction::Absent),
+                (2..3, PreambleAction::Absent),
+                (3..3, PreambleAction::Absent),
+                (3..4, PreambleAction::Absent),
+                (4..4, PreambleAction::Absent),
+                // Duplicate and backwards fallback after reaching EOF.
+                (3..4, PreambleAction::Absent),
+                (1..3, PreambleAction::Absent),
+                (0..4, PreambleAction::Absent),
+            ],
+        );
+
+        // Non-monotonic fallback mid-chunk followed by continued monotonic streaming.
+        assert_sequence(
+            Some(&[1, 1, 0, 1, 1, 0, 1]),
+            Some(&[1, 0, 0, 1, 0, 0, 1]),
+            1,
+            0,
+            4,
+            &[
+                (0..1, PreambleAction::Absent),
+                (2..3, PreambleAction::Absent),
+                (1..2, PreambleAction::Absent), // backwards fallback
+                (2..3, PreambleAction::Absent), // duplicate fallback
+                (3..4, PreambleAction::Absent), // monotonic resume
+                (4..5, PreambleAction::Absent), // reaches EOF
+            ],
+        );
+
+        // Preamble Take followed by Skip selections on the same cursor, including empty ranges
+        // and invisible items inside both preamble and body.
+        assert_sequence(
+            Some(&[0, 0, 1, 0, 1, 0, 1, 0, 1]),
+            Some(&[0, 1, 1, 0, 0, 1, 0, 0, 1]),
+            1,
+            0,
+            5,
+            &[
+                (0..0, PreambleAction::Take),
+                (0..1, PreambleAction::Take),
+                (0..0, PreambleAction::Skip),
+                (1..2, PreambleAction::Skip),
+                (2..2, PreambleAction::Skip),
+                (2..3, PreambleAction::Skip),
+                (3..4, PreambleAction::Skip),
+                (1..3, PreambleAction::Skip),
+                (0..2, PreambleAction::Take),
+            ],
+        );
+
+        // All-preamble chunk (no element equals max_rep).
+        assert_sequence(
+            Some(&[0, 0, 0]),
+            Some(&[0, 1, 0]),
+            1,
+            0,
+            2,
+            &[(0..0, PreambleAction::Take), (0..1, PreambleAction::Take)],
+        );
+
+        // No definition levels (`def == None`), including preamble Skip/Take and `end == total_items`.
+        assert_sequence(
+            Some(&[0, 1, 0, 1, 1]),
+            None,
+            1,
+            0,
+            5,
+            &[
+                (0..1, PreambleAction::Take),
+                (0..0, PreambleAction::Skip),
+                (0..1, PreambleAction::Skip),
+                (1..2, PreambleAction::Skip),
+                (2..5, PreambleAction::Skip),
+                (0..3, PreambleAction::Skip),
+            ],
+        );
+
+        // Nested lists (`max_rep = 2`, `max_visible_def = 1` so nullable items remain visible
+        // while empty/null inner and outer lists are invisible).
+        assert_sequence(
+            Some(&[2, 1, 0, 2, 2, 1, 2]),
+            Some(&[0, 1, 2, 3, 0, 2, 1]),
+            2,
+            1,
+            4,
+            &[
+                (0..1, PreambleAction::Absent),
+                (1..2, PreambleAction::Absent),
+                (2..3, PreambleAction::Absent),
+                (3..4, PreambleAction::Absent),
+                (1..4, PreambleAction::Absent),
+            ],
+        );
+
+        // Single-level chunks (1 visible item vs 1 invisible item).
+        assert_sequence(
+            Some(&[1]),
+            Some(&[0]),
+            1,
+            0,
+            1,
+            &[
+                (0..0, PreambleAction::Absent),
+                (0..1, PreambleAction::Absent),
+                (0..1, PreambleAction::Absent),
+            ],
+        );
+        assert_sequence(
+            Some(&[1]),
+            Some(&[1]),
+            1,
+            0,
+            0,
+            &[
+                (0..0, PreambleAction::Absent),
+                (0..1, PreambleAction::Absent),
+                (0..1, PreambleAction::Absent),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
+        let mut rng = StdRng::seed_from_u64(0x7860_C0DE_5EED);
+        let next_usize = |rng: &mut StdRng, bound: usize| (rng.next_u64() as usize) % bound;
+
+        for case in 0..200 {
+            let max_rep = (next_usize(&mut rng, 3) + 1) as u16;
+            let has_def = case % 4 != 0;
+            let max_visible_def = if has_def {
+                next_usize(&mut rng, 3) as u16
+            } else {
+                0
+            };
+            let has_preamble = case % 3 == 0;
+            let preamble_len = if has_preamble {
+                next_usize(&mut rng, 6) + 1
+            } else {
+                0
+            };
+            let num_rows = next_usize(&mut rng, 48) + 1;
+            let invis_pct = [0, 10, 50, 90, 100][case % 5];
+
+            let mut rep = Vec::new();
+            let mut def = Vec::new();
+            for _ in 0..preamble_len {
+                rep.push(next_usize(&mut rng, usize::from(max_rep)) as u16);
+                if has_def {
+                    let is_invis = next_usize(&mut rng, 100) < invis_pct;
+                    let d = if is_invis {
+                        max_visible_def + 1 + next_usize(&mut rng, 2) as u16
+                    } else {
+                        next_usize(&mut rng, usize::from(max_visible_def) + 1) as u16
+                    };
+                    def.push(d);
+                }
+            }
+            for _ in 0..num_rows {
+                let row_len = if has_def && next_usize(&mut rng, 100) < invis_pct {
+                    1
+                } else {
+                    next_usize(&mut rng, 4) + 1
+                };
+                for j in 0..row_len {
+                    rep.push(if j == 0 {
+                        max_rep
+                    } else {
+                        next_usize(&mut rng, usize::from(max_rep)) as u16
+                    });
+                    if has_def {
+                        let is_invis = next_usize(&mut rng, 100) < invis_pct;
+                        let d = if is_invis {
+                            max_visible_def + 1 + next_usize(&mut rng, 2) as u16
+                        } else {
+                            next_usize(&mut rng, usize::from(max_visible_def) + 1) as u16
+                        };
+                        def.push(d);
+                    }
+                }
+            }
+
+            let def_slice = has_def.then_some(def.as_slice());
+            let total_items = if let Some(d) = def_slice {
+                d.iter().filter(|&&v| v <= max_visible_def).count() as u64
+            } else {
+                rep.len() as u64
+            };
+            let base_action = if has_preamble {
+                PreambleAction::Skip
+            } else {
+                PreambleAction::Absent
+            };
+
+            // 1. Monotonic sweep with gaps, adjacent ranges, empty ranges, and optional leading Take.
+            let mut cursor = ChunkRepDefCursor::new(max_rep, max_visible_def, total_items);
+            if has_preamble && case % 2 == 0 {
+                let take_end = (next_usize(&mut rng, num_rows.min(3) + 1)) as u64;
+                let range = 0..take_end;
+                let actual =
+                    cursor.map_range(range.clone(), Some(&rep), def_slice, PreambleAction::Take);
+                let expected = DecodeMiniBlockTask::map_range(
+                    range,
+                    Some(&rep.as_slice()),
+                    def_slice.as_ref(),
+                    max_rep,
+                    max_visible_def,
+                    total_items,
+                    PreambleAction::Take,
+                );
+                assert_eq!(actual, expected, "case {case} leading Take mismatch");
+            }
+
+            let mut row = 0usize;
+            while row < num_rows {
+                if next_usize(&mut rng, 5) == 0 {
+                    let empty = (row as u64)..(row as u64);
+                    let actual =
+                        cursor.map_range(empty.clone(), Some(&rep), def_slice, base_action);
+                    let expected = DecodeMiniBlockTask::map_range(
+                        empty,
+                        Some(&rep.as_slice()),
+                        def_slice.as_ref(),
+                        max_rep,
+                        max_visible_def,
+                        total_items,
+                        base_action,
+                    );
+                    assert_eq!(actual, expected, "case {case} empty range mismatch");
+                }
+                let gap = next_usize(&mut rng, 4);
+                row = row.saturating_add(gap);
+                if row >= num_rows {
+                    break;
+                }
+                let len = next_usize(&mut rng, 4) + 1;
+                let end = (row + len).min(num_rows);
+                let range = (row as u64)..(end as u64);
+                let actual = cursor.map_range(range.clone(), Some(&rep), def_slice, base_action);
+                let expected = DecodeMiniBlockTask::map_range(
+                    range,
+                    Some(&rep.as_slice()),
+                    def_slice.as_ref(),
+                    max_rep,
+                    max_visible_def,
+                    total_items,
+                    base_action,
+                );
+                assert_eq!(actual, expected, "case {case} monotonic range mismatch");
+                row = end;
+            }
+
+            // 2. Mixed monotonic + duplicate + overlapping + backwards + overshoot-end queries.
+            let mut cursor = ChunkRepDefCursor::new(max_rep, max_visible_def, total_items);
+            for step in 0..30 {
+                let start = next_usize(&mut rng, num_rows) as u64;
+                let extra = next_usize(&mut rng, 5) as u64;
+                let range = start..(start + extra);
+                let action = if has_preamble && start == 0 && step % 7 == 0 {
+                    PreambleAction::Take
+                } else {
+                    base_action
+                };
+                let actual = cursor.map_range(range.clone(), Some(&rep), def_slice, action);
+                let expected = DecodeMiniBlockTask::map_range(
+                    range.clone(),
+                    Some(&rep.as_slice()),
+                    def_slice.as_ref(),
+                    max_rep,
+                    max_visible_def,
+                    total_items,
+                    action,
+                );
+                assert_eq!(
+                    actual, expected,
+                    "case {case} step {step} mixed range {range:?} ({action:?}) mismatch"
+                );
+            }
+        }
+    }
+
+    fn build_rle_list_utf8_chunk(
+        chunk_idx: usize,
+        rep: &[u16],
+        def: &[u16],
+        values: &[&str],
+    ) -> LoadedChunk {
+        let value_slices = values.iter().map(|s| s.as_bytes()).collect::<Vec<_>>();
+        let value_buf = binary_value_buffer(&value_slices, 32);
+        let rep_buf = encoded_u16_frame(rep, RunLengthWidth::U8);
+        let def_buf = encoded_u16_frame(def, RunLengthWidth::U8);
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(rep.len() as u16).to_le_bytes());
+        chunk.extend_from_slice(&(rep_buf.len() as u16).to_le_bytes());
+        chunk.extend_from_slice(&(def_buf.len() as u16).to_le_bytes());
+        chunk.extend_from_slice(&(value_buf.len() as u32).to_le_bytes());
+        chunk.resize(chunk.len().next_multiple_of(MINIBLOCK_ALIGNMENT), 0);
+        for buf in [rep_buf.as_ref(), def_buf.as_ref(), value_buf.as_slice()] {
+            chunk.extend_from_slice(buf);
+            chunk.resize(chunk.len().next_multiple_of(MINIBLOCK_ALIGNMENT), 0);
+        }
+        LoadedChunk {
+            data: LanceBuffer::from(chunk),
+            items_in_chunk: values.len() as u64,
+            chunk_idx,
+        }
+    }
+
+    #[test]
+    fn test_miniblock_decode_and_structural_projection_multi_selection_cursor() {
+        // Chunk 0 (no preamble, ends with trailer for row 19):
+        // 20 rows, mostly NULL lists, non-null rows have 1-2 strings; row 19 trails into chunk 1.
+        let mut rep0 = Vec::new();
+        let mut def0 = Vec::new();
+        let mut vals0 = Vec::new();
+        for row in 0..20 {
+            if row == 19 {
+                rep0.push(1);
+                def0.push(0);
+                vals0.push("tail_a".to_string());
+            } else if row % 5 == 0 {
+                rep0.push(1);
+                def0.push(0);
+                vals0.push(format!("c0_r{row}_0"));
+                rep0.push(0);
+                def0.push(0);
+                vals0.push(format!("c0_r{row}_1"));
+            } else {
+                rep0.push(1);
+                def0.push(1);
+            }
+        }
+        let vals0_refs = vals0.iter().map(String::as_str).collect::<Vec<_>>();
+        let chunk0 = build_rle_list_utf8_chunk(0, &rep0, &def0, &vals0_refs);
+
+        // Chunk 1 (starts with 2-item preamble continuing chunk 0 row 19, followed by 12 rows).
+        let mut rep1 = vec![0, 0];
+        let mut def1 = vec![0, 0];
+        let mut vals1 = vec!["tail_b".to_string(), "tail_c".to_string()];
+        for row in 0..12 {
+            if row % 3 == 0 {
+                rep1.push(1);
+                def1.push(0);
+                vals1.push(format!("c1_r{row}"));
+            } else {
+                rep1.push(1);
+                def1.push(1);
+            }
+        }
+        let vals1_refs = vals1.iter().map(String::as_str).collect::<Vec<_>>();
+        let chunk1 = build_rle_list_utf8_chunk(1, &rep1, &def1, &vals1_refs);
+
+        let def_meaning: Arc<[DefinitionInterpretation]> = Arc::from([
+            DefinitionInterpretation::AllValidItem,
+            DefinitionInterpretation::NullableList,
+        ]);
+
+        // Disjoint monotonic selections across chunk 0 (including duplicate/non-monotonic
+        // fallback check and trailer) and chunk 1 (Take preamble + empty + Skip selections).
+        let make_inst = |chunk_idx: usize,
+                         rows_to_skip: u64,
+                         rows_to_take: u64,
+                         preamble: PreambleAction| ChunkDrainInstructions {
+            chunk_instructions: ChunkInstructions {
+                chunk_idx,
+                preamble,
+                rows_to_skip,
+                rows_to_take,
+                take_trailer: false,
+            },
+            rows_to_skip: 0,
+            rows_to_take,
+            preamble_action: preamble,
+        };
+        let instructions = vec![
+            make_inst(0, 0, 1, PreambleAction::Absent),
+            make_inst(0, 5, 1, PreambleAction::Absent),
+            make_inst(0, 6, 1, PreambleAction::Absent),
+            make_inst(0, 5, 1, PreambleAction::Absent), // non-monotonic fallback
+            make_inst(0, 10, 1, PreambleAction::Absent),
+            make_inst(0, 19, 1, PreambleAction::Absent), // trailer of chunk 0
+            make_inst(1, 0, 1, PreambleAction::Take),    // preamble + row 0 of chunk 1
+            make_inst(1, 3, 1, PreambleAction::Skip),
+            make_inst(1, 4, 1, PreambleAction::Skip),
+            make_inst(1, 9, 1, PreambleAction::Skip),
+        ];
+
+        let run_decode = |projection: Option<StructuralProjection>| {
+            let task = DecodeMiniBlockTask {
+                structural_projection: projection,
+                rep_decompressor: Some(Arc::new(RleDecompressor::new(16))),
+                def_decompressor: Some(Arc::new(RleDecompressor::new(16))),
+                value_decompressor: Arc::new(BinaryMiniBlockDecompressor::new(32).unwrap()),
+                dictionary_data: None,
+                def_meaning: def_meaning.clone(),
+                num_buffers: 1,
+                max_visible_level: 0,
+                chunks: vec![chunk0.clone(), chunk1.clone()],
+                instructions: instructions
+                    .iter()
+                    .map(|i| ChunkDrainInstructions {
+                        chunk_instructions: i.chunk_instructions.clone(),
+                        rows_to_skip: i.rows_to_skip,
+                        rows_to_take: i.rows_to_take,
+                        preamble_action: i.preamble_action,
+                    })
+                    .collect(),
+                has_large_chunk: true,
+            };
+            Box::new(task).decode().unwrap()
+        };
+
+        let standard = run_decode(None);
+        let projected = run_decode(Some(StructuralProjection {
+            mode: ListReadMode::Length,
+            data_type: DataType::Utf8,
+        }));
+
+        // Verify leaf strings in standard decode match exact expected sequence.
+        let expected_items = vec![
+            "c0_r0_0", "c0_r0_1", "c0_r5_0", "c0_r5_1", "c0_r5_0", "c0_r5_1", "c0_r10_0",
+            "c0_r10_1", "tail_a", "tail_b", "tail_c", "c1_r0", "c1_r3", "c1_r9",
+        ];
+        let values = standard.data.as_variable_width_ref().unwrap();
+        assert_eq!(values.num_values, expected_items.len() as u64);
+        assert_eq!(projected.data.num_values(), expected_items.len() as u64);
+        let offsets = values.offsets.borrow_to_typed_slice::<i32>();
+        let actual_items: Vec<&str> = offsets
+            .windows(2)
+            .map(|w| std::str::from_utf8(&values.data[w[0] as usize..w[1] as usize]).unwrap())
+            .collect();
+        assert_eq!(actual_items, expected_items);
+
+        // Verify reconstructed outer list offsets and validity are bit-identical between
+        // standard decode and structural projection.
+        let unravel_list = |repdef| {
+            let mut unr = CompositeRepDefUnraveler::new(vec![repdef]);
+            let _ = unr.unravel_validity(expected_items.len()).unwrap();
+            let (offsets, validity) = unr.unravel_offsets::<i32>().unwrap();
+            ListArray::try_new(
+                Arc::new(Field::new("item", DataType::Utf8, false)),
+                offsets,
+                Arc::new(StringArray::from(vec![""; expected_items.len()])),
+                validity,
+            )
+            .unwrap()
+        };
+        let std_list = unravel_list(standard.repdef);
+        let proj_list = unravel_list(projected.repdef);
+        assert_eq!(std_list.value_offsets(), proj_list.value_offsets());
+        assert_eq!(std_list.nulls(), proj_list.nulls());
+        // Selected rows:
+        // 0: [c0_r0_0, c0_r0_1] (len 2)
+        // 1: [c0_r5_0, c0_r5_1] (len 2)
+        // 2: NULL (len 0)
+        // 3: [c0_r5_0, c0_r5_1] (len 2, duplicate fallback)
+        // 4: [c0_r10_0, c0_r10_1] (len 2)
+        // 5: [tail_a, tail_b, tail_c] (len 3, stitched across chunk 0 trailer + chunk 1 preamble)
+        // 6: [c1_r0] (len 1)
+        // 7: [c1_r3] (len 1)
+        // 8: NULL (len 0)
+        // 9: [c1_r9] (len 1)
+        assert_eq!(
+            std_list.value_offsets(),
+            &[0, 2, 4, 4, 6, 8, 11, 12, 13, 13, 14]
+        );
+        let null_flags: Vec<bool> = (0..std_list.len()).map(|i| std_list.is_null(i)).collect();
+        assert_eq!(
+            null_flags,
+            vec![
+                false, false, true, false, false, false, false, false, true, false
+            ]
+        );
+    }
+
+    #[test]
+    fn test_miniblock_decoded_bytes_reuses_chunk_levels_across_selections() {
+        #[derive(Debug)]
+        struct CountedBlockDecompressor {
+            inner: RleDecompressor,
+            calls: AtomicUsize,
+        }
+
+        impl BlockDecompressor for CountedBlockDecompressor {
+            fn decompress(
+                &self,
+                data: Option<LanceBuffer>,
+                num_values: u64,
+            ) -> crate::Result<DataBlock> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                BlockDecompressor::decompress(&self.inner, data, num_values)
+            }
+
+            fn infer_num_values(&self, data: &LanceBuffer) -> crate::Result<Option<u64>> {
+                self.inner.infer_num_values(data)
+            }
+
+            fn infer_u16_wrapped_count(
+                &self,
+                data: &LanceBuffer,
+                declared_num_values: u16,
+            ) -> crate::Result<Option<u64>> {
+                self.inner
+                    .infer_u16_wrapped_count(data, declared_num_values)
+            }
+        }
+
+        // Build 2 chunks: chunk 0 has 64 rows (90% null) ending with a trailer, chunk 1 starts
+        // with a preamble continuing chunk 0's trailer followed by 64 rows.
+        let mut rep0 = Vec::new();
+        let mut def0 = Vec::new();
+        let mut vals0 = Vec::new();
+        for row in 0..64 {
+            if row == 63 {
+                rep0.push(1);
+                def0.push(0);
+                vals0.push("trailer_0".to_string());
+            } else if row % 8 == 0 {
+                rep0.push(1);
+                def0.push(0);
+                vals0.push(format!("c0_{row:04}_a"));
+                rep0.push(0);
+                def0.push(0);
+                vals0.push(format!("c0_{row:04}_b"));
+            } else {
+                rep0.push(1);
+                def0.push(1);
+            }
+        }
+        let vals0_refs = vals0.iter().map(String::as_str).collect::<Vec<_>>();
+        let chunk0 = build_rle_list_utf8_chunk(0, &rep0, &def0, &vals0_refs);
+
+        let mut rep1 = vec![0, 0];
+        let mut def1 = vec![0, 0];
+        let mut vals1 = vec!["preamble_1a".to_string(), "preamble_1b".to_string()];
+        for row in 0..64 {
+            if row % 6 == 0 {
+                rep1.push(1);
+                def1.push(0);
+                vals1.push(format!("c1_{row:04}"));
+            } else {
+                rep1.push(1);
+                def1.push(1);
+            }
+        }
+        let vals1_refs = vals1.iter().map(String::as_str).collect::<Vec<_>>();
+        let chunk1 = build_rle_list_utf8_chunk(1, &rep1, &def1, &vals1_refs);
+
+        // 17 discrete single-row instructions across 2 chunks (9 in chunk 0 including a
+        // duplicate non-monotonic instruction + trailer, 8 in chunk 1 starting with Take).
+        let mut instructions = VecDeque::new();
+        for row in [0_u64, 4, 8, 16, 8, 24, 32, 48] {
+            instructions.push_back(ChunkInstructions {
+                chunk_idx: 0,
+                preamble: PreambleAction::Absent,
+                rows_to_skip: row,
+                rows_to_take: 1,
+                take_trailer: false,
+            });
+        }
+        instructions.push_back(ChunkInstructions {
+            chunk_idx: 0,
+            preamble: PreambleAction::Absent,
+            rows_to_skip: 63,
+            rows_to_take: 1,
+            take_trailer: true,
+        });
+        instructions.push_back(ChunkInstructions {
+            chunk_idx: 1,
+            preamble: PreambleAction::Take,
+            rows_to_skip: 0,
+            rows_to_take: 1,
+            take_trailer: false,
+        });
+        for row in [6_u64, 12, 18, 24, 36, 48, 60] {
+            instructions.push_back(ChunkInstructions {
+                chunk_idx: 1,
+                preamble: PreambleAction::Skip,
+                rows_to_skip: row,
+                rows_to_take: 1,
+                take_trailer: false,
+            });
+        }
+        let total_rows = instructions.len() as u64;
+
+        let rep_codec = Arc::new(CountedBlockDecompressor {
+            inner: RleDecompressor::new(16),
+            calls: AtomicUsize::new(0),
+        });
+        let def_codec = Arc::new(CountedBlockDecompressor {
+            inner: RleDecompressor::new(16),
+            calls: AtomicUsize::new(0),
+        });
+        let value_decompressor: Arc<dyn MiniBlockDecompressor> =
+            Arc::new(BinaryMiniBlockDecompressor::new(32).unwrap());
+        let def_meaning: Arc<[DefinitionInterpretation]> = Arc::from([
+            DefinitionInterpretation::AllValidItem,
+            DefinitionInterpretation::NullableList,
+        ]);
+
+        let decoder = MiniBlockDecoder {
+            structural_projection: None,
+            rep_decompressor: Some(rep_codec.clone()),
+            def_decompressor: Some(def_codec.clone()),
+            value_decompressor: value_decompressor.clone(),
+            def_meaning,
+            loaded_chunks: VecDeque::from([chunk0, chunk1]),
+            instructions,
+            offset_in_current_chunk: 0,
+            num_rows: total_rows,
+            num_buffers: 1,
+            dictionary: None,
+            dictionary_max_value_size: Default::default(),
+            has_large_chunk: true,
+        };
+
+        // Compute the exact legacy byte count via direct `DecodeMiniBlockTask::map_range`.
+        let legacy_decoded_bytes = |num_rows: u64| -> u64 {
+            let mut prev_chunk_idx = None;
+            let mut expected = 0u64;
+            decoder
+                .visit_planned_chunks(num_rows, |drain_inst, chunk| {
+                    let first = prev_chunk_idx.replace(chunk.chunk_idx) != Some(chunk.chunk_idx);
+                    let sections = DecodeMiniBlockTask::split_miniblock_chunk(
+                        &chunk.data,
+                        true,
+                        true,
+                        1,
+                        true,
+                    )?;
+                    let (rep, def) = if chunk.chunk_idx == 0 {
+                        (rep0.as_slice(), def0.as_slice())
+                    } else {
+                        (rep1.as_slice(), def1.as_slice())
+                    };
+                    let start =
+                        drain_inst.rows_to_skip + drain_inst.chunk_instructions.rows_to_skip;
+                    let end = start + drain_inst.rows_to_take;
+                    let (item_range, _) = DecodeMiniBlockTask::map_range(
+                        start..end,
+                        Some(&rep),
+                        Some(&def),
+                        1,
+                        0,
+                        chunk.items_in_chunk,
+                        drain_inst.preamble_action,
+                    );
+                    let item_count = item_range.end - item_range.start;
+                    let chunk_bytes = value_decompressor
+                        .decoded_bytes_from_range(
+                            &sections.value_buffers,
+                            chunk.items_in_chunk,
+                            item_range,
+                        )
+                        .unwrap();
+                    let stored_bytes = if first { chunk.data.len() as u64 } else { 0 };
+                    let alloc_bytes = stored_bytes
+                        + value_decompressor
+                            .stored_chunk_allocation_overhead(item_count)
+                            .unwrap();
+                    expected += chunk_bytes.max(alloc_bytes);
+                    Ok(())
+                })
+                .unwrap();
+            expected
+        };
+
+        // 1. Selections within chunk 0 only -> 1 rep decode and 1 def decode total.
+        rep_codec.calls.store(0, Ordering::Relaxed);
+        def_codec.calls.store(0, Ordering::Relaxed);
+        let planned_chunk0 = decoder.decoded_bytes(8).unwrap();
+        assert_eq!(planned_chunk0, legacy_decoded_bytes(8));
+        assert_eq!(rep_codec.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(def_codec.calls.load(Ordering::Relaxed), 1);
+
+        // 2. All 17 selections across both chunks -> exactly 2 rep decodes and 2 def decodes.
+        rep_codec.calls.store(0, Ordering::Relaxed);
+        def_codec.calls.store(0, Ordering::Relaxed);
+        let planned_all = decoder.decoded_bytes(total_rows).unwrap();
+        assert_eq!(planned_all, legacy_decoded_bytes(total_rows));
+        assert_eq!(rep_codec.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(def_codec.calls.load(Ordering::Relaxed), 2);
     }
 }

@@ -260,6 +260,32 @@ async fn managed_cleanup_with_missing_files(#[case] detached: bool, #[case] shar
         .await
         .unwrap();
 
+    if shared {
+        let deletes = super::base_paths::count_deletes(&fixture);
+        let task = CleanupTask::new(
+            &dataset.cleanup(expire_below(1, false)).fast_path(true),
+            CleanupAction::Execute,
+        )
+        .unwrap();
+        let inspection = Mutex::new(CleanupInspection::default());
+        let expiry = legacy_expiry(&task);
+        // Seed discovery with the detached snapshot before listing the attached one.
+        task.process_manifest_file(
+            appended.manifest_location().clone(),
+            &inspection,
+            &expiry,
+            false,
+        )
+        .await
+        .unwrap();
+        let error = task
+            .process_manifests(&expiry, inspection.into_inner().unwrap())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is_not_found());
+        assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    }
     let result = fixture.run_cleanup(utc_now()).await;
     if detached && !shared {
         result.unwrap();
@@ -302,6 +328,12 @@ async fn managed_cleanup_with_split_blob_files(
     )
     .await
     .unwrap();
+    let single = if removed == [0] {
+        let version = commit_detached_delete(&Arc::new(dataset.clone()), "id = 1").await;
+        Some(dataset.checkout_version(version).await.unwrap())
+    } else {
+        None
+    };
     let mut blobs = BlobArrayBuilder::new(2);
     blobs.push_bytes(b"third").unwrap();
     blobs.push_bytes(b"fourth").unwrap();
@@ -359,6 +391,36 @@ async fn managed_cleanup_with_split_blob_files(
             .unwrap();
     }
 
+    // Seed the single-file snapshot first. Its missing file is also part
+    // of a partially present fragment in the second detached version.
+    if let Some(single) = &single {
+        let deletes = super::base_paths::count_deletes(&fixture);
+        let task = CleanupTask::new(
+            &dataset
+                .cleanup(expire_below(dataset.version_id(), false))
+                .fast_path(true),
+            CleanupAction::Execute,
+        )
+        .unwrap();
+        let inspection = Mutex::new(CleanupInspection::default());
+        let expiry = legacy_expiry(&task);
+        task.process_manifest_file(
+            single.manifest_location().clone(),
+            &inspection,
+            &expiry,
+            false,
+        )
+        .await
+        .unwrap();
+        let error = task
+            .process_manifests(&expiry, inspection.into_inner().unwrap())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is_not_found(), "{error}");
+        assert_contains!(error.to_string(), format!("detached version {detached}"));
+        assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    }
     // Every attached version but the latest expires.
     MockClock::set_system_time(TimeDelta::days(10).to_std().unwrap());
     let result = fixture.run_cleanup(utc_now()).await;
@@ -387,7 +449,10 @@ async fn managed_cleanup_with_split_blob_files(
             b"first"
         );
     }
-    assert_eq!(dataset.list_detached_manifests().await.unwrap().len(), 1);
+    assert_eq!(
+        dataset.list_detached_manifests().await.unwrap().len(),
+        1 + usize::from(single.is_some())
+    );
 }
 
 #[tokio::test]

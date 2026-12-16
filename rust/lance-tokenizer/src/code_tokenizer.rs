@@ -9,8 +9,10 @@ use crate::{Token, TokenStream, Tokenizer};
 ///
 /// Identifiers are Unicode alphanumeric characters plus `_`. Other characters
 /// are lexical boundaries. When operator indexing is enabled, recognized
-/// multi-character operators use longest-match tokenization and remaining
-/// operator characters are emitted individually.
+/// multi-character operators use longest-match tokenization. A leading `<`
+/// or `>` is a single token so nested type arguments remain searchable.
+/// A single period separates identifiers, while `?.`, `..`, `..=`, and
+/// `...` are operator tokens.
 ///
 /// # Examples
 ///
@@ -74,9 +76,9 @@ fn is_operator_char(ch: char) -> bool {
 }
 
 const MULTI_CHAR_OPERATORS: &[&str] = &[
-    ">>>=", "<<=", ">>=", "&&=", "||=", "??=", "**=", "//=", "===", "!==", ">>>", "<=>", "::",
-    "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=",
-    "|=", "^=", "<<", ">>", "**", "//", "??", ":=", "<-", "|>", "~=",
+    "&&=", "||=", "??=", "**=", "//=", "===", "!==", "...", "..=", "::", "->", "=>", "==", "!=",
+    "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", "//", "??", "?.",
+    "..", ":=", "|>", "~=",
 ];
 
 impl CodeLexTokenStream<'_> {
@@ -118,7 +120,9 @@ impl TokenStream for CodeLexTokenStream<'_> {
         while let Some((offset_from, ch)) = self.chars.next() {
             let token_end = if is_identifier_char(ch) {
                 self.search_token_end(is_identifier_char)
-            } else if self.index_operators && is_operator_char(ch) {
+            } else if self.index_operators
+                && (is_operator_char(ch) || self.text[offset_from..].starts_with(".."))
+            {
                 self.operator_token_end(offset_from)
             } else {
                 continue;
@@ -146,6 +150,7 @@ impl TokenStream for CodeLexTokenStream<'_> {
 #[cfg(test)]
 mod tests {
     use crate::{CodeLexTokenizer, TextAnalyzer, Token};
+    use rstest::rstest;
 
     fn collect_tokens(text: &str, index_operators: bool) -> Vec<Token> {
         let mut analyzer = TextAnalyzer::builder(CodeLexTokenizer::new(index_operators)).build();
@@ -157,7 +162,7 @@ mod tests {
 
     #[test]
     fn test_code_lex_tokenizer_identifiers() {
-        let tokens = collect_tokens("std::vector user-name parse.HTML2JSON", false);
+        let tokens = collect_tokens("std::vector?.user-name..=parse.HTML2JSON...", false);
         let texts = tokens
             .iter()
             .map(|token| token.text.as_str())
@@ -178,13 +183,27 @@ mod tests {
         assert_eq!(texts, vec!["a", "::", "b", "!=", "c", "->", "d"]);
     }
 
-    #[test]
-    fn test_code_lex_tokenizer_splits_adjacent_operators() {
-        let tokens = collect_tokens("value.parse::<usize>()", true);
-        let texts = tokens
-            .iter()
-            .map(|token| token.text.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(texts, vec!["value", "parse", "::", "<", "usize", ">"]);
+    #[rstest]
+    #[case::turbofish("value.parse::<usize>()", &["value", "parse", "::", "<", "usize", ">"])]
+    #[case::nested("Vec<Box<T>>=v", &["Vec", "<", "Box", "<", "T", ">", ">", "=", "v"])]
+    #[case::shift("x<<y>>>z", &["x", "<", "<", "y", ">", ">", ">", "z"])]
+    #[case::comparison("a<-1", &["a", "<", "-", "1"])]
+    #[case::comparison_with_equals("x<=y>=z", &["x", "<", "=", "y", ">", "=", "z"])]
+    #[case::arrows("x->y=>z", &["x", "->", "y", "=>", "z"])]
+    #[case::dots("α?.β..γ..=δ...ε.ζ.", &["α", "?.", "β", "..", "γ", "..=", "δ", "...", "ε", "ζ"])]
+    fn test_code_lex_tokenizer_splits_adjacent_operators(
+        #[case] text: &str,
+        #[case] expected: &[&str],
+    ) {
+        let tokens = collect_tokens(text, true);
+        let terms: Vec<_> = tokens.iter().map(|token| token.text.as_str()).collect();
+        assert_eq!(terms, expected);
+        let mut previous_end = 0;
+        for (position, token) in tokens.iter().enumerate() {
+            assert!(previous_end <= token.offset_from);
+            assert_eq!(text[token.offset_from..token.offset_to], token.text);
+            assert_eq!((token.position, token.position_length), (position, 1));
+            previous_end = token.offset_to;
+        }
     }
 }

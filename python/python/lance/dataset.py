@@ -762,10 +762,27 @@ class LanceDataset(pa.dataset.Dataset):
         return len(self.describe_indices()) > 0
 
     def _apply_default_scan_options(
-        self, builder: ScannerBuilder, *, override_nearest: bool = False
+        self,
+        builder: ScannerBuilder,
+        *,
+        override_nearest: bool = False,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
     ):
         default_options = self._default_scan_options
         if default_options:
+            # The two scanner arguments share a single builder setter.
+            if (
+                "row_addr_allowlist" in default_options
+                or "row_addr_blocklist" in default_options
+            ):
+                default_options = default_options.copy()
+                allowlist = default_options.pop("row_addr_allowlist", None)
+                blocklist = default_options.pop("row_addr_blocklist", None)
+                if row_addr_allowlist is None:
+                    row_addr_allowlist = allowlist
+                if row_addr_blocklist is None:
+                    row_addr_blocklist = blocklist
             # Vector and MinHash queries use separate builder fields, so an
             # explicit nearest drops every default key that sets either one.
             if override_nearest:
@@ -775,6 +792,8 @@ class LanceDataset(pa.dataset.Dataset):
                     if key not in ("nearest", "minhash_search")
                 }
             builder.apply_defaults(default_options)
+        if row_addr_allowlist is not None or row_addr_blocklist is not None:
+            builder.row_addr_prefilter(row_addr_allowlist, row_addr_blocklist)
         return builder
 
     def scanner(
@@ -1162,7 +1181,10 @@ class LanceDataset(pa.dataset.Dataset):
         """
         builder = ScannerBuilder(self)
         builder = self._apply_default_scan_options(
-            builder, override_nearest=nearest is not None
+            builder,
+            override_nearest=nearest is not None,
+            row_addr_allowlist=row_addr_allowlist,
+            row_addr_blocklist=row_addr_blocklist,
         )
 
         # Calls the setter if the user provided a non-None value
@@ -1174,8 +1196,6 @@ class LanceDataset(pa.dataset.Dataset):
 
         setopt(builder.filter, filter)
         setopt(builder.prefilter, prefilter)
-        if row_addr_allowlist is not None or row_addr_blocklist is not None:
-            builder.row_addr_prefilter(row_addr_allowlist, row_addr_blocklist)
         setopt(builder.limit, limit)
         setopt(builder.offset, offset)
         setopt(builder.batch_size, batch_size)
@@ -1300,14 +1320,18 @@ class LanceDataset(pa.dataset.Dataset):
         >>> ds.get_row_addresses([0, 1, 2, 100]).to_pylist()
         [0, None, 2, None]
         """
+        dataset = self._ds
+        stable = dataset.has_stable_row_ids
         if isinstance(row_ids, pa.ChunkedArray):
             row_ids = row_ids.combine_chunks()
+            if not stable and row_ids.type == pa.uint64():
+                # Combining the chunks already copied the physical addresses.
+                return row_ids
         if isinstance(row_ids, pa.Array):
             row_ids = row_ids.cast(pa.uint64())
         else:
             row_ids = pa.array(row_ids, type=pa.uint64())
-        dataset = self._ds
-        if dataset.has_stable_row_ids:
+        if stable:
             return pa.array(dataset.row_ids_to_row_addrs(row_ids))
         # Physical IDs are addresses. Keep the result independent of the input.
         return pa.concat_arrays([row_ids])
@@ -1541,6 +1565,7 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
+        fragment_slices: Optional[Iterable[FragmentSlice]] = None,
         **kwargs,
     ) -> "pd.DataFrame":
         """Read the data into a :py:class:`pandas.DataFrame`.
@@ -1552,6 +1577,9 @@ class LanceDataset(pa.dataset.Dataset):
         ----------
         batch_size_bytes: int, optional
             Approximate byte target per scan batch.
+        fragment_slices: iterable of FragmentSlice, default None
+            Restrict the scan to physical row ranges. See :meth:`scanner` for
+            details.
         blob_mode: str, default "lazy"
             Controls how blob columns are returned.
 
@@ -1587,6 +1615,7 @@ class LanceDataset(pa.dataset.Dataset):
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
             ordered_results=ordered_results,
+            fragment_slices=fragment_slices,
         ).to_pandas(blob_mode=blob_mode, **kwargs)
 
     @property
@@ -2642,7 +2671,11 @@ class LanceDataset(pa.dataset.Dataset):
         """
         raise NotImplementedError("Versioning not yet supported in Rust")
 
-    def alter_columns(self, *alterations: AlterColumn):
+    def alter_columns(
+        self,
+        *alterations: AlterColumn,
+        commit_message: Optional[str] = None,
+    ):
         """Alter column name, data type, and nullability.
 
         Columns that are renamed can keep any indices that are on them. If a
@@ -2690,6 +2723,9 @@ class LanceDataset(pa.dataset.Dataset):
             - "data_type": pyarrow.DataType, optional
                 The new data type to cast the column to. If not specified, the column
                 data type is not changed.
+        commit_message : str, optional
+            Message to store on the alter transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -2711,7 +2747,7 @@ class LanceDataset(pa.dataset.Dataset):
         x: int32
         b: string
         """
-        self._ds.alter_columns(list(alterations))
+        self._ds.alter_columns(list(alterations), commit_message=commit_message)
 
     def merge(
         self,
@@ -2719,6 +2755,8 @@ class LanceDataset(pa.dataset.Dataset):
         left_on: str,
         right_on: Optional[str] = None,
         schema=None,
+        *,
+        commit_message: Optional[str] = None,
     ):
         """
         Merge another dataset into this one.
@@ -2742,6 +2780,9 @@ class LanceDataset(pa.dataset.Dataset):
         right_on: str or None
             The name of the column in data_obj to join on. If None, defaults to
             left_on.
+        commit_message : str, optional
+            Message to store on the merge transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -2773,7 +2814,7 @@ class LanceDataset(pa.dataset.Dataset):
 
         reader = _coerce_merge_reader(data_obj, schema)
 
-        self._ds.merge(reader, left_on, right_on)
+        self._ds.merge(reader, left_on, right_on, commit_message=commit_message)
 
     def add_columns(
         self,
@@ -2788,6 +2829,8 @@ class LanceDataset(pa.dataset.Dataset):
         read_columns: List[str] | None = None,
         reader_schema: Optional[pa.Schema] = None,
         batch_size: Optional[int] = None,
+        *,
+        commit_message: Optional[str] = None,
     ):
         """
         Add new columns with defined values.
@@ -2827,6 +2870,9 @@ class LanceDataset(pa.dataset.Dataset):
         batch_size: int, optional
             The number of rows to read at a time from the source dataset when applying
             the transform.  This is ignored if the dataset is a v1 dataset.
+        commit_message : str, optional
+            Message to store on the add_columns transaction. It is available in
+            the transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -2866,21 +2912,25 @@ class LanceDataset(pa.dataset.Dataset):
             transforms = pa.schema(transforms)
 
         if isinstance(transforms, pa.Schema):
-            self._ds.add_columns_with_schema(transforms)
+            self._ds.add_columns_with_schema(transforms, commit_message=commit_message)
             return
 
         transforms = normalize_transform(transforms, self, read_columns, reader_schema)
         if isinstance(transforms, pa.RecordBatchReader):
-            self._ds.add_columns_from_reader(transforms, batch_size)
+            self._ds.add_columns_from_reader(
+                transforms, batch_size, commit_message=commit_message
+            )
             return
         else:
-            self._ds.add_columns(transforms, read_columns, batch_size)
+            self._ds.add_columns(
+                transforms, read_columns, batch_size, commit_message=commit_message
+            )
 
             if isinstance(transforms, BatchUDF):
                 if transforms.cache is not None:
                     transforms.cache.cleanup()
 
-    def drop_columns(self, columns: List[str]):
+    def drop_columns(self, columns: List[str], *, commit_message: Optional[str] = None):
         """Drop one or more columns from the dataset
 
         This is a metadata-only operation and does not remove the data from the
@@ -2893,6 +2943,9 @@ class LanceDataset(pa.dataset.Dataset):
         columns : list of str
             The names of the columns to drop. These can be nested column references
             (e.g. "a.b.c") or top-level column names (e.g. "a").
+        commit_message : str, optional
+            Message to store on the drop_columns transaction. It is available in
+            the transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -2907,7 +2960,7 @@ class LanceDataset(pa.dataset.Dataset):
         1  b
         2  c
         """
-        self._ds.drop_columns(columns)
+        self._ds.drop_columns(columns, commit_message=commit_message)
         # Indices might have changed
         self._list_indices_res = None
 
@@ -3383,15 +3436,26 @@ class LanceDataset(pa.dataset.Dataset):
             ds._uri = ds._ds.uri
         return ds
 
-    def restore(self):
+    def restore(self, *, commit_message: Optional[str] = None) -> None:
         """
         Restore the currently checked out version as the latest version of the dataset.
 
         This creates a new commit.
-        """
-        self._ds.restore()
 
-    def restore_from(self, expected_latest_version: int) -> None:
+        Parameters
+        ----------
+        commit_message : str, optional
+            Message to store on the restore transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
+        """
+        self._ds.restore(commit_message=commit_message)
+
+    def restore_from(
+        self,
+        expected_latest_version: int,
+        *,
+        commit_message: Optional[str] = None,
+    ) -> None:
         """
         Restore the currently checked out version as the latest version of the
         dataset, but only if ``expected_latest_version`` is still the latest.
@@ -3414,6 +3478,9 @@ class LanceDataset(pa.dataset.Dataset):
         expected_latest_version : int
             The latest version the caller observed and validated before deciding
             to restore.
+        commit_message : str, optional
+            Message to store on the restore transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -3428,7 +3495,7 @@ class LanceDataset(pa.dataset.Dataset):
         ...     target.version
         3
         """
-        self._ds.restore_from(expected_latest_version)
+        self._ds.restore_from(expected_latest_version, commit_message=commit_message)
 
     def base_paths(self) -> Dict[int, DatasetBasePath]:
         """Return the base paths registered in the current dataset snapshot.
@@ -4791,6 +4858,12 @@ class LanceDataset(pa.dataset.Dataset):
                 )
                 if cuvs_batch_size <= 0:
                     raise ValueError("cuvs_batch_size must be greater than zero")
+                cuvs_direct_io = kwargs.pop("cuvs_direct_io", False)
+                if not isinstance(cuvs_direct_io, bool):
+                    raise TypeError(
+                        "cuvs_direct_io must be a bool, "
+                        f"got {type(cuvs_direct_io).__name__}"
+                    )
                 dataset_uri = native_dataset.uri
                 dataset_version = native_dataset.version()
                 if storage_options is None:
@@ -4811,6 +4884,7 @@ class LanceDataset(pa.dataset.Dataset):
                     batch_size=cuvs_batch_size,
                     filter_nan=filter_nan,
                     storage_options=storage_options,
+                    direct_io=cuvs_direct_io,
                 )
                 LOGGER.info("cuVS ivf+pq build time: %ss", time.time() - start)
                 kwargs["precomputed_partition_artifact_uri"] = artifact_uri
@@ -5040,6 +5114,12 @@ class LanceDataset(pa.dataset.Dataset):
                 Rows per encoding batch with ``accelerator="cuvs"``. The
                 default is 131072 rows. ``sample_rate``, ``max_iters``,
                 ``num_bits``, and ``filter_nan`` are passed to cuVS training.
+            - cuvs_direct_io
+                Read the dataset with O_DIRECT, bypassing the page cache, when
+                ``accelerator="cuvs"``. The default is ``False``. It applies to
+                local datasets only and needs a ``pylance-cuvs`` backend whose
+                ``train_ivf_pq`` and ``build_ivf_pq_artifact`` accept
+                ``direct_io``.
             - precomputed_partition_artifact_uri
                 URI of a partition artifact for a whole-dataset V3 IVF_PQ build.
                 Supply the IVF centroids and PQ codebook used to produce that

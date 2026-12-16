@@ -212,8 +212,7 @@ impl DocLengths {
             // This shared slot can be populated by scoring on any clone.
             + if self.quantized_scoring { self.values.len() } else { 0 },
         );
-        let mut pins = memory.pin_postings(&[allocations])?;
-        Ok(pins.pop().unwrap_or_default())
+        memory.pin_lengths(allocations)
     }
 
     #[inline]
