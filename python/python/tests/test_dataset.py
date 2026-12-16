@@ -810,6 +810,65 @@ def test_truncate_table_commit_message(tmp_path: Path):
     )
 
 
+def test_metadata_and_config_commit_message(tmp_path: Path):
+    table = pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    ds = lance.write_dataset(table, tmp_path / "dataset")
+
+    ds.update_metadata({"author": "alice"}, commit_message="Set table metadata")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Set table metadata"
+    }
+
+    ds.update_metadata(
+        {"author": "bob"}, replace=True, commit_message="Replace table metadata"
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Replace table metadata"
+    }
+
+    ds.update_config({"lance.test.key": "val"}, commit_message="Set config")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Set config"
+    }
+
+    ds.delete_config_keys(["lance.test.key"], commit_message="Delete config")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Delete config"
+    }
+
+    ds.update_schema_metadata({"owner": "team"}, commit_message="Set schema metadata")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Set schema metadata"
+    }
+
+    ds.update_field_metadata(
+        {"a": {"description": "col a"}}, commit_message="Set field metadata"
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Set field metadata"
+    }
+
+    ds.update_field_metadata(
+        {"a": {"description": "replaced col a"}},
+        replace=True,
+        commit_message="Replace field metadata",
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Replace field metadata"
+    }
+
+    ds.update_config({"lance.test.no_msg": "val"})
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {}
+
+
 def test_dataset_append(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"
