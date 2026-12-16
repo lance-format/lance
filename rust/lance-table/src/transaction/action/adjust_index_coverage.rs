@@ -297,6 +297,7 @@ mod tests {
     use crate::transaction::action::test_support::{apply_with_indices, backed_manifest};
     use crate::transaction::action::{
         Action, AddDataFile, AddFragment, AddFragmentParts, FieldRef, TombstoneFieldData,
+        TrimFragReuse,
     };
     use crate::transaction::test_support::sample_index_metadata;
     use lance_file::version::ConcreteFileVersion;
@@ -661,6 +662,42 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("stores stable row ids"), "{message}");
         assert!(message.contains("'idx'"), "{message}");
+        assert!(message.contains(&uuid.to_string()), "{message}");
+    }
+
+    /// A trim in the same operation settles the history at finish, where the
+    /// widening is judged against it, tagged or not.
+    #[rstest]
+    #[case::tagged_history(tagged_history(), false)]
+    #[case::legacy_history(history(0, Vec::new(), Vec::new()), true)]
+    fn test_a_widening_beside_a_trim_is_judged_by_the_history(
+        #[case] history: IndexMetadata,
+        #[case] is_allowed: bool,
+    ) {
+        let segment = IndexMetadata {
+            index_details: vector_details(),
+            index_version: 3,
+            ..covering("idx", [0])
+        };
+        let uuid = segment.uuid;
+
+        let result = apply_with_indices(
+            &table(3, true),
+            vec![
+                adjust(uuid, "idx", vec![Ref::Committed(1)], vec![0]),
+                Action::TrimFragReuse(TrimFragReuse {}),
+            ],
+            vec![segment, history],
+        );
+
+        if is_allowed {
+            result.unwrap();
+            return;
+        }
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("stores stable row ids"), "{message}");
         assert!(message.contains(&uuid.to_string()), "{message}");
     }
 
