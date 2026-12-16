@@ -104,6 +104,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema,
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 })
             }
             Operation::Delete {
@@ -152,6 +153,7 @@ impl<'a> TransactionRebase<'a> {
                         read_schema: None,
                         reuse: Default::default(),
                         staged_replay: false,
+                        delete_row_overlap_requires_retry: false,
                     });
                 }
 
@@ -174,6 +176,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 };
                 if rebase.row_history.is_some() {
                     rebase.validate_row_rewrite(inserted_row_count);
@@ -218,6 +221,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse,
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 })
             }
             Operation::DataReplacement { replacements, .. } => {
@@ -242,6 +246,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 })
             }
             Operation::DataOverlay { groups } => {
@@ -266,6 +271,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 })
             }
             Operation::Merge { fragments, .. } => {
@@ -289,6 +295,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 })
             }
             // An unrecognized operation cannot be rebased: we don't know what it touches.
