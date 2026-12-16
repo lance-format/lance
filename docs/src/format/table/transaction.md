@@ -764,14 +764,33 @@ versions. It emits no row changes. Reading the reordered schema requires
 no new manifest feature. A transaction decoder that does not recognize
 `MoveField` must reject the whole operation.
 
+#### MoveField Compatibility
+
 A move depends on the original column order unless it follows a
-`ResetTable` in the same operation. For any such dependency, compare the
-ordered top-level IDs of the read and target versions before replaying
-any actions. A difference conflicts, as does dropping and reusing either
-committed reference even if the lists match. A rename or an append of
-rows alone does not change this order. After a reset, a move can refer
-only to live fields added since the last reset. An intervening reset by
-another writer still conflicts.
+`ResetTable` in the same operation. A move after a reset skips the order
+check and can refer only to live fields added since the last reset.
+
+If any move depends on the original order, compare the ordered top-level
+field IDs at the read and target versions before replaying any actions.
+A difference anywhere in the list conflicts. If the moved field or its
+anchor is a committed reference, dropping that field and reusing its ID
+conflicts even if the lists match.
+
+The table covers a pending `MoveField` and actions committed since its
+read version. Other actions in the pending operation can conflict
+independently.
+
+| Committed action | Conflict with the pending move |
+| --- | --- |
+| `ResetTable` | Always, even if the pending operation also resets the table. |
+| `AddField`, `DropField` | Only if a top-level change fails one of the ID checks above. Nested changes are compatible. |
+| `MoveField` | Only if the order check applies and the lists differ. Committed moves that restore the original order are compatible. |
+| `AlterField` | No. Either referenced field can change its name or nullability. |
+| `AddFragment`, `RemoveFragment`, `AddDataFile`, `TombstoneFieldData`, `SetDeletionFile`, `AddOverlays`, `RefreshRowVersionMetadata` | No. |
+| `AddIndexSegment`, `RemoveIndexSegment`, `AdjustIndexCoverage`, `DropIndex`, `AppendFragReuseTransition`, `TrimFragReuse`, `UpdateCompactedSsTables` | No. |
+| `add_fragment_with_metadata`, `add_index_segment_with_metadata` | No. |
+| `ConfigUpdate`, `AddBase`, `AddClustering`, `ReserveFragmentIds`, `ReserveRowIds` | No. |
+| `AssertUniqueKeys`, `AssertCellsUnchanged` | No. |
 
 ### Fragment Reuse History
 
