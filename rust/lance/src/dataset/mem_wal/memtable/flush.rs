@@ -416,9 +416,11 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
+        // The primary-key dedup sidecar is required on the plain-flush path
+        // too: the LSM scanner opens it to dedup the generation.
         let write_stage = stages.start("write_fragments");
         let (rows_flushed, deleted, dataset) = self
-            .write_data_file(
+            .write_data_and_sidecars(
                 &gen_path,
                 memtable,
                 preassigned_data_file_name.as_deref(),
@@ -429,18 +431,6 @@ impl MemTableFlusher {
         write_stage.complete();
 
         let finalize_stage = stages.start("finalize");
-        let bloom_path = gen_path.clone().join("bloom_filter.bin");
-        self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
-            .await?;
-
-        let index_stage = stages.start("build_indices");
-        // Write the standalone primary-key dedup sidecar. A primary key needs
-        // no secondary index, so this is required on the plain-flush path too —
-        // the LSM scanner opens it to dedup the generation. (`flush_with_indexes`
-        // writes it on the indexed path.) No-op when the memtable has no PK.
-        self.create_pk_index(&gen_path, memtable.indexes()).await?;
-        index_stage.complete();
-
         self.finalize_generation(&dataset, &deleted, None, epoch, memtable.target().is_some())
             .await?;
         finalize_stage.complete();
@@ -485,6 +475,46 @@ impl MemTableFlusher {
     /// [`compute_dedup_deletions`]). Forward order keeps the data file, the
     /// incrementally-built indexes, and the deletion-vector offsets in one
     /// position space (newest = largest offset) with no remap.
+    /// Write the generation's data file, its Bloom filter, and its standalone
+    /// primary-key dedup index (a sidecar the block-list opens by path, not a
+    /// manifest index).
+    ///
+    /// The sidecars read only the memtable, so they upload while the data file
+    /// does. A reserved target can be shared with another writer epoch, so its
+    /// sidecars still wait for the data file and a fence check.
+    async fn write_data_and_sidecars(
+        &self,
+        gen_path: &Path,
+        memtable: &MemTable,
+        preassigned_data_file_name: Option<&str>,
+        epoch: u64,
+        has_nested_btree: bool,
+    ) -> Result<(usize, RoaringBitmap, Dataset)> {
+        let bloom_path = gen_path.clone().join("bloom_filter.bin");
+        let sidecars = async {
+            tokio::try_join!(
+                self.write_bloom_filter(&bloom_path, memtable.bloom_filter()),
+                self.create_pk_index(gen_path, memtable.indexes()),
+            )
+            .map(|_| ())
+        };
+        let data = self.write_data_file(
+            gen_path,
+            memtable,
+            preassigned_data_file_name,
+            epoch,
+            has_nested_btree,
+        );
+        if memtable.target().is_none() {
+            let (written, ()) = tokio::try_join!(data, sidecars)?;
+            return Ok(written);
+        }
+        let written = data.await?;
+        self.manifest_store.check_fenced(epoch).await?;
+        sidecars.await?;
+        Ok(written)
+    }
+
     #[instrument(name = "mt_write_data_file", level = "debug", skip_all, fields(path = %path))]
     async fn write_data_file(
         &self,
@@ -829,7 +859,7 @@ impl MemTableFlusher {
             .any(|spec| (spec.params.as_ref() as &dyn Any).is::<NestedBTree>());
         let write_stage = stages.start("write_fragments");
         let (total_rows, deleted, dataset) = self
-            .write_data_file(
+            .write_data_and_sidecars(
                 &gen_path,
                 memtable,
                 preassigned_data_file_name.as_deref(),
@@ -868,15 +898,9 @@ impl MemTableFlusher {
             "created indexes on SSTable"
         );
 
-        // Write the standalone primary-key dedup index (sidecar, not a manifest
-        // index — the block-list opens it directly by path).
-        self.create_pk_index(&gen_path, memtable.indexes()).await?;
         index_stage.complete();
 
         let finalize_stage = stages.start("finalize");
-        let bloom_path = gen_path.clone().join("bloom_filter.bin");
-        self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
-            .await?;
         self.finalize_generation(
             &dataset,
             &deleted,
