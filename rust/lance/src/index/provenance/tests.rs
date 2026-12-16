@@ -2504,12 +2504,14 @@ async fn test_mixed_v0_merge_rejects_restamped_overlay_on_row_addr_btree(
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, true),
         Field::new("age", DataType::Int32, true),
+        Field::new("other", DataType::Int32, true),
     ]));
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
             Arc::new(Int32Array::from_iter_values(0..24)),
             Arc::new(Int32Array::from_iter_values((0..24).map(|v| v * 10))),
+            Arc::new(Int32Array::from_iter_values(0..24)),
         ],
     )
     .unwrap();
@@ -2856,6 +2858,169 @@ async fn test_srid_mixed_v0_merge_rejects_restamped_overlay_on_bloomfilter() {
         let indexed = scan_age_ids(&dataset, age, true).await;
         let flat = scan_age_ids(&dataset, age, false).await;
         assert_eq!(indexed, flat, "SRID BloomFilter mismatch for age={age}");
+        assert_eq!(indexed, expected, "unexpected rows for age={age}");
+    }
+}
+
+#[rstest::rstest]
+#[case::live_intermediate(false)]
+#[case::compacted_intermediate(true)]
+#[tokio::test]
+async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
+    #[case] compact_intermediate_fragments: bool,
+) {
+    use crate::index::CreateIndexBuilder;
+
+    let test_dir = TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new("age", DataType::Int32, true),
+        Field::new("other", DataType::Int32, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..24)),
+            Arc::new(Int32Array::from_iter_values((0..24).map(|v| v * 10))),
+            Arc::new(Int32Array::from_iter_values(0..24)),
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        &test_dir,
+        Some(WriteParams {
+            max_rows_per_file: 6,
+            enable_stable_row_ids: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Commit an unrelated index so deferred compaction records v0 fragment reuse.
+    CreateIndexBuilder::new(
+        &mut dataset,
+        &["id"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("id_idx".to_string())
+    .await
+    .unwrap();
+    let v_before_update = dataset.manifest.version;
+
+    // Build fragment 0 BTree at V_before_update.
+    let seg_0 = CreateIndexBuilder::new(
+        &mut dataset,
+        &["age"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("age_idx".to_string())
+    .fragments(vec![0])
+    .execute_uncommitted()
+    .await
+    .unwrap();
+
+    // Rewrite fragment 1 row id=6 (age: 60 -> 999) in place, build fragment 1 BTree, and merge [seg_0, seg_1].
+    let patch = arrow_array::record_batch!(("id", Int32, [6]), ("age", Int32, [999])).unwrap();
+    let patch_schema = patch.schema();
+    let mut merge_insert =
+        MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()]).unwrap();
+    merge_insert
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns);
+    let (updated, _) = merge_insert
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new([Ok(patch)], patch_schema))
+        .await
+        .unwrap();
+    let mut updated = Arc::unwrap_or_clone(updated);
+    let seg_1 = CreateIndexBuilder::new(
+        &mut updated,
+        &["age"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("age_idx".to_string())
+    .fragments(vec![1])
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    let merged_01 = updated
+        .merge_existing_index_segments(vec![seg_0, seg_1])
+        .await
+        .unwrap();
+    assert_eq!(merged_01.dataset_version, v_before_update);
+    assert_eq!(
+        merged_01.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0, 1]))
+    );
+
+    // Restore back to V_before_update (id=6 reverts from 999 back to 60).
+    let mut dataset = updated.checkout_version(v_before_update).await.unwrap();
+    dataset.restore().await.unwrap();
+
+    let seg_23 = CreateIndexBuilder::new(
+        &mut dataset,
+        &["age"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("age_idx".to_string())
+    .fragments(vec![2, 3])
+    .execute_uncommitted()
+    .await
+    .unwrap();
+
+    let excluded_fragment_ids = if compact_intermediate_fragments {
+        vec![2, 3]
+    } else {
+        vec![0, 1]
+    };
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 12,
+            excluded_fragment_ids,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let final_merged = dataset
+        .merge_existing_index_segments(vec![merged_01, seg_23])
+        .await
+        .unwrap();
+    let expected_coverage = if compact_intermediate_fragments {
+        RoaringBitmap::from_iter([2, 3])
+    } else {
+        RoaringBitmap::from_iter([0, 4])
+    };
+    assert_eq!(
+        final_merged.fragment_bitmap,
+        Some(expected_coverage),
+        "intermediate merge carrying post-update fragment 1 postings must drop fragment 1/group after restore"
+    );
+    dataset
+        .commit_existing_index_segments("age_idx", "age", vec![final_merged])
+        .await
+        .unwrap();
+
+    for (age, expected) in [(60, vec![6]), (999, vec![]), (10, vec![1]), (180, vec![18])] {
+        let indexed = scan_age_ids(&dataset, age, true).await;
+        let flat = scan_age_ids(&dataset, age, false).await;
+        assert_eq!(
+            indexed, flat,
+            "indexed vs flat mismatch after restore for age={age}"
+        );
         assert_eq!(indexed, expected, "unexpected rows for age={age}");
     }
 }

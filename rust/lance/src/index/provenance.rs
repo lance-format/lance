@@ -1080,7 +1080,12 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
     }
     let live = &claimed & dataset.fragment_bitmap().as_ref();
     let retired_sources = &claimed - &live;
-    let build = if !retired_sources.is_empty() && staged_v0::uses_build_receipt(segment) {
+    let has_newer_receipt = record
+        .as_ref()
+        .is_some_and(|(rec, _)| rec.snapshot_version > segment.dataset_version);
+    let build = if !retired_sources.is_empty()
+        && (staged_v0::uses_build_receipt(segment) || has_newer_receipt)
+    {
         staged_v0::validate_build(dataset, segment, record.clone()).await?
     } else {
         None
@@ -1137,6 +1142,12 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
                 &mut unverified,
             )
             .await?;
+        } else if has_newer_receipt && build.is_none() {
+            if let Some(coverage) = source.fragment_bitmap.take() {
+                unverified |= coverage;
+            }
+            source.fragment_bitmap = Some(RoaringBitmap::new());
+            builds.push(source);
         } else {
             staged_v0::add_build_sources(source, build, &mut builds, &mut unverified);
         }

@@ -42,7 +42,7 @@ pub(super) async fn fresh_fragments_with_build_receipts(
     let mut history = History::new(dataset).await?;
     let mut sources = Vec::with_capacity(segments.len());
     let mut unverified = RoaringBitmap::new();
-    for segment in segments.iter().cloned() {
+    for mut segment in segments.iter().cloned() {
         let is_known_version = registered
             .iter()
             .any(|stored| same_physical_segment(stored, &segment))
@@ -95,9 +95,18 @@ pub(super) async fn fresh_fragments_with_build_receipts(
                         continue;
                     }
                 }
-                if check_srid_merge_receipt {
+                let newer_receipt = record.snapshot_version > segment.dataset_version;
+                if newer_receipt || check_srid_merge_receipt {
                     let build = validate_build(dataset, &segment, Some((record, snapshot))).await?;
-                    add_build_sources(segment, build, &mut sources, &mut unverified);
+                    if build.is_none() && newer_receipt && !is_known_version {
+                        if let Some(coverage) = segment.fragment_bitmap.take() {
+                            unverified |= coverage;
+                        }
+                        segment.fragment_bitmap = Some(RoaringBitmap::new());
+                        sources.push(segment);
+                    } else {
+                        add_build_sources(segment, build, &mut sources, &mut unverified);
+                    }
                     continue;
                 }
             }
