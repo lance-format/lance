@@ -261,6 +261,7 @@ mod tests {
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::scalar::btree::BTREE_INDEX_VERSION;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+    use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::{IndexType, VECTOR_ROW_ADDR_DOMAIN_VERSION, pb, pbold};
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::{FLAG_FRAGMENT_REUSE_INDEX, FLAG_STABLE_ROW_IDS};
@@ -901,20 +902,53 @@ mod tests {
         }
     }
 
+    fn legacy_ivf_pq() -> VectorIndexParams {
+        let mut params = VectorIndexParams::ivf_pq(1, 8, 2, MetricType::L2, 50);
+        params.version(IndexFileVersion::Legacy);
+        params
+    }
+
+    fn ivf_flat_with(precompute: impl FnOnce(&mut IvfBuildParams)) -> VectorIndexParams {
+        let mut ivf = IvfBuildParams::new(1);
+        precompute(&mut ivf);
+        VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf)
+    }
+
     /// Only the refusal before training names the index kind. A vector build
     /// is the only one known to store row IDs before it runs: the legacy
-    /// IVF_PQ writer is not part of the row-address migration.
+    /// IVF_PQ writer and precomputed partition inputs are not part of the
+    /// row-address migration. None of the precomputed inputs exist, so a
+    /// build that got past the refusal would fail differently.
+    #[rstest]
+    #[case::legacy_writer(IndexType::IvfPq, legacy_ivf_pq())]
+    #[case::precomputed_partitions(
+        IndexType::IvfFlat,
+        ivf_flat_with(|ivf| ivf.precomputed_partitions_file = Some("memory://missing".into()))
+    )]
+    #[case::precomputed_shuffle_buffers(
+        IndexType::IvfFlat,
+        ivf_flat_with(|ivf| {
+            ivf.precomputed_shuffle_buffers = Some(("missing".into(), vec!["buffer".into()]))
+        })
+    )]
+    #[case::precomputed_partition_artifact(
+        IndexType::IvfFlat,
+        ivf_flat_with(|ivf| {
+            ivf.precomputed_partition_artifact_uri = Some("memory://missing".into())
+        })
+    )]
     #[tokio::test]
-    async fn test_row_id_vector_builds_are_refused_before_training() {
+    async fn test_row_id_vector_builds_are_refused_before_training(
+        #[case] index_type: IndexType,
+        #[case] params: VectorIndexParams,
+    ) {
         let mut dataset = stable_row_id_dataset("memory://").await;
         let frag_reuse = empty_frag_reuse_index(&dataset, RoaringBitmap::new()).await;
         commit_new_indices(&mut dataset, vec![frag_reuse])
             .await
             .unwrap();
 
-        let mut params = VectorIndexParams::ivf_pq(1, 8, 2, MetricType::L2, 50);
-        params.version(IndexFileVersion::Legacy);
-        let result = create_index(&mut dataset, "vec", IndexType::IvfPq, &params).await;
+        let result = create_index(&mut dataset, "vec", index_type, &params).await;
         assert_rejected(result, "Cannot create a vector index on column `vec`");
     }
 
@@ -1224,19 +1258,30 @@ mod tests {
         );
     }
 
-    /// Rows of later fragments have stable row IDs that differ from their
-    /// addresses, so a vector index read in the wrong domain would lose them.
-    #[tokio::test]
-    async fn test_address_vector_index_applies_frag_reuse() {
-        let mut dataset = stable_row_id_dataset("memory://").await;
+    async fn create_ivf_flat(dataset: &mut Dataset) {
         create_index(
-            &mut dataset,
+            dataset,
             "vec",
             IndexType::IvfFlat,
             &VectorIndexParams::ivf_flat(1, MetricType::L2),
         )
         .await
         .unwrap();
+    }
+
+    /// Rows of later fragments have stable row IDs that differ from their
+    /// addresses, so a vector index read in the wrong domain would lose them.
+    /// An index built under the fragment reuse index trains through it, and a
+    /// deletion after the compaction is masked in the address domain.
+    #[rstest]
+    #[case::built_before_compaction(false)]
+    #[case::built_under_frag_reuse(true)]
+    #[tokio::test]
+    async fn test_address_vector_index_applies_frag_reuse(#[case] is_built_after_compaction: bool) {
+        let mut dataset = stable_row_id_dataset("memory://").await;
+        if !is_built_after_compaction {
+            create_ivf_flat(&mut dataset).await;
+        }
         let segment_uuids = |indices: &[IndexMetadata]| {
             indices
                 .iter()
@@ -1245,12 +1290,6 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let before = dataset.load_indices().await.unwrap();
-        assert!(
-            before
-                .iter()
-                .filter(|index| index.name == "vec_idx")
-                .all(IndexMetadata::results_are_row_addrs)
-        );
         dataset.delete("i % 7 = 0").await.unwrap();
 
         compact_files(
@@ -1266,8 +1305,24 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.manifest.fragments.len(), 1);
         assert!(dataset.frag_reuse_index().await.unwrap().is_some());
-        let after = dataset.load_indices().await.unwrap();
-        assert_eq!(segment_uuids(&after), segment_uuids(&before));
+        if is_built_after_compaction {
+            create_ivf_flat(&mut dataset).await;
+        } else {
+            let after = dataset.load_indices().await.unwrap();
+            assert_eq!(segment_uuids(&after), segment_uuids(&before));
+        }
+        let indices = dataset.load_indices().await.unwrap();
+        let vector_segments = indices
+            .iter()
+            .filter(|index| index.name == "vec_idx")
+            .collect::<Vec<_>>();
+        assert!(!vector_segments.is_empty());
+        assert!(
+            vector_segments
+                .iter()
+                .all(|index| index.results_are_row_addrs())
+        );
+        dataset.delete("i = 41").await.unwrap();
 
         let query = Float32Array::from(vec![0.5; 4]);
         let nearest = |use_index: bool| {
@@ -1298,8 +1353,9 @@ mod tests {
             }
         };
         let flat = nearest(false).await;
-        assert_eq!(flat.len(), 51);
+        assert_eq!(flat.len(), 50);
         assert!(flat.iter().any(|(i, _)| *i >= 40), "{flat:?}");
+        assert!(flat.iter().all(|(i, _)| *i != 41), "{flat:?}");
         assert_eq!(nearest(true).await, flat);
     }
 
