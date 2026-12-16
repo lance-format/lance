@@ -19,7 +19,7 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, Physic
 use datafusion_expr::ExprSchemable;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_physical_expr::aggregate::LoweredAggregateBuilder;
+use datafusion_physical_expr::aggregate::{AggregateFunctionExpr, LoweredAggregateBuilder};
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -28,6 +28,8 @@ use lance_datafusion::aggregate::Aggregate;
 use crate::{Error, Result};
 
 use super::Scanner;
+
+mod accumulators;
 
 /// Aggregate expression from Substrait or DataFusion.
 #[derive(Debug, Clone)]
@@ -267,13 +269,12 @@ impl Scanner {
         .boxed()
     }
 
-    pub(super) async fn apply_aggregate(
+    pub(super) fn aggregate_exec(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         agg: &Aggregate,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
-
+        mode: AggregateMode,
+    ) -> Result<AggregateExec> {
         let schema = plan.schema();
         let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
 
@@ -296,19 +297,19 @@ impl Scanner {
         let aggr_results: Vec<(Arc<AggregateFunctionExpr>, Option<Arc<dyn PhysicalExpr>>)> = agg
             .aggregates
             .iter()
-            .map(|expr| self.build_physical_aggregate_expr(expr, &df_schema, &schema))
+            .map(|expr| self.build_physical_aggregate_expr(expr, &df_schema, &schema, mode))
             .collect::<Result<_>>()?;
 
         let (aggr_exprs, filters): (Vec<_>, Vec<_>) = aggr_results.into_iter().unzip();
 
-        Ok(Arc::new(AggregateExec::try_new(
-            AggregateMode::Single,
+        Ok(AggregateExec::try_new(
+            mode,
             PhysicalGroupBy::new_single(group_exprs),
             aggr_exprs,
             filters,
             plan,
             schema,
-        )?) as Arc<dyn ExecutionPlan>)
+        )?)
     }
 
     #[allow(clippy::type_complexity)]
@@ -317,11 +318,9 @@ impl Scanner {
         expr: &Expr,
         df_schema: &DFSchema,
         input_schema: &SchemaRef,
-    ) -> Result<(
-        Arc<datafusion_physical_expr::aggregate::AggregateFunctionExpr>,
-        Option<Arc<dyn PhysicalExpr>>,
-    )> {
-        let coerced_expr = self.coerce_aggregate_expr(expr, df_schema)?;
+        mode: AggregateMode,
+    ) -> Result<(Arc<AggregateFunctionExpr>, Option<Arc<dyn PhysicalExpr>>)> {
+        let coerced_expr = self.coerce_aggregate_expr(expr, df_schema, mode)?;
 
         // Name and display the aggregate the way the deprecated
         // `create_aggregate_expr_and_maybe_filter` did, so plans and their
@@ -363,11 +362,12 @@ impl Scanner {
     /// type signatures in the Substrait consumer, which means DataFusion doesn't know the
     /// expected input types and won't perform automatic coercion. We must explicitly coerce
     /// arguments to the types returned by `func.coerce_types()`.
-    fn coerce_aggregate_expr(&self, expr: &Expr, schema: &DFSchema) -> Result<Expr> {
-        Self::coerce_aggregate_expr_impl(expr, schema)
-    }
-
-    fn coerce_aggregate_expr_impl(expr: &Expr, schema: &DFSchema) -> Result<Expr> {
+    fn coerce_aggregate_expr(
+        &self,
+        expr: &Expr,
+        schema: &DFSchema,
+        mode: AggregateMode,
+    ) -> Result<Expr> {
         use datafusion::logical_expr::Expr;
         use datafusion::logical_expr::expr::AggregateFunction;
         use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
@@ -394,7 +394,14 @@ impl Scanner {
                     })
                     .collect::<std::result::Result<_, datafusion::common::DataFusionError>>()?;
 
-                let coerced_fields = fields_with_udf(&current_fields, func.as_ref())?;
+                let coerced_fields =
+                    fields_with_udf(&current_fields, func.as_ref()).map_err(|err| {
+                        if mode == AggregateMode::Partial {
+                            Error::not_supported(format!("cannot split aggregate {expr}: {err}"))
+                        } else {
+                            err.into()
+                        }
+                    })?;
                 let coerced_args: Vec<Expr> = args
                     .iter()
                     .zip(coerced_fields.iter())
@@ -409,8 +416,19 @@ impl Scanner {
                     })
                     .collect::<std::result::Result<_, _>>()?;
 
+                let mut function = func.clone();
+                if !agg_func.params.distinct
+                    && agg_func.params.order_by.is_empty()
+                    && let [input] = coerced_fields.as_slice()
+                {
+                    let grouped = self
+                        .aggregate
+                        .as_ref()
+                        .is_some_and(|agg| !agg.group_by.is_empty());
+                    accumulators::specialize(&mut function, input.data_type(), grouped);
+                }
                 Ok(Expr::AggregateFunction(AggregateFunction::new_udf(
-                    func.clone(),
+                    function,
                     coerced_args,
                     agg_func.params.distinct,
                     agg_func.params.filter.clone(),
@@ -420,7 +438,7 @@ impl Scanner {
             }
             Expr::Alias(alias) => {
                 // Recursively coerce the inner expression and preserve the alias
-                let coerced_inner = Self::coerce_aggregate_expr_impl(&alias.expr, schema)?;
+                let coerced_inner = self.coerce_aggregate_expr(&alias.expr, schema, mode)?;
                 Ok(coerced_inner.alias(&alias.name))
             }
             other => Err(Error::invalid_input(format!(

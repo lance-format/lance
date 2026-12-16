@@ -721,6 +721,58 @@ not supported. Neither are candidate fragments that share an ID, which
 manifests from Lance 0.16 and earlier can contain. A plan holds at most
 100,000 splits.
 
+### Aggregate scan splits in Rust
+
+Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
+`SUM`, `MIN`, `MAX` and `AVG`, with or without `GROUP BY`. The byte cap
+counts files needed by the group keys, aggregate inputs and filters.
+The other restrictions on scan splits still apply. Aggregates with
+`DISTINCT` or `ORDER BY` are unsupported. Floating-point sums and means
+can round differently across splits. Grouped floating-point extrema use
+Arrow's total order, including NaNs, infinities and signed zeros.
+Duration averages retain the input unit and truncate toward zero.
+
+Each worker opens the same dataset version and configures the same
+scanner. It sends every batch from `execute_aggregate_split` to the
+coordinator, which calls `merge` once for the whole plan. For example,
+a group with values `[2, 4]` on one worker and `[12]` on another has
+a total of 18 and a mean of 6. The intermediate batches carry the sum
+and count needed to compute that mean.
+
+```rust
+use futures::{stream, StreamExt, TryStreamExt};
+use lance::dataset::scanner::{AggregateExpr, SplitOptions};
+
+let mut scan = ds.scan();
+scan.filter("price > 0")?.aggregate(
+    AggregateExpr::builder()
+        .group_by("category")
+        .sum("price").alias("total")
+        .avg("price").alias("mean")
+        .build(),
+)?;
+let plan = scan.plan_aggregate_splits(&SplitOptions::default()).await?;
+
+// Run the workers locally for this example.
+let partials = stream::iter(plan.splits().to_vec())
+    .then(move |split| {
+        let worker = scan.clone();
+        async move { worker.execute_aggregate_split(&split).await }
+    })
+    .try_flatten();
+let mut results = plan.merge(partials)?;
+while let Some(batch) = results.try_next().await? {
+    compute_on_batch(batch);
+}
+```
+
+The engine must deliver each worker batch exactly once and propagate
+worker errors. Batches may arrive in any order. Use the same Lance build
+on all processes because the intermediate Arrow schema is internal.
+If pruning leaves no splits, merge an empty stream. A global `COUNT`
+returns zero, other global aggregates return NULL, and a grouped query
+returns no rows.
+
 ### Count matches while reading a page in Rust
 
 Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page
