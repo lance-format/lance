@@ -4,7 +4,7 @@
 //! Lance Dataset
 //!
 
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
 use chrono::{DateTime, Duration, Utc};
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -1864,6 +1864,42 @@ impl Dataset {
         self.table_view()
             .to_table()
             .take_blobs_by_addresses(row_addrs, column)
+            .await
+    }
+
+    /// Locate [BlobFile]s from blob v2 descriptors already read from `column`.
+    ///
+    /// The take methods return one blob per row, so they cannot reach the
+    /// items of a list of blobs. Scan such a column as descriptors with
+    /// `with_row_address()`, flatten its items, and pass each one with the
+    /// address of the row that holds it. `column` is the path of the blob
+    /// field itself, such as `images.item`. The result follows
+    /// `descriptions`, with `None` for a null descriptor.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{Array, StructArray};
+    /// # use lance::dataset::Dataset;
+    /// # use lance::Result;
+    /// # async fn example(
+    /// #     dataset: Arc<Dataset>,
+    /// #     items: &StructArray,
+    /// #     row_addrs: &[u64],
+    /// # ) -> Result<()> {
+    /// let blobs = dataset.locate_blobs("images.item", items, row_addrs).await?;
+    /// assert_eq!(blobs.len(), items.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn locate_blobs(
+        self: &Arc<Self>,
+        column: impl AsRef<str>,
+        descriptions: &StructArray,
+        row_addrs: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.table_view()
+            .to_table()
+            .locate_blobs(column, descriptions, row_addrs)
             .await
     }
 
