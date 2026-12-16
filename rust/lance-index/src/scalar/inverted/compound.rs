@@ -34,7 +34,8 @@ use super::{
     search_memory::reserve_bytes,
     wand::{
         FLAT_SEARCH_PERCENT_THRESHOLD, LegacyWandDocuments, ModernWandDocuments, PostingIterator,
-        SingleTermCursor, WandCursor, WandDocuments, score_sum_upper_bound_factor,
+        SingleTermCursor, WandCursor, WandDocuments, score_sum_upper_bound,
+        score_sum_upper_bound_factor,
     },
 };
 use crate::{metrics::MetricsCollector, prefilter::PreFilter};
@@ -238,6 +239,49 @@ pub fn exclusive_scaled_score_floor(scaled_score_floor: f32, factor: f32) -> Opt
         }
     }
     Some(f32::from_bits(lower_bits))
+}
+
+/// Find the smallest non-negative `f32` child floor `child_floor` such that
+/// every child score strictly below `child_floor` is guaranteed to sum with
+/// `other_upper_f64` (across `num_terms` non-negative terms) strictly below
+/// `total_floor`.
+///
+/// Uses `score_sum_upper_bound_factor(num_terms)` so any `f32` summation order
+/// of the `num_terms` non-negative values remains conservatively bounded.
+pub(super) fn residual_competitive_score_floor(
+    total_floor: f32,
+    other_upper_f64: f64,
+    num_terms: usize,
+) -> Option<f32> {
+    if !total_floor.is_finite()
+        || total_floor <= 0.0
+        || !other_upper_f64.is_finite()
+        || other_upper_f64 < 0.0
+        || num_terms < 2
+    {
+        return None;
+    }
+    let factor = score_sum_upper_bound_factor(num_terms);
+    let strictly_below =
+        |score: f32| score_sum_upper_bound(score, other_upper_f64, factor) < total_floor;
+    if !strictly_below(0.0) {
+        return None;
+    }
+    // Binary search over non-negative finite `f32` bit patterns for the
+    // greatest `limit` whose conservative sum with `other_upper_f64` stays
+    // strictly below `total_floor`. Every score `< next_up(limit)` is `<= limit`
+    // and therefore cannot compete for `total_floor`.
+    let mut lower_bits = 0_u32;
+    let mut upper_bits = total_floor.to_bits();
+    while lower_bits < upper_bits {
+        let midpoint = lower_bits + (upper_bits - lower_bits).div_ceil(2);
+        if strictly_below(f32::from_bits(midpoint)) {
+            lower_bits = midpoint;
+        } else {
+            upper_bits = midpoint - 1;
+        }
+    }
+    Some(next_up(f32::from_bits(lower_bits)))
 }
 
 pub(super) fn checked_score(score: f32, context: &str) -> Result<f32> {
@@ -704,7 +748,11 @@ impl CompoundScorerPlan {
                             "compound FTS scorer references missing leaf index {index}"
                         ))
                     })?;
-                Ok(Box::new(ScaleScorer::try_new(leaf, *boost)?))
+                if boost.to_bits() == 1.0_f32.to_bits() {
+                    Ok(leaf)
+                } else {
+                    Ok(Box::new(ScaleScorer::try_new(leaf, *boost)?))
+                }
             }
             Self::Boost {
                 positive,
@@ -2745,6 +2793,20 @@ impl ComposableScorer for DisjunctionScorer<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ConjunctionShallowWindow {
+    start: u64,
+    up_to: u64,
+    bounds: ScoreBounds,
+    /// Block upper bound of the cheapest lead child in `[start, up_to]`.
+    lead_upper: f32,
+    /// Conservative sum of non-lead children's block upper bounds in `[start, up_to]`,
+    /// used to prune the cheapest lead child before aligning more frequent clauses.
+    rest_upper: f64,
+    cached_lead_floor_at: f32,
+    lead_block_floor: Option<f32>,
+}
+
 /// Intersection scorer that requires and scores every Boolean MUST child.
 pub(super) struct RequiredConjunctionScorer<'a> {
     children: Vec<BoxScorer<'a>>,
@@ -2755,35 +2817,16 @@ pub(super) struct RequiredConjunctionScorer<'a> {
     /// Child indices sorted by two-phase confirmation cost. Children without a
     /// cost hint remain in query order after costed confirmations.
     confirmation_order: Option<Vec<usize>>,
+    /// Precomputed guarded sibling upper-bound sums for each child, present when
+    /// every child exposes a finite non-negative global upper bound and residual
+    /// floor propagation across >= 2 children is sound.
+    sibling_global_uppers: Option<Vec<f64>>,
+    last_min_competitive_score: f32,
+    shallow_window: Option<ConjunctionShallowWindow>,
+    reported_shallow: Option<ConjunctionShallowWindow>,
     current: Option<u64>,
     confirmed_doc: Option<u64>,
     confirmed: bool,
-}
-
-fn align_conjunction_children(
-    children: &mut [BoxScorer<'_>],
-    mut target: u64,
-    child_index: impl Fn(usize) -> usize,
-) -> Result<Option<u64>> {
-    loop {
-        for position in 0..children.len() {
-            let child = &mut children[child_index(position)];
-            if child.doc().is_none_or(|doc| doc < target) {
-                let Some(doc) = child.advance(target)? else {
-                    return Ok(None);
-                };
-                target = target.max(doc);
-            }
-        }
-        let min_doc = children.iter().filter_map(|child| child.doc()).min();
-        let max_doc = children.iter().filter_map(|child| child.doc()).max();
-        if min_doc == max_doc {
-            return Ok(min_doc);
-        }
-        target = max_doc.ok_or_else(|| {
-            Error::internal("FTS conjunction lost a child while aligning scorers")
-        })?;
-    }
 }
 
 fn compare_confirmation_cost(
@@ -2848,27 +2891,267 @@ impl<'a> RequiredConjunctionScorer<'a> {
             });
             Some(order)
         };
+        let sibling_global_uppers =
+            if children.len() >= 2 && children.iter().all(|child| child.scores_non_negative()) {
+                children
+                    .iter()
+                    .map(|child| {
+                        child
+                            .global_score_upper_bound()
+                            .filter(|upper| upper.is_finite() && *upper >= 0.0)
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|uppers| {
+                        let num_children = uppers.len();
+                        // Guard against f64 rounding drift when summing multiple sibling bounds.
+                        let sum_guard = if num_children == 2 {
+                            1.0
+                        } else {
+                            1.0 + (num_children as f64) * f64::EPSILON
+                        };
+                        let mut prefix = vec![0.0_f64; num_children];
+                        for i in 1..num_children {
+                            prefix[i] = prefix[i - 1] + f64::from(uppers[i - 1]);
+                        }
+                        let mut sibling_uppers = vec![0.0_f64; num_children];
+                        let mut suffix = 0.0_f64;
+                        for i in (0..num_children).rev() {
+                            sibling_uppers[i] = (prefix[i] + suffix) * sum_guard;
+                            suffix += f64::from(uppers[i]);
+                        }
+                        sibling_uppers
+                    })
+            } else {
+                None
+            };
         Ok(Self {
             children,
             approximation_order,
             confirmation_order,
+            sibling_global_uppers,
+            last_min_competitive_score: f32::NEG_INFINITY,
+            shallow_window: None,
+            reported_shallow: None,
             current: None,
             confirmed_doc: None,
             confirmed: false,
         })
     }
 
-    fn align(&mut self, target: u64) -> Result<Option<u64>> {
-        self.current = if let Some(order) = &self.approximation_order {
-            align_conjunction_children(&mut self.children, target, |position| order[position])?
-        } else {
-            align_conjunction_children(&mut self.children, target, |position| position)?
-        };
-        if self.current.is_some() {
-            self.confirmed_doc = None;
-            self.confirmed = false;
+    #[inline]
+    fn approx_child_index(&self, position: usize) -> usize {
+        match &self.approximation_order {
+            Some(order) => order[position],
+            None => position,
         }
-        Ok(self.current)
+    }
+
+    fn exhaust(&mut self) -> Option<u64> {
+        self.current = None;
+        self.confirmed_doc = None;
+        self.confirmed = false;
+        self.shallow_window = None;
+        self.reported_shallow = None;
+        None
+    }
+
+    fn probe_shallow_window(
+        &mut self,
+        target: u64,
+        min_score: f32,
+    ) -> Result<Option<ConjunctionShallowWindow>> {
+        let mut up_to = u64::MAX;
+        for child in &mut self.children {
+            let Some(doc) = child.doc() else {
+                return Ok(None);
+            };
+            debug_assert!(doc <= target);
+            let child_up_to = child.advance_shallow(target)?;
+            if child_up_to < target {
+                return Ok(None);
+            }
+            up_to = up_to.min(child_up_to);
+        }
+        let lead_idx = self.approx_child_index(0);
+        let num_children = self.children.len();
+        let mut bounds = ScoreBounds::ZERO;
+        let mut lead_upper = 0.0_f32;
+        let mut rest_upper = 0.0_f64;
+        for (index, child) in self.children.iter_mut().enumerate() {
+            let child_bounds = child.score_bounds(up_to)?;
+            if !child_bounds.upper.is_finite() {
+                return Ok(None);
+            }
+            let clamped_upper = child_bounds.upper.max(0.0);
+            if index == lead_idx {
+                lead_upper = clamped_upper;
+            } else {
+                rest_upper += f64::from(clamped_upper);
+            }
+            bounds = bounds.add(child_bounds);
+        }
+        if num_children > 2 {
+            rest_upper *= 1.0 + (num_children as f64) * f64::EPSILON;
+        }
+        // Only pay per-doc frequency decoding for lead/doc-local pruning when
+        // the required residual reaches at least half of the lead's block max;
+        // loose floors (e.g. from ReqOpt residual subtraction) reject too few
+        // postings to amortize eager frequency decoding.
+        let lead_block_floor =
+            residual_competitive_score_floor(min_score, rest_upper, num_children)
+                .filter(|&floor| floor >= lead_upper * 0.5);
+        Ok(bounds
+            .upper
+            .is_finite()
+            .then_some(ConjunctionShallowWindow {
+                start: target,
+                up_to,
+                bounds,
+                lead_upper,
+                rest_upper,
+                cached_lead_floor_at: min_score,
+                lead_block_floor,
+            }))
+    }
+
+    fn align(&mut self, mut target: u64) -> Result<Option<u64>> {
+        self.reported_shallow = None;
+        let min_score = self.last_min_competitive_score;
+        let can_prune = min_score.is_finite()
+            && min_score > 0.0
+            && self.children.len() >= 2
+            && self.scores_non_negative();
+
+        loop {
+            if can_prune
+                && let Some(window) = self.shallow_window
+                && target >= window.start
+                && target <= window.up_to
+                && window.bounds.upper < min_score
+            {
+                self.shallow_window = None;
+                if window.up_to == u64::MAX {
+                    return Ok(self.exhaust());
+                }
+                target = window.up_to + 1;
+            }
+
+            let lead_idx = self.approx_child_index(0);
+            let lead_doc = if self.children[lead_idx].doc().is_none_or(|doc| doc < target) {
+                match self.children[lead_idx].advance(target)? {
+                    Some(doc) => doc,
+                    None => return Ok(self.exhaust()),
+                }
+            } else {
+                self.children[lead_idx]
+                    .doc()
+                    .expect("checked lead child doc is present")
+            };
+            target = target.max(lead_doc);
+
+            let mut tight_window = false;
+            if can_prune {
+                let mut all_positioned = true;
+                let mut max_doc = target;
+                for child in &self.children {
+                    match child.doc() {
+                        Some(doc) => max_doc = max_doc.max(doc),
+                        None => {
+                            all_positioned = false;
+                            break;
+                        }
+                    }
+                }
+                if all_positioned {
+                    target = max_doc;
+                    let window = match self.shallow_window {
+                        Some(mut window) if target >= window.start && target <= window.up_to => {
+                            if min_score != window.cached_lead_floor_at {
+                                window.lead_block_floor = residual_competitive_score_floor(
+                                    min_score,
+                                    window.rest_upper,
+                                    self.children.len(),
+                                )
+                                .filter(|&floor| floor >= window.lead_upper * 0.5);
+                                window.cached_lead_floor_at = min_score;
+                                self.shallow_window = Some(window);
+                            }
+                            Some(window)
+                        }
+                        _ => {
+                            let probed = self.probe_shallow_window(target, min_score)?;
+                            self.shallow_window = probed;
+                            probed
+                        }
+                    };
+                    if let Some(window) = window {
+                        if window.bounds.upper < min_score {
+                            self.shallow_window = None;
+                            if window.up_to == u64::MAX {
+                                return Ok(self.exhaust());
+                            }
+                            target = window.up_to + 1;
+                            continue;
+                        }
+                        if target > lead_doc {
+                            continue;
+                        }
+                        if let Some(lead_floor) = window.lead_block_floor {
+                            tight_window = true;
+                            if self.children[lead_idx]
+                                .current_score_upper_bound()?
+                                .is_some_and(|upper| upper.is_finite() && upper < lead_floor)
+                            {
+                                if target == u64::MAX {
+                                    return Ok(self.exhaust());
+                                }
+                                target += 1;
+                                continue;
+                            }
+                        }
+                    } else if target > lead_doc {
+                        continue;
+                    }
+                }
+            }
+
+            let mut aligned = true;
+            for position in 1..self.children.len() {
+                let idx = self.approx_child_index(position);
+                let child = &mut self.children[idx];
+                let doc = if child.doc().is_none_or(|doc| doc < target) {
+                    match child.advance(target)? {
+                        Some(doc) => doc,
+                        None => return Ok(self.exhaust()),
+                    }
+                } else {
+                    child.doc().expect("checked child doc is present")
+                };
+                if doc > target {
+                    target = doc;
+                    aligned = false;
+                    break;
+                }
+            }
+
+            if aligned {
+                self.current = Some(target);
+                self.confirmed_doc = None;
+                self.confirmed = false;
+                if tight_window
+                    && self
+                        .current_score_upper_bound()?
+                        .is_some_and(|upper| upper < min_score)
+                {
+                    if target == u64::MAX {
+                        return Ok(self.exhaust());
+                    }
+                    target += 1;
+                    continue;
+                }
+                return Ok(Some(target));
+            }
+        }
     }
 
     fn ensure_confirmed(&mut self) -> Result<bool> {
@@ -2935,6 +3218,17 @@ impl ComposableScorer for RequiredConjunctionScorer<'_> {
     }
 
     fn advance_shallow(&mut self, target: u64) -> Result<u64> {
+        if let Some(window) = self.shallow_window
+            && target >= window.start
+            && target <= window.up_to
+        {
+            self.reported_shallow = Some(ConjunctionShallowWindow {
+                start: target,
+                ..window
+            });
+            return Ok(window.up_to);
+        }
+        self.reported_shallow = None;
         let mut up_to = u64::MAX;
         for child in &mut self.children {
             let child_target = child.doc().map_or(target, |doc| target.max(doc));
@@ -2944,6 +3238,15 @@ impl ComposableScorer for RequiredConjunctionScorer<'_> {
     }
 
     fn score_bounds(&mut self, up_to: u64) -> Result<ScoreBounds> {
+        if let Some(reported) = self.reported_shallow {
+            if up_to < reported.start || up_to > reported.up_to {
+                return Err(Error::internal(format!(
+                    "FTS conjunction score bound up_to={up_to} is outside shallow range [{}, {}]",
+                    reported.start, reported.up_to
+                )));
+            }
+            return Ok(reported.bounds);
+        }
         let mut bounds = ScoreBounds::ZERO;
         for child in &mut self.children {
             bounds = bounds.add(child.score_bounds(up_to)?);
@@ -2963,10 +3266,24 @@ impl ComposableScorer for RequiredConjunctionScorer<'_> {
                 "minimum competitive FTS score cannot be NaN",
             ));
         }
-        // Propagating the full conjunction floor to one child is unsafe because
-        // individually sub-threshold MUST scores may sum to a competitive hit.
         if self.children.len() == 1 {
             self.children[0].set_min_competitive_score(min_score)?;
+            return Ok(());
+        }
+        if min_score <= self.last_min_competitive_score {
+            return Ok(());
+        }
+        self.last_min_competitive_score = min_score;
+        let Some(sibling_uppers) = &self.sibling_global_uppers else {
+            return Ok(());
+        };
+        let num_children = sibling_uppers.len();
+        for (child, &other_upper) in self.children.iter_mut().zip(sibling_uppers) {
+            if let Some(child_floor) =
+                residual_competitive_score_floor(min_score, other_upper, num_children)
+            {
+                child.set_min_competitive_score(child_floor)?;
+            }
         }
         Ok(())
     }
@@ -3159,6 +3476,7 @@ impl ComposableScorer for BoostScorer<'_> {
 /// cannot reach the floor on its own.
 #[derive(Clone, Copy)]
 struct ReqOptBounds {
+    start: u64,
     up_to: u64,
     required: ScoreBounds,
     combined: ScoreBounds,
@@ -3167,6 +3485,7 @@ struct ReqOptBounds {
 struct ReqOptScorer<'a> {
     required: BoxScorer<'a>,
     optional: BoxScorer<'a>,
+    optional_global_upper: Option<f32>,
     current: Option<u64>,
     exhausted: bool,
     optional_initialized: bool,
@@ -3176,6 +3495,7 @@ struct ReqOptScorer<'a> {
     confirmed_doc: Option<u64>,
     confirmed: bool,
     min_competitive_score: f32,
+    shallow_target: Option<u64>,
     shallow_bounds: Option<ReqOptBounds>,
 }
 
@@ -3183,9 +3503,13 @@ impl<'a> ReqOptScorer<'a> {
     fn new(required: BoxScorer<'a>, optional: BoxScorer<'a>) -> Self {
         debug_assert!(required.scores_non_negative());
         debug_assert!(optional.scores_non_negative());
+        let optional_global_upper = optional
+            .global_score_upper_bound()
+            .filter(|upper| upper.is_finite() && *upper >= 0.0);
         Self {
             required,
             optional,
+            optional_global_upper,
             current: None,
             exhausted: false,
             optional_initialized: false,
@@ -3195,6 +3519,7 @@ impl<'a> ReqOptScorer<'a> {
             confirmed_doc: None,
             confirmed: false,
             min_competitive_score: f32::NEG_INFINITY,
+            shallow_target: None,
             shallow_bounds: None,
         }
     }
@@ -3251,11 +3576,13 @@ impl<'a> ReqOptScorer<'a> {
 
     fn bounds(&mut self, up_to: u64) -> Result<ReqOptBounds> {
         if let Some(bounds) = self.shallow_bounds
-            && bounds.up_to == up_to
+            && up_to >= self.shallow_target.unwrap_or(bounds.start)
+            && up_to <= bounds.up_to
         {
             return Ok(bounds);
         }
 
+        let start = self.shallow_target.unwrap_or(0);
         let required = self.required.score_bounds(up_to)?;
         let optional = if self.optional.doc().is_some_and(|doc| doc <= up_to) {
             let bounds = self.optional.score_bounds(up_to)?;
@@ -3269,6 +3596,7 @@ impl<'a> ReqOptScorer<'a> {
         };
         let combined = required.add(optional);
         let bounds = ReqOptBounds {
+            start,
             up_to,
             required,
             combined,
@@ -3283,7 +3611,9 @@ impl<'a> ReqOptScorer<'a> {
         }
 
         'search: loop {
-            let bounds = self.shallow_bounds.filter(|bounds| target <= bounds.up_to);
+            let bounds = self
+                .shallow_bounds
+                .filter(|bounds| target >= bounds.start && target <= bounds.up_to);
 
             if self.min_competitive_score.is_finite()
                 && self.min_competitive_score > 0.0
@@ -3418,11 +3748,14 @@ impl ComposableScorer for ReqOptScorer<'_> {
     fn advance_shallow(&mut self, target: u64) -> Result<u64> {
         let target = self.current.map_or(target, |current| target.max(current));
         if let Some(bounds) = self.shallow_bounds
+            && target >= bounds.start
             && target <= bounds.up_to
         {
+            self.shallow_target = Some(target);
             return Ok(bounds.up_to);
         }
         self.shallow_bounds = None;
+        self.shallow_target = Some(target);
         let mut up_to = self.required.advance_shallow(target)?;
         match self.ensure_optional_at_or_after(target)? {
             Some(optional_doc) if optional_doc <= target => {
@@ -3463,6 +3796,12 @@ impl ComposableScorer for ReqOptScorer<'_> {
         }
         if min_score > self.min_competitive_score {
             self.min_competitive_score = min_score;
+            if let Some(opt_upper) = self.optional_global_upper
+                && let Some(req_floor) =
+                    residual_competitive_score_floor(min_score, f64::from(opt_upper), 2)
+            {
+                self.required.set_min_competitive_score(req_floor)?;
+            }
         }
         Ok(())
     }
@@ -3544,7 +3883,7 @@ impl<'a> BooleanScorer<'a> {
     pub(super) fn try_new(
         should: Vec<BoxScorer<'a>>,
         must: Vec<BoxScorer<'a>>,
-        must_not: Vec<BoxScorer<'a>>,
+        mut must_not: Vec<BoxScorer<'a>>,
     ) -> Result<Self> {
         let (driver, optional) = if must.is_empty() {
             if should.is_empty() {
@@ -3585,13 +3924,13 @@ impl<'a> BooleanScorer<'a> {
             };
             (driver, optional)
         };
-        let prohibited = if must_not.is_empty() {
-            None
-        } else {
-            Some(
+        let prohibited = match must_not.len() {
+            0 => None,
+            1 => must_not.pop(),
+            _ => Some(
                 Box::new(DisjunctionScorer::try_new(must_not, DisjunctionScore::Max)?)
                     as BoxScorer<'a>,
-            )
+            ),
         };
         let scores_non_negative = driver.scores_non_negative()
             && optional
@@ -7682,5 +8021,357 @@ mod tests {
                 rows(&[(0, large_score), (1, large_score), (2, large_score)])
             );
         }
+    }
+
+    #[test]
+    fn residual_competitive_score_floor_preserves_ties_and_rounding_bounds() {
+        assert_eq!(residual_competitive_score_floor(0.0, 1.0, 2), None);
+        assert_eq!(residual_competitive_score_floor(-1.0, 0.0, 2), None);
+        assert_eq!(residual_competitive_score_floor(f32::NAN, 0.0, 2), None);
+        assert_eq!(
+            residual_competitive_score_floor(f32::INFINITY, 0.0, 2),
+            None
+        );
+        assert_eq!(residual_competitive_score_floor(5.0, -0.1, 2), None);
+        assert_eq!(residual_competitive_score_floor(5.0, f64::NAN, 2), None);
+        assert_eq!(
+            residual_competitive_score_floor(5.0, f64::INFINITY, 2),
+            None
+        );
+        assert_eq!(residual_competitive_score_floor(5.0, 1.0, 1), None);
+
+        // Zero sibling upper leaves the total floor unchanged, including subnormals.
+        assert_eq!(residual_competitive_score_floor(5.0, 0.0, 2), Some(5.0));
+        let min_subnormal = f32::from_bits(1);
+        assert_eq!(
+            residual_competitive_score_floor(min_subnormal, 0.0, 2),
+            Some(min_subnormal)
+        );
+
+        // Exact tie with a zero child score must not be pruned.
+        assert_eq!(residual_competitive_score_floor(5.0, 5.0, 2), None);
+        assert_eq!(residual_competitive_score_floor(5.0, 5.5, 2), None);
+
+        // Two-term exact boundary: strictly below floor cannot tie, floor itself can.
+        for (total, other) in [
+            (5.0_f32, 2.0_f32),
+            (1.0, 0.3),
+            (16_777_216.0, 1.0),
+            (next_up(1.0), 2.0_f32.powi(-24)),
+            (10.0, next_down(10.0)),
+        ] {
+            let floor = residual_competitive_score_floor(total, f64::from(other), 2)
+                .expect("strictly smaller sibling upper should yield a positive residual floor");
+            assert!(floor > 0.0 && floor <= total);
+            let below = next_down(floor);
+            assert!(
+                below + other < total,
+                "score below residual floor must stay strictly below total: \
+                 below={below} other={other} total={total}"
+            );
+            let exact_at_floor = f64::from(floor) + f64::from(other);
+            let rounded_at_floor = exact_at_floor as f32;
+            let upper_at_floor = if f64::from(rounded_at_floor) < exact_at_floor {
+                next_up(rounded_at_floor)
+            } else {
+                rounded_at_floor
+            };
+            assert!(
+                upper_at_floor >= total,
+                "residual floor should be minimal for the outward sum bound: \
+                 floor={floor} other={other} upper={upper_at_floor} total={total}"
+            );
+        }
+
+        // Multi-term f32 summation order soundness: widened bound refuses to prune
+        // when the gap is smaller than the k-term rounding margin, and when positive
+        // any score strictly below the residual floor stays below `total` in every order.
+        let others = [16_777_216.0_f32, 1.0, 1.0, 1.0];
+        let other_sum =
+            others.iter().map(|&u| f64::from(u)).sum::<f64>() * (1.0 + 5.0 * f64::EPSILON);
+        assert_eq!(
+            residual_competitive_score_floor(16_777_224.0_f32, other_sum, 5),
+            None
+        );
+        let total = 16_777_248.0_f32;
+        let floor = residual_competitive_score_floor(total, other_sum, 5).unwrap();
+        let below = next_down(floor);
+        let sum_left_to_right = others.iter().fold(below, |acc, &u| acc + u);
+        let sum_small_first = others.iter().rev().fold(below, |acc, &u| acc + u);
+        assert!(sum_left_to_right < total);
+        assert!(sum_small_first < total);
+    }
+
+    #[test]
+    fn required_conjunction_skips_blocks_and_prunes_lead_without_losing_ties() {
+        // 256 docs in blocks of 8:
+        // - docs 0..240: dead blocks (lead=1.0, dense=2.0 -> block upper 3.0 < floor 10.0)
+        // - docs 240..247: live block (dense block max = 6.0), lead mostly 1.0 (< lead_floor 4.0)
+        //   except doc 244 (lead=4.0, dense=6.0 -> exact tie 10.0!) and doc 246 (lead=6.0, dense=6.0 -> 12.0)
+        let mut lead_rows = Vec::new();
+        let mut dense_rows = Vec::new();
+        for doc in 0..256_u64 {
+            let dense_score = if (240..248).contains(&doc) { 6.0 } else { 2.0 };
+            dense_rows.push((doc, dense_score));
+            if doc % 2 == 0 {
+                let lead_score = match doc {
+                    244 => 4.0,
+                    246 => 6.0,
+                    _ => 1.0,
+                };
+                lead_rows.push((doc, lead_score));
+            }
+        }
+        let (dense, dense_work) = instrumented(Box::new(
+            MaterializedScorer::try_new(rows(&dense_rows))
+                .unwrap()
+                .with_block_size(8),
+        ));
+        let (lead, lead_work) = instrumented(Box::new(
+            MaterializedScorer::try_new(rows(&lead_rows))
+                .unwrap()
+                .with_block_size(8),
+        ));
+        let mut scorer = RequiredConjunctionScorer::try_new(vec![dense, lead]).unwrap();
+        let competitive_score = Arc::new(CompetitiveScore::default());
+        competitive_score.raise(10.0);
+
+        let results = TopKCollector::with_competitive_score(5, competitive_score)
+            .collect(&mut scorer)
+            .unwrap();
+        assert_eq!(results, rows(&[(246, 12.0), (244, 10.0)]));
+
+        let dense_advances = dense_work.advances.load(AtomicOrdering::Relaxed);
+        let lead_advances = lead_work.advances.load(AtomicOrdering::Relaxed);
+        // Dense child must skip both the dead blocks and the lead-pruned docs in [240..248].
+        assert!(
+            dense_advances <= 6,
+            "expected dense child to skip dead blocks and lead-pruned docs, got {dense_advances} advances"
+        );
+        assert!(
+            lead_advances <= 40,
+            "expected lead child to skip dead blocks via residual/block bounds, got {lead_advances} advances"
+        );
+    }
+
+    #[test]
+    fn reqopt_pushes_residual_floor_to_required_and_preserves_ties() {
+        // Required has 256 docs in blocks of 8; optional global max is 2.0.
+        // With floor = 10.0, residual required floor is 8.0, so blocks 0..240
+        // (max 3.0) are skipped directly inside `required`, while exact ties at
+        // doc 242 (req=8.0 + opt=2.0 == 10.0) and doc 245 (req=10.0 == 10.0) survive.
+        let required_rows = (0..256_u64)
+            .map(|doc| {
+                let score = match doc {
+                    242 => 8.0,
+                    245 => 10.0,
+                    250 => 12.0,
+                    _ => 3.0,
+                };
+                (doc, score)
+            })
+            .collect::<Vec<_>>();
+        let optional_rows = vec![(10, 2.0), (242, 2.0)];
+
+        let (required, required_work) = instrumented(Box::new(
+            MaterializedScorer::try_new(rows(&required_rows))
+                .unwrap()
+                .with_block_size(8),
+        ));
+        let (optional, _) = instrumented(materialized(&optional_rows));
+        let mut scorer = ReqOptScorer::new(required, optional);
+        let competitive_score = Arc::new(CompetitiveScore::default());
+        competitive_score.raise(10.0);
+
+        let results = TopKCollector::with_competitive_score(5, competitive_score)
+            .collect(&mut scorer)
+            .unwrap();
+        assert_eq!(results, rows(&[(250, 12.0), (242, 10.0), (245, 10.0)]));
+
+        let required_advances = required_work.advances.load(AtomicOrdering::Relaxed);
+        assert!(
+            required_advances <= 20,
+            "residual floor pushdown should skip dead required blocks, got {required_advances} advances"
+        );
+    }
+
+    #[test]
+    fn two_clause_should_maxscore_skips_non_essential_clause_and_keeps_ties() {
+        // Dense low-scoring clause spans 1024 docs; sparse high-scoring clause
+        // hits once per 128-doc block so eager DisjunctionScorer cannot skip
+        // blocks via TopKCollector, while 2-clause ShouldMaxScoreScorer turns
+        // the dense clause non-essential after the top-2 heap fills.
+        let dense = (0..1024_u64).map(|doc| (doc, 0.5)).collect::<Vec<_>>();
+        let mut sparse = vec![(0, 5.0), (1, 5.0)];
+        for block in 1..8_u64 {
+            let doc = block * 128 + 64;
+            let score = match block {
+                3 => 4.5, // + 0.5 from dense == exact tie 5.0 under floor 5.0
+                6 => 6.0,
+                _ => 4.0,
+            };
+            sparse.push((doc, score));
+        }
+
+        let two_clauses = vec![materialized(&dense), materialized(&sparse)];
+        assert!(
+            ShouldMaxScoreScorer::global_bounds(&two_clauses).is_some(),
+            "2-clause non-negative SHOULD must qualify for ShouldMaxScoreScorer"
+        );
+
+        let (dense_eager, dense_eager_work) = instrumented(materialized(&dense));
+        let (sparse_eager, _) = instrumented(materialized(&sparse));
+        let mut eager =
+            DisjunctionScorer::try_new(vec![dense_eager, sparse_eager], DisjunctionScore::Sum)
+                .unwrap();
+        let expected = TopKCollector::new(2).collect(&mut eager).unwrap();
+
+        let (dense_opt, dense_opt_work) = instrumented(materialized(&dense));
+        let (sparse_opt, _) = instrumented(materialized(&sparse));
+        let mut optimized =
+            BooleanScorer::try_new(vec![dense_opt, sparse_opt], Vec::new(), Vec::new()).unwrap();
+        let actual = TopKCollector::new(2).collect(&mut optimized).unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(actual, rows(&[(832, 6.5), (0, 5.5)]));
+
+        // Exact floor tie preservation: doc 448 scores 4.5 + 0.5 == 5.0.
+        let (dense_tie, _) = instrumented(materialized(&dense));
+        let (sparse_tie, _) = instrumented(materialized(&sparse));
+        let mut tie_scorer =
+            BooleanScorer::try_new(vec![dense_tie, sparse_tie], Vec::new(), Vec::new()).unwrap();
+        let competitive_score = Arc::new(CompetitiveScore::default());
+        competitive_score.raise(5.0);
+        let tie_results = TopKCollector::with_competitive_score(4, competitive_score)
+            .collect(&mut tie_scorer)
+            .unwrap();
+        assert_eq!(
+            tie_results,
+            rows(&[(832, 6.5), (0, 5.5), (1, 5.5), (448, 5.0)])
+        );
+
+        let eager_advances = dense_eager_work.advances.load(AtomicOrdering::Relaxed);
+        let opt_advances = dense_opt_work.advances.load(AtomicOrdering::Relaxed);
+        assert!(
+            opt_advances * 5 < eager_advances,
+            "2-clause ShouldMaxScoreScorer should cut non-essential probes by >80%: \
+             opt={opt_advances} eager={eager_advances}"
+        );
+    }
+
+    #[test]
+    fn required_conjunction_handles_terminal_doc_and_unbounded_children_with_floor() {
+        // Terminal u64::MAX must never overflow when pruned or retained under a floor.
+        let mut pruned = RequiredConjunctionScorer::try_new(vec![
+            materialized(&[(u64::MAX, 1.0)]),
+            materialized(&[(u64::MAX, 1.0)]),
+        ])
+        .unwrap();
+        let high_floor = Arc::new(CompetitiveScore::default());
+        high_floor.raise(5.0);
+        assert!(
+            TopKCollector::with_competitive_score(1, high_floor)
+                .collect(&mut pruned)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut retained = RequiredConjunctionScorer::try_new(vec![
+            materialized(&[(u64::MAX, 3.0)]),
+            materialized(&[(u64::MAX, 2.0)]),
+        ])
+        .unwrap();
+        let tie_floor = Arc::new(CompetitiveScore::default());
+        tie_floor.raise(5.0);
+        assert_eq!(
+            TopKCollector::with_competitive_score(1, tie_floor)
+                .collect(&mut retained)
+                .unwrap(),
+            rows(&[(u64::MAX, 5.0)])
+        );
+
+        // Unbounded child disables global residual pushdown and falls back cleanly.
+        let unbounded = Box::new(UnboundedScorer {
+            inner: MaterializedScorer::try_new(rows(&[(1, 2.0), (2, 8.0)])).unwrap(),
+        });
+        let bounded = materialized(&[(1, 1.0), (2, 4.0)]);
+        let mut mixed = RequiredConjunctionScorer::try_new(vec![unbounded, bounded]).unwrap();
+        let floor = Arc::new(CompetitiveScore::default());
+        floor.raise(10.0);
+        assert_eq!(
+            TopKCollector::with_competitive_score(2, floor)
+                .collect(&mut mixed)
+                .unwrap(),
+            rows(&[(2, 12.0)])
+        );
+    }
+
+    #[test]
+    fn nested_reqopt_in_conjunction_reuses_contained_shallow_bounds() {
+        // Reproduces an outer ReqOpt clipping a nested ReqOpt's cached shallow
+        // range after the inner required scorer advanced and cleared its own
+        // shallow state.
+        let inner = Box::new(
+            BooleanScorer::try_new(
+                vec![materialized(&[(2, 1.0), (3, f32::MAX)])],
+                vec![materialized(&[(0, 1.0), (1, 1.0), (2, 1.0)])],
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+        let mut outer = BooleanScorer::try_new(
+            vec![materialized(&[(3, 1.0)])],
+            vec![materialized(&[(0, 1.0), (1, 1.0), (2, 1.0)]), inner],
+            Vec::new(),
+        )
+        .unwrap();
+
+        let results = TopKCollector::new(1).collect(&mut outer).unwrap();
+        assert_eq!(results, rows(&[(2, 3.0)]));
+    }
+
+    #[test]
+    fn required_conjunction_with_partially_initialized_children_avoids_phantom_match() {
+        let first = materialized(&[(1, 1.0)]);
+        let mut second = materialized(&[(2, 1.0)]);
+        let third = materialized(&[(2, 1.0)]);
+        assert_eq!(second.next().unwrap(), Some(2));
+
+        let mut scorer = RequiredConjunctionScorer::try_new(vec![first, second, third]).unwrap();
+        scorer.set_min_competitive_score(1.0).unwrap();
+        assert_eq!(scorer.next().unwrap(), None);
+    }
+
+    #[test]
+    fn boolean_singleton_must_and_should_preserve_negative_zero_and_match_cost_validation() {
+        let mut singleton_should = BooleanScorer::try_new(
+            vec![materialized(&[(0, -0.0), (1, 0.0)])],
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            TopKCollector::new(1)
+                .collect(&mut singleton_should)
+                .unwrap(),
+            rows(&[(0, 0.0)])
+        );
+
+        let mut singleton_must = BooleanScorer::try_new(
+            Vec::new(),
+            vec![materialized(&[(0, -0.0), (1, 0.0)])],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            TopKCollector::new(1).collect(&mut singleton_must).unwrap(),
+            rows(&[(0, 0.0)])
+        );
+
+        let (invalid_must, _, _) = two_phase(&[(0, 1.0)], vec![0], Some(-1.0));
+        let (valid_should, _, _) = two_phase(&[(0, 1.0)], vec![0], Some(1.0));
+        assert!(
+            BooleanScorer::try_new(vec![valid_should], vec![invalid_must], Vec::new()).is_err()
+        );
     }
 }
