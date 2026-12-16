@@ -239,6 +239,11 @@ fn file_context_names_file_for_shared_errors() {
     check_corruption(&error, &path, "page");
     check_corruption(&with_file_context(&path, error), &path, "page");
 
+    // Once no other request holds it, the error is unwrapped and named directly.
+    let sole = Arc::new(Error::corrupt_file_named("page", "truncated metadata read"));
+    let error = with_file_context(&path, Error::Shared { source: sole });
+    check_corruption(&error, &path, "page");
+
     let column = Arc::new(Error::from(DecodeColumnError {
         field_name: "age".into(),
         field_id: 7,

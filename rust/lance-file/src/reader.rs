@@ -67,7 +67,7 @@ pub(crate) mod structural;
 #[cfg(test)]
 mod blocking_list_tests;
 
-use error_context::{file_context, with_file_context};
+pub(crate) use error_context::{file_context, with_file_context};
 pub use read_estimate::{ReadEstimate, ReadEstimates};
 
 /// Default chunk size for reading large pages (8MiB)

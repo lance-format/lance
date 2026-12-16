@@ -33,7 +33,7 @@ impl std::error::Error for ReadFileError {
     }
 }
 
-pub(super) fn with_file_context(path: &Path, error: Error) -> Error {
+pub fn with_file_context(path: &Path, error: Error) -> Error {
     let context = |source| {
         Box::new(ReadFileError {
             path: path.clone(),
@@ -111,7 +111,7 @@ impl std::error::Error for SharedCause {
 }
 
 /// Adds the scheduler's file path to errors from the file's metadata reads.
-pub(super) fn file_context(scheduler: &FileScheduler) -> impl Fn(Error) -> Error + Copy + '_ {
+pub fn file_context(scheduler: &FileScheduler) -> impl Fn(Error) -> Error + Copy + '_ {
     move |error| with_file_context(scheduler.reader().path(), error)
 }
 
