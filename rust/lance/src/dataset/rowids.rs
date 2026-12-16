@@ -803,6 +803,8 @@ pub async fn row_addrs_to_row_ids(
 
 /// Resolve row ids to their current row addresses, in input order.
 ///
+/// Repeated row ids produce repeated results.
+///
 /// A row address is `(fragment_id << 32) | offset`. With stable row ids, ids
 /// that are unknown or deleted yield `None`. Without stable row ids, row ids
 /// are row addresses, so each id is returned unchanged.
@@ -823,11 +825,21 @@ pub async fn row_ids_to_row_addrs(dataset: &Dataset, row_ids: &[u64]) -> Result<
     if row_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(index) = get_row_id_index(dataset).await? else {
+    if !dataset.manifest.uses_stable_row_ids() {
         return Ok(row_ids.iter().copied().map(Some).collect());
+    }
+    let addresses = if let Some(addresses) =
+        resolve::try_resolve_inline_take_row_ids(dataset, row_ids, true).await?
+    {
+        addresses
+    } else {
+        // Keep the complete-index cache for requests outside the bounded probe.
+        let index = get_row_id_index(dataset).await?.ok_or_else(|| {
+            Error::internal("dataset uses stable row ids but has no row id index")
+        })?;
+        index.get_many(row_ids)?
     };
-    Ok(index
-        .get_many(row_ids)?
+    Ok(addresses
         .into_iter()
         .map(|addr| addr.map(u64::from))
         .collect())
@@ -1499,8 +1511,13 @@ mod test {
         assert_eq!(ids, addrs);
     }
 
+    #[rstest]
+    #[case::small(5)]
+    #[case::inline_limit(256)]
+    #[case::bulk(257)]
     #[tokio::test]
-    async fn test_row_ids_to_row_addrs() {
+    async fn test_row_ids_to_row_addrs(#[case] count: usize) {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
         let batch = sequence_batch(0..25);
         let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
         let write_params = WriteParams {
@@ -1508,9 +1525,10 @@ mod test {
             max_rows_per_file: 10,
             ..Default::default()
         };
-        let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
+        let mut dataset = Dataset::write(reader, dir.as_str(), Some(write_params))
             .await
             .unwrap();
+        let original = dataset.clone();
         // Rewriting row 3 gives it a new address in a new fragment but keeps its id.
         UpdateBuilder::new(Arc::new(dataset.clone()))
             .update_where("id = 3")
@@ -1525,11 +1543,28 @@ mod test {
         dataset.checkout_latest().await.unwrap();
         dataset.delete("id = 21").await.unwrap();
 
-        let addr = |frag: u64, offset: u64| Some((frag << 32) | offset);
-        let addrs = row_ids_to_row_addrs(&dataset, &[12, 3, 21, 999, 12])
-            .await
-            .unwrap();
-        assert_eq!(addrs, vec![addr(1, 2), addr(3, 0), None, None, addr(1, 2)]);
+        let addr = |frag, offset| Some(u64::from(RowAddress::new_from_parts(frag, offset)));
+        let ids: Vec<_> = [12, 3, 21, 999, 12]
+            .into_iter()
+            .cycle()
+            .take(count)
+            .collect();
+        let expected: Vec<_> = [addr(1, 2), addr(3, 0), None, None, addr(1, 2)]
+            .into_iter()
+            .cycle()
+            .take(count)
+            .collect();
+        let addrs = row_ids_to_row_addrs(&dataset, &ids).await.unwrap();
+        assert_eq!(addrs, expected);
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(
+            row_ids_to_row_addrs(&reopened, &ids).await.unwrap(),
+            expected
+        );
+        assert_eq!(
+            row_ids_to_row_addrs(&original, &ids[..5]).await.unwrap(),
+            [addr(1, 2), addr(0, 3), addr(2, 1), None, addr(1, 2)]
+        );
         assert!(
             row_ids_to_row_addrs(&dataset, &[])
                 .await
@@ -1537,8 +1572,10 @@ mod test {
                 .is_empty()
         );
         assert_eq!(
-            row_addrs_to_row_ids(&dataset, addrs).await.unwrap(),
-            vec![Some(12), Some(3), None, None, Some(12)]
+            row_addrs_to_row_ids(&dataset, addrs[..5].to_vec())
+                .await
+                .unwrap(),
+            [Some(12), Some(3), None, None, Some(12)]
         );
 
         // Without stable row ids, ids are the addresses: input passes through

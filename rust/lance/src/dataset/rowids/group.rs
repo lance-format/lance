@@ -1061,7 +1061,7 @@ mod tests {
     use super::*;
     use crate::dataset::rowids::{
         INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, RowLineage, SPILL_ROW_LINEAGE_CONFIG_KEY,
-        get_row_id_index, place_row_lineage, resolve_row_ids,
+        get_row_id_index, place_row_lineage, resolve_row_ids, row_ids_to_row_addrs,
     };
     use crate::dataset::write::CommitBuilder;
     use crate::dataset::{UpdateBuilder, WriteParams};
@@ -1267,11 +1267,51 @@ mod tests {
 
     #[tokio::test]
     async fn disjoint_spilled_fragments_do_not_build_merged_group() {
-        let ds = with_fresh_session(overlapping_spilled_dataset(80, 32, false).await, 32 << 20);
-        let oracle = get_row_id_index(&ds).await.unwrap().unwrap();
-        let query = vec![0, 500, 2559, 9999];
+        let dataset = overlapping_spilled_dataset(80, 32, false).await;
+        let ds = with_fresh_session(dataset.clone(), 32 << 20);
+        assert!(
+            ds.manifest
+                .fragments
+                .iter()
+                .all(|fragment| { matches!(fragment.row_id_meta, Some(RowIdMeta::Column)) })
+        );
+        let query = [2559, 0, 500, 9999, 500];
+        let address = |fragment: usize, offset| {
+            Some(RowAddress::new_from_parts(
+                ds.manifest.fragments[fragment].id as u32,
+                offset,
+            ))
+        };
+        let expected = [
+            address(79, 31),
+            address(0, 0),
+            address(15, 20),
+            None,
+            address(15, 20),
+        ];
+        let expected_raw = expected.map(|address| address.map(u64::from));
+
+        let store = &ds.table_state.object_store;
+        let before = store.io_stats_snapshot();
+        assert_eq!(
+            row_ids_to_row_addrs(&ds, &query).await.unwrap(),
+            expected_raw
+        );
+        let after_cold = store.io_stats_snapshot();
+        assert!(
+            after_cold.read_iops > before.read_iops,
+            "cold lookup must read row-id carriers"
+        );
+        assert_eq!(
+            row_ids_to_row_addrs(&ds, &query).await.unwrap(),
+            expected_raw
+        );
+        assert_eq!(store.io_stats_snapshot().read_iops, after_cold.read_iops);
+
+        // Exercise group admission with independent, cold caches.
+        let ds = with_fresh_session(dataset, 32 << 20);
         let actual = resolve_row_ids(&ds, &query, true).await.unwrap().unwrap();
-        assert_eq!(actual, oracle.get_many(&query).unwrap());
+        assert_eq!(actual, expected);
         let groups = ds
             .session()
             .row_id_fragment_registry
