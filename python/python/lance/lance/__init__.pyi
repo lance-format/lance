@@ -699,8 +699,20 @@ class _Dataset:
         columns: Optional[List[str]] = None,
         batch_readahead: int = 10,
     ) -> pa.RecordBatchReader: ...
-    def alter_columns(self, alterations: List[AlterColumn]): ...
-    def merge(self, reader: pa.RecordBatchReader, left_on: str, right_on: str): ...
+    def alter_columns(
+        self,
+        alterations: List[AlterColumn],
+        *,
+        commit_message: Optional[str] = None,
+    ): ...
+    def merge(
+        self,
+        reader: pa.RecordBatchReader,
+        left_on: str,
+        right_on: str,
+        *,
+        commit_message: Optional[str] = None,
+    ): ...
     def delete(
         self,
         predicate: str | bytes,
@@ -900,17 +912,27 @@ class _Dataset:
     def migrate_manifest_paths_v2(self): ...
     def migrate_to_stable_row_ids(self) -> None: ...
     def migrate_to_non_reusable_field_ids(self) -> None: ...
-    def drop_columns(self, columns: List[str]): ...
+    def drop_columns(
+        self, columns: List[str], *, commit_message: Optional[str] = None
+    ): ...
     def add_columns_from_reader(
-        self, reader: pa.RecordBatchReader, batch_size: Optional[int] = None
+        self,
+        reader: pa.RecordBatchReader,
+        batch_size: Optional[int] = None,
+        *,
+        commit_message: Optional[str] = None,
     ): ...
     def add_columns(
         self,
         transforms: Dict[str, str] | BatchUDF | ReaderLike,
         read_columns: Optional[List[str]] = None,
         batch_size: Optional[int] = None,
+        *,
+        commit_message: Optional[str] = None,
     ): ...
-    def add_columns_with_schema(self, schema: pa.Schema): ...
+    def add_columns_with_schema(
+        self, schema: pa.Schema, *, commit_message: Optional[str] = None
+    ): ...
     def read_transaction(self, version: int) -> Optional[Transaction]: ...
     def get_transactions(
         self, recent_transactions=10

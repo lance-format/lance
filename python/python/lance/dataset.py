@@ -2642,7 +2642,11 @@ class LanceDataset(pa.dataset.Dataset):
         """
         raise NotImplementedError("Versioning not yet supported in Rust")
 
-    def alter_columns(self, *alterations: AlterColumn):
+    def alter_columns(
+        self,
+        *alterations: AlterColumn,
+        commit_message: Optional[str] = None,
+    ):
         """Alter column name, data type, and nullability.
 
         Columns that are renamed can keep any indices that are on them. If a
@@ -2690,6 +2694,9 @@ class LanceDataset(pa.dataset.Dataset):
             - "data_type": pyarrow.DataType, optional
                 The new data type to cast the column to. If not specified, the column
                 data type is not changed.
+        commit_message : str, optional
+            Message to store on the alter transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -2711,7 +2718,7 @@ class LanceDataset(pa.dataset.Dataset):
         x: int32
         b: string
         """
-        self._ds.alter_columns(list(alterations))
+        self._ds.alter_columns(list(alterations), commit_message=commit_message)
 
     def merge(
         self,
@@ -2719,6 +2726,8 @@ class LanceDataset(pa.dataset.Dataset):
         left_on: str,
         right_on: Optional[str] = None,
         schema=None,
+        *,
+        commit_message: Optional[str] = None,
     ):
         """
         Merge another dataset into this one.
@@ -2742,6 +2751,9 @@ class LanceDataset(pa.dataset.Dataset):
         right_on: str or None
             The name of the column in data_obj to join on. If None, defaults to
             left_on.
+        commit_message : str, optional
+            Message to store on the merge transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -2773,7 +2785,7 @@ class LanceDataset(pa.dataset.Dataset):
 
         reader = _coerce_merge_reader(data_obj, schema)
 
-        self._ds.merge(reader, left_on, right_on)
+        self._ds.merge(reader, left_on, right_on, commit_message=commit_message)
 
     def add_columns(
         self,
@@ -2788,6 +2800,8 @@ class LanceDataset(pa.dataset.Dataset):
         read_columns: List[str] | None = None,
         reader_schema: Optional[pa.Schema] = None,
         batch_size: Optional[int] = None,
+        *,
+        commit_message: Optional[str] = None,
     ):
         """
         Add new columns with defined values.
@@ -2827,6 +2841,9 @@ class LanceDataset(pa.dataset.Dataset):
         batch_size: int, optional
             The number of rows to read at a time from the source dataset when applying
             the transform.  This is ignored if the dataset is a v1 dataset.
+        commit_message : str, optional
+            Message to store on the add_columns transaction. It is available in
+            the transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -2866,21 +2883,25 @@ class LanceDataset(pa.dataset.Dataset):
             transforms = pa.schema(transforms)
 
         if isinstance(transforms, pa.Schema):
-            self._ds.add_columns_with_schema(transforms)
+            self._ds.add_columns_with_schema(transforms, commit_message=commit_message)
             return
 
         transforms = normalize_transform(transforms, self, read_columns, reader_schema)
         if isinstance(transforms, pa.RecordBatchReader):
-            self._ds.add_columns_from_reader(transforms, batch_size)
+            self._ds.add_columns_from_reader(
+                transforms, batch_size, commit_message=commit_message
+            )
             return
         else:
-            self._ds.add_columns(transforms, read_columns, batch_size)
+            self._ds.add_columns(
+                transforms, read_columns, batch_size, commit_message=commit_message
+            )
 
             if isinstance(transforms, BatchUDF):
                 if transforms.cache is not None:
                     transforms.cache.cleanup()
 
-    def drop_columns(self, columns: List[str]):
+    def drop_columns(self, columns: List[str], *, commit_message: Optional[str] = None):
         """Drop one or more columns from the dataset
 
         This is a metadata-only operation and does not remove the data from the
@@ -2893,6 +2914,9 @@ class LanceDataset(pa.dataset.Dataset):
         columns : list of str
             The names of the columns to drop. These can be nested column references
             (e.g. "a.b.c") or top-level column names (e.g. "a").
+        commit_message : str, optional
+            Message to store on the drop_columns transaction. It is available in
+            the transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -2907,7 +2931,7 @@ class LanceDataset(pa.dataset.Dataset):
         1  b
         2  c
         """
-        self._ds.drop_columns(columns)
+        self._ds.drop_columns(columns, commit_message=commit_message)
         # Indices might have changed
         self._list_indices_res = None
 

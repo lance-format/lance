@@ -3922,7 +3922,26 @@ impl Dataset {
         read_columns: Option<Vec<String>>,
         batch_size: Option<u32>,
     ) -> Result<()> {
-        schema_evolution::add_columns(self, transforms, read_columns, batch_size).await
+        self.add_columns_with_transaction_properties(transforms, read_columns, batch_size, None)
+            .await
+    }
+
+    /// Append new columns to the dataset, attaching optional transaction properties.
+    pub async fn add_columns_with_transaction_properties(
+        &mut self,
+        transforms: NewColumnTransform,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        schema_evolution::add_columns(
+            self,
+            transforms,
+            read_columns,
+            batch_size,
+            transaction_properties,
+        )
+        .await
     }
 
     /// Modify columns in the dataset, changing their name, type, or nullability.
@@ -3934,7 +3953,17 @@ impl Dataset {
     /// it, call [optimize::compact_files()] and then
     /// [cleanup::cleanup_old_versions()] on the dataset.
     pub async fn alter_columns(&mut self, alterations: &[ColumnAlteration]) -> Result<()> {
-        schema_evolution::alter_columns(self, alterations).await
+        self.alter_columns_with_transaction_properties(alterations, None)
+            .await
+    }
+
+    /// Modify columns in the dataset, attaching optional transaction properties.
+    pub async fn alter_columns_with_transaction_properties(
+        &mut self,
+        alterations: &[ColumnAlteration],
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        schema_evolution::alter_columns(self, alterations, transaction_properties).await
     }
 
     /// Remove columns from the dataset.
@@ -3957,8 +3986,18 @@ impl Dataset {
     }
 
     pub async fn drop_columns(&mut self, columns: &[&str]) -> Result<()> {
+        self.drop_columns_with_transaction_properties(columns, None)
+            .await
+    }
+
+    /// Remove columns from the dataset, attaching optional transaction properties.
+    pub async fn drop_columns_with_transaction_properties(
+        &mut self,
+        columns: &[&str],
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         info!(target: TRACE_DATASET_EVENTS, event=DATASET_DROPPING_COLUMN_EVENT, uri = &self.table_state.uri, columns = columns.join(","));
-        schema_evolution::drop_columns(self, columns).await
+        schema_evolution::drop_columns(self, columns, transaction_properties).await
     }
 
     /// Drop columns from the dataset and return updated dataset. Note that this
@@ -3976,8 +4015,9 @@ impl Dataset {
         stream: Box<dyn RecordBatchReader + Send>,
         left_on: &str,
         right_on: &str,
+        transaction_properties: Option<HashMap<String, String>>,
     ) -> Result<()> {
-        merge_join::merge_dataset(self, stream, left_on, right_on).await
+        merge_join::merge_dataset(self, stream, left_on, right_on, transaction_properties).await
     }
 
     /// Merge this dataset with another arrow Table / Dataset, and returns a new version of dataset.
@@ -4006,8 +4046,22 @@ impl Dataset {
         left_on: &str,
         right_on: &str,
     ) -> Result<()> {
+        self.merge_with_transaction_properties(stream, left_on, right_on, None)
+            .await
+    }
+
+    /// Merge another stream of record batches into this dataset, attaching optional
+    /// transaction properties to the merge commit.
+    pub async fn merge_with_transaction_properties(
+        &mut self,
+        stream: impl RecordBatchReader + Send + 'static,
+        left_on: &str,
+        right_on: &str,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         let stream = Box::new(stream);
-        self.merge_impl(stream, left_on, right_on).await
+        self.merge_impl(stream, left_on, right_on, transaction_properties)
+            .await
     }
 
     /// Build independent segments with [`crate::index::CreateIndexBuilder::execute_uncommitted`],

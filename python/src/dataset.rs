@@ -2167,7 +2167,12 @@ impl Dataset {
         Ok(PyArrowType(Box::new(LanceReader::from_stream(stream))))
     }
 
-    fn alter_columns(&mut self, alterations: &Bound<'_, PyList>) -> PyResult<()> {
+    #[pyo3(signature = (alterations, *, commit_message = None))]
+    fn alter_columns(
+        &mut self,
+        alterations: &Bound<'_, PyList>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let alterations = alterations
             .iter()
             .map(|obj| {
@@ -2216,26 +2221,35 @@ impl Dataset {
             .collect::<PyResult<Vec<_>>>()?;
 
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         new_self = rt()
             .spawn(None, async move {
-                new_self.alter_columns(&alterations).await.map(|_| new_self)
+                new_self
+                    .alter_columns_with_transaction_properties(&alterations, props)
+                    .await
+                    .map(|_| new_self)
             })?
             .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
+    #[pyo3(signature = (reader, left_on, right_on, *, commit_message = None))]
     fn merge(
         &mut self,
         reader: PyArrowType<ArrowArrayStreamReader>,
         left_on: String,
         right_on: String,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         let new_self = rt()
             .spawn(None, async move {
                 new_self
-                    .merge(reader.0, &left_on, &right_on)
+                    .merge_with_transaction_properties(reader.0, &left_on, &right_on, props)
                     .await
                     .map(|_| new_self)
             })?
@@ -3879,34 +3893,47 @@ impl Dataset {
         Ok(())
     }
 
-    fn drop_columns(&mut self, columns: Vec<String>) -> PyResult<()> {
+    #[pyo3(signature = (columns, *, commit_message = None))]
+    fn drop_columns(
+        &mut self,
+        columns: Vec<String>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let columns: Vec<_> = columns.iter().map(|s| s.as_str()).collect();
-        rt().block_on(None, new_self.drop_columns(&columns))?
-            .map_err(|err| match err {
-                lance::Error::InvalidInput { source, .. } => {
-                    PyValueError::new_err(source.to_string())
-                }
-                _ => PyIOError::new_err(err.to_string()),
-            })?;
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
+        rt().block_on(
+            None,
+            new_self.drop_columns_with_transaction_properties(&columns, props),
+        )?
+        .map_err(|err| match err {
+            lance::Error::InvalidInput { source, .. } => PyValueError::new_err(source.to_string()),
+            _ => PyIOError::new_err(err.to_string()),
+        })?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
-    #[pyo3(signature = (reader, batch_size = None))]
+    #[pyo3(signature = (reader, batch_size = None, *, commit_message = None))]
     fn add_columns_from_reader(
         &mut self,
         reader: &Bound<'_, PyAny>,
         batch_size: Option<u32>,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let batches = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
 
         let transforms = NewColumnTransform::Reader(Box::new(batches));
 
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         let new_self = rt()
             .spawn(None, async move {
-                new_self.add_columns(transforms, None, batch_size).await?;
+                new_self
+                    .add_columns_with_transaction_properties(transforms, None, batch_size, props)
+                    .await?;
                 Ok(new_self)
             })?
             .io_or_commit_conflict_error()?;
@@ -3915,21 +3942,29 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (transforms, read_columns = None, batch_size = None))]
+    #[pyo3(signature = (transforms, read_columns = None, batch_size = None, *, commit_message = None))]
     fn add_columns(
         &mut self,
         py: Python<'_>,
         transforms: &Bound<'_, PyAny>,
         read_columns: Option<Vec<String>>,
         batch_size: Option<u32>,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let transforms = transforms_from_python(py, transforms)?;
 
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         let new_self = rt()
             .spawn(None, async move {
                 new_self
-                    .add_columns(transforms, read_columns, batch_size)
+                    .add_columns_with_transaction_properties(
+                        transforms,
+                        read_columns,
+                        batch_size,
+                        props,
+                    )
                     .await?;
                 Ok(new_self)
             })?
@@ -3940,15 +3975,23 @@ impl Dataset {
     }
 
     /// Add NULL columns with only ArrowSchema.
-    #[pyo3(signature = (schema))]
-    fn add_columns_with_schema(&mut self, schema: PyArrowType<ArrowSchema>) -> PyResult<()> {
+    #[pyo3(signature = (schema, *, commit_message = None))]
+    fn add_columns_with_schema(
+        &mut self,
+        schema: PyArrowType<ArrowSchema>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let arrow_schema: &ArrowSchema = &schema.0;
         let transform = NewColumnTransform::AllNulls(Arc::new(arrow_schema.clone()));
 
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         let new_self = rt()
             .spawn(None, async move {
-                new_self.add_columns(transform, None, None).await?;
+                new_self
+                    .add_columns_with_transaction_properties(transform, None, None, props)
+                    .await?;
                 Ok(new_self)
             })?
             .io_or_commit_conflict_error()?;

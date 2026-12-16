@@ -15557,3 +15557,62 @@ def test_ordered_results_preserves_winners(tmp_path, search):
     assert mixed.sort_by("id").equals(
         ds.to_table(ordered_results=False, **options).sort_by("id")
     )
+
+
+def test_schema_evolution_and_merge_commit_message(tmp_path: Path):
+    base = pa.table({"a": [0, 1, 2, 3]})
+    ds = lance.write_dataset(base, tmp_path / "dataset")
+
+    ds.add_columns({"b": "a * 2"}, commit_message="Add computed col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Add computed col"
+    }
+
+    ds.add_columns(pa.field("null_col", pa.int32()), commit_message="Add null col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Add null col"
+    }
+
+    reader_batch = pa.table({"reader_col": [10, 20, 30, 40]})
+    reader = pa.RecordBatchReader.from_batches(
+        reader_batch.schema, reader_batch.to_batches()
+    )
+    ds.add_columns(reader, commit_message="Add reader col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Add reader col"
+    }
+
+    ds.alter_columns({"path": "b", "name": "b2"}, commit_message="Rename col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Rename col"
+    }
+
+    ds.alter_columns({"path": "b2", "data_type": pa.int32()}, commit_message="Cast col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Cast col"
+    }
+
+    ds.drop_columns(["null_col"], commit_message="Drop col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Drop col"
+    }
+
+    ds.merge(
+        pa.table({"a": [0, 1, 2, 3], "m": [100, 200, 300, 400]}),
+        "a",
+        commit_message="Merge cols",
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Merge cols"
+    }
+
+    ds.drop_columns(["reader_col"])
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {}
