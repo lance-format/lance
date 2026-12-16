@@ -614,9 +614,9 @@ Here are the commonly used combinations:</p>
 This document currently only records version 3 which is the latest version.
 The specific version of the vector index is recorded in the <code>index_version</code> field of the generic <a href="../#loading-an-index">index metadata</a>.</p>
 <p><code>index_version</code> also tracks the row domain of the auxiliary file's <code>_rowid</code>
-or <code>_rowaddr</code> column. From version 3 onward, a segment stores the physical row
+or <code>_rowaddr</code> column. From version 4 onward, a segment stores the physical row
 address (<code>fragment_id &lt;&lt; 32 | offset</code>) of each vector in <code>_rowaddr</code> instead of the
-dataset's logical row id in <code>_rowid</code>. A segment persisted below version 3 stores
+dataset's logical row id in <code>_rowid</code>. A segment persisted below version 4 stores
 row ids throughout, and merging never combines segments of differing domain.</p>
 <h2 id="pca-pre-transform">PCA Pre-transform<a class="headerlink" href="#pca-pre-transform" title="Permanent link">&para;</a></h2>
 <div class="admonition warning">
@@ -630,9 +630,9 @@ Indices that do not use a pre-transform are unaffected.</p>
 <p>An <code>IVF_RQ</code> index may store one PCA pre-transform. The index metric must be
 L2. Cosine and dot are not defined for this pre-transform. Both indexed vectors
 and query vectors are projected by the stored model before IVF and quantization.
-An index that uses the pre-transform records index metadata version 4 so readers
-that do not support PCA skip it. Version 4 retains the row-address domain
-introduced by version 3. IVF_RQ indices without PCA keep their existing index
+An index that uses the pre-transform records index metadata version 5 so readers
+that do not support PCA skip it. Version 5 retains the row-address domain
+introduced by version 4. IVF_RQ indices without PCA keep their existing index
 metadata version and index vectors in their original dimension. The IVF_RQ
 quantization format itself is unchanged. The source dataset is not rewritten;
 dropping the feature only requires rebuilding the index.</p>
@@ -675,7 +675,7 @@ the projected vector <code>y</code> has length <code>output_dimension</code>:</p
 index and for query vectors. The file stores that matrix directly and does not
 store a separate rotation matrix. Rows of <code>A</code> are not rescaled, so this
 version does not whiten the projection.</p>
-<p>Index metadata version 4 requires the <code>lance:pca</code> metadata key and the model
+<p>Index metadata version 5 requires the <code>lance:pca</code> metadata key and the model
 buffer, and the physical index type must be <code>IVF_RQ</code>. Any other index metadata
 version must not contain <code>lance:pca</code> or the model buffer. A mismatch is a corrupt
 index.</p>
@@ -910,13 +910,13 @@ on that ordering to identify them.</p>
 <td><code>_rowid</code></td>
 <td>uint64</td>
 <td>true</td>
-<td>Row identifier (present when version &lt;= 2)</td>
+<td>Row identifier (present when version &lt;= 3)</td>
 </tr>
 <tr>
 <td><code>_rowaddr</code></td>
 <td>uint64</td>
 <td>true</td>
-<td>Row address (present when version &gt;= 3)</td>
+<td>Row address (present when version &gt;= 4)</td>
 </tr>
 <tr>
 <td><code>flat</code></td>
@@ -942,13 +942,13 @@ on that ordering to identify them.</p>
 <td><code>_rowid</code></td>
 <td>uint64</td>
 <td>true</td>
-<td>Row identifier (present when version &lt;= 2)</td>
+<td>Row identifier (present when version &lt;= 3)</td>
 </tr>
 <tr>
 <td><code>_rowaddr</code></td>
 <td>uint64</td>
 <td>true</td>
-<td>Row address (present when version &gt;= 3)</td>
+<td>Row address (present when version &gt;= 4)</td>
 </tr>
 <tr>
 <td><code>__pq_code</code></td>
@@ -974,13 +974,13 @@ on that ordering to identify them.</p>
 <td><code>_rowid</code></td>
 <td>uint64</td>
 <td>true</td>
-<td>Row identifier (present when version &lt;= 2)</td>
+<td>Row identifier (present when version &lt;= 3)</td>
 </tr>
 <tr>
 <td><code>_rowaddr</code></td>
 <td>uint64</td>
 <td>true</td>
-<td>Row address (present when version &gt;= 3)</td>
+<td>Row address (present when version &gt;= 4)</td>
 </tr>
 <tr>
 <td><code>__sq_code</code></td>
@@ -1008,7 +1008,7 @@ on that ordering to identify them.</p>
 <td>uint64</td>
 <td>true</td>
 <td>always</td>
-<td>Row identifier (a physical row address from 3 onward; a row id in a segment persisted at version &lt;= 2)</td>
+<td>Row identifier (a physical row address from 4 onward; a row id in a segment persisted at version &lt;= 3)</td>
 </tr>
 <tr>
 <td><code>_rabit_codes</code></td>
