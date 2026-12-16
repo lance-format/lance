@@ -28,10 +28,12 @@ use lance_core::utils::bloomfilter::sbbf::{Sbbf, SbbfBuilder, hash_bytes};
 // Default bloom filter config: 8192 items @ 0.00057 fpp -> 16KiB filter
 pub const BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS: u64 = 8192;
 pub const BLOOM_FILTER_DEFAULT_PROBABILITY: f64 = 0.00057;
-/// Most distinct key hashes a builder records exactly. Two Bloom filters
-/// can only be compared block by block, and once each holds a few thousand
-/// keys almost every block pair overlaps, so disjoint writers would conflict.
-pub const EXACT_KEY_SET_MAX_KEYS: usize = 1 << 20;
+/// Default of the most distinct key hashes a builder records exactly, about
+/// 32 MiB of hashes. Two Bloom filters can only be compared block by block,
+/// and once each holds a few thousand keys almost every block pair overlaps,
+/// so disjoint writers would conflict. It matches the default key bound of a
+/// MemWAL compaction batch, so a compaction commit stays exact.
+pub const EXACT_KEY_SET_MAX_KEYS: usize = 1 << 22;
 
 /// Key value for conflict detection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -84,6 +86,7 @@ impl KeyValue {
 pub struct KeyExistenceFilterBuilder {
     sbbf: Sbbf,
     hashes: Option<HashSet<u64>>,
+    exact_limit: usize,
     field_ids: Vec<i32>,
     item_count: usize,
 }
@@ -98,16 +101,27 @@ impl KeyExistenceFilterBuilder {
         Self {
             sbbf,
             hashes: Some(HashSet::new()),
+            exact_limit: EXACT_KEY_SET_MAX_KEYS,
             field_ids,
             item_count: 0,
         }
+    }
+
+    /// Record at most `exact_limit` distinct keys exactly before falling back
+    /// to the Bloom filter. Default [`EXACT_KEY_SET_MAX_KEYS`].
+    pub fn with_exact_limit(mut self, exact_limit: usize) -> Self {
+        self.exact_limit = exact_limit;
+        if self.hashes.as_ref().is_some_and(|h| h.len() > exact_limit) {
+            self.hashes = None;
+        }
+        self
     }
 
     pub fn insert(&mut self, key: KeyValue) -> Result<()> {
         self.sbbf.insert(&key.to_bytes()[..]);
         if let Some(hashes) = &mut self.hashes {
             hashes.insert(key.xxh64());
-            if hashes.len() > EXACT_KEY_SET_MAX_KEYS {
+            if hashes.len() > self.exact_limit {
                 self.hashes = None;
             }
         }
@@ -1356,14 +1370,29 @@ mod tests {
 
     #[test]
     fn test_builder_falls_back_to_bloom_past_the_exact_limit() {
-        let limit = EXACT_KEY_SET_MAX_KEYS as i64;
+        let limited = |keys: std::ops::Range<i64>| {
+            let mut builder = KeyExistenceFilterBuilder::new(vec![0]).with_exact_limit(4);
+            for key in keys {
+                builder.insert(KeyValue::Int64(key)).unwrap();
+            }
+            builder
+        };
         assert!(matches!(
-            built(0..limit).build().filter,
-            FilterType::Xxh64Set(ref hashes) if hashes.len() == EXACT_KEY_SET_MAX_KEYS
+            limited(0..4).build().filter,
+            FilterType::Xxh64Set(ref hashes) if hashes.len() == 4
         ));
-        let over = built(0..limit + 1).build();
+        let over = limited(0..5).build();
         assert!(matches!(over.filter, FilterType::Bloom { .. }));
-        assert!(over.might_contain(&KeyValue::Int64(limit)).unwrap());
+        assert!(over.might_contain(&KeyValue::Int64(4)).unwrap());
+        // Lowering the limit below what the builder holds falls back too.
+        assert!(matches!(
+            built(0..5).with_exact_limit(4).build().filter,
+            FilterType::Bloom { .. }
+        ));
+        assert_eq!(
+            KeyExistenceFilterBuilder::new(vec![0]).exact_limit,
+            EXACT_KEY_SET_MAX_KEYS
+        );
     }
 
     #[test]
