@@ -3988,26 +3988,43 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         let rows = PartitionRows::new(storage.row_ids(), mask.as_deref());
         metrics.record_comparisons(rows.num_vectors() * queries.len());
 
-        // Path 1: IVF_FLAT — score directly with CanonicalF32x8NoFma (cross-ISA bit-identical).
+        // Path 1: IVF_FLAT — score directly with canonical non-FMA kernels (cross-ISA bit-identical;
+        // Float64 vectors preserve f64 precision prior to the final f32 score cast).
         if let Some(vectors) = storage.canonical_flat_vectors() {
             let metric = storage.distance_type();
             let mut row_scratch = Vec::with_capacity(vectors.value_length() as usize);
             let mut distances = Vec::with_capacity(queries.len());
             for (_query, original_key) in queries {
-                let query_f32 =
-                    lance_index::vector::canonical::array_to_f32_vec(original_key.as_ref())?;
-                let per_row = rows.min_per_row(|offset| {
-                    lance_index::vector::canonical::canonical_score_fsl_row(
-                        metric,
-                        &query_f32,
-                        vectors,
-                        offset as usize,
-                        &mut row_scratch,
-                    )
-                    .ok()
-                    .flatten()
-                    .unwrap_or(f32::NAN)
-                });
+                let per_row = if vectors.value_type() == arrow_schema::DataType::Float64 {
+                    let query_f64 =
+                        lance_index::vector::canonical::array_to_f64_vec(original_key.as_ref())?;
+                    rows.min_per_row(|offset| {
+                        lance_index::vector::canonical::canonical_score_fsl_row_f64(
+                            metric,
+                            &query_f64,
+                            vectors,
+                            offset as usize,
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or(f32::NAN)
+                    })
+                } else {
+                    let query_f32 =
+                        lance_index::vector::canonical::array_to_f32_vec(original_key.as_ref())?;
+                    rows.min_per_row(|offset| {
+                        lance_index::vector::canonical::canonical_score_fsl_row(
+                            metric,
+                            &query_f32,
+                            vectors,
+                            offset as usize,
+                            &mut row_scratch,
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or(f32::NAN)
+                    })
+                };
                 distances.push(per_row);
             }
             return Ok(PartitionRowDistances {

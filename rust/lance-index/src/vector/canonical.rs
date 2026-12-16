@@ -153,6 +153,183 @@ pub fn canonical_distance_f32_x8_no_fma(metric: MetricType, a: &[f32], b: &[f32]
     }
 }
 
+#[inline(never)]
+fn reduce8_f64(acc: [f64; 8]) -> f64 {
+    let s01 = acc[0] + acc[1];
+    let s23 = acc[2] + acc[3];
+    let s45 = acc[4] + acc[5];
+    let s67 = acc[6] + acc[7];
+    let s03 = s01 + s23;
+    let s47 = s45 + s67;
+    s03 + s47
+}
+
+/// Canonical squared L2 distance in `f64` (8-lane non-FMA `mul + add` with fixed
+/// binary-tree reduction, preserving full `Float64` precision before the final `f32` score).
+#[inline(never)]
+pub fn canonical_l2_f64_x8_no_fma(a: &[f64], b: &[f64]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = [0.0_f64; 8];
+    let mut i = 0usize;
+    let len = a.len();
+    while i + 8 <= len {
+        for lane in 0..8 {
+            let d = a[i + lane] - b[i + lane];
+            let sq = d * d;
+            acc[lane] += sq;
+        }
+        i += 8;
+    }
+    let mut lane = 0usize;
+    while i < len {
+        let d = a[i] - b[i];
+        let sq = d * d;
+        acc[lane] += sq;
+        i += 1;
+        lane += 1;
+    }
+    reduce8_f64(acc)
+}
+
+/// Canonical inner product in `f64` (8-lane non-FMA `mul + add` with fixed binary-tree reduction).
+#[inline(never)]
+pub fn canonical_dot_f64_x8_no_fma(a: &[f64], b: &[f64]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = [0.0_f64; 8];
+    let mut i = 0usize;
+    let len = a.len();
+    while i + 8 <= len {
+        for lane in 0..8 {
+            let prod = a[i + lane] * b[i + lane];
+            acc[lane] += prod;
+        }
+        i += 8;
+    }
+    let mut lane = 0usize;
+    while i < len {
+        let prod = a[i] * b[i];
+        acc[lane] += prod;
+        i += 1;
+        lane += 1;
+    }
+    reduce8_f64(acc)
+}
+
+/// Canonical squared L2 norm in `f64` (8-lane non-FMA `mul + add` with fixed binary-tree reduction).
+#[inline(never)]
+pub fn canonical_norm_sq_f64_x8_no_fma(a: &[f64]) -> f64 {
+    let mut acc = [0.0_f64; 8];
+    let mut i = 0usize;
+    let len = a.len();
+    while i + 8 <= len {
+        for lane in 0..8 {
+            let v = a[i + lane];
+            let sq = v * v;
+            acc[lane] += sq;
+        }
+        i += 8;
+    }
+    let mut lane = 0usize;
+    while i < len {
+        let v = a[i];
+        let sq = v * v;
+        acc[lane] += sq;
+        i += 1;
+        lane += 1;
+    }
+    reduce8_f64(acc)
+}
+
+/// Canonical distance for `L2`, `Cosine`, or `Dot` in `f64`, casting only the final
+/// scalar distance to `f32` so `Float64` subtraction/accumulation retains full precision.
+pub fn canonical_distance_f64_x8_no_fma(metric: MetricType, a: &[f64], b: &[f64]) -> Result<f32> {
+    if a.len() != b.len() {
+        return Err(Error::invalid_input(format!(
+            "vector dimension mismatch: {} vs {}",
+            a.len(),
+            b.len()
+        )));
+    }
+    match metric {
+        MetricType::L2 => Ok(canonical_l2_f64_x8_no_fma(a, b) as f32),
+        MetricType::Dot => Ok((1.0_f64 - canonical_dot_f64_x8_no_fma(a, b)) as f32),
+        MetricType::Cosine => {
+            let na = canonical_norm_sq_f64_x8_no_fma(a).sqrt();
+            let nb = canonical_norm_sq_f64_x8_no_fma(b).sqrt();
+            let denom = na * nb;
+            if denom == 0.0_f64 {
+                Ok(1.0_f32)
+            } else {
+                Ok(
+                    (1.0_f64 - (canonical_dot_f64_x8_no_fma(a, b) / denom)).clamp(0.0_f64, 2.0_f64)
+                        as f32,
+                )
+            }
+        }
+        other => Err(Error::not_supported(format!(
+            "canonical vector pagination does not support metric {other:?}"
+        ))),
+    }
+}
+
+/// Convert a float Arrow array (`Float16`, `Float32`, `Float64`) into `Vec<f64>`.
+pub fn array_to_f64_vec(array: &dyn Array) -> Result<Vec<f64>> {
+    match array.data_type() {
+        DataType::Float64 => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| Error::internal("expected Float64Array".to_owned()))?;
+            Ok(arr.values().to_vec())
+        }
+        DataType::Float32 => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| Error::internal("expected Float32Array".to_owned()))?;
+            Ok(arr.values().iter().map(|&v| v as f64).collect())
+        }
+        DataType::Float16 => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Float16Array>()
+                .ok_or_else(|| Error::internal("expected Float16Array".to_owned()))?;
+            Ok(arr.values().iter().map(|v| v.to_f32() as f64).collect())
+        }
+        other => Err(Error::not_supported(format!(
+            "canonical vector pagination requires Float16/Float32/Float64 vectors, got {other:?}"
+        ))),
+    }
+}
+
+/// Score a single `Float64` row of `fsl` against `query_f64` using canonical non-FMA `f64`
+/// accumulation, casting only the final scalar distance to `f32`.
+/// Returns `Ok(None)` when the row is null or yields a non-finite distance.
+pub fn canonical_score_fsl_row_f64(
+    metric: MetricType,
+    query_f64: &[f64],
+    fsl: &FixedSizeListArray,
+    row: usize,
+) -> Result<Option<f32>> {
+    if fsl.is_null(row) {
+        return Ok(None);
+    }
+    let dim = fsl.value_length() as usize;
+    let arr = fsl
+        .values()
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or_else(|| Error::internal("expected Float64Array values".to_owned()))?;
+    let start = (fsl.offset() + row) * dim;
+    let dist =
+        canonical_distance_f64_x8_no_fma(metric, query_f64, &arr.values()[start..start + dim])?;
+    if dist.is_finite() {
+        Ok(Some(dist))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Convert a float Arrow array (`Float16`, `Float32`, `Float64`) into `Vec<f32>`.
 pub fn array_to_f32_vec(array: &dyn Array) -> Result<Vec<f32>> {
     match array.data_type() {
@@ -320,5 +497,31 @@ mod tests {
         let table =
             crate::vector::pq::distance::build_distance_table_l2_canonical(&codebook, 4, 1, &q);
         assert_eq!(table[0].to_bits(), expected_no_fma.to_bits());
+    }
+
+    #[test]
+    fn canonical_f64_preserves_large_offset_precision() {
+        let q = [100_000_000.0_f64];
+        let r = [100_000_001.0_f64];
+        // Casting to f32 before subtraction collapses both values to the same f32 (distance 0.0),
+        // whereas f64 canonical scoring preserves the exact squared distance of 1.0.
+        assert_eq!(
+            canonical_l2_f32_x8_no_fma(&[q[0] as f32], &[r[0] as f32]),
+            0.0
+        );
+        assert_eq!(
+            canonical_distance_f64_x8_no_fma(MetricType::L2, &q, &r).unwrap(),
+            1.0_f32
+        );
+
+        // Self-match Cosine on [1.0, 5.0] where sqrt(26)^2 rounds below 26 must clamp to 0.0
+        // rather than producing a negative distance (-2.22e-16) that fails distance_range(0.0, ..).
+        let c = [1.0_f64, 5.0_f64];
+        let raw_unclamped = 1.0_f64 - (26.0_f64 / (26.0_f64.sqrt() * 26.0_f64.sqrt()));
+        assert!(raw_unclamped < 0.0_f64);
+        assert_eq!(
+            canonical_distance_f64_x8_no_fma(MetricType::Cosine, &c, &c).unwrap(),
+            0.0_f32
+        );
     }
 }

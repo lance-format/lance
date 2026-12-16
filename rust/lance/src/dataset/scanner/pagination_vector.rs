@@ -41,8 +41,10 @@ use lance_index::IndexType;
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::prefilter::PreFilter;
 use lance_index::vector::canonical::{
-    array_to_f32_vec, canonical_distance_f32_x8_no_fma, canonical_norm_sq_f32_x8_no_fma,
-    canonical_score_fsl_row, f32_to_total_order_u32, fsl_row_to_f32_buf, total_order_u32_to_f32,
+    array_to_f32_vec, array_to_f64_vec, canonical_distance_f32_x8_no_fma,
+    canonical_norm_sq_f32_x8_no_fma, canonical_norm_sq_f64_x8_no_fma, canonical_score_fsl_row,
+    canonical_score_fsl_row_f64, f32_to_total_order_u32, fsl_row_to_f32_buf,
+    total_order_u32_to_f32,
 };
 use lance_index::vector::{DIST_COL, Query, VectorIndex};
 use lance_linalg::distance::MetricType;
@@ -288,12 +290,16 @@ pub(super) struct ResolvedVectorFrontier {
     /// Query forwarded to IVF index partitions (L2-normalized for `MetricType::Cosine`).
     index_query: Query,
     query_f32: Vec<f32>,
+    query_f64: Vec<f64>,
     metric: MetricType,
     mode: VectorPaginationMode,
     band_width: Option<u32>,
     segments: Vec<ResolvedSegment>,
     explicit_index_segments: bool,
     global_partitions: Vec<GlobalPartition>,
+    /// Number of leading entries in `global_partitions` reserved for the per-segment
+    /// `minimum_nprobes` floor (`sum_s min(minimum_nprobes, eligible_in_segment)`).
+    min_floor_total: u32,
     fallback_fragments: Vec<Fragment>,
     stale_rows: IndexVisibility,
     has_flat_branch: bool,
@@ -458,7 +464,7 @@ impl ResolvedVectorFrontier {
         let effort_millis =
             ((0.5_f64 + self.query.search_effort.clamp(0.0, 1.0)) * 1000.0).round() as u64;
         let scaled_per_seg = (base_per_seg.saturating_mul(effort_millis) / 1000).max(1);
-        let floor_total = (self.query.minimum_nprobes as u64).saturating_mul(num_segments);
+        let floor_total = self.min_floor_total as u64;
         let target = scaled_per_seg.saturating_mul(num_segments).max(floor_total);
         u32::try_from(target).unwrap_or(u32::MAX).min(n_eligible)
     }
@@ -883,15 +889,24 @@ impl<'a> FrontierScanContext<'a> {
                 .as_any()
                 .downcast_ref::<FixedSizeListArray>()
                 .expect("validated by extract_vector_fsl_column");
+            let is_f64 = vec_col.value_type() == DataType::Float64;
             for row in 0..batch.num_rows() {
-                let Some(dist) = canonical_score_fsl_row(
-                    self.resolved.metric,
-                    &self.resolved.query_f32,
-                    vec_col,
-                    row,
-                    &mut scratch,
-                )?
-                else {
+                let Some(dist) = (if is_f64 {
+                    canonical_score_fsl_row_f64(
+                        self.resolved.metric,
+                        &self.resolved.query_f64,
+                        vec_col,
+                        row,
+                    )?
+                } else {
+                    canonical_score_fsl_row(
+                        self.resolved.metric,
+                        &self.resolved.query_f32,
+                        vec_col,
+                        row,
+                        &mut scratch,
+                    )?
+                }) else {
                     continue;
                 };
                 if !self.passes_distance_bounds(dist) {
@@ -1152,15 +1167,24 @@ impl<'a> FrontierScanContext<'a> {
 
         let mut rescored = Vec::with_capacity(row_ids.len());
         let mut scratch = Vec::with_capacity(self.resolved.query_f32.len());
+        let is_f64 = vec_col.value_type() == DataType::Float64;
         for (idx, &row_id) in row_ids.iter().enumerate() {
-            let Some(dist) = canonical_score_fsl_row(
-                self.resolved.metric,
-                &self.resolved.query_f32,
-                vec_col,
-                idx,
-                &mut scratch,
-            )?
-            else {
+            let Some(dist) = (if is_f64 {
+                canonical_score_fsl_row_f64(
+                    self.resolved.metric,
+                    &self.resolved.query_f64,
+                    vec_col,
+                    idx,
+                )?
+            } else {
+                canonical_score_fsl_row(
+                    self.resolved.metric,
+                    &self.resolved.query_f32,
+                    vec_col,
+                    idx,
+                    &mut scratch,
+                )?
+            }) else {
                 continue;
             };
             if let Some(lb) = self.resolved.query.lower_bound
@@ -1266,8 +1290,15 @@ impl Scanner {
             }));
         }
 
+        let query_f64 = array_to_f64_vec(q.key.as_ref())?;
+        if query_f64.iter().any(|v| !v.is_finite()) {
+            return Err(Error::invalid_input(
+                "vector search query contains NaN or infinite values".to_owned(),
+            )
+            .into());
+        }
         let query_f32 = array_to_f32_vec(q.key.as_ref())?;
-        if query_f32.iter().any(|v| !v.is_finite()) {
+        if element_type != DataType::Float64 && query_f32.iter().any(|v| !v.is_finite()) {
             return Err(Error::invalid_input(
                 "vector search query contains NaN or infinite values".to_owned(),
             )
@@ -1427,12 +1458,18 @@ impl Scanner {
 
         // For `MetricType::Cosine`, Lance's IVF index stores unit-normalized centroids
         // and scores partitions via squared L2 on the unit-normalized query vector.
-        let (index_query_f32, index_query) = if metric == MetricType::Cosine {
-            let norm = canonical_norm_sq_f32_x8_no_fma(&query_f32).sqrt();
-            let norm_f32: Vec<f32> = if norm > 0.0_f32 {
-                query_f32.iter().map(|&v| v / norm).collect()
+        let (index_query_f32, index_query_f64, index_query) = if metric == MetricType::Cosine {
+            let norm32 = canonical_norm_sq_f32_x8_no_fma(&query_f32).sqrt();
+            let norm_f32: Vec<f32> = if norm32 > 0.0_f32 {
+                query_f32.iter().map(|&v| v / norm32).collect()
             } else {
                 query_f32.clone()
+            };
+            let norm64 = canonical_norm_sq_f64_x8_no_fma(&query_f64).sqrt();
+            let norm_f64: Vec<f64> = if norm64 > 0.0_f64 {
+                query_f64.iter().map(|&v| v / norm64).collect()
+            } else {
+                query_f64.clone()
             };
             let norm_arr: ArrayRef = match q.key.data_type() {
                 DataType::Float16 => Arc::new(Float16Array::from_iter_values(
@@ -1441,16 +1478,14 @@ impl Scanner {
                         .map(|&v| <arrow_array::types::Float16Type as arrow_array::ArrowPrimitiveType>::Native::from_f32(v)),
                 )),
                 DataType::Float32 => Arc::new(Float32Array::from(norm_f32.clone())),
-                DataType::Float64 => Arc::new(Float64Array::from_iter_values(
-                    norm_f32.iter().map(|&v| v as f64),
-                )),
+                DataType::Float64 => Arc::new(Float64Array::from(norm_f64.clone())),
                 _ => q.key.clone(),
             };
             let mut iq = resolved_query.clone();
             iq.key = norm_arr;
-            (norm_f32, iq)
+            (norm_f32, norm_f64, iq)
         } else {
-            (query_f32.clone(), resolved_query.clone())
+            (query_f32.clone(), query_f64.clone(), resolved_query.clone())
         };
         let centroid_metric = if metric == MetricType::Cosine {
             MetricType::L2
@@ -1460,6 +1495,7 @@ impl Scanner {
 
         let mut resolved_segments: Vec<ResolvedSegment> = Vec::new();
         let mut global_partitions: Vec<GlobalPartition> = Vec::new();
+        let mut min_floor_total: u32 = 0;
         let mut fallback_fragments: Vec<Fragment> = Vec::new();
         let mut stale_rows =
             IndexVisibility::from_physical_rows(self.dataset.clone(), HashMap::new());
@@ -1483,6 +1519,9 @@ impl Scanner {
                     .indexed_distance_scales(&resolved_query, &non_def_segments)
                     .await?;
 
+                let mut tier0_floor_partitions: Vec<GlobalPartition> = Vec::new();
+                let mut tier1_rest_partitions: Vec<GlobalPartition> = Vec::new();
+
                 for seg_meta in non_def_segments {
                     let index = self
                         .dataset
@@ -1505,23 +1544,39 @@ impl Scanner {
                     let num_parts = centroids.len();
                     let seg_ord = resolved_segments.len();
 
-                    // Score every centroid of this segment with CanonicalF32x8NoFma and
-                    // apply per-segment `maximum_nprobes` eligibility BEFORE global merge.
+                    // Score every centroid of this segment with canonical non-FMA kernels
+                    // (preserving f64 precision on Float64 centroids) and apply per-segment
+                    // `maximum_nprobes` eligibility BEFORE global merge.
                     let mut seg_parts: Vec<GlobalPartition> = Vec::with_capacity(num_parts);
                     let mut centroid_buf = Vec::with_capacity(index_query_f32.len());
+                    let centroids_are_f64 = centroids.value_type() == DataType::Float64;
                     for part_id in 0..num_parts {
                         if centroids.is_null(part_id) {
                             continue;
                         }
-                        fsl_row_to_f32_buf(centroids, part_id, &mut centroid_buf)?;
-                        let dist = canonical_distance_f32_x8_no_fma(
-                            centroid_metric,
-                            &index_query_f32,
-                            &centroid_buf,
-                        )?;
-                        if !dist.is_finite() {
-                            continue;
-                        }
+                        let dist = if centroids_are_f64 {
+                            let Some(d) = canonical_score_fsl_row_f64(
+                                centroid_metric,
+                                &index_query_f64,
+                                centroids,
+                                part_id,
+                            )?
+                            else {
+                                continue;
+                            };
+                            d
+                        } else {
+                            fsl_row_to_f32_buf(centroids, part_id, &mut centroid_buf)?;
+                            let d = canonical_distance_f32_x8_no_fma(
+                                centroid_metric,
+                                &index_query_f32,
+                                &centroid_buf,
+                            )?;
+                            if !d.is_finite() {
+                                continue;
+                            }
+                            d
+                        };
                         seg_parts.push(GlobalPartition {
                             seg_ord,
                             part_id: part_id as u32,
@@ -1537,7 +1592,13 @@ impl Scanner {
                     if let Some(max_np) = resolved_query.maximum_nprobes {
                         seg_parts.truncate(max_np);
                     }
-                    global_partitions.extend(seg_parts);
+                    // Reserve each segment's `min(minimum_nprobes, eligible)` nearest centroids
+                    // in Tier 0 so Page 1 always probes every segment's minimum floor even when
+                    // one segment dominates the globally nearest centroids.
+                    let seg_min = resolved_query.minimum_nprobes.min(seg_parts.len());
+                    let rest = seg_parts.split_off(seg_min);
+                    tier0_floor_partitions.extend(seg_parts);
+                    tier1_rest_partitions.extend(rest);
                     let score_scale =
                         if metric == MetricType::Cosine && is_quantized_index_type(index_type) {
                             0.5_f32
@@ -1552,13 +1613,25 @@ impl Scanner {
                     });
                 }
 
-                // Merge all per-segment eligible prefixes onto ONE global deterministic axis.
-                global_partitions.sort_unstable_by(|a, b| {
+                // Merge Tier 0 (per-segment minimum floor) followed by Tier 1 (remaining
+                // eligible centroids) onto ONE global deterministic axis. For single-segment
+                // tables, every Tier 0 centroid is <= every Tier 1 centroid so this order is
+                // identical to a single sorted centroid list.
+                tier0_floor_partitions.sort_unstable_by(|a, b| {
                     a.centroid_dist_key
                         .cmp(&b.centroid_dist_key)
                         .then_with(|| a.seg_ord.cmp(&b.seg_ord))
                         .then_with(|| a.part_id.cmp(&b.part_id))
                 });
+                tier1_rest_partitions.sort_unstable_by(|a, b| {
+                    a.centroid_dist_key
+                        .cmp(&b.centroid_dist_key)
+                        .then_with(|| a.seg_ord.cmp(&b.seg_ord))
+                        .then_with(|| a.part_id.cmp(&b.part_id))
+                });
+                min_floor_total = u32::try_from(tier0_floor_partitions.len()).unwrap_or(u32::MAX);
+                global_partitions = tier0_floor_partitions;
+                global_partitions.extend(tier1_rest_partitions);
             } else if let Some(target_frags) = &self.fragments {
                 fallback_fragments = target_frags.clone();
             } else if self.index_segments.is_none() {
@@ -1589,12 +1662,14 @@ impl Scanner {
             query: resolved_query,
             index_query,
             query_f32,
+            query_f64,
             metric,
             mode,
             band_width,
             segments: resolved_segments,
             explicit_index_segments: self.index_segments.is_some(),
             global_partitions,
+            min_floor_total,
             fallback_fragments,
             stale_rows,
             has_flat_branch,
@@ -4013,5 +4088,328 @@ mod tests {
         assert_eq!(refined_11.len(), expected_non_null);
         assert_eq!(refined_11, refined_64);
         assert!(refined_11.iter().all(|(id, _)| *id % 10 != 0));
+    }
+
+    #[tokio::test]
+    async fn vector_pagination_float64_large_offset_precision_flat_and_ivf_flat() {
+        use arrow_array::Float64Array;
+        use lance_arrow::FixedSizeListArrayExt;
+
+        init_test_clock();
+        let dir = tempdir().unwrap();
+        let uri = dir
+            .path()
+            .join("f64_precision")
+            .to_string_lossy()
+            .to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float64, true)), 1),
+                false,
+            ),
+        ]));
+        // Row 0: 100_000_000.0 (dist 0.0), Row 1: 100_000_001.0 (dist 1.0),
+        // Row 2: 100_000_002.0 (dist 4.0). All three round to the exact same f32!
+        let vals = Float64Array::from(vec![
+            100_000_000.0_f64,
+            100_000_001.0_f64,
+            100_000_002.0_f64,
+        ]);
+        let vec_col = FixedSizeListArray::try_new_from_values(vals, 1).unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![0, 1, 2])), Arc::new(vec_col)],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let query = Float64Array::from(vec![100_000_000.0_f64]);
+
+        // 1. Flat unindexed pagination with distance_range [0.5, 1.5) must return ONLY row 1 (dist 1.0).
+        let mut s = ds.scan();
+        s.nearest("vec", &query, 10)
+            .unwrap()
+            .distance_range(Some(0.5), Some(1.5))
+            .use_index(false);
+        s.paginate(PageRequest::new(NonZeroUsize::new(10).unwrap()));
+        let r = s
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let h = r.metadata_handle();
+        let batches: Vec<RecordBatch> = r.try_collect().await.unwrap();
+        let flat_rows: Vec<(i32, f32)> = batches
+            .iter()
+            .flat_map(|b| {
+                let ids = b.column_by_name("id").unwrap().as_primitive::<Int32Type>();
+                let dists = b
+                    .column_by_name(DIST_COL)
+                    .unwrap()
+                    .as_primitive::<Float32Type>();
+                (0..b.num_rows()).map(move |i| (ids.value(i), dists.value(i)))
+            })
+            .collect();
+        assert_eq!(flat_rows, vec![(1, 1.0_f32)]);
+        assert!(h.metadata().unwrap().next_page_token.is_none());
+
+        // 2. Indexed IVF_FLAT on Float64 must also preserve exact f64 subtraction precision.
+        let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
+        ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let mut s_idx = ds.scan();
+        s_idx
+            .nearest("vec", &query, 10)
+            .unwrap()
+            .distance_range(Some(0.5), Some(1.5));
+        s_idx.paginate(PageRequest::new(NonZeroUsize::new(10).unwrap()));
+        let r_idx = s_idx
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let h_idx = r_idx.metadata_handle();
+        let batches_idx: Vec<RecordBatch> = r_idx.try_collect().await.unwrap();
+        let idx_rows: Vec<(i32, f32)> = batches_idx
+            .iter()
+            .flat_map(|b| {
+                let ids = b.column_by_name("id").unwrap().as_primitive::<Int32Type>();
+                let dists = b
+                    .column_by_name(DIST_COL)
+                    .unwrap()
+                    .as_primitive::<Float32Type>();
+                (0..b.num_rows()).map(move |i| (ids.value(i), dists.value(i)))
+            })
+            .collect();
+        assert_eq!(idx_rows, vec![(1, 1.0_f32)]);
+        assert!(h_idx.metadata().unwrap().next_page_token.is_none());
+
+        // 3. Float64 Cosine self-match on [1.0, 5.0] with distance_range [0.0, 1.0) must not
+        // drop the exact match due to negative rounding error (-2.22e-16).
+        let cos_uri = dir
+            .path()
+            .join("f64_cosine_self_match")
+            .to_string_lossy()
+            .to_string();
+        let cos_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float64, true)), 2),
+                false,
+            ),
+        ]));
+        let cos_vals = Float64Array::from(vec![1.0_f64, 5.0_f64, -1.0_f64, -5.0_f64]);
+        let cos_vec_col = FixedSizeListArray::try_new_from_values(cos_vals, 2).unwrap();
+        let cos_batch = RecordBatch::try_new(
+            cos_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                Arc::new(cos_vec_col),
+            ],
+        )
+        .unwrap();
+        let cos_ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(cos_batch)], cos_schema),
+            &cos_uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let cos_query = Float64Array::from(vec![1.0_f64, 5.0_f64]);
+        let mut s_cos = cos_ds.scan();
+        s_cos
+            .nearest("vec", &cos_query, 10)
+            .unwrap()
+            .distance_metric(MetricType::Cosine)
+            .distance_range(Some(0.0), Some(1.0))
+            .use_index(false);
+        s_cos.paginate(PageRequest::new(NonZeroUsize::new(10).unwrap()));
+        let r_cos = s_cos
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let batches_cos: Vec<RecordBatch> = r_cos.try_collect().await.unwrap();
+        let cos_rows: Vec<(i32, f32)> = batches_cos
+            .iter()
+            .flat_map(|b| {
+                let ids = b.column_by_name("id").unwrap().as_primitive::<Int32Type>();
+                let dists = b
+                    .column_by_name(DIST_COL)
+                    .unwrap()
+                    .as_primitive::<Float32Type>();
+                (0..b.num_rows()).map(move |i| (ids.value(i), dists.value(i)))
+            })
+            .collect();
+        assert_eq!(cos_rows, vec![(0, 0.0_f32)]);
+    }
+
+    #[tokio::test]
+    async fn vector_pagination_multisegment_progressive_honors_per_segment_minimum_nprobes_page_one()
+     {
+        use crate::dataset::WriteMode;
+        use lance_arrow::FixedSizeListArrayExt;
+
+        init_test_clock();
+        let dir = tempdir().unwrap();
+        let uri = dir
+            .path()
+            .join("multiseg_min_nprobes")
+            .to_string_lossy()
+            .to_string();
+        let dim = 2usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
+                false,
+            ),
+        ]));
+
+        // Segment A: 50 distinct clusters at x in [10.0, 59.0] (50 partitions, 200 rows).
+        // Every centroid in Segment A has squared L2 distance in [100, 3481] to query [0.0, 0.0],
+        // so all 40 globally nearest centroids fall in Segment A.
+        let mut ids_a = Vec::new();
+        let mut vals_a = Vec::new();
+        let mut id = 0i32;
+        for c in 0..50 {
+            let cx = 10.0_f32 + c as f32;
+            for j in 0..4 {
+                ids_a.push(id);
+                id += 1;
+                vals_a.push(cx + (j as f32) * 0.01);
+                vals_a.push(0.0_f32);
+            }
+        }
+        let batch_a = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids_a)),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(Float32Array::from(vals_a), dim as i32)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch_a)], schema.clone()),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let frag_a = ds.fragments()[0].id as u32;
+
+        // Segment B (appended separate index segment): 1 partition whose centroid sits far
+        // from [0, 0] (~x = 1000.0, dist ~ 1_000_000 >> all 50 Segment A centroids!),
+        // PLUS one exact match row `id = 9999` at [0.0, 0.0] (dist = 0.0 << every Segment A row!).
+        let mut ids_b = Vec::new();
+        let mut vals_b = Vec::new();
+        ids_b.push(9999);
+        vals_b.push(0.0_f32);
+        vals_b.push(0.0_f32);
+        for j in 0..50 {
+            ids_b.push(10_000 + j);
+            vals_b.push(1000.0_f32 + (j as f32) * 0.01);
+            vals_b.push(0.0_f32);
+        }
+        let batch_b = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids_b)),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(Float32Array::from(vals_b), dim as i32)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch_b)], schema),
+            &uri,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let frag_b = ds.fragments()[1].id as u32;
+
+        let params_a =
+            VectorIndexParams::with_ivf_flat_params(MetricType::L2, IvfBuildParams::new(50));
+        let seg_a =
+            crate::index::CreateIndexBuilder::new(&mut ds, &["vec"], IndexType::Vector, &params_a)
+                .name("vec_idx".into())
+                .fragments(vec![frag_a])
+                .execute_uncommitted()
+                .await
+                .unwrap();
+        let params_b =
+            VectorIndexParams::with_ivf_flat_params(MetricType::L2, IvfBuildParams::new(1));
+        let seg_b =
+            crate::index::CreateIndexBuilder::new(&mut ds, &["vec"], IndexType::Vector, &params_b)
+                .name("vec_idx".into())
+                .fragments(vec![frag_b])
+                .execute_uncommitted()
+                .await
+                .unwrap();
+        ds.commit_existing_index_segments("vec_idx", "vec", vec![seg_a, seg_b])
+            .await
+            .unwrap();
+        let segs = ds.load_indices_by_name("vec_idx").await.unwrap();
+        assert_eq!(segs.len(), 2, "expected two distinct IVF segments");
+
+        // Progressive mode with minimum_nprobes(1), no maximum, search_effort(0.5):
+        // Even with max_results = page_size = 1, Page 1 MUST probe Segment B's nearest
+        // centroid and return exact match id=9999!
+        let query = Float32Array::from(vec![0.0_f32, 0.0_f32]);
+        for (page_size, max_results) in [(1usize, Some(1usize)), (5usize, None)] {
+            let mut s = ds.scan();
+            s.nearest("vec", &query, 10)
+                .unwrap()
+                .minimum_nprobes(1)
+                .search_effort(0.5)
+                .unwrap();
+            let mut req = PageRequest::new(NonZeroUsize::new(page_size).unwrap())
+                .with_vector_ordering_mode(VectorPaginationMode::ProgressiveRelaxed);
+            if let Some(cap) = max_results {
+                req = req.with_max_results(cap);
+            }
+            s.paginate(req);
+            let r = s
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await
+                .unwrap();
+            let h = r.metadata_handle();
+            let batches: Vec<RecordBatch> = r.try_collect().await.unwrap();
+            let page1_ids: Vec<i32> = batches
+                .iter()
+                .flat_map(|b| {
+                    let ids = b.column_by_name("id").unwrap().as_primitive::<Int32Type>();
+                    (0..b.num_rows()).map(move |i| ids.value(i))
+                })
+                .collect();
+            assert_eq!(page1_ids.len(), page_size);
+            assert_eq!(
+                page1_ids[0], 9999,
+                "Segment B's exact match must be returned on Page 1 via per-segment minimum_nprobes(1)"
+            );
+            if max_results == Some(1) {
+                assert!(h.metadata().unwrap().next_page_token.is_none());
+            }
+        }
     }
 }
