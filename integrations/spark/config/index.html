@@ -1363,6 +1363,9 @@ shown above, or use the <code>DataFrameWriterV2</code> API:</p>
 </span><span id="__span-45-3"><a id="__codelineno-45-3" name="__codelineno-45-3" href="#__codelineno-45-3"></a>    <span class="o">.</span><span class="n">tableProperty</span><span class="p">(</span><span class="s2">"file_format_version"</span><span class="p">,</span> <span class="s2">"2.2"</span><span class="p">)</span> \
 </span><span id="__span-45-4"><a id="__codelineno-45-4" name="__codelineno-45-4" href="#__codelineno-45-4"></a>    <span class="o">.</span><span class="n">create</span><span class="p">()</span>
 </span></code></pre></div>
+<p>A <code>file_format_version</code> write option, such as <code>.option("file_format_version", "2.1")</code>, overrides
+the table's version for the create. If it is below <code>2.2</code> while the blob columns are blob v2, the
+create is rejected before any data is written.</p>
 <p>Setting only <code>file_format_version</code> does not enable blob encoding. Without
 <code>&lt;column&gt;.lance.encoding = blob</code>, the column is written as plain <code>BINARY</code>.</p>
       </article>
