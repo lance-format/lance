@@ -2577,18 +2577,31 @@ impl Dataset {
         })
     }
 
-    fn restore(&mut self) -> PyResult<()> {
+    #[pyo3(signature = (*, commit_message = None))]
+    fn restore(&mut self, commit_message: Option<String>) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
-        rt().block_on(None, new_self.restore())?
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
+        rt().block_on(None, new_self.restore_with_transaction_properties(props))?
             .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
-    fn restore_from(&mut self, expected_latest_version: u64) -> PyResult<()> {
+    #[pyo3(signature = (expected_latest_version, *, commit_message = None))]
+    fn restore_from(
+        &mut self,
+        expected_latest_version: u64,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
-        rt().block_on(None, new_self.restore_from(expected_latest_version))?
-            .infer_error()?;
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
+        rt().block_on(
+            None,
+            new_self.restore_from_with_transaction_properties(expected_latest_version, props),
+        )?
+        .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
