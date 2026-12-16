@@ -773,15 +773,53 @@ async fn projected_siblings(
         },
     )
     .await;
-    let metrics = ds
-        .evacuate_blob_packs(PackEvacuationOptions {
-            columns: vec![format!("{prefix}.a")],
-            ..force()
-        })
-        .await
-        .unwrap();
-    assert_eq!(metrics.fragments_rewritten, 1);
+    let options = PackEvacuationOptions {
+        columns: vec![format!("{prefix}.a")],
+        ..force()
+    };
+    let original_version = ds.version_id();
+    let original_files = data_files(&dir);
+    let result = ds.evacuate_blob_packs(options).await;
     let ds = Arc::new(Dataset::open(&dir).await.unwrap());
+    if version == LanceFileVersion::V2_2 {
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("would split a nested column"),
+            "{error}"
+        );
+        assert_eq!(ds.version_id(), original_version);
+        assert_eq!(data_files(&dir), original_files);
+        let blobs = std::path::Path::new(dir.as_ref()).join("_blobs");
+        assert_eq!(fs::read_dir(blobs).unwrap().count(), 1);
+
+        // A v15 projection of `b` must find its ancestors in the same file,
+        // without restoring `a` as a validity carrier.
+        let files = &ds.manifest.fragments[0].files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].covered_field_ids(ds.schema()),
+            ds.schema().field_ids().into_iter().collect()
+        );
+
+        // Routine evacuation of both leaves would also split the parent.
+        // Inspect staging directly so cleanup cannot hide a payload write.
+        let mut artifacts = CommitArtifacts::new();
+        let error = stage(
+            &ds.table_view().to_table(),
+            &PackEvacuationOptions::default(),
+            &PinnedObjects::default(),
+            &mut artifacts,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("would split a nested column"),
+            "{error}"
+        );
+        assert!(artifacts.is_empty());
+    } else {
+        assert_eq!(result.unwrap().fragments_rewritten, 1);
+    }
     if !list {
         for (name, expected) in [("parent.a", b"02"), ("parent.b", b"35")] {
             let files = ds.take_blobs_by_indices(&[0, 2], name).await.unwrap();

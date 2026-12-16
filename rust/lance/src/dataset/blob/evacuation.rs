@@ -80,6 +80,8 @@ impl Dataset {
     /// detached snapshots and version hints. Ordinary unpinned history can expire.
     /// `force` also moves dense and pinned packs. Physical deletion still requires
     /// removing any remaining references, expiring old snapshots and running cleanup.
+    /// On file format 2.2, a rewrite that would separate a nested Blob from its
+    /// siblings is rejected before staging to preserve compatibility with older readers.
     /// A concurrent commit rejects this operation so a retry can reassess liveness.
     ///
     /// ```

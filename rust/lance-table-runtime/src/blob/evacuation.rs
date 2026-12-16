@@ -13,6 +13,7 @@ use lance_core::{
     datatypes::{BlobHandling, Schema},
     utils::deletion::DeletionVector,
 };
+use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{BatchStream, RecordBatchStreamAdapter};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
@@ -575,8 +576,30 @@ pub async fn stage(
     let mut plan = candidates(table, options).await?;
     let mut metrics = PackEvacuationMetrics::default();
     let selected = select_objects(options, pinned, &mut plan).await?;
+    for object in &selected {
+        plan.columns.extend(&object.candidate.columns);
+    }
+    // Replacements are written one leaf at a time, even when every sibling is
+    // selected. A v15 reader projecting a sibling from another file restores
+    // the logical Blob instead of its descriptor to read the parent's validity.
+    if table.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V2_2 {
+        let fields = plan
+            .columns
+            .iter()
+            .map(|&(_, field)| field)
+            .collect::<HashSet<_>>();
+        for (field, path) in blob_leaf_paths(table.schema()) {
+            if fields.contains(&field) && path.iter().any(|f| f.id != field && f.children.len() > 1)
+            {
+                return Err(Error::invalid_input(format!(
+                    "Evacuating {} would split a nested column across files on Lance 2.2",
+                    table.schema().field_path(field)?
+                )));
+            }
+        }
+    }
     let inventory = artifacts.blob_payloads.get_or_insert_default();
-    let locations = copy_selected(table, selected, &mut plan, &mut metrics, inventory).await?;
+    let locations = copy_selected(table, selected, plan.bases, &mut metrics, inventory).await?;
     let locations = Arc::new(locations);
     let mut replacements = Vec::with_capacity(plan.columns.len());
     let mut previous = None;
@@ -884,7 +907,7 @@ fn apply_budget(objects: &mut Vec<Selected>, plan: &Plan, mut remaining: u64) {
 async fn copy_selected(
     table: &Table,
     selected: Vec<Selected>,
-    plan: &mut Plan,
+    bases: Bases,
     metrics: &mut PackEvacuationMetrics,
     inventory: &BlobPayloadInventory,
 ) -> Result<Relocations> {
@@ -909,11 +932,9 @@ async fn copy_selected(
             .checked_add(live)
             .ok_or_else(|| Error::invalid_input("Evacuation byte count overflow"))?;
         metrics.estimated_bytes_reclaimed += dead;
-        plan.columns.extend(candidate.columns);
         let mut moved = Vec::with_capacity(ranges.len());
         if !ranges.is_empty() {
-            let reader = plan
-                .bases
+            let reader = bases
                 .store(candidate.request.store)?
                 .open_with_size_u64(&candidate.request.path, size)
                 .await?;
@@ -958,7 +979,7 @@ async fn copy_selected(
         writer.finish().await?;
     }
     Ok(Relocations {
-        bases: std::mem::take(&mut plan.bases),
+        bases,
         objects: locations,
     })
 }
