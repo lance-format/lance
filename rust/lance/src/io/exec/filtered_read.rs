@@ -2620,9 +2620,21 @@ impl FilteredReadInternalPlan {
 }
 
 impl FilteredReadExec {
-    // Rebuilt execution nodes keep read hints even when their new projection
-    // differs. Each hint is resolved against the fields actually read.
-    fn carry_read_estimates(&self, mut rebuilt: Self) -> Self {
+    /// Copies read estimates to a rebuilt node for the same dataset snapshot.
+    /// Field hints are matched at read time. The aggregate bytes per row used
+    /// for statistics transfer only when the output schema is unchanged.
+    /// If the snapshots cannot be matched, returns the rebuilt node unchanged.
+    ///
+    /// ```
+    /// # use lance::io::exec::filtered_read::FilteredReadExec;
+    /// # fn example(source: &FilteredReadExec, rebuilt: FilteredReadExec) -> FilteredReadExec {
+    /// source.carry_read_estimates(rebuilt)
+    /// # }
+    /// ```
+    pub fn carry_read_estimates(&self, mut rebuilt: Self) -> Self {
+        if !column_width::same_snapshot(&self.dataset, &rebuilt.dataset) {
+            return rebuilt;
+        }
         rebuilt.decoded_column_widths = self.decoded_column_widths.clone();
         if rebuilt.schema() == self.schema() {
             rebuilt.bytes_per_row = self.bytes_per_row;
