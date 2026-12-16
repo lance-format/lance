@@ -473,20 +473,14 @@ impl MemTableFlusher {
         })
     }
 
-    /// Write the data file in insert (forward) order.
-    ///
-    /// Returns the total number of rows written and the within-generation
-    /// deletion vector marking every older duplicate of each primary key (see
-    /// [`compute_dedup_deletions`]). Forward order keeps the data file, the
-    /// incrementally-built indexes, and the deletion-vector offsets in one
-    /// position space (newest = largest offset) with no remap.
     /// Write the generation's data file, its Bloom filter, and its standalone
     /// primary-key dedup index (a sidecar the block-list opens by path, not a
     /// manifest index).
     ///
     /// The sidecars read only the memtable, so they upload while the data file
     /// does. A reserved target can be shared with another writer epoch, so its
-    /// sidecars still wait for the data file and a fence check.
+    /// sidecars still wait for the data file and a fence check. Both sidecars
+    /// run to completion even when one fails, so neither is left half-written.
     async fn write_data_and_sidecars(
         &self,
         gen_path: &Path,
@@ -497,11 +491,12 @@ impl MemTableFlusher {
     ) -> Result<(usize, RoaringBitmap, Dataset)> {
         let bloom_path = gen_path.clone().join("bloom_filter.bin");
         let sidecars = async {
-            tokio::try_join!(
+            let (bloom, pk_index) = tokio::join!(
                 self.write_bloom_filter(&bloom_path, memtable.bloom_filter()),
                 self.create_pk_index(gen_path, memtable.indexes()),
-            )
-            .map(|_| ())
+            );
+            pk_index?;
+            bloom
         };
         let data = self.write_data_file(
             gen_path,
@@ -520,6 +515,13 @@ impl MemTableFlusher {
         Ok(written)
     }
 
+    /// Write the data file in insert (forward) order.
+    ///
+    /// Returns the total number of rows written and the within-generation
+    /// deletion vector marking every older duplicate of each primary key (see
+    /// [`compute_dedup_deletions`]). Forward order keeps the data file, the
+    /// incrementally-built indexes, and the deletion-vector offsets in one
+    /// position space (newest = largest offset) with no remap.
     #[instrument(name = "mt_write_data_file", level = "debug", skip_all, fields(path = %path))]
     async fn write_data_file(
         &self,
