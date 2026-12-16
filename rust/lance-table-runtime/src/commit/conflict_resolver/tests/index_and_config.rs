@@ -1491,6 +1491,61 @@ async fn test_add_bases_with_zero_id() {
 }
 
 #[test]
+fn test_compaction_updates_of_one_shard_conflict() {
+    // Two Updates that each advance a shard's watermark compact overlapping
+    // generations, even without key filters to intersect.
+    let shard = Uuid::new_v4();
+    let update = |generation: u64| Operation::Update {
+        removed_fragment_ids: vec![],
+        updated_fragments: vec![],
+        new_fragments: vec![],
+        fields_modified: vec![],
+        mem_wal_dir_id: Some(String::new()),
+        compacted_sstables: vec![CompactedSsTable::new(shard, generation)],
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode: None,
+        inserted_rows_filter: None,
+        updated_fragment_offsets: None,
+    };
+    let rebase = |to_commit: u64| TransactionRebase {
+        row_history: None,
+        transaction: Transaction::new(0, update(to_commit), None),
+        initial_fragments: HashMap::new(),
+        modified_fragment_ids: HashSet::new(),
+        affected_rows: None,
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: None,
+        untagged_reuse: None,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+    };
+    let committed = Transaction::new(0, update(2), None);
+
+    let result = rebase(3).check_txn(&committed, 1);
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{result:?}"
+    );
+    let result = rebase(2).check_txn(&committed, 1);
+    assert!(
+        matches!(result, Err(Error::IncompatibleTransaction { .. })),
+        "{result:?}"
+    );
+
+    let append = Transaction::new(0, Operation::Append { fragments: vec![] }, None);
+    let result = rebase(3).check_txn(&append, 1);
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn test_compacted_sstables_conflict_lower_generation_fails() {
     // Test: committed generation >= to_commit generation should be incompatible (no retry)
     let shard = Uuid::new_v4();

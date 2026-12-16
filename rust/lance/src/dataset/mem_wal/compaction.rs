@@ -265,6 +265,7 @@ impl CompactSsTablesByReference {
             });
         };
         check_consecutive(&sstables, watermark)?;
+        let start_watermark = watermark;
 
         let pk_ids: Vec<i32> = dataset
             .schema()
@@ -375,16 +376,19 @@ impl CompactSsTablesByReference {
                             compacted_generation: watermark.unwrap_or(0),
                         });
                     }
-                    if let Some(w) = watermark
-                        && loaded.first().is_some_and(|s| s.sstable.generation <= w)
-                    {
-                        // Another compactor took a prefix of the generations;
-                        // its keys may now be in the base, so plan again.
+                    // A moved watermark (a concurrent compaction, or a restore) or
+                    // a lost base path invalidates the plan: replan from scratch.
+                    let bases_lost = base_ids
+                        .iter()
+                        .flatten()
+                        .any(|id| !dataset.manifest().base_paths.contains_key(id));
+                    if watermark != start_watermark || bases_lost {
                         return Err(Error::retryable_commit_conflict_source(
                             dataset.manifest().version,
                             format!(
-                                "shard {} was compacted through generation {w} concurrently",
-                                self.shard_id
+                                "shard {} changed concurrently (compacted generation {:?}, \
+                                 was {:?}; base paths lost: {bases_lost})",
+                                self.shard_id, watermark, start_watermark
                             )
                             .into(),
                         ));

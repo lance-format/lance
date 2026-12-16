@@ -586,7 +586,8 @@ impl<'a> TransactionRebase<'a> {
                     // If current transaction has primary key conflict detection,
                     // we can't safely commit against an Append because we don't
                     // know if the appended rows conflict with inserted rows.
-                    if self_inserted_rows_filter.is_some() {
+                    // The same holds for an SSTable compaction without key filter.
+                    if self_inserted_rows_filter.is_some() || !self_compacted_sstables.is_empty() {
                         return Err(self.retryable_conflict_err(other_transaction, other_version));
                     }
                     Ok(())
@@ -616,9 +617,25 @@ impl<'a> TransactionRebase<'a> {
                 Operation::Update {
                     updated_fragments,
                     removed_fragment_ids,
+                    compacted_sstables: other_compacted_sstables,
                     ..
+                } => {
+                    // Two compactions of one shard overlap in generations even
+                    // when neither carries a key filter.
+                    self.check_compacted_sstables_conflict(
+                        other_compacted_sstables,
+                        self_compacted_sstables,
+                        other_transaction,
+                        other_version,
+                    )?;
+                    self.check_named_row_changes(
+                        updated_fragments,
+                        removed_fragment_ids,
+                        other_transaction,
+                        other_version,
+                    )
                 }
-                | Operation::Delete {
+                Operation::Delete {
                     updated_fragments,
                     deleted_fragment_ids: removed_fragment_ids,
                     ..
