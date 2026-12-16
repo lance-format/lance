@@ -3751,6 +3751,11 @@ def test_to_pandas_blob_only_fragment_slices(tmp_path):
     frame = ds.to_pandas(columns=["blob"], fragment_slices=split)
     assert [blob.readall() for blob in frame["blob"]] == [b"c", b"d"]
 
+    scanner = ds.scanner(columns=["blob"], fragment_slices=split)
+    split.clear()
+    replayed = scanner.to_pandas(blob_mode="bytes")
+    assert replayed["blob"].tolist() == [b"c", b"d"]
+
 
 def test_scanner_to_pandas_blob_empty_result(dataset_for_pandas_blob_tests):
     df = dataset_for_pandas_blob_tests.scanner(

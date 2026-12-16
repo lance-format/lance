@@ -162,6 +162,16 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
         if value is None or key == "_scan_stats_callback":
             # A bound callback must still notify the caller's original object.
             return value
+        # FragmentSlice is frozen, but subclasses and integer-like fields can
+        # carry mutable state that still needs a deep copy.
+        if key == "_fragment_slices" and all(
+            type(s) is FragmentSlice
+            and type(s.fragment_id) is int
+            and type(s.row_offset) is int
+            and type(s.row_count) is int
+            for s in value
+        ):
+            return tuple(value)
         if key == "_fragments":
             return tuple(value)
         try:
