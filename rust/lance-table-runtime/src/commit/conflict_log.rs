@@ -48,7 +48,8 @@ pub fn exact_keys(
     filter: &lance_table::format::key_existence::KeyExistenceFilter,
 ) -> Option<usize> {
     match &filter.filter {
-        lance_table::format::key_existence::FilterType::ExactSet(hashes) => Some(hashes.len()),
+        lance_table::format::key_existence::FilterType::ExactSet(hashes)
+        | lance_table::format::key_existence::FilterType::Xxh64Set(hashes) => Some(hashes.len()),
         _ => None,
     }
 }
