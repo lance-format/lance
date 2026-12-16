@@ -2456,7 +2456,7 @@ async fn read_file_with_mutated_bytes(
     )
     .await
     .unwrap();
-    file_reader
+    let result = file_reader
         .read_stream(
             lance_io::ReadBatchParams::RangeFull,
             1024,
@@ -2465,7 +2465,11 @@ async fn read_file_with_mutated_bytes(
         )
         .await?
         .try_collect::<Vec<_>>()
-        .await
+        .await;
+    if let Err(error) = &result {
+        super::error_context::check_decode_errors(file_reader, &fs.tmp_path, error).await;
+    }
+    result
 }
 
 #[tokio::test]
