@@ -1045,25 +1045,26 @@ impl Table {
         uri: &str,
         session: &TableSession,
         prefetched_tail: Option<PrefetchedManifestTail>,
+        on_manifest_open: fn(),
     ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
         let has_prefetched_tail = prefetched_tail.is_some();
         let read = ManifestRead::Ordinary(prefetched_tail.map_or(
             OrdinaryManifestRead::Storage,
             OrdinaryManifestRead::PrefetchedTail,
         ));
+        let load = async |location: &mut ManifestLocation, session: &TableSession| {
+            on_manifest_open();
+            Self::load_manifest_sections(object_store, location, uri, session, read).await
+        };
         if session.require_manifest_etag && manifest_location.e_tag.is_none() {
             // A live branch can reuse a deleted version number. Keep the manifest
             // and its inline transaction and index metadata out of the shared caches.
             let isolated = session.with_cache_identity(None);
-            let sections =
-                Self::load_manifest_sections(object_store, manifest_location, uri, &isolated, read)
-                    .await?;
+            let sections = load(manifest_location, &isolated).await?;
             return Ok((Arc::new(sections.manifest), None));
         }
         if manifest_location.size.is_none() {
-            let sections =
-                Self::load_manifest_sections(object_store, manifest_location, uri, session, read)
-                    .await?;
+            let sections = load(manifest_location, session).await?;
             return Ok((Arc::new(sections.manifest), sections.indices));
         }
         let metadata_cache = session.metadata_cache().for_dataset(uri);
@@ -1077,9 +1078,7 @@ impl Table {
                 return Ok((cached, None));
             }
         }
-        let sections =
-            Self::load_manifest_sections(object_store, manifest_location, uri, session, read)
-                .await?;
+        let sections = load(manifest_location, session).await?;
         let loaded = Arc::new(sections.manifest);
         if manifest_location.size.is_some()
             && (!session.require_manifest_etag || manifest_location.e_tag.is_some())
@@ -1106,7 +1105,7 @@ impl Table {
         session: &TableSession,
     ) -> Result<Arc<Manifest>> {
         let mut location = manifest_location.clone();
-        Self::get_manifest_with_tail(object_store, &mut location, uri, session, None)
+        Self::get_manifest_with_tail(object_store, &mut location, uri, session, None, || {})
             .await
             .map(|(manifest, _)| manifest)
     }

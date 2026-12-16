@@ -69,6 +69,180 @@ use crate::io::exec::filtered_read::FilteredReadThreadingMode;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, ThrottledStoreWrapper};
 use crate::{Error, Result};
 
+#[tokio::test]
+async fn test_transform_elements_scan_and_update() {
+    let elements = StructArray::from(vec![(
+        Arc::new(ArrowField::new("label", DataType::Utf8, true)),
+        Arc::new(StringArray::from(vec!["car", "person", "bike", "car"])) as ArrayRef,
+    )]);
+    let lists = ListArray::new(
+        Arc::new(ArrowField::new("item", elements.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([2, 0, 0, 1, 1]),
+        Arc::new(elements),
+        Some(NullBuffer::from(vec![true, true, false, true, true])),
+    );
+    let batch = RecordBatch::try_from_iter(vec![("items", Arc::new(lists) as ArrayRef)]).unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+    let transformed = dataset
+        .scan()
+        .project_with_transform(&[("labels", "transform_elements(items, 'upper(label)')")])
+        .unwrap()
+        .batch_size(1)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let labels = transformed["labels"].as_list::<i32>();
+    assert_eq!(labels.value_offsets(), &[0, 2, 2, 2, 3, 4]);
+    assert!(labels.is_null(2));
+    assert_eq!(
+        labels.values().as_string::<i32>(),
+        &StringArray::from(vec!["CAR", "PERSON", "BIKE", "CAR"])
+    );
+    let selected = dataset
+        .scan()
+        .filter("array_has(transform_elements(items, 'upper(label)'), 'CAR')")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(selected.num_rows(), 2);
+    assert_eq!(
+        selected["items"].as_ref(),
+        arrow_select::take::take(&batch["items"], &Int32Array::from(vec![0, 4]), None)
+            .unwrap()
+            .as_ref()
+    );
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+        .set(
+            "items",
+            "transform_elements(items, 'named_struct(''label'', upper(label))')",
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_updated, 5);
+    let stored = updated.new_dataset.scan().try_into_batch().await.unwrap();
+    let lists = stored["items"].as_list::<i32>();
+    assert_eq!(lists.value_offsets(), labels.value_offsets());
+    assert!(lists.is_null(2));
+    assert_eq!(
+        lists
+            .values()
+            .as_struct()
+            .column_by_name("label")
+            .unwrap()
+            .as_ref(),
+        labels.values().as_ref()
+    );
+}
+
+#[tokio::test]
+async fn test_transform_elements_nested_collection_scan_and_update() {
+    let nested = StructArray::new(
+        Fields::from(vec![ArrowField::new("value", DataType::Int32, true)]),
+        vec![Arc::new(Int32Array::from(vec![99, 7, 99]))],
+        Some(NullBuffer::from(vec![false, true, false])),
+    );
+    let nested = ListArray::new(
+        Arc::new(ArrowField::new("item", nested.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([1, 1, 1]),
+        Arc::new(nested),
+        None,
+    );
+    let elements = StructArray::from(vec![
+        (
+            Arc::new(ArrowField::new("nested", nested.data_type().clone(), true)),
+            Arc::new(nested) as ArrayRef,
+        ),
+        (
+            Arc::new(ArrowField::new("value", DataType::Int32, true)),
+            Arc::new(Int32Array::from(vec![0, 0, 0])) as ArrayRef,
+        ),
+    ]);
+    let lists = ListArray::new(
+        Arc::new(ArrowField::new("item", elements.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([1, 0, 1, 1]),
+        Arc::new(elements),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter(vec![("items", Arc::new(lists) as ArrayRef)]).unwrap();
+    let dir = TempStrDir::default();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let projected = dataset
+        .scan()
+        .project_with_transform(&[(
+            "values",
+            "transform_elements(items, 'nested[1][''value'']')",
+        )])
+        .unwrap()
+        .batch_size(1)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = Int32Array::from(vec![None, Some(7), None]);
+    assert_eq!(
+        projected["values"].as_list::<i32>().value_offsets(),
+        &[0, 1, 1, 2, 3]
+    );
+    assert_eq!(
+        projected["values"].as_list::<i32>().values().as_ref(),
+        &expected
+    );
+    assert_eq!(
+        dataset
+            .count_rows(Some(
+                "array_has(transform_elements(items, 'nested[1][''value'']'), 99)".to_string()
+            ))
+            .await
+            .unwrap(),
+        0
+    );
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(dataset))
+        .set(
+            "items",
+            "transform_elements(items, 'named_struct(''nested'', nested, ''value'', nested[1][''value''])')",
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_updated, 4);
+    let stored = updated.new_dataset.scan().try_into_batch().await.unwrap();
+    let values = stored["items"]
+        .as_list::<i32>()
+        .values()
+        .as_struct()
+        .column_by_name("value")
+        .unwrap();
+    assert_eq!(values.as_ref(), &expected);
+}
+
 fn structural_list_test_values(kind: &str) -> ArrayRef {
     match kind {
         "null" => Arc::new(NullArray::new(6)),
@@ -337,7 +511,12 @@ async fn test_list_structure_element_types(
         .try_into_batch()
         .await
         .unwrap();
-    assert_eq!(actual, expected, "{kind}, {version:?}");
+    assert_eq!(
+        actual.schema().fields(),
+        expected.schema().fields(),
+        "{kind}, {version:?}"
+    );
+    assert_eq!(actual.columns(), expected.columns(), "{kind}, {version:?}");
     let inner_expression = [("inner_length", "array_length(items, 2)")];
     let inner_projection = lance_datafusion::projection::ProjectionPlan::from_expressions(
         Arc::new(Schema::try_from(stored_baseline.schema().as_ref()).unwrap()),

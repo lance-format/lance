@@ -2034,9 +2034,10 @@ fn prune_rebound_fields_from_indices(
         return Ok(());
     };
     for index in indices.iter_mut() {
+        let dependency_fields = index.dependency_fields();
         let affected_field = fields.iter().copied().find(|field| {
-            field_affects_index(*field, &index.fields, base_schema)
-                || field_affects_index(*field, &index.fields, working_schema)
+            field_affects_index(*field, &dependency_fields, base_schema)
+                || field_affects_index(*field, &dependency_fields, working_schema)
         });
         let Some(bitmap) = index.fragment_bitmap.as_mut() else {
             if !is_system_index(index)
@@ -2192,6 +2193,8 @@ fn validate_index_segment_sets(
             covered |= bitmap;
         }
     }
+    Transaction::validate_index_segment_result_domains(indices, |name| touched.contains(name))
+        .map_err(ApplyError::rejected)?;
     Ok(())
 }
 
@@ -2234,8 +2237,8 @@ fn load_mem_wal_details(
 mod tests {
     use super::*;
     use crate::feature_flags::{
-        FLAG_FRAGMENT_REUSE_INDEX, FLAG_MIXED_DATA_FILE_VERSIONS, FLAG_NON_REUSABLE_FIELD_IDS,
-        FLAG_OBJECT_METADATA, MANAGED_BLOBS_META_KEY,
+        FLAG_FRAGMENT_REUSE_INDEX, FLAG_MANAGED_BLOBS, FLAG_MIXED_DATA_FILE_VERSIONS,
+        FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA, MANAGED_BLOBS_META_KEY,
     };
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
     use crate::format::{DataFile, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID};
@@ -2266,10 +2269,11 @@ mod tests {
     use crate::transaction::test_support::{
         default_build_config, make_stable_row_id_manifest, sample_index_metadata, sample_manifest,
     };
-    use crate::transaction::{DataReplacementGroup, Operation, UpdateMap};
+    use crate::transaction::{DataReplacementGroup, Operation, UpdateMap, UpdateMapEntry};
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
     use lance_arrow::BLOB_META_KEY;
     use lance_core::Result;
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
     use lance_core::{ROW_ADDR, ROW_ID, ROW_ID_FIELD_ID};
     use lance_file::version::ConcreteFileVersion;
     use roaring::RoaringBitmap;
@@ -3380,6 +3384,15 @@ mod tests {
 
         assert_ne!(manifest.reader_feature_flags & FLAG_MANAGED_BLOBS, 0);
         assert_ne!(manifest.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
+
+        // Non-Blob tables do not activate FLAG_MANAGED_BLOBS on unrelated metadata edits.
+        let untouched = apply(
+            &backed_manifest(),
+            vec![set_schema_metadata("note", "unrelated")],
+        )
+        .unwrap();
+        assert_eq!(untouched.reader_feature_flags & FLAG_MANAGED_BLOBS, 0);
+        assert_eq!(untouched.writer_feature_flags & FLAG_MANAGED_BLOBS, 0);
 
         let error = apply(
             &backed_manifest(),
@@ -5283,5 +5296,132 @@ mod tests {
         );
         let err = state.apply_step_checked(&step).err().unwrap();
         assert!(matches!(err, Error::Internal { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn test_v2_primary_key_accepts_on() {
+        let mut manifest = backed_manifest();
+        manifest.schema.fields[0].nullable = false;
+        let update_map = UpdateMap {
+            update_entries: vec![UpdateMapEntry {
+                key: LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
+                value: Some("on".to_string()),
+            }],
+            replace: false,
+        };
+
+        let next = apply(
+            &manifest,
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_field_metadata(FieldRef::Committed(0), update_map),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            next.schema
+                .field_by_id(0)
+                .unwrap()
+                .unenforced_primary_key_position,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_v2_rebind_covering_field_withdraws_independent_covering_index() {
+        let manifest = backed_manifest();
+        let manifest = apply(
+            &manifest,
+            vec![
+                Action::AddField(AddField::new(0, added_field("extra"))),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Committed(0),
+                        one_column_file("extra.lance"),
+                        vec![FieldRef::Local(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let mut idx = sample_index_metadata("cov_idx");
+        idx.fields = vec![0];
+        idx.covering_fields = vec![1];
+        idx.fragment_bitmap = Some(roaring::RoaringBitmap::from_iter([0]));
+
+        let (_, next_indices) =
+            apply_with_indices(&manifest, replace_field_data(0, 1, true), vec![idx]).unwrap();
+        assert!(
+            !next_indices[0]
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|bm| bm.contains(0))
+        );
+    }
+
+    #[test]
+    fn test_v2_rejects_mixed_row_id_and_row_addr_index_segments() {
+        let manifest = backed_manifest();
+        let btree_details = Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.BTreeIndexDetails".to_string(),
+            value: Vec::new(),
+        });
+
+        let mut existing = sample_index_metadata("btree_idx");
+        existing.index_details = Some(btree_details.clone());
+        existing.index_version = 0;
+        existing.fragment_bitmap = Some(roaring::RoaringBitmap::from_iter([0]));
+        assert!(!existing.results_are_row_addrs());
+
+        let err = try_apply_onto(
+            &manifest,
+            vec![existing],
+            vec![
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(0),
+                    physical_rows: 4,
+                    row_id_meta: None,
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        one_column_file("frag1.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        uuid: Uuid::new_v4(),
+                        name: "btree_idx".into(),
+                        fields: vec![FieldRef::Committed(0)],
+                        covering_fields: Vec::new(),
+                        index_details: Some(btree_details),
+                        index_version: 1,
+                        covered_fragments: Some(vec![Ref::Local(0)]),
+                        files: Vec::new(),
+                        base: None,
+                        created_at: None,
+                        dataset_version: None,
+                        data_change: true,
+                        minor_version: 0,
+                    })
+                    .unwrap(),
+                ),
+            ],
+        );
+        assert!(matches!(
+            err,
+            ApplyError::Rejected { error, .. }
+                if error.to_string().contains("mixes row-ID and row-address")
+        ));
     }
 }

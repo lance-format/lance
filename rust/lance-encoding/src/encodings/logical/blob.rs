@@ -354,6 +354,7 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                         let position = packed_position_col.value(i);
                         let size = blob_size_col.value(i);
                         lance_core::utils::blob::validate_managed_reference(uri, position, size)?;
+                        lance_core::utils::blob::validate_managed_payload_path(uri, None)?;
                         (
                             kind_val as u8,
                             position,

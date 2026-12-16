@@ -16,7 +16,7 @@ use lance_core::{Error, Result};
 use lance_datafusion::exec::{new_session_context, new_session_context_with_runtime};
 use lance_file::version::LanceFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 impl MergeInsertBuilder {
     /// Creates a new builder
@@ -115,6 +115,7 @@ impl MergeInsertBuilder {
                 data_storage_version: None,
             },
             write_params: Arc::new(WriteParams::default()),
+            transaction_properties: None,
             runtime_env: None,
         })
     }
@@ -320,7 +321,8 @@ impl MergeInsertBuilder {
     /// merge does not commit (`Append`). `try_build` also refuses
     /// `ExternalBlobMode::Ingest`, which merge insert does not support. Fields
     /// that only shape a commit or a new dataset, such as
-    /// `transaction_properties` or `enable_stable_row_ids`, do not apply.
+    /// `transaction_properties` or `enable_stable_row_ids`, do not apply; use
+    /// [`Self::with_transaction_properties`] to set transaction properties.
     ///
     /// ```
     /// # use std::sync::Arc;
@@ -413,6 +415,15 @@ impl MergeInsertBuilder {
         self
     }
 
+    /// Set the properties stored on the committed or staged merge-insert transaction.
+    pub fn with_transaction_properties(
+        &mut self,
+        properties: HashMap<String, String>,
+    ) -> &mut Self {
+        self.transaction_properties = Some(Arc::new(properties));
+        self
+    }
+
     /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
         let write_version = self.params.write_version(&self.dataset);
@@ -463,6 +474,7 @@ impl MergeInsertBuilder {
             spill_session_context,
             spill_execution_options,
             write_params: self.write_params.clone(),
+            transaction_properties: self.transaction_properties.clone(),
             uses_caller_runtime,
         })
     }

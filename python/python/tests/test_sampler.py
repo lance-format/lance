@@ -1277,6 +1277,21 @@ def test_maybe_sample_rejects_negative_sample_size():
         list(maybe_sample(_VirtualDataset(10), -1, "id"))
 
 
+@pytest.mark.parametrize("max_takes", [-1, 0])
+@pytest.mark.parametrize("n", [0, 3, 10, 11])
+@pytest.mark.parametrize("filt", [None, "id is not null"])
+def test_maybe_sample_rejects_nonpositive_max_takes(
+    write_multifragment_dataset, max_takes, n, filt
+):
+    dataset = write_multifragment_dataset(
+        pa.table({"id": range(10)}), "invalid_max_takes.lance", max_rows_per_file=5
+    )
+    with pytest.raises(
+        ValueError, match=f"max_takes must be positive, got {max_takes}"
+    ):
+        list(maybe_sample(dataset, n, "id", max_takes=max_takes, filt=filt))
+
+
 @pytest.mark.parametrize("n", [100, 3000, 4095])
 def test_sample_dataset_returns_n_rows(tmp_path: Path, n: int):
     ds = lance.write_dataset(pa.table({"id": range(10000)}), tmp_path / "data.lance")

@@ -19,7 +19,7 @@ use crate::decoder::{
 };
 use crate::encodings::physical::block::PARALLEL_MIN_BYTES;
 use crate::format::{pb23, planar::sparse_values_from_execution};
-use arrow_array::new_null_array;
+use arrow_array::{cast::AsArray, new_null_array};
 use arrow_buffer::ArrowNativeType;
 use arrow_data::transform::MutableArrayData;
 
@@ -44,13 +44,26 @@ fn gather_materialized_values(arrays: &[ArrayRef], positions: &LeafPositions) ->
         false,
         usize_from_u64(positions.len(), "materialized values")?,
     );
+    for_each_materialized_range(arrays, positions, |array_index, range| {
+        Ok(selected.try_extend(array_index, range.start, range.end)?)
+    })?;
+    Ok(make_array(selected.freeze()))
+}
+
+/// Calls `visit` with an array index and a range within that array for each run of
+/// materialized slots.
+fn for_each_materialized_range(
+    arrays: &[ArrayRef],
+    positions: &LeafPositions,
+    mut visit: impl FnMut(usize, Range<usize>) -> Result<()>,
+) -> Result<()> {
     let mut array_index = 0;
     let mut array_start = 0;
     for range in positions.ranges() {
         let mut start = range.start as usize;
         let end = range.end as usize;
         while start < end {
-            let array = data.get(array_index).ok_or_else(|| {
+            let array = arrays.get(array_index).ok_or_else(|| {
                 Error::invalid_input("Materialized range exceeds the value arrays")
             })?;
             let array_end = array_start + array.len();
@@ -60,11 +73,56 @@ fn gather_materialized_values(arrays: &[ArrayRef], positions: &LeafPositions) ->
                 continue;
             }
             let take_end = end.min(array_end);
-            selected.try_extend(array_index, start - array_start, take_end - array_start)?;
+            visit(array_index, start - array_start..take_end - array_start)?;
             start = take_end;
         }
     }
-    Ok(make_array(selected.freeze()))
+    Ok(())
+}
+
+/// Rejects a packed struct that has a null child in a materialized slot.
+///
+/// Packed structs do not store child validity, so the null would read back as a value.
+/// Children of a null struct can be null because sparse pages omit that slot.
+fn reject_packed_child_nulls(
+    field: &Field,
+    arrays: &[ArrayRef],
+    positions: &LeafPositions,
+) -> Result<()> {
+    if !matches!(field.data_type(), DataType::Struct(_)) {
+        return Ok(());
+    }
+    for_each_materialized_range(arrays, positions, |array_index, range| {
+        match null_child_path(&arrays[array_index], &range) {
+            Some(path) => Err(Error::not_supported_source(
+                format!(
+                    "Packed struct field '{}' has a null in child '{}', which packed struct encoding does not support",
+                    field.name, path
+                )
+                .into(),
+            )),
+            None => Ok(()),
+        }
+    })
+}
+
+/// Returns the path of the first descendant of a struct array with a null in `range`.
+fn null_child_path(array: &ArrayRef, range: &Range<usize>) -> Option<String> {
+    let array = array.as_struct_opt()?;
+    array
+        .fields()
+        .iter()
+        .zip(array.columns())
+        .find_map(|(field, child)| {
+            let has_null = child.data_type() == &DataType::Null
+                || child.nulls().is_some_and(|nulls| {
+                    nulls.null_count() > 0 && nulls.slice(range.start, range.len()).null_count() > 0
+                });
+            if has_null {
+                return Some(field.name().clone());
+            }
+            null_child_path(child, range).map(|path| format!("{}.{path}", field.name()))
+        })
 }
 
 /// Reuse a binary payload when omitted null slots contain no bytes.
@@ -831,6 +889,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
         None => plan.num_visible_items,
     };
     let positions = materialized_positions(&plan, rows)?;
+    reject_packed_child_nulls(&ctx.field, &arrays, &positions)?;
     let scalar = if constant.is_some() {
         constant
     } else if positions.is_empty() || !super::super::planar::inline_type(&ctx.field.data_type()) {
@@ -2600,7 +2659,7 @@ mod tests {
     use crate::testing::{TestEncoding, test_compression_strategy};
     use arrow_array::{
         BooleanArray, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Int8Array,
-        Int32Array, StringArray, cast::AsArray, types::Int8Type,
+        Int32Array, StringArray, types::Int8Type,
     };
     use arrow_schema::Field as ArrowField;
     use std::collections::HashMap;

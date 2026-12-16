@@ -29,7 +29,7 @@ pub(super) fn remove_prefix(path: &Path, prefix: &Path) -> Path {
     Path::from_iter(relative_parts.unwrap())
 }
 
-pub(super) fn is_local_scheme(scheme: &str) -> bool {
+pub(in crate::dataset) fn is_local_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
         "file" | "file-object-store" | "file+uring" | "file+direct"
@@ -146,7 +146,10 @@ impl BaseDataReferences {
             path.extend(relative.parts());
             Ok::<_, Error>(path)
         };
-        referenced.data_paths.insert(path_in_listing(&file.path)?);
+        let path = path_in_listing(&file.path)?;
+        let size = file.file_size_bytes.get().map_or(0, |n| n.get());
+        let known = referenced.data_paths.entry(path).or_default();
+        *known = (*known).max(size);
         if file.path.contains('/') {
             // Sidecars use the data file's basename under the base data
             // directory, including when the Lance file is in a subdirectory.
@@ -162,7 +165,7 @@ impl BaseDataReferences {
 impl ReferencedFiles {
     pub(super) fn sidecar_directories(&self, base: &Path) -> Result<HashSet<Path>> {
         self.data_paths
-            .iter()
+            .keys()
             .chain(&self.sidecar_owners)
             .filter_map(|path| path.as_ref().strip_suffix(".lance"))
             .map(|path| Ok(Path::parse(format!("{base}/{path}"))?))
@@ -327,7 +330,7 @@ impl<'a> CleanupTask<'a> {
         let full_paths = inspection
             .referenced_files
             .data_paths
-            .iter()
+            .keys()
             .map(|path| {
                 (
                     Arc::clone(store),

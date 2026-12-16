@@ -321,6 +321,10 @@ impl GenericFileReader for V1Reader {
         self.reader.len() as u32
     }
 
+    fn footer_rows(&self) -> u64 {
+        self.reader.len() as u64
+    }
+
     fn storage_stats(&self) -> Result<Vec<(u32, u64)>> {
         // No-op for v1 files
         Ok(Vec::new())

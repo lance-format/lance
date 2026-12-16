@@ -50,6 +50,8 @@ class DatasetOptimizer:
         reclaim_dead_columns: bool = False,
         scope: Optional[Literal["all", "rewrite_fragments", "repack_columns"]] = None,
         data_cache_bytes: Optional[int] = None,
+        commit_message: Optional[str] = None,
+        transaction_properties: Optional[dict[str, str]] = None,
     ) -> CompactionMetrics:
         """Compacts small files in the dataset, reducing total number of files.
 
@@ -217,6 +219,14 @@ class DatasetOptimizer:
             non-negative; zero is allowed. Does not affect binary copy or the
             input scanner's buffers.
             For example, ``compact_files(data_cache_bytes=4 * 1024 * 1024)``.
+        commit_message: str, optional
+            Message to store as ``__lance_commit_message`` in the transaction
+            properties of the compaction commit(s). If both ``commit_message``
+            and ``transaction_properties`` contain ``__lance_commit_message``,
+            ``commit_message`` takes precedence.
+        transaction_properties: dict[str, str], optional
+            Optional key-value pairs to store on the compaction transaction(s),
+            readable via :meth:`~lance.LanceDataset.read_transaction`.
 
         Returns
         -------
@@ -251,6 +261,8 @@ class DatasetOptimizer:
                 reclaim_dead_columns=reclaim_dead_columns,
                 scope=scope,
                 data_cache_bytes=data_cache_bytes,
+                commit_message=commit_message,
+                transaction_properties=transaction_properties,
             ).items()
             if v is not None
         }

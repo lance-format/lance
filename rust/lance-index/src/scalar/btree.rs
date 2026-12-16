@@ -21,6 +21,7 @@ use super::{
     SearchOptions, SearchResult, compute_next_prefix, lookup_batch,
 };
 use crate::metrics::{Held, get_cached, get_or_load, get_reserved, reserve_index_load};
+use crate::scalar::lance_format::LanceIndexStore;
 use crate::scalar::registry::TrainingCriteria;
 use crate::{Index, IndexType};
 use crate::{
@@ -61,7 +62,12 @@ use datafusion_physical_plan::{
     sorts::sort_preserving_merge::SortPreservingMergeExec, stream::RecordBatchStreamAdapter,
     union::UnionExec,
 };
-use futures::{Stream, StreamExt, TryStreamExt, stream, stream::BoxStream};
+use futures::{
+    FutureExt, Stream, StreamExt, TryStreamExt,
+    future::{Either, select},
+    stream,
+    stream::BoxStream,
+};
 use hashbrown::{HashTable, hash_table::Entry};
 use lance_core::cache::CacheLoadOrigin;
 use lance_core::deepsize::DeepSizeOf;
@@ -99,6 +105,8 @@ mod matching;
 mod merge;
 mod ordered;
 mod page_reader;
+#[cfg(test)]
+pub(crate) use page_reader::get_cached_page_reader;
 mod result_cache;
 mod sorted_col;
 #[cfg(test)]
@@ -2205,20 +2213,86 @@ impl BTreeIndex {
         Ok(Arc::new(index))
     }
 
+    fn prefetchable_lance_store<'a>(
+        store: &'a dyn IndexStore,
+        weak_cache: &WeakLanceCache,
+    ) -> Option<&'a LanceIndexStore> {
+        let lance_store = store.as_any().downcast_ref::<LanceIndexStore>()?;
+        if !lance_store.can_prefetch_index_file(BTREE_PAGES_NAME) {
+            return None;
+        }
+        if weak_cache.is_enabled() && !lance_store.can_cache_readers_in(weak_cache) {
+            return None;
+        }
+        Some(lance_store)
+    }
+
     async fn load(
         store: Arc<dyn IndexStore>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
     ) -> Result<Arc<Self>> {
-        // The same file selection the type reader uses, so loading the index and
-        // reading its key type cannot disagree about where the metadata lives.
-        let (page_lookup_file, standalone_partition_page_file) =
-            open_lookup(store.as_ref()).await?;
-        let num_rows_in_lookup = page_lookup_file.num_rows();
-        let serialized_lookup = page_lookup_file
-            .read_range(0..num_rows_in_lookup, None)
-            .await?;
+        let weak_cache = WeakLanceCache::from(index_cache);
+        let lookup_fut = async {
+            // The same file selection the type reader uses, so loading the index and
+            // reading its key type cannot disagree about where the metadata lives.
+            let (page_lookup_file, standalone_partition_page_file) =
+                open_lookup(store.as_ref()).await?;
+            let num_rows_in_lookup = page_lookup_file.num_rows();
+            let serialized_lookup = page_lookup_file
+                .read_range(0..num_rows_in_lookup, None)
+                .await?;
+            Ok::<_, Error>((
+                page_lookup_file,
+                standalone_partition_page_file,
+                serialized_lookup,
+            ))
+        };
+
+        let mut completed_pages: Option<(Arc<dyn IndexReader>, bool)> = None;
+        let mut pending_pages = None;
+
+        let (page_lookup_file, standalone_partition_page_file, serialized_lookup) = if let Some(
+            lance_store,
+        ) =
+            Self::prefetchable_lance_store(store.as_ref(), &weak_cache)
+        {
+            let pages_store = store.clone();
+            let pages_weak = weak_cache.clone();
+            let pages_lance_store = lance_store.clone();
+            let pages_fut = async move {
+                if let Some(reader) = page_reader::lookup_cached_page_file(
+                    &pages_store,
+                    BTREE_PAGES_NAME,
+                    Some(&pages_weak),
+                )
+                .await
+                {
+                    return Some((reader, false));
+                }
+                pages_lance_store
+                    .prefetch_index_file(BTREE_PAGES_NAME)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|reader| (reader, true))
+            }
+            .boxed();
+            let lookup_fut = lookup_fut.boxed();
+            match select(lookup_fut, pages_fut).await {
+                Either::Left((lookup_res, remaining_pages)) => {
+                    pending_pages = Some(remaining_pages);
+                    lookup_res?
+                }
+                Either::Right((pages_res, remaining_lookup)) => {
+                    completed_pages = pages_res;
+                    remaining_lookup.await?
+                }
+            }
+        } else {
+            lookup_fut.await?
+        };
         let file_schema = page_lookup_file.schema();
         let batch_size = parse_batch_size(&file_schema.metadata, "BTree lookup metadata")?;
 
@@ -2263,16 +2337,39 @@ impl BTreeIndex {
             None
         };
 
-        Ok(Arc::new(Self::try_from_serialized(
+        let mut index = Self::try_from_serialized(
             serialized_lookup,
-            store,
+            store.clone(),
             index_cache,
             batch_size,
-            ranges_to_files,
+            ranges_to_files.clone(),
             frag_reuse_index,
             results_are_row_addresses,
             Arc::default(),
-        )?))
+        )?;
+
+        if ranges_to_files.is_none() {
+            let prefetched_pages = completed_pages
+                .or_else(|| pending_pages.and_then(|fut| fut.now_or_never().flatten()));
+            if let Some((reader, freshly_opened)) = prefetched_pages {
+                if weak_cache.is_enabled() {
+                    if freshly_opened {
+                        page_reader::seed_prefetched_page_file(
+                            &store,
+                            BTREE_PAGES_NAME,
+                            &reader,
+                            index_cache,
+                        )
+                        .await;
+                    }
+                } else {
+                    index.page_reader =
+                        LazyIndexReader::with_prefetched_reader(store, weak_cache, reader);
+                }
+            }
+        }
+
+        Ok(Arc::new(index))
     }
 
     // The training input uses value/_rowaddr: the `ids` column stores physical
@@ -4107,6 +4204,9 @@ impl ScalarIndexPlugin for BTreeIndexPlugin {
         cache: &LanceCache,
         load: ScalarIndexLoad<'_>,
     ) -> Result<Arc<dyn ScalarIndex>> {
+        if !WeakLanceCache::from(cache).is_enabled() {
+            return load.await;
+        }
         single_flight_open(
             cache,
             BTreeIndexStateKey,

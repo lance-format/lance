@@ -533,11 +533,14 @@ async fn write_and_read_blob_storage_kinds() {
             .with_inline_size_threshold(4)
             .with_dedicated_size_threshold(NonZeroUsize::new(9).unwrap()),
     );
-    let batch = RecordBatch::try_new(
-        Arc::new(ArrowSchema::new(vec![field])),
-        vec![blobs.finish().unwrap()],
-    )
-    .unwrap();
+    let schema = ArrowSchema::new_with_metadata(
+        vec![field],
+        std::collections::HashMap::from([(
+            lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+            "false".to_string(),
+        )]),
+    );
+    let batch = RecordBatch::try_new(Arc::new(schema), vec![blobs.finish().unwrap()]).unwrap();
     let base_uri = url::Url::from_directory_path(&external)
         .unwrap()
         .to_string();

@@ -3,9 +3,13 @@
 
 use super::*;
 
-use arrow::array::{ArrayRef, Int32Array};
+use arrow::array::{ArrayRef, Int32Array, record_batch};
 use arrow::record_batch::RecordBatch;
 use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::cleanup::CleanupPolicyBuilder;
+use lance::dataset::expire::{
+    ExpireVersionsPolicyBuilder, expire_versions, explain_expire_versions,
+};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_io::object_store::ObjectStore;
@@ -22,6 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// Tracking wrapper around a namespace that counts method invocations.
 struct TrackingNamespace {
     inner: DirectoryNamespace,
+    storage_derived_versions: bool,
     create_table_version_count: AtomicUsize,
     describe_table_version_count: AtomicUsize,
     list_table_versions_count: AtomicUsize,
@@ -38,6 +43,7 @@ impl TrackingNamespace {
     fn new(inner: DirectoryNamespace) -> Self {
         Self {
             inner,
+            storage_derived_versions: false,
             create_table_version_count: AtomicUsize::new(0),
             describe_table_version_count: AtomicUsize::new(0),
             list_table_versions_count: AtomicUsize::new(0),
@@ -75,6 +81,10 @@ impl std::fmt::Debug for TrackingNamespace {
 
 #[async_trait]
 impl LanceNamespace for TrackingNamespace {
+    fn versions_derived_from_storage(&self) -> bool {
+        self.storage_derived_versions
+    }
+
     async fn create_namespace(
         &self,
         request: CreateNamespaceRequest,
@@ -1652,9 +1662,119 @@ async fn managed_commit_uses_registered_history(
 }
 
 #[tokio::test]
-async fn managed_cleanup_reads_tags_before_cascading() {
-    use arrow::array::record_batch;
-    use lance::dataset::cleanup::CleanupPolicyBuilder;
+async fn managed_cleanup_preserves_independent_version_records() -> Result<()> {
+    let temp = TempStdDir::default();
+    let builder = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+        .manifest_enabled(true)
+        .table_version_tracking_enabled(true);
+    let catalog = Arc::new(TrackingNamespace::new(builder.clone().build().await?));
+    let id = vec!["t".to_string()];
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut dataset =
+        Dataset::write_into_namespace(batch(1), catalog.clone(), id.clone(), None).await?;
+    let target = DescribeTableVersionRequest {
+        id: Some(id.clone()),
+        version: Some(1),
+        ..Default::default()
+    };
+    // A catalog record survives storage deletion independently of its manifest.
+    let record = catalog.describe_table_version(target.clone()).await?;
+    *catalog.registered_record.lock().unwrap() = Some((target, record));
+
+    let cleanup = CleanupPolicyBuilder::default().versions(vec![1])?.build();
+    let expiry = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert_eq!(
+        dataset
+            .cleanup_with_policy(cleanup.clone())
+            .await?
+            .old_versions,
+        0
+    );
+    assert_eq!(
+        expire_versions(&dataset, expiry.clone())
+            .await?
+            .versions_removed,
+        0
+    );
+
+    dataset
+        .update_config([
+            ("lance.auto_cleanup.interval", "3"),
+            ("lance.auto_cleanup.retain_versions", "1"),
+        ])
+        .await?;
+    dataset.append(batch(2), None).await?;
+    assert_eq!(dataset.version().version, 3);
+    assert_eq!(list_versions(&catalog.inner, "t", None).await?.len(), 3);
+    assert_eq!(
+        dataset
+            .cleanup(cleanup.clone())
+            .explain()
+            .await?
+            .stats
+            .old_versions,
+        1
+    );
+    assert_eq!(
+        explain_expire_versions(&dataset, &expiry).await?.versions,
+        [1]
+    );
+
+    for _ in 0..2 {
+        for error in [
+            dataset
+                .cleanup_with_policy(cleanup.clone())
+                .await
+                .unwrap_err(),
+            expire_versions(&dataset, expiry.clone()).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, lance_core::Error::NotSupported { .. }),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("independent version records"),
+                "{error}"
+            );
+        }
+    }
+    for (version, rows) in [(1, 1), (2, 1), (3, 2)] {
+        let fresh = DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+            .await?
+            .with_version(version)
+            .load()
+            .await?;
+        assert_eq!(fresh.count_rows(None).await?, rows);
+    }
+
+    // The tracking client and its backing directory share a namespace id.
+    let directory = Arc::new(builder.build().await?);
+    let native = DatasetBuilder::from_namespace(directory.clone(), id.clone())
+        .await?
+        .load()
+        .await?;
+    let error = DatasetBuilder::from_namespace(catalog, id)
+        .await?
+        .with_commit_handler(native.commit_handler())
+        .load()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("commit_handler"), "{error}");
+    assert_eq!(expire_versions(&native, expiry).await?.versions_removed, 1);
+    assert_eq!(list_versions(&directory, "t", None).await?.len(), 2);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn managed_cleanup_reads_tags_before_cascading(
+    #[values(false, true)] storage_derived_versions: bool,
+) {
     use lance_namespace::models::TagContents;
 
     let temp = TempStdDir::default();
@@ -1664,7 +1784,10 @@ async fn managed_cleanup_reads_tags_before_cascading() {
         .build()
         .await
         .unwrap();
-    let catalog = Arc::new(TrackingNamespace::new(inner));
+    let catalog = Arc::new(TrackingNamespace {
+        storage_derived_versions,
+        ..TrackingNamespace::new(inner)
+    });
     let id = vec!["t".to_string()];
     let batch = |value| {
         let rows = record_batch!(("id", Int32, [value])).unwrap();
@@ -1740,6 +1863,19 @@ async fn managed_cleanup_reads_tags_before_cascading() {
     assert_eq!(versions(Some("dev")).await.unwrap().len(), 4);
     assert_eq!(versions(None).await.unwrap().len(), 3);
 
+    if !storage_derived_versions {
+        let preview = cleanup.explain().await.unwrap();
+        assert!(preview.stats.old_versions > 0);
+        let error = cleanup.execute().await.unwrap_err();
+        assert!(
+            error.to_string().contains("independent version records"),
+            "{error}"
+        );
+        assert_eq!(versions(Some("dev")).await.unwrap().len(), 4);
+        assert_eq!(versions(None).await.unwrap().len(), 3);
+        return;
+    }
+
     // The pinned child snapshot is registered outside its versions directory.
     // Parent cleanup also visits the index directory that holds the manifest.
     let target = DescribeTableVersionRequest {
@@ -1790,15 +1926,16 @@ async fn managed_cleanup_reads_tags_before_cascading() {
 /// A failed `create_table_version` leaves the commit's staging manifest behind
 /// with no namespace record for its version. Cleanup asks the namespace whether
 /// that staging file is the version's manifest, and must treat the missing
-/// record as "no" and delete the file instead of failing.
+/// record as "no". Only a storage-derived namespace can discard it directly.
+#[rstest]
 #[tokio::test]
-async fn test_cleanup_removes_staging_manifest_without_version_record() {
+async fn test_cleanup_staging_manifest_without_version_record(
+    #[values(false, true)] storage_derived_versions: bool,
+) {
     use arrow::array::Int32Array;
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
     use futures::TryStreamExt;
-    use lance::dataset::builder::DatasetBuilder;
-    use lance::dataset::cleanup::CleanupPolicyBuilder;
 
     let temp_dir = TempStdDir::default();
     let inner_ns = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
@@ -1807,7 +1944,10 @@ async fn test_cleanup_removes_staging_manifest_without_version_record() {
         .build()
         .await
         .unwrap();
-    let tracking_ns = Arc::new(TrackingNamespace::new(inner_ns));
+    let tracking_ns = Arc::new(TrackingNamespace {
+        storage_derived_versions,
+        ..TrackingNamespace::new(inner_ns)
+    });
     let ns: Arc<dyn LanceNamespace> = tracking_ns.clone();
 
     let mut create_ns_req = CreateNamespaceRequest::new();
@@ -1887,15 +2027,23 @@ async fn test_cleanup_removes_staging_manifest_without_version_record() {
 
     // `delete_unverified` so the fresh staging file is not skipped as a
     // possibly in-progress commit.
-    dataset
+    let result = dataset
         .cleanup_with_policy(
             CleanupPolicyBuilder::default()
                 .delete_unverified(true)
                 .build(),
         )
-        .await
-        .unwrap();
-    assert_eq!(staging_manifests(&dataset).await, 0);
+        .await;
+    if storage_derived_versions {
+        result.unwrap();
+        assert_eq!(staging_manifests(&dataset).await, 0);
+    } else {
+        assert!(matches!(
+            result,
+            Err(lance_core::Error::NotSupported { .. })
+        ));
+        assert_eq!(staging_manifests(&dataset).await, 1);
+    }
     assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
 }
 
@@ -2277,6 +2425,27 @@ async fn test_query_table_no_limit() {
     let batches: Vec<_> = reader.into_iter().map(|b| b.unwrap()).collect();
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 3);
+}
+
+#[tokio::test]
+async fn test_query_table_offset_without_limit() {
+    let (namespace, _temp_dir, table_id) = create_ns_with_table().await;
+
+    // k=0 means no limit, but the offset must still skip rows.
+    let request = QueryTableRequest {
+        id: Some(table_id),
+        k: 0,
+        offset: Some(1),
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(request).await.unwrap();
+
+    let cursor = Cursor::new(bytes.to_vec());
+    let reader = FileReader::try_new(cursor, None).unwrap();
+    let batches: Vec<_> = reader.into_iter().map(|b| b.unwrap()).collect();
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 2);
 }
 
 #[tokio::test]

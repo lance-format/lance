@@ -29,6 +29,12 @@ use crate::{Error, Result};
 // Target the vector payload size, independently of the storage block size.
 const TRAINING_SAMPLE_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
+// Upper bound on decoded vector bytes prefetched ahead of `values_buf`.
+// Keeping this at 2 GiB (32 x 64 MiB chunks) spans ~14+ fragments in parallel
+// to saturate 25 Gbps cloud S3 links while preventing high-`io_parallelism`
+// workers from holding 4+ GiB of prefetched chunks alongside `values_buf`.
+const MAX_TRAINING_SAMPLE_PREFETCH_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
 /// Bytes of the column [`sample_fsl_uniform`] may scan per sampled row to read
 /// the sample with one scan instead of `take`, see [`sample_fsl_by_scan`].
 ///
@@ -72,16 +78,17 @@ fn training_sample_batch_rows(byte_width: usize) -> Result<usize> {
     )
 }
 
-/// Budget prefetched vector values to one output sample, separately from the
-/// output buffer itself. Under constrained cgroups (`< 2 GiB`), keep readahead
-/// at 1 so prefetch does not stack multiple raw chunks alongside `values_buf`.
+/// Budget prefetched vector values to the smaller of one output sample and a
+/// memory-limit-aware prefetch cap, separately from the output buffer itself.
+/// Under constrained cgroups (`< 2 GiB`), keep readahead at 1 so prefetch does
+/// not stack multiple raw chunks alongside `values_buf`.
 fn training_sample_readahead_for_limit(
     sample_size: usize,
     byte_width: usize,
     io_parallelism: usize,
     memory_limit: Option<u64>,
 ) -> Result<usize> {
-    let prefetch_budget = sample_size.checked_mul(byte_width).ok_or_else(|| {
+    let sample_bytes = sample_size.checked_mul(byte_width).ok_or_else(|| {
         Error::invalid_input(format!(
             "Training sample byte size overflows usize: sample_size={sample_size}, byte_width={byte_width}"
         ))
@@ -89,7 +96,22 @@ fn training_sample_readahead_for_limit(
     if super::builder::constrained_vector_batch_bytes_for_limit(memory_limit).is_some() {
         return Ok(1);
     }
-    Ok(io_parallelism.min((prefetch_budget / TRAINING_SAMPLE_BATCH_BYTES).max(1)))
+    // Reserve `sample_bytes` for the materialized output buffer first, then
+    // budget prefetched chunks to `headroom / 20` (clamped to `[64 MiB, 2 GiB]`).
+    // Under tight cgroups (e.g. 10 GiB with a 3.66 GiB sample), this keeps
+    // readahead conservative (5 chunks, ~7.4 GiB peak), while ample cgroups
+    // (e.g. 48 GiB / 80 GiB) retain the full 2 GiB (32-chunk) cloud pipeline.
+    let memory_cap = memory_limit.map_or(MAX_TRAINING_SAMPLE_PREFETCH_BYTES, |limit| {
+        let headroom = limit.saturating_sub(sample_bytes as u64);
+        (headroom / 20).clamp(
+            TRAINING_SAMPLE_BATCH_BYTES as u64,
+            MAX_TRAINING_SAMPLE_PREFETCH_BYTES as u64,
+        ) as usize
+    });
+    let prefetch_budget = sample_bytes.min(memory_cap);
+    Ok(io_parallelism
+        .min((prefetch_budget / TRAINING_SAMPLE_BATCH_BYTES).max(1))
+        .max(1))
 }
 
 fn training_sample_readahead(
@@ -995,11 +1017,12 @@ async fn sample_training_data(
 
     if let Some(fragment_ids) = fragment_ids {
         // `Dataset::sample` draws rows independently and buffers the full sample
-        // without constrained batch/readahead bounds, so block sampling and
-        // constrained FSL reads take the bounded index scan below.
+        // without batch/readahead bounds, so FSL reads always take the bounded
+        // streaming index scan below (which accumulates directly into one flat
+        // buffer, refills rows rejected for outer/inner nulls, and shuffles the
+        // final sample in place).
         let is_fsl = matches!(vector_field.data_type(), DataType::FixedSizeList(_, _));
-        let constrained = super::builder::constrained_vector_batch_bytes().is_some();
-        if !is_nullable && !(is_fsl && (block_rows > 1 || constrained)) {
+        if !is_nullable && !is_fsl {
             let projection = dataset.schema().project(&[column])?;
             let batch = dataset
                 .sample(sample_size_hint, &projection, Some(fragment_ids))
@@ -1891,7 +1914,37 @@ mod tests {
         #[case] expected: usize,
     ) {
         assert_eq!(
-            training_sample_readahead(sample_size, byte_width, io_parallelism).unwrap(),
+            training_sample_readahead_for_limit(sample_size, byte_width, io_parallelism, None)
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::constrained_512m(2_560_000, 6144, 64, Some(512 * 1024 * 1024), 1)]
+    #[case::limit_4g(2_560_000, 6144, 64, Some(4 * 1024 * 1024 * 1024), 1)]
+    #[case::limit_10g_10m_sample(640_000, 6144, 64, Some(10 * 1024 * 1024 * 1024), 5)]
+    #[case::limit_16g_10m_sample(640_000, 6144, 64, Some(16 * 1024 * 1024 * 1024), 9)]
+    #[case::limit_48g_10m_sample(640_000, 6144, 64, Some(48 * 1024 * 1024 * 1024), 32)]
+    #[case::limit_80g_capped(2_560_000, 6144, 64, Some(80 * 1024 * 1024 * 1024), 32)]
+    #[case::unbounded_capped(2_560_000, 6144, 64, None, 32)]
+    #[case::small_sample_uses_sample_budget(32_768, 8192, 64, Some(80 * 1024 * 1024 * 1024), 4)]
+    #[test]
+    fn test_training_sample_readahead_for_limit(
+        #[case] sample_size: usize,
+        #[case] byte_width: usize,
+        #[case] io_parallelism: usize,
+        #[case] memory_limit: Option<u64>,
+        #[case] expected: usize,
+    ) {
+        assert_eq!(
+            training_sample_readahead_for_limit(
+                sample_size,
+                byte_width,
+                io_parallelism,
+                memory_limit,
+            )
+            .unwrap(),
             expected
         );
     }
@@ -3160,5 +3213,168 @@ mod tests {
         assert_eq!(sampled_b.len(), 3);
         let flat_b = sampled_b.values().as_primitive::<Float32Type>().values();
         assert_eq!(flat_b, &[1.0, 2.0, 5.0, 6.0, 7.0, 8.0]);
+    }
+
+    #[tokio::test]
+    async fn test_fragment_scoped_non_nullable_fsl_inner_nulls_refill() {
+        use crate::dataset::{WriteMode, WriteParams};
+        use arrow_array::RecordBatchIterator;
+        use arrow_schema::Schema as ArrowSchema;
+
+        let dim = 4i32;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vec",
+            DataType::FixedSizeList(item_field.clone(), dim),
+            false,
+        )]));
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+
+        // Two fragments, 100 rows each; every odd row has a null inner element.
+        // 100 valid rows exist in total across both fragments.
+        for frag_idx in 0..2u32 {
+            let mut vals = Vec::with_capacity(100 * dim as usize);
+            for row in 0..100u32 {
+                let base = (frag_idx * 1000 + row) as f32;
+                for d in 0..dim as u32 {
+                    if row % 2 == 1 && d == 1 {
+                        vals.push(None);
+                    } else {
+                        vals.push(Some(base + d as f32 * 0.1));
+                    }
+                }
+            }
+            let fsl = FixedSizeListArray::try_new(
+                item_field.clone(),
+                dim,
+                Arc::new(Float32Array::from(vals)),
+                None,
+            )
+            .unwrap();
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)]).unwrap();
+            let mode = if frag_idx == 0 {
+                WriteMode::Create
+            } else {
+                WriteMode::Append
+            };
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+                uri,
+                Some(WriteParams {
+                    mode,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        let ds = Dataset::open(uri).await.unwrap();
+        let frag_ids: Vec<u32> = ds.get_fragments().iter().map(|f| f.id() as u32).collect();
+        assert_eq!(frag_ids.len(), 2);
+
+        // Request 80 rows (< 200 total rows so sampling path is taken); inner-null
+        // rows must be rejected and refilled so we receive exactly 80 valid rows.
+        let sampled = maybe_sample_training_data(&ds, "vec", 80, Some(&frag_ids))
+            .await
+            .unwrap();
+        assert_eq!(sampled.len(), 80);
+        assert_eq!(sampled.null_count(), 0);
+        assert_eq!(sampled.values().null_count(), 0);
+        let flat = sampled.values().as_primitive::<Float32Type>().values();
+        for row in 0..80 {
+            let v0 = flat[row * dim as usize];
+            assert_eq!(
+                (v0.round() as u32) % 2,
+                0,
+                "odd rows had inner nulls and must be excluded"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fragment_scoped_non_nullable_fsl_deletions_and_shuffle() {
+        use crate::dataset::{WriteMode, WriteParams};
+        use arrow_array::{Int32Array, RecordBatchIterator};
+        use arrow_schema::Schema as ArrowSchema;
+
+        let dim = 4i32;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, false));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vec",
+                DataType::FixedSizeList(item_field.clone(), dim),
+                false,
+            ),
+        ]));
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+
+        // 4 fragments x 200 rows with clustered per-fragment vector values.
+        for frag_idx in 0..4i32 {
+            let ids: Vec<i32> = (0..200).map(|r| frag_idx * 1000 + r).collect();
+            let vals: Vec<f32> = ids
+                .iter()
+                .flat_map(|&id| std::iter::repeat_n(id as f32, dim as usize))
+                .collect();
+            let fsl = FixedSizeListArray::try_new(
+                item_field.clone(),
+                dim,
+                Arc::new(Float32Array::from(vals)),
+                None,
+            )
+            .unwrap();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(ids)), Arc::new(fsl)],
+            )
+            .unwrap();
+            let mode = if frag_idx == 0 {
+                WriteMode::Create
+            } else {
+                WriteMode::Append
+            };
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+                uri,
+                Some(WriteParams {
+                    mode,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Delete half the rows in every fragment (even IDs).
+        let mut ds = Dataset::open(uri).await.unwrap();
+        ds.delete("id % 2 = 0").await.unwrap();
+        let ds = Dataset::open(uri).await.unwrap();
+        let frag_ids: Vec<u32> = ds.get_fragments().iter().map(|f| f.id() as u32).collect();
+        assert_eq!(frag_ids.len(), 4);
+
+        // 400 live rows remain across 4 fragments; sample 200 rows.
+        let sampled = maybe_sample_training_data(&ds, "vec", 200, Some(&frag_ids))
+            .await
+            .unwrap();
+        assert_eq!(sampled.len(), 200);
+        let flat = sampled.values().as_primitive::<Float32Type>().values();
+        let mut prefix_frags = std::collections::HashSet::new();
+        for row in 0..200 {
+            let id = flat[row * dim as usize].round() as i32;
+            assert_eq!(id % 2, 1, "deleted even row id={id} must not be sampled");
+            if row < 32 {
+                prefix_frags.insert(id / 1000);
+            }
+        }
+        // Output must be shuffled so hierarchical k-means training prefixes
+        // mix multiple fragments rather than reading only fragment 0.
+        assert!(
+            prefix_frags.len() >= 2,
+            "expected shuffled prefix across clustered fragments, got {:?}",
+            prefix_frags
+        );
     }
 }

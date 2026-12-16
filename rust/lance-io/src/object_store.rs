@@ -302,6 +302,31 @@ pub(crate) fn canonicalize_local_io_result(
     }
 }
 
+/// A permission denial returned by a backend deleting one specific object.
+/// Bulk request errors must never be wrapped in this type.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct DeletePermissionDenied(object_store::Error);
+
+impl std::fmt::Display for DeletePermissionDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for DeletePermissionDenied {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn delete_permission_denied(location: &Path, error: object_store::Error) -> object_store::Error {
+    object_store::Error::PermissionDenied {
+        path: location.to_string(),
+        source: Box::new(DeletePermissionDenied(error)),
+    }
+}
+
 /// Preserve "already gone" across the stream's error type.
 ///
 /// An absent staging file is the outcome the caller wanted, but the generic
@@ -1788,6 +1813,49 @@ impl ObjectStore {
         Ok(None)
     }
 
+    /// Resolve a local reference even when its final components do not exist.
+    /// A dangling symlink has no proven physical identity.
+    #[doc(hidden)]
+    pub async fn resolve_local_reference(&self, path: &Path) -> Result<Option<PathBuf>> {
+        let local = if let Some(operations) = &self.local_dir_operations {
+            operations.directory_to_filesystem(path)?
+        } else if self.has_absolute_local_mapping() {
+            PathBuf::from(super::local::to_local_path(path))
+        } else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || {
+            for ancestor in local.ancestors() {
+                match ancestor.canonicalize() {
+                    Ok(root) if ancestor == local => return Ok(Some(root)),
+                    Ok(root) => {
+                        let suffix = local.strip_prefix(ancestor).unwrap();
+                        if suffix
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        {
+                            return Ok(Some(root.join(suffix)));
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        // canonicalize follows links. Only peel off a component
+                        // when the directory entry itself is absent.
+                        match ancestor.symlink_metadata() {
+                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                            Ok(_) => return Ok(None),
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| Error::io(format!("Failed to resolve local reference {path}: {e}")))?
+    }
+
     pub fn is_cloud(&self) -> bool {
         if self.is_local() || self.scheme == "memory" || self.scheme == "shared-memory" {
             return false;
@@ -1925,6 +1993,10 @@ impl ObjectStore {
     /// ```
     pub fn default_io_parallelism(&self) -> usize {
         self.io_parallelism.default
+    }
+
+    pub(crate) fn has_explicit_io_parallelism(&self) -> bool {
+        self.io_parallelism.override_value().is_some()
     }
 
     pub(crate) fn scheduler_error_mode(&self) -> SchedulerErrorMode {
@@ -2636,7 +2708,23 @@ impl ObjectStore {
                                 .await
                                 .map_err(|error| staging_delete_error(&location, error))?;
                         }
-                        None => inner.delete(&location).await?,
+                        None => inner.delete(&location).await.map_err(|error| {
+                            // LocalFileSystem wraps remove_file's OS error in a private
+                            // error type. Preserve the key before unordered buffering.
+                            if let object_store::Error::Generic {
+                                store: "LocalFileSystem",
+                                source,
+                            } = &error
+                                && let Some(io) = source
+                                    .source()
+                                    .and_then(|e| e.downcast_ref::<std::io::Error>())
+                                && io.kind() == ErrorKind::PermissionDenied
+                                && io.raw_os_error().is_some()
+                            {
+                                return delete_permission_denied(&location, error);
+                            }
+                            error
+                        })?,
                     }
                     Ok(location)
                 }
@@ -3380,6 +3468,38 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Prune verified direct children without rescanning unrelated sidecar directories.
+    #[doc(hidden)]
+    pub async fn prune_empty_children(&self, root: Path, children: HashSet<Path>) -> Result<()> {
+        if !self.has_absolute_local_mapping() {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(move || {
+            let local = PathBuf::from(super::local::to_local_path(&root));
+            if !std::fs::symlink_metadata(&local)?.is_dir() {
+                return Ok(());
+            }
+            for child in children {
+                if child.parent().as_ref() != Some(&root) {
+                    continue;
+                }
+                // remove_dir never follows a symlink in the final component.
+                if let Err(error) = std::fs::remove_dir(super::local::to_local_path(&child))
+                    && !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::DirectoryNotEmpty
+                            | std::io::ErrorKind::NotADirectory
+                    )
+                {
+                    return Err(error.into());
+                }
+            }
+            Ok(())
+        })
+        .await?
+    }
+
     /// Remove eligible materialized empty directories below a local root.
     ///
     /// This is a no-op for object stores, which do not materialize directories.
@@ -3577,22 +3697,37 @@ impl StorageOptions {
     }
 
     /// Create a new instance of [`StorageOptions`]
+    ///
+    /// Environment variables supply `allow_http`, `client_max_retries` and
+    /// `client_retry_timeout` only when the caller has not set them, in any case
+    /// or spelling the readers accept.
     pub fn new(options: HashMap<String, String>) -> Self {
         let mut options = options;
-        if let Ok(value) = std::env::var("AZURE_STORAGE_ALLOW_HTTP") {
-            options.insert("allow_http".into(), value);
+        if !options
+            .keys()
+            .any(|key| key.to_ascii_lowercase().contains("allow_http"))
+        {
+            // AWS_ALLOW_HTTP wins over the Azure variables, as before.
+            let env_value = [
+                "AWS_ALLOW_HTTP",
+                "AZURE_STORAGE_USE_HTTP",
+                "AZURE_STORAGE_ALLOW_HTTP",
+            ]
+            .into_iter()
+            .find_map(|key| std::env::var(key).ok());
+            if let Some(value) = env_value {
+                options.insert("allow_http".into(), value);
+            }
         }
-        if let Ok(value) = std::env::var("AZURE_STORAGE_USE_HTTP") {
-            options.insert("allow_http".into(), value);
-        }
-        if let Ok(value) = std::env::var("AWS_ALLOW_HTTP") {
-            options.insert("allow_http".into(), value);
-        }
-        if let Ok(value) = std::env::var("OBJECT_STORE_CLIENT_MAX_RETRIES") {
-            options.insert("client_max_retries".into(), value);
-        }
-        if let Ok(value) = std::env::var("OBJECT_STORE_CLIENT_RETRY_TIMEOUT") {
-            options.insert("client_retry_timeout".into(), value);
+        for (option, env_key) in [
+            ("client_max_retries", "OBJECT_STORE_CLIENT_MAX_RETRIES"),
+            ("client_retry_timeout", "OBJECT_STORE_CLIENT_RETRY_TIMEOUT"),
+        ] {
+            if !options.keys().any(|key| key.eq_ignore_ascii_case(option))
+                && let Ok(value) = std::env::var(env_key)
+            {
+                options.insert(option.into(), value);
+            }
         }
         Self(options)
     }
@@ -5464,6 +5599,21 @@ mod tests {
 
         create_dir_all(path.join("fresh")).unwrap();
         create_dir_all(path.join("verified")).unwrap();
+        create_dir_all(path.join("prunable")).unwrap();
+        store
+            .prune_empty_children(
+                base.clone(),
+                HashSet::from([
+                    base.clone().join("prunable"),
+                    base.clone().join("file_bearing"),
+                    base.clone().join("retained").join("child"),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert!(!path.join("prunable").exists());
+        assert!(path.join("retained").join("child").exists());
+        assert!(path.join("file_bearing").exists());
         store
             .remove_empty_dirs(
                 base.clone(),
@@ -6642,6 +6792,51 @@ mod tests {
             store.read_one_all(&destination).await.unwrap().as_ref(),
             contents
         );
+    }
+
+    #[test]
+    fn test_explicit_storage_options_override_environment_defaults() {
+        // Other tests read the process environment, so instead of setting these variables here
+        // the test re-runs itself in a child process that starts with them. libtest names the
+        // thread after the running test, so the child's filter cannot drift from this test's name.
+        const CHILD_ENV: &str = "LANCE_TEST_STORAGE_OPTIONS_ENV_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("OBJECT_STORE_CLIENT_MAX_RETRIES", "1")
+                .env("OBJECT_STORE_CLIENT_RETRY_TIMEOUT", "5")
+                .env("AWS_ALLOW_HTTP", "true")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let explicit = StorageOptions::new(HashMap::from([
+            ("CLIENT_MAX_RETRIES".to_string(), "10".to_string()),
+            ("client_retry_timeout".to_string(), "60".to_string()),
+            ("aws_allow_http".to_string(), "false".to_string()),
+        ]));
+        let defaulted = StorageOptions::new(HashMap::new());
+
+        assert_eq!(explicit.client_max_retries(), 10);
+        assert_eq!(explicit.client_retry_timeout(), 60);
+        assert!(!explicit.allow_http());
+        // The environment still supplies values the caller did not set.
+        assert_eq!(defaulted.client_max_retries(), 1);
+        assert_eq!(defaulted.client_retry_timeout(), 5);
+        assert!(defaulted.allow_http());
     }
 
     #[test]

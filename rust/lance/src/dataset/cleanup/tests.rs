@@ -91,8 +91,15 @@ mod detached;
 mod frag_reuse_map_gc;
 
 mod indices;
+mod inventory;
 
 mod managed_blobs;
+
+tokio::task_local! {
+    pub(super) static FAIL_CHILD_SPILL: Arc<tokio::sync::Notify>;
+    pub(super) static FULL_BLOB_CACHES: ();
+    pub(super) static FAIL_CHILD_PLAN: Arc<tokio::sync::Notify>;
+}
 
 mod manifests;
 
@@ -179,6 +186,8 @@ const BULK_ALREADY_GONE: &str = "-gone-";
 const BULK_REJECTED: &str = "-rejected-";
 const BULK_OMITTED: &str = "-omitted-";
 
+type DeleteGate = tokio::sync::mpsc::UnboundedSender<(Vec<Path>, tokio::sync::oneshot::Sender<()>)>;
+
 #[derive(Debug)]
 struct BulkDeleteObservations {
     /// Paths carried by each delete request, in the order the requests are issued.
@@ -186,6 +195,8 @@ struct BulkDeleteObservations {
     batches: Mutex<Vec<usize>>,
     /// Reject whole requests with one pathless error, as a provider outage does.
     fail_whole_request: AtomicBool,
+    gate: Mutex<Option<DeleteGate>>,
+    request_store: Option<Arc<dyn object_store::ObjectStore>>,
     /// Inject the per-path rejection and omission classes, so a retry can finish.
     inject_outcomes: AtomicBool,
 }
@@ -195,6 +206,8 @@ impl BulkDeleteObservations {
         Self {
             batches: Mutex::new(Vec::new()),
             fail_whole_request: AtomicBool::new(false),
+            gate: Mutex::new(None),
+            request_store: None,
             inject_outcomes: AtomicBool::new(true),
         }
     }
@@ -266,6 +279,16 @@ impl object_store::ObjectStore for BulkDeleteStore {
                 }
             }
             observations.batches.lock().unwrap().push(paths.len());
+            if let Some(request_store) = &observations.request_store {
+                return request_store
+                    .delete_stream(stream::iter(paths.into_iter().map(Ok)).boxed());
+            }
+            let gate = observations.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                gate.send((paths.clone(), tx)).unwrap();
+                rx.await.unwrap();
+            }
             tokio::time::sleep(latency).await;
             if observations.fail_whole_request.load(Ordering::SeqCst) {
                 return stream::once(async move {
@@ -282,6 +305,13 @@ impl object_store::ObjectStore for BulkDeleteStore {
                     // A provider may remove a key and still leave it out of the
                     // response, so the caller sees no outcome for it.
                     let _ = inner.delete(&path).await;
+                    continue;
+                }
+                if inject && path.as_ref().contains("-denied-") {
+                    outcomes.push(Err(object_store::Error::PermissionDenied {
+                        path: path.to_string(),
+                        source: std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+                    }));
                     continue;
                 }
                 if inject && path.as_ref().contains(BULK_REJECTED) {
@@ -391,6 +421,28 @@ struct MockDatasetFixture {
 }
 
 impl MockDatasetFixture {
+    fn assert_no_data_lists(&self, dataset: &Dataset) {
+        let stats = dataset.table_state.object_store.io_stats_snapshot();
+        for prefix in [
+            dataset.data_dir(),
+            dataset.table_state.base.clone().join("_blobs"),
+        ] {
+            assert_eq!(
+                stats
+                    .requests
+                    .iter()
+                    .filter(|r| r.method.starts_with("list") && r.path.prefix_matches(&prefix))
+                    .count(),
+                0,
+                "{stats:?}"
+            );
+        }
+        assert!(
+            stats.requests.iter().any(|r| r.method.starts_with("list")),
+            "{stats:?}"
+        );
+    }
+
     fn try_new_in_memory() -> Result<Self> {
         let mut fixture = Self::try_new()?;
         fixture.dataset_path = format!("shared-memory://{}/my_db", Uuid::new_v4());
@@ -673,6 +725,40 @@ impl MockDatasetFixture {
     }
 }
 
+// Global buffers can precede or follow pages. Locate the actual page bytes
+// before simulating legacy data or checking overlap with cleanup GETs.
+async fn page_ranges(store: &Arc<ObjectStore>, path: &Path) -> Vec<std::ops::Range<u64>> {
+    let scheduler = lance_io::scheduler::ScanScheduler::new(
+        store.clone(),
+        lance_io::scheduler::SchedulerConfig::max_bandwidth(store),
+    );
+    let file = scheduler
+        .open_file(path, &lance_io::utils::CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let metadata = lance_file::reader::FileReader::read_all_metadata(&file)
+        .await
+        .unwrap();
+    let ranges = metadata
+        .column_infos
+        .iter()
+        .flat_map(|column| column.page_infos.iter())
+        .flat_map(|page| page.buffer_offsets_and_sizes.iter())
+        .filter(|(_, size)| *size != 0)
+        .map(|&(offset, size)| offset..offset + size)
+        .collect::<Vec<_>>();
+    assert!(!ranges.is_empty());
+    ranges
+}
+
+// Fixtures that edit descriptor bytes to simulate a legacy writer must
+// invalidate the current writer's summary of the unmodified descriptors.
+fn invalidate_summary(bytes: &mut [u8]) {
+    if let Some(start) = bytes.windows(4).position(|w| w == b"LBRS") {
+        bytes[start + 8] ^= 1;
+    }
+}
+
 /// Expiry for a task without retention rules, which needs no thinning anchor.
 fn legacy_expiry(task: &CleanupTask<'_>) -> VersionExpiry {
     VersionExpiry::new(&task.policy, None, utc_now(), None, task.read_version).unwrap()
@@ -728,11 +814,14 @@ fn expire_below(version: u64, delete_unverified: bool) -> CleanupPolicy {
 }
 
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
-use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
+use lance_table::io::commit::{
+    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags,
+};
 
 /// `(path, size, identity)` per version.
 #[derive(Debug, Default)]
 struct IdentifiedStore {
+    catalog_root: Option<Path>,
     rows: Mutex<HashMap<u64, (String, u64, String)>>,
     next_identity: std::sync::atomic::AtomicU64,
     /// Whether `list_versions` reports that the store cannot list its records,
@@ -748,7 +837,30 @@ struct IdentifiedStore {
 }
 
 #[lance_derive::async_trait]
+impl VersionTagResolver for IdentifiedStore {
+    fn table_identity(&self) -> (String, &[String], &Path) {
+        ("test".into(), &[], self.catalog_root.as_ref().unwrap())
+    }
+
+    async fn resolve_version_tags(
+        &self,
+        _: &str,
+        _: &ObjectStore,
+        _: &ObjectStoreRegistry,
+        _: Option<&ObjectStoreParams>,
+        _: &mut VersionTags,
+    ) -> Result<Vec<(String, ManifestLocation)>> {
+        Ok(vec![])
+    }
+}
+
+#[lance_derive::async_trait]
 impl ExternalManifestStore for IdentifiedStore {
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        self.catalog_root.as_ref()?;
+        Some(self)
+    }
+
     async fn get(&self, _base_uri: &str, version: u64) -> Result<String> {
         self.rows
             .lock()
@@ -904,6 +1016,62 @@ impl ExternalManifestStore for IdentifiedStore {
     }
 }
 
+#[cfg(feature = "metrics")]
+pub(super) fn cleanup_counters(
+    recorder: &metrics_util::debugging::DebuggingRecorder,
+) -> impl Fn(&str, &str) -> u64 {
+    let snapshot = recorder.snapshotter().snapshot().into_vec();
+    move |name, outcome| {
+        snapshot
+            .iter()
+            .filter_map(|(key, _, _, value)| {
+                let key = key.key();
+                let label = key
+                    .labels()
+                    .find(|l| l.key() == "outcome")
+                    .map_or("", |l| l.value());
+                match value {
+                    metrics_util::debugging::DebugValue::Counter(n)
+                        if key.name() == name && label == outcome =>
+                    {
+                        Some(*n)
+                    }
+                    _ => None,
+                }
+            })
+            .sum()
+    }
+}
+
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn cleanup_counts_branch_checkout_only_on_cache_miss() -> Result<()> {
+    let fixture = MockDatasetFixture::try_new()?;
+    fixture.create_some_data().await?;
+    let mut parent = fixture.open().await?;
+    fixture
+        .create_branch_and_load(&mut parent, "child", (None, None))
+        .await?;
+    fixture.overwrite_some_data().await?;
+    let dataset = fixture.open().await?;
+    let cleanup = dataset.cleanup(CleanupPolicy {
+        clean_referenced_branches: true,
+        ..expire_below(2, false)
+    });
+    // Both passes inspect the source, two main manifests and the child.
+    // Only the first also loads the child for checkout.
+    for expected in [5, 4] {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        cleanup.explain().await?;
+        assert_eq!(
+            cleanup_counters(&recorder)(telemetry::METRIC_MANIFEST_OPENS, ""),
+            expected
+        );
+    }
+    Ok(())
+}
+
 /// A cleanup run publishes one sample per phase and the counts each phase
 /// produced.
 #[cfg(feature = "metrics")]
@@ -972,6 +1140,9 @@ fn cleanup_records_phase_metrics() {
         "branch_sources",
         "manifest_sweep",
         "delete",
+        "step1_payloads",
+        "step2_descriptors_and_aux",
+        "step3_manifests",
     ] {
         assert!(
             phases.iter().any(|recorded| recorded == phase),

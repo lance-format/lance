@@ -158,9 +158,11 @@ pub(crate) enum OpenPurpose {
     Maintenance,
 }
 
-/// The translation inputs one segment needs under a tagged history.
+/// The translation inputs one segment needs under fragment reuse.
 #[derive(Clone, Debug)]
 pub(crate) enum SegmentRemappingPlan {
+    /// Limit a v0 merge input to the physical fragments its files still cover.
+    V0Merge(RoaringBitmap),
     /// The segment's stored coverage cannot intersect any rewritten path.
     Identity,
     /// The rewritten query coverage plus the fragments owned by other
@@ -593,6 +595,9 @@ pub(crate) async fn resolve_query_segment_coverages_from_metadata(
                 Ok(coverage)
             }
             Some(SegmentRemappingPlan::Translate { coverage, .. }) => Ok(coverage.clone()),
+            Some(SegmentRemappingPlan::V0Merge(_)) => Err(Error::internal(
+                "Found a v0 merge plan in tagged query coverage",
+            )),
             Some(SegmentRemappingPlan::MissingCoverage(reason)) => {
                 Err(Error::not_supported(format!(
                     "FRI query coverage is unavailable for segment {} ({reason})",
@@ -733,6 +738,11 @@ pub(crate) async fn tagged_merge_claim(
                 dormant = true;
                 None
             }
+            Some(SegmentRemappingPlan::V0Merge(_)) => {
+                return Err(Error::internal(
+                    "Found a v0 merge plan in tagged merge coverage",
+                ));
+            }
             Some(SegmentRemappingPlan::MissingCoverage(_)) => None,
             None => None,
         };
@@ -800,9 +810,8 @@ async fn missing_coverage_reason(
     )
 }
 
-/// Translation plans for segments the manifest does not list: a staged
-/// (uncommitted) build about to be merged, planned as one group by
-/// [`plan_staged_segments`]. Keyed by segment uuid.
+/// Translation plans for merge inputs, keyed by segment UUID. Tagged plans
+/// can also describe staged segments that the manifest does not list.
 pub(crate) type StagedRemappingPlans = HashMap<Uuid, SegmentRemappingPlan>;
 
 /// Plan `segments` as ONE group with the reader's own algorithm, for segments
@@ -1136,6 +1145,16 @@ pub(super) async fn open_row_id_remapping_from_metadata(
             return Ok(None);
         };
         let history = v0_cache_identity(dataset, fri);
+        if let Some(SegmentRemappingPlan::V0Merge(physical)) = staged {
+            return Ok(Some((
+                history,
+                super::frag_reuse_remapping::restrict_v0_merge_source(
+                    history,
+                    Arc::new(CompactFragReuseIndexHandle(legacy)),
+                    physical,
+                ),
+            )));
+        }
         let digests = dataset
             .index_cache
             .get_or_insert_with_key(V0HistoryDigestsKey { history: &history }, || async {
@@ -1182,6 +1201,9 @@ pub(super) async fn open_row_id_remapping_from_metadata(
         }
     };
     match plan {
+        SegmentRemappingPlan::V0Merge(_) => Err(Error::internal(
+            "Found a v0 merge plan under tagged fragment reuse",
+        )),
         SegmentRemappingPlan::Identity => Ok(Some((fri.uuid, ResolvedRemapping::V1Identity))),
         // No derivable coverage (withdrawn or unresolvable). A query must not
         // open such a segment: the listing excludes it, so no scan was

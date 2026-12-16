@@ -442,6 +442,7 @@ class _Session:
         index_cache_backend: Optional[str | Dict[str, Any]] = None,
         metadata_cache_backend: Optional[str | Dict[str, Any]] = None,
         store_registry: Optional[_ObjectStoreRegistry] = None,
+        read_memory_limit: Optional[int] = None,
     ) -> None:
         """Create a Lance session.
 
@@ -455,9 +456,20 @@ class _Session:
         ``store_registry`` is a ``lance.ObjectStoreRegistry`` that resolves
         the URIs of datasets opened with this session. It defaults to a registry
         with only the built-in schemes.
+
+        ``read_memory_limit`` sets a soft read memory budget in bytes shared
+        across datasets opened with this session. Reads wait while read-ahead
+        would exceed the budget, though a reader holding no memory may
+        temporarily exceed it (one query at a time) so oversized units and
+        ``read_memory_limit=0`` still make forward progress. Index and metadata
+        caches and already-emitted batches are not counted. ``None`` leaves
+        reads unbounded.
         """
         ...
     def size_bytes(self) -> int: ...
+    def read_memory_limit(self) -> Optional[int]:
+        """Return the configured read memory budget in bytes, or ``None``."""
+        ...
     def index_cache_size_bytes(self) -> int: ...
     def cache_diagnostics(
         self, refresh: bool = False, by_type: bool = False
@@ -699,8 +711,20 @@ class _Dataset:
         columns: Optional[List[str]] = None,
         batch_readahead: int = 10,
     ) -> pa.RecordBatchReader: ...
-    def alter_columns(self, alterations: List[AlterColumn]): ...
-    def merge(self, reader: pa.RecordBatchReader, left_on: str, right_on: str): ...
+    def alter_columns(
+        self,
+        alterations: List[AlterColumn],
+        *,
+        commit_message: Optional[str] = None,
+    ): ...
+    def merge(
+        self,
+        reader: pa.RecordBatchReader,
+        left_on: str,
+        right_on: str,
+        *,
+        commit_message: Optional[str] = None,
+    ): ...
     def delete(
         self,
         predicate: str | bytes,
@@ -743,8 +767,10 @@ class _Dataset:
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]] = None,
         storage_options: Optional[Dict[str, str]] = None,
     ) -> _Dataset: ...
-    def restore(self): ...
-    def restore_from(self, expected_latest_version: int) -> None: ...
+    def restore(self, *, commit_message: Optional[str] = None) -> None: ...
+    def restore_from(
+        self, expected_latest_version: int, *, commit_message: Optional[str] = None
+    ) -> None: ...
     def cleanup_old_versions(
         self,
         older_than_micros: Optional[int] = None,
@@ -900,17 +926,27 @@ class _Dataset:
     def migrate_manifest_paths_v2(self): ...
     def migrate_to_stable_row_ids(self) -> None: ...
     def migrate_to_non_reusable_field_ids(self) -> None: ...
-    def drop_columns(self, columns: List[str]): ...
+    def drop_columns(
+        self, columns: List[str], *, commit_message: Optional[str] = None
+    ): ...
     def add_columns_from_reader(
-        self, reader: pa.RecordBatchReader, batch_size: Optional[int] = None
+        self,
+        reader: pa.RecordBatchReader,
+        batch_size: Optional[int] = None,
+        *,
+        commit_message: Optional[str] = None,
     ): ...
     def add_columns(
         self,
         transforms: Dict[str, str] | BatchUDF | ReaderLike,
         read_columns: Optional[List[str]] = None,
         batch_size: Optional[int] = None,
+        *,
+        commit_message: Optional[str] = None,
     ): ...
-    def add_columns_with_schema(self, schema: pa.Schema): ...
+    def add_columns_with_schema(
+        self, schema: pa.Schema, *, commit_message: Optional[str] = None
+    ): ...
     def read_transaction(self, version: int) -> Optional[Transaction]: ...
     def get_transactions(
         self, recent_transactions=10
@@ -977,6 +1013,7 @@ class _MergeInsertBuilder:
         self, mode: Literal["auto", "rewrite_rows", "rewrite_columns"]
     ) -> Self: ...
     def data_storage_version(self, version: str) -> Self: ...
+    def commit_message(self, message: str) -> Self: ...
     def target_bases(self, bases: list[str]) -> Self: ...
     def target_all_bases(self, include_primary: bool = True) -> Self: ...
     def execute(self, new_data: pa.RecordBatchReader) -> ExecuteResult: ...

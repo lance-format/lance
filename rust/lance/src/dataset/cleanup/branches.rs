@@ -6,11 +6,7 @@
 use super::expiry::VersionExpiry;
 use super::inspection::{is_removed_detached_version, read_listed_manifest};
 use super::locations::remove_prefix;
-use super::policy::build_cleanup_operation;
-use super::{
-    CleanupAction, CleanupInspection, CleanupOperation, CleanupRunResult, CleanupTask,
-    DeleteExecution,
-};
+use super::{CleanupAction, CleanupInspection, CleanupOperation, CleanupTask, DeleteExecution};
 use crate::Dataset;
 use futures::TryStreamExt;
 use futures::future::try_join_all;
@@ -23,7 +19,7 @@ use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::future;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
@@ -32,7 +28,7 @@ use tracing::{debug, info, warn};
 pub(super) fn cascade_branch_task<'a>(
     mut operation: CleanupOperation<'a>,
     action: CleanupAction,
-    ignored_manifests: HashSet<Path>,
+    ignored_manifests: super::ManifestPlan,
     delete_execution: Option<Arc<DeleteExecution>>,
     managed_scan_permits: Option<Arc<Semaphore>>,
 ) -> Result<CleanupTask<'a>> {
@@ -91,6 +87,7 @@ impl<'a> CleanupTask<'a> {
                                 &state.object_store.inner,
                             )
                             .await?;
+                        super::telemetry::record_manifest_open();
                         read_manifest(&state.object_store, &location.path, location.size)
                             .await
                             .map(Arc::new)
@@ -116,68 +113,6 @@ impl<'a> CleanupTask<'a> {
         )
     }
 
-    pub(super) async fn clean_referenced_branches(
-        &self,
-        referenced_branches: &[(String, u64)],
-    ) -> Result<CleanupRunResult> {
-        let final_result = Mutex::new(CleanupRunResult::default());
-
-        // Group branches by their lineage identifier (BranchIdentifier).
-        // Branches with the same identifier share a lineage and must be cleaned sequentially
-        // to preserve cleanup order. Different lineages can be cleaned concurrently.
-        let mut branches_chains = HashMap::new();
-        for (branch, id) in referenced_branches {
-            branches_chains
-                .entry(*id)
-                .or_insert_with(Vec::new)
-                .push(branch.clone());
-        }
-        let action = self.action;
-        let candidate_file_limit = self.action.candidate_file_limit();
-        let tasks: Vec<_> = branches_chains
-            .values()
-            .map(|branch_chain| {
-                let final_result = &final_result;
-                async move {
-                    for branch in branch_chain {
-                        let branch_dataset = self
-                            .dataset
-                            .checkout_version((branch.as_str(), None))
-                            .await?;
-                        let ignored_manifests =
-                            final_result.lock().unwrap().removed_manifests.clone();
-                        if let Some(operation) = build_cleanup_operation(
-                            &branch_dataset,
-                            branch_dataset.manifest.as_ref(),
-                            true,
-                        )
-                        .await?
-                        {
-                            let result = cascade_branch_task(
-                                operation,
-                                action,
-                                ignored_manifests,
-                                self.delete_execution.clone(),
-                                Some(self.managed_scan_permits.clone()),
-                            )?
-                            .run_with_tags(self.tags.clone())
-                            .await?;
-                            final_result
-                                .lock()
-                                .unwrap()
-                                .merge(result, candidate_file_limit);
-                        }
-                    }
-                    Ok::<(), Error>(())
-                }
-            })
-            .collect();
-        try_join_all(tasks).await?;
-        Ok(final_result.into_inner().unwrap())
-    }
-
-    // Retain manifests containing files referenced by descendant branches.
-    // This protects parent branch files that are still needed by child branches.
     pub(super) async fn retain_branch_lineage_files(
         &self,
         inspection: CleanupInspection,
@@ -194,7 +129,10 @@ impl<'a> CleanupTask<'a> {
             let expiring_source = expiring_sources.contains(root_version_number);
             self.manifest_locations(&branch_location.path, Some(branch))
                 .try_filter(|location| {
-                    future::ready(!removed_branch_manifests.contains(&location.path))
+                    future::ready(
+                        !self.ignored_manifests.contains(&location.path)
+                            && !removed_branch_manifests.contains(&location.path),
+                    )
                 })
                 .try_for_each_concurrent(
                     self.dataset.table_state.object_store.io_parallelism(),
@@ -213,6 +151,9 @@ impl<'a> CleanupTask<'a> {
                     },
                 )
                 .await?;
+        }
+        if self.fast_path {
+            self.scan_branch_lineage(&inspection).await?;
         }
         Ok(inspection.into_inner().unwrap())
     }
@@ -289,8 +230,6 @@ impl<'a> CleanupTask<'a> {
         inspect_lineage: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<()> {
-        // Read the index section before a checkout, which may finalize a detached
-        // version and delete the staging copy this location names.
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
@@ -311,9 +250,22 @@ impl<'a> CleanupTask<'a> {
             Err(error) => return Err(error),
         };
         let manifest = Arc::new(manifest);
-        let managed_referenced = if inspect_lineage && manifest.has_managed_blobs() {
-            self.inspect_manifest_blobs(&manifest, &location, true, inspection)
-                .await?
+        // Even an untagged branch can register a new base inside the parent's
+        // _blobs directory after the fork, independently of source expiry.
+        let managed_referenced = if manifest.has_managed_blobs() {
+            if self.fast_path {
+                inspection.lock().unwrap().column_plan.add(
+                    branch_root,
+                    &manifest,
+                    &location,
+                    true,
+                    inspect_lineage.then_some(referenced_version),
+                )?;
+                false
+            } else {
+                self.inspect_manifest_blobs(&manifest, &location, true, inspection)
+                    .await?
+            }
         } else {
             false
         };

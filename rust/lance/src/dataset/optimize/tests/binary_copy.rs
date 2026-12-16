@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::dataset::NewColumnTransform;
-use arrow_array::{Decimal128Array, UInt64Array};
+use arrow_array::{Decimal128Array, StringArray, UInt64Array};
+use arrow_schema::Fields;
 
 const NON_LEGACY_VERSIONS: [LanceFileVersion; 4] = [
     LanceFileVersion::V2_0,
@@ -1841,4 +1842,100 @@ async fn test_binary_copy_seed_carry_follows_inputs() {
             }
         }
     }
+}
+
+fn nested_batch(ids: &[i32], labels: &[&str]) -> RecordBatch {
+    let struct_fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Utf8, false),
+    ]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("nested", DataType::Struct(struct_fields.clone()), false),
+    ]));
+    let struct_arr = StructArray::new(
+        struct_fields,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(labels.to_vec())),
+        ],
+        None,
+    );
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(struct_arr),
+        ],
+    )
+    .unwrap()
+}
+
+#[rstest]
+#[case::v2_1(LanceFileVersion::V2_1, ConcreteFileVersion::V2_1)]
+#[case::v2_2(LanceFileVersion::V2_2, ConcreteFileVersion::V2_2)]
+#[tokio::test]
+async fn test_binary_copy_mixed_version_nested_columns(
+    #[case] target_version: LanceFileVersion,
+    #[case] expected_concrete: ConcreteFileVersion,
+) {
+    let b1 = nested_batch(&[1, 2], &["x", "y"]);
+    let b2 = nested_batch(&[3, 4], &["z", "w"]);
+    let schema = b1.schema();
+
+    // Dataset default storage format is V2_0 (empty initial write).
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(RecordBatch::new_empty(schema.clone()))], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_0),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Append two fragments using V2_1/V2_2. Struct column_indices differ from V2_0.
+    for batch in [b1, b2] {
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(batch)], schema.clone()),
+                Some(WriteParams {
+                    data_storage_version: Some(target_version),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let metrics = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 100,
+            data_storage_version: Some(target_version),
+            compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(metrics.fragments_removed, 2);
+    assert_eq!(metrics.fragments_added, 1);
+    assert_eq!(
+        dataset.manifest().fragments[0].files[0]
+            .file_version()
+            .unwrap(),
+        expected_concrete
+    );
+    dataset.validate().await.unwrap();
+
+    let out = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        out["id"].as_primitive::<Int32Type>().values(),
+        &[1, 2, 3, 4]
+    );
 }

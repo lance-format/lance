@@ -43,7 +43,9 @@ use tokio_stream::wrappers::IntervalStream;
 
 use super::Dataset;
 use super::cleanup::calculate_duration;
-use super::version_retention::{ProtectedVersions, RetentionTags, thin_to_one_per};
+use super::version_retention::{
+    ProtectedVersions, RetentionTags, ensure_storage_cleanup_supported, thin_to_one_per,
+};
 use crate::{Error, Result};
 
 /// Smallest bucket width [`ExpireVersionsPolicy::keep_one_per`] accepts.
@@ -373,6 +375,9 @@ pub async fn explain_expire_versions(
 ///
 /// Never removes the newest version, a tagged version on the current branch, or a version
 /// a branch is rooted at.
+///
+/// If the namespace cannot guarantee that deleting a manifest retires the
+/// version, nonempty plans return `NotSupported`. See [`explain_expire_versions`].
 pub async fn expire_versions(
     dataset: &Dataset,
     policy: ExpireVersionsPolicy,
@@ -381,6 +386,7 @@ pub async fn expire_versions(
     if to_delete.is_empty() {
         return Ok(plan.stats);
     }
+    ensure_storage_cleanup_supported(dataset)?;
 
     let identities: HashMap<u64, String> = to_delete
         .iter()

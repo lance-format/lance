@@ -2,16 +2,99 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Bridge common FRI address translation to scalar and vector index loading.
+use super::frag_reuse::ResolvedRemapping;
 use super::frag_reuse_reader::{FragmentReuseIndex, SegmentOwnership};
 use crate::Dataset;
-use lance_core::Result;
+use arrow_array::{BooleanArray, RecordBatch, cast::AsArray, types::UInt64Type};
+use arrow_select::filter::filter_record_batch;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::address::RowAddress;
+use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_index::INDEX_FILE_NAME;
+use lance_index::scalar::RowIdRemapper;
+use lance_select::RowAddrTreeMap;
 use lance_table::format::IndexMetadata;
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use std::sync::Arc;
+
+/// Admit only a merge source's physical coverage before translating its rows.
+/// A sibling can translate into the same destination, so filtering only by
+/// destination would also keep withdrawn rows from this source.
+pub(super) fn restrict_v0_merge_source(
+    history: uuid::Uuid,
+    remapper: Arc<dyn RowIdRemapper>,
+    physical: &RoaringBitmap,
+) -> ResolvedRemapping {
+    // Restricted reads must not reuse the query's unrestricted cache entry.
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fri/v0-merge-source");
+    hasher.update(history.as_bytes());
+    for fragment in physical {
+        hasher.update(&fragment.to_le_bytes());
+    }
+    let mut cache_id = [0; 16];
+    cache_id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    ResolvedRemapping::V0 {
+        remapper: Arc::new(V0MergeSourceRemapper {
+            remapper,
+            physical: physical.clone(),
+        }),
+        cache_id: Some(uuid::Uuid::from_bytes(cache_id)),
+    }
+}
+
+#[derive(Debug)]
+struct V0MergeSourceRemapper {
+    remapper: Arc<dyn RowIdRemapper>,
+    physical: RoaringBitmap,
+}
+
+impl V0MergeSourceRemapper {
+    fn covers(&self, row_addr: u64) -> bool {
+        self.physical
+            .contains(RowAddress::from(row_addr).fragment_id())
+    }
+}
+
+impl RowIdRemapper for V0MergeSourceRemapper {
+    fn remap_row_id(&self, row_id: u64) -> Option<u64> {
+        if self.covers(row_id) {
+            self.remapper.remap_row_id(row_id)
+        } else {
+            None
+        }
+    }
+
+    fn remap_row_addrs_tree_map(&self, row_addrs: &RowAddrTreeMap) -> RowAddrTreeMap {
+        let mut filtered = row_addrs.clone();
+        filtered.retain_fragments(self.physical.iter());
+        self.remapper.remap_row_addrs_tree_map(&filtered)
+    }
+
+    fn remap_row_ids_roaring_tree_map(&self, row_ids: &RoaringTreemap) -> RoaringTreemap {
+        let filtered = row_ids.iter().filter(|&id| self.covers(id)).collect();
+        self.remapper.remap_row_ids_roaring_tree_map(&filtered)
+    }
+
+    fn remap_row_ids_record_batch(
+        &self,
+        batch: RecordBatch,
+        row_id_idx: usize,
+    ) -> Result<RecordBatch> {
+        let row_ids = batch
+            .columns()
+            .get(row_id_idx)
+            .and_then(|column| column.as_primitive_opt::<UInt64Type>());
+        let row_ids = row_ids.ok_or_else(|| {
+            Error::invalid_input("Fragment reuse merge requires a UInt64 row address column")
+        })?;
+        let keep = BooleanArray::from_unary(row_ids, |id| self.covers(id));
+        self.remapper
+            .remap_row_ids_record_batch(filter_record_batch(&batch, &keep)?, row_id_idx)
+    }
+}
+
 #[derive(Clone)]
 struct VectorFormatKey(uuid::Uuid);
 

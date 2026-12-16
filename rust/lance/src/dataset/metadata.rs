@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::dataset::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
+use crate::dataset::transaction::{Operation, TransactionBuilder, UpdateMap, UpdateMapEntry};
 
 use super::Dataset;
 use crate::Result;
@@ -14,7 +15,17 @@ use lance_core::datatypes::Schema;
 /// Execute a metadata update operation on a dataset.
 /// This is moved from Dataset::update_op to keep metadata logic in this module.
 pub async fn execute_metadata_update(dataset: &mut Dataset, operation: Operation) -> Result<()> {
-    let transaction = Transaction::new(dataset.manifest.version, operation, None);
+    execute_metadata_update_with_properties(dataset, operation, None).await
+}
+
+async fn execute_metadata_update_with_properties(
+    dataset: &mut Dataset,
+    operation: Operation,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
+) -> Result<()> {
+    let transaction = TransactionBuilder::new(dataset.manifest.version, operation)
+        .transaction_properties(transaction_properties)
+        .build();
     dataset
         .apply_commit(transaction, &Default::default(), &Default::default())
         .await?;
@@ -28,6 +39,7 @@ pub struct UpdateMetadataBuilder<'a> {
     values: Vec<UpdateMapEntry>,
     replace: bool,
     metadata_type: MetadataType,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 /// Type of metadata being updated
@@ -48,6 +60,7 @@ impl<'a> UpdateMetadataBuilder<'a> {
             values: values.into_iter().map(Into::into).collect(),
             replace: false,
             metadata_type,
+            transaction_properties: None,
         }
     }
 
@@ -55,6 +68,12 @@ impl<'a> UpdateMetadataBuilder<'a> {
     /// instead of merged.
     pub fn replace(mut self) -> Self {
         self.replace = true;
+        self
+    }
+
+    /// Attach transaction properties to the metadata update commit.
+    pub fn with_transaction_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.transaction_properties = Some(Arc::new(properties));
         self
     }
 
@@ -95,7 +114,12 @@ impl<'a> std::future::IntoFuture for UpdateMetadataBuilder<'a> {
                 },
             };
 
-            execute_metadata_update(self.dataset, operation).await?;
+            execute_metadata_update_with_properties(
+                self.dataset,
+                operation,
+                self.transaction_properties,
+            )
+            .await?;
 
             // Get result after the update
             let result = match self.metadata_type {
@@ -138,6 +162,7 @@ pub struct UpdateFieldMetadataBuilder<'a> {
     dataset: &'a mut Dataset,
     field_metadata_updates: HashMap<i32, UpdateMap>,
     expected_latest_version: Option<u64>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 impl<'a> UpdateFieldMetadataBuilder<'a> {
@@ -146,6 +171,7 @@ impl<'a> UpdateFieldMetadataBuilder<'a> {
             dataset,
             field_metadata_updates: HashMap::new(),
             expected_latest_version: None,
+            transaction_properties: None,
         }
     }
 
@@ -218,6 +244,12 @@ impl<'a> UpdateFieldMetadataBuilder<'a> {
         self.expected_latest_version = Some(expected_latest_version);
         self
     }
+
+    /// Attach transaction properties to the field metadata update commit.
+    pub fn with_transaction_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.transaction_properties = Some(Arc::new(properties));
+        self
+    }
 }
 
 impl<'a> std::future::IntoFuture for UpdateFieldMetadataBuilder<'a> {
@@ -233,16 +265,24 @@ impl<'a> std::future::IntoFuture for UpdateFieldMetadataBuilder<'a> {
                 field_metadata_updates: self.field_metadata_updates,
             };
             if let Some(expected_latest_version) = self.expected_latest_version {
+                let transaction = TransactionBuilder::new(self.dataset.manifest.version, operation)
+                    .transaction_properties(self.transaction_properties)
+                    .build();
                 self.dataset
                     .apply_commit_with_expected_latest_version(
-                        Transaction::new(self.dataset.manifest.version, operation, None),
+                        transaction,
                         &Default::default(),
                         &Default::default(),
                         Some(expected_latest_version),
                     )
                     .await?;
             } else {
-                execute_metadata_update(self.dataset, operation).await?;
+                execute_metadata_update_with_properties(
+                    self.dataset,
+                    operation,
+                    self.transaction_properties,
+                )
+                .await?;
             }
             Ok(self.dataset.schema())
         })
@@ -1828,5 +1868,67 @@ mod tests {
         let actual = dataset.take(&[3, 0, 1], projection).await.unwrap();
         let expected = expected.take(&UInt32Array::from(vec![3, 0, 1])).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn test_metadata_updates_with_transaction_properties() {
+        let input = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(4), BatchCount::from(1));
+        let mut dataset = Dataset::write(input, "memory://metadata_txn_props", None)
+            .await
+            .unwrap();
+
+        let cfg_props = HashMap::from([("reason".to_string(), "set-config".to_string())]);
+        dataset
+            .update_config([("k1", "v1")])
+            .with_transaction_properties(cfg_props.clone())
+            .await
+            .unwrap();
+        let txn = dataset.read_transaction().await.unwrap().unwrap();
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&cfg_props));
+
+        let table_props = HashMap::from([("reason".to_string(), "replace-meta".to_string())]);
+        dataset
+            .update_metadata([("author", "lance")])
+            .replace()
+            .with_transaction_properties(table_props.clone())
+            .await
+            .unwrap();
+        let txn = dataset.read_transaction().await.unwrap().unwrap();
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&table_props));
+
+        let schema_props = HashMap::from([("reason".to_string(), "schema-meta".to_string())]);
+        dataset
+            .update_schema_metadata([("owner", "team")])
+            .with_transaction_properties(schema_props.clone())
+            .await
+            .unwrap();
+        let txn = dataset.read_transaction().await.unwrap().unwrap();
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&schema_props));
+
+        let field_props = HashMap::from([("reason".to_string(), "field-meta".to_string())]);
+        dataset
+            .update_field_metadata()
+            .update("id", [("desc", "row id")])
+            .unwrap()
+            .with_transaction_properties(field_props.clone())
+            .await
+            .unwrap();
+        let txn = dataset.read_transaction().await.unwrap().unwrap();
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&field_props));
+
+        let expected_version = dataset.version().version;
+        let fenced_props = HashMap::from([("reason".to_string(), "fenced-field-meta".to_string())]);
+        dataset
+            .update_field_metadata()
+            .update("id", [("desc", "fenced")])
+            .unwrap()
+            .with_expected_latest_version(expected_version)
+            .with_transaction_properties(fenced_props.clone())
+            .await
+            .unwrap();
+        let txn = dataset.read_transaction().await.unwrap().unwrap();
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&fenced_props));
     }
 }

@@ -493,6 +493,21 @@ pub fn plan_overlays_for_schema(
         }
     }
 
+    // A Blob is stored under one field ID. Its logical children and the
+    // requested descriptor children differ, so read the same view as the base.
+    let overlay_projection = |ids: &[i32]| {
+        let mut schema = full_schema.project_by_ids(ids, true);
+        for field in projection
+            .fields_pre_order()
+            .filter(|field| field.is_blob_v2())
+        {
+            if let Some(blob) = schema.field_by_id_mut(field.id) {
+                *blob = field.clone();
+            }
+        }
+        Arc::new(schema)
+    };
+
     // Walk overlays newest-first. For each overlay, find the atomic fields it covers and push
     // (newest-first, for free) into their per-atomic field overlay lists.
     let mut files = Vec::new();
@@ -518,7 +533,7 @@ pub fn plan_overlays_for_schema(
             .collect();
         files.push(PlannedOverlayFile {
             data_file: overlay.data_file.clone(),
-            open_projection: Arc::new(full_schema.project_by_ids(&covered_ids, true)),
+            open_projection: overlay_projection(&covered_ids),
             estimate_reader: OnceCell::new(),
         });
         for (atomic_field_idx, field_pos) in covered {
@@ -541,7 +556,7 @@ pub fn plan_overlays_for_schema(
             top_field: Arc::new(info.top_field.clone()),
             ancestor_ids: info.ancestor_ids.clone(),
             struct_ancestor_ids: info.struct_ancestor_ids.clone(),
-            fetch_projection: Arc::new(full_schema.project_by_ids(&[info.atomic_field_id], true)),
+            fetch_projection: overlay_projection(&[info.atomic_field_id]),
             is_value_projected: info.is_value_projected,
             overlays_newest_first,
         });
@@ -563,7 +578,7 @@ fn enumerate_atomic_fields(top: &Field) -> Vec<EnumeratedAtomicField<'_>> {
         struct_ancestor_ids: &mut Vec<Vec<i32>>,
         out: &mut Vec<EnumeratedAtomicField<'a>>,
     ) {
-        if field.logical_type.is_struct() {
+        if field.logical_type.is_struct() && !field.is_blob_v2() {
             struct_ancestor_ids.push(path.clone());
             for child in &field.children {
                 path.push(child.id);
@@ -589,7 +604,7 @@ fn enumerate_atomic_fields(top: &Field) -> Vec<EnumeratedAtomicField<'_>> {
 /// Collect the leaf field ids in `field`'s subtree — the ids an overlay stores for
 /// this atomic field (its own id if primitive; its item leaves if a list/map).
 fn collect_leaf_ids(field: &Field, out: &mut Vec<i32>) {
-    if field.children.is_empty() {
+    if field.children.is_empty() || field.is_blob_v2() {
         out.push(field.id);
     } else {
         for child in &field.children {
