@@ -7190,11 +7190,29 @@ mod tests {
         assert_eq!(local_sched.stats().iops, num_ranges as u64);
     }
 
-    #[test]
-    fn test_slice_request_bytes_compacts_sparse_coalesced_buffers() {
+    #[rstest]
+    #[case::ordinary(None)]
+    #[case::charged(Some(false))]
+    #[case::copy_refused(Some(true))]
+    fn test_slice_request_bytes_compacts_sparse_coalesced_buffers(#[case] deny_copy: Option<bool>) {
         let updated_len = 512 * 1024usize;
         let payload: Vec<u8> = (0..updated_len).map(|i| (i % 251) as u8).collect();
-        let raw = Bytes::from(payload.clone());
+        let pool = deny_copy.map(|deny_copy| {
+            Arc::new(ReassemblyPool {
+                deny_copy,
+                ..Default::default()
+            })
+        });
+        let reserver: Option<Arc<dyn lance_core::utils::memory::MemoryReserver>> =
+            pool.clone().map(|pool| pool as _);
+        let raw = if let Some(reserver) = &reserver {
+            Bytes::from_owner(crate::local::resources::OwnedIoBuffer {
+                bytes: payload.clone(),
+                _reservation: Some(reserver.reserve("source", updated_len).unwrap()),
+            })
+        } else {
+            Bytes::from(payload.clone())
+        };
         let raw_start = raw.as_ptr() as usize;
         let raw_end = raw_start + raw.len();
 
@@ -7206,17 +7224,33 @@ mod tests {
             500_000..500_000, // empty slice
         ];
         let updated = vec![0..updated_len as u64];
-        let out = slice_request_bytes(&req, &updated, vec![raw], None).unwrap();
+        let out = slice_request_bytes(&req, &updated, vec![raw], reserver.as_ref()).unwrap();
         assert_eq!(out.len(), req.len());
         for (r, b) in req.iter().zip(&out) {
             assert_eq!(b.as_ref(), &payload[r.start as usize..r.end as usize]);
             if !r.is_empty() {
                 let ptr = b.as_ptr() as usize;
-                assert!(
-                    ptr < raw_start || ptr >= raw_end,
-                    "sparse slice should be compacted out of the 512 KiB coalesced buffer"
-                );
+                assert_eq!((raw_start..raw_end).contains(&ptr), deny_copy == Some(true));
             }
+        }
+        if let Some(pool) = pool {
+            assert_eq!(
+                pool.sources_at_copy.load(Ordering::Acquire),
+                updated_len as u64
+            );
+            let expected = if pool.deny_copy {
+                updated_len
+            } else {
+                3 * 4096
+                    + size_of::<crate::local::resources::OwnedIoBuffer>()
+                    + REASSEMBLY_CONTROL_BYTES
+            };
+            let slice = out[2].slice(0..1);
+            drop(out);
+            assert_eq!(pool.used.load(Ordering::Acquire), expected as u64);
+            drop(slice);
+            assert_eq!(pool.used.load(Ordering::Acquire), 0);
+            return;
         }
         // All non-empty compacted slices share one contiguous 12 KiB allocation.
         assert_eq!(
@@ -7238,7 +7272,8 @@ mod tests {
         let raw_start = raw_dense.as_ptr() as usize;
         let raw_end = raw_start + raw_dense.len();
         let dense_req = vec![0..100_000, 120_000..256_000];
-        let out_dense = slice_request_bytes(&dense_req, &[0..dense_len as u64], vec![raw_dense], None).unwrap();
+        let out_dense =
+            slice_request_bytes(&dense_req, &[0..dense_len as u64], vec![raw_dense], None).unwrap();
         assert_eq!(out_dense.len(), 2);
         for (r, b) in dense_req.iter().zip(&out_dense) {
             assert_eq!(b.as_ref(), &dense_payload[r.start as usize..r.end as usize]);
@@ -7267,7 +7302,8 @@ mod tests {
             &updated,
             vec![Bytes::from(chunk0_payload), Bytes::from(chunk1_payload)],
             None,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(out.len(), req.len());
         for (r, b) in req.iter().zip(&out) {
             assert_eq!(b.as_ref(), &combined[r.start as usize..r.end as usize]);

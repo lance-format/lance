@@ -610,7 +610,8 @@ impl Reader for LocalObjectReader {
                 // every read through this handle (and positional reads move it
                 // on Windows), so `read_to_end` would start wherever an earlier
                 // read left it.
-                let len = usize::try_from(file.file.metadata()?.len()).map_err(std::io::Error::other)?;
+                let len =
+                    usize::try_from(file.file.metadata()?.len()).map_err(std::io::Error::other)?;
                 let mut buf = vec![0; len];
                 resources::read_exact(file.file.clone(), &mut buf, 0)?;
                 Ok(Bytes::from(buf))
