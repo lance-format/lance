@@ -778,9 +778,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // Top-k conjunctions (AND and phrase) over compressed lists use the
         // bulk path: the same block-max window pruning, but candidates come
         // from a slice-level merge over decompressed blocks instead of per-doc
-        // `next()` leapfrogging through boxed iterators. An AND may hold one
-        // same-position group of two members beside other clauses (an
-        // identifier and its subword under `preserve_original`, or a fuzzy
+        // `next()` leapfrogging through boxed iterators. An AND or a phrase
+        // may hold one same-position group of two members beside other clauses
+        // (an identifier and its subword under `preserve_original`, or a fuzzy
         // term with two expansions), which the bulk path reads through its
         // members.
         if self.operator == Operator::And
@@ -790,8 +790,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     && (!posting.has_grouped_terms() || posting.group_members().len() == 2)
             })
             && (!self.has_grouped_terms
-                || (params.phrase_slop.is_none()
-                    && self.lead.len() >= 2
+                || (self.lead.len() >= 2
                     && self
                         .lead
                         .iter()

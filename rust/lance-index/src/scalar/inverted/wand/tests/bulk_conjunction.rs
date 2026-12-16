@@ -957,53 +957,94 @@ fn group_corpus(block_size: usize) -> SplitCorpus {
         .collect();
     let mut corpus = SplitCorpus::new(lengths, terms, block_size);
     corpus.unbounded_term = Some(13);
+    // On three documents in four: members on one document often share the
+    // phrase's position, one may hold it alone, and phrases fail by position.
+    corpus.holds_phrase_position = Some(|doc, term| !(doc / 3 + term as u32).is_multiple_of(4));
     corpus
 }
 
 /// The bulk path with a group of two returns the classic loop's candidates,
-/// order, pairs, lengths, number scored and published floor, alone and under
-/// a sibling's floor (inclusive while it holds the floor up).
+/// order, pairs, lengths, number scored, position checks and published floor,
+/// alone and under a sibling's floor (inclusive while it holds the floor up).
 #[rstest]
 // `t1` (rare, strong) beside `t0` (common, weak): the split holds.
-#[case::group_follows_split(&[&[0, 1][..], &[2]], LEGACY_BLOCK_SIZE, false, Some(true))]
-#[case::group_leads_split(&[&[3, 1][..], &[4]], LEGACY_BLOCK_SIZE, true, Some(true))]
+#[case::group_follows_split(&[&[0, 1][..], &[2]], LEGACY_BLOCK_SIZE, false, Some(true), None)]
+#[case::group_leads_split(&[&[3, 1][..], &[4]], LEGACY_BLOCK_SIZE, true, Some(true), None)]
 // `t5` is seldom in a window: the essential member often has no document there.
-#[case::essential_often_empty(&[&[0, 5][..], &[2]], LEGACY_BLOCK_SIZE, false, Some(true))]
+#[case::essential_often_empty(&[&[0, 5][..], &[2]], LEGACY_BLOCK_SIZE, false, Some(true), None)]
 // A fuzzy term with two expansions: two rare words, seldom on one document.
-#[case::fuzzy_two_expansions(&[&[1, 5][..], &[2]], LEGACY_BLOCK_SIZE, true, None)]
-#[case::disjoint(&[&[6, 7][..], &[2]], LEGACY_BLOCK_SIZE, false, None)]
+#[case::fuzzy_two_expansions(&[&[1, 5][..], &[2]], LEGACY_BLOCK_SIZE, true, None, None)]
+#[case::disjoint(&[&[6, 7][..], &[2]], LEGACY_BLOCK_SIZE, false, None, None)]
 // An identifier and its subword under `preserve_original`: one holds the other.
-#[case::nested(&[&[6, 8][..], &[2]], LEGACY_BLOCK_SIZE, false, None)]
-#[case::identical(&[&[6, 9][..], &[2]], LEGACY_BLOCK_SIZE, false, None)]
-#[case::three_clauses(&[&[0, 1][..], &[2], &[4]], LEGACY_BLOCK_SIZE, false, Some(true))]
-#[case::four_clauses(&[&[0, 1][..], &[2], &[4], &[12]], LEGACY_BLOCK_SIZE, false, Some(true))]
+#[case::nested(&[&[6, 8][..], &[2]], LEGACY_BLOCK_SIZE, false, None, None)]
+#[case::identical(&[&[6, 9][..], &[2]], LEGACY_BLOCK_SIZE, false, None, None)]
+#[case::three_clauses(&[&[0, 1][..], &[2], &[4]], LEGACY_BLOCK_SIZE, false, Some(true), None)]
+#[case::four_clauses(&[&[0, 1][..], &[2], &[4], &[12]], LEGACY_BLOCK_SIZE, false, Some(true), None)]
 // Members of 256-entry blocks over a window twice as wide: the union is cut.
-#[case::union_longer_than_a_block(&[&[10, 11][..], &[12]], MAX_POSTING_BLOCK_SIZE, false, None)]
+#[case::union_longer_than_a_block(&[&[10, 11][..], &[12]], MAX_POSTING_BLOCK_SIZE, false, None, None)]
 // A following group with an infinite member bound: no frequency prune under a floor.
-#[case::member_without_bound(&[&[0, 13][..], &[2]], LEGACY_BLOCK_SIZE, false, None)]
+#[case::member_without_bound(&[&[0, 13][..], &[2]], LEGACY_BLOCK_SIZE, false, None, None)]
+// Phrases, the group parked on each candidate for the position check.
+#[case::phrase_split(&[&[0, 1][..], &[2]], LEGACY_BLOCK_SIZE, false, Some(true), Some(0))]
+#[case::phrase_split_slop_two(&[&[0, 1][..], &[2]], LEGACY_BLOCK_SIZE, false, Some(true), Some(2))]
+#[case::phrase_group_leads(&[&[3, 1][..], &[4]], LEGACY_BLOCK_SIZE, true, Some(true), Some(0))]
+#[case::phrase_nested(&[&[6, 8][..], &[2]], LEGACY_BLOCK_SIZE, false, None, Some(0))]
+#[case::phrase_nested_second(&[&[2][..], &[6, 8]], LEGACY_BLOCK_SIZE, false, None, Some(2))]
+#[case::phrase_disjoint(&[&[6, 7][..], &[2]], LEGACY_BLOCK_SIZE, false, None, Some(0))]
+#[case::phrase_three_clauses(&[&[0, 1][..], &[2], &[4]], LEGACY_BLOCK_SIZE, false, None, Some(2))]
+#[case::phrase_union_cut(&[&[10, 11][..], &[12]], MAX_POSTING_BLOCK_SIZE, false, None, Some(0))]
 fn test_bulk_group_matches_classic(
     #[case] clauses: &[&[usize]],
     #[case] block_size: usize,
     #[case] is_group_lead: bool,
     #[case] is_split: Option<bool>,
+    #[case] phrase_slop: Option<u32>,
 ) {
     let corpus = group_corpus(block_size);
     let wand = split_conjunction(&corpus, clauses, true);
     assert_eq!(wand.lead[0].has_grouped_terms(), is_group_lead);
-    let sibling_floor = published_floor(&corpus, clauses);
+    let sibling_floor = published_floor(&corpus, clauses, phrase_slop);
     let (mut num_split, mut num_cut, mut num_without_essential, mut num_unpruned) = (0, 0, 0, 0);
     for shared_floor in [None, Some(sibling_floor)] {
         for limit in [None, Some(100), Some(10), Some(3), Some(1)] {
-            let search = |mode| split_search(&corpus, clauses, limit, true, shared_floor, mode);
+            let search = |mode| {
+                split_search(
+                    &corpus,
+                    clauses,
+                    limit,
+                    phrase_slop,
+                    true,
+                    shared_floor,
+                    mode,
+                )
+            };
             let ((bulk, stats, _), (classic, classic_stats, _)) =
                 (search(BulkAndMode::Auto), search(BulkAndMode::Off));
             assert!(!bulk.0.is_empty(), "{limit:?} {shared_floor:?}");
             assert_eq!(bulk, classic, "{limit:?} {shared_floor:?}");
             assert!(stats.windows_sliced > 0 && classic_stats.windows_sliced == 0);
+            if phrase_slop.is_some() && limit.is_none() && shared_floor.is_none() {
+                assert!(bulk.3 > bulk.0.len(), "a candidate fails by position");
+            }
             num_split += stats.windows_with_non_essential_members;
             num_cut += stats.group_union_cuts;
             num_without_essential += stats.group_windows_without_essential;
             num_unpruned += stats.windows_floor_unpruned;
+        }
+    }
+    if phrase_slop.is_some() {
+        // Where every candidate holds the phrase, the phrase's windows are the
+        // AND's: the members parked for a check are back past the window.
+        let mut corpus = group_corpus(block_size);
+        corpus.holds_phrase_position = Some(|_, _| true);
+        for limit in [Some(10), Some(1)] {
+            let search =
+                |slop| split_search(&corpus, clauses, limit, slop, true, None, BulkAndMode::Auto);
+            let ((phrase, phrase_stats, _), (and, and_stats, _)) =
+                (search(phrase_slop), search(None));
+            assert_eq!((phrase.0, phrase.1), (and.0, and.1));
+            let windows = |stats: &AndWindowStats| (stats.windows_sliced, stats.windows_skipped);
+            assert_eq!(windows(&phrase_stats), windows(&and_stats));
         }
     }
     if let Some(is_split) = is_split {
