@@ -401,6 +401,13 @@ mod tests {
             symlink(&dataset, root.join("alias")).unwrap();
             assert_eq!(
                 store
+                    .resolve_local_reference(&Path::from("alias/missing/empty.blob"))
+                    .await
+                    .unwrap(),
+                Some(canonical.join("missing/empty.blob"))
+            );
+            assert_eq!(
+                store
                     .canonicalize_local_path(&Path::from("alias"))
                     .await
                     .unwrap(),

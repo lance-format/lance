@@ -81,6 +81,9 @@ pub fn remove_dir_all(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! { pub(crate) static PEAK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Remove eligible empty directories below `root` without following symbolic links.
 pub(crate) fn remove_empty_dirs(
     root: &Path,
@@ -99,102 +102,96 @@ pub(crate) fn remove_empty_dirs(
     }
     let canonical_root = std::fs::canonicalize(&root_path)?;
 
-    let mut pending_dirs = vec![(root_path, root.clone(), None::<Path>)];
-    let mut discovered_dirs = Vec::new();
-    let mut file_bearing_roots = HashSet::new();
+    // First check the whole subtree for files or links. Only then prune in
+    // postorder. Both passes retain one iterator per ancestor, even for wide trees.
     let mut first_error = None;
-    while let Some((local_dir, object_store_dir, index_root)) = pending_dirs.pop() {
-        let entries = match std::fs::read_dir(&local_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => return Err(Error::from(err)),
-        };
-        for entry in entries {
-            let entry = entry?;
-            // DirEntry::file_type does not follow symbolic links. Non-directories, including
-            // symlinks, remain in place and prevent their parent from being removed as empty.
-            if !entry.file_type()?.is_dir() {
-                if let Some(index_root) = &index_root {
-                    file_bearing_roots.insert(index_root.clone());
+    'subtree: for entry in std::fs::read_dir(&root_path)? {
+        let entry = entry?;
+        for prune in [false, true] {
+            let mut stack = Vec::<(std::fs::ReadDir, std::path::PathBuf, Path, bool)>::new();
+            let mut next = Some((entry.path(), root.clone()));
+            loop {
+                if let Some((local_child, parent)) = next.take() {
+                    let metadata = match std::fs::symlink_metadata(&local_child) {
+                        Ok(metadata) if metadata.is_dir() => metadata,
+                        Ok(_) => continue 'subtree,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    let Some(name) = local_child.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
+                    let child = parent.join(name);
+                    if retained_dirs.contains(&child) {
+                        continue;
+                    }
+                    // Removing children changes the parent mtime. Capture eligibility on entry.
+                    let is_old_enough = prune
+                        && unmodified_since.is_none_or(|threshold| {
+                            metadata
+                                .modified()
+                                .ok()
+                                .map(DateTime::<Utc>::from)
+                                .is_some_and(|modified| modified < threshold)
+                        });
+                    let entries = match std::fs::read_dir(&local_child) {
+                        Ok(entries) => entries,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    stack.push((entries, local_child, child, is_old_enough));
+                    #[cfg(test)]
+                    PEAK_DEPTH.set(PEAK_DEPTH.get().max(stack.len()));
+                    continue;
                 }
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let child = object_store_dir.clone().join(name);
-            if retained_dirs.contains(&child) {
-                continue;
-            }
-            let local_child = entry.path();
-            let index_root = index_root.clone().unwrap_or_else(|| child.clone());
-            // Removing a child changes its parent's mtime, so capture age eligibility before
-            // deepest-first deletion starts.
-            let is_old_enough = match std::fs::symlink_metadata(&local_child) {
-                Ok(metadata) => unmodified_since.is_none_or(|threshold| {
-                    metadata
-                        .modified()
-                        .ok()
-                        .map(DateTime::<Utc>::from)
-                        .is_some_and(|modified| modified < threshold)
-                }),
-                Err(err) if err.kind() == ErrorKind::NotFound => continue,
-                Err(err) => {
+                let Some((entries, _, parent, _)) = stack.last_mut() else {
+                    break;
+                };
+                if let Some(nested) = entries.next() {
+                    next = Some((nested?.path(), parent.clone()));
+                    continue;
+                }
+                let (_, local_dir, object_store_dir, is_old_enough) = stack.pop().unwrap();
+                if !prune {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&local_dir) {
+                    Ok(metadata) if metadata.file_type().is_dir() => {}
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        first_error.get_or_insert_with(|| Error::from(err));
+                        continue;
+                    }
+                }
+                let is_verified = verified_dirs.contains(&object_store_dir);
+                if !is_verified && !is_old_enough {
+                    continue;
+                }
+
+                // Canonicalization rejects any directory reached through a symlink outside the supplied
+                // root. Removing the canonical path also avoids trusting prefixes returned by an object
+                // store listing.
+                let canonical_dir = match std::fs::canonicalize(&local_dir) {
+                    Ok(path) if path != canonical_root && path.starts_with(&canonical_root) => path,
+                    Ok(_) => continue,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        first_error.get_or_insert_with(|| Error::from(err));
+                        continue;
+                    }
+                };
+                if let Err(err) = std::fs::remove_dir(canonical_dir)
+                    && !matches!(
+                        err.kind(),
+                        ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                    )
+                {
                     first_error.get_or_insert_with(|| Error::from(err));
-                    false
                 }
-            };
-            discovered_dirs.push((
-                local_child.clone(),
-                child.clone(),
-                index_root.clone(),
-                is_old_enough,
-            ));
-            pending_dirs.push((local_child, child, Some(index_root)));
-        }
-    }
-
-    discovered_dirs.sort_unstable_by_key(|(_, path, _, _)| std::cmp::Reverse(path.parts_count()));
-    for (local_dir, object_store_dir, index_root, is_old_enough) in discovered_dirs {
-        if file_bearing_roots.contains(&index_root) {
-            continue;
-        }
-        match std::fs::symlink_metadata(&local_dir) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => continue,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                first_error.get_or_insert_with(|| Error::from(err));
-                continue;
             }
         }
-        let is_verified = verified_dirs.contains(&object_store_dir);
-        if !is_verified && !is_old_enough {
-            continue;
-        }
-
-        // Canonicalization rejects any directory reached through a symlink outside the supplied
-        // root. Removing the canonical path also avoids trusting prefixes returned by an object
-        // store listing.
-        let canonical_dir = match std::fs::canonicalize(&local_dir) {
-            Ok(path) if path != canonical_root && path.starts_with(&canonical_root) => path,
-            Ok(_) => continue,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                first_error.get_or_insert_with(|| Error::from(err));
-                continue;
-            }
-        };
-        if let Err(err) = std::fs::remove_dir(canonical_dir)
-            && !matches!(
-                err.kind(),
-                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-            )
-        {
-            first_error.get_or_insert_with(|| Error::from(err));
-        }
     }
-
     if let Some(error) = first_error {
         Err(error)
     } else {
