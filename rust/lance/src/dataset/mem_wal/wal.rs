@@ -10,7 +10,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::MutexGuard as StdMutexGuard;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use std::time::Duration;
@@ -673,6 +673,8 @@ pub struct WalFlusher {
     /// Created at construction and recreated after each flush.
     /// Used by backpressure to wait for WAL flushes.
     wal_flush_cell: std::sync::Mutex<Option<WatchableOnceCell<super::write::DurabilityResult>>>,
+    /// Whether a write-path trigger is queued and not yet taken by the handler.
+    pending_trigger_queued: AtomicBool,
 }
 
 impl WalFlusher {
@@ -696,7 +698,24 @@ impl WalFlusher {
             shard_id,
             flush_tx: None,
             wal_flush_cell: std::sync::Mutex::new(Some(wal_flush_cell)),
+            pending_trigger_queued: AtomicBool::new(false),
         }
+    }
+
+    /// Claim the one write-path trigger allowed in the queue.
+    ///
+    /// A queued trigger appends everything pending when the handler takes it,
+    /// so a second one adds nothing but another append. Under sustained load
+    /// the extra triggers outpace the appends, and a freeze's
+    /// completion-bearing trigger waits behind them until ingest stops.
+    pub(crate) fn claim_pending_trigger(&self) -> bool {
+        !self.pending_trigger_queued.swap(true, Ordering::AcqRel)
+    }
+
+    /// Release the claim as the handler takes a trigger, before it resolves
+    /// what is pending, so a put landing after that queues a new one.
+    pub(crate) fn release_pending_trigger(&self) {
+        self.pending_trigger_queued.store(false, Ordering::Release);
     }
 
     /// The writer's cursors, for the index-apply task and the memtables.

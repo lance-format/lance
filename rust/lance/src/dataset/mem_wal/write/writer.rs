@@ -958,6 +958,9 @@ impl SharedWriterState {
         if size_trigger {
             state.last_wal_flush_trigger_time = now;
         }
+        if !self.wal_flusher.claim_pending_trigger() {
+            return;
+        }
 
         let _ = self.wal_flush_tx.send(TriggerWalFlush {
             source: WalFlushSource::NextPending,
@@ -2178,6 +2181,9 @@ impl ShardWriter {
         if time_trigger || size_trigger {
             if size_trigger {
                 t.last_wal_flush_trigger_time = now;
+            }
+            if !self.wal_flusher.claim_pending_trigger() {
+                return;
             }
             let _ = wal_flush_tx.send(TriggerWalFlush {
                 source: WalFlushSource::NextPending,

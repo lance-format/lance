@@ -167,11 +167,14 @@ impl MessageHandler<TriggerWalFlush> for WalFlushHandler {
 
         // A timer tick names no store — resolve it now, at handle time.
         let (source, end_batch_position) = match source {
-            WalFlushSource::NextPending => match self.resolve_next_pending().await {
-                Some(resolved) => resolved,
-                // Everything is already durable; the tick has nothing to do.
-                None => return Ok(()),
-            },
+            WalFlushSource::NextPending => {
+                self.wal_flusher.release_pending_trigger();
+                match self.resolve_next_pending().await {
+                    Some(resolved) => resolved,
+                    // Everything is already durable; the tick has nothing to do.
+                    None => return Ok(()),
+                }
+            }
             other => (other, end_batch_position),
         };
 
