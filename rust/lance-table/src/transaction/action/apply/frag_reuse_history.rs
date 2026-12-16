@@ -102,6 +102,20 @@ impl WorkingManifest {
         self.indices.iter().any(is_tagged)
     }
 
+    /// A tagged history translates row addresses, so on a table with stable
+    /// row ids it cannot coexist with an index that stores stable row ids.
+    /// [`Self::check_transitions`] enforces the rule from the history's side.
+    pub(in crate::transaction::action) fn check_index_beside_tagged_history(
+        &self,
+        action: &str,
+        index: &IndexMetadata,
+    ) -> ApplyResult<()> {
+        if self.uses_stable_row_ids() && self.carries_tagged_history() {
+            check_stores_row_addrs(action, index)?;
+        }
+        Ok(())
+    }
+
     /// Whether finishing reads the stored history. These are the two cases
     /// [`Self::finish_frag_reuse_history`] decodes it in, so validation cannot
     /// judge such an operation from the fragments a step touched.
@@ -128,7 +142,7 @@ impl WorkingManifest {
             {
                 let entry = self.indices[position].clone();
                 let ledger = self.decode_history(&entry, &self.history_content(&entry)?)?;
-                self.check_adjusted_index_coverage(&ledger)?;
+                self.check_adjusted_index_coverage(&ledger, is_tagged(&entry))?;
                 if is_tagged(&entry) && !rebound_fields.is_empty() {
                     self.withdraw_along_lineage(&entry, ledger, rebound_fields);
                 }
@@ -173,7 +187,7 @@ impl WorkingManifest {
             let ledger =
                 FragReuseLedger::decode_content(index_version, Bytes::copy_from_slice(&content))
                     .map_err(ApplyError::Internal)?;
-            self.check_adjusted_index_coverage(&ledger)?;
+            self.check_adjusted_index_coverage(&ledger, index_version != 0)?;
         }
 
         if changes.trim && current.is_some() {
@@ -250,7 +264,11 @@ impl WorkingManifest {
         Ok(true)
     }
 
-    fn check_adjusted_index_coverage(&self, ledger: &FragReuseLedger) -> ApplyResult<()> {
+    fn check_adjusted_index_coverage(
+        &self,
+        ledger: &FragReuseLedger,
+        history_is_tagged: bool,
+    ) -> ApplyResult<()> {
         if self.adjusted_index_coverage.is_empty() {
             return Ok(());
         }
@@ -260,13 +278,18 @@ impl WorkingManifest {
             .flat_map(|transition| transition.destinations().iter().map(|frag| frag.id as u32))
             .collect();
         for index in self.indices.iter() {
-            if self.current_manifest.uses_stable_row_ids() && index.can_follow_stable_row_ids() {
+            let Some(added) = self.adjusted_index_coverage.get(&index.uuid) else {
                 continue;
+            };
+            if self.current_manifest.uses_stable_row_ids() {
+                if history_is_tagged {
+                    check_stores_row_addrs("AdjustIndexCoverage", index)?;
+                }
+                if index.can_follow_stable_row_ids() {
+                    continue;
+                }
             }
-            if let (Some(added), Some(coverage)) = (
-                self.adjusted_index_coverage.get(&index.uuid),
-                index.fragment_bitmap.as_ref(),
-            ) {
+            if let Some(coverage) = index.fragment_bitmap.as_ref() {
                 let added = added & coverage;
                 if ledger.has_unsupported_transitions() || !added.is_disjoint(&destinations) {
                     return Err(ApplyError::rejected(format!(
@@ -353,7 +376,7 @@ impl WorkingManifest {
             && let Some(index) = self
                 .indices
                 .iter()
-                .find(|index| !is_system_index(index) && !index.results_are_row_addrs())
+                .find(|index| stores_stable_row_ids(index))
         {
             return Err(ApplyError::rejected(format!(
                 "AppendFragReuseTransition cannot record row moves on this table: index '{}' \
@@ -498,6 +521,24 @@ impl WorkingManifest {
             mapping: Some(staged.mapping.clone()),
         })
     }
+}
+
+/// Whether `index`, on a table with stable row ids, answers with stable row
+/// ids rather than row addresses. A system index answers no row queries.
+fn stores_stable_row_ids(index: &IndexMetadata) -> bool {
+    !is_system_index(index) && !index.results_are_row_addrs()
+}
+
+fn check_stores_row_addrs(action: &str, index: &IndexMetadata) -> ApplyResult<()> {
+    if stores_stable_row_ids(index) {
+        return Err(ApplyError::rejected(format!(
+            "{action} cannot extend index '{}' (segment {}) on this table: the segment stores \
+             stable row ids rather than row addresses, and the table carries a tagged fragment \
+             reuse history, which translates row addresses",
+            index.name, index.uuid
+        )));
+    }
+    Ok(())
 }
 
 fn source_digest(fragment: &Fragment) -> ApplyResult<pb_fri::FragmentDigest> {

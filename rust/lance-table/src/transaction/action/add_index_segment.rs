@@ -245,6 +245,7 @@ impl AddIndexSegment {
         metadata
             .validate_covering_fields()
             .map_err(ApplyError::Internal)?;
+        state.check_index_beside_tagged_history("AddIndexSegment", &metadata)?;
 
         state.add_index_segment(metadata)
     }
