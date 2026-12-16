@@ -23,7 +23,7 @@ use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::SessionContext;
 use jni::JNIEnv;
 use jni::objects::{JClass, JMap, JObject, JString, JValueGen};
-use jni::sys::{jdouble, jint, jlong};
+use jni::sys::{jboolean, jdouble, jint, jlong};
 use lance::dataset::Dataset as LanceDataset;
 use lance::dataset::mem_wal::scanner::{
     LsmDataSourceCollector, LsmPointLookupPlanner, LsmVectorSearchPlanner, SsTable,
@@ -31,11 +31,14 @@ use lance::dataset::mem_wal::scanner::{
 };
 use lance::dataset::mem_wal::write::{MemTableStats, ShardMemory, WriteStatsSnapshot};
 use lance::dataset::mem_wal::{
-    DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, ShardWriterConfig,
-    arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_columns,
+    CompactByReferenceOutcome, CompactSsTablesByReference, DatasetMemWalExt, LsmScanner,
+    ShardSnapshot, ShardWriter, ShardWriterConfig, arrow_schema_with_field_ids,
+    evaluate_sharding_spec_with_source_columns,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
-use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
+use lance_index::mem_wal::{
+    MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec, SsTable as ManifestSsTable,
+};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_io::ffi::to_ffi_arrow_array_stream;
 use lance_linalg::distance::DistanceType;
@@ -1138,6 +1141,84 @@ fn inner_mem_wal_index_details<'local>(
         Some(details) => index_details_to_java(env, &details),
         None => Ok(JObject::null()),
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeCompactSsTablesByReference<'local>(
+    mut env: JNIEnv<'local>,
+    jdataset: JObject<'local>,
+    dir_id: JString<'local>,
+    shard_id: JString<'local>,
+    sstables: JObject<'local>,
+    adopt_indexes: jboolean,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_compact_sstables_by_reference(
+            &mut env,
+            jdataset,
+            dir_id,
+            shard_id,
+            sstables,
+            adopt_indexes != 0
+        )
+    )
+}
+
+fn inner_compact_sstables_by_reference<'local>(
+    env: &mut JNIEnv<'local>,
+    jdataset: JObject<'local>,
+    dir_id: JString<'local>,
+    shard_id: JString<'local>,
+    sstables: JObject<'local>,
+    adopt_indexes: bool,
+) -> Result<JObject<'local>> {
+    let dir_id: String = env.get_string(&dir_id)?.into();
+    let shard_id: String = env.get_string(&shard_id)?.into();
+    let shard_id = parse_uuid(&shard_id)?;
+    let sstables = import_vec_to_rust(env, &sstables, |env, obj| {
+        let generation = env.get_u64_bits_from_method(&obj, "generation")?;
+        let path = env.get_string_from_method(&obj, "path")?;
+        Ok(ManifestSsTable::unmeasured(generation, path))
+    })?;
+
+    let outcome = {
+        let mut guard =
+            unsafe { env.get_rust_field::<_, _, BlockingDataset>(&jdataset, NATIVE_DATASET) }?;
+        let dataset = Arc::new(guard.inner.clone());
+        let outcome = block_on(
+            CompactSsTablesByReference::new(dataset, dir_id, shard_id, sstables)
+                .adopt_indexes(adopt_indexes)
+                .execute(),
+        )?;
+        block_on(guard.inner.checkout_latest())?;
+        outcome
+    };
+
+    let (committed, stats, compacted_generation) = match outcome {
+        CompactByReferenceOutcome::Committed(stats) => {
+            let generation = stats.compacted_generation;
+            (true, stats, generation)
+        }
+        CompactByReferenceOutcome::Skipped {
+            compacted_generation,
+        } => (false, Default::default(), compacted_generation),
+    };
+    Ok(env.new_object(
+        "org/lance/memwal/CompactByReferenceResult",
+        "(ZJJJJJJJI)V",
+        &[
+            JValueGen::Bool(u8::from(committed)),
+            JValueGen::Long(stats.version as i64),
+            JValueGen::Long(compacted_generation as i64),
+            JValueGen::Long(stats.adopted_fragments as i64),
+            JValueGen::Long(stats.adopted_rows as i64),
+            JValueGen::Long(stats.deleted_base_rows as i64),
+            JValueGen::Long(stats.deleted_sstable_rows as i64),
+            JValueGen::Long(stats.adopted_index_segments as i64),
+            JValueGen::Int(stats.attempts as i32),
+        ],
+    )?)
 }
 
 ///////////////

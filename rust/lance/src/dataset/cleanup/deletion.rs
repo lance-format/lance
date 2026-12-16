@@ -373,6 +373,16 @@ impl<'a> CleanupTask<'a> {
             })
             .boxed();
 
+        // Files of covered MemWAL generations share the auxiliary delete path.
+        let mem_wal_data_dirs = self.mem_wal_generation_data_dirs(&inspection).await?;
+        let emptied_sidecar_dirs = Mutex::new(HashMap::new());
+        let mem_wal_files = self.mem_wal_candidates(
+            mem_wal_data_dirs,
+            &inspection,
+            verification_threshold,
+            (deletes_files && removes_empty_dirs).then_some(&emptied_sidecar_dirs),
+        );
+
         let old_manifests = inspection.old_manifests.clone();
         let manifest_files = stream::iter(old_manifests)
             .map(|(path, expired)| async move {
@@ -397,6 +407,7 @@ impl<'a> CleanupTask<'a> {
             .chain(stream::iter(lookahead.into_iter().map(Ok)))
             .chain(unreferenced_files.map_ok(|(file, _)| file))
             .chain(local_staging_files)
+            .chain(mem_wal_files)
             .boxed();
         for (step, all_files) in [
             (DeleteStep::Payloads, payloads),
@@ -560,6 +571,18 @@ impl<'a> CleanupTask<'a> {
             }
         }
         if deletes_files && removes_empty_dirs {
+            let emptied_sidecar_dirs: HashMap<Path, HashSet<Path>> =
+                emptied_sidecar_dirs.into_inner().map_err(|error| {
+                    Error::internal(format!(
+                        "Failed to read MemWAL sidecar directories: {error}"
+                    ))
+                })?;
+            for (data_dir, sidecar_dirs) in emptied_sidecar_dirs {
+                // A directory that still holds files is left in place.
+                if let Err(error) = store.prune_empty_children(data_dir, sidecar_dirs).await {
+                    warn!(target: "lance::dataset::cleanup", %error, "Failed to prune empty MemWAL sidecar directories");
+                }
+            }
             for (root, retained_dirs, dirs_to_remove) in [
                 (indices_dir, retained_index_dirs, index_dirs_to_remove),
                 (data_dir, retained_data_dirs, data_dirs_to_remove),

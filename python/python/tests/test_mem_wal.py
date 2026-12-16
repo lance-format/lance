@@ -1450,3 +1450,68 @@ def test_shard_writer_close_after_clean_close_returns(tmp_path):
         writer.put(_lookup_table([1], "input"))
         writer.close()
     writer.close()
+
+
+def _write_tombstoned_sstable(ds, shard_id, gen_folder, rows):
+    """Write an SSTable holding ``(id, name)`` rows; a ``None`` name deletes."""
+    schema = pa.schema(list(_LOOKUP_SCHEMA) + [pa.field("_tombstone", pa.bool_())])
+    data = pa.table(
+        {
+            "id": pa.array([r[0] for r in rows], pa.int64()),
+            "name": pa.array([r[1] for r in rows], pa.utf8()),
+            "_tombstone": pa.array([r[1] is None for r in rows]),
+        },
+        schema=schema,
+    )
+    gen_path = os.path.join(_mem_wal_dir(ds), shard_id, gen_folder)
+    lance.write_dataset(data, gen_path, schema=schema)
+
+
+def test_compact_sstables_by_reference(tmp_path):
+    ds_path = str(tmp_path / "base")
+    shard_id = str(uuid.uuid4())
+    dataset = lance.write_dataset(
+        _lookup_table([1, 2, 3], "base"), ds_path, schema=_LOOKUP_SCHEMA
+    )
+    dataset.initialize_mem_wal()
+    dir_id = dataset.mem_wal_index_details()["dir_id"]
+    _write_tombstoned_sstable(
+        dataset, shard_id, "abcd0123_gen_1", [(1, "gen1_1"), (2, None), (4, "gen1_4")]
+    )
+    _write_tombstoned_sstable(dataset, shard_id, "abcd0123_gen_2", [(4, "gen2_4")])
+
+    stats = dataset.compact_sstables_by_reference(
+        dir_id, shard_id, [(1, "abcd0123_gen_1"), (2, "abcd0123_gen_2")]
+    )
+    assert stats["status"] == "committed"
+    assert stats["compacted_generation"] == 2
+    assert stats["adopted_rows"] == 2
+    assert stats["deleted_base_rows"] == 2
+
+    rows = dataset.to_table().sort_by("id").to_pylist()
+    assert rows == [
+        {"id": 1, "name": "gen1_1"},
+        {"id": 3, "name": "base_3"},
+        {"id": 4, "name": "gen2_4"},
+    ]
+
+    again = dataset.compact_sstables_by_reference(
+        dir_id, shard_id, [(2, "abcd0123_gen_2")]
+    )
+    assert again == {"status": "skipped", "compacted_generation": 2}
+
+
+def test_compact_sstables_by_reference_rejects_stable_row_ids(tmp_path):
+    ds_path = str(tmp_path / "base")
+    dataset = lance.write_dataset(
+        _lookup_table([1], "base"),
+        ds_path,
+        schema=_LOOKUP_SCHEMA,
+        enable_stable_row_ids=True,
+    )
+    dataset.initialize_mem_wal()
+    dir_id = dataset.mem_wal_index_details()["dir_id"]
+    with pytest.raises(NotImplementedError, match="stable row ids"):
+        dataset.compact_sstables_by_reference(
+            dir_id, str(uuid.uuid4()), [(1, "abcd0123_gen_1")]
+        )

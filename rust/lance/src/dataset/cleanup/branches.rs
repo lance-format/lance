@@ -308,10 +308,16 @@ impl<'a> CleanupTask<'a> {
         let mut inspection = inspection.lock().unwrap();
         let mut is_referenced = managed_referenced || base_data.skip_local_data_gc;
         inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
+        inspection.skip_mem_wal_gc |= base_data.skip_mem_wal_gc;
         inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
 
         for fragment in manifest.fragments.iter() {
             for file in fragment.referenced_lance_files() {
+                is_referenced |= base_data.record_mem_wal_data_file(
+                    &mut inspection.referenced_files,
+                    file,
+                    &self.dataset.table_state.object_store,
+                );
                 let directory = file
                     .base_id
                     .and_then(|id| base_data.directories.get(&id))

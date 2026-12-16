@@ -3,6 +3,7 @@
 
 //! Storage locations and physical identity of local base paths.
 
+use super::mem_wal_files::{MemWalBase, classify_mem_wal_base};
 use super::{
     BaseDataReferences, CleanupInspection, CleanupTask, LocalExternalData, ReferencedFiles,
 };
@@ -207,6 +208,13 @@ impl<'a> CleanupTask<'a> {
             .with_manifest_view(Arc::clone(manifest));
         let mut external_local_dirs = HashMap::new();
         for (&id, base) in &manifest.base_paths {
+            match classify_mem_wal_base(registry.clone(), &self.dataset.table_state.base, base) {
+                MemWalBase::Dir(dir) => {
+                    references.mem_wal_dirs.insert(id, dir);
+                }
+                MemWalBase::Unresolved => references.skip_mem_wal_gc |= retained,
+                MemWalBase::Unrelated => {}
+            }
             if local_owner && !used_bases.contains(id) {
                 continue;
             }

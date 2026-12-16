@@ -6602,6 +6602,72 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.mem_wal_index_details()
 
+    def compact_sstables_by_reference(
+        self,
+        dir_id: str,
+        shard_id: str,
+        sstables: List[Tuple[int, str]],
+        *,
+        adopt_indexes: bool = True,
+        max_incoming_keys: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Compact a shard's SSTables into this table by reference.
+
+        Each SSTable's data file joins the table where it lies, as a new
+        fragment, instead of being rewritten. Rows whose primary key a newer
+        generation holds, and tombstones, are hidden with deletion vectors, and
+        base rows holding an incoming key are deleted. The commit also records
+        the shard as compacted through the newest generation.
+
+        Parameters
+        ----------
+        dir_id : str
+            The MemWAL's ``dir_id``, from :meth:`mem_wal_index_details`.
+        shard_id : str
+            The shard's UUID.
+        sstables : list of (int, str)
+            ``(generation, path)`` of each SSTable, ``path`` being its folder
+            under the shard directory. Generations already compacted are
+            skipped; the rest must follow the shard's compaction watermark
+            without gaps.
+        adopt_indexes : bool, default True
+            Add compatible scalar index segments of the SSTables to the
+            table's indexes. Other indexes catch up through
+            :meth:`optimize.optimize_indices`.
+        max_incoming_keys : int, optional
+            Refuse a pass holding more distinct primary keys than this.
+
+        Returns
+        -------
+        dict
+            ``status`` is ``"committed"`` or ``"skipped"``. A committed pass
+            also reports ``version``, ``compacted_generation``,
+            ``adopted_fragments``, ``adopted_rows``, ``deleted_base_rows``,
+            ``deleted_sstable_rows``, ``adopted_index_segments``, and
+            ``attempts``.
+
+        Raises
+        ------
+        NotImplementedError
+            When the pass cannot be done by reference, for example on a table
+            with stable row ids. Compact with ``merge_insert`` instead.
+
+        Examples
+        --------
+        >>> stats = ds.compact_sstables_by_reference(  # doctest: +SKIP
+        ...     ds.mem_wal_index_details()["dir_id"],
+        ...     shard_id,
+        ...     [(1, "a1b2c3d4_gen_1"), (2, "e5f6a7b8_gen_2")],
+        ... )
+        """
+        return self._ds.compact_sstables_by_reference(
+            dir_id,
+            shard_id,
+            sstables,
+            adopt_indexes=adopt_indexes,
+            max_incoming_keys=max_incoming_keys,
+        )
+
     def mem_wal_writer(
         self,
         shard_id: str,

@@ -18,6 +18,7 @@ use blob::LanceBlobFile;
 use chrono::{DateTime, Duration, Utc};
 use datafusion_common::ScalarValue;
 use futures::{StreamExt, TryFutureExt};
+use lance_index::mem_wal::SsTable;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::bq::storage::RabitQuantizationMetadata;
@@ -26,7 +27,8 @@ use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
 use pyo3::exceptions::{
-    PyAttributeError, PyOverflowError, PyRuntimeError, PyStopIteration, PyTypeError,
+    PyAttributeError, PyNotImplementedError, PyOverflowError, PyRuntimeError, PyStopIteration,
+    PyTypeError,
 };
 use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
@@ -42,6 +44,7 @@ use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
+use lance::dataset::mem_wal::{CompactByReferenceOutcome, CompactSsTablesByReference};
 use lance::dataset::refs::{BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
@@ -4633,6 +4636,71 @@ impl Dataset {
         }
         dict.set_item("sharding_specs", specs)?;
         Ok(Some(dict))
+    }
+
+    /// Compact a shard's SSTables into this table by reference.
+    ///
+    /// `sstables` lists `(generation, path)` pairs, `path` being the SSTable's
+    /// folder under the shard directory. Returns a dict with `status`
+    /// (`"committed"` or `"skipped"`) and, when committed, the pass's stats.
+    #[pyo3(signature=(dir_id, shard_id, sstables, *, adopt_indexes=true, max_incoming_keys=None))]
+    fn compact_sstables_by_reference<'py>(
+        &mut self,
+        py: Python<'py>,
+        dir_id: String,
+        shard_id: String,
+        sstables: Vec<(u64, String)>,
+        adopt_indexes: bool,
+        max_incoming_keys: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let shard_id = Uuid::parse_str(&shard_id)
+            .map_err(|e| PyValueError::new_err(format!("Invalid shard_id UUID: {e}")))?;
+        let sstables = sstables
+            .into_iter()
+            .map(|(generation, path)| SsTable::unmeasured(generation, path))
+            .collect();
+        let mut builder =
+            CompactSsTablesByReference::new(self.ds.clone(), dir_id, shard_id, sstables)
+                .adopt_indexes(adopt_indexes);
+        if let Some(max_incoming_keys) = max_incoming_keys {
+            builder = builder.max_incoming_keys(max_incoming_keys);
+        }
+        let mut ds = self.ds.as_ref().clone();
+        let outcome = rt()
+            .block_on(Some(py), async move {
+                let outcome = builder.execute().await?;
+                ds.checkout_latest().await?;
+                Ok::<_, lance::Error>((outcome, ds))
+            })?
+            .map_err(|e| match e {
+                lance::Error::NotSupported { .. } => PyNotImplementedError::new_err(e.to_string()),
+                lance::Error::InvalidInput { .. } => PyValueError::new_err(e.to_string()),
+                _ => PyIOError::new_err(e.to_string()),
+            })?;
+        let (outcome, ds) = outcome;
+        self.ds = Arc::new(ds);
+
+        let dict = PyDict::new(py);
+        match outcome {
+            CompactByReferenceOutcome::Committed(stats) => {
+                dict.set_item("status", "committed")?;
+                dict.set_item("version", stats.version)?;
+                dict.set_item("compacted_generation", stats.compacted_generation)?;
+                dict.set_item("adopted_fragments", stats.adopted_fragments)?;
+                dict.set_item("adopted_rows", stats.adopted_rows)?;
+                dict.set_item("deleted_base_rows", stats.deleted_base_rows)?;
+                dict.set_item("deleted_sstable_rows", stats.deleted_sstable_rows)?;
+                dict.set_item("adopted_index_segments", stats.adopted_index_segments)?;
+                dict.set_item("attempts", stats.attempts)?;
+            }
+            CompactByReferenceOutcome::Skipped {
+                compacted_generation,
+            } => {
+                dict.set_item("status", "skipped")?;
+                dict.set_item("compacted_generation", compacted_generation)?;
+            }
+        }
+        Ok(dict)
     }
 
     /// Get a ShardWriter for the specified shard.

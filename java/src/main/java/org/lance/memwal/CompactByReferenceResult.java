@@ -1,0 +1,113 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.lance.memwal;
+
+import com.google.common.base.MoreObjects;
+
+/** Result of {@link org.lance.Dataset#compactSsTablesByReference}. */
+public class CompactByReferenceResult {
+  private final boolean committed;
+  private final long version;
+  private final long compactedGeneration;
+  private final long adoptedFragments;
+  private final long adoptedRows;
+  private final long deletedBaseRows;
+  private final long deletedSstableRows;
+  private final long adoptedIndexSegments;
+  private final int attempts;
+
+  public CompactByReferenceResult(
+      boolean committed,
+      long version,
+      long compactedGeneration,
+      long adoptedFragments,
+      long adoptedRows,
+      long deletedBaseRows,
+      long deletedSstableRows,
+      long adoptedIndexSegments,
+      int attempts) {
+    this.committed = committed;
+    this.version = version;
+    this.compactedGeneration = compactedGeneration;
+    this.adoptedFragments = adoptedFragments;
+    this.adoptedRows = adoptedRows;
+    this.deletedBaseRows = deletedBaseRows;
+    this.deletedSstableRows = deletedSstableRows;
+    this.adoptedIndexSegments = adoptedIndexSegments;
+    this.attempts = attempts;
+  }
+
+  /**
+   * Whether the pass committed. {@code false} means another compactor already compacted every
+   * requested generation.
+   */
+  public boolean committed() {
+    return committed;
+  }
+
+  /** Table version the pass committed, or 0 when skipped. */
+  public long version() {
+    return version;
+  }
+
+  /** Generation the shard's compaction watermark covers. */
+  public long compactedGeneration() {
+    return compactedGeneration;
+  }
+
+  /** SSTables adopted as table fragments. */
+  public long adoptedFragments() {
+    return adoptedFragments;
+  }
+
+  /** Live rows the adopted fragments contribute. */
+  public long adoptedRows() {
+    return adoptedRows;
+  }
+
+  /** Table rows deleted because an incoming primary key replaced or deleted them. */
+  public long deletedBaseRows() {
+    return deletedBaseRows;
+  }
+
+  /** SSTable rows hidden because a newer generation superseded them or they are tombstones. */
+  public long deletedSstableRows() {
+    return deletedSstableRows;
+  }
+
+  /** SSTable index segments added to the table's indexes. */
+  public long adoptedIndexSegments() {
+    return adoptedIndexSegments;
+  }
+
+  /** Commit attempts, counting the one that succeeded. */
+  public int attempts() {
+    return attempts;
+  }
+
+  @Override
+  public String toString() {
+    return MoreObjects.toStringHelper(this)
+        .add("committed", committed)
+        .add("version", version)
+        .add("compactedGeneration", compactedGeneration)
+        .add("adoptedFragments", adoptedFragments)
+        .add("adoptedRows", adoptedRows)
+        .add("deletedBaseRows", deletedBaseRows)
+        .add("deletedSstableRows", deletedSstableRows)
+        .add("adoptedIndexSegments", adoptedIndexSegments)
+        .add("attempts", attempts)
+        .toString();
+  }
+}

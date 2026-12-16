@@ -418,6 +418,7 @@ impl<'a> CleanupTask<'a> {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
         // file as verified.
         inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
+        inspection.skip_mem_wal_gc |= base_data.skip_mem_wal_gc;
         inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
         let referenced_files = if in_working_set {
             &mut inspection.referenced_files
@@ -428,6 +429,11 @@ impl<'a> CleanupTask<'a> {
         let primary_data_dir = Path::from("data");
         for fragment in manifest.fragments.iter() {
             for file in fragment.referenced_lance_files() {
+                base_data.record_mem_wal_data_file(
+                    referenced_files,
+                    file,
+                    &self.dataset.table_state.object_store,
+                );
                 let directory = match file.base_id {
                     None => Some(&primary_data_dir),
                     Some(id) => base_data.directories.get(&id),

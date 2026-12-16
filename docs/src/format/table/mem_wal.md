@@ -281,6 +281,48 @@ If the SSTable has a primary key, its deletion vector masks stale duplicate rows
 SSTables are compacted into the base table in ascending generation order within each shard.
 Lower generation numbers are older and must be compacted before higher generation numbers.
 SSTable compaction uses merge-insert semantics so newer rows overwrite older rows for the same primary key.
+A compactor may rewrite the rows into new base data files, or adopt the SSTable data files by reference as described below.
+Both produce the same rows.
+
+SSTable blob v2 values use only the Inline, Packed, Dedicated, and External descriptor kinds.
+Packed and Dedicated payloads live in sidecars beside the SSTable's data file, so they move with the data file when it is adopted.
+
+### Compaction by Reference
+
+Compaction by reference adopts each SSTable's data file into the base table where it lies, without rewriting rows or blob payloads.
+
+Before adopting an SSTable, the table registers a base path for its `data/` directory:
+
+- `name` is `__mem_wal_{dir_id}/{shard_id}/{random8}_gen_{i}`, or `__mem_wal/{shard_id}/{random8}_gen_{i}` for the legacy `_mem_wal/` directory.
+- `path` is `{table_path}/_{dir_id}_mem_wal/{shard_id}/{random8}_gen_{i}/data`.
+- `is_dataset_root` is false.
+
+A data file path names a single object in its base's data directory, so each adopted generation has its own base, and `base_paths` gains one entry per adopted generation.
+Its binding never changes while any version references it.
+
+Each adopted SSTable becomes one new base fragment:
+
+- Its only `DataFile` has `base_id` set to the generation's base and keeps the SSTable's `path`, `{file}.lance`.
+- `fields` is the SSTable data file's list, except that the `_tombstone` column, and any column whose field id the base schema does not define with the same type, is set to `-2`.
+- The file format version, column indices, and sizes are copied unchanged.
+- Base fields the SSTable does not hold read as null, so a non-nullable base field must be present.
+- Its deletion vector hides every row the SSTable's own deletion vector hides, every tombstone row, and every row whose primary key a newer generation in the same commit also holds.
+- The deletion file lives under the base table's `_deletions/`.
+
+For a primary-key table, the same commit adds the base rows holding any primary key of the adopted generations to their fragments' deletion vectors.
+This includes keys whose newest row is a tombstone.
+The commit also advances `compacted_sstables[shard_id]`.
+Tables without a primary key adopt every live row and delete no base row.
+
+An adopted fragment's rows are new rows.
+Stable row ids are not carried over from the rows they replace, so a table with stable row ids is compacted by rewriting.
+
+The adopted files stay in the storage location of the MemWAL directory.
+For example, when MemWAL files live in a single-zone storage class, the adopted base data stays there until a separate step moves it.
+
+Index segments inside an adopted SSTable may be added to the base index of the same name when they have the same index type, details, and version.
+Their row addresses are rewritten from fragment 0 of the SSTable to the adopted fragment.
+SSTable vector segments hold a one-partition IVF model rather than the base index's centroids, so vector indexes catch up through the base table's index maintenance instead.
 
 ## Shard Manifest
 
@@ -521,7 +563,7 @@ Background jobs compact SSTables into the base table and remove obsolete shard d
 ### SSTable Compactor
 
 SSTables must be compacted into the base table in ascending generation order within each shard.
-The compaction uses Lance merge-insert semantics and updates `compacted_sstables[shard_id]` atomically with the base-table commit.
+The compaction uses Lance merge-insert semantics, by rewriting rows or by reference, and updates `compacted_sstables[shard_id]` atomically with the base-table commit.
 
 On commit conflict, a compactor reloads the conflicting base-table version:
 
@@ -535,6 +577,12 @@ The garbage collector may remove obsolete SSTables after:
 1. The SSTable has been compacted into the base table.
 2. Every index a query may rely on has caught up to cover the SSTable's generation, or the SSTable is no longer needed for indexed reads. An index absent from `index_catchup` has *not* caught up, so this condition is not met for it.
 3. No retained base-table version needs the SSTable for time travel or consistency.
+
+When SSTables may be compacted by reference, the garbage collector of SSTables must not delete a generation's `data/` subtree, which holds the data file and its blob sidecars.
+Compaction by reference may have made those files base-table files.
+Once the generation is covered by `compacted_sstables` and by `index_catchup` for every index, base-table cleanup owns the subtree.
+It deletes the data file and its sidecars when no retained base-table version references them.
+The rest of the generation directory stays with the SSTable garbage collector.
 
 !!! warning
     Deleting WAL files can weaken writer fencing.

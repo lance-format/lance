@@ -96,6 +96,8 @@ mod managed_blobs;
 
 mod manifests;
 
+mod mem_wal_generations;
+
 mod retention;
 
 #[cfg(unix)]

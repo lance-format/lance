@@ -509,6 +509,36 @@ public class MemWalTest {
   }
 
   @Test
+  void testCompactSsTablesByReference(@TempDir Path tempDir) throws Exception {
+    String basePath = tempDir.resolve("base").toString();
+    String shardId = UUID.randomUUID().toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = writeLookupDataset(allocator, basePath, new long[] {1, 2, 3}, "base")) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      String dirId = dataset.memWalIndexDetails().orElseThrow().dirId();
+      String shardPath = basePath + "/_" + dirId + "_mem_wal/" + shardId;
+      writeLookupDataset(allocator, shardPath + "/abcd0123_gen_1", new long[] {2, 4}, "gen1")
+          .close();
+      List<SsTable> sstables = List.of(new SsTable(1, "abcd0123_gen_1"));
+
+      CompactByReferenceResult result =
+          dataset.compactSsTablesByReference(dirId, shardId, sstables, true);
+      assertTrue(result.committed());
+      assertEquals(1, result.compactedGeneration());
+      assertEquals(1, result.adoptedFragments());
+      assertEquals(2, result.adoptedRows());
+      assertEquals(1, result.deletedBaseRows());
+      assertEquals(4, dataset.countRows());
+
+      CompactByReferenceResult again =
+          dataset.compactSsTablesByReference(dirId, shardId, sstables, true);
+      assertFalse(again.committed());
+      assertEquals(1, again.compactedGeneration());
+      assertEquals(4, dataset.countRows());
+    }
+  }
+
+  @Test
   void testPointLookup(@TempDir Path tempDir) throws Exception {
     String basePath = tempDir.resolve("base").toString();
     String shardId = UUID.randomUUID().toString();
