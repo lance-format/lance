@@ -1277,6 +1277,14 @@ def test_maybe_sample_rejects_negative_sample_size():
         list(maybe_sample(_VirtualDataset(10), -1, "id"))
 
 
+@pytest.mark.parametrize("max_takes", [0, -1])
+def test_maybe_sample_rejects_nonpositive_max_takes(max_takes):
+    with pytest.raises(
+        ValueError, match=f"max_takes must be positive, got {max_takes}"
+    ):
+        list(maybe_sample(_VirtualDataset(10), 3, "id", max_takes=max_takes))
+
+
 @pytest.mark.parametrize("n", [100, 3000, 4095])
 def test_sample_dataset_returns_n_rows(tmp_path: Path, n: int):
     ds = lance.write_dataset(pa.table({"id": range(10000)}), tmp_path / "data.lance")
