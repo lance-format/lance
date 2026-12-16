@@ -1682,7 +1682,11 @@ class LanceDataset(pa.dataset.Dataset):
         return self._ds.schema_metadata()
 
     def update_metadata(
-        self, values: Dict[str, Optional[str]], *, replace: bool = False
+        self,
+        values: Dict[str, Optional[str]],
+        *,
+        replace: bool = False,
+        commit_message: Optional[str] = None,
     ) -> Dict[str, str]:
         """
         Update the table metadata of the dataset.
@@ -1698,6 +1702,9 @@ class LanceDataset(pa.dataset.Dataset):
         replace : bool, default False
             If True, completely replace all table metadata with the provided values.
             If False, incrementally update only the specified keys.
+        commit_message : str, optional
+            Message to store on the metadata update transaction. It is available
+            in the transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -1717,7 +1724,9 @@ class LanceDataset(pa.dataset.Dataset):
         ...     {"author": "John"}, replace=True) # doctest: +ELLIPSIS
         {...}
         """
-        return self._ds.update_metadata(values, replace=replace)
+        return self._ds.update_metadata(
+            values, replace=replace, commit_message=commit_message
+        )
 
     def start_tracking_index_minor_versions(self) -> None:
         """Record the minor version of the layout each new index segment is
@@ -1728,7 +1737,11 @@ class LanceDataset(pa.dataset.Dataset):
         self._ds.start_tracking_index_minor_versions()
 
     def update_config(
-        self, values: Dict[str, Optional[str]], *, replace: bool = False
+        self,
+        values: Dict[str, Optional[str]],
+        *,
+        replace: bool = False,
+        commit_message: Optional[str] = None,
     ) -> Dict[str, str]:
         """
         Update the configuration of the dataset using unified API.
@@ -1744,6 +1757,9 @@ class LanceDataset(pa.dataset.Dataset):
         replace : bool, default False
             If True, completely replace all configuration with the provided values.
             If False, incrementally update only the specified keys.
+        commit_message : str, optional
+            Message to store on the config update transaction. It is available
+            in the transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -1763,10 +1779,16 @@ class LanceDataset(pa.dataset.Dataset):
         ...     {"batch_size": "1000"}, replace=True) # doctest: +ELLIPSIS
         {...}
         """
-        return self._ds.update_config(values, replace=replace)
+        return self._ds.update_config(
+            values, replace=replace, commit_message=commit_message
+        )
 
     def update_schema_metadata(
-        self, values: Dict[str, Optional[str]], *, replace: bool = False
+        self,
+        values: Dict[str, Optional[str]],
+        *,
+        replace: bool = False,
+        commit_message: Optional[str] = None,
     ) -> Dict[str, str]:
         """
         Update the schema metadata of the dataset.
@@ -1782,6 +1804,10 @@ class LanceDataset(pa.dataset.Dataset):
         replace : bool, default False
             If True, completely replace all schema metadata with the provided values.
             If False, incrementally update only the specified keys.
+        commit_message : str, optional
+            Message to store on the schema metadata update transaction. It is
+            available in the transaction properties returned by
+            :meth:`read_transaction`.
 
         Examples
         --------
@@ -1801,13 +1827,16 @@ class LanceDataset(pa.dataset.Dataset):
         ...     {"encoding": "utf-8"}, replace=True) # doctest: +ELLIPSIS
         {...}
         """
-        return self._ds.update_schema_metadata(values, replace=replace)
+        return self._ds.update_schema_metadata(
+            values, replace=replace, commit_message=commit_message
+        )
 
     def update_field_metadata(
         self,
         field_updates: Dict[str, Dict[str, Optional[str]]],
         *,
         replace: bool = False,
+        commit_message: Optional[str] = None,
     ) -> None:
         """
         Update metadata for multiple fields in the dataset.
@@ -1836,6 +1865,10 @@ class LanceDataset(pa.dataset.Dataset):
             or drops a packed or blob key, or the extension name of a Blob v2
             field. Other extension-type metadata is not checked, and dropping
             it makes readers return the values as their storage type.
+        commit_message : str, optional
+            Message to store on the field metadata update transaction. It is
+            available in the transaction properties returned by
+            :meth:`read_transaction`.
 
         Examples
         --------
@@ -1859,7 +1892,9 @@ class LanceDataset(pa.dataset.Dataset):
         ... }, replace=True)
         """
         # Use the new path-based Rust function directly
-        self._ds.update_field_metadata_by_path(field_updates, replace=replace)
+        self._ds.update_field_metadata_by_path(
+            field_updates, replace=replace, commit_message=commit_message
+        )
 
     def get_fragments(
         self, filter: Optional[Union[str, Expression]] = None
@@ -6100,7 +6135,9 @@ class LanceDataset(pa.dataset.Dataset):
         """
         self._ds.migrate_to_non_reusable_field_ids()
 
-    def delete_config_keys(self, keys: list[str]) -> None:
+    def delete_config_keys(
+        self, keys: list[str], *, commit_message: Optional[str] = None
+    ) -> None:
         """Delete specified configuration keys from the dataset.
 
         Parameters
@@ -6108,8 +6145,11 @@ class LanceDataset(pa.dataset.Dataset):
         keys : list of str
             A list of configuration keys to remove from the dataset.
             Non-existent keys will be silently ignored.
+        commit_message : str, optional
+            Message to store on the config update transaction. It is available
+            in the transaction properties returned by :meth:`read_transaction`.
         """
-        self._ds.delete_config_keys(keys)
+        self._ds.delete_config_keys(keys, commit_message=commit_message)
 
     def config(self) -> dict[str, str]:
         """Get configs of the dataset.
