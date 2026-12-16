@@ -2863,11 +2863,14 @@ async fn test_srid_mixed_v0_merge_rejects_restamped_overlay_on_bloomfilter() {
 }
 
 #[rstest::rstest]
-#[case::live_intermediate(false)]
-#[case::compacted_intermediate(true)]
+#[case::live_intermediate(false, false)]
+#[case::live_intermediate_pre_published(false, true)]
+#[case::compacted_intermediate(true, false)]
+#[case::compacted_intermediate_pre_published(true, true)]
 #[tokio::test]
 async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
     #[case] compact_intermediate_fragments: bool,
+    #[case] pre_publish_merged_01: bool,
 ) {
     use crate::index::CreateIndexBuilder;
 
@@ -2911,7 +2914,13 @@ async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
     .unwrap();
     let v_before_update = dataset.manifest.version;
 
-    // Build fragment 0 BTree at V_before_update.
+    // Build initial BTree at V_before_update (contiguous [2, 3] when pre-publishing before compacting
+    // so deferred compaction rewrites the two registered fragments [2, 3] -> [4] without straddling).
+    let seg_0_frags = if compact_intermediate_fragments && pre_publish_merged_01 {
+        vec![2, 3]
+    } else {
+        vec![0]
+    };
     let seg_0 = CreateIndexBuilder::new(
         &mut dataset,
         &["age"],
@@ -2919,7 +2928,7 @@ async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
         &ScalarIndexParams::default(),
     )
     .name("age_idx".to_string())
-    .fragments(vec![0])
+    .fragments(seg_0_frags.clone())
     .execute_uncommitted()
     .await
     .unwrap();
@@ -2956,31 +2965,44 @@ async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
         .await
         .unwrap();
     assert_eq!(merged_01.dataset_version, v_before_update);
-    assert_eq!(
-        merged_01.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([0, 1]))
-    );
+    let mut expected_merged_01 = RoaringBitmap::from_iter(seg_0_frags);
+    expected_merged_01.insert(1);
+    assert_eq!(merged_01.fragment_bitmap, Some(expected_merged_01));
 
     // Restore back to V_before_update (id=6 reverts from 999 back to 60).
     let mut dataset = updated.checkout_version(v_before_update).await.unwrap();
     dataset.restore().await.unwrap();
 
-    let seg_23 = CreateIndexBuilder::new(
+    if pre_publish_merged_01 {
+        // Publication withdraws stale fragment 1, registering only [0] (or [2, 3]) for merged_01's UUID
+        // while the saved merged_01 handle still claims fragment 1 as well.
+        dataset
+            .commit_existing_index_segments("age_idx", "age", vec![merged_01.clone()])
+            .await
+            .unwrap();
+    }
+
+    let other_frags = if compact_intermediate_fragments && pre_publish_merged_01 {
+        vec![0]
+    } else {
+        vec![2, 3]
+    };
+    let seg_other = CreateIndexBuilder::new(
         &mut dataset,
         &["age"],
         IndexType::BTree,
         &ScalarIndexParams::default(),
     )
     .name("age_idx".to_string())
-    .fragments(vec![2, 3])
+    .replace(true)
+    .fragments(other_frags)
     .execute_uncommitted()
     .await
     .unwrap();
 
-    let excluded_fragment_ids = if compact_intermediate_fragments {
-        vec![2, 3]
-    } else {
-        vec![0, 1]
+    let excluded_fragment_ids = match (compact_intermediate_fragments, pre_publish_merged_01) {
+        (true, false) => vec![2, 3],
+        _ => vec![0, 1],
     };
     compact_files(
         &mut dataset,
@@ -2994,15 +3016,21 @@ async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
     )
     .await
     .unwrap();
+    assert!(
+        dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     let final_merged = dataset
-        .merge_existing_index_segments(vec![merged_01, seg_23])
+        .merge_existing_index_segments(vec![merged_01, seg_other])
         .await
         .unwrap();
-    let expected_coverage = if compact_intermediate_fragments {
-        RoaringBitmap::from_iter([2, 3])
-    } else {
-        RoaringBitmap::from_iter([0, 4])
+    let expected_coverage = match (compact_intermediate_fragments, pre_publish_merged_01) {
+        (true, false) => RoaringBitmap::from_iter([2, 3]),
+        _ => RoaringBitmap::from_iter([0, 4]),
     };
     assert_eq!(
         final_merged.fragment_bitmap,

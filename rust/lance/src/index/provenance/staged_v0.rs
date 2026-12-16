@@ -43,15 +43,33 @@ pub(super) async fn fresh_fragments_with_build_receipts(
     let mut sources = Vec::with_capacity(segments.len());
     let mut unverified = RoaringBitmap::new();
     for mut segment in segments.iter().cloned() {
-        let is_known_version = registered
+        let mut known = RoaringBitmap::new();
+        let mut has_registered_match = false;
+        if let Some(stored) = registered
             .iter()
-            .any(|stored| same_physical_segment(stored, &segment))
-            || (segment.dataset_version == dataset.manifest.version
-                && local_built_coverage(local_built_indices, &segment).is_some());
+            .find(|stored| same_physical_segment(stored, &segment))
+        {
+            has_registered_match = true;
+            if let Some(stored_bitmap) = &stored.fragment_bitmap {
+                let mut projected = stored_bitmap.clone();
+                reuse.remap_fragment_bitmap(&mut projected)?;
+                known |= stored_bitmap;
+                known |= projected;
+            }
+        }
+        if segment.dataset_version == dataset.manifest.version
+            && let Some(built) = local_built_coverage(local_built_indices, &segment)
+        {
+            known |= built;
+        }
+        let is_known_coverage = segment
+            .fragment_bitmap
+            .as_ref()
+            .is_none_or(|coverage| coverage.is_subset(&known));
         let check_srid_merge_receipt = dataset.manifest.uses_stable_row_ids()
             && uses_build_receipt(&segment)
             && segment.dataset_version < dataset.version_id();
-        if !is_known_version || check_srid_merge_receipt {
+        if !is_known_coverage || check_srid_merge_receipt {
             let receipt = read_staged_coverage_record(dataset, &segment).await?;
             if let Some((record, snapshot)) = receipt {
                 if record.snapshot_version < segment.dataset_version {
@@ -66,7 +84,7 @@ pub(super) async fn fresh_fragments_with_build_receipts(
                     .await?;
                     continue;
                 }
-                if !is_known_version && segment.dataset_version >= dataset.version_id() {
+                if !is_known_coverage && segment.dataset_version >= dataset.version_id() {
                     if segment_has_inverted_details(&segment) {
                         validate_staged_coverage_record(
                             dataset,
@@ -98,17 +116,23 @@ pub(super) async fn fresh_fragments_with_build_receipts(
                 let newer_receipt = record.snapshot_version > segment.dataset_version;
                 if newer_receipt || check_srid_merge_receipt {
                     let build = validate_build(dataset, &segment, Some((record, snapshot))).await?;
-                    if build.is_none() && newer_receipt && !is_known_version {
+                    if build.is_none() && newer_receipt && !is_known_coverage {
                         if let Some(coverage) = segment.fragment_bitmap.take() {
-                            unverified |= coverage;
+                            unverified |= &coverage - &known;
+                            segment.fragment_bitmap = Some(coverage & &known);
                         }
-                        segment.fragment_bitmap = Some(RoaringBitmap::new());
                         sources.push(segment);
                     } else {
                         add_build_sources(segment, build, &mut sources, &mut unverified);
                     }
                     continue;
                 }
+            } else if has_registered_match
+                && !is_known_coverage
+                && let Some(coverage) = segment.fragment_bitmap.take()
+            {
+                unverified |= &coverage - &known;
+                segment.fragment_bitmap = Some(coverage & &known);
             }
         }
         sources.push(segment);
