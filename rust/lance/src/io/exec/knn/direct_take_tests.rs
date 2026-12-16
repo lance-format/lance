@@ -1122,13 +1122,20 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     )
     .await
     .unwrap();
+    // Random training can put all 64 partitions in the first wave, skipping late search.
+    // With +/- unit axes the negative query selects the 32 negative axes, including
+    // row 4's partition. This also leaves enough cold probes to favor bounded direct take.
+    let mut centers = vec![0.0f32; 2 * dim * dim];
+    for i in 0..dim {
+        centers[i * dim + i] = 1.0;
+        centers[(dim + i) * dim + i] = -1.0;
+    }
+    let centroids =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(centers), dim as i32).unwrap();
     let ivf_params = VectorIndexParams::with_ivf_rq_params(
         DistanceType::Cosine,
-        IvfBuildParams::new(64),
-        RQBuildParams {
-            num_bits: 5,
-            ..Default::default()
-        },
+        IvfBuildParams::try_with_centroids(2 * dim, Arc::new(centroids)).unwrap(),
+        RQBuildParams::new(5),
     );
     ds.create_index(
         &["vec"],
@@ -1150,7 +1157,7 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
             .await
             .unwrap(),
     );
-    let q_arr = Float32Array::from(vec![0.25f32; dim]);
+    let q_arr = Float32Array::from(vec![-0.25f32; dim]);
 
     // Unbounded k=2 on 2-row mask (1 NaN + 1 finite): O6A MUST decline so unseen-row shortcut runs!
     let mut unbounded = cold_ds.scan();
@@ -1171,16 +1178,21 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     )
     .await
     .unwrap();
-    let u_rows: usize = u_batches.iter().map(|b| b.num_rows()).sum();
+    let result = arrow::compute::concat_batches(&u_plan.schema(), &u_batches).unwrap();
     assert_eq!(
         sum_metric_by_name(&u_plan, DIRECT_TAKE_ROWS_METRIC),
         0,
         "unbounded M <= k mask must decline O6A in Tier 1 too"
     );
     assert_eq!(
-        u_rows, 2,
+        result.num_rows(),
+        2,
         "standard IVF unseen-row shortcut must preserve 2-row cardinality (1 finite + 1 +inf)"
     );
+    assert_eq!(result["id"].as_ref(), &Int32Array::from(vec![4, 2]));
+    let distances = result[DIST_COL].as_primitive::<Float32Type>();
+    assert!(distances.value(0).is_finite());
+    assert_eq!(distances.value(1), f32::INFINITY);
 
     // Adding an upper distance bound disables the unseen-row shortcut -> O6A fires on cold IVF_RQ!
     let cold_ds2 = Arc::new(
@@ -1212,13 +1224,24 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     )
     .await
     .unwrap();
-    let b_rows: usize = b_batches.iter().map(|b| b.num_rows()).sum();
+    let bounded_result = arrow::compute::concat_batches(&b_plan.schema(), &b_batches).unwrap();
     assert_eq!(
         sum_metric_by_name(&b_plan, DIRECT_TAKE_ROWS_METRIC),
         2,
         "bounded M <= k mask disables unseen-row shortcut and allows O6A"
     );
-    assert_eq!(b_rows, 1, "direct take filters out the NaN row");
+    assert_eq!(
+        bounded_result.num_rows(),
+        1,
+        "direct take filters out the NaN row"
+    );
+    assert_eq!(bounded_result["id"].as_ref(), &Int32Array::from(vec![4]));
+    assert!(
+        bounded_result[DIST_COL]
+            .as_primitive::<Float32Type>()
+            .value(0)
+            .is_finite()
+    );
 
     // Verify `mask_has_bounded_fragments` + `estimate_take_io` reject on the 5th fragment
     // (`> MAX_DIRECT_TAKE_FRAGMENTS`) and on `RowAddrSelection::Full` BEFORE cardinality scans.
