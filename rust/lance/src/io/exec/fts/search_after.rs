@@ -192,10 +192,7 @@ impl<'a> IndexedFtsSearch<'a> {
             prefilter_source,
             dataset.clone(),
             segments,
-            PreFilterMasks {
-                overlay_block: None,
-                external_mask,
-            },
+            PreFilterMasks::row_ids(None, external_mask),
             &metrics_set,
             address_domain,
         )?;

@@ -10,8 +10,8 @@
 //! query semantics. Tests live below and in
 //! `dataset/tests/dataset_scanner_plans.rs`.
 
+use crate::dataset::rowids::DomainMask;
 use crate::io::exec::AddRowAddrExec;
-use crate::io::exec::utils::row_id_mask_to_row_addr_domain;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -48,7 +48,7 @@ use lance_index::scalar::inverted::{
     prepare_fts_global_statistics,
 };
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
-use lance_select::RowAddrTreeMap;
+use lance_select::{MaskDomain, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -2633,7 +2633,9 @@ impl Scanner {
         // Without it a stable-row-id search would filter addresses against row
         // ids and drop allowed rows.
         if let Some(mask) = self.external_row_mask.clone() {
-            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            let mask = DomainMask::row_ids(mask)
+                .into_domain(&self.dataset, MaskDomain::RowAddress)
+                .await?;
             return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
                 flat_match_plan,
                 mask,
@@ -3108,7 +3110,9 @@ impl Scanner {
         // what is emitted, not the corpus the scores are computed against, so
         // both children of a mixed plan keep scoring against the same statistics.
         if let Some(mask) = self.external_row_mask.clone() {
-            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            let mask = DomainMask::row_ids(mask)
+                .into_domain(&self.dataset, MaskDomain::RowAddress)
+                .await?;
             return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
                 flat_plan, mask,
             )));

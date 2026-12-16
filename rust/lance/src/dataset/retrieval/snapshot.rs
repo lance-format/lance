@@ -19,7 +19,7 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::dataset::SnapshotIdentity;
-use crate::dataset::rowids::translate_addr_treemap_to_row_ids;
+use crate::dataset::rowids::{DomainMask, translate_addr_treemap_to_row_ids};
 use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
@@ -33,7 +33,6 @@ use crate::index::vector::utils::{
 use crate::index::vector::vector_segments_are_address_domain;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::{SegmentPreFilter, check_segment_contract, segment_ownership_mask};
-use crate::io::exec::utils::row_id_mask_to_row_addr_domain;
 use crate::{Dataset, Error, Result};
 
 use super::{RowIdMode, VectorQueryContract};
@@ -294,7 +293,9 @@ impl ResolvedVectorTarget {
                 Some(
                     async move {
                         let mask = filter.await?;
-                        row_id_mask_to_row_addr_domain(&dataset, mask).await
+                        DomainMask::row_ids(mask)
+                            .into_domain(&dataset, MaskDomain::RowAddress)
+                            .await
                     }
                     .boxed(),
                 )

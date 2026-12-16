@@ -16,7 +16,8 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_select::{
-    NullableRowAddrMask, NullableRowAddrSet, RowAddrMask, RowAddrSelection, RowAddrTreeMap,
+    MaskDomain, NullableRowAddrMask, NullableRowAddrSet, RowAddrMask, RowAddrSelection,
+    RowAddrTreeMap,
 };
 use lance_table::{
     format::{Fragment, RowDatasetVersionSequence, RowIdMeta},
@@ -715,6 +716,58 @@ pub(crate) async fn translate_row_id_plain_mask_to_row_addrs(
         RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
             translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
         )),
+    }
+}
+
+/// A row mask together with the domain its entries are in.
+///
+/// Stable row ids and physical row addresses share one container
+/// ([`RowAddrMask`]) and are different numbers for the same row, so combining
+/// two masks from different domains silently selects unrelated rows. Carrying
+/// the domain beside the mask lets the code that combines them translate only
+/// where the domains really differ, instead of assuming a convention.
+#[derive(Debug, Clone)]
+pub(crate) struct DomainMask {
+    pub mask: Arc<RowAddrMask>,
+    pub domain: MaskDomain,
+}
+
+impl DomainMask {
+    pub(crate) fn row_ids(mask: Arc<RowAddrMask>) -> Self {
+        Self {
+            mask,
+            domain: MaskDomain::RowId,
+        }
+    }
+
+    /// The mask expressed in `target`, translated only if it has to be.
+    ///
+    /// Without stable row ids a row id is its address, so the mask is returned
+    /// as it is whatever it was tagged. Otherwise only the rows the mask names
+    /// are looked up, and its polarity is kept. A named row with no live
+    /// counterpart in `target` (deleted, or a row id that never existed) is
+    /// dropped.
+    pub(crate) async fn into_domain(
+        self,
+        dataset: &Dataset,
+        target: MaskDomain,
+    ) -> Result<Arc<RowAddrMask>> {
+        if self.domain == target || !dataset.manifest.uses_stable_row_ids() {
+            return Ok(self.mask);
+        }
+        let (rows, is_allow_list) = match self.mask.as_ref() {
+            RowAddrMask::AllowList(rows) => (rows, true),
+            RowAddrMask::BlockList(rows) => (rows, false),
+        };
+        let rows = match target {
+            MaskDomain::RowAddress => translate_row_id_treemap_to_row_addrs(dataset, rows).await?,
+            MaskDomain::RowId => translate_addr_treemap_to_row_ids(dataset, rows).await?,
+        };
+        Ok(Arc::new(if is_allow_list {
+            RowAddrMask::AllowList(rows)
+        } else {
+            RowAddrMask::BlockList(rows)
+        }))
     }
 }
 

@@ -48,7 +48,7 @@ use lance_index::vector::canonical::{
 };
 use lance_index::vector::{DIST_COL, Query, VectorIndex};
 use lance_linalg::distance::MetricType;
-use lance_select::RowAddrMask;
+use lance_select::{MaskDomain, RowAddrMask};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -62,7 +62,7 @@ use crate::index::vector::utils::{
     default_distance_type_for, get_vector_type, validate_distance_type_for,
 };
 use crate::index::visibility::IndexVisibility;
-use crate::io::exec::utils::{IndexMetrics, prefilter_mask_future};
+use crate::io::exec::utils::{IndexMetrics, source_mask_in_domain};
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceFilterExec, Planner, RowAddrMaskFilterExec,
 };
@@ -1735,7 +1735,7 @@ impl Scanner {
         }
 
         // 2. Plan scalar filter once via Lance's internal `prefilter_source` +
-        //    `prefilter_mask_future` (direct `ScalarIndexExec` fast path, no 100k row-ID scan).
+        //    `source_mask_in_domain` (direct `ScalarIndexExec` fast path, no 100k row-ID scan).
         let filter_plan = base_scanner
             .create_filter_plan(base_scanner.use_scalar_index, None, None)
             .await?;
@@ -1759,13 +1759,14 @@ impl Scanner {
             let prefilter_src = base_scanner
                 .prefilter_source(&filter_plan.expr_filter_plan, all_indexed_frags)
                 .await?;
-            let shared_filter_mask: Option<Arc<RowAddrMask>> = match prefilter_mask_future(
+            // Every accepted segment is in the row-id domain.
+            let shared_filter_mask: Option<Arc<RowAddrMask>> = match source_mask_in_domain(
                 context.clone(),
                 0,
                 &prefilter_src,
-                None,
                 &metrics_set,
                 self.dataset.clone(),
+                MaskDomain::RowId,
             )? {
                 Some(fut) => Some(fut.await?),
                 None => None,

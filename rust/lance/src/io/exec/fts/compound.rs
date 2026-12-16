@@ -960,10 +960,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     &PreFilterSource::None,
                     dataset.clone(),
                     &segments,
-                    PreFilterMasks {
-                        overlay_block: None,
-                        external_mask: None,
-                    },
+                    PreFilterMasks::row_ids(None, None),
                     &metrics_set,
                     // The masks pushed into the index's own search are read in
                     // whichever domain its postings store.
@@ -1446,10 +1443,7 @@ impl ExecutionPlan for CompoundQueryExec {
                 &prefilter_source,
                 dataset,
                 &segments,
-                PreFilterMasks {
-                    overlay_block: None,
-                    external_mask,
-                },
+                PreFilterMasks::row_ids(None, external_mask),
                 &metrics_set,
                 // The whole FTS path is address domain
                 // (`fts_segments_are_address_domain`), so the masks pushed into the
@@ -2212,10 +2206,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 &prefilter_source,
                 dataset.clone(),
                 &selected_segments,
-                PreFilterMasks {
-                    overlay_block: None,
-                    external_mask,
-                },
+                PreFilterMasks::row_ids(None, external_mask),
                 &metrics_set,
                 // The whole FTS path is address domain
                 // (`fts_segments_are_address_domain`), so the masks pushed into the

@@ -266,10 +266,7 @@ impl ExecutionPlan for MinHashSearchExec {
                 &prefilter_source,
                 dataset,
                 &segments,
-                PreFilterMasks {
-                    overlay_block,
-                    external_mask,
-                },
+                PreFilterMasks::row_ids(overlay_block, external_mask),
                 &metrics,
                 // MinHash translates each segment's stored addresses into row
                 // ids as it collects hits, so the mask belongs in row-id

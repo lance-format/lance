@@ -36,12 +36,12 @@ use lance_datafusion::exec::RecordBatchExec;
 use lance_datafusion::expr::safe_coerce_scalar;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_select::result::IndexExprResultWireFormat;
-use lance_select::{IndexExprResult, RowAddrMask, RowAddrTreeMap};
+use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use crate::dataset::rowids::{
-    translate_row_id_plain_mask_to_row_addrs, translate_row_id_treemap_to_row_addrs,
+    DomainMask, translate_row_id_plain_mask_to_row_addrs, translate_row_id_treemap_to_row_addrs,
 };
 use crate::dataset::{row_offsets_to_row_addresses, versions};
 use crate::datatypes::Schema;
@@ -635,11 +635,9 @@ impl Scanner {
         )?);
         if let Some(mask) = &self.external_row_mask {
             stale_node = if masks_by_row_addr {
-                let mask = crate::io::exec::utils::row_id_mask_to_row_addr_domain(
-                    &self.dataset,
-                    mask.clone(),
-                )
-                .await?;
+                let mask = DomainMask::row_ids(mask.clone())
+                    .into_domain(&self.dataset, MaskDomain::RowAddress)
+                    .await?;
                 Arc::new(RowAddrMaskFilterExec::new_by_row_addr(stale_node, mask))
             } else {
                 Arc::new(RowAddrMaskFilterExec::new(stale_node, mask.clone()))
