@@ -86,6 +86,7 @@ The rule is evaluated against the manifest the commit is finally applied to, so 
 A base that has never been referenced is kept, so a base can be registered in one commit and first referenced in a later one.
 Only [compaction by reference](mem_wal.md#compaction-by-reference) sets the flag, on the base it registers for each adopted MemWAL generation.
 A base registered any other way, including the bases of a shallow clone and of multi-base placement, is never removed.
+A flagged base belongs to the files it was registered for: writers must not place new data files, deletion files, index files, or blob payloads in it, and automatic multi-base placement skips it.
 
 A base ID is never bound to a second location.
 The first commit that removes a base sets `Manifest.max_allocated_base_id` and the writer flag `FLAG_NON_REUSABLE_BASE_IDS`, which then stay set, including across clone and restore.
