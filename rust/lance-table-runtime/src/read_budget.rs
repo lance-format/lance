@@ -105,19 +105,48 @@ impl DecodedColumnWidths {
                 field.name
             )));
         }
-        self.0
-            .insert(field.id, (WidthProjection::new(field), bytes_per_row));
+        self.insert_projection(WidthProjection::new(field), bytes_per_row);
         Ok(())
+    }
+
+    pub(crate) fn insert_projection(&mut self, projection: WidthProjection, bytes_per_row: f64) {
+        self.0
+            .insert(projection.field_ids[0], (projection, bytes_per_row));
+    }
+
+    /// Returns true when no fields have a width.
+    ///
+    /// ```
+    /// # use lance_table_runtime::read_budget::DecodedColumnWidths;
+    /// assert!(DecodedColumnWidths::default().is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns the bytes per row for this exact field projection, if known.
+    ///
+    /// ```
+    /// # use lance_core::{Result, datatypes::Field};
+    /// # use lance_table_runtime::read_budget::DecodedColumnWidths;
+    /// # fn example(field: &Field) -> Result<()> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// assert_eq!(widths.get(field), None);
+    /// widths.insert(field, 128.0)?;
+    /// assert_eq!(widths.get(field), Some(128.0));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn get(&self, field: &Field) -> Option<f64> {
+        let (projection, width) = self.0.get(&field.id)?;
+        (*projection == WidthProjection::new(field)).then_some(*width)
     }
 
     pub(crate) fn for_projection(&self, schema: &Schema) -> BTreeMap<i32, f64> {
         schema
             .fields
             .iter()
-            .filter_map(|field| {
-                let (projection, width) = self.0.get(&field.id)?;
-                (*projection == WidthProjection::new(field)).then_some((field.id, *width))
-            })
+            .filter_map(|field| self.get(field).map(|width| (field.id, width)))
             .collect()
     }
 }
