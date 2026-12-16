@@ -15210,10 +15210,17 @@ class TestLanceScannerTake:
         positions = [2, 3, 4, 5, 7, 8, 19]
         assert scanner.take(positions)["id"].to_pylist() == positions
 
-    def test_take_duplicates_and_unsorted(self, tmp_path):
+    @pytest.mark.parametrize(
+        "positions",
+        [
+            [8, 0, 5, 2, 8, 1, 0, 7],
+            np.array([7, 0, 1, 8, 2, 5, 0, 8], dtype=np.int64)[::-1],
+        ],
+        ids=["list", "strided-numpy"],
+    )
+    def test_take_duplicates_and_unsorted(self, tmp_path, positions):
         ds = self._make_dataset(tmp_path, max_rows_per_file=4)
         scanner = ds.scanner(filter="id % 2 = 0", batch_size=1, strict_batch_size=True)
-        positions = [8, 0, 5, 2, 8, 1, 0, 7]
         actual = scanner.take(positions)
         assert actual.equals(scanner.to_table().take(positions))
         assert actual["id"].to_pylist() == [16, 0, 10, 4, 16, 2, 0, 14]
