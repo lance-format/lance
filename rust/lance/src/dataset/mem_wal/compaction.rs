@@ -105,6 +105,12 @@ pub fn is_mem_wal_base(base: &BasePath) -> bool {
 pub struct CompactByReferenceStats {
     /// Base table version the pass committed.
     pub version: u64,
+    /// Base table version of the separate commit that adopted the SSTables'
+    /// index segments, made after [`Self::version`]. `None` when no segment
+    /// was adopted. A caller continuing from the pass should read at least
+    /// this version, or a commit planned on [`Self::version`] can conflict
+    /// with the adoption.
+    pub index_version: Option<u64>,
     /// Generation the shard's compaction watermark now covers.
     pub compacted_generation: u64,
     /// SSTables adopted as base fragments. An SSTable whose rows are all
@@ -338,6 +344,7 @@ impl CompactSsTablesByReference {
                 Ok(committed) => {
                     let mut stats = CompactByReferenceStats {
                         version: committed.manifest().version,
+                        index_version: None,
                         compacted_generation: last,
                         adopted_fragments: new_fragments.len(),
                         adopted_rows,
@@ -361,17 +368,17 @@ impl CompactSsTablesByReference {
                             .map(|(index, _)| (&loaded[*index], base_ids[*index]))
                             .collect::<Vec<_>>();
                         let remaining = self.retry_timeout.saturating_sub(started.elapsed());
-                        stats.adopted_index_segments =
-                            match adopt_index_segments(committed, &adopted, remaining).await {
-                                Ok(count) => count,
-                                Err(error) => {
-                                    warn!(
-                                        "adopting SSTable index segments failed; indexes will \
-                                         catch up by append: {error}"
-                                    );
-                                    0
-                                }
-                            };
+                        match adopt_index_segments(committed, &adopted, remaining).await {
+                            Ok(Some((count, version))) => {
+                                stats.adopted_index_segments = count;
+                                stats.index_version = Some(version);
+                            }
+                            Ok(None) => {}
+                            Err(error) => warn!(
+                                "adopting SSTable index segments failed; indexes will catch \
+                                 up by append: {error}"
+                            ),
+                        }
                     }
                     return Ok(CompactByReferenceOutcome::Committed(stats));
                 }
@@ -872,7 +879,7 @@ async fn adopt_index_segments(
     dataset: Dataset,
     adopted: &[(&LoadedSsTable, Option<u32>)],
     retry_timeout: Duration,
-) -> Result<usize> {
+) -> Result<Option<(usize, u64)>> {
     let base_indices = dataset.load_indices().await?;
     let mut new_indices = Vec::new();
     for (sstable, base_id) in adopted {
@@ -934,7 +941,7 @@ async fn adopt_index_segments(
         }
     }
     if new_indices.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
     let count = new_indices.len();
     let transaction = Transaction::new(
@@ -945,12 +952,12 @@ async fn adopt_index_segments(
         },
         None,
     );
-    CommitBuilder::new(Arc::new(dataset))
+    let committed = CommitBuilder::new(Arc::new(dataset))
         .with_retry_timeout(retry_timeout)
         .with_skip_auto_cleanup(true)
         .execute(transaction)
         .await?;
-    Ok(count)
+    Ok(Some((count, committed.manifest().version)))
 }
 
 /// Id the commit gave the fragment that adopted `data_file`.

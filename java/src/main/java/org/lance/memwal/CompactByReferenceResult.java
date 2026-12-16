@@ -19,6 +19,7 @@ import com.google.common.base.MoreObjects;
 public class CompactByReferenceResult {
   private final boolean committed;
   private final long version;
+  private final long indexVersion;
   private final long compactedGeneration;
   private final long adoptedFragments;
   private final long adoptedRows;
@@ -30,6 +31,7 @@ public class CompactByReferenceResult {
   public CompactByReferenceResult(
       boolean committed,
       long version,
+      long indexVersion,
       long compactedGeneration,
       long adoptedFragments,
       long adoptedRows,
@@ -39,6 +41,7 @@ public class CompactByReferenceResult {
       int attempts) {
     this.committed = committed;
     this.version = version;
+    this.indexVersion = indexVersion;
     this.compactedGeneration = compactedGeneration;
     this.adoptedFragments = adoptedFragments;
     this.adoptedRows = adoptedRows;
@@ -59,6 +62,14 @@ public class CompactByReferenceResult {
   /** Table version the pass committed, or 0 when skipped. */
   public long version() {
     return version;
+  }
+
+  /**
+   * Table version of the separate commit that adopted the SSTables' index segments, made after
+   * {@link #version()}; 0 when no segment was adopted.
+   */
+  public long indexVersion() {
+    return indexVersion;
   }
 
   /** Generation the shard's compaction watermark covers. */
@@ -101,6 +112,7 @@ public class CompactByReferenceResult {
     return MoreObjects.toStringHelper(this)
         .add("committed", committed)
         .add("version", version)
+        .add("indexVersion", indexVersion)
         .add("compactedGeneration", compactedGeneration)
         .add("adoptedFragments", adoptedFragments)
         .add("adoptedRows", adoptedRows)

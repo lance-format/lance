@@ -4685,6 +4685,7 @@ impl Dataset {
             CompactByReferenceOutcome::Committed(stats) => {
                 dict.set_item("status", "committed")?;
                 dict.set_item("version", stats.version)?;
+                dict.set_item("index_version", stats.index_version)?;
                 dict.set_item("compacted_generation", stats.compacted_generation)?;
                 dict.set_item("adopted_fragments", stats.adopted_fragments)?;
                 dict.set_item("adopted_rows", stats.adopted_rows)?;

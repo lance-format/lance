@@ -1487,6 +1487,8 @@ def test_compact_sstables_by_reference(tmp_path):
     assert stats["compacted_generation"] == 2
     assert stats["adopted_rows"] == 2
     assert stats["deleted_base_rows"] == 2
+    # No SSTable carries an index segment, so there is no adoption commit.
+    assert stats["index_version"] is None
 
     rows = dataset.to_table().sort_by("id").to_pylist()
     assert rows == [

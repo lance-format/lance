@@ -370,8 +370,11 @@ async fn test_adopts_compatible_btree_segment() {
         panic!("expected a commit, got {outcome:?}");
     };
     assert_eq!(stats.adopted_index_segments, 1);
+    // The adoption is its own commit, right after the pass's.
+    assert_eq!(stats.index_version, Some(stats.version + 1));
 
     let base = fixture.base().await;
+    assert_eq!(base.version().version, stats.version + 1);
     let segments: Vec<_> = base
         .load_indices()
         .await

@@ -6641,7 +6641,9 @@ class LanceDataset(pa.dataset.Dataset):
         -------
         dict
             ``status`` is ``"committed"`` or ``"skipped"``. A committed pass
-            also reports ``version``, ``compacted_generation``,
+            also reports ``version``, ``index_version`` (the version of the
+            separate commit that adopted SSTable index segments, or ``None``),
+            ``compacted_generation``,
             ``adopted_fragments``, ``adopted_rows``, ``deleted_base_rows``,
             ``deleted_sstable_rows``, ``adopted_index_segments``, and
             ``attempts``.
