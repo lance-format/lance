@@ -143,11 +143,18 @@ These operations conflict with delete but can be retried:
 - DataReplacement (only if there are overlapping fragments)
 
 These operations conflict with delete but can potentially be rebased. The deletion
-masks from the two operations will be merged. However, if both operations modified
-the same rows, then the conflict becomes a retryable conflict.
+masks from the two operations are merged. Overlapping rows are a retryable conflict
+unless both operations are Deletes that keep the fragment.
 
-- Delete
-- Update
+- Delete: when the concurrent operation is also a Delete and both keep the fragment,
+  the masks merge even when both delete the same rows. Deleting a row the other
+  operation already deleted is a no-op, so the merged deletion vector contains the
+  row once and the transaction commits without a retry. If either operation removes
+  the fragment outright, no deletion vector remains to merge and the conflict is
+  retryable.
+- Update: when the concurrent operation is an Update and both modified the same rows,
+  the conflict becomes a retryable conflict, because the update may have moved or
+  changed the rows the delete predicate selected on.
 
 ### Overwrite
 
@@ -447,6 +454,10 @@ are rebaseable conflicts with Update:
 
 - Delete
 - Update
+
+When an Update overlaps another operation on the same rows, the conflict is
+retryable. Only a Delete rebasing over a Delete on a retained fragment merges
+overlapping rows; see [Delete Compatibility](#delete-compatibility).
 
 ### UpdateConfig
 
@@ -877,8 +888,11 @@ The `TransactionRebase` structure tracks the state necessary to rebase a transac
 When a concurrent transaction is detected, the rebase process:
 
 1. Compares fragment modifications to determine if there is overlap
-2. For Delete/Update operations, compares `affected_rows` to detect whether the same rows were modified
-3. Merges deletion vectors when both transactions delete rows from the same fragment
+2. On overlapping rows, rejects the rebase unless both operations are Deletes that
+   keep the fragment: a Delete unions its affected rows into the deletion vector,
+   while an Update on either side compares `affected_rows` and retries. Removing the
+   fragment outright leaves no vector to merge and is retryable.
+3. Merges deletion vectors when both transactions delete rows from the same retained fragment, including rows both delete
 4. Accumulates fragment reuse index updates when concurrent Rewrites change fragment IDs
 5. Modifies the transaction if rebasable, or returns a retryable/incompatible conflict error
 
@@ -886,7 +900,7 @@ When a concurrent transaction is detected, the rebase process:
 
 #### Rebasable Conflict Example
 
-The following diagram illustrates a rebasable conflict where two Delete operations modify different rows in the same fragment:
+The following diagram illustrates a rebasable conflict where two Delete operations modify overlapping rows in the same fragment:
 
 ```mermaid
 gitGraph
@@ -897,7 +911,7 @@ gitGraph
     checkout writer-a
     commit id: "Delete rows 100-199" tag: "read_version=2"
     checkout writer-b
-    commit id: "Delete rows 500-599" tag: "read_version=2"
+    commit id: "Delete rows 150-249" tag: "read_version=2"
     checkout main
     merge writer-a tag: "v3"
     checkout writer-b
@@ -910,8 +924,8 @@ In this scenario:
 
 - Writer A deletes rows 100-199 and successfully commits version 3
 - Writer B attempts to commit but detects version 3 exists
-- Writer B's transaction is rebasable because it only modified deletion vectors (not data files) and `affected_rows` do not overlap
-- Writer B rebases by merging Writer A's deletion vector with its own, write it to storage
+- Writer B's transaction is rebasable because it only modified deletion vectors (not data files); rows 150-199 are already deleted by Writer A, and deleting them again is a no-op
+- Writer B rebases by merging Writer A's deletion vector with its own, writing it to storage
 - Writer B successfully commits version 4
 
 #### Retryable Conflict Example
