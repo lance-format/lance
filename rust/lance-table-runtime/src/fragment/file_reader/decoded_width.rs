@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
+use itertools::Itertools;
 use lance_core::cache::{CacheKey, LanceCache};
 use lance_core::datatypes::{Field, Schema};
 use lance_core::deepsize::DeepSizeOf;
@@ -31,17 +32,24 @@ impl FileFragment {
         let context = self.read_context();
         let storage = context.storage();
         let bases = context.base_paths();
-        let fields: HashMap<_, _> = projection
+        let keys: Vec<_> = projection
             .fields
             .iter()
-            .filter(|f| may_need_width(f))
-            .map(|f| (f.id, f))
+            .filter(|field| may_need_width(field))
+            .map(|field| ColumnWidthKey(WidthProjection::new(field)))
+            .collect();
+        // Structural files can map only the leaves of a struct. Any mapped
+        // child identifies a candidate, but only the exact projection can hit.
+        let fields: HashMap<_, _> = keys
+            .iter()
+            .flat_map(|key| key.0.field_ids.iter().map(move |id| (*id, key)))
             .collect();
         for file in &self.metadata.files {
             let mut projected = file
                 .fields
                 .iter()
-                .filter_map(|id| fields.get(id))
+                .filter_map(|id| fields.get(id).copied())
+                .unique_by(|key| key.0.field_ids[0])
                 .peekable();
             if projected.peek().is_none() {
                 continue;
@@ -55,10 +63,9 @@ impl FileFragment {
             let cache = storage
                 .metadata_cache
                 .file_metadata_cache(&file.path_in(directory, &store));
-            for field in projected {
-                let key = ColumnWidthKey(WidthProjection::new(field));
-                if let Some(width) = cache.try_get_immediate_with_key(&key) {
-                    widths.insert_projection(key.0, width.0);
+            for key in projected {
+                if let Some(width) = cache.try_get_immediate_with_key(key) {
+                    widths.insert_projection(key.0.clone(), width.0);
                 }
             }
         }
