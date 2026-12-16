@@ -1120,9 +1120,7 @@ mod tests {
             .await
             .unwrap();
         // The legacy IVF_PQ writer still stores row IDs.
-        let mut vector_params = VectorIndexParams::ivf_pq(1, 8, 2, MetricType::L2, 50);
-        vector_params.version(IndexFileVersion::Legacy);
-        create_index(&mut dataset, "vec", IndexType::IvfPq, &vector_params)
+        create_index(&mut dataset, "vec", IndexType::IvfPq, &legacy_ivf_pq())
             .await
             .unwrap();
         dataset.delete("i < 5").await.unwrap();
