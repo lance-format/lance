@@ -12,6 +12,49 @@ increments the shared major version number.
 
 ## Unreleased
 
+* The `simple` and `code` full-text tokenizers now keep Unicode combining marks
+  inside words. If your indexed text contains such marks, rebuild each affected
+  partitioned index after upgrading. Index optimization retains the old word
+  fragments, so searches can miss older rows until the rebuild. For example,
+  searching for `नमस्ते` now looks for one term where an older index stored two.
+  Historical unpartitioned indices continue to use their original word boundaries.
+  Use any one of the SDKs below with the original column, index name, and options.
+
+    === "Python"
+
+        ```python
+        dataset.create_scalar_index(
+            column, "INVERTED", name=index_name, replace=True, **original_options
+        )
+        ```
+
+    === "Rust"
+
+        ```rust
+        use lance::index::DatasetIndexExt;
+        use lance_index::IndexType;
+
+        dataset
+            .create_index_builder(&[column], IndexType::Inverted, &original_params)
+            .name(index_name.to_owned())
+            .replace(true)
+            .await?;
+        ```
+
+    === "Java"
+
+        ```java
+        import java.util.List;
+        import org.lance.index.IndexOptions;
+        import org.lance.index.IndexType;
+
+        dataset.createIndex(
+            IndexOptions.builder(List.of(column), IndexType.INVERTED, originalIndexParams)
+                .withIndexName(indexName)
+                .replace(true)
+                .build());
+        ```
+
 * With `analyzer="code"` and `split_identifiers=True`, full-text search now
   finds `__init__` by its subword `init`. Rebuild existing indices that use
   identifier splitting after upgrading so searches for `init` include older

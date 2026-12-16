@@ -1067,6 +1067,41 @@ def test_code_analyzer_acronym_plurals(tmp_path, preserve_original):
             assert sorted(rows["id"].to_pylist()) == expected, term
 
 
+@pytest.mark.parametrize(
+    "options",
+    [{"analyzer": "text"}, {"analyzer": "code", "split_identifiers": True}],
+    ids=["text", "code"],
+)
+def test_fts_combining_marks(tmp_path, options):
+    rows = ["naïve_parser", "nai\u0308ve_parser", "नमस्ते", "ते", "தமிழ்", "தமிழ", None, ""]
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(rows)), "text": rows}), tmp_path, max_rows_per_file=2
+    )
+    unindexed = ds.to_table(
+        columns=["id", "_score"], full_text_query=MatchQuery("ते", "text", fuzziness=0)
+    )
+    assert unindexed["id"].to_pylist() == [3]
+    ds.create_scalar_index("text", "INVERTED", with_position=True, **options)
+    ds.insert(pa.table({"id": [8], "text": ["nai\u0308ve_parser"]}))
+
+    for query, expected in [
+        ("naive", [0, 1, 8]),
+        ("नमस्ते", [2]),
+        ("ते", [3]),
+        ("தமிழ்", [4]),
+        ("தமிழ", [5]),
+    ]:
+        result = ds.to_table(
+            columns=["id", "_score"],
+            full_text_query=MatchQuery(query, "text", fuzziness=0),
+        )
+        assert sorted(result["id"].to_pylist()) == expected, query
+    phrase = ds.to_table(
+        columns=["id", "_score"], full_text_query=PhraseQuery("naive parser", "text")
+    )
+    assert sorted(phrase["id"].to_pylist()) == [0, 1, 8]
+
+
 @pytest.mark.parametrize("block_size", [128, 256])
 def test_code_analyzer_does_not_split_identifiers_by_default(tmp_path, block_size):
     table = pa.table({"code": ["GetUserName", "GetUserEmail", "user"]})
@@ -5146,6 +5181,19 @@ def test_fts_index_cache_hit_miss_stats(tmp_path: Path):
     assert scan_stats.index_cache_misses == 0
 
 
+def test_fts_legacy_ngram_fuzzy_query_combining_mark(tmp_path):
+    source = (
+        Path(__file__).resolve().parents[3]
+        / "test_data/v13.0.0/ngram_with_position/ngram_bigram_with_position.lance"
+    )
+    shutil.copytree(source, tmp_path, dirs_exist_ok=True)
+    ds = lance.dataset(tmp_path)
+    # This historical index splits an explicit fuzzy query into "ab" and "bc".
+    query = MatchQuery("ab\u0308bc", "text", fuzziness=1, operator=FullTextOperator.AND)
+    rows = ds.to_table(columns=["text", "_score"], full_text_query=query)
+    assert sorted(rows["text"].to_pylist()) == ["abcd", "abxd", "axcd", "xbcd"]
+
+
 def test_fts_backward_v0_27_0(tmp_path: Path):
     path = (
         Path(__file__).parent.parent.parent.parent
@@ -5170,6 +5218,13 @@ def test_fts_backward_v0_27_0(tmp_path: Path):
         "frodo was a puppy with a tail",
         "frodo was a happy puppy",
     }
+
+    # The unpartitioned index treats the combining mark as a delimiter after "frodo".
+    legacy = ds.to_table(
+        columns=["text", "_score"],
+        full_text_query=MatchQuery("frodo\u0308x", "text", fuzziness=0),
+    )
+    assert sorted(legacy["text"].to_pylist()) == sorted(results["text"].to_pylist())
 
     # Requiring both disjoint terms advances "happy" past its final document while
     # "tail" remains live. Legacy WAND must terminate without reading the exhausted

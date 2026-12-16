@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::mem;
 
+use crate::word_marks::is_mark;
 use crate::{Token, TokenFilter, TokenStream, Tokenizer};
 
 /// Splits code identifiers into subword tokens.
@@ -120,11 +121,15 @@ fn split_segment(
     pieces: &mut Vec<(usize, usize)>,
 ) {
     let mut chars = text[start..end].char_indices();
-    let Some((_, mut prev)) = chars.next() else {
+    let Some((first, mut prev)) = chars.find(|(_, ch)| !is_mark(*ch)) else {
         return;
     };
-    let mut piece_start = start;
+    let mut piece_start = start + first;
     while let Some((offset, cur)) = chars.next() {
+        // A mark belongs to its base character and has no case or digit boundary of its own.
+        if is_mark(cur) {
+            continue;
+        }
         if is_boundary(prev, cur, chars.as_str(), split_on_numerics) {
             pieces.push((piece_start, start + offset));
             piece_start = start + offset;
@@ -144,7 +149,7 @@ fn is_boundary(prev: char, cur: char, rest: &str, split_on_numerics: bool) -> bo
     if !prev.is_uppercase() || !cur.is_uppercase() {
         return false;
     }
-    let mut following = rest.chars();
+    let mut following = rest.chars().filter(|ch| !is_mark(*ch));
     let next = following.next();
     if prev.is_ascii_uppercase() && cur.is_ascii_uppercase() {
         // The last capital starts a word in XMLAssert and belongs to the acronym in URLs or IPv6.
@@ -278,6 +283,23 @@ mod tests {
         let mut tokens = Vec::new();
         stream.process(&mut |token| tokens.push(token.clone()));
         tokens
+    }
+
+    #[rstest]
+    #[case::camel("cafe\u{301}Reader", &["cafe\u{301}", "Reader"])]
+    #[case::acronym("HTTPA\u{308}pfel", &["HTTP", "A\u{308}pfel"])]
+    #[case::number("v2\u{20e3}Alpha", &["v", "2\u{20e3}", "Alpha"])]
+    #[case::devanagari("नमस्ते_नाम", &["नमस्ते", "नाम"])]
+    fn test_combining_marks_in_subwords(#[case] input: &str, #[case] expected: &[&str]) {
+        let tokens = collect_tokens(input, false);
+        assert_eq!(
+            tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        for (position, token) in tokens.iter().enumerate() {
+            assert_eq!(token.position, position);
+            assert_eq!(&input[token.offset_from..token.offset_to], token.text);
+        }
     }
 
     #[test]
