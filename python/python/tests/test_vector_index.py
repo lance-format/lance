@@ -1661,13 +1661,13 @@ def _fake_cuvs_training(num_bits, *, num_partitions=2, num_sub_vectors=4):
 
 
 @pytest.mark.parametrize(
-    ("accelerator", "batch_options", "batch_size", "backend_options"),
+    ("accelerator", "batch_options", "batch_size", "direct_io"),
     [
-        ("cuvs", {}, 131072, {}),
-        ("CUVS", {"cuvs_batch_size": 4096}, 4096, {}),
-        # The backend only receives direct_io when it is requested.
-        ("cuvs", {"cuvs_direct_io": True}, 131072, {"direct_io": True}),
-        ("cuvs", {"cuvs_direct_io": False}, 131072, {}),
+        ("cuvs", {}, 131072, False),
+        ("CUVS", {"cuvs_batch_size": 4096}, 4096, False),
+        # Direct I/O is requested through the dataset URI the backend receives.
+        ("cuvs", {"cuvs_direct_io": True}, 131072, True),
+        ("cuvs", {"cuvs_direct_io": False}, 131072, False),
     ],
 )
 def test_create_index_cuvs_hands_artifact_to_native(
@@ -1676,10 +1676,11 @@ def test_create_index_cuvs_hands_artifact_to_native(
     accelerator,
     batch_options,
     batch_size,
-    backend_options,
+    direct_io,
 ):
     dataset = cuvs_branch_snapshot
     version = dataset.version
+    backend_uri = f"file+direct://{dataset.uri}" if direct_io else dataset.uri
     training = _fake_cuvs_training(num_bits=4)
     storage_options = {"scheduler_error_mode": "best_effort", "region": "test"}
     train = Mock(return_value=training)
@@ -1717,7 +1718,7 @@ def test_create_index_cuvs_hands_artifact_to_native(
 
     assert "encoded/manifest.json" in str(exc.value)
     train.assert_called_once_with(
-        dataset.uri,
+        backend_uri,
         "vector",
         dataset_version=version,
         metric_type="cosine",
@@ -1728,11 +1729,10 @@ def test_create_index_cuvs_hands_artifact_to_native(
         num_bits=4,
         filter_nan=False,
         storage_options=storage_options,
-        **backend_options,
     )
     artifact_dir = build.call_args.kwargs["artifact_uri"]
     build.assert_called_once_with(
-        dataset.uri,
+        backend_uri,
         "vector",
         dataset_version=version,
         training=training,
@@ -1740,7 +1740,6 @@ def test_create_index_cuvs_hands_artifact_to_native(
         batch_size=batch_size,
         filter_nan=False,
         storage_options=storage_options,
-        **backend_options,
     )
     assert not Path(artifact_dir).exists()
     assert dataset.version == version
@@ -1920,63 +1919,14 @@ def test_create_index_cuvs_requires_version_aware_backend(
         )
 
 
-@pytest.mark.parametrize("legacy_api", ["train_ivf_pq", "build_ivf_pq_artifact"])
-def test_create_index_cuvs_requires_direct_io_aware_backend(
-    tmp_path, monkeypatch, legacy_api
-):
-    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+def test_cuvs_direct_io_uri():
+    from lance.cuvs import _direct_io_uri
 
-    def train_ivf_pq(
-        dataset_uri,
-        column,
-        *,
-        dataset_version,
-        metric_type,
-        num_partitions,
-        num_sub_vectors,
-        sample_rate,
-        max_iters,
-        num_bits,
-        filter_nan,
-        storage_options,
-    ):
-        return _fake_cuvs_training(num_bits=8)
-
-    def build_ivf_pq_artifact(
-        dataset_uri,
-        column,
-        *,
-        dataset_version,
-        training,
-        artifact_uri,
-        batch_size,
-        filter_nan,
-        storage_options,
-    ):
-        pytest.fail("Backend must not be called with an unsupported option")
-
-    backend = SimpleNamespace(
-        train_ivf_pq=Mock(return_value=_fake_cuvs_training(num_bits=8)),
-        build_ivf_pq_artifact=Mock(),
-    )
-    # Reject direct_io in one API, and accept everything in the other.
-    setattr(
-        backend,
-        legacy_api,
-        {"train_ivf_pq": train_ivf_pq, "build_ivf_pq_artifact": build_ivf_pq_artifact}[
-            legacy_api
-        ],
-    )
-    monkeypatch.setitem(sys.modules, "lance_cuvs", backend)
-    with pytest.raises(ImportError, match="Upgrade 'pylance-cuvs'.*'direct_io'"):
-        dataset.create_index(
-            "vector",
-            "IVF_PQ",
-            accelerator="cuvs",
-            num_partitions=2,
-            num_sub_vectors=4,
-            cuvs_direct_io=True,
-        )
+    assert _direct_io_uri("file:///data/ds") == "file+direct:///data/ds"
+    assert _direct_io_uri("file+direct:///data/ds") == "file+direct:///data/ds"
+    assert _direct_io_uri("/data/ds") == "file+direct:///data/ds"
+    with pytest.raises(ValueError, match="requires a local dataset"):
+        _direct_io_uri("s3://bucket/ds")
 
 
 def test_create_index_cuvs_rejects_non_bool_direct_io(tmp_path, monkeypatch):

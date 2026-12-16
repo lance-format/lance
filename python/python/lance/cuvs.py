@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from importlib import import_module
 
 import pyarrow as pa
@@ -35,6 +36,21 @@ def _require_lance_cuvs():
     return backend
 
 
+def _direct_io_uri(dataset_uri: str) -> str:
+    """Return the ``file+direct://`` form of a local dataset URI."""
+    if dataset_uri.startswith("file+direct://"):
+        return dataset_uri
+    if dataset_uri.startswith("file://"):
+        path = dataset_uri[len("file://") :]
+    elif "://" in dataset_uri:
+        raise ValueError(
+            f"cuvs_direct_io=True requires a local dataset, got {dataset_uri!r}"
+        )
+    else:
+        path = os.path.abspath(dataset_uri)
+    return f"file+direct://{path}"
+
+
 def _call_with_dataset_version(backend, api, dataset_uri, column, version, **kwargs):
     try:
         return getattr(backend, api)(
@@ -47,12 +63,6 @@ def _call_with_dataset_version(backend, api, dataset_uri, column, version, **kwa
                 "Upgrade 'pylance-cuvs' and its backend to versions compatible with "
                 "this Lance build. The backend must accept 'dataset_version' to read "
                 "the dataset snapshot being indexed."
-            ) from exc
-        if "direct_io" in kwargs and str(exc).endswith(f"{unexpected} 'direct_io'"):
-            raise ImportError(
-                "Upgrade 'pylance-cuvs' and its backend to versions compatible with "
-                "this Lance build. The backend must accept 'direct_io' to honor "
-                "cuvs_direct_io=True."
             ) from exc
         raise
 
@@ -131,12 +141,14 @@ def build_vector_index_on_cuvs(
     keeps it available through native finalization and removes it when that call
     finishes or the build fails.
 
-    ``direct_io`` asks the backend to read the dataset with O_DIRECT. It is only
-    passed to the backend when true, so backends that predate the option keep
-    working until it is requested.
+    ``direct_io`` asks the backend to read the dataset with O_DIRECT. Lance
+    does this by handing the backend a ``file+direct://`` dataset URI, so the
+    backend must register that scheme (recent ``pylance-cuvs`` backends do).
+    The artifact and the later merge keep their buffered stores.
     """
     backend = _require_lance_cuvs()
-    backend_options = {"direct_io": True} if direct_io else {}
+    if direct_io:
+        dataset_uri = _direct_io_uri(dataset_uri)
     training = _call_with_dataset_version(
         backend,
         "train_ivf_pq",
@@ -151,7 +163,6 @@ def build_vector_index_on_cuvs(
         num_bits=num_bits,
         filter_nan=filter_nan,
         storage_options=storage_options,
-        **backend_options,
     )
     ivf_centroids, pq_codebook = _model_arrays(
         training,
@@ -171,7 +182,6 @@ def build_vector_index_on_cuvs(
         batch_size=batch_size,
         filter_nan=filter_nan,
         storage_options=storage_options,
-        **backend_options,
     )
     return artifact.artifact_uri, ivf_centroids, pq_codebook
 

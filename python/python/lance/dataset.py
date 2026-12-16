@@ -5117,9 +5117,9 @@ class LanceDataset(pa.dataset.Dataset):
             - cuvs_direct_io
                 Read the dataset with O_DIRECT, bypassing the page cache, when
                 ``accelerator="cuvs"``. The default is ``False``. It applies to
-                local datasets only and needs a ``pylance-cuvs`` backend whose
-                ``train_ivf_pq`` and ``build_ivf_pq_artifact`` accept
-                ``direct_io``.
+                local datasets only. Lance passes the backend a
+                ``file+direct://`` dataset URI, so the ``pylance-cuvs`` backend
+                must register that scheme.
             - precomputed_partition_artifact_uri
                 URI of a partition artifact for a whole-dataset V3 IVF_PQ build.
                 Supply the IVF centroids and PQ codebook used to produce that
