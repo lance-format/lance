@@ -513,7 +513,7 @@ impl<'a> CleanupTask<'a> {
                     return Err(error);
                 }
                 if matches!(step, DeleteStep::Manifests) {
-                    return Ok(CleanupRunResult::default());
+                    return Ok(cleanup_result.into_inner().unwrap());
                 }
                 continue;
             }

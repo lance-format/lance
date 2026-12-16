@@ -933,7 +933,15 @@ impl<'a> CleanupTask<'a> {
                 let _phase = telemetry::PhaseTimer::start("cascade");
                 let mut datasets = Vec::new();
                 for (name, _) in cascade_candidates {
-                    datasets.push(self.dataset.checkout_version((name.as_str(), None)).await?);
+                    let table = self
+                        .dataset
+                        .table_view()
+                        .checkout_branch_with_manifest_observer(
+                            &name,
+                            telemetry::record_manifest_open,
+                        )
+                        .await?;
+                    datasets.push(Dataset::from_table(table, self.dataset.session()));
                 }
                 // Resolve descendants first. Each ancestor must ignore the manifests
                 // planned for removal even though they stay on disk until step 3.

@@ -126,6 +126,57 @@ async fn managed_directory_symlink_preserves_live_target(
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_table_no_op_reports_unresolved_local_reference() -> Result<()> {
+    use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
+
+    let root = TempStrDir::default();
+    let uri = format!("file-object-store://{}", root.as_str());
+    let mut values = BlobDescriptorArrayBuilder::new("blob");
+    values.push(BlobDescriptor::Managed {
+        base_id: None,
+        uri: "_blobs/missing/empty.blob".into(),
+        offset: 0,
+        size: 0,
+    })?;
+    let (field, column) = values.finish()?.into_parts();
+    let schema = Arc::new(managed_blob_schema(vec![field]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![column])?;
+    let catalog = IdentifiedStore {
+        catalog_root: Some(Path::from(root.as_str())),
+        ..Default::default()
+    };
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        uri.as_str(),
+        Some(WriteParams {
+            commit_handler: Some(Arc::new(ExternalManifestCommitHandler {
+                external_manifest_store: Arc::new(catalog),
+            })),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let blobs = std::path::Path::new(root.as_str()).join("_blobs");
+    std::fs::create_dir_all(&blobs)?;
+    std::os::unix::fs::symlink("absent", blobs.join("missing"))?;
+    std::fs::write(blobs.join("orphan.payload"), b"a")?;
+    let report = dataset
+        .cleanup(expire_below(1, true))
+        .execute_with_report()
+        .await?;
+    assert_eq!(report.stats, RemovalStats::default());
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unresolved local reference"))
+    );
+    assert!(blobs.join("orphan.payload").exists());
+    Ok(())
+}
+
 #[cfg(feature = "aws")]
 fn s3_params(opendal: bool) -> ObjectStoreParams {
     ObjectStoreParams {

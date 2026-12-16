@@ -282,7 +282,7 @@ referenced branches, and `cascade` when it has referenced branches and
 | `lance_cleanup_spill_bytes_total` | counter | none | Bytes spilled by completed merges, including descriptor queues and intermediate runs. Replaying an existing inventory adds no writes. |
 | `lance_cleanup_spill_partitions_total` | counter | none | Distinct hash partitions spilled per completed payload merge. |
 | `lance_cleanup_fast_path_candidates_total` | counter | none | Data and payload files selected for deletion from expired manifests after reference checks, excluding inventory scans. |
-| `lance_cleanup_manifest_opens_total` | counter | none | Manifest read attempts during cleanup inspection, including branch reads and retries. |
+| `lance_cleanup_manifest_opens_total` | counter | none | Manifest read attempts during cleanup inspection, including branch lineage reads, uncached cascade checkouts and retries of detached manifests. Cache hits are excluded. |
 | `lance_cleanup_unresolved_local_reference_skips_total` | counter | none | Dataset passes skipping managed blob and payload deletion due to unresolved retained local references, including previews. |
 | `lance_cleanup_indexes_total` | counter | none | Index metadata entries decoded while reading manifests. |
 | `lance_cleanup_listed_objects_total` | counter | none | Objects returned by the managed-subtree listings. |

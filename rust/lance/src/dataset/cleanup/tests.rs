@@ -814,11 +814,14 @@ fn expire_below(version: u64, delete_unverified: bool) -> CleanupPolicy {
 }
 
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
-use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
+use lance_table::io::commit::{
+    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags,
+};
 
 /// `(path, size, identity)` per version.
 #[derive(Debug, Default)]
 struct IdentifiedStore {
+    catalog_root: Option<Path>,
     rows: Mutex<HashMap<u64, (String, u64, String)>>,
     next_identity: std::sync::atomic::AtomicU64,
     /// Whether `list_versions` reports that the store cannot list its records,
@@ -834,7 +837,30 @@ struct IdentifiedStore {
 }
 
 #[lance_derive::async_trait]
+impl VersionTagResolver for IdentifiedStore {
+    fn table_identity(&self) -> (String, &[String], &Path) {
+        ("test".into(), &[], self.catalog_root.as_ref().unwrap())
+    }
+
+    async fn resolve_version_tags(
+        &self,
+        _: &str,
+        _: &ObjectStore,
+        _: &ObjectStoreRegistry,
+        _: Option<&ObjectStoreParams>,
+        _: &mut VersionTags,
+    ) -> Result<Vec<(String, ManifestLocation)>> {
+        Ok(vec![])
+    }
+}
+
+#[lance_derive::async_trait]
 impl ExternalManifestStore for IdentifiedStore {
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        self.catalog_root.as_ref()?;
+        Some(self)
+    }
+
     async fn get(&self, _base_uri: &str, version: u64) -> Result<String> {
         self.rows
             .lock()
@@ -1015,6 +1041,35 @@ pub(super) fn cleanup_counters(
             })
             .sum()
     }
+}
+
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn cleanup_counts_branch_checkout_only_on_cache_miss() -> Result<()> {
+    let fixture = MockDatasetFixture::try_new()?;
+    fixture.create_some_data().await?;
+    let mut parent = fixture.open().await?;
+    fixture
+        .create_branch_and_load(&mut parent, "child", (None, None))
+        .await?;
+    fixture.overwrite_some_data().await?;
+    let dataset = fixture.open().await?;
+    let cleanup = dataset.cleanup(CleanupPolicy {
+        clean_referenced_branches: true,
+        ..expire_below(2, false)
+    });
+    // Both passes inspect the source, two main manifests and the child.
+    // Only the first also loads the child for checkout.
+    for expected in [5, 4] {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        cleanup.explain().await?;
+        assert_eq!(
+            cleanup_counters(&recorder)(telemetry::METRIC_MANIFEST_OPENS, ""),
+            expected
+        );
+    }
+    Ok(())
 }
 
 /// A cleanup run publishes one sample per phase and the counts each phase
