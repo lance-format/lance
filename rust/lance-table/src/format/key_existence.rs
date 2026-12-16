@@ -3,8 +3,9 @@
 
 //! Key existence tracking for merge insert conflict detection.
 //!
-//! A merge insert records the join keys it inserted into a bloom filter, which
-//! is carried in the transaction so a concurrent commit can detect whether it
+//! A merge insert records the join keys it inserted, as an exact set of key
+//! hashes or, past [`EXACT_KEY_SET_MAX_KEYS`], a bloom filter. The filter is
+//! carried in the transaction so a concurrent commit can detect whether it
 //! inserted any of the same keys. The filter is serialized into the transaction
 //! protobuf, so it lives at the table layer next to [`crate::format::pb`].
 
@@ -27,6 +28,10 @@ use lance_core::utils::bloomfilter::sbbf::{Sbbf, SbbfBuilder};
 // Default bloom filter config: 8192 items @ 0.00057 fpp -> 16KiB filter
 pub const BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS: u64 = 8192;
 pub const BLOOM_FILTER_DEFAULT_PROBABILITY: f64 = 0.00057;
+/// Most distinct key hashes a builder records exactly. Two Bloom filters
+/// can only be compared block by block, and once each holds a few thousand
+/// keys almost every block pair overlaps, so disjoint writers would conflict.
+pub const EXACT_KEY_SET_MAX_KEYS: usize = 1 << 20;
 
 /// Key value for conflict detection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -65,10 +70,12 @@ impl KeyValue {
     }
 }
 
-/// Builder for KeyExistenceFilter using Split Block Bloom Filter.
+/// Builder for KeyExistenceFilter: exact key hashes up to
+/// [`EXACT_KEY_SET_MAX_KEYS`], with a Split Block Bloom Filter kept alongside.
 #[derive(Debug, Clone)]
 pub struct KeyExistenceFilterBuilder {
     sbbf: Sbbf,
+    hashes: Option<HashSet<u64>>,
     field_ids: Vec<i32>,
     item_count: usize,
 }
@@ -82,6 +89,7 @@ impl KeyExistenceFilterBuilder {
             .expect("Failed to build SBBF");
         Self {
             sbbf,
+            hashes: Some(HashSet::new()),
             field_ids,
             item_count: 0,
         }
@@ -89,6 +97,12 @@ impl KeyExistenceFilterBuilder {
 
     pub fn insert(&mut self, key: KeyValue) -> Result<()> {
         self.sbbf.insert(&key.to_bytes()[..]);
+        if let Some(hashes) = &mut self.hashes {
+            hashes.insert(key.hash_value());
+            if hashes.len() > EXACT_KEY_SET_MAX_KEYS {
+                self.hashes = None;
+            }
+        }
         self.item_count += 1;
         Ok(())
     }
@@ -119,7 +133,22 @@ impl KeyExistenceFilterBuilder {
         self.item_count == 0
     }
 
+    /// An exact set of key hashes while the distinct keys fit in
+    /// [`EXACT_KEY_SET_MAX_KEYS`], otherwise the Bloom filter. A builder with no
+    /// keys yields an empty Bloom filter: readers do not trust an empty exact
+    /// set to prove that nothing was inserted, since older protobufs decode a
+    /// missing payload as one.
     pub fn build(&self) -> KeyExistenceFilter {
+        match &self.hashes {
+            Some(hashes) if !hashes.is_empty() => KeyExistenceFilter {
+                field_ids: self.field_ids.clone(),
+                filter: FilterType::ExactSet(hashes.clone()),
+            },
+            _ => self.build_bloom(),
+        }
+    }
+
+    pub fn build_bloom(&self) -> KeyExistenceFilter {
         KeyExistenceFilter {
             field_ids: self.field_ids.clone(),
             filter: FilterType::Bloom {
@@ -134,17 +163,7 @@ impl KeyExistenceFilterBuilder {
 
 impl From<&KeyExistenceFilterBuilder> for pb_actions::KeyExistenceFilter {
     fn from(builder: &KeyExistenceFilterBuilder) -> Self {
-        Self {
-            field_ids: builder.field_ids.clone(),
-            data: Some(pb_actions::key_existence_filter::Data::Bloom(
-                pb_actions::BloomFilter {
-                    bitmap: builder.sbbf.to_bytes(),
-                    num_bits: (builder.sbbf.size_bytes() as u32) * 8,
-                    number_of_items: BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS,
-                    probability: BLOOM_FILTER_DEFAULT_PROBABILITY,
-                },
-            )),
-        }
+        Self::from(&builder.build())
     }
 }
 
@@ -184,7 +203,7 @@ impl ParsedKeyExistenceFilter<'_> {
 
 impl KeyExistenceFilter {
     pub fn from_bloom_filter(bloom: &KeyExistenceFilterBuilder) -> Self {
-        bloom.build()
+        bloom.build_bloom()
     }
 
     /// Validate the filter data before exposing it through the Python bridge.
@@ -218,7 +237,8 @@ impl KeyExistenceFilter {
     pub fn intersects(&self, other: &Self) -> Result<(bool, bool)> {
         match (&self.filter, &other.filter) {
             (FilterType::ExactSet(a), FilterType::ExactSet(b)) => {
-                Ok((a.iter().any(|h| b.contains(h)), false))
+                let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                Ok((small.iter().any(|h| large.contains(h)), false))
             }
             (FilterType::ExactSet(_), FilterType::Bloom { .. })
             | (FilterType::Bloom { .. }, FilterType::ExactSet(_)) => {
@@ -1267,5 +1287,85 @@ mod tests {
         assert_eq!(a.intersects(&b).unwrap(), (false, false));
         let shared = filter((1_000_000..1_000_500).chain([17]));
         assert!(shared.intersects(&a).unwrap().0);
+    }
+
+    fn built(keys: impl IntoIterator<Item = i64>) -> KeyExistenceFilterBuilder {
+        let mut builder = KeyExistenceFilterBuilder::new(vec![0]);
+        for key in keys {
+            builder.insert(KeyValue::Int64(key)).unwrap();
+        }
+        builder
+    }
+
+    /// A compaction-sized merge inserts far more keys than the 8,192 the Bloom
+    /// filter is sized for; its block test then overlaps for any two writers.
+    #[test]
+    fn test_large_disjoint_inserts_do_not_intersect() {
+        let a = built(0..100_000);
+        let b = built(1_000_000..1_100_000);
+        assert!(matches!(a.build().filter, FilterType::ExactSet(_)));
+        assert_eq!(a.build().intersects(&b.build()).unwrap(), (false, false));
+        assert!(a.build_bloom().intersects(&b.build_bloom()).unwrap().0);
+
+        let shared = built((1_000_000..1_100_000).chain([99_999]));
+        assert_eq!(
+            shared.build().intersects(&a.build()).unwrap(),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn test_builder_falls_back_to_bloom_past_the_exact_limit() {
+        let limit = EXACT_KEY_SET_MAX_KEYS as i64;
+        assert!(matches!(
+            built(0..limit).build().filter,
+            FilterType::ExactSet(ref hashes) if hashes.len() == EXACT_KEY_SET_MAX_KEYS
+        ));
+        let over = built(0..limit + 1).build();
+        assert!(matches!(over.filter, FilterType::Bloom { .. }));
+        assert!(over.might_contain(&KeyValue::Int64(limit)).unwrap());
+    }
+
+    #[test]
+    fn test_empty_builder_yields_an_empty_bloom_filter() {
+        let FilterType::Bloom { bitmap, .. } = built([]).build().filter else {
+            panic!("expected a bloom filter");
+        };
+        assert!(bitmap.iter().all(|&byte| byte == 0));
+    }
+
+    /// Filters of different kinds or sizes cannot be compared exactly, so
+    /// callers must treat them as overlapping.
+    #[test]
+    fn test_mismatched_filters_never_report_disjoint() {
+        let exact = built([1]).build();
+        let bloom = built([2]).build_bloom();
+        assert_eq!(exact.intersects(&bloom).unwrap(), (true, true));
+        assert_eq!(bloom.intersects(&exact).unwrap(), (true, true));
+
+        let FilterType::Bloom { bitmap, .. } = &bloom.filter else {
+            unreachable!()
+        };
+        let resized = KeyExistenceFilter {
+            field_ids: vec![0],
+            filter: FilterType::Bloom {
+                bitmap: [bitmap.as_slice(), bitmap.as_slice()].concat(),
+                num_bits: (bitmap.len() * 16) as u32,
+                number_of_items: BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS * 2,
+                probability: BLOOM_FILTER_DEFAULT_PROBABILITY,
+            },
+        };
+        assert!(bloom.intersects(&resized).is_err());
+    }
+
+    #[test]
+    fn test_exact_filter_round_trips_through_protobuf() {
+        let filter = built([3, 5, 8]).build();
+        let message = pb_actions::KeyExistenceFilter::from(&built([3, 5, 8]));
+        let decoded = KeyExistenceFilter::try_from(&message).unwrap();
+        assert_eq!(decoded.filter, filter.filter);
+        assert_eq!(decoded.field_ids, filter.field_ids);
+        assert!(decoded.might_contain(&KeyValue::Int64(5)).unwrap());
+        assert!(!decoded.might_contain(&KeyValue::Int64(4)).unwrap());
     }
 }

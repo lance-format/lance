@@ -7392,11 +7392,11 @@ def test_merge_insert_inserted_rows_filter(tmp_path):
     txn = dataset.read_transaction(dataset.version)
     inserted = txn.operation.inserted_rows_filter
     assert inserted is not None
-    assert inserted.kind == "bloom"
+    assert inserted.kind == "exact"
     assert len(inserted.field_ids) == 1
-    assert len(inserted.payload) % 32 == 0
-    assert inserted.number_of_items is not None
-    assert inserted.probability is not None
+    assert len(inserted.payload) == 8
+    assert inserted.number_of_items is None
+    assert inserted.probability is None
     assert inserted.might_contain(pa.array([4, None], type=pa.int32())) == [
         True,
         False,
@@ -7412,7 +7412,7 @@ def test_merge_insert_inserted_rows_filter(tmp_path):
     round_trip = recommitted.read_transaction(recommitted.version)
     restored = round_trip.operation.inserted_rows_filter
     assert restored is not None
-    assert restored.kind == "bloom"
+    assert restored.kind == "exact"
     assert restored.field_ids == inserted.field_ids
     assert restored.payload == inserted.payload
     assert restored.number_of_items == inserted.number_of_items
