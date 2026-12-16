@@ -556,6 +556,7 @@ async fn test_compressed_same_position_group_reserves_members_and_weights(
                 &NoOpMetricsCollector,
                 PostingLoadOptions::read_ahead(),
                 None,
+                None,
             )
             .await
             .unwrap()

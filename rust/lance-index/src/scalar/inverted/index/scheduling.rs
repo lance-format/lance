@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 use futures::{Stream, TryStreamExt};
 use lance_core::{Result, utils::tokio::spawn_cpu};
+use tokio::sync::OwnedMutexGuard;
 
 use super::format::{DEFAULT_FTS_SEARCH_CHUNK, configured_fts_search_chunk};
-use crate::scalar::inverted::FtsSearchResults;
+use crate::scalar::inverted::{FtsSearchMemory, FtsSearchResults};
 
 // A large partition can retain much more position data than a small one. Bound
 // the data queued with each CPU task independently of the partition count.
@@ -81,17 +83,17 @@ where
     })
 }
 
-/// Consume ready inputs before unrelated reads finish. The caller retains its
-/// original bounded I/O window; at most two CPU batches and one pending input
-/// are retained here. The byte target measures inputs after fetch yields them.
-/// Source reads, Arrow decode, and compaction can allocate before that point.
-/// Scored output is accumulated separately until the caller consumes it.
+/// A finite search admits a single partition and returns its permit with the
+/// output for the caller to hold through the merge. Without a pool limit,
+/// consume ready inputs in up to two CPU batches with one pending input.
+/// Their byte target measures inputs after fetch yields them.
 pub(super) async fn score_ready_partitions<T, R, S, W, F>(
+    memory: Option<Arc<FtsSearchMemory>>,
     loads: S,
     chunk_size: usize,
     weight: W,
     score: F,
-) -> Result<FtsSearchResults<R>>
+) -> Result<(FtsSearchResults<R>, Option<OwnedMutexGuard<()>>)>
 where
     T: Send + 'static,
     R: Send + 'static,
@@ -99,15 +101,28 @@ where
     W: Fn(&T) -> usize,
     F: Fn(Vec<T>) -> Result<FtsSearchResults<R>> + Clone + Send + 'static,
 {
+    if let Some(memory) = memory {
+        // A limited chunk contains exactly one partition. Take the permit
+        // before polling any load and move it through the actual CPU job:
+        // cancelling the async caller cannot stop a running scorer. The caller
+        // keeps the permit until it has merged the temporary results.
+        debug_assert_eq!(chunk_size, 1);
+        let permit = memory.admit_partition().await;
+        let loaded: Vec<T> = loads.try_collect().await?;
+        if loaded.is_empty() {
+            return Ok((FtsSearchResults::unaccounted(Vec::new()), Some(permit)));
+        }
+        return spawn_cpu(move || Ok((score(loaded)?, Some(permit)))).await;
+    }
     let batches = score_ready_batches(loads, chunk_size, weight, score);
     futures::pin_mut!(batches);
     let Some(mut output) = batches.try_next().await? else {
-        return Ok(FtsSearchResults::unaccounted(Vec::new()));
+        return Ok((FtsSearchResults::unaccounted(Vec::new()), None));
     };
     while let Some(batch) = batches.try_next().await? {
         output.append(batch)?;
     }
-    Ok(output)
+    Ok((output, None))
 }
 
 fn score_ready_batches<T, R, S, W, F>(
@@ -168,6 +183,25 @@ impl SearchConcurrency {
 pub(super) struct SearchGuard<'a>(&'a SearchConcurrency);
 
 impl SearchGuard<'_> {
+    pub(super) fn scheduling(
+        &self,
+        partitions: usize,
+        workers: usize,
+        io_parallelism: usize,
+        memory: Option<&FtsSearchMemory>,
+    ) -> (usize, usize) {
+        if memory.is_some() {
+            // Neither a posting's decoded size nor its scoring peak is known
+            // before loading. Merge one partition before starting the next.
+            return (1, 1);
+        }
+        let chunk = self.chunk_size(partitions, workers);
+        (
+            chunk,
+            buffered_search_chunks(partitions, chunk, workers, io_parallelism),
+        )
+    }
+
     pub(super) fn chunk_size(&self, partitions: usize, workers: usize) -> usize {
         configured_fts_search_chunk().unwrap_or_else(|| {
             // Keep roughly two waves of work per available worker so uneven
@@ -203,7 +237,6 @@ mod tests {
     };
     use super::super::{DocCandidate, DocId, MemBM25Scorer, Scorer};
     use super::*;
-    use crate::scalar::inverted::FtsSearchMemory;
 
     async fn score_ready_partitions<T, R, S, W, F>(
         loads: S,
@@ -221,6 +254,37 @@ mod tests {
         score_ready_batches(loads, chunk_size, weight, score)
             .try_concat()
             .await
+    }
+
+    #[tokio::test]
+    async fn posting_admission_precedes_loading_and_survives_scoring() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let loaded = Arc::new(AtomicUsize::new(0));
+        let segment = || {
+            let loaded = loaded.clone();
+            super::score_ready_partitions(
+                Some(memory.clone()),
+                futures::stream::once(async move { Ok(loaded.fetch_add(1, Ordering::Relaxed)) }),
+                1,
+                |_| 1,
+                |rows| Ok(FtsSearchResults::unaccounted(rows)),
+            )
+        };
+        let (first, permit) = segment().await.unwrap();
+        assert_eq!(first.rows, [0]);
+        let mut cancelled = Box::pin(segment());
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        let mut next = Box::pin(segment());
+        assert!(futures::poll!(&mut next).is_pending());
+        assert_eq!(loaded.load(Ordering::Relaxed), 1);
+        drop((first, permit));
+        let (second, _) = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.rows, [1]);
     }
 
     #[tokio::test]
@@ -322,7 +386,7 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
         let produced = Arc::new(Notify::new());
         let released = Arc::new(Notify::new());
-        let mut scoring = Box::pin(super::score_ready_partitions(loads, 1, |_| 1, {
+        let mut scoring = Box::pin(super::score_ready_partitions(None, loads, 1, |_| 1, {
             let memory = FtsSearchMemory::for_pool(&pool).unwrap();
             let produced = produced.clone();
             let released = released.clone();
@@ -358,7 +422,7 @@ mod tests {
             drop(scoring);
         } else {
             finish_loading.send(()).unwrap();
-            let output = tokio::time::timeout(timeout, scoring)
+            let (output, _) = tokio::time::timeout(timeout, scoring)
                 .await
                 .unwrap()
                 .unwrap();

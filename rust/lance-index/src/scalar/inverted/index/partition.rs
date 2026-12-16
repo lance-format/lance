@@ -1436,7 +1436,7 @@ impl InvertedPartition {
         options: PostingLoadOptions,
     ) -> Result<LoadedPostings> {
         match self
-            .fetch_posting_lists(tokens, params, operator, metrics, options, None)
+            .fetch_posting_lists(tokens, params, operator, metrics, options, None, None)
             .await?
         {
             Some(fetched) => fetched.into_loaded(tokens, impact_scorer, None),
@@ -1450,6 +1450,7 @@ impl InvertedPartition {
     /// `term_ids`, when present, replaces the dictionary lookup of every final
     /// token with ids resolved earlier against this partition's dictionary.
     #[instrument(name = "load_posting_lists", level = "debug", skip_all)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn fetch_posting_lists(
         &self,
         tokens: &Tokens,
@@ -1458,6 +1459,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         options: PostingLoadOptions,
         term_ids: Option<PartitionTermIds<'_>>,
+        memory: Option<&FtsSearchMemory>,
     ) -> Result<Option<FetchedPostings>> {
         let PostingLoadOptions {
             read_policy: requested_read_policy,
@@ -1538,7 +1540,7 @@ impl InvertedPartition {
         // A leaf usually reads a handful of postings; joining them directly
         // avoids a stream task allocation per read. Larger expansions keep the
         // store's read concurrency bound.
-        let loaded_postings = if token_count <= io_parallelism {
+        let mut loaded_postings = if token_count <= io_parallelism {
             futures::future::try_join_all(reads).await?
         } else {
             stream::iter(reads)
@@ -1557,6 +1559,24 @@ impl InvertedPartition {
                 .any(|(_, _, _, posting)| posting.is_empty())
         {
             return Ok(None);
+        }
+
+        if let Some(memory) = memory {
+            // The joined leaf first has a complete view of its backing here.
+            // The preceding source reads and decoder staging belong to the reader.
+            let allocations = loaded_postings
+                .iter()
+                .map(|(_, _, _, posting)| match posting {
+                    PostingList::Compressed(posting) => posting.allocations(),
+                    PostingList::Plain(_) => Default::default(),
+                })
+                .collect::<Vec<_>>();
+            let pins = memory.pin_postings(&allocations)?;
+            for ((_, _, _, posting), pins) in loaded_postings.iter_mut().zip(pins) {
+                if let PostingList::Compressed(posting) = posting {
+                    posting.pin_for_query(pins);
+                }
+            }
         }
 
         // Only legacy lists are still merged up front for AND and phrase; OR
@@ -2079,45 +2099,6 @@ pub(super) struct FetchedPostings {
 }
 
 impl FetchedPostings {
-    // Admit after all dependent reads (including lengths and rank keys) so a
-    // holder can always be dispatched for scoring. On refusal discard the
-    // whole load, including its read-budget charges, before joining the queue.
-    pub(super) async fn load_with_admission<I: Clone, T, F: Future<Output = Result<Option<T>>>>(
-        memory: Option<&FtsSearchMemory>,
-        input: I,
-        load: impl Fn(I) -> F,
-        postings: impl Fn(&mut T) -> &mut Self,
-    ) -> Result<Option<T>> {
-        let Some(memory) = memory else {
-            return load(input).await;
-        };
-        let mut exclusive = None;
-        loop {
-            let Some(mut loaded) = load(input.clone()).await? else {
-                return Ok(None);
-            };
-            let lists = &mut postings(&mut loaded).postings;
-            let allocations = lists
-                .iter()
-                .map(|(_, _, _, posting)| match posting {
-                    PostingList::Compressed(posting) => posting.allocations(),
-                    PostingList::Plain(_) => Default::default(),
-                })
-                .collect::<Vec<_>>();
-            if let Some((pins, lease)) = memory.try_pin_postings(&allocations, exclusive) {
-                for ((_, _, _, posting), pins) in lists.iter_mut().zip(pins) {
-                    if let PostingList::Compressed(posting) = posting {
-                        posting.pin_for_query(pins, Some(lease.clone()));
-                    }
-                }
-                return Ok(Some(loaded));
-            }
-            drop(loaded);
-            drop(allocations);
-            exclusive = Some(memory.exclusive_postings().await);
-        }
-    }
-
     /// Fast O(1) byte-weight estimate for scoring-batch scheduling, avoiding
     /// per-partition `deepsize::Context` `HashSet` allocations on warm queries.
     pub(super) fn approx_retained_bytes(&self) -> usize {

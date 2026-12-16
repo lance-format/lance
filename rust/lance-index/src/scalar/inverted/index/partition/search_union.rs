@@ -123,7 +123,7 @@ impl InvertedPartition {
         let mut posting = PostingList::from_batch(&batch, Some(max_score), Some(length))?;
         if let PostingList::Compressed(posting) = &mut posting {
             resize_reservation(Some(&builder_memory), posting.allocations().bytes())?;
-            posting.pin_for_query(vec![Arc::new(builder_memory)], None);
+            posting.pin_for_query(vec![Arc::new(builder_memory)]);
         }
         Ok(posting)
     }

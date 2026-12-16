@@ -1237,6 +1237,7 @@ impl InvertedIndex {
                     },
                 )
             })
+            .map(|(ordinal, part)| (ordinal, Arc::clone(part)))
             .collect::<Vec<_>>();
         if searched_partitions.is_empty() {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
@@ -1244,20 +1245,15 @@ impl InvertedIndex {
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
         let io_parallelism = self.store.io_parallelism();
-        let chunk_size = search_guard.chunk_size(searched_partitions.len(), workers);
-        let buffered_chunks = super::scheduling::buffered_search_chunks(
+        let (chunk_size, buffered_chunks) = search_guard.scheduling(
             searched_partitions.len(),
-            chunk_size,
             workers,
             io_parallelism,
+            memory.as_deref(),
         );
-        let parts = searched_partitions
+        let mut parts = stream::iter(searched_partitions)
             .chunks(chunk_size)
             .map(|chunk| {
-                let chunk = chunk
-                    .iter()
-                    .map(|&(partition_ordinal, part)| (partition_ordinal, Arc::clone(part)))
-                    .collect::<Vec<_>>();
                 let tokens = tokens.clone();
                 let params = params.clone();
                 let mask = mask.clone();
@@ -1277,7 +1273,7 @@ impl InvertedIndex {
                     let load_memory_pool = memory_pool.clone();
                     let load_memory = memory.clone();
                     let load_stable_resolver = stable_resolver;
-                    let load = move |(partition_ordinal, part): (usize, Arc<InvertedPartition>)| {
+                    let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
                         let tokens = load_tokens.clone();
                         let params = load_params.clone();
                         let mask = load_mask.clone();
@@ -1364,6 +1360,7 @@ impl InvertedIndex {
                                     metrics.as_ref(),
                                     PostingLoadOptions::cache_aware_exact(),
                                     partition_term_ids,
+                                    memory.as_deref(),
                                 ),
                                 coordinate_projection,
                                 async {
@@ -1409,21 +1406,13 @@ impl InvertedIndex {
                                 (addr_reservation, lookup_reservation, lengths_memory),
                             )))
                         }
-                    };
-                    let admission = memory.clone();
-                    let loads = chunk.into_iter().map(|input| {
-                        FetchedPostings::load_with_admission(
-                            admission.as_deref(),
-                            input,
-                            &load,
-                            |loaded| &mut loaded.3,
-                        )
                     });
                     let loads = stream::iter(loads)
                         .buffer_unordered(io_parallelism)
                         .try_filter_map(|loaded| async move { Ok(loaded) });
 
                     let results = super::scheduling::score_ready_partitions(
+                        memory.clone(),
                         loads,
                         chunk_size,
                         |(_, _, _, postings, _, (_, coordinates_memory), _, addr_bytes, _)| {
@@ -1628,7 +1617,7 @@ impl InvertedIndex {
                     Result::Ok(results)
                 }
             })
-            .collect::<Vec<_>>();
+            .buffer_unordered(buffered_chunks);
 
         let mut ranked_addresses = BinaryHeap::new();
         let address_memory = memory
@@ -1637,8 +1626,7 @@ impl InvertedIndex {
             .map(FtsSearchMemory::reservation);
         let mut ranked_rows =
             FtsRankedDocumentHeap::new(limit, memory.as_deref().filter(|_| stable_order));
-        let mut parts = stream::iter(parts).buffer_unordered(buffered_chunks);
-        while let Some(results) = parts.try_next().await? {
+        while let Some((results, _permit)) = parts.try_next().await? {
             let (results, _batch_memory) = results.into_parts();
             for scored in results {
                 match scored {
@@ -2067,6 +2055,7 @@ impl InvertedIndex {
                     },
                 )
             })
+            .map(|(ordinal, part)| (ordinal, Arc::clone(part)))
             .collect::<Vec<_>>();
         if searched_partitions.is_empty() {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
@@ -2074,20 +2063,15 @@ impl InvertedIndex {
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
         let io_parallelism = self.store.io_parallelism();
-        let chunk_size = search_guard.chunk_size(searched_partitions.len(), workers);
-        let buffered_chunks = super::scheduling::buffered_search_chunks(
+        let (chunk_size, buffered_chunks) = search_guard.scheduling(
             searched_partitions.len(),
-            chunk_size,
             workers,
             io_parallelism,
+            memory.as_deref(),
         );
-        let parts = searched_partitions
+        let mut parts = stream::iter(searched_partitions)
             .chunks(chunk_size)
             .map(|chunk| {
-                let chunk = chunk
-                    .iter()
-                    .map(|&(partition_ordinal, part)| (partition_ordinal, Arc::clone(part)))
-                    .collect::<Vec<_>>();
                 let tokens = tokens.clone();
                 let params = params.clone();
                 let mask = mask.clone();
@@ -2102,7 +2086,7 @@ impl InvertedIndex {
                     let load_mask = mask.clone();
                     let load_metrics = metrics.clone();
                     let load_memory = memory.clone();
-                    let load = move |(partition_ordinal, part): (usize, Arc<InvertedPartition>)| {
+                    let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
                         let tokens = load_tokens.clone();
                         let params = load_params.clone();
                         let mask = load_mask.clone();
@@ -2145,6 +2129,7 @@ impl InvertedIndex {
                                     metrics.as_ref(),
                                     PostingLoadOptions::cache_aware_exact(),
                                     partition_term_ids,
+                                    memory.as_deref(),
                                 ),
                                 async {
                                     match documents.cached_lengths() {
@@ -2174,15 +2159,6 @@ impl InvertedIndex {
                                 lengths_memory,
                             )))
                         }
-                    };
-                    let admission = memory.clone();
-                    let loads = chunk.into_iter().map(|input| {
-                        FetchedPostings::load_with_admission(
-                            admission.as_deref(),
-                            input,
-                            &load,
-                            |loaded| &mut loaded.4,
-                        )
                     });
                     let loads = stream::iter(loads)
                         .buffer_unordered(io_parallelism)
@@ -2192,6 +2168,7 @@ impl InvertedIndex {
                     // Build iterators and score on the CPU pool, where their
                     // decode buffers are allocated and freed on the same thread.
                     let results = super::scheduling::score_ready_partitions(
+                        memory.clone(),
                         loads,
                         chunk_size,
                         |(_, _, _, _, postings, _)| postings.approx_retained_bytes(),
@@ -2277,12 +2254,11 @@ impl InvertedIndex {
                     Result::Ok(results)
                 }
             })
-            .collect::<Vec<_>>();
+            .buffer_unordered(buffered_chunks);
 
         let mut ranked = BinaryHeap::new();
         let ranked_memory = memory.as_deref().map(FtsSearchMemory::reservation);
-        let mut parts = stream::iter(parts).buffer_unordered(buffered_chunks);
-        while let Some(results) = parts.try_next().await? {
+        while let Some((results, _permit)) = parts.try_next().await? {
             let (results, _batch_memory) = results.into_parts();
             for (partition_ordinal, scored) in results {
                 let (scored, _scored_memory) = scored.into_parts();

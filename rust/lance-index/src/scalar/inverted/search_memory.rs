@@ -15,19 +15,14 @@ use datafusion_execution::memory_pool::{
 };
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
-
-pub(super) type PostingLease = Arc<OwnedRwLockReadGuard<()>>;
-type Pins = Vec<Vec<Arc<MemoryReservation>>>;
 
 /// Accounting shared by the physical segments of one native FTS search.
 #[doc(hidden)]
 pub struct FtsSearchMemory {
     consumer: MemoryReservation,
-    postings: MemoryReservation,
-    // Readers are independently scoreable leaves. A refused load queues for
-    // exclusive access only after releasing all of its input buffers.
-    posting_leaves: Arc<RwLock<()>>,
+    // Shared by every physical segment, even when the segments run in
+    // separate execution streams. No partition peak is known before loading.
+    partition: Arc<tokio::sync::Mutex<()>>,
     backing: Mutex<HashMap<usize, Weak<MemoryReservation>>>,
 }
 
@@ -39,8 +34,7 @@ impl FtsSearchMemory {
         }
         Some(Arc::new(Self {
             consumer: MemoryConsumer::new("FTS search").register(pool),
-            postings: MemoryConsumer::new("FTS search postings").register(pool),
-            posting_leaves: Arc::default(),
+            partition: Arc::default(),
             backing: Mutex::default(),
         }))
     }
@@ -74,61 +68,41 @@ impl FtsSearchMemory {
         Ok(pin)
     }
 
+    pub(super) async fn admit_partition(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.partition.clone().lock_owned().await
+    }
+
     pub(super) fn pin_lengths(
         &self,
         allocations: PostingAllocations,
     ) -> Result<Vec<Arc<MemoryReservation>>> {
-        let (mut pins, ()) =
-            self.pin_allocations(&[allocations], &self.consumer, |pending, bytes| {
-                reserve_bytes(Some(pending), bytes)
-            })?;
+        let mut pins = self.pin_allocations(&[allocations], |pending, bytes| {
+            reserve_bytes(Some(pending), bytes)
+        })?;
         Ok(pins.pop().unwrap_or_default())
     }
 
-    pub(super) async fn exclusive_postings(&self) -> OwnedRwLockWriteGuard<()> {
-        self.posting_leaves.clone().write_owned().await
-    }
-
-    // All terms of a match or phrase advance together. Only a different leaf
-    // can release its cursors independently. Downgrading atomically keeps the
-    // idle-search exception exclusive until the last query view is dropped.
-    pub(super) fn try_pin_postings(
+    // The entire leaf is admitted together. The weak registrations allow
+    // another partition to reuse a charge without keeping any of its data alive.
+    pub(super) fn pin_postings(
         &self,
         postings: &[PostingAllocations],
-        exclusive: Option<OwnedRwLockWriteGuard<()>>,
-    ) -> Option<(Pins, PostingLease)> {
-        self.pin_allocations(postings, &self.postings, |pending, bytes| {
-            let exclusive =
-                exclusive.or_else(|| self.posting_leaves.clone().try_write_owned().ok());
-            let lease = if let Some(guard) = exclusive {
-                if bytes != 0 && pending.try_grow(bytes).is_err() {
-                    pending.grow(bytes);
-                }
-                guard.downgrade()
-            } else {
-                let guard = self
-                    .posting_leaves
-                    .clone()
-                    .try_read_owned()
-                    .map_err(|_| ())?;
-                if bytes != 0 {
-                    pending.try_grow(bytes).map_err(|_| ())?;
-                }
-                guard
-            };
-            Ok::<_, ()>(Arc::new(lease))
+    ) -> Result<Vec<Vec<Arc<MemoryReservation>>>> {
+        self.pin_allocations(postings, |pending, bytes| {
+            // The partition holds the search's only permit. Its match or phrase
+            // cursors advance together, so none can release to admit another.
+            if bytes != 0 && pending.try_grow(bytes).is_err() {
+                pending.grow(bytes);
+            }
+            Ok(())
         })
-        .ok()
     }
 
-    // The weak registrations allow another partition to reuse a charge
-    // without keeping any of its data alive.
-    fn pin_allocations<T, E>(
+    fn pin_allocations(
         &self,
         postings: &[PostingAllocations],
-        consumer: &MemoryReservation,
-        reserve: impl FnOnce(&MemoryReservation, usize) -> std::result::Result<T, E>,
-    ) -> std::result::Result<(Pins, T), E> {
+        reserve: impl FnOnce(&MemoryReservation, usize) -> Result<()>,
+    ) -> Result<Vec<Vec<Arc<MemoryReservation>>>> {
         let mut backing = self
             .backing
             .lock()
@@ -146,8 +120,8 @@ impl FtsSearchMemory {
                 }
             }
         }
-        let pending = consumer.new_empty();
-        let lease = reserve(
+        let pending = self.reservation();
+        reserve(
             &pending,
             new.values()
                 .fold(0usize, |sum, size| sum.saturating_add(*size)),
@@ -160,19 +134,16 @@ impl FtsSearchMemory {
             backing.insert(address, Arc::downgrade(&pin));
             admitted.insert(address, pin);
         }
-        Ok((
-            postings
-                .iter()
-                .map(|posting| {
-                    posting
-                        .0
-                        .keys()
-                        .map(|address| admitted[address].clone())
-                        .collect()
-                })
-                .collect(),
-            lease,
-        ))
+        Ok(postings
+            .iter()
+            .map(|posting| {
+                posting
+                    .0
+                    .keys()
+                    .map(|address| admitted[address].clone())
+                    .collect()
+            })
+            .collect())
     }
 }
 
@@ -474,39 +445,25 @@ mod tests {
     use datafusion_execution::memory_pool::GreedyMemoryPool;
 
     #[tokio::test]
-    async fn posting_admission_waits_for_its_own_last_cursor() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8));
+    async fn posting_admission_overdraws_only_the_active_leaf() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4));
         let memory = FtsSearchMemory::for_pool(&pool).unwrap();
         let allocation = |address| {
             let mut allocation = PostingAllocations::default();
             allocation.add(address, 4);
             allocation
         };
-        let first = memory.try_pin_postings(&[allocation(1)], None).unwrap();
-        let second = memory.try_pin_postings(&[allocation(2)], None).unwrap();
+        let permit = memory.admit_partition().await;
+        let pins = memory
+            .pin_postings(&[allocation(1), allocation(2)])
+            .unwrap();
         assert_eq!(pool.reserved(), 8);
-        let phrase = [allocation(3), allocation(4), allocation(5)];
-        assert!(memory.try_pin_postings(&phrase, None).is_none());
-        {
-            let mut cancelled = Box::pin(memory.exclusive_postings());
-            assert!(futures::poll!(&mut cancelled).is_pending());
-        }
-        let mut retry = Box::pin(memory.exclusive_postings());
-        assert!(futures::poll!(&mut retry).is_pending());
-        drop(first);
-        assert_eq!(pool.reserved(), 4);
-        assert!(futures::poll!(&mut retry).is_pending());
-        drop(second);
-        let std::task::Poll::Ready(guard) = futures::poll!(&mut retry) else {
-            panic!("last cursor did not release admission");
-        };
-        let admitted = memory.try_pin_postings(&phrase, Some(guard)).unwrap();
-        assert_eq!(pool.reserved(), 12);
-        let error = memory.pin_lengths(allocation(6)).unwrap_err();
+        let error = memory.pin_lengths(allocation(3)).unwrap_err();
         assert!(
             matches!(error, Error::External { source } if source.to_string().contains("FTS search"))
         );
-        drop(admitted);
+        drop(pins);
         assert_eq!(pool.reserved(), 0);
+        drop(permit);
     }
 }

@@ -1516,15 +1516,12 @@ mod tests {
 
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
             let memory = FtsSearchMemory::for_pool(&pool).unwrap();
-            let (pins, lease) = memory
-                .try_pin_postings(
-                    &[
-                        first.allocations(),
-                        second.allocations(),
-                        first_again.allocations(),
-                    ],
-                    None,
-                )
+            let pins = memory
+                .pin_postings(&[
+                    first.allocations(),
+                    second.allocations(),
+                    first_again.allocations(),
+                ])
                 .unwrap();
             let mut pinned_bytes = 0;
             for (posting, pins) in [&mut first, &mut second, &mut first_again]
@@ -1536,7 +1533,7 @@ mod tests {
                     1
                 );
                 pinned_bytes += pins.iter().map(|pin| pin.size()).sum::<usize>();
-                posting.pin_for_query(pins, Some(lease.clone()));
+                posting.pin_for_query(pins);
             }
             assert!(pool.reserved() + 2 * backing_size <= pinned_bytes);
             drop((first_again, restored, serialized));
