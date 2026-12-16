@@ -5,7 +5,6 @@
 
 use super::file_verdict::{FileReference, ListedFile, Verdict as FileVerdict};
 use super::locations::{is_local_scheme, relative_local_data_path, remove_prefix};
-use super::mem_wal::MemWalBlobStatus;
 use super::telemetry;
 use super::{
     CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask,
@@ -228,19 +227,7 @@ impl<'a> CleanupTask<'a> {
         ];
         let blobs_dir = self.dataset.table_state.base.clone().join("_blobs");
         if !inspection.skip_managed_blob_gc {
-            // When MemWAL shards were inspected, closed-generation blobs are
-            // proven safe to reclaim even if they are newer than the earliest
-            // retained base manifest, so scan `_blobs/` without a time cutoff
-            // (matching `_indices/` and `_fri/`).
-            let blobs_unmodified_since = if inspection.mem_wal_protections.is_empty() {
-                unmodified_since
-            } else {
-                None
-            };
-            streams.push(build_listing_stream(
-                blobs_dir.clone(),
-                blobs_unmodified_since,
-            ));
+            streams.push(build_listing_stream(blobs_dir.clone(), unmodified_since));
         }
         if collect_frag_reuse_maps {
             // Stable-partition row maps, referenced by map id from tagged FRI
@@ -312,25 +299,18 @@ impl<'a> CleanupTask<'a> {
                     .object_store
                     .read_local_staging_files(&dir)
                     .try_filter_map(move |meta| {
-                        let mem_wal_status = if is_blobs_dir {
-                            let relative =
-                                remove_prefix(&meta.location, &self.dataset.table_state.base);
-                            inspection_ref.mem_wal_blob_status(&relative)
-                        } else {
-                            MemWalBlobStatus::Unclassified
-                        };
-                        let can_remove = match mem_wal_status {
-                            MemWalBlobStatus::Protected => false,
-                            MemWalBlobStatus::ClosedGeneration => true,
-                            MemWalBlobStatus::Unclassified => {
-                                self.policy.delete_unverified
-                                    || meta.last_modified < verification_threshold
-                            }
-                        };
+                        let is_protected = is_blobs_dir
+                            && inspection_ref.is_mem_wal_blob_protected(&remove_prefix(
+                                &meta.location,
+                                &self.dataset.table_state.base,
+                            ));
+                        let can_remove = !is_protected
+                            && (self.policy.delete_unverified
+                                || meta.last_modified < verification_threshold);
                         future::ready(Ok(can_remove.then_some(CleanupFile {
                             path: meta.location,
                             kind,
-                            unverified: mem_wal_status != MemWalBlobStatus::ClosedGeneration,
+                            unverified: true,
                             size_bytes: meta.size,
                         })))
                     })
@@ -836,12 +816,9 @@ impl<'a> CleanupTask<'a> {
         {
             return Ok(None);
         }
-        let mem_wal_status = if matches!(file.reference, FileReference::ManagedBlob(_)) {
-            inspection.mem_wal_blob_status(&relative_path)
-        } else {
-            MemWalBlobStatus::Unclassified
-        };
-        if mem_wal_status == MemWalBlobStatus::Protected {
+        if matches!(file.reference, FileReference::ManagedBlob(_))
+            && inspection.is_mem_wal_blob_protected(&relative_path)
+        {
             return Ok(None);
         }
         let is_referenced = match file.reference {
@@ -861,8 +838,7 @@ impl<'a> CleanupTask<'a> {
             }
             _ => inspection.referenced_files.contains(&file.reference),
         };
-        let is_verified = inspection.verified_files.contains(&file.reference)
-            || mem_wal_status == MemWalBlobStatus::ClosedGeneration;
+        let is_verified = inspection.verified_files.contains(&file.reference);
         let FileVerdict::Delete { unverified } =
             FileVerdict::decide(is_referenced, is_verified, maybe_in_progress)
         else {

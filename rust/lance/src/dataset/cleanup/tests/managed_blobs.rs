@@ -805,7 +805,39 @@ async fn write_mem_wal_blob_object(
     path
 }
 
+async fn write_shard_manifest(
+    dataset: &Dataset,
+    dir_id: &str,
+    shard_id: Uuid,
+    mutate: impl Fn(&mut lance_index::mem_wal::ShardManifest),
+) {
+    use crate::dataset::mem_wal::ShardManifestStore;
+
+    let store = ShardManifestStore::new(
+        dataset.table_state.object_store.clone(),
+        &dataset.table_state.base,
+        dir_id,
+        shard_id,
+        2,
+    );
+    let epoch = match store.refresh_latest().await.unwrap() {
+        Some(m) => m.writer_epoch,
+        None => store.claim_epoch(0).await.unwrap().0,
+    };
+    store
+        .commit_update(epoch, |m| {
+            let mut next = m.clone();
+            next.version = m.version + 1;
+            mutate(&mut next);
+            next
+        })
+        .await
+        .unwrap();
+}
+
 async fn create_mem_wal_blob_dataset(fixture: &MockDatasetFixture) -> (Dataset, String) {
+    use crate::dataset::mem_wal::DatasetMemWalExt;
+
     let schema = Arc::new(managed_blob_schema(vec![
         Field::new("id", DataType::Int32, false),
         blob_field("blob", true),
@@ -823,7 +855,6 @@ async fn create_mem_wal_blob_dataset(fixture: &MockDatasetFixture) -> (Dataset, 
     )
     .await
     .unwrap();
-    use crate::dataset::mem_wal::DatasetMemWalExt;
     dataset.initialize_mem_wal().execute().await.unwrap();
     let dir_id = dataset
         .mem_wal_index_details()
@@ -839,7 +870,7 @@ async fn create_mem_wal_blob_dataset(fixture: &MockDatasetFixture) -> (Dataset, 
 async fn cleanup_protects_mem_wal_active_and_rotated_generations_without_wal_reads(
     #[values(false, true)] delete_unverified: bool,
 ) {
-    use crate::dataset::mem_wal::{ShardManifestStore, WalAppender};
+    use crate::dataset::mem_wal::WalAppender;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let real_now = std::time::SystemTime::now()
@@ -861,40 +892,30 @@ async fn cleanup_protects_mem_wal_active_and_rotated_generations_without_wal_rea
     )
     .await
     .unwrap();
-    let batch = prepared_managed_batch(1, Some(1), "_blobs/dummy.blob");
-    appender.append(vec![batch]).await.unwrap();
-
-    let manifest_store = ShardManifestStore::new(
-        dataset.table_state.object_store.clone(),
-        &dataset.table_state.base,
-        &dir_id,
-        shard_id,
-        2,
-    );
-    let current = manifest_store.refresh_latest().await.unwrap().unwrap();
-    manifest_store
-        .commit_update(current.writer_epoch, |m| {
-            let mut next = m.clone();
-            next.version = m.version + 1;
-            next.current_generation = 2;
-            next.replay_after_wal_entry_position = 1;
-            next.wal_entry_position_last_seen = 1;
-            next
-        })
+    appender
+        .append(vec![prepared_managed_batch(
+            1,
+            Some(1),
+            "_blobs/dummy.blob",
+        )])
         .await
         .unwrap();
+    write_shard_manifest(&dataset, &dir_id, shard_id, |m| {
+        m.current_generation = 2;
+        m.replay_after_wal_entry_position = 1;
+        m.wal_entry_position_last_seen = 1;
+    })
+    .await;
 
-    // All blobs are freshly written (0 seconds old, well within UNVERIFIED_THRESHOLD_DAYS).
     let closed_orphan = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, b"old").await;
     let active_in_flight = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 2, b"live").await;
     let rotated_next = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 3, b"next").await;
     let flat_orphan = write_blob_object(&dataset, "flat-orphan.blob", b"flat").await;
 
-    // Verify cleanup performs zero WAL GETs, zero SSTable reads, and exactly 1 shard manifest GET.
+    // Verify cleanup performs zero WAL GETs and exactly 1 shard manifest GET.
     let wal_gets = Arc::new(AtomicUsize::new(0));
     let manifest_gets = Arc::new(AtomicUsize::new(0));
-    let wal_gets_cb = wal_gets.clone();
-    let manifest_gets_cb = manifest_gets.clone();
+    let (wal_gets_cb, manifest_gets_cb) = (wal_gets.clone(), manifest_gets.clone());
     fixture.mock_store.policy.lock().unwrap().set_before_policy(
         "count_mem_wal_reads",
         Arc::new(move |op, path| {
@@ -909,36 +930,40 @@ async fn cleanup_protects_mem_wal_active_and_rotated_generations_without_wal_rea
         }),
     );
 
-    let policy = CleanupPolicyBuilder::default()
-        .before_timestamp(utc_now())
-        .delete_unverified(delete_unverified)
-        .build();
-    let stats = cleanup_old_versions(&dataset, policy).await.unwrap();
+    let stats = cleanup_old_versions(
+        &dataset,
+        CleanupPolicyBuilder::default()
+            .before_timestamp(utc_now())
+            .delete_unverified(delete_unverified)
+            .build(),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(wal_gets.load(Ordering::Relaxed), 0);
     assert_eq!(manifest_gets.load(Ordering::Relaxed), 1);
 
     let store = &dataset.table_state.object_store;
-    // Closed generation (< current_generation=2) is reclaimed immediately even when
-    // delete_unverified=false and age is 0 seconds.
-    assert!(!store.exists(&closed_orphan).await.unwrap());
-    // Active (gen_2) and rotated (gen_3) generations are protected even when delete_unverified=true.
+    // Active (gen_2) and rotated (gen_3) generations stay protected even when delete_unverified=true.
     assert!(store.exists(&active_in_flight).await.unwrap());
     assert!(store.exists(&rotated_next).await.unwrap());
-    // Non-MemWAL flat `_blobs/` files follow normal `delete_unverified` semantics.
+    // Closed gen_1 and non-MemWAL flat `_blobs/` follow normal `delete_unverified` semantics.
+    assert_eq!(
+        store.exists(&closed_orphan).await.unwrap(),
+        !delete_unverified
+    );
     assert_eq!(
         store.exists(&flat_orphan).await.unwrap(),
         !delete_unverified
     );
     assert_eq!(
         stats.data_files_removed,
-        if delete_unverified { 2 } else { 1 }
+        if delete_unverified { 2 } else { 0 }
     );
 }
 
 #[tokio::test]
 async fn cleanup_protects_mem_wal_sstable_generations_and_ignores_partial_flushes() {
-    use crate::dataset::mem_wal::ShardManifestStore;
     use crate::dataset::mem_wal::util::shard_base_path;
     use lance_index::mem_wal::SsTable;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -956,9 +981,8 @@ async fn cleanup_protects_mem_wal_sstable_generations_and_ignores_partial_flushe
     // `gen_2` present as a committed on-disk SSTable (`_versions/1.manifest`),
     // and `gen_1` having only a crashed partial-flush marker (no `_versions/`).
     let shard_dir = shard_base_path(&dataset.table_state.base, &dir_id, &shard_id);
-    dataset
-        .table_state
-        .object_store
+    let store = dataset.table_state.object_store.clone();
+    store
         .put(
             &shard_dir
                 .clone()
@@ -969,35 +993,19 @@ async fn cleanup_protects_mem_wal_sstable_generations_and_ignores_partial_flushe
         )
         .await
         .unwrap();
-    dataset
-        .table_state
-        .object_store
+    store
         .put(
             &shard_dir.join("deadbeef_gen_1").join("partial.tmp"),
             b"partial",
         )
         .await
         .unwrap();
-
-    let manifest_store = ShardManifestStore::new(
-        dataset.table_state.object_store.clone(),
-        &dataset.table_state.base,
-        &dir_id,
-        shard_id,
-        2,
-    );
-    let (epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
-    manifest_store
-        .commit_update(epoch, |m| {
-            let mut next = m.clone();
-            next.version = m.version + 1;
-            next.current_generation = 4;
-            next.sstables
-                .push(SsTable::unmeasured(3, "33333333_gen_3".to_string()));
-            next
-        })
-        .await
-        .unwrap();
+    write_shard_manifest(&dataset, &dir_id, shard_id, |m| {
+        m.current_generation = 4;
+        m.sstables
+            .push(SsTable::unmeasured(3, "33333333_gen_3".to_string()));
+    })
+    .await;
 
     let gen1_orphan = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, b"aaaaa").await;
     let gen1_compacted = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, b"bbbbb").await;
@@ -1034,6 +1042,7 @@ async fn cleanup_protects_mem_wal_sstable_generations_and_ignores_partial_flushe
         &dataset,
         CleanupPolicyBuilder::default()
             .before_timestamp(utc_now())
+            .delete_unverified(true)
             .build(),
     )
     .await
@@ -1041,16 +1050,15 @@ async fn cleanup_protects_mem_wal_sstable_generations_and_ignores_partial_flushe
     assert_eq!(sstable_gets.load(Ordering::Relaxed), 0);
     assert_eq!(stats.data_files_removed, 1);
 
-    let store = dataset.table_state.object_store.clone();
-    // orphan is deleted immediately, while compacted blob is retained by base manifest.
+    // Closed gen_1 orphan is deleted while compacted blob is retained by base manifest;
+    // gen_2 (committed on-disk SSTable), gen_3 (manifest SSTable), and gen_4 (active) stay kept.
     assert!(!store.exists(&gen1_orphan).await.unwrap());
     assert!(store.exists(&gen1_compacted).await.unwrap());
-    // `gen_2` (committed on-disk SSTable), `gen_3` (manifest SSTable), `gen_4` (active) are kept.
     assert!(store.exists(&gen2_ondisk).await.unwrap());
     assert!(store.exists(&gen3_manifest).await.unwrap());
     assert!(store.exists(&gen4_active).await.unwrap());
 
-    // Delete the row referencing `gen1_compacted` and expire its version; now it is reclaimed too.
+    // Delete the row referencing `gen1_compacted` and expire its version; normal GC reclaims it.
     dataset.delete("id = 1").await.unwrap();
     dataset.update_config([("after", "delete")]).await.unwrap();
     let stats = cleanup_old_versions(
@@ -1071,7 +1079,6 @@ async fn cleanup_protects_mem_wal_sstable_generations_and_ignores_partial_flushe
 
 #[tokio::test]
 async fn cleanup_protects_sealed_shard_current_generation_across_reversible_seal() {
-    use crate::dataset::mem_wal::ShardManifestStore;
     use lance_index::mem_wal::ShardStatus;
 
     let real_now = std::time::SystemTime::now()
@@ -1082,34 +1089,19 @@ async fn cleanup_protects_sealed_shard_current_generation_across_reversible_seal
     let fixture = MockDatasetFixture::try_new().unwrap();
     let (dataset, dir_id) = create_mem_wal_blob_dataset(&fixture).await;
     let shard_id = Uuid::new_v4();
-
-    let manifest_store = ShardManifestStore::new(
-        dataset.table_state.object_store.clone(),
-        &dataset.table_state.base,
-        &dir_id,
-        shard_id,
-        2,
-    );
-    let (epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
-    manifest_store
-        .commit_update(epoch, |m| {
-            let mut next = m.clone();
-            next.version = m.version + 1;
-            next.current_generation = 2;
-            next.status = ShardStatus::Sealed;
-            next.replay_after_wal_entry_position = 1;
-            next.wal_entry_position_last_seen = 1;
-            next
-        })
-        .await
-        .unwrap();
+    write_shard_manifest(&dataset, &dir_id, shard_id, |m| {
+        m.current_generation = 2;
+        m.status = ShardStatus::Sealed;
+        m.replay_after_wal_entry_position = 1;
+        m.wal_entry_position_last_seen = 1;
+    })
+    .await;
 
     let closed_gen1 = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, b"old").await;
     let current_gen2 = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 2, b"new").await;
 
-    // Closed `gen_1` (< current_generation=2) is reclaimed immediately, while
-    // `gen_2` (>= current_generation) stays protected even when Sealed because
-    // a `drop_mem_wal` rollback can reactivate the shard at `current_generation`.
+    // Closed `gen_1` falls through to normal GC, while `gen_2` (`>= current_generation`)
+    // stays protected even when Sealed because `drop_mem_wal` rollback can reactivate it.
     let stats = cleanup_old_versions(
         &dataset,
         CleanupPolicyBuilder::default()
@@ -1128,7 +1120,6 @@ async fn cleanup_protects_sealed_shard_current_generation_across_reversible_seal
 #[tokio::test]
 async fn cleanup_protects_late_discovered_mem_wal_dir_even_when_aged() {
     use crate::dataset::mem_wal::DatasetMemWalExt;
-    use crate::dataset::mem_wal::ShardManifestStore;
 
     let real_now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1161,23 +1152,10 @@ async fn cleanup_protects_late_discovered_mem_wal_dir_even_when_aged() {
     newer.initialize_mem_wal().execute().await.unwrap();
     let dir_id = newer.mem_wal_index_details().await.unwrap().unwrap().dir_id;
     let shard_id = Uuid::new_v4();
-    let manifest_store = ShardManifestStore::new(
-        newer.table_state.object_store.clone(),
-        &newer.table_state.base,
-        &dir_id,
-        shard_id,
-        2,
-    );
-    let (epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
-    manifest_store
-        .commit_update(epoch, |m| {
-            let mut next = m.clone();
-            next.version = m.version + 1;
-            next.current_generation = 2;
-            next
-        })
-        .await
-        .unwrap();
+    write_shard_manifest(&newer, &dir_id, shard_id, |m| {
+        m.current_generation = 2;
+    })
+    .await;
 
     let aged_gen1 = write_mem_wal_blob_object(&newer, &dir_id, shard_id, 1, b"alive").await;
     MockClock::set_system_time(real_now + TimeDelta::days(10).to_std().unwrap());
@@ -1206,7 +1184,6 @@ async fn cleanup_protects_late_discovered_mem_wal_dir_even_when_aged() {
 
 #[tokio::test]
 async fn cleanup_fails_closed_for_managed_blobs_on_mem_wal_read_error() {
-    use crate::dataset::mem_wal::ShardManifestStore;
     use lance_index::mem_wal::ShardStatus;
 
     let real_now = std::time::SystemTime::now()
@@ -1217,25 +1194,11 @@ async fn cleanup_fails_closed_for_managed_blobs_on_mem_wal_read_error() {
     let fixture = MockDatasetFixture::try_new().unwrap();
     let (dataset, dir_id) = create_mem_wal_blob_dataset(&fixture).await;
     let shard_id = Uuid::new_v4();
-
-    let manifest_store = ShardManifestStore::new(
-        dataset.table_state.object_store.clone(),
-        &dataset.table_state.base,
-        &dir_id,
-        shard_id,
-        2,
-    );
-    let (epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
-    manifest_store
-        .commit_update(epoch, |m| {
-            let mut next = m.clone();
-            next.version = m.version + 1;
-            next.current_generation = 2;
-            next.status = ShardStatus::Sealed;
-            next
-        })
-        .await
-        .unwrap();
+    write_shard_manifest(&dataset, &dir_id, shard_id, |m| {
+        m.current_generation = 2;
+        m.status = ShardStatus::Sealed;
+    })
+    .await;
 
     let mem_wal_blob = write_mem_wal_blob_object(&dataset, &dir_id, shard_id, 1, b"alive").await;
     let flat_blob = write_blob_object(&dataset, "protected-flat.blob", b"alive").await;
@@ -1275,28 +1238,8 @@ async fn cleanup_fails_closed_for_managed_blobs_on_mem_wal_read_error() {
     .await
     .unwrap();
     assert_eq!(stats.data_files_removed, 0);
-    assert!(
-        dataset
-            .table_state
-            .object_store
-            .exists(&mem_wal_blob)
-            .await
-            .unwrap()
-    );
-    assert!(
-        dataset
-            .table_state
-            .object_store
-            .exists(&flat_blob)
-            .await
-            .unwrap()
-    );
-    assert!(
-        dataset
-            .table_state
-            .object_store
-            .exists(&sidecar_blob)
-            .await
-            .unwrap()
-    );
+    let store = &dataset.table_state.object_store;
+    assert!(store.exists(&mem_wal_blob).await.unwrap());
+    assert!(store.exists(&flat_blob).await.unwrap());
+    assert!(store.exists(&sidecar_blob).await.unwrap());
 }

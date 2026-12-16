@@ -12,32 +12,21 @@
 //! {base}/_blobs/{blob_uuid}.mw_{dir_id}.{shard_id}.{generation}.blob  (named dir_id)
 //! ```
 //!
-//! Each generation tag is written exclusively by generation-tagged
-//! `ShardWriter` entries for that generation (never by untagged
-//! `WalAppender::append` calls) and never targeted again once that generation
-//! has flushed (`current_generation > generation`) and compacted out of
-//! `manifest.sstables` and on-disk SSTable directories.
+//! Each shard's minimum protected generation (`min_protected_generation`) is
+//! computed in Phase 1 (before scanning base-table manifests) from a single
+//! bulk listing of `{base}/{mem_wal_dir}/` plus one `ShardManifest` GET per
+//! shard — requiring zero WAL entry reads and zero SSTable opens:
 //!
-//! Each shard's generation floor (`min_protected_generation`) is derived from a
-//! single bulk listing of `{base}/{mem_wal_dir}/` plus one manifest read per
-//! shard — requiring zero WAL entry reads and zero SSTable opens or descriptor
-//! scans:
-//!
-//! - Any generation `>= min_protected_generation` is still potentially live in
-//!   MemWAL (an uncompacted or on-disk SSTable, an unflushed WAL entry, an
-//!   in-flight writer, or a sealed shard that could be reactivated by a
-//!   `drop_mem_wal` rollback) and is unconditionally protected from garbage
-//!   collection (even when `delete_unverified = true`).
-//! - Any generation `< min_protected_generation` (for a MemWAL directory
-//!   inspected in Phase 1 before `process_manifests`) has permanently finished
-//!   its MemWAL lifecycle: its live rows were compacted into base-table
-//!   manifests observed in Phase 2, and no MemWAL writer, replay, or unseal can
-//!   target it again. Blobs in closed generations that are not referenced by
-//!   any retained base manifest are proven safe to delete immediately without
-//!   relying on `UNVERIFIED_THRESHOLD_DAYS`.
+//! - Generations `>= min_protected_generation` are unconditionally skipped
+//!   during `_blobs/` GC (even when `delete_unverified = true`).
+//! - Generations `< min_protected_generation` fall through to normal base-table
+//!   `_blobs/` garbage collection (compacted blobs stay protected by retained
+//!   base manifests and are reclaimed when those versions expire; unreferenced
+//!   orphans follow normal `delete_unverified` / `UNVERIFIED_THRESHOLD_DAYS`
+//!   rules).
 //! - Any MemWAL directory discovered only during Phase 2 (`process_manifests`,
 //!   e.g. from a dataset handle opened before MemWAL initialization) has all of
-//!   its generation-scoped blobs protected for this run.
+//!   its generation-tagged blobs skipped for this run.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -62,49 +51,21 @@ use crate::dataset::mem_wal::util::{
 use crate::index::DatasetIndexExt;
 use crate::index::mem_wal::load_mem_wal_index_details;
 
-/// Generation-level protection computed for one MemWAL shard before Phase 2
-/// base-table manifest scanning.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct MemWalShardProtection {
-    /// Every generation `>= min_protected_generation` is protected from GC.
-    /// Always `<= manifest.current_generation` (never `u64::MAX`), because
-    /// sealing a shard is reversible on `drop_mem_wal` rollback and a
-    /// reactivated shard resumes writing at `current_generation`.
-    pub(super) min_protected_generation: u64,
-}
-
-/// Classification of a `_blobs/` object relative to discovered MemWAL state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MemWalBlobStatus {
-    /// Not a MemWAL generation-scoped blob path, or from a shard/dir without a
-    /// protection record (fall through to normal base-table verdict).
-    Unclassified,
-    /// Protected by live MemWAL state (`generation >= min_protected_generation`
-    /// or a MemWAL directory discovered only during Phase 2).
-    Protected,
-    /// Belongs to a closed generation observed before base-table manifest
-    /// scanning; if no retained base manifest references it, it is verified
-    /// safe to delete immediately without waiting for `UNVERIFIED_THRESHOLD_DAYS`.
-    ClosedGeneration,
-}
-
 impl CleanupInspection {
-    pub(super) fn mem_wal_blob_status(&self, relative_path: &Path) -> MemWalBlobStatus {
+    /// Returns `true` when `relative_path` is a MemWAL generation-tagged blob
+    /// owned by a live generation (`>= min_protected_generation`) or a MemWAL
+    /// directory discovered only during Phase 2 base-manifest scanning.
+    pub(super) fn is_mem_wal_blob_protected(&self, relative_path: &Path) -> bool {
         let Some((dir_id, shard_id, generation)) = parse_mem_wal_managed_blob_path(relative_path)
         else {
-            return MemWalBlobStatus::Unclassified;
+            return false;
         };
         if self.late_discovered_mem_wal_dir_ids.contains(&dir_id) {
-            return MemWalBlobStatus::Protected;
+            return true;
         }
-        let Some(protection) = self.mem_wal_protections.get(&(dir_id, shard_id)) else {
-            return MemWalBlobStatus::Unclassified;
-        };
-        if generation >= protection.min_protected_generation {
-            MemWalBlobStatus::Protected
-        } else {
-            MemWalBlobStatus::ClosedGeneration
-        }
+        self.mem_wal_protections
+            .get(&(dir_id, shard_id))
+            .is_some_and(|&min_gen| generation >= min_gen)
     }
 }
 
@@ -241,9 +202,7 @@ impl<'a> CleanupTask<'a> {
     /// Skip MemWAL I/O on tables that have no blob columns and no existing
     /// files in `_blobs/`.
     async fn should_inspect_mem_wal(&self, inspection: &mut CleanupInspection) -> bool {
-        if inspection.any_retained_schema_has_blob
-            || self.dataset.schema().fields.iter().any(field_contains_blob)
-        {
+        if self.dataset.schema().fields.iter().any(field_contains_blob) {
             return true;
         }
         let blobs_dir = self.dataset.table_state.base.clone().join("_blobs");
@@ -363,12 +322,11 @@ impl<'a> CleanupTask<'a> {
         let Some(max_version) = listing.max_manifest_version else {
             // A shard directory exists with no manifest yet; conservatively
             // protect all 1-based generations until a manifest lands.
-            inspection.lock().unwrap().mem_wal_protections.insert(
-                (dir_id.to_string(), shard_id),
-                MemWalShardProtection {
-                    min_protected_generation: 1,
-                },
-            );
+            inspection
+                .lock()
+                .unwrap()
+                .mem_wal_protections
+                .insert((dir_id.to_string(), shard_id), 1);
             return Ok(());
         };
 
@@ -384,12 +342,11 @@ impl<'a> CleanupTask<'a> {
                     match manifest_store.refresh_latest().await? {
                         Some(manifest) => manifest,
                         None => {
-                            inspection.lock().unwrap().mem_wal_protections.insert(
-                                (dir_id.to_string(), shard_id),
-                                MemWalShardProtection {
-                                    min_protected_generation: 1,
-                                },
-                            );
+                            inspection
+                                .lock()
+                                .unwrap()
+                                .mem_wal_protections
+                                .insert((dir_id.to_string(), shard_id), 1);
                             return Ok(());
                         }
                     }
@@ -411,12 +368,11 @@ impl<'a> CleanupTask<'a> {
             None => manifest.current_generation,
         };
 
-        inspection.lock().unwrap().mem_wal_protections.insert(
-            (dir_id.to_string(), shard_id),
-            MemWalShardProtection {
-                min_protected_generation,
-            },
-        );
+        inspection
+            .lock()
+            .unwrap()
+            .mem_wal_protections
+            .insert((dir_id.to_string(), shard_id), min_protected_generation);
         Ok(())
     }
 }

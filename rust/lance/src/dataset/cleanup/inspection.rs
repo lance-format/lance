@@ -465,11 +465,6 @@ impl<'a> CleanupTask<'a> {
         }
 
         if in_working_set {
-            inspection.any_retained_schema_has_blob |= manifest
-                .schema
-                .fields
-                .iter()
-                .any(crate::dataset::blob::field_contains_blob);
             for index in indexes {
                 if index.name == lance_index::mem_wal::MEM_WAL_INDEX_NAME {
                     match crate::index::mem_wal::load_mem_wal_index_details(index.clone()) {

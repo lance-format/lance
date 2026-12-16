@@ -57,7 +57,6 @@ pub(crate) use deletion::calculate_duration;
 use deletion::{create_delete_limiter, validate_delete_concurrency, validate_delete_rate_limit};
 use expiry::VersionExpiry;
 use managed_blobs::ManagedScanKey;
-use mem_wal::MemWalShardProtection;
 use policy::build_cleanup_operation;
 use retention::validate_retention_policy;
 pub use retention::{CleanupRule, RetentionPolicy, parse_cleanup_policy};
@@ -419,21 +418,18 @@ struct CleanupInspection {
     skip_frag_reuse_gc: bool,
     /// MemWAL `dir_id`s referenced by retained manifests.
     retained_mem_wal_dir_ids: HashSet<String>,
-    /// True if any retained manifest schema contains a blob column.
-    any_retained_schema_has_blob: bool,
     /// Set when MemWAL metadata cannot be inspected: managed blob and sidecar
     /// garbage collection is skipped for the run rather than risking live
     /// MemWAL blob references.
     skip_managed_blob_gc: bool,
     /// MemWAL `dir_id`s discovered only while scanning base manifests (not on
     /// the initiating snapshot before Phase 1). Every generation-scoped blob
-    /// under these directories is kept for this run so concurrent compaction
-    /// into a newer base manifest cannot lose aged blobs.
+    /// under these directories is kept for this run.
     late_discovered_mem_wal_dir_ids: HashSet<String>,
-    /// Per-shard generation protection floors discovered from live MemWAL
+    /// Per-shard minimum protected generation discovered from live MemWAL
     /// directories before Phase 2 base-manifest scanning, keyed by
-    /// `(dir_id, shard_id)`.
-    mem_wal_protections: HashMap<(String, uuid::Uuid), MemWalShardProtection>,
+    /// `(dir_id, shard_id)`. Generations `>= floor` are skipped during GC.
+    mem_wal_protections: HashMap<(String, uuid::Uuid), u64>,
     /// The earliest timestamp of all retained manifests.
     earliest_retained_manifest_time: Option<DateTime<Utc>>,
     /// The latest timestamp of all manifests that will be removed.
