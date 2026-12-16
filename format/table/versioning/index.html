@@ -715,7 +715,7 @@ they should return an "unsupported" error on any read or write operation.</p>
 <td><code>FLAG_LOCAL_FRAGMENT_ALIASES</code></td>
 <td>Yes</td>
 <td>Yes</td>
-<td>An index segment may set <code>IndexMetadata.local_fragment_aliases</code> to translate fragment IDs stored in its files. <code>fragment_bitmap</code> stores the committed fragment IDs. Both bits are set while any retained segment has a nonempty map, including when <code>fragment_bitmap</code> is empty, and both are cleared when none do. Unsupported until readers and index maintenance implement aliases. See <a href="../../index/#local-fragment-aliases">Local fragment aliases</a>.</td>
+<td>An index segment may set <code>IndexMetadata.local_fragment_aliases</code> to translate fragment IDs stored in its files. <code>fragment_bitmap</code> stores the committed fragment IDs. Both bits are set while any retained segment has a nonempty map, including when <code>fragment_bitmap</code> is empty, and both are cleared when none do. See <a href="../../index/#local-fragment-aliases">Local fragment aliases</a>.</td>
 </tr>
 <tr>
 <td><code>2^21</code></td>
@@ -755,7 +755,7 @@ they should return an "unsupported" error on any read or write operation.</p>
 </tbody>
 </table>
 </div>
-<p>Bits 12, 20, 22, 24, and 25 are reserved and remain unsupported. Bits 13, 16, 17, and 23 are supported. Bits at positions 26 and above are unknown. Unknown or unsupported flags cause implementations to reject the corresponding read or write operation with an "unsupported" error. The paired mixed-version, Managed Blob, zone write-seed, local fragment alias, Decimal32/Decimal64, and index segment feature flag reader and writer bits must each either both be set or both be clear. A half-set manifest is invalid. <code>FLAG_DELETION_FILE_PATHS</code> requires the writer bit whenever the reader bit is set.</p>
+<p>Bits 12, 22, 24, and 25 are reserved and remain unsupported. Bits 13, 16, 17, 20, and 23 are supported. Bits at positions 26 and above are unknown. Unknown or unsupported flags cause implementations to reject the corresponding read or write operation with an "unsupported" error. The paired mixed-version, Managed Blob, zone write-seed, local fragment alias, Decimal32/Decimal64, and index segment feature flag reader and writer bits must each either both be set or both be clear. A half-set manifest is invalid. <code>FLAG_DELETION_FILE_PATHS</code> requires the writer bit whenever the reader bit is set.</p>
 <p>Once <code>FLAG_MANAGED_BLOBS</code> is activated, removing Blob fields or restoring an older snapshot does not clear it. Before activation, all maintenance clients must support Managed Blobs: the flag cannot revoke old handles or prevent older clients from running cleanup through an unflagged historical snapshot. Writer defaults and configuration controls are described in <a href="../../../guide/blob/#managed-objects-and-client-compatibility">client compatibility</a>.</p>
       </article>
 
