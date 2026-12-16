@@ -499,6 +499,37 @@ struct ListStructureDecoder {
 }
 
 impl StructuralPageDecoder for ListStructureDecoder {
+    fn decoded_projection_size(&self, num_rows: u64) -> Result<Option<RepeatedSizeEstimate>> {
+        if num_rows == 0 {
+            return Ok(Some(RepeatedSizeEstimate::default()));
+        }
+        let end = self
+            .position
+            .checked_add(
+                usize::try_from(num_rows)
+                    .map_err(|_| corrupt("Planned row count exceeds addressable memory"))?,
+            )
+            .ok_or_else(|| corrupt("Planned row count overflow"))?;
+        let rows = self
+            .rows
+            .get(self.position..end)
+            .ok_or_else(|| corrupt("Planning exceeds available list rows"))?;
+        let max_items = rows.iter().try_fold(0_u64, |items, row| {
+            items
+                .checked_add(
+                    row.visible
+                        .max(row.rep.len() as u64)
+                        .max(row.def.len() as u64)
+                        .max(1),
+                )
+                .ok_or_else(|| corrupt("Projected item count overflow"))
+        })?;
+        Ok(Some(
+            self.projection
+                .estimate(max_items, self.details.def_meaning.len())?,
+        ))
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         let end = self
             .position
@@ -670,9 +701,12 @@ mod tests {
             priority: 0,
             bits_per_offset: 32,
             cached_state: None,
-            enable_cache: false,
+            cache_policy: ZippedCachePolicy::None,
+            allow_simple_sharding: false,
             structural_projection: Some(projection.clone()),
             structural_cache: Some(WeakLanceCache::from(&structural_cache)),
+            value_tile_cache: None,
+            in_flight_tiles: Default::default(),
         };
         let expected = selected.clone().map(|row| row % 3 != 1).collect::<Vec<_>>();
         for is_cached in [false, true] {

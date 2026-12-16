@@ -48,6 +48,23 @@ def test_image_hf_dataset(tmp_path: Path):
     )
 
 
+def test_image_hf_dataset_with_null_image(tmp_path: Path):
+    pytest.importorskip("torch")
+    import lance.torch.data
+
+    ds = datasets.Dataset.from_dict(
+        {"i": [np.zeros(shape=(4, 4, 3), dtype=np.uint8), None]},
+        features=datasets.Features({"i": datasets.Image()}),
+    )
+    ds = lance.write_dataset(ds, tmp_path)
+
+    dataset = lance.torch.data.LanceDataset(ds, columns=["i"], batch_size=8)
+    batch = next(iter(dataset))
+    assert len(batch) == 2
+    assert isinstance(batch[0], pil.Image.Image)
+    assert batch[1] is None
+
+
 def test_iterable_dataset(tmp_path: Path):
     # IterableDataset yields dict of arrays
 
@@ -74,3 +91,35 @@ def test_iterable_dataset(tmp_path: Path):
 
     assert len(ds1) == len(ds2)
     assert ds1.schema == ds2.schema
+
+
+def test_write_hf_dataset_with_indices_mapping(tmp_path: Path):
+    # select, filter, shuffle and train_test_split keep the full backing table
+    # and record the chosen rows in an indices mapping.
+    hf_ds = datasets.Dataset.from_dict({"id": list(range(10))})
+    split = hf_ds.train_test_split(test_size=0.3, seed=0)["test"]
+    for i, view in enumerate(
+        [
+            hf_ds.select([7, 2, 5]),
+            hf_ds.filter(lambda row: row["id"] % 3 == 0),
+            hf_ds.shuffle(seed=42),
+            split,
+            hf_ds.select([]),
+        ]
+    ):
+        ds = lance.write_dataset(view, tmp_path / f"ds{i}.lance")
+        assert ds.to_table()["id"].to_pylist() == list(view["id"])
+
+
+def test_write_hf_dataset_with_explicit_schema(tmp_path: Path):
+    source = datasets.Dataset.from_dict({"id": [0, 1, 2, 3, 4]})
+    selected = source.select([4, 1, 4, 0])
+    schema = pa.schema([("id", pa.int32())])
+    expected = pa.table({"id": [4, 1, 4, 0]}, schema=schema)
+
+    ds = lance.write_dataset(selected, tmp_path, schema=schema, max_rows_per_file=2)
+    assert ds.to_table().equals(expected, check_metadata=True)
+
+    ds = lance.write_dataset(selected, tmp_path, schema=schema, mode="append")
+    expected_append = pa.concat_tables([expected, expected])
+    assert ds.to_table().equals(expected_append, check_metadata=True)

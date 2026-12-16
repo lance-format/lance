@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use arrow::datatypes::Float32Type;
 use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt32Array};
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::error::DataFusionError;
 use datafusion::physical_plan::ExecutionPlan;
@@ -20,6 +19,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::{Error, Result};
 use lance_datagen::{Dimension, array, gen_batch};
+use lance_derive::async_trait;
 use lance_index::IndexType;
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::prefilter::PreFilter;

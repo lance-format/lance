@@ -216,7 +216,7 @@ async fn test_shard_memory_reflects_drain_across_polls() {
         polls: AtomicUsize,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl BackpressureController for DrainWaiter {
         async fn maybe_apply_backpressure(&self, shard: ShardMemory) -> Result<()> {
             while shard.unflushed_bytes() > 0 {
@@ -307,7 +307,7 @@ struct SpyController {
     reject: bool,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl BackpressureController for SpyController {
     async fn maybe_apply_backpressure(&self, shard: ShardMemory) -> Result<()> {
         self.seen

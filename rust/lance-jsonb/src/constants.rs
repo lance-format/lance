@@ -34,6 +34,10 @@ pub const TT: char = '\x09'; // \t Horizontal Tab
 pub const MAX_DECIMAL128_PRECISION: usize = 38;
 pub const MAX_DECIMAL256_PRECISION: usize = 76;
 
+/// The JSON text nesting limit accepted by `serde_json`. The stored JSONB
+/// decoder also accepts values written before the text parser had this limit.
+pub(crate) const MAX_NESTING_DEPTH: usize = 127;
+
 pub const UINT64_MIN: i128 = 0i128;
 pub const UINT64_MAX: i128 = 18_446_744_073_709_551_615i128;
 pub const INT64_MIN: i128 = -9_223_372_036_854_775_808i128;

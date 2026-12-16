@@ -153,9 +153,9 @@ mod tests {
     use std::{ops::Range, sync::Mutex};
 
     use arrow_array::{BinaryArray, RecordBatch, StringArray};
-    use async_trait::async_trait;
     use lance_core::cache::{LanceCache, WeakLanceCache};
     use lance_core::datatypes::Schema;
+    use lance_derive::async_trait;
 
     use super::*;
 

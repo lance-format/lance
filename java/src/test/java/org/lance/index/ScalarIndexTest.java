@@ -53,6 +53,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -78,6 +79,7 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -1319,26 +1321,30 @@ public class ScalarIndexTest {
     }
   }
 
-  @Test
-  public void testBtreeMergeIndexMetadataSoftBreak(@TempDir Path tempDir) throws Exception {
-    String datasetPath = tempDir.resolve("btree_merge_metadata_soft_break").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        Exception ex =
-            Assertions.assertThrows(
-                Exception.class,
-                () ->
-                    dataset.mergeIndexMetadata(
-                        UUID.randomUUID().toString(), IndexType.BTREE, Optional.empty()));
-        assertTrue(
-            ex.getMessage() != null
-                && ex.getMessage().contains("no longer supports merge_index_metadata"),
-            "expected BTree merge_index_metadata soft-break error, got: " + ex.getMessage());
-      }
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @SuppressWarnings("deprecation")
+  public void testMergeIndexMetadataDeprecated(boolean withProgress, @TempDir Path tempDir)
+      throws Exception {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset =
+            new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("ds").toString())
+                .createEmptyDataset()) {
+      String uuid = UUID.randomUUID().toString();
+      RecordingIndexBuildProgress progress = new RecordingIndexBuildProgress();
+      IllegalArgumentException error =
+          Assertions.assertThrows(
+              IllegalArgumentException.class,
+              () -> {
+                if (withProgress) {
+                  dataset.mergeIndexMetadata(uuid, IndexType.INVERTED, Optional.empty(), progress);
+                } else {
+                  dataset.mergeIndexMetadata(uuid, IndexType.INVERTED, Optional.empty());
+                }
+              });
+      assertTrue(error.getMessage().contains("withFragmentIds"));
+      assertTrue(error.getMessage().contains("commitExistingIndexSegments"));
+      assertTrue(progress.snapshot().isEmpty());
     }
   }
 
@@ -2017,173 +2023,33 @@ public class ScalarIndexTest {
     }
   }
 
-  @Test
-  public void testMergeInvertedIndexMetadataReportsProgress(@TempDir Path tempDir)
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testCreateAndCommitInvertedSegments(boolean merge, @TempDir Path tempDir)
       throws Exception {
-    String datasetPath = tempDir.resolve("inverted_merge_progress").toString();
+    String datasetPath = tempDir.resolve("inverted_segments").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       TestUtils.SimpleTestDataset testDataset =
           new TestUtils.SimpleTestDataset(allocator, datasetPath);
       testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        String indexUuid = createDistributedInvertedIndex(dataset);
-        RecordingIndexBuildProgress progress = new RecordingIndexBuildProgress();
-
-        dataset.mergeIndexMetadata(indexUuid, IndexType.INVERTED, Optional.empty(), progress);
-
-        List<String> events = progress.snapshot();
-        assertEventsInOrder(
-            events,
-            "start:read_partition_metadata:",
-            "complete:read_partition_metadata",
-            "start:remap_partition_files:",
-            "complete:remap_partition_files",
-            "start:write_merged_metadata:",
-            "complete:write_merged_metadata");
-        assertTrue(
-            events.contains("progress:read_partition_metadata:2"),
-            "Expected metadata progress to reach both fragments, got: " + events);
-        assertTrue(
-            events.stream().anyMatch(event -> event.startsWith("progress:remap_partition_files:")),
-            "Expected remap progress, got: " + events);
-        assertTrue(
-            events.contains("progress:write_merged_metadata:1"),
-            "Expected merged metadata write progress, got: " + events);
+      testDataset.write(1, 2).close();
+      try (Dataset dataset = testDataset.write(2, 2)) {
+        List<Index> segments = new ArrayList<>();
+        for (Fragment fragment : dataset.getFragments()) {
+          segments.add(dataset.createIndex(createInvertedSegmentOptions(fragment.getId())));
+        }
+        assertNotEquals(segments.get(0).uuid(), segments.get(1).uuid());
+        if (merge) {
+          Index merged = dataset.mergeExistingIndexSegments(segments);
+          assertEquals(
+              Arrays.asList(fragmentId(segments.get(0)), fragmentId(segments.get(1))),
+              merged.fragments().orElseThrow());
+          segments = Collections.singletonList(merged);
+        }
+        List<Index> committed = dataset.commitExistingIndexSegments("fts_idx", "name", segments);
+        assertEquals(merge ? 1 : 2, committed.size());
       }
     }
-  }
-
-  @Test
-  public void testMergeInvertedIndexMetadataPropagatesProgressFailure(@TempDir Path tempDir)
-      throws Exception {
-    String datasetPath = tempDir.resolve("inverted_merge_progress_failure").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        String indexUuid = createDistributedInvertedIndex(dataset);
-
-        RuntimeException failure =
-            Assertions.assertThrows(
-                RuntimeException.class,
-                () ->
-                    dataset.mergeIndexMetadata(
-                        indexUuid,
-                        IndexType.INVERTED,
-                        Optional.empty(),
-                        new FailingProgressIndexBuildProgress()));
-
-        assertFalse(
-            failure instanceof IllegalArgumentException,
-            "Progress callback failures should not be reported as invalid input: " + failure);
-        assertTrue(
-            causeChainContains(failure, "stageProgress")
-                && causeChainContains(failure, "read_partition_metadata")
-                && causeChainContains(failure, "java.lang.IllegalStateException")
-                && causeChainContains(failure, "progress callback failure"),
-            "Expected callback context and original Java exception details, got: " + failure);
-      }
-    }
-  }
-
-  @Test
-  public void testMergeInvertedIndexMetadataIgnoresCompleteFailure(@TempDir Path tempDir)
-      throws Exception {
-    String datasetPath = tempDir.resolve("inverted_merge_complete_failure").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        String indexUuid = createDistributedInvertedIndex(dataset);
-        FailingCompleteIndexBuildProgress progress = new FailingCompleteIndexBuildProgress();
-
-        dataset.mergeIndexMetadata(indexUuid, IndexType.INVERTED, Optional.empty(), progress);
-
-        assertTrue(
-            progress.recorder.snapshot().contains("complete:write_merged_metadata"),
-            "Expected merge to continue after stageComplete callback failures");
-      }
-    }
-  }
-
-  @Test
-  @Timeout(value = 60, unit = TimeUnit.SECONDS)
-  public void testMergeInvertedIndexMetadataAllowsReentrantDatasetAccess(@TempDir Path tempDir)
-      throws Exception {
-    String datasetPath = tempDir.resolve("inverted_merge_reentrant_dataset").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        String indexUuid = createDistributedInvertedIndex(dataset);
-        ReentrantDatasetIndexBuildProgress progress =
-            new ReentrantDatasetIndexBuildProgress(dataset);
-
-        dataset.mergeIndexMetadata(indexUuid, IndexType.INVERTED, Optional.empty(), progress);
-
-        assertTrue(
-            progress.reentries.get() > 0,
-            "Expected progress callbacks to re-enter Dataset JNI methods");
-        assertTrue(
-            progress.recorder.snapshot().contains("complete:write_merged_metadata"),
-            "Expected merge to finish after re-entrant Dataset access, got: "
-                + progress.recorder.snapshot());
-      }
-    }
-  }
-
-  @Test
-  @Timeout(value = 5, unit = TimeUnit.SECONDS)
-  public void testMergeInvertedIndexMetadataRejectsWriteReentryPromptly(@TempDir Path tempDir)
-      throws Exception {
-    String datasetPath = tempDir.resolve("inverted_merge_write_reentry").toString();
-    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
-      TestUtils.SimpleTestDataset testDataset =
-          new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      testDataset.createEmptyDataset().close();
-      testDataset.write(1, 10).close();
-      try (Dataset dataset = testDataset.write(2, 10)) {
-        String indexUuid = createDistributedInvertedIndex(dataset);
-        WriteReentrantIndexBuildProgress progress = new WriteReentrantIndexBuildProgress(dataset);
-
-        dataset.mergeIndexMetadata(indexUuid, IndexType.INVERTED, Optional.empty(), progress);
-
-        RuntimeException failure = progress.writeFailure.get();
-        assertNotNull(failure, "Expected write re-entry to be rejected");
-        assertTrue(
-            failure.getMessage().contains("busy in an index progress callback"),
-            "Unexpected write re-entry failure: " + failure.getMessage());
-        assertTrue(progress.reentries.get() > 0, "Expected callback to attempt a write lock");
-        assertTrue(
-            progress.recorder.snapshot().contains("complete:write_merged_metadata"),
-            "Expected merge to finish after rejected write re-entry, got: "
-                + progress.recorder.snapshot());
-      }
-    }
-  }
-
-  private static String createDistributedInvertedIndex(Dataset dataset) {
-    String indexUuid = UUID.randomUUID().toString();
-    for (Fragment fragment : dataset.getFragments()) {
-      dataset.createIndex(
-          IndexOptions.builder(
-                  Collections.singletonList("name"),
-                  IndexType.INVERTED,
-                  createInvertedIndexParams())
-              .replace(true)
-              .withIndexName("inverted_progress_idx")
-              .withIndexUUID(indexUuid)
-              .withFragmentIds(Collections.singletonList(fragment.getId()))
-              .build());
-    }
-    return indexUuid;
   }
 
   private static IndexOptions createInvertedSegmentOptions(int fragmentId) {

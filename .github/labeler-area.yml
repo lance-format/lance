@@ -1,6 +1,6 @@
-# Area labels (A-*) applied by actions/labeler@v5 based on changed paths.
-# See .github/workflows/labeler.yml. Title/body conventional-commit labels are
-# handled separately by srvaroa/labeler via .github/labeler.yml.
+# Area labels (A-*) applied by Lance Format Bot based on changed paths.
+# Title/body conventional-commit labels are configured separately in
+# .github/labeler.yml.
 #
 # A PR may carry multiple A-* labels (e.g. a Java + namespace change gets both).
 
@@ -51,7 +51,7 @@ A-format:
           - "protos/transaction/*.proto"
           - "docs/src/format/**"
 
-# Drives the format-spec vote gate (.github/workflows/format-vote-gate.yml):
+# Drives the format-spec vote gate (enforced by Lance Format Bot):
 # any change to persisted proto definitions or the spec docs requires a PMC
 # vote. Execution-only wire schemas such as filtered_read.proto are not format
 # changes. A PMC member waives a trivial edit with the `format-waived` label.

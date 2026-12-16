@@ -19,6 +19,7 @@ pub mod memory;
 pub mod traits;
 pub mod utils;
 
+pub use datatypes::FieldId;
 pub use error::{ArrowResult, Error, FenceReason, Result, box_error};
 
 /// Wildcard to indicate all non-system columns
@@ -58,13 +59,13 @@ pub static ROW_CREATED_AT_VERSION_FIELD: LazyLock<ArrowField> =
 /// Field ids are `i32` and every negative value is reserved for system use:
 /// `-1` is the unassigned sentinel, `-2` the tombstone for a field superseded by
 /// a later data file, and `-3..=-5` the three row lineage columns.
-pub const ROW_ID_FIELD_ID: i32 = -3;
+pub const ROW_ID_FIELD_ID: i32 = FieldId::ROW_ID.get();
 /// Field id of the hidden `_row_created_at_version` column a spilled created-at
 /// version sequence lives in.
-pub const ROW_CREATED_AT_VERSION_FIELD_ID: i32 = -4;
+pub const ROW_CREATED_AT_VERSION_FIELD_ID: i32 = FieldId::ROW_CREATED_AT_VERSION.get();
 /// Field id of the hidden `_row_last_updated_at_version` column a spilled
 /// last-updated-at version sequence lives in.
-pub const ROW_LAST_UPDATED_AT_VERSION_FIELD_ID: i32 = -5;
+pub const ROW_LAST_UPDATED_AT_VERSION_FIELD_ID: i32 = FieldId::ROW_LAST_UPDATED_AT_VERSION.get();
 
 /// The reserved field id of a row lineage column, by column name.
 ///

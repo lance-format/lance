@@ -80,6 +80,10 @@ impl FieldEncoder for ListStructuralEncoder {
             .maybe_encode(values, external_buffers, repdef, row_number, num_rows)
     }
 
+    fn prepare_for_flush(&mut self) {
+        self.child.prepare_for_flush();
+    }
+
     fn flush(&mut self, external_buffers: &mut OutOfLineBuffers) -> Result<Vec<EncodeTask>> {
         self.child.flush(external_buffers)
     }
@@ -256,17 +260,8 @@ impl StructuralFieldDecoder for StructuralListDecoder {
         &self.data_type
     }
 
-    fn plan_decoded_bytes(&self, rows_remaining: u64) -> Result<[u64; 8]> {
-        let mut estimates = [0; 8];
-        for (bytes, candidate) in estimates
-            .iter_mut()
-            .zip(crate::decoder::CANDIDATE_BATCH_SIZES)
-        {
-            *bytes = self
-                .decoded_repeated_bytes(u64::from(candidate).min(rows_remaining))?
-                .bytes;
-        }
-        Ok(estimates)
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        Ok(self.decoded_repeated_bytes(num_rows)?.bytes)
     }
 
     fn decoded_repeated_bytes(

@@ -6,9 +6,11 @@
 #[cfg(test)]
 use std::cell::Cell;
 
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::Result;
 
 use crate::scalar::inverted::scorer::Scorer;
+use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
 
 use super::Wand;
 use super::doc_source::WandDocuments;
@@ -30,7 +32,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             .collect()
     }
 
-    pub(super) fn check_positions(&self, slop: i32) -> Result<bool> {
+    pub(super) fn check_positions(&self, slop: u32) -> Result<bool> {
         #[cfg(test)]
         {
             self.phrase_position_checks
@@ -40,8 +42,15 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return self.check_exact_positions();
         }
 
-        let mut position_iters = self
-            .current_doc_postings()
+        let slop = i64::from(slop);
+        let postings = self.current_doc_postings();
+        let scratch = self.memory.map(FtsSearchMemory::reservation);
+        reserve_bytes(
+            scratch.as_ref(),
+            postings.capacity() * size_of::<&PostingIterator>()
+                + postings.len() * size_of::<PositionCursor<'_>>(),
+        )?;
+        let mut position_iters = postings
             .into_iter()
             .map(PostingIterator::position_cursor)
             .collect::<Result<Vec<_>>>()?;
@@ -57,13 +66,15 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     return Ok(false);
                 };
 
-                let move_to = if last > next {
+                let last_i64 = i64::from(last);
+                let next_i64 = i64::from(next);
+                let move_to = if last_i64 > next_i64 {
                     last
                 } else {
-                    std::cmp::max(last + 1, next - slop)
+                    std::cmp::max(last_i64 + 1, next_i64 - slop) as i32
                 };
                 max_relative_pos = max_relative_pos.max(Some(move_to));
-                if !(last <= next && next <= last + slop) {
+                if !(last_i64 <= next_i64 && next_i64 <= last_i64 + slop) {
                     all_same = false;
                     break;
                 }
@@ -88,8 +99,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             self.phrase_position_checks
                 .set(self.phrase_position_checks.get() + 1);
         }
+        let scratch = self.memory.map(FtsSearchMemory::reservation);
         exact_phrase_positions_match(
             self.lead.len(),
+            scratch.as_ref(),
             |index| {
                 self.lead[index]
                     .doc()
@@ -102,8 +115,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
     pub(super) fn check_exact_positions(&self) -> Result<bool> {
         let postings = self.current_doc_postings();
+        let scratch = self.memory.map(FtsSearchMemory::reservation);
+        reserve_bytes(
+            scratch.as_ref(),
+            postings.capacity() * size_of::<&PostingIterator>(),
+        )?;
         exact_phrase_positions_match(
             postings.len(),
+            scratch.as_ref(),
             |index| {
                 postings[index]
                     .doc()
@@ -122,6 +141,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 /// (typically `"the"` / `"of"`) are never unpacked.
 fn exact_phrase_positions_match<'a>(
     num_clauses: usize,
+    memory: Option<&MemoryReservation>,
     frequency: impl Fn(usize) -> u32,
     decode: impl FnMut(usize) -> Result<PositionCursor<'a>>,
 ) -> Result<bool> {
@@ -130,6 +150,10 @@ fn exact_phrase_positions_match<'a>(
         return Ok(false);
     }
     if num_clauses > MAX_INLINE_CLAUSES {
+        reserve_bytes(
+            memory,
+            num_clauses * (size_of::<usize>() + size_of::<Option<PositionCursor<'_>>>()),
+        )?;
         let mut order: Vec<usize> = (0..num_clauses).collect();
         order.sort_unstable_by_key(|&index| frequency(index));
         let mut cursors: Vec<Option<PositionCursor<'a>>> = (0..num_clauses).map(|_| None).collect();

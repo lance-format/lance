@@ -490,3 +490,53 @@ async fn stale_table_is_reloaded_without_deadlocking() -> DFResult<()> {
     lookup.join().unwrap();
     Ok(())
 }
+
+/// A name with no table in the default Lance schema resolves to no table
+/// rather than an error, so the query can still use table functions and gets
+/// DataFusion's own error for a missing table.
+#[tokio::test]
+async fn missing_table_in_default_schema_is_not_an_error() -> DFResult<()> {
+    use datafusion::catalog::SchemaProvider;
+    use lance_namespace_datafusion::LanceSchemaProvider;
+
+    let ns = setup_test_context().await?;
+    let root: Arc<dyn LanceNamespace> = Arc::new(
+        DirectoryNamespaceBuilder::new(ns.root_dir.path().to_string_lossy().to_string())
+            .manifest_enabled(true)
+            .dir_listing_enabled(true)
+            .build()
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?,
+    );
+
+    let schema = LanceSchemaProvider::try_new(NamespaceLevel::from_namespace(
+        Arc::clone(&root),
+        vec!["retail".to_string(), "sales".to_string()],
+    ))
+    .await?;
+    assert!(schema.table("no_such_table").await?.is_none());
+    assert!(schema.table("customers").await?.is_some());
+
+    let ctx = SessionBuilder::new()
+        .with_root(NamespaceLevel::from_root(root))
+        .with_default_catalog("retail", None)
+        .with_default_schema("sales", None)
+        .build()
+        .await?;
+    let batches = ctx
+        .sql("SELECT count(*) FROM generate_series(1, 3)")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(col::<Int64Array>(&batches[0], 0).value(0), 3);
+
+    let error = ctx
+        .sql("SELECT * FROM no_such_table")
+        .await
+        .expect_err("a missing table must fail to plan");
+    assert!(
+        error.to_string().contains("no_such_table") && error.to_string().contains("not found"),
+        "{error}"
+    );
+    Ok(())
+}

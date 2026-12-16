@@ -949,8 +949,10 @@ public class MergeInsertTest {
     }
   }
 
+  // One of three rows in each fragment matches, so Auto moves whole rows on the
+  // indexed partial-schema path, just as RewriteRows does.
   @ParameterizedTest
-  @CsvSource({"Auto, 2", "RewriteRows, 3"})
+  @CsvSource({"Auto, 3", "RewriteRows, 3"})
   public void testWriteModeOnIndexedPartialUpdate(
       MergeInsertParams.MergeWriteMode writeMode, int expectedFragments) throws Exception {
     try (Dataset wideDataset = createWideDataset()) {

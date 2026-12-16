@@ -73,8 +73,8 @@ use lance_core::datatypes::OnMissing;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_select::RowSetOps;
 
-use super::TakeExec;
 use super::filtered_read::FilteredReadExec;
+use super::{TakeExec, with_field_metadata};
 
 /// Decides whether a read may be narrowed. Returning `false` leaves the top-k
 /// over that read unchanged.
@@ -307,7 +307,8 @@ impl TopKLateMaterialization {
         for node in chain.iter().rev() {
             input = rebuild(node, input)?;
         }
-        let input = with_field_metadata(input, &sort.input().schema())?;
+        let input =
+            with_field_metadata(input, &sort.input().schema()).map_err(|e| e.to_string())?;
 
         let schema = input.schema();
         let mut top: Arc<dyn ExecutionPlan> = Arc::new(
@@ -519,7 +520,7 @@ fn rebuild(
     if let Some(filter) = node.downcast_ref::<FilterExec>() {
         // Predicates such as arrow_metadata read field metadata from their input.
         let original = filter.input().schema();
-        let input = with_field_metadata(input, &original)?;
+        let input = with_field_metadata(input, &original).map_err(|e| e.to_string())?;
         let narrowed = input.schema();
         for column in collect_columns(filter.predicate()) {
             let before = original.fields().get(column.index());
@@ -561,45 +562,6 @@ fn project<'a>(
     Ok(Arc::new(
         ProjectionExec::try_new(columns, input).map_err(|e| e.to_string())?,
     ))
-}
-
-/// Copy field metadata by name from `original`, leaving unmatched input fields
-/// unchanged.
-fn with_field_metadata(
-    input: Arc<dyn ExecutionPlan>,
-    original: &ArrowSchema,
-) -> Result<Arc<dyn ExecutionPlan>, String> {
-    let schema = input.schema();
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|field| match original.field_with_name(field.name()) {
-            Ok(original_field) => Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_metadata(original_field.metadata().clone()),
-            ),
-            Err(_) => field.clone(),
-        })
-        .collect::<Fields>();
-    if &fields == schema.fields() {
-        return Ok(input);
-    }
-    select_columns(input, &fields)
-}
-
-/// Select `fields` from `input` by name. Each column keeps its type from
-/// `input` and takes its field metadata from `fields`.
-fn select_columns(
-    input: Arc<dyn ExecutionPlan>,
-    fields: &Fields,
-) -> Result<Arc<dyn ExecutionPlan>, String> {
-    let sources = fields
-        .iter()
-        .map(|field| field.name().clone())
-        .collect::<Vec<_>>();
-    select_columns_from(input, fields, &sources)
 }
 
 fn select_columns_from(
@@ -778,6 +740,18 @@ mod tests {
         }
     }
 
+    /// Select fields by name and use the supplied field metadata.
+    fn select_columns(
+        input: Arc<dyn ExecutionPlan>,
+        fields: &Fields,
+    ) -> Result<Arc<dyn ExecutionPlan>, String> {
+        let sources = fields
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        select_columns_from(input, fields, &sources)
+    }
+
     /// `SELECT names FROM input`.
     fn select(input: Arc<dyn ExecutionPlan>, names: &[&str]) -> Arc<dyn ExecutionPlan> {
         let schema = input.schema();
@@ -846,6 +820,76 @@ mod tests {
         let expected = run(plan).await;
         assert_eq!(expected.num_rows(), 3);
         assert_eq!(run(rewritten).await, expected);
+    }
+
+    #[tokio::test]
+    async fn retains_caller_width_for_the_sort_key() {
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_file::version::LanceFileVersion;
+
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::dataset::scanner::DecodedColumnWidths;
+        use crate::session::Session;
+
+        const WIDTH: u64 = 128 * 1024;
+        let dir = TempStrDir::default();
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("value", Utf8, ["d", "c", "b", "a"])
+        )
+        .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let session = Arc::new(Session::default().with_read_memory_limit(16 * 1024 * 1024));
+        let dataset = Arc::new(
+            DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+                .with_session(session.clone())
+                .load()
+                .await
+                .unwrap(),
+        );
+        let mut widths = DecodedColumnWidths::default();
+        widths
+            .insert(dataset.schema().field("value").unwrap(), WIDTH as f64)
+            .unwrap();
+        let read = Arc::new(
+            FilteredReadExec::try_new(
+                dataset.clone(),
+                FilteredReadOptions::basic_full_read(&dataset),
+                None,
+            )
+            .unwrap()
+            .with_decoded_column_widths(widths),
+        );
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(
+            col("value", &read.schema()).unwrap(),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(SortExec::new(ordering, read).with_fetch(Some(1)));
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+
+        assert_eq!(reads(&rewritten), [["value", "_rowid"]]);
+        let result = run(rewritten).await;
+        assert_eq!(result.num_rows(), 1);
+        assert_eq!(
+            result["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .value(0),
+            3
+        );
+        assert_eq!(result["value"].as_string::<i32>().value(0), "a");
+        let budget = session.read_budget().unwrap().stats();
+        assert!(budget.peak_reserved_bytes >= WIDTH, "{budget:?}");
     }
 
     #[rstest]

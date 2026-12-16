@@ -122,6 +122,10 @@ pub struct OptimizeOptions {
     /// Consolidate these segments of one vector index instead of a bounded
     /// suffix; set with [`Self::consolidate_selected`]. Default: unset.
     pub segments_to_consolidate: Option<Vec<Uuid>>,
+    /// Rebuild index segments that are behind the current minor version,
+    /// within this physical-row budget per logical index; set with
+    /// [`Self::upgrade`]. Default: disabled.
+    pub max_rows_to_upgrade: Option<u64>,
 }
 
 impl Default for OptimizeOptions {
@@ -138,6 +142,7 @@ impl Default for OptimizeOptions {
             max_rows_per_segment: None,
             max_rows_to_consolidate: None,
             segments_to_consolidate: None,
+            max_rows_to_upgrade: None,
         }
     }
 }
@@ -202,6 +207,52 @@ impl OptimizeOptions {
         Self {
             index_names: Some(vec![index_name.into()]),
             segments_to_consolidate: Some(segments),
+            ..Default::default()
+        }
+    }
+
+    /// Bring index segments written in an older layout up to date.
+    ///
+    /// Each segment the index statistics report as behind is rebuilt from the
+    /// rows of the fragments it covers by the current writer, and replaced by
+    /// one segment. A vector segment keeps its model, as with
+    /// [`Self::consolidate_selected`]; a scalar or full-text segment is built
+    /// again with its own parameters. Segments are taken oldest first and
+    /// charged the physical rows of those fragments (a vector segment as
+    /// [`Self::max_rows_to_consolidate`] charges it). Segments that are
+    /// current and unindexed fragments are left alone.
+    ///
+    /// `max_rows` is a hard cap per index: a segment that does not fit what is
+    /// left waits, and one larger than `max_rows` waits until a pass is given
+    /// a budget it fits. A budget of zero is invalid.
+    ///
+    /// An upgrade keeps the segments of an index as they are: each rebuilt
+    /// segment is replaced by one segment over the same fragments. Only
+    /// segments whose rows a compaction put in the same fragment, or whose
+    /// recorded coverage overlaps, are rebuilt into one.
+    ///
+    /// Only a table that tracks minor versions has segments to upgrade (see
+    /// `Dataset::start_tracking_index_minor_versions`). An upgrade never
+    /// changes a segment's index version: a segment at an older one is left
+    /// alone, as is any segment sharing fragments with it.
+    ///
+    /// [`Self::max_rows_per_task`] splits a rebuild as it splits an ordinary
+    /// optimize: a fragment over the bound is a task of its own, and a type
+    /// that cannot merge task outputs is rebuilt in one task.
+    ///
+    /// A segment under a tagged fragment reuse history, awaiting a
+    /// compaction remap, or without recorded coverage is rebuilt over the
+    /// fragments its rows are in now (for the last, the fragments no other
+    /// segment covers), and a vector segment in that state is retrained.
+    ///
+    /// ```
+    /// use lance_index::optimize::OptimizeOptions;
+    /// let options = OptimizeOptions::upgrade(1_000_000);
+    /// assert_eq!(options.max_rows_to_upgrade, Some(1_000_000));
+    /// ```
+    pub fn upgrade(max_rows: u64) -> Self {
+        Self {
+            max_rows_to_upgrade: Some(max_rows),
             ..Default::default()
         }
     }

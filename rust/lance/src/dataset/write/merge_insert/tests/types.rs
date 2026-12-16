@@ -798,7 +798,11 @@ async fn test_merge_insert_preserves_range_in_promoted_blob_list(
         .unwrap();
     assert_eq!(stats.num_updated_rows, 1);
 
-    let dataset = Dataset::open(&uri).await.unwrap();
+    let dataset = crate::dataset::builder::DatasetBuilder::from_uri(&uri)
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap();
     let batch = dataset
         .scan()
         .blob_handling(BlobHandling::AllBinary)
@@ -1047,6 +1051,7 @@ async fn test_merge_insert_preserves_carried_external_blob() {
         .await
         .unwrap();
 
+    let dataset = Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await);
     let result = dataset
         .scan()
         .project(&["id", "tag"])
@@ -1320,6 +1325,8 @@ async fn test_merge_insert_with_params_stores_external_blob_outside_bases(
         return;
     }
     let (new_dataset, _) = result.unwrap();
+    let new_dataset =
+        Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&new_dataset).await);
 
     let ids = new_dataset
         .scan()

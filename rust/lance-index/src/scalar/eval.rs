@@ -394,7 +394,7 @@ impl EvaluatedIndexExpr {
         }
     }
 
-    fn is_exact(&self) -> bool {
+    pub(super) fn is_exact(&self) -> bool {
         matches!(self, Self::ExactOwned(..))
     }
 
@@ -735,6 +735,7 @@ async fn eval_search(
     let index = index_loader
         .load_index(&search.column, &search.index_name, metrics)
         .await?;
+    metrics.record_scalar_index_evaluation();
     let search_result = index
         .search_with_options(
             search.query.as_ref(),

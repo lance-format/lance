@@ -13,13 +13,13 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Float32Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::Field;
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::stream;
 use ivf::storage::IvfModel;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID_FIELD, Result};
+use lance_derive::async_trait;
 use lance_io::traits::Reader;
 use lance_linalg::distance::DistanceType;
 use quantizer::{QuantizationType, Quantizer};
@@ -535,6 +535,22 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         1
     }
 
+    /// Whether sequential partition search preloads its probe range ahead of
+    /// awaiting a pending prefilter (e.g. request-planned coalesced reads).
+    #[doc(hidden)]
+    fn preloads_partitions(&self) -> bool {
+        false
+    }
+
+    /// Count how many of `partition_ids` are provably absent from all cache tiers
+    /// right now using side-effect-free residency peeks (no hit/miss accounting, no
+    /// eviction recency updates), stopping early once `stop_at` cold partitions are
+    /// found. Partitions with uncertain residency are conservatively treated as warm.
+    #[doc(hidden)]
+    async fn count_cold_partitions(&self, _partition_ids: &[u32], _stop_at: usize) -> usize {
+        0
+    }
+
     /// Prepare a query and index pair for the partition-search stage.
     ///
     /// Decorators can transform the query once and return their wrapped index,
@@ -815,6 +831,12 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     /// Returns `None` if the layout cannot attribute all payload ranges to
     /// individual partitions. File-wide metadata is excluded.
     fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
+
+    /// The bytes loading IVF partition `partition` brings into memory (0 when
+    /// it is in RAM), or `None` when the index cannot tell.
+    async fn ivf_partition_load_bytes(&self, _partition: usize) -> Result<Option<u64>> {
         Ok(None)
     }
 

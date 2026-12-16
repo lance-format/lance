@@ -11,9 +11,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, GetResultPayload};
 use tempfile::TempPath;
 
-mod mount;
-
-use super::{MutationBackend, ObjectStore};
+use super::{MutationBackend, ObjectStore, local_mount};
 use crate::object_writer::close_file;
 use crate::utils::tracking_store::IOTracker;
 
@@ -77,8 +75,10 @@ impl ObjectStore {
         // NFS exclusive locks require a writable file, while renaming and
         // unlinking only require write access to its directory. All writers
         // on a mount must choose the same protocol before attempting a lock.
-        blocking(move || Ok(mount::supports_inode_lock(&mutation.original)?.then_some(mutation)))
-            .await
+        blocking(move || {
+            Ok(local_mount::supports_inode_lock(&mutation.original)?.then_some(mutation))
+        })
+        .await
     }
 }
 

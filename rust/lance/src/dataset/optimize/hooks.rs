@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use lance_derive::async_trait;
 use lance_table::format::IndexMetadata;
 use lance_table::system_index::is_system_index;
 use lance_table_runtime::Table;

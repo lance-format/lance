@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_generation_tag_exec() {
+    async fn test_minor_version_tag_exec() {
         let batch = create_test_batch();
         let schema = batch.schema();
 
@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_generation_tag_base_table() {
+    async fn test_minor_version_tag_base_table() {
         let batch = create_test_batch();
         let schema = batch.schema();
 

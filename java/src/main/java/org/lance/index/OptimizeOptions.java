@@ -33,6 +33,7 @@ public class OptimizeOptions {
   private final Optional<Long> maxRowsPerTask;
   private final Optional<Long> maxRowsPerSegment;
   private final Optional<Long> maxRowsToConsolidate;
+  private final Optional<Long> maxRowsToUpgrade;
 
   private OptimizeOptions(
       Optional<Integer> numIndicesToMerge,
@@ -41,7 +42,8 @@ public class OptimizeOptions {
       boolean retrain,
       Optional<Long> maxRowsPerTask,
       Optional<Long> maxRowsPerSegment,
-      Optional<Long> maxRowsToConsolidate) {
+      Optional<Long> maxRowsToConsolidate,
+      Optional<Long> maxRowsToUpgrade) {
     this.numIndicesToMerge = numIndicesToMerge;
     this.enablePartitionRebalancing = enablePartitionRebalancing;
     this.indexNames = indexNames;
@@ -49,6 +51,7 @@ public class OptimizeOptions {
     this.maxRowsPerTask = maxRowsPerTask;
     this.maxRowsPerSegment = maxRowsPerSegment;
     this.maxRowsToConsolidate = maxRowsToConsolidate;
+    this.maxRowsToUpgrade = maxRowsToUpgrade;
   }
 
   /** Number of indices to merge per index name. */
@@ -126,6 +129,15 @@ public class OptimizeOptions {
     return maxRowsToConsolidate;
   }
 
+  /**
+   * Physical row budget per index for rebuilding segments behind their type's current minor
+   * version, oldest first; a segment over the remaining budget waits. Only a dataset that tracks
+   * minor versions has segments behind. Empty disables upgrades.
+   */
+  public Optional<Long> getMaxRowsToUpgrade() {
+    return maxRowsToUpgrade;
+  }
+
   /** Create a new builder for {@link OptimizeOptions}. */
   public static Builder builder() {
     return new Builder();
@@ -140,6 +152,7 @@ public class OptimizeOptions {
     private Optional<Long> maxRowsPerTask = Optional.empty();
     private Optional<Long> maxRowsPerSegment = Optional.empty();
     private Optional<Long> maxRowsToConsolidate = Optional.empty();
+    private Optional<Long> maxRowsToUpgrade = Optional.empty();
 
     private Builder() {}
 
@@ -231,6 +244,16 @@ public class OptimizeOptions {
       return this;
     }
 
+    /**
+     * Enable {@linkplain OptimizeOptions#getMaxRowsToUpgrade() upgrades of behind segments}.
+     *
+     * @param maxRowsToUpgrade positive physical row budget per index
+     */
+    public Builder maxRowsToUpgrade(long maxRowsToUpgrade) {
+      this.maxRowsToUpgrade = Optional.of(maxRowsToUpgrade);
+      return this;
+    }
+
     public OptimizeOptions build() {
       return new OptimizeOptions(
           numIndicesToMerge,
@@ -239,7 +262,8 @@ public class OptimizeOptions {
           retrain,
           maxRowsPerTask,
           maxRowsPerSegment,
-          maxRowsToConsolidate);
+          maxRowsToConsolidate,
+          maxRowsToUpgrade);
     }
   }
 }

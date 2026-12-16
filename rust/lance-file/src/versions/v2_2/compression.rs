@@ -210,4 +210,37 @@ mod tests {
             "2.2 must not bitpack 128-bit blocks, got: {debug_str}"
         );
     }
+
+    #[test]
+    fn variable_packed_struct_does_not_enable_v2_3_adaptive_encoding_in_v2_2() {
+        use arrow_array::{ArrayRef, StringArray, UInt8Array};
+        use arrow_schema::Fields;
+        use lance_encoding::data::StructDataBlock;
+        use lance_encoding::encodings::logical::primitive::fullzip::PerValueDataBlock;
+
+        let fields: Fields = vec![
+            ArrowField::new("kind", DataType::UInt8, false),
+            ArrowField::new("uri", DataType::Utf8, false),
+        ]
+        .into();
+        let arrow_struct = ArrowField::new("blob", DataType::Struct(fields), false);
+        let field = Field::try_from(&arrow_struct).unwrap();
+        let block = DataBlock::Struct(StructDataBlock {
+            children: vec![
+                DataBlock::from_arrays(&[Arc::new(UInt8Array::from(vec![4_u8; 4])) as ArrayRef], 4),
+                DataBlock::from_arrays(
+                    &[Arc::new(StringArray::from(vec!["pack.blob"; 4])) as ArrayRef],
+                    4,
+                ),
+            ],
+            block_info: Default::default(),
+            validity: None,
+        });
+
+        let v22 = Strategy::new(CompressionParams::default());
+        let compressor = v22.create_per_value(&field, &block).unwrap();
+        assert!(!compressor.needs_row_validity());
+        let (compressed, _) = compressor.compress(block).unwrap();
+        assert!(matches!(compressed, PerValueDataBlock::Variable(_)));
+    }
 }

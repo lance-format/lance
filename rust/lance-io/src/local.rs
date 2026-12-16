@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{ErrorKind, Read, SeekFrom};
+use std::io::{ErrorKind, SeekFrom};
 use std::ops::Range;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use std::os::fd::AsRawFd;
@@ -19,12 +19,12 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use object_store::path::Path;
 use tokio::io::AsyncSeekExt;
 use tokio::sync::OnceCell;
@@ -354,6 +354,7 @@ impl LocalObjectReader {
             known_size.map(|size| size as u64),
             Default::default(),
             DEFAULT_LOCAL_IO_PARALLELISM,
+            None,
         )
         .await
     }
@@ -366,14 +367,34 @@ impl LocalObjectReader {
         known_size: Option<u64>,
         io_tracker: Arc<IOTracker>,
         io_parallelism: usize,
+        expected_etag: Option<&str>,
     ) -> Result<Box<dyn Reader>> {
         let path = path.clone();
         let local_path = to_local_path(&path);
+        let expected_etag = expected_etag.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             let file = File::open(&local_path).map_err(|e| match e.kind() {
                 ErrorKind::NotFound => Error::not_found(path.to_string()),
                 _ => e.into(),
             })?;
+            if let Some(expected_etag) = expected_etag {
+                let metadata = file.metadata()?;
+                let etag = crate::object_writer::get_etag(&metadata);
+                // Accept bare local tokens from older metadata as well as quoted ETags.
+                let bare_etag = etag
+                    .strip_prefix('"')
+                    .and_then(|tag| tag.strip_suffix('"'))
+                    .unwrap_or(&etag);
+                if Some(metadata.len()) != known_size
+                    || (etag != expected_etag && bare_etag != expected_etag)
+                {
+                    return Err(object_store::Error::Precondition {
+                        path: path.to_string(),
+                        source: "local object generation changed before read".into(),
+                    }
+                    .into());
+                }
+            }
             let size = OnceCell::new_with(known_size);
             Ok(Box::new(Self {
                 file: Arc::new(file),
@@ -525,14 +546,22 @@ impl Reader for LocalObjectReader {
     #[instrument(level = "debug", skip(self))]
     fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
         Box::pin(async move {
-            let mut file = self.file.clone();
+            let file = self.file.clone();
             let io_tracker = self.io_tracker.clone();
             let path = self.path.clone();
 
             let metrics = io_tracker.begin_io("get");
             let result = join_local_io(tokio::task::spawn_blocking(move || {
-                let mut buf = Vec::new();
-                file.read_to_end(buf.as_mut())?;
+                // Read from offset 0 positionally. The file cursor is shared by
+                // every read through this handle (and positional reads move it
+                // on Windows), so `read_to_end` would start wherever an earlier
+                // read left it.
+                let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+                let mut buf = vec![0; len];
+                #[cfg(unix)]
+                file.read_exact_at(&mut buf, 0)?;
+                #[cfg(windows)]
+                read_exact_at(file, &mut buf, 0)?;
                 Ok(Bytes::from(buf))
             }))
             .await;
@@ -665,6 +694,26 @@ mod tests {
             source.downcast_ref::<std::io::Error>().unwrap().kind(),
             ErrorKind::UnexpectedEof
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_all_reads_whole_file_on_every_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("data.bin");
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file_path, &data).unwrap();
+        let (store, path) = ObjectStore::from_uri(file_path.to_str().unwrap())
+            .await
+            .unwrap();
+        let reader = store.open(&path).await.unwrap();
+
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), data.as_slice());
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), data.as_slice());
+        assert_eq!(
+            reader.get_range_u64(100..200).await.unwrap().as_ref(),
+            &data[100..200]
+        );
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), data.as_slice());
     }
 
     #[cfg(unix)]

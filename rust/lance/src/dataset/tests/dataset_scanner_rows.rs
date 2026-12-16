@@ -32,6 +32,7 @@ use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{BooleanQuery, BoostQuery, FtsQuery, MatchQuery, Occur};
+use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_index::vector::DIST_COL;
 use lance_index::vector::ivf::IvfBuildParams;
@@ -179,10 +180,17 @@ async fn fragment_slices_core_semantics(#[case] stable_ids: bool) {
 }
 
 #[rstest]
-#[case::ann(true)]
-#[case::fts(false)]
+#[case::ann(|scan: &mut Scanner| {
+    scan.nearest("vec", &Float32Array::from(vec![0.0; 32]), 1).unwrap();
+})]
+#[case::fts(|scan: &mut Scanner| {
+    scan.full_text_search(FullTextSearchQuery::new("query".into())).unwrap();
+})]
+#[case::minhash(|scan: &mut Scanner| {
+    scan.minhash_search(MinHashQuery::new("query", "s")).unwrap();
+})]
 #[tokio::test]
-async fn physical_row_selection_rejects_search(#[case] is_ann: bool) {
+async fn physical_row_selection_rejects_search(#[case] search: fn(&mut Scanner)) {
     let fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
         .await
         .unwrap();
@@ -194,19 +202,13 @@ async fn physical_row_selection_rejects_search(#[case] is_ann: bool) {
     }])
     .await
     .unwrap();
-    if is_ann {
-        scan.nearest("vec", &Float32Array::from(vec![0.0; 32]), 1)
-            .unwrap();
-    } else {
-        scan.full_text_search(FullTextSearchQuery::new("query".into()))
-            .unwrap();
-    }
+    search(&mut scan);
     let error = scan.create_plan().await.unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }));
     assert!(
         error
             .to_string()
-            .contains("not supported for vector or full-text search")
+            .contains("not supported for vector, full-text or MinHash search")
     );
 }
 
@@ -259,7 +261,7 @@ async fn physical_row_addr_prefilter_rejects_invalid_addresses() {
     assert!(
         error
             .to_string()
-            .contains("not supported for vector or full-text search")
+            .contains("not supported for vector, full-text or MinHash search")
     );
 }
 

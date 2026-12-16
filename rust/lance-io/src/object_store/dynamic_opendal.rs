@@ -38,6 +38,7 @@ pub(in crate::object_store) struct DynamicOpenDalStore {
     build_store: BuildStoreFn,
     protected_keys: Vec<&'static str>,
     cache: Arc<RwLock<Option<CachedOpenDalStore>>>,
+    is_directory_view: bool,
 }
 
 impl fmt::Debug for DynamicOpenDalStore {
@@ -65,7 +66,13 @@ impl DynamicOpenDalStore {
             build_store,
             protected_keys: Vec::new(),
             cache: Arc::new(RwLock::new(None)),
+            is_directory_view: false,
         }
+    }
+
+    pub(in crate::object_store) fn with_directory_view(mut self) -> Self {
+        self.is_directory_view = true;
+        self
     }
 
     pub(in crate::object_store) fn with_protected_keys(
@@ -133,7 +140,7 @@ impl fmt::Display for DynamicOpenDalStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl OSObjectStore for DynamicOpenDalStore {
     async fn put_opts(
         &self,
@@ -189,6 +196,7 @@ impl OSObjectStore for DynamicOpenDalStore {
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let this = self.clone();
+        let is_directory_view = self.is_directory_view;
         stream::once(async move {
             let store = this
                 .current_store()
@@ -196,7 +204,13 @@ impl OSObjectStore for DynamicOpenDalStore {
                 .map_err(|e| this.map_store_error(e))?;
             Ok::<_, object_store::Error>((store, locations))
         })
-        .map_ok(|(store, locations)| store.delete_stream(locations))
+        .map_ok(move |(store, locations)| {
+            if is_directory_view {
+                store.directory_view().delete_stream(locations)
+            } else {
+                store.delete_stream(locations)
+            }
+        })
         .try_flatten()
         .boxed()
     }
@@ -259,13 +273,13 @@ mod tests {
     };
     use std::time::Duration;
 
-    use async_trait::async_trait;
+    use lance_derive::async_trait;
     use object_store::ObjectStoreExt as _;
     use opendal::{Operator, services::Memory};
 
     use super::*;
     use crate::object_store::ObjectStore;
-    use crate::object_store::providers::opendal::finish_opendal_operator;
+    use crate::object_store::providers::opendal::finish_opendal_store;
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
     use crate::object_store::{StorageOptions, StorageOptionsProvider};
 
@@ -274,10 +288,10 @@ mod tests {
         let operator = Operator::new(Memory::default()).map_err(|e| {
             lance_core::Error::invalid_input(format!("Failed to create memory operator: {e:?}"))
         })?;
-        Ok(OpendalStore::new(finish_opendal_operator(
+        Ok(finish_opendal_store(
             operator,
             storage_options.client_max_retries(),
-        )))
+        ))
     }
 
     #[tokio::test]

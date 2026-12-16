@@ -118,11 +118,12 @@ public class IvfBuildParams {
     }
 
     /**
-     * Set whether to use residual for k-means clustering. Default value is true.
-     *
-     * @param useResidual whether to use residual for k-means clustering
-     * @return Builder
+     * @param useResidual the value returned by {@link IvfBuildParams#useResidual()}
+     * @return this builder
+     * @deprecated This option has no effect on index construction. The quantizer and distance type
+     *     determine whether to use residual encoding.
      */
+    @Deprecated
     public Builder setUseResidual(boolean useResidual) {
       this.useResidual = useResidual;
       return this;
@@ -166,6 +167,11 @@ public class IvfBuildParams {
     return shufflePartitionConcurrency;
   }
 
+  /**
+   * @return the configured value, which defaults to {@code true}
+   * @deprecated This value does not indicate whether the index uses residual encoding.
+   */
+  @Deprecated
   public boolean useResidual() {
     return useResidual;
   }

@@ -228,14 +228,20 @@ def plan(ds, options: dict, max_source_fragments: int | None) -> dict:
     from lance.optimize import Compaction
 
     found = budgets(ds, max_source_fragments)
-    compaction = Compaction.plan(ds, with_budgets(options, found))
-    tasks = compaction.num_tasks()
-    unbudgeted = tasks
-    if found:
-        # Switches off only the budgets in effect; see BUDGET_KEYS.
-        unbudgeted = Compaction.plan(
-            ds, {**options, **dict.fromkeys(found)}
-        ).num_tasks()
+    effective = with_budgets(options, found)
+    if found and hasattr(Compaction, "plan_with_budget"):
+        compaction, summary = Compaction.plan_with_budget(ds, effective)
+        tasks = summary.selected_tasks
+        unbudgeted = summary.candidate_tasks
+    else:
+        compaction = Compaction.plan(ds, effective)
+        tasks = compaction.num_tasks()
+        # Older pylance needs a separate plan to count candidates before budgets.
+        unbudgeted = (
+            Compaction.plan(ds, {**options, **dict.fromkeys(found)}).num_tasks()
+            if found
+            else tasks
+        )
     return {
         "plan": compaction,
         "tasks": tasks,

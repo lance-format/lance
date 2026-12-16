@@ -13,11 +13,16 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, limit::GlobalLimitExec};
 use datafusion::prelude::{Expr, col};
 use futures::{StreamExt, TryStreamExt};
+use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
+use lance_datafusion::planner::Planner;
+use tokio::sync::watch;
 use tracing::instrument;
 
 use crate::dataset::mem_wal::TOMBSTONE;
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::scanner::ColumnOrdering;
+use crate::index::DatasetIndexExt;
 
 use super::collector::LsmDataSourceCollector;
 use super::data_source::LsmDataSource;
@@ -25,7 +30,7 @@ use super::exec::{
     MEMTABLE_GEN_COLUMN, MemtableGenTagExec, OrderedConcatExec, PkBlockFilterExec,
     ROW_ADDRESS_COLUMN,
 };
-use super::generation_read::{GenerationRead, memtable_matches_table};
+use super::generation_read::{GenerationRead, filter_above, memtable_matches_table};
 use super::projection::{
     build_scanner_projection, canonical_output_schema, null_columns, project_to_canonical,
     validate_projection_names,
@@ -86,7 +91,7 @@ pub(super) fn sort_top_k(
 /// Combine the user filter (if any) with `NOT _tombstone` so tombstone rows are
 /// dropped from a WAL-arm scan. Used only for sources whose schema carries the
 /// column (active / SSTables written since deletes existed).
-fn fold_not_tombstone(filter: Option<&Expr>) -> Expr {
+pub(super) fn fold_not_tombstone(filter: Option<&Expr>) -> Expr {
     let live = !col(TOMBSTONE);
     match filter {
         Some(expr) => expr.clone().and(live),
@@ -116,6 +121,9 @@ pub struct LsmScanPlanner {
     warmer: Option<Arc<dyn SsTableWarmer>>,
     /// See [`super::LsmScanner::with_memtable_filter_indexes`].
     memtable_filter_indexes: bool,
+    is_prefix_count: bool,
+    count_caller: Option<watch::Receiver<()>>,
+    nested_btree: Option<NestedBTree>,
 }
 
 /// Source scans (one per base table, flushed generation and memtable) built
@@ -142,6 +150,9 @@ impl LsmScanPlanner {
             sstable_cache: None,
             warmer: None,
             memtable_filter_indexes: false,
+            is_prefix_count: false,
+            count_caller: None,
+            nested_btree: None,
         }
     }
 
@@ -149,6 +160,21 @@ impl LsmScanPlanner {
     pub fn with_memtable_filter_indexes(mut self, enabled: bool) -> Self {
         self.memtable_filter_indexes = enabled;
         self
+    }
+
+    pub(super) fn with_nested_btree(mut self, nested_btree: Option<NestedBTree>) -> Self {
+        self.nested_btree = nested_btree;
+        self
+    }
+
+    pub(super) fn with_prefix_count(mut self, is_prefix_count: bool) -> Self {
+        self.is_prefix_count = is_prefix_count;
+        self
+    }
+
+    pub(super) fn with_count_caller(mut self, caller: watch::Receiver<()>) -> Self {
+        self.count_caller = Some(caller);
+        self.with_prefix_count(true)
     }
 
     /// Set the session used to open SSTables.
@@ -223,7 +249,7 @@ impl LsmScanPlanner {
         validate_projection_names(projection, &self.base_schema, &[])?;
 
         // 1. Collect all data sources
-        let sources = self.collector.collect()?;
+        let sources = self.collector.collect_uncompacted().await?;
 
         if sources.is_empty() {
             // Return empty plan
@@ -381,17 +407,23 @@ impl LsmScanPlanner {
         // A lone source can still have several partitions: a base table with
         // overlays plans its indexed rows and its overlay-corrected rows as
         // two, and reading partition 0 alone would drop the corrected rows.
-        let plan: Arc<dyn ExecutionPlan> = if source_plans.len() == 1 {
-            let plan = source_plans.remove(0);
+        let plan = if source_plans.len() == 1 {
+            source_plans.remove(0)
+        } else {
+            UnionExec::try_new(source_plans)?
+        };
+        let plan: Arc<dyn ExecutionPlan> =
             if plan.properties().output_partitioning().partition_count() > 1 {
-                Arc::new(OrderedConcatExec::new(plan))
+                let concat = OrderedConcatExec::new(plan);
+                let concat = if self.is_prefix_count {
+                    concat.without_read_ahead()
+                } else {
+                    concat
+                };
+                Arc::new(concat)
             } else {
                 plan
-            }
-        } else {
-            let union = UnionExec::try_new(source_plans)?;
-            Arc::new(OrderedConcatExec::new(union))
-        };
+            };
 
         // Project to the canonical output schema, dropping `_rowaddr` /
         // `_memtable_gen` unless the caller opted in.
@@ -452,8 +484,19 @@ impl LsmScanPlanner {
         Ok(Arc::new(Schema::new(fields)))
     }
 
+    pub(super) fn memtable_generation(
+        &self,
+        schema: &Schema,
+        columns: Vec<String>,
+    ) -> Option<GenerationRead> {
+        // Only memtables created before a schema change need reconciliation.
+        (!memtable_matches_table(schema, &self.identity_schema)).then(|| {
+            GenerationRead::for_memtable(schema, &self.identity_schema, &self.pk_columns, columns)
+        })
+    }
+
     /// Build scan plan for a single data source.
-    async fn build_source_scan(
+    pub(super) async fn build_source_scan(
         &self,
         source: &LsmDataSource,
         projection: Option<&[String]>,
@@ -478,7 +521,15 @@ impl LsmScanPlanner {
                 // for every row via `project_to_canonical`.
 
                 if let Some(expr) = filter {
-                    scanner.filter_expr(expr.clone());
+                    if let Some(nested) = &self.nested_btree {
+                        // Legacy base BTree postings may have read a namesake
+                        // top-level column. Rechecking candidates cannot
+                        // recover rows that were omitted from those postings.
+                        scanner.use_scalar_index(false);
+                        scanner.filter_expr(nested.refine(expr.clone())?);
+                    } else {
+                        scanner.filter_expr(expr.clone());
+                    }
                 }
                 // Per-source limit pushdown (post-filter rows): bounds the
                 // physical scan instead of trimming above the union.
@@ -488,7 +539,11 @@ impl LsmScanPlanner {
 
                 scanner.create_plan().await
             }
-            LsmDataSource::SsTable { path, .. } => {
+            LsmDataSource::SsTable {
+                path,
+                shard_id,
+                generation: generation_id,
+            } => {
                 let dataset = open_sstable(
                     path,
                     self.session.as_ref(),
@@ -498,6 +553,10 @@ impl LsmScanPlanner {
                 )
                 .await?;
                 let mut scanner = dataset.scan();
+
+                if self.is_prefix_count {
+                    scanner.batch_readahead(1).fragment_readahead(1);
+                }
 
                 // Asked of this generation under its own names, so an older
                 // file is only asked for columns it has. A column it never had
@@ -539,7 +598,54 @@ impl LsmScanPlanner {
                     stored_filter.as_ref()
                 };
                 if let Some(expr) = effective {
-                    scanner.filter_expr(expr.clone());
+                    if let Some(nested) = self
+                        .nested_btree
+                        .as_ref()
+                        .and_then(|nested| nested.in_schema(dataset.schema()))
+                        .filter(|nested| nested.references(expr))
+                    {
+                        let refine = nested.refine(expr.clone())?;
+                        let finalized_blob = dataset.manifest().version > 1;
+                        let candidate = nested.equality_candidate(expr).and_then(|candidate| {
+                            // A path cache may still hold a version warmed before
+                            // publish. Only the direct open saw the published head.
+                            let opened_after_publication =
+                                finalized_blob && self.sstable_cache.is_none() && {
+                                    let mut snapshots = self
+                                        .collector
+                                        .shard_snapshots()
+                                        .iter()
+                                        .filter(|snapshot| snapshot.shard_id == *shard_id);
+                                    snapshots.next().is_some_and(|snapshot| {
+                                        generation_id.as_u64() < snapshot.current_generation
+                                    }) && snapshots.next().is_none()
+                                };
+                            nested
+                                .generation_build_version(&dataset, opened_after_publication)
+                                .map(|version| (candidate, version))
+                        });
+                        if let Some((candidate, build_version)) = candidate {
+                            let indices = dataset.load_indices().await?;
+                            if nested.has_generation_index(&indices, build_version, finalized_blob)
+                            {
+                                scanner.with_ignored_scalar_indices(
+                                    indices
+                                        .iter()
+                                        .filter(|index| index.name != nested.name)
+                                        .map(|index| index.name.as_str()),
+                                );
+                                scanner.filter_expr(candidate.clone().and(refine));
+                            } else {
+                                scanner.use_scalar_index(false);
+                                scanner.filter_expr(refine);
+                            }
+                        } else {
+                            scanner.use_scalar_index(false);
+                            scanner.filter_expr(refine);
+                        }
+                    } else {
+                        scanner.filter_expr(expr.clone());
+                    }
                 }
                 // A limit under a filter that has not run would cut rows the
                 // filter never saw.
@@ -551,7 +657,7 @@ impl LsmScanPlanner {
                 // generation's own planning nests deeply enough that leaving
                 // this future inlined pushes the `Send` proof past rustc's
                 // recursion limit for callers stacked above it.
-                generation.reconcile_above(Box::pin(scanner.create_plan()).await?, &above)
+                self.reconcile_above(&generation, Box::pin(scanner.create_plan()).await?, &above)
             }
             LsmDataSource::ActiveMemTable {
                 batch_store,
@@ -573,17 +679,7 @@ impl LsmScanPlanner {
                 let cols =
                     build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
 
-                // `Some` only for a memtable created before a schema change;
-                // it resolves like a flushed generation.
-                let mut generation =
-                    (!memtable_matches_table(schema, &self.identity_schema)).then(|| {
-                        GenerationRead::for_memtable(
-                            schema,
-                            &self.identity_schema,
-                            &self.pk_columns,
-                            cols.clone(),
-                        )
-                    });
+                let mut generation = self.memtable_generation(schema, cols.clone());
                 let (stored_filter, above) = match &mut generation {
                     Some(generation) => generation.split_filter(filter),
                     None => (filter.cloned(), None),
@@ -619,13 +715,41 @@ impl LsmScanPlanner {
                     Some(generation) => generation.stored_pk_columns()?,
                     None => self.pk_columns.clone(),
                 };
-                let deduped = Box::pin(scanner.create_dedup_plan(&pk_columns)).await?;
+                let nested = if let Some(nested) = &self.nested_btree {
+                    nested.in_schema(&LanceSchema::try_from(schema.as_ref())?)
+                } else {
+                    None
+                };
+                let deduped = if self.is_prefix_count {
+                    Box::pin(
+                        scanner.create_count_dedup_plan(&pk_columns, self.count_caller.as_ref()),
+                    )
+                    .await?
+                } else {
+                    Box::pin(scanner.create_scoped_dedup_plan(&pk_columns, nested.as_ref())).await?
+                };
                 match generation {
-                    Some(generation) => generation.reconcile_above(deduped, &above),
+                    Some(generation) => self.reconcile_above(&generation, deduped, &above),
                     None => Ok(deduped),
                 }
             }
         }
+    }
+
+    fn reconcile_above(
+        &self,
+        generation: &GenerationRead,
+        plan: Arc<dyn ExecutionPlan>,
+        filter: &Option<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (Some(nested), Some(expr)) = (&self.nested_btree, filter) else {
+            return generation.reconcile_above(plan, filter);
+        };
+        let plan = generation.reconcile(plan)?;
+        // A deferred predicate still has its SQL literal types. Coerce against
+        // the reconciled schema, which can also widen nullability for old rows.
+        let expr = Planner::new(plan.schema()).optimize_expr(nested.refine(expr.clone())?)?;
+        filter_above(plan, &expr)
     }
 
     /// Create an empty execution plan with the canonical scan output schema.
@@ -703,18 +827,29 @@ mod integration_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use arrow_array::{Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray, record_batch,
+    };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::common::ScalarValue;
     use futures::TryStreamExt;
+    use lance_index::mem_wal::CompactedSsTable;
     use uuid::Uuid;
 
+    use crate::dataset::mem_wal::DatasetMemWalExt;
     use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
     use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
-    use crate::dataset::mem_wal::scanner::LsmScanner;
-    use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
+    use crate::dataset::mem_wal::scanner::collector::{
+        InMemoryMemTableRef, InMemoryMemTables, LsmDataSourceCollector,
+    };
     use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
     use crate::dataset::mem_wal::scanner::sstable_cache::RunOnOpen;
+    use crate::dataset::mem_wal::scanner::{LsmPointLookupPlanner, LsmScanner};
+    use crate::dataset::mem_wal::util::sstable_uri;
     use crate::dataset::scanner::ColumnOrdering;
+    use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched, WhenNotMatched};
     use crate::dataset::{Dataset, WriteParams};
     use crate::utils::test::assert_plan_node_equals;
     use lance_core::datatypes::Schema as LanceSchema;
@@ -3287,6 +3422,113 @@ mod integration_tests {
             collect_sorted_ids(&batches),
             vec![1, 2],
             "each key must be returned once"
+        );
+    }
+
+    /// What a scan, a count, a fresh-tier membership check and a point lookup
+    /// over `base` and `snapshot` return for keys 1, 2 and 3.
+    async fn read_lsm(
+        base: Arc<Dataset>,
+        snapshot: &ShardSnapshot,
+        dir_id: &str,
+    ) -> (Vec<(i32, String)>, u64, Vec<bool>, Option<String>) {
+        let pk_columns = vec!["id".to_string()];
+        let scanner = LsmScanner::new(base.clone(), vec![snapshot.clone()], pk_columns.clone())
+            .with_mem_wal_dir_id(dir_id);
+        let batch = scanner.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let names = batch["name"].as_string::<i32>();
+        let mut rows: Vec<_> = (0..batch.num_rows())
+            .map(|i| (ids.value(i), names.value(i).to_string()))
+            .collect();
+        rows.sort();
+        let count = scanner.count_rows().await.unwrap();
+        let shadowed = scanner
+            .contains_pks(&record_batch!(("id", Int32, [1, 2, 3])).unwrap())
+            .await
+            .unwrap();
+
+        let collector = LsmDataSourceCollector::new(base.clone(), vec![snapshot.clone()])
+            .with_mem_wal_dir_id(dir_id);
+        let planner =
+            LsmPointLookupPlanner::new(collector, pk_columns, create_pk_schema()).unwrap();
+        let looked_up = planner
+            .lookup(&[ScalarValue::Int32(Some(1))], None)
+            .await
+            .unwrap()
+            .map(|batch| batch["name"].as_string::<i32>().value(0).to_string());
+        (rows, count, shadowed, looked_up)
+    }
+
+    /// A compactor records in the base table's MemWAL index the newest
+    /// generation it merged from each shard. The shard manifest keeps listing
+    /// that SSTable until it is garbage collected, but reads must skip it: its
+    /// rows are in the base table, and its positive generation would let them
+    /// outrank later base-table changes to the same keys.
+    #[tokio::test]
+    async fn test_lsm_reads_skip_compacted_sstables() {
+        let schema = create_pk_schema();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
+        let mut base = create_dataset(
+            &base_uri,
+            vec![create_test_batch(&schema, &[1, 2, 3], "base")],
+        )
+        .await;
+        base.initialize_mem_wal().execute().await.unwrap();
+        let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+        let before_compaction = Arc::new(base);
+
+        let shard_id = Uuid::new_v4();
+        let gen1 = create_test_batch(&schema, &[1, 2], "gen1");
+        let gen1_uri = sstable_uri(&base_uri, &dir_id, &shard_id, "gen_1");
+        create_dataset(&gen1_uri, vec![gen1.clone()]).await;
+        let gen2_uri = sstable_uri(&base_uri, &dir_id, &shard_id, "gen_2");
+        create_dataset(&gen2_uri, vec![create_test_batch(&schema, &[2], "gen2")]).await;
+        let snapshot = ShardSnapshot::new(shard_id)
+            .with_current_generation(3)
+            .with_sstable(1, "gen_1".to_string())
+            .with_sstable(2, "gen_2".to_string());
+
+        // Compact generation 1, then delete one of its keys in the base table.
+        MergeInsertBuilder::try_new(before_compaction.clone(), vec!["id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .mark_sstables_as_compacted(dir_id.clone(), vec![CompactedSsTable::new(shard_id, 1)])
+            .try_build()
+            .unwrap()
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                vec![Ok(gen1)],
+                schema.clone(),
+            )))
+            .await
+            .unwrap();
+        let mut after_compaction = Dataset::open(&base_uri).await.unwrap();
+        after_compaction.delete("id = 1").await.unwrap();
+
+        // The base version read before compaction still needs generation 1.
+        assert_eq!(
+            Box::pin(read_lsm(before_compaction, &snapshot, &dir_id)).await,
+            (
+                vec![
+                    (1, "gen1_1".to_string()),
+                    (2, "gen2_2".to_string()),
+                    (3, "base_3".to_string()),
+                ],
+                3,
+                vec![true, true, false],
+                Some("gen1_1".to_string()),
+            )
+        );
+        assert_eq!(
+            Box::pin(read_lsm(Arc::new(after_compaction), &snapshot, &dir_id)).await,
+            (
+                vec![(2, "gen2_2".to_string()), (3, "base_3".to_string())],
+                2,
+                vec![false, true, false],
+                None,
+            )
         );
     }
 }

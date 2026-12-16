@@ -13,10 +13,10 @@ use std::io::BufReader;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lance_core::Result;
+use lance_derive::async_trait;
 use lance_io::object_store::uri_to_url;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::Identity;
@@ -552,7 +552,16 @@ impl GcpCredentialVendor {
             })?
             .to_string();
 
-        let prefix = url.path().trim_start_matches('/').to_string();
+        // The URL path is percent-encoded, while the access boundary matches
+        // raw object names. Decode it the same way lance-io maps a URI to an
+        // object path.
+        let prefix = object_store::path::Path::from_url_path(url.path())
+            .map_err(|err| {
+                lance_core::Error::from(NamespaceError::InvalidInput {
+                    message: format!("GCS URI '{}' has an invalid path: {}", uri, err),
+                })
+            })?
+            .to_string();
 
         Ok((bucket, prefix))
     }
@@ -638,6 +647,9 @@ impl GcpCredentialVendor {
         let condition = if prefix.is_empty() {
             None
         } else {
+            // The prefix goes into CEL string literals, where a `'` or `\` in an
+            // object name would change the expression.
+            let prefix = escape_cel_string(prefix);
             let prefix_trimmed = prefix.trim_end_matches('/');
             let list_prefix_attr =
                 "api.getAttribute('storage.googleapis.com/objectListPrefix', '')";
@@ -1132,6 +1144,21 @@ async fn request_metadata_access_token(http_client: &Client, hostname: &str) -> 
     Ok(token_response.access_token)
 }
 
+/// Escape a value for a single-quoted CEL string literal.
+fn escape_cel_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => escaped.push_str("\\\\"),
+            '\'' => escaped.push_str("\\'"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            _ => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,6 +1211,44 @@ OdQGUgjzRG0WEXA7DLt8T3TyhC8ZQD/uMpSPjVKVjA5cOwYM82X7tqCMC3Yy7CxP
             GcpCredentialVendor::parse_gcs_uri("gs://my-bucket").expect("should parse");
         assert_eq!(bucket, "my-bucket");
         assert_eq!(prefix, "");
+    }
+
+    /// The access boundary must match the object names lance reads, which are
+    /// the decoded URL path.
+    #[test]
+    fn test_parse_gcs_uri_decodes_the_path() {
+        let (bucket, prefix) =
+            GcpCredentialVendor::parse_gcs_uri("gs://my-bucket/my data/表/t.lance")
+                .expect("should parse");
+        assert_eq!(bucket, "my-bucket");
+        assert_eq!(prefix, "my data/表/t.lance");
+
+        let (_, prefix) = GcpCredentialVendor::parse_gcs_uri("gs://my-bucket/my%20data/t.lance")
+            .expect("should parse");
+        assert_eq!(prefix, "my data/t.lance");
+    }
+
+    /// A `'` or `\` in an object name must stay inside the CEL string literals
+    /// of the access boundary.
+    #[test]
+    fn test_build_access_boundary_escapes_quotes() {
+        let (bucket, prefix) = GcpCredentialVendor::parse_gcs_uri("gs://my-bucket/it%27s/a%5Cb")
+            .expect("should parse");
+        assert_eq!(prefix, r"it's/a\b");
+
+        let boundary =
+            GcpCredentialVendor::build_access_boundary(&bucket, &prefix, VendedPermission::Read);
+        let condition = boundary.access_boundary.access_boundary_rules[0]
+            .availability_condition
+            .as_ref()
+            .unwrap();
+        let list_attr = "api.getAttribute('storage.googleapis.com/objectListPrefix', '')";
+        assert_eq!(
+            condition.expression,
+            format!(
+                r"resource.name.startsWith('projects/_/buckets/my-bucket/objects/it\'s/a\\b/') || {list_attr} == 'it\'s/a\\b' || {list_attr}.startsWith('it\'s/a\\b/')"
+            )
+        );
     }
 
     #[test]

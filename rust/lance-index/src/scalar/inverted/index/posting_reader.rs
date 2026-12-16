@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::metrics::{get_cached, get_or_load};
 
 pub(super) fn stored_posting_lengths(batch: &RecordBatch) -> Result<&UInt32Array> {
     batch
@@ -102,22 +103,61 @@ impl PostingReader {
         }
     }
 
+    /// Share immutable open state while binding a recorder only for this read.
+    ///
+    /// When a deferred reader is opened for the first time, file-open metadata
+    /// I/O is attributed to the triggering query's recorder while an unbound
+    /// handle is cached in the `OnceCell` so future callers never leak into it.
+    pub(super) async fn for_query(
+        &self,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let recorder = metrics
+            .and_then(|metrics| metrics.io_stats())
+            .map(|stats| stats.recorder());
+        let reader = self.get_with_open_io_stats(recorder.clone()).await?;
+        Ok(recorder
+            .and_then(|stats| reader.with_io_stats(stats))
+            .unwrap_or_else(|| reader.clone()))
+    }
+
     pub(super) async fn get(&self) -> Result<&Arc<dyn IndexReader>> {
+        self.get_with_open_io_stats(None).await
+    }
+
+    async fn get_with_open_io_stats(
+        &self,
+        open_io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<&Arc<dyn IndexReader>> {
         match self {
             Self::Opened { reader, .. } => Ok(reader),
-            Self::Deferred { metadata, store, path, reader } => reader.get_or_try_init(|| async {
-                let opened = store.open_index_file(path).await?;
-                if opened.num_rows() != metadata.num_rows
-                    || opened.schema() != &metadata.schema
-                    || opened.schema().metadata != metadata.schema.metadata
-                {
-                    return Err(Error::index(format!(
-                        "FTS posting file {path} changed while reopening an immutable index: expected {} rows, got {}",
-                        metadata.num_rows, opened.num_rows()
-                    )));
-                }
-                Ok(opened)
-            }).await,
+            Self::Deferred {
+                metadata,
+                store,
+                path,
+                reader,
+            } => {
+                reader
+                    .get_or_try_init(|| async {
+                        let opened = match open_io_stats {
+                            Some(stats) => {
+                                store.open_index_file_recording_open(path, stats).await?
+                            }
+                            None => store.open_index_file(path).await?,
+                        };
+                        if opened.num_rows() != metadata.num_rows
+                            || opened.schema() != &metadata.schema
+                            || opened.schema().metadata != metadata.schema.metadata
+                        {
+                            return Err(Error::index(format!(
+                                "FTS posting file {path} changed while reopening an immutable index: expected {} rows, got {}",
+                                metadata.num_rows, opened.num_rows()
+                            )));
+                        }
+                        Ok(opened)
+                    })
+                    .await
+            }
         }
     }
 
@@ -338,6 +378,18 @@ impl PostingListReader {
     /// The caller must preserve the index cache namespace: these cells describe
     /// one immutable posting file, not an arbitrary reader with the same schema.
     pub(super) fn with_store(&self, store: Arc<dyn IndexStore>, path: String) -> Result<Self> {
+        self.with_store_and_cache(store, path, None)
+    }
+
+    /// Like [`Self::with_store`], optionally rebinding the weak partition cache
+    /// handle to a live `LanceCache` so posting reads continue hitting cached
+    /// entries after an earlier session handle is dropped.
+    pub(super) fn with_store_and_cache(
+        &self,
+        store: Arc<dyn IndexStore>,
+        path: String,
+        index_cache: Option<&LanceCache>,
+    ) -> Result<Self> {
         let PostingMetadata::V2 { metadata } = &self.metadata else {
             return Err(Error::not_supported(
                 "rebinding legacy FTS posting readers requires a full index load",
@@ -358,7 +410,9 @@ impl PostingListReader {
             modern_doc_id_validations: self.modern_doc_id_validations.clone(),
             modern_postings_validated: self.modern_postings_validated.clone(),
             modern_num_docs: self.modern_num_docs,
-            index_cache: self.index_cache.clone(),
+            index_cache: index_cache
+                .map(WeakLanceCache::from)
+                .unwrap_or_else(|| self.index_cache.clone()),
         })
     }
 
@@ -511,7 +565,7 @@ impl PostingListReader {
                     }
                 }
                 if !missed_positions.is_empty() {
-                    let reader = self.reader.get().await?;
+                    let reader = self.reader.for_query(metrics).await?;
                     let num_rows = reader.num_rows();
                     // Deduplicate and sort missed token IDs for a single ordered read_ranges.
                     let mut unique_missed: Vec<u32> =
@@ -620,7 +674,7 @@ impl PostingListReader {
                 let result = self
                     .index_cache
                     .get_or_insert_with_key_hit(PostingMetadataKey { token_id }, || async move {
-                        let reader = self.reader.get().await?;
+                        let reader = self.reader.for_query(metrics).await?;
                         let (max_score, length) =
                             read_posting_metadata_row(reader.as_ref(), token_id, true).await?;
                         let max_score = max_score
@@ -672,36 +726,20 @@ impl PostingListReader {
         Ok(())
     }
 
-    pub(crate) async fn posting_batch(
+    async fn posting_batch(
         &self,
         token_id: u32,
         with_position: bool,
+        metrics: &dyn MetricsCollector,
     ) -> Result<RecordBatch> {
         if self.is_legacy_layout() {
             self.posting_batch_legacy(token_id, with_position).await
         } else {
             let token_id = token_id as usize;
-            let mut columns = if with_position {
-                match self.positions_layout {
-                    PositionsLayout::SharedStream(_) => {
-                        vec![
-                            POSTING_COL,
-                            COMPRESSED_POSITION_COL,
-                            POSITION_BLOCK_OFFSET_COL,
-                        ]
-                    }
-                    PositionsLayout::LegacyPerDoc => vec![POSTING_COL, POSITION_COL],
-                    PositionsLayout::None => vec![POSTING_COL],
-                }
-            } else {
-                vec![POSTING_COL]
-            };
-            if self.has_impacts {
-                columns.push(IMPACT_COL);
-            }
+            let columns = self.posting_columns(with_position);
             let batch = self
                 .reader
-                .get()
+                .for_query(Some(metrics))
                 .await?
                 .read_range(token_id..token_id + 1, Some(&columns))
                 .await?;
@@ -786,10 +824,22 @@ impl PostingListReader {
             // Fallback for layouts that cannot use row-based groups: one cache
             // entry per token.
             None => {
-                let result = self
-                    .index_cache
-                    .get_or_insert_with_key_hit(
-                        posting_list_cache_key(token_id, self.has_impacts),
+                let result = get_or_load(
+                    &self.index_cache,
+                    posting_list_cache_key(token_id, self.has_impacts),
+                    metrics,
+                    // Legacy layouts read through a reader that cannot estimate.
+                    || async {
+                        if self.is_legacy_layout() {
+                            return Ok(0);
+                        }
+                        let token = token_id as usize;
+                        self.reader
+                            .get()
+                            .await?
+                            .estimate_read(&[token..token + 1], Some(&self.posting_columns(false)))
+                            .await
+                    },
                         || async move {
                             metrics.record_part_load();
                             info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="inverted", part_id=token_id);
@@ -798,18 +848,21 @@ impl PostingListReader {
                             // single-row metadata read plus one posting-row read,
                             // instead of pulling the full per-token metadata table.
                             let (batch, (max_score, length)) = futures::try_join!(
-                                self.posting_batch(token_id, false),
+                                self.posting_batch(token_id, false, metrics),
                                 self.posting_metadata_for_token(token_id, Some(metrics)),
                             )?;
                             self.posting_list_from_batch(&batch, max_score, length)
                         },
-                    )
-                    .await;
+                )
+                .await;
                 match &result {
                     Ok((_, true)) => metrics.record_index_cache_hit(),
                     _ => metrics.record_index_cache_miss(),
                 }
-                result?.0.as_ref().clone()
+                let (posting, charge) = result?.0.into_parts();
+                let mut posting = posting.as_ref().clone();
+                posting.hold_read(charge);
+                posting
             }
         };
 
@@ -820,8 +873,9 @@ impl PostingListReader {
 
         if is_phrase_query && !posting.has_position() {
             // hit the cache and when the cache was populated, the positions column was not loaded
-            let positions = self.read_positions(token_id, metrics).await?;
-            posting.set_positions(positions);
+            let (positions, charge) = self.read_positions(token_id, metrics).await?.into_parts();
+            posting.set_cached_positions(&positions);
+            posting.hold_read(charge);
         }
 
         Ok(posting)
@@ -844,14 +898,14 @@ impl PostingListReader {
         }
 
         let exact_key = posting_list_group_cache_key(token_id, exact_end, self.has_impacts);
-        if let Some(group) = self.index_cache.get_with_key(&exact_key).await {
+        if let Some(group) = get_cached(&self.index_cache, &exact_key, metrics).await {
             return self
                 .posting_from_group(token_id, token_id, exact_end, group.as_ref(), metrics)
                 .await
                 .map(Some);
         }
 
-        let Some(group) = self.index_cache.get_with_key(&group_key).await else {
+        let Some(group) = get_cached(&self.index_cache, &group_key, metrics).await else {
             return Ok(None);
         };
         // A persistent group can avoid a remote source read. Retain a compact
@@ -891,24 +945,39 @@ impl PostingListReader {
         end: u32,
         metrics: &dyn MetricsCollector,
     ) -> Result<PostingList> {
-        let result = self
-            .index_cache
-            .get_or_insert_with_key_hit(
-                posting_list_group_cache_key(start, end, self.has_impacts),
-                || async move {
-                    metrics.record_part_load();
-                    info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="inverted", part_id=start);
-                    self.load_posting_list_group(start, end).await
-                },
-            )
-            .await;
+        let result = get_or_load(
+            &self.index_cache,
+            posting_list_group_cache_key(start, end, self.has_impacts),
+            metrics,
+            || async {
+                self.reader
+                    .get()
+                    .await?
+                    .estimate_read(
+                        &[start as usize..end as usize],
+                        Some(&self.posting_group_columns(start, end).await),
+                    )
+                    .await
+            },
+            || async move {
+                metrics.record_part_load();
+                info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="inverted", part_id=start);
+                self.load_posting_list_group(start, end, metrics).await
+            },
+        )
+        .await;
         match &result {
             Ok((_, true)) => metrics.record_index_cache_hit(),
             _ => metrics.record_index_cache_miss(),
         }
         let (group, _) = result?;
-        self.posting_from_group(token_id, start, end, group.as_ref(), metrics)
-            .await
+        let (group, charge) = group.into_parts();
+        // The query's slice keeps the whole group's buffers.
+        let mut posting = self
+            .posting_from_group(token_id, start, end, group.as_ref(), metrics)
+            .await?;
+        posting.hold_read(charge);
+        Ok(posting)
     }
 
     async fn posting_from_group(
@@ -1024,10 +1093,9 @@ impl PostingListReader {
         self.grouping.range_for_token(token_id, self.len())
     }
 
-    /// Read rows `[start, end)` into one compact Arrow-backed cache value.
-    /// Positions are excluded; phrase queries load them on demand via
-    /// [`Self::read_positions`].
-    async fn load_posting_list_group(&self, start: u32, end: u32) -> Result<PostingListGroup> {
+    /// The columns a posting group of rows `[start, end)` reads: a single
+    /// token whose metadata is already loaded skips the metadata columns.
+    async fn posting_group_columns(&self, start: u32, end: u32) -> Vec<&'static str> {
         let skip_metadata_cols = if start + 1 == end {
             match &self.metadata {
                 PostingMetadata::LegacyV1 { .. } => true,
@@ -1051,9 +1119,22 @@ impl PostingListReader {
         if self.has_impacts {
             columns.push(IMPACT_COL);
         }
+        columns
+    }
+
+    /// Read rows `[start, end)` into one compact Arrow-backed cache value.
+    /// Positions are excluded; phrase queries load them on demand via
+    /// [`Self::read_positions`].
+    async fn load_posting_list_group(
+        &self,
+        start: u32,
+        end: u32,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<PostingListGroup> {
+        let columns = self.posting_group_columns(start, end).await;
         let batch = self
             .reader
-            .get()
+            .for_query(Some(metrics))
             .await?
             .read_range(start as usize..end as usize, Some(&columns))
             .await?;

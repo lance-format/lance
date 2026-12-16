@@ -38,6 +38,7 @@ pub struct ExternalBaseCandidate {
 pub struct ExternalBaseResolver {
     candidates: Vec<ExternalBaseCandidate>,
     pub(crate) registered_base_ids: RoaringBitmap,
+    pub(crate) nested_managed_bases: std::collections::HashMap<u32, String>,
     pub(crate) unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
     store_registry: Arc<ObjectStoreRegistry>,
 }
@@ -48,11 +49,16 @@ impl ExternalBaseResolver {
         store_registry: Arc<ObjectStoreRegistry>,
     ) -> Self {
         Self {
+            nested_managed_bases: Default::default(),
             registered_base_ids: candidates.iter().map(|base| base.base_id).collect(),
             candidates,
             store_registry,
             unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
         }
+    }
+
+    pub(super) fn is_dataset_root(&self, id: u32) -> bool {
+        !self.candidates.iter().any(|base| base.base_id == id)
     }
 
     pub(super) async fn resolve_external_uri(
@@ -407,12 +413,12 @@ mod tests {
     use arrow_array::types::{UInt8Type, UInt32Type};
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::Schema;
-    use async_trait::async_trait;
     use lance_core::{
         ROW_ADDR,
         datatypes::{BlobHandling, BlobKind, OnMissing, Projection},
         utils::tempfile::TempDir,
     };
+    use lance_derive::async_trait;
     use lance_file::version::LanceFileVersion;
     use lance_io::object_store::ObjectStoreProvider;
     #[cfg(feature = "azure")]
@@ -424,7 +430,7 @@ mod tests {
         BlobArrayBuilder, BlobMaterializationContext, blob_field,
         materialize_blob_v2_binary_batch_with_admission,
     };
-    use crate::{InsertBuilder, WriteParams};
+    use crate::{InsertBuilder, TableBuilder, WriteParams};
 
     #[derive(Debug)]
     struct ReferenceProbeProvider;
@@ -636,6 +642,11 @@ mod tests {
             assert_eq!(desc.column(4).as_string::<i32>().value(0), expected_uri);
         }
 
+        let table = TableBuilder::from_uri(table.uri())
+            .with_allow_external_blob_outside_bases(true)
+            .load()
+            .await
+            .unwrap();
         let output_schema = Projection::empty(Arc::new(table.schema().clone()))
             .union_columns(["blob"], OnMissing::Error)
             .unwrap()

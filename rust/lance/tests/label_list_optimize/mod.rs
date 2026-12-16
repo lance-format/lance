@@ -22,14 +22,21 @@ use lance::{
         scalar,
     },
 };
-use lance_core::utils::{address::RowAddress, tempfile::TempStrDir};
+use lance_core::{
+    cache::LanceCache,
+    utils::{address::RowAddress, tempfile::TempStrDir},
+};
 use lance_index::{
     IndexType,
     metrics::NoOpMetricsCollector,
     optimize::OptimizeOptions,
     scalar::{
-        BuiltinIndexType, LabelListQuery, ScalarIndexParams, SearchResult,
-        label_list::{LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION},
+        BuiltinIndexType, IndexStore, LabelListQuery, ScalarIndexParams, SearchResult,
+        label_list::{
+            BITMAP_LOOKUP_NAME, LABEL_LIST_NULLS_METADATA_KEY, LABEL_LIST_ROW_ADDR_DOMAIN_VERSION,
+            LABEL_LIST_ROW_ID_DOMAIN_VERSION,
+        },
+        lance_format::LanceIndexStore,
     },
 };
 use lance_table::format::IndexMetadata;
@@ -141,6 +148,129 @@ async fn label_list_optimize_ids(dataset: &Dataset, predicate: &str, use_index: 
     let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
     ids.sort_unstable();
     ids
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_has_all_missing_key_is_segment_local(#[values(false, true)] stable_row_ids: bool) {
+    let test_dir = TempStrDir::default();
+    let mut dataset = write_label_list_dataset(&test_dir, 8, stable_row_ids).await;
+    let batch = label_list_optimize_batch(8, 8);
+    let labels = arrow_array::ListArray::from_iter_primitive::<Int64Type, _, _>([
+        Some(vec![Some(1)]),
+        None,
+        Some(vec![]),
+        Some(vec![Some(1), None]),
+        Some(vec![None]),
+        Some(vec![Some(1)]),
+        Some(vec![Some(1), Some(1)]),
+        Some(vec![Some(3)]),
+    ]);
+    let batch = RecordBatch::try_new(
+        batch.schema(),
+        vec![batch.column(0).clone(), Arc::new(labels)],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+    dataset.append(reader, Some(params(8))).await.unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let batch = label_list_optimize_batch(16, 8);
+    let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+    dataset.append(reader, Some(params(8))).await.unwrap();
+    dataset.delete("id = 11").await.unwrap();
+    let indexed = segments(&dataset, "labels_idx").await;
+    assert_eq!(indexed.len(), 2);
+    assert_eq!(coverage(&indexed), (0..2).collect::<RoaringBitmap>());
+
+    let predicate = "array_has_all(labels, [1, 2])";
+    let mut scan = dataset.scan();
+    scan.filter(predicate).unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+    assert_eq!(
+        label_list_optimize_ids(&dataset, predicate, true).await,
+        vec![0, 16]
+    );
+    for predicate in [
+        predicate,
+        "array_has_all(labels, [1, 1, 2])",
+        "NOT array_has_all(labels, [1, 2])",
+        "array_has_all(labels, [1, 2]) OR array_has(labels, 3)",
+        "array_has_all(labels, [])",
+    ] {
+        assert_eq!(
+            label_list_optimize_ids(&dataset, predicate, true).await,
+            label_list_optimize_ids(&dataset, predicate, false).await,
+            "{predicate}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_has_all_missing_key_preserves_cold_null_metadata_error() {
+    let test_dir = TempStrDir::default();
+    let dataset = write_label_list_dataset(&test_dir, 8, false).await;
+    let old = segments(&dataset, "labels_idx").await;
+    let mut malformed = old[0].clone();
+    malformed.uuid = uuid::Uuid::new_v4();
+    malformed.files = None;
+    let store = LanceIndexStore::new(
+        dataset.object_store(None).await.unwrap(),
+        dataset.indices_dir().join(malformed.uuid.to_string()),
+        Arc::new(LanceCache::no_cache()),
+    );
+    // Use a Bitmap-shaped file with a real posting and no list NULL metadata.
+    let mut posting = Vec::new();
+    lance_select::RowAddrTreeMap::from_iter([0])
+        .serialize_into(&mut posting)
+        .unwrap();
+    let columns = RecordBatch::try_from_iter([
+        (
+            "keys",
+            Arc::new(arrow_array::Int64Array::from(vec![1])) as arrow_array::ArrayRef,
+        ),
+        (
+            "bitmaps",
+            Arc::new(arrow_array::BinaryArray::from_vec(vec![posting.as_slice()]))
+                as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut writer = store
+        .new_index_file(BITMAP_LOOKUP_NAME, columns.schema())
+        .await
+        .unwrap();
+    writer.write_record_batch(columns).await.unwrap();
+    writer.finish().await.unwrap();
+    let uri: &str = &test_dir;
+    Dataset::commit(
+        uri,
+        Operation::CreateIndex {
+            new_indices: vec![malformed],
+            removed_indices: old,
+        },
+        Some(dataset.manifest.version),
+        None,
+        None,
+        dataset.session(),
+        false,
+    )
+    .await
+    .unwrap();
+    let cold = Dataset::open(uri).await.unwrap();
+    let mut scan = cold.scan();
+    scan.filter("array_has_all(labels, [1, 999])").unwrap();
+    let err = scan.try_into_batch().await.unwrap_err();
+    assert!(
+        err.to_string().contains(&format!(
+            "missing required metadata key {LABEL_LIST_NULLS_METADATA_KEY}"
+        )),
+        "{err}"
+    );
 }
 
 #[rstest::rstest]

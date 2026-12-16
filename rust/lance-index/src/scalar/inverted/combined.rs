@@ -41,7 +41,7 @@ pub use flat::{
     collect_flat_combined_field_stats, flat_combined_fields_search_stream,
     flat_combined_fields_search_with_scorer_stream,
 };
-pub use search::combined_fields_search;
+pub use search::{combined_fields_search, combined_fields_search_with_stable_row_ids};
 pub use stats::{
     CombinedCorpusStats, FlatFieldStats, build_combined_bm25_scorer,
     build_combined_bm25_scorer_from_totals,

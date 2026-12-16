@@ -108,6 +108,18 @@ def test_scan_table_full(benchmark, sample_dataset):
     assert result.num_rows == NUM_ROWS
 
 
+@pytest.mark.parametrize("columns", [None, ["id"]], ids=["default", "projected"])
+@pytest.mark.benchmark(group="scanner_setup")
+def test_scanner_setup(tmp_path, benchmark, columns):
+    table = pa.table({"id": [0, 1, 2, 3], "value": ["a", "b", "c", "d"]})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+
+    scanner = benchmark(dataset.scanner, columns=columns)
+
+    expected = table if columns is None else table.select(columns)
+    assert scanner.to_table().equals(expected)
+
+
 @pytest.mark.benchmark(group="scan_table")
 def test_scan_table_project(benchmark, sample_dataset):
     result = benchmark(sample_dataset.to_table, columns=["i", "f"])

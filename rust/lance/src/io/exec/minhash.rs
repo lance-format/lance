@@ -225,7 +225,10 @@ impl ExecutionPlan for MinHashSearchExec {
         let overlay_block = self.overlay_block.clone();
         let external_mask = self.external_mask.clone();
         let metrics = self.metrics.clone();
-        let index_metrics = Arc::new(IndexMetrics::new(&self.metrics, partition));
+        let index_metrics = Arc::new(
+            IndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context),
+        );
         let baseline_metrics = BaselineMetrics::new(&self.metrics, partition);
         let stream = stream::once(async move {
             let _timer = baseline_metrics.elapsed_compute().timer();

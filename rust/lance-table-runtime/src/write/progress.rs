@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
+use lance_derive::async_trait;
 use lance_table::format::Fragment;
 
 use lance_core::Result;

@@ -27,9 +27,7 @@ def main():
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     parser.add_argument("uri", help="lance path", metavar="FILE")
-    parser.add_argument(
-        "-t", "--index-type", choices=["ivf_pq", "diskann"], default="ivf_pq"
-    )
+    parser.add_argument("-t", "--index-type", choices=["ivf_pq"], default="ivf_pq")
     parser.add_argument("-m", "--metric", choices=["l2", "cosine"], default="l2")
     parser.add_argument(
         "-c",

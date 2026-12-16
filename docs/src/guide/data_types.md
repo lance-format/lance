@@ -32,8 +32,10 @@ Lance supports the full Apache Arrow type system. When writing data through Pyth
 
 String and binary columns can opt in to general compression with the field metadata
 `lance-encoding:compression` (`zstd`, `lz4`, `fsst` or `none`) and `lance-encoding:compression-level`.
-Values of 32 KiB or more are compressed one value at a time (the full-zip layout) so that a random read
-decodes only the values it needs. In the stable 2.1 and 2.2 formats that per-value path honors only
+Pages containing a value larger than 32 KiB are compressed one value at a time (the full-zip layout) so that a random read
+decodes only the values it needs. Without an explicit `lance-encoding:compression`, the writer first
+compresses a small sample of a page's values and stores the page uncompressed when that saves less than
+15%, so already-compressed payloads such as JPEG, PNG or video chunks may skip compression. In the stable 2.1 and 2.2 formats that per-value path honors only
 `zstd`: an `lz4` request on such a column falls back to the default `zstd`, because released readers
 cannot decode nullable `lz4` full-zip pages, and the writer logs a warning. Lance 2.3 honors the
 requested scheme. `compression-level` applies on the per-value path only together with an explicit

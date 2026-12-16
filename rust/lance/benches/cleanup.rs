@@ -55,12 +55,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{ArrowError, DataType, Field, Schema as ArrowSchema};
-use async_trait::async_trait;
 use bytes::Bytes;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use futures::stream::{BoxStream, StreamExt};
 use lance::dataset::cleanup::{CleanupPolicy, RemovalStats};
 use lance::dataset::{Dataset, WriteMode, WriteParams};
+use lance_derive::async_trait;
 use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
 use object_store::path::Path;
 use object_store::{

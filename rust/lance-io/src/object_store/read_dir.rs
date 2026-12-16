@@ -166,11 +166,12 @@ impl ObjectStore {
     ) -> Option<BoxStream<'static, object_store::Result<ObjectMeta>>> {
         // S3 Standard supports ordered keys and continuing a listing with a
         // different MaxKeys. The generic paginated API makes no such guarantees.
-        // The registered commit policy is bound to `inner`. Assigning `inner`
-        // directly invalidates the binding and may replace listing behavior too.
+        // The native S3 capability is bound to `inner`. A registered custom
+        // provider may reuse the scheme or even replace a native store's backend.
         if self.scheme() != "s3"
             || !self.list_is_lexically_ordered
             || self.commit_handler_type().is_none()
+            || !self.has_native_s3_lister()
         {
             return None;
         }
@@ -393,7 +394,7 @@ mod tests {
         requests: Arc<Mutex<Vec<ListRequest>>>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl PaginatedListStore for FakeListStore {
         async fn list_paginated(
             &self,
@@ -551,7 +552,7 @@ mod tests {
 
         let requests = Arc::new(Mutex::new(Vec::new()));
         if backend == Pushdown {
-            store.paginated_lister = Some(Arc::new(FakeListStore {
+            store = store.with_paginated_lister(Arc::new(FakeListStore {
                 keys: keys.iter().map(|key| key.to_string()).collect(),
                 page_bound,
                 requests: requests.clone(),
@@ -606,6 +607,7 @@ mod tests {
     /// in is [`test_an_unordered_store_is_still_paged`].
     #[rstest]
     #[case::whole_directory(TABLES, "db", vec!["a.lance", "b.lance", "c.lance", "loose.txt"])]
+    #[case::nested_table_directory(TABLES, "db/a.lance", vec!["_versions", "data"])]
     #[case::empty_directory(TABLES, "nonexistent", vec![])]
     // A directory and the sibling that follows it: `foo/` and `foo0` are adjacent in key order
     // with nothing between them, so resuming past `foo`'s contents must not swallow `foo0`.

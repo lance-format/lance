@@ -18,6 +18,7 @@ import org.lance.util.JsonUtils;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -41,9 +42,18 @@ class InvertedIndexParamsTest {
     ScalarIndexParams params = InvertedIndexParams.builder().build();
 
     Map<String, Object> json = JsonUtils.fromJson(params.getJsonParams().orElseThrow());
+    assertNull(json.get("covering_columns"));
     assertEquals(128, ((Number) json.get("block_size")).intValue());
     assertEquals("row", json.get("document_granularity"));
     assertEquals(40, ((Number) json.get("max_token_length")).intValue());
+  }
+
+  @Test
+  void coveringColumnsPreserveDeclarationOrder() {
+    List<String> columns = List.of("tenant", "id");
+    ScalarIndexParams params = InvertedIndexParams.builder().coveringColumns(columns).build();
+    Map<String, Object> json = JsonUtils.fromJson(params.getJsonParams().orElseThrow());
+    assertEquals(columns, json.get("covering_columns"));
   }
 
   @Test

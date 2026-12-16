@@ -16,7 +16,7 @@ use super::progress::{NoopFragmentWriteProgress, WriteFragmentProgress, WritePro
 use crate::TableSession;
 
 /// The mode to write dataset.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteMode {
     /// Create a new dataset. Expect the dataset does not exist.
     Create,

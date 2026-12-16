@@ -4,11 +4,11 @@
 use std::{ops::Range, sync::Arc};
 
 use crate::object_store::copy_diagnostics::{CopyDiagnostics, CopyOperation};
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::io_stats::IoStatsRecorder;
+use lance_derive::async_trait;
 use object_store::path::Path;
 use prost::Message;
 use tokio::io::{AsyncWrite, AsyncWriteExt};

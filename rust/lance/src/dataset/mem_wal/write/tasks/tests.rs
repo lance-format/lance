@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use tokio::sync::mpsc;
 
 use super::*;

@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 use std::fmt::{self, Display, Formatter};
 
-use async_trait::async_trait;
 use futures::stream::BoxStream;
+use lance_derive::async_trait;
 use mockall::mock;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,

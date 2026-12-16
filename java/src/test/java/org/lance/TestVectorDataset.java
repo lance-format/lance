@@ -46,17 +46,33 @@ public class TestVectorDataset implements AutoCloseable {
   public static final String vectorColumnName = "vec";
   public static final String indexName = "idx";
   private final Path datasetPath;
+  private final int vectorOffsetPerFragment;
+  private final int dimension;
   private Schema schema;
   private BufferAllocator allocator;
 
   public TestVectorDataset(Path datasetPath) {
+    this(datasetPath, 0);
+  }
+
+  public TestVectorDataset(Path datasetPath, int vectorOffsetPerFragment) {
+    this(datasetPath, vectorOffsetPerFragment, 32);
+  }
+
+  public TestVectorDataset(Path datasetPath, int vectorOffsetPerFragment, int dimension) {
     this.datasetPath = datasetPath;
+    this.vectorOffsetPerFragment = vectorOffsetPerFragment;
+    this.dimension = dimension;
   }
 
   public Dataset create() throws IOException {
+    return create(false);
+  }
+
+  public Dataset create(boolean enableStableRowIds) throws IOException {
     this.allocator = new RootAllocator();
     this.schema = createSchema();
-    return createDataset();
+    return createDataset(enableStableRowIds);
   }
 
   private Schema createSchema() {
@@ -69,7 +85,7 @@ public class TestVectorDataset implements AutoCloseable {
             new Field("s", FieldType.nullable(new ArrowType.Utf8()), null),
             new Field(
                 vectorColumnName,
-                FieldType.nullable(new ArrowType.FixedSizeList(32)),
+                FieldType.nullable(new ArrowType.FixedSizeList(dimension)),
                 Collections.singletonList(
                     new Field(
                         "item",
@@ -80,9 +96,13 @@ public class TestVectorDataset implements AutoCloseable {
     return new Schema(fields, metadata);
   }
 
-  private Dataset createDataset() throws IOException {
+  private Dataset createDataset(boolean enableStableRowIds) throws IOException {
     WriteParams writeParams =
-        new WriteParams.Builder().withMaxRowsPerGroup(10).withMaxRowsPerFile(200).build();
+        new WriteParams.Builder()
+            .withMaxRowsPerGroup(10)
+            .withMaxRowsPerFile(200)
+            .withEnableStableRowIds(enableStableRowIds)
+            .build();
 
     Dataset.create(allocator, datasetPath.toString(), schema, writeParams).close();
 
@@ -103,13 +123,15 @@ public class TestVectorDataset implements AutoCloseable {
       FixedSizeListVector vecVector = (FixedSizeListVector) root.getVector(vectorColumnName);
       Float4Vector vecItemsVector = (Float4Vector) vecVector.getDataVector();
 
+      int vectorOffset = batchIndex * vectorOffsetPerFragment;
       for (int i = 0; i < 80; i++) {
         int value = batchIndex * 80 + i;
         iVector.setSafe(i, value);
         sVector.setSafe(i, new Text("s-" + value));
 
-        for (int j = 0; j < 32; j++) {
-          vecItemsVector.setSafe(i * 32 + j, (float) (i * 32 + j));
+        for (int j = 0; j < dimension; j++) {
+          int component = i * dimension + j;
+          vecItemsVector.setSafe(component, (float) (vectorOffset + component));
         }
         // Mark the fixed-size list value as non-null
         vecVector.setNotNull(i);

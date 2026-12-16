@@ -132,7 +132,9 @@ impl ReferencedFiles {
             Ref::Unreferenceable | Ref::StagingManifest { .. } => false,
             Ref::DataFile(path) => self.data_paths.contains(path),
             Ref::BlobSidecar { path, data_file } => {
-                self.data_paths.contains(data_file) || self.managed_blob_paths.contains(path)
+                self.data_paths.contains(data_file)
+                    || self.sidecar_owners.contains(data_file)
+                    || self.managed_blob_paths.contains(path)
             }
             Ref::ManagedBlob(path) => self.managed_blob_paths.contains(path),
             Ref::DeletionFile(path) => self.delete_paths.contains(path),
@@ -309,6 +311,7 @@ mod tests {
     fn manifests_naming_one_of_each() -> ReferencedFiles {
         ReferencedFiles {
             data_paths: [path("data/abc.lance")].into(),
+            sidecar_owners: [path("data/nested.lance")].into(),
             managed_blob_paths: [path("_blobs/a/0001.blob"), path("data/old/0001.blob")].into(),
             delete_paths: [path("_deletions/0-1-2.arrow")].into(),
             tx_paths: [path("_transactions/1-abc.txn")].into(),
@@ -320,6 +323,7 @@ mod tests {
     #[rstest]
     #[case::data_file("data/abc.lance")]
     #[case::sidecar_by_parent_data_file("data/abc/0001.blob")]
+    #[case::sidecar_by_nested_data_file("data/nested/0001.blob")]
     #[case::sidecar_by_own_path("data/old/0001.blob")]
     #[case::managed_blob("_blobs/a/0001.blob")]
     #[case::deletion_file("_deletions/0-1-2.arrow")]

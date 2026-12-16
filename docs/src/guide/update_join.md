@@ -18,7 +18,7 @@ The `strategy` option accepts the following values:
 | Python value | Rust value | Behavior |
 | --- | --- | --- |
 | `"auto"` | `UpdateJoinStrategy::Auto` | Uses the hash join only while the right-hand side (RHS) is within both configured hash thresholds. Otherwise, uses the sort-merge join. This is the default. |
-| `"hash"` | `UpdateJoinStrategy::Hash` | Always builds the in-memory hash join. Hash thresholds, the external memory pool, and the temporary-disk limit do not constrain this strategy. |
+| `"hash"` | `UpdateJoinStrategy::Hash` | Always builds the in-memory hash join for the RHS. Hash thresholds and the temporary-disk limit do not constrain this strategy, and `external_memory_pool_bytes` does not cap the in-memory RHS hash table, although LHS fragment decoding still honors the effective memory budget. |
 | `"sort_merge"` | `UpdateJoinStrategy::SortMerge` | Uses the spillable external plan for every non-empty update input. |
 
 Use `auto` for most workloads. It retains the lower overhead of the hash join for small inputs and
@@ -46,8 +46,8 @@ estimate includes Arrow buffers, join keys, and estimated per-row hash-table ove
 the serialized or on-disk size of the input. It is a selection estimate, not a hard memory limit.
 
 The external memory pool is not part of automatic strategy selection. Changing
-`external_memory_pool_bytes` controls the chosen sort-merge execution but does not change which
-strategy `auto` selects.
+`external_memory_pool_bytes` controls the sort-merge DataFusion pool and LHS fragment-decode
+budgeting, but does not change which strategy `auto` selects.
 
 ## Python usage
 
@@ -125,7 +125,7 @@ All sizes are integer byte counts.
 | `strategy` | `auto` | All inputs | Selects automatic, hash, or sort-merge execution. |
 | `max_hash_rows` | 250,000 | `auto` | Largest RHS row count still eligible for the hash join. |
 | `max_hash_bytes` | 1 GiB | `auto` | Largest estimated RHS allocation still eligible for the hash join. |
-| `external_memory_pool_bytes` | See below | Sort-merge | Size of the DataFusion memory pool used by the external plan. It must be greater than zero. |
+| `external_memory_pool_bytes` | See below | All strategies | Size of the DataFusion memory pool used by sort-merge and the effective LHS fragment-decode budget for both hash and sort-merge. It must be greater than zero. |
 | `max_temp_directory_bytes` | See below | Sort-merge | Maximum temporary spill-directory usage. It must be greater than zero. The update fails with a resource-exhaustion error if the limit is insufficient. |
 
 Per-operation settings take precedence over environment variables. If an external memory pool is
@@ -154,9 +154,25 @@ representations of the input. Required spill capacity can therefore be larger th
 
 ## Memory behavior
 
-`external_memory_pool_bytes` bounds memory registered by DataFusion operators. It does not place a
+`external_memory_pool_bytes` bounds memory registered by DataFusion operators (in `sort_merge`)
+and sets the LHS fragment-decode budget (in both `hash` and `sort_merge`). It does not place a
 hard bound on total resident set size (RSS). The process also contains input and output Arrow
 buffers, fragment readers and writers, runtime state, and memory retained by the system allocator.
+
+### Legacy format oversized-unit refusal
+
+When reading legacy Lance V1 fragments (whose row groups are indivisible) or legacy Lance V2.0
+fragments with an indivisible single row, compressed page, or eagerly-retained dictionary page
+that exceeds the effective memory budget, `update_columns` rejects the operation before reading
+or decoding the oversized payload instead of risking an out-of-memory kill:
+
+- **Rust**: returns `lance::Error::NotSupported`.
+- **Python**: raises `NotImplementedError`.
+- **Java**: throws `java.lang.UnsupportedOperationException`.
+
+To proceed on such legacy fragments, raise `external_memory_pool_bytes` (or `LANCE_MEM_POOL_SIZE`)
+to fit the indivisible unit, or rewrite the dataset/fragment to Lance V2.1+ format so rows can be
+streamed in bounded batches.
 
 On Linux systems using glibc, applications that need lower RSS can limit the number of allocator
 arenas before starting the process:

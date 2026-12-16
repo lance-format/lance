@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
-#![allow(clippy::print_stdout)]
 
 use std::sync::Arc;
 
@@ -14,7 +13,7 @@ use futures::TryStreamExt;
 use lance_testing::pprof::{Output, PProfProfiler};
 use rand::Rng;
 
-use lance::dataset::{Dataset, WriteMode, WriteParams, builder::DatasetBuilder};
+use lance::dataset::{Dataset, WriteParams, builder::DatasetBuilder};
 use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
 use lance_arrow::{FixedSizeListArrayExt, as_fixed_size_list_array};
@@ -24,13 +23,19 @@ use lance_index::{
 };
 use lance_linalg::distance::MetricType;
 
+const NUM_ROWS: usize = 100_000;
+const BATCH_SIZE: usize = 10_000;
+const DIMENSION: i32 = 128;
+const K: usize = 10;
+
 fn bench_ivf_pq_index(c: &mut Criterion) {
-    // default tokio runtime
     let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        create_file(std::path::Path::new("./vec_data.lance"), WriteMode::Create).await
-    });
-    let dataset = rt.block_on(async { Dataset::open("./vec_data.lance").await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vec_data.lance");
+    let uri = path.to_str().unwrap();
+    rt.block_on(create_file(uri));
+    let dataset = rt.block_on(Dataset::open(uri)).unwrap();
+    assert_eq!(rt.block_on(dataset.count_rows(None)).unwrap(), NUM_ROWS);
     let first_batch = rt.block_on(async {
         dataset
             .scan()
@@ -49,118 +54,81 @@ fn bench_ivf_pq_index(c: &mut Criterion) {
         as_fixed_size_list_array(&vector_column).value(rng.random_range(0..vector_column.len()));
     let q: &Float32Array = as_primitive_array(&value);
 
-    c.bench_function(
-        format!("Flat_Index(d={},top_k=10,nprobes=10)", q.len()).as_str(),
-        |b| {
-            b.to_async(&rt).iter(|| async {
-                let results = dataset
-                    .scan()
-                    .nearest("vector", q, 10)
-                    .unwrap()
-                    .minimum_nprobes(10)
-                    .try_into_stream()
-                    .await
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
-                assert!(!results.is_empty());
-            })
-        },
-    );
-
-    c.bench_function(
-        format!("Ivf_PQ_Refine(d={},top_k=10,nprobes=10, refine=2)", q.len()).as_str(),
-        |b| {
-            b.to_async(&rt).iter(|| async {
-                let results = dataset
-                    .scan()
-                    .nearest("vector", q, 10)
-                    .unwrap()
-                    .minimum_nprobes(10)
-                    .refine(2)
-                    .try_into_stream()
-                    .await
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
-                assert!(!results.is_empty());
-            })
-        },
-    );
-
-    // reopen with no index caching to test IO overhead
-    let dataset = rt.block_on(async {
-        DatasetBuilder::from_uri("./vec_data.lance")
-            .with_index_cache_size_bytes(0)
-            .load()
-            .await
-            .unwrap()
-    });
-
-    c.bench_function(
-        format!(
-            "Ivf_PQ_NoCache(d={},top_k=10,nprobes=32, refine=1)",
-            q.len()
+    let uncached = rt
+        .block_on(
+            DatasetBuilder::from_uri(uri)
+                .with_index_cache_size_bytes(0)
+                .load(),
         )
-        .as_str(),
-        |b| {
+        .unwrap();
+
+    for (case, dataset, probes, refine) in [
+        ("Flat", &dataset, None, None),
+        ("Ivf_PQ_Refine", &dataset, Some(10), Some(2)),
+        ("Ivf_PQ_NoCache", &uncached, Some(32), None),
+    ] {
+        let scan = || {
+            let mut scan = dataset.scan();
+            scan.nearest("vector", q, K).unwrap();
+            if let Some(n) = probes {
+                scan.nprobes(n);
+            } else {
+                scan.use_index(false);
+            }
+            if let Some(factor) = refine {
+                scan.refine(factor);
+            }
+            scan
+        };
+        let plan = rt.block_on(scan().explain_plan(false)).unwrap();
+        assert_eq!(plan.contains("ANNIvf"), probes.is_some(), "{plan}");
+        if probes.is_none() {
+            assert!(plan.contains("KNNVectorDistance"), "{plan}");
+        }
+
+        let mut params = format!("rows={NUM_ROWS},d={DIMENSION},top_k={K}");
+        if let Some(n) = probes {
+            params.push_str(&format!(",nprobes={n}"));
+        }
+        if let Some(factor) = refine {
+            params.push_str(&format!(",refine={factor}"));
+        }
+        let name = format!("{case}({params})");
+        c.bench_function(&name, |b| {
             b.to_async(&rt).iter(|| async {
-                let results = dataset
-                    .scan()
-                    .nearest("vector", q, 10)
-                    .unwrap()
-                    .minimum_nprobes(32)
-                    .try_into_stream()
-                    .await
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
-                assert!(!results.is_empty());
+                let results = scan().try_into_batch().await.unwrap();
+                assert_eq!(results.num_rows(), K);
             })
-        },
-    );
+        });
+    }
 }
 
-async fn create_file(path: &std::path::Path, mode: WriteMode) {
+async fn create_file(test_uri: &str) {
     let schema = Arc::new(ArrowSchema::new(vec![Field::new(
         "vector",
         DataType::FixedSizeList(
             FieldRef::new(Field::new("item", DataType::Float32, true)),
-            128,
+            DIMENSION,
         ),
         false,
     )]));
 
-    let num_rows = 100_000;
-    let batch_size = 10000;
-    let batches: Vec<RecordBatch> = (0..(num_rows / batch_size))
-        .map(|_| {
-            RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(
-                    FixedSizeListArray::try_new_from_values(
-                        create_float32_array(num_rows * 128),
-                        128,
-                    )
-                    .unwrap(),
-                )],
-            )
-            .unwrap()
-        })
-        .collect();
-
-    let test_uri = path.to_str().unwrap();
-    std::fs::remove_dir_all(test_uri).map_or_else(|_| println!("{} not exists", test_uri), |_| {});
+    let batch_schema = schema.clone();
+    let batches = (0..NUM_ROWS).step_by(BATCH_SIZE).map(move |start| {
+        let rows = BATCH_SIZE.min(NUM_ROWS - start);
+        let vectors = FixedSizeListArray::try_new_from_values(
+            create_float32_array(rows * DIMENSION as usize),
+            DIMENSION,
+        )
+        .unwrap();
+        RecordBatch::try_new(batch_schema.clone(), vec![Arc::new(vectors)])
+    });
     let write_params = WriteParams {
-        max_rows_per_file: num_rows as usize,
-        max_rows_per_group: batch_size as usize,
-        mode,
+        max_rows_per_file: NUM_ROWS,
+        max_rows_per_group: BATCH_SIZE,
         ..Default::default()
     };
-    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
+    let reader = RecordBatchIterator::new(batches, schema);
     let mut dataset = Dataset::write(reader, test_uri, Some(write_params))
         .await
         .unwrap();
@@ -187,10 +155,9 @@ async fn create_file(path: &std::path::Path, mode: WriteMode) {
         .unwrap();
 }
 
-fn create_float32_array(num_elements: i32) -> Float32Array {
-    // generate an Arrow Float32Array with 10000*128 elements randomly
+fn create_float32_array(num_elements: usize) -> Float32Array {
     let mut rng = rand::rng();
-    let mut values = Vec::with_capacity(num_elements as usize);
+    let mut values = Vec::with_capacity(num_elements);
     for _ in 0..num_elements {
         values.push(rng.random_range(0.0..1.0));
     }

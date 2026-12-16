@@ -5,11 +5,10 @@ use lance_core::Error;
 use lance_table::format::IndexMetadata;
 use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_INDEX_NAME,
+    history::{FragReuseHistory, HistoryFormat, RetentionContext},
     metadata::is_tagged,
-    retention::{TrimRecord, compute_tagged_retention, split_trim_elements},
 };
 use lance_table::transaction::{Operation, Transaction};
-use roaring::RoaringBitmap;
 
 use crate::Table;
 use crate::commit::{CommitIndexHook, index::index_usability};
@@ -138,51 +137,26 @@ pub async fn derive_tagged_trim(
              upgrade to a newer version of Lance before trimming",
         ));
     }
-    let elements = split_trim_elements(&content)?;
+    let history = FragReuseHistory::decode(HistoryFormat::Tagged, content.into())?;
+    let is_usable = index_usability(index_hook);
     // The live fragments of the same snapshot `indices` was read from; the
     // commit-time rebase calls this again with the rebased dataset.
-    let retained = compute_tagged_retention(
-        &elements,
-        &indices,
-        dataset.state.fragment_bitmap.as_ref(),
-        index_usability(index_hook),
-    );
-
-    if retained.iter().all(|kept| *kept) {
+    let context = RetentionContext::new(&indices, dataset.state.fragment_bitmap.as_ref())
+        .with_usability(&is_usable);
+    let Some(trimmed) = history.trim(&context)? else {
         return Ok(TaggedTrimOutcome::NothingToTrim);
-    }
-    if retained.iter().all(|kept| !*kept) {
+    };
+    if trimmed.is_empty() {
         return Ok(TaggedTrimOutcome::Delete {
             current_entry: Box::new(entry),
         });
     }
 
-    let mut new_content = Vec::new();
-    let mut fragment_bitmap = RoaringBitmap::new();
-    for (element, kept) in elements.iter().zip(retained.iter()) {
-        if !kept {
-            continue;
-        }
-        new_content.extend_from_slice(&element.raw);
-        match &element.record {
-            TrimRecord::LegacyVersion(version) => {
-                fragment_bitmap.extend(version.old_frag_ids().iter().map(|&id| id as u32));
-                fragment_bitmap.extend(version.new_frag_ids().iter().map(|&id| id as u32));
-            }
-            TrimRecord::Transition(transition) => {
-                for digest in transition
-                    .sources
-                    .iter()
-                    .chain(transition.destinations.iter())
-                {
-                    fragment_bitmap.insert(digest.id as u32);
-                }
-            }
-        }
-    }
+    let new_content = trimmed.content().to_vec();
     // The filtered history must itself decode as a well-formed ledger.
     decode_frag_reuse_ledger_from_content(entry.index_version, &new_content).await?;
-    let new_entry = build_tagged_frag_reuse_entry(dataset, new_content, fragment_bitmap).await?;
+    let new_entry =
+        build_tagged_frag_reuse_entry(dataset, new_content, trimmed.lineage_fragments()).await?;
     Ok(TaggedTrimOutcome::Replace {
         new_entry: Box::new(new_entry),
         current_entry: Box::new(entry),

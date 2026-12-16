@@ -3,9 +3,9 @@
 
 use std::{any::Any, sync::Arc};
 
-use async_trait::async_trait;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use std::convert::TryFrom;

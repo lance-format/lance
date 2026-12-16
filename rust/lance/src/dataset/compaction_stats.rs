@@ -38,7 +38,7 @@ impl Dataset {
     /// # }
     /// ```
     pub fn column_layout_stats(&self) -> Vec<FragmentColumnLayoutStats> {
-        self.table_view().to_table().column_layout_stats()
+        lance_table_runtime::optimize::column_layout_stats(self.schema(), &self.manifest.fragments)
     }
 }
 

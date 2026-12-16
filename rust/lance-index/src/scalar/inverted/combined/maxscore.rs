@@ -64,6 +64,20 @@ pub(super) fn combined_maxscore(
     scoring: CombinedFieldsScoring,
     scorer: &CombinedFieldsBM25Scorer,
 ) -> Result<(BinaryHeap<Reverse<RankedDoc>>, MaxscoreStats)> {
+    combined_maxscore_with_row_order(cursors, dl_prime, limit, scoring, scorer, false, |doc| {
+        Ok(Some(doc))
+    })
+}
+
+pub(super) fn combined_maxscore_with_row_order<K: Ord>(
+    cursors: &mut [MaterializedTerm],
+    dl_prime: impl Fn(u64) -> f32,
+    limit: usize,
+    scoring: CombinedFieldsScoring,
+    scorer: &CombinedFieldsBM25Scorer,
+    admit_ties: bool,
+    row_key: impl Fn(u64) -> Result<Option<K>>,
+) -> Result<(BinaryHeap<Reverse<RankedDoc<K>>>, MaxscoreStats)> {
     let require_all_terms = scoring.operator == Operator::And;
     let num_terms = cursors.len();
     // Index tiebreak keeps the essential split deterministic.
@@ -82,7 +96,8 @@ pub(super) fn combined_maxscore(
         score_sum_upper_bound(partial, remaining, bound_factor) * scoring.boost
     };
 
-    let mut top: BinaryHeap<Reverse<RankedDoc>> = BinaryHeap::new();
+    let can_compete = |bound, threshold| bound > threshold || (admit_ties && bound == threshold);
+    let mut top: BinaryHeap<Reverse<RankedDoc<K>>> = BinaryHeap::new();
     let mut stats = MaxscoreStats::default();
     // The k-th score; pruning is armed only once the heap is full.
     let mut threshold = f32::NEG_INFINITY;
@@ -97,7 +112,10 @@ pub(super) fn combined_maxscore(
             // `threshold` only rises, so `split` only moves forward.
             while split < num_terms {
                 let bound = f64::from(cursors[order[split]].upper_bound());
-                if upper_bound(0.0, nonessential_upper_bound + bound) > threshold {
+                if can_compete(
+                    upper_bound(0.0, nonessential_upper_bound + bound),
+                    threshold,
+                ) {
                     break;
                 }
                 nonessential_upper_bound += bound;
@@ -172,7 +190,11 @@ pub(super) fn combined_maxscore(
         if require_all_terms && missing_term {
             continue;
         }
-        if top.len() >= limit && upper_bound(essential_score, nonessential_upper_bound) <= threshold
+        if top.len() >= limit
+            && !can_compete(
+                upper_bound(essential_score, nonessential_upper_bound),
+                threshold,
+            )
         {
             stats.pruned += 1;
             continue;
@@ -189,16 +211,22 @@ pub(super) fn combined_maxscore(
         stats.scored += 1;
 
         let score = scoring.scale_score(contrib.iter().sum())?;
-        // Strict `<`: a tie never displaces an incumbent, matching the prune.
+        let Some(key) = row_key(doc)? else {
+            continue;
+        };
+        let candidate = RankedDoc::new(key, score);
         if top.len() < limit {
-            top.push(Reverse(RankedDoc::new(doc, score)));
+            top.push(Reverse(candidate));
             if top.len() == limit {
                 threshold = top.peek().expect("heap is full").0.score.0;
                 split_dirty = true;
             }
-        } else if top.peek().is_some_and(|worst| worst.0.score.0 < score) {
+        } else if top.peek().is_some_and(|worst| {
+            worst.0.score.0 < score
+                || (admit_ties && score == worst.0.score.0 && candidate.row_id > worst.0.row_id)
+        }) {
             top.pop();
-            top.push(Reverse(RankedDoc::new(doc, score)));
+            top.push(Reverse(candidate));
             let new_threshold = top.peek().expect("heap is full").0.score.0;
             if new_threshold > threshold {
                 threshold = new_threshold;
@@ -299,15 +327,17 @@ mod tests {
     #[test]
     fn test_combined_maxscore_and_zero_boost_keeps_lowest_matching_row_ids() {
         let scorer = test_scorer();
-        let mut cursors = [
-            term(1.0, &[(0, 1.0), (2, 1.0), (4, 1.0), (6, 8.0)]),
-            term(2.0, &[(1, 1.0), (2, 1.0), (4, 1.0), (6, 8.0)]),
-        ];
+        let build = || {
+            [
+                term(1.0, &[(0, 1.0), (2, 1.0), (4, 1.0), (6, 8.0)]),
+                term(2.0, &[(1, 1.0), (2, 1.0), (4, 1.0), (6, 8.0)]),
+            ]
+        };
         let scoring = CombinedFieldsScoring {
             operator: Operator::And,
             boost: 0.0,
         };
-        let (top, _) = combined_maxscore(&mut cursors, dl_of, 2, scoring, &scorer).unwrap();
+        let (top, _) = combined_maxscore(&mut build(), dl_of, 2, scoring, &scorer).unwrap();
         let hits: Vec<_> = top
             .into_sorted_vec()
             .into_iter()
@@ -315,6 +345,25 @@ mod tests {
             .collect();
         let zero_score = 0.0_f32.to_bits();
         assert_eq!(hits, [(2, zero_score), (4, zero_score)]);
+
+        // All matching rows tie at a zero floor, including the last row,
+        // which arrives last and wins on its smaller mapped key.
+        let (mapped, _) = combined_maxscore_with_row_order(
+            &mut build(),
+            dl_of,
+            2,
+            scoring,
+            &scorer,
+            true,
+            |addr| Ok(Some((6 - addr, addr))),
+        )
+        .unwrap();
+        let addresses: Vec<_> = mapped
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(doc)| doc.row_id.0.1)
+            .collect();
+        assert_eq!(addresses, [6, 4]);
     }
 
     #[test]

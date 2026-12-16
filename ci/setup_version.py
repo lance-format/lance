@@ -15,14 +15,16 @@ def main():
     parser = argparse.ArgumentParser(description="Set the version of the package.")
     parser.add_argument("version", type=str, help="The version to set.")
     args = parser.parse_args()
+    version = args.version.strip()
+    if version.startswith(("v", "V")):
+        version = version[1:]
 
     with open("python/Cargo.toml", "r") as f:
         lines = f.readlines()
         for i, line in enumerate(lines):
             if line.startswith("version = "):
                 current_version = line.split('"')[1]
-                # Remove the v prefix
-                lines[i] = f'version = "{args.version[1:]}"\n'
+                lines[i] = f'version = "{version}"\n'
                 break
         else:
             raise ValueError("Could not find version in Cargo.toml")
@@ -35,7 +37,7 @@ def main():
     # This is different from the old process where the version was not bumped yet
     if parsed_version.is_prerelease:
         # Just ensure it's a valid version transition
-        print(f"Setting beta version: {current_version} -> {args.version[1:]}")
+        print(f"Setting beta version: {current_version} -> {version}")
     else:
         # For stable releases, version should already match
         assert (

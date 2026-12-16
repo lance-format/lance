@@ -4,6 +4,7 @@
 import gc
 import importlib
 import io
+import pickle
 import queue
 import random
 import shutil
@@ -18,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import lance
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -288,6 +290,15 @@ def test_blob_read_from_binary():
             assert f.read() in values[i]
 
 
+def test_blob_read_from_binary_with_nulls():
+    for blob_type in [pa.binary(), pa.large_binary()]:
+        values = pa.array([b"foo", None, b""], type=blob_type)
+        files = list(BlobColumn(values))
+        assert files[1] is None
+        assert files[0].read() == b"foo"
+        assert files[2].read() == b""
+
+
 def test_blob_reject_invalid_col():
     values = pa.array([1, 2, 3])
     with pytest.raises(ValueError, match="Expected a binary array"):
@@ -505,7 +516,53 @@ def dataset_with_mixed_blob_v2(tmp_path):
         max_rows_per_group=2,
     )
     assert len(dataset.get_fragments()) == 3
+    with pytest.raises(
+        (ValueError, OSError), match="allow_external_blob_outside_bases"
+    ):
+        lance.dataset(dataset.uri).to_table(blob_handling="all_binary")
+    dataset = lance.dataset(
+        dataset.uri, read_params={"allow_external_blob_outside_bases": True}
+    )
     return dataset, payloads
+
+
+@pytest.mark.parametrize("namespace", [False, True], ids=["uri", "namespace"])
+def test_external_blob_read_opt_in_survives_reopen(tmp_path, namespace):
+    source = tmp_path / "sample.bin"
+    source.write_bytes(b"shared")
+    uri = tmp_path / "dataset.lance"
+    table = pa.table({"blob": lance.blob_array([source.as_uri()])})
+    written = lance.write_dataset(
+        table, uri, data_storage_version="2.2", allow_external_blob_outside_bases=True
+    )
+    with pytest.raises(
+        (ValueError, OSError), match="allow_external_blob_outside_bases"
+    ):
+        written.to_table(blob_handling="all_binary")
+    read_params = {"allow_external_blob_outside_bases": True}
+    if namespace:
+        from lance_namespace import DescribeTableResponse, LanceNamespace
+
+        class FixtureNamespace(LanceNamespace):
+            def namespace_id(self):
+                return "blob-read-fixture"
+
+            def describe_table(self, request):
+                return DescribeTableResponse(location=str(uri))
+
+        opened = lance.dataset(
+            namespace_client=FixtureNamespace(),
+            table_id=["sample"],
+            read_params=read_params,
+        )
+        state = opened.checkout_version(1).__getstate__()
+        restored = type(opened).__deserialize__(*state)
+    else:
+        opened = lance.dataset(uri, read_params=read_params)
+        restored = pickle.loads(pickle.dumps(opened.checkout_version(1)))
+    assert restored.to_table(blob_handling="all_binary")["blob"].to_pylist() == [
+        b"shared"
+    ]
 
 
 def test_blob_files(dataset_with_blobs):
@@ -624,6 +681,36 @@ def test_blob_by_indices(tmp_path, dataset_with_blobs):
     blobs2 = dataset_with_blobs.take_blobs("blobs", ids=[0, (1 << 32) + 1])
     assert len(blobs) == len(blobs2)
     for b1, b2 in zip(blobs, blobs2):
+        with b1 as f1, b2 as f2:
+            assert f1.read() == f2.read()
+
+
+@pytest.mark.parametrize("selection_kind", ["ids", "addresses", "indices"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param([0, -1], id="list"),
+        pytest.param((0, -1), id="tuple"),
+        pytest.param(range(0, -2, -1), id="range"),
+        pytest.param([np.int64(0), np.int64(-1)], id="numpy-scalars"),
+        pytest.param(np.array([0, -1]), id="numpy-array"),
+        pytest.param(pa.array([0, -1], pa.int64()), id="arrow-array"),
+        pytest.param(pa.chunked_array([[0], [-1]]), id="chunked-array"),
+    ],
+)
+def test_take_blobs_rejects_negative_selection(
+    dataset_with_blobs, selection_kind, values
+):
+    match = f"{selection_kind} must be non-negative integers, got -1"
+    with pytest.raises(ValueError, match=match):
+        dataset_with_blobs.take_blobs("blobs", **{selection_kind: values})
+
+
+def test_take_blobs_accepts_range(dataset_with_blobs):
+    from_range = dataset_with_blobs.take_blobs("blobs", indices=range(2))
+    from_list = dataset_with_blobs.take_blobs("blobs", indices=[0, 1])
+    assert len(from_range) == len(from_list) == 2
+    for b1, b2 in zip(from_range, from_list):
         with b1 as f1, b2 as f2:
             assert f1.read() == f2.read()
 
@@ -1645,6 +1732,10 @@ def test_empty_external_object_without_range(tmp_path, mode):
         allow_external_blob_outside_bases=mode == "reference",
     )
 
+    if mode == "reference":
+        dataset = lance.dataset(
+            dataset.uri, read_params={"allow_external_blob_outside_bases": True}
+        )
     with dataset.take_blobs("blob", indices=[0])[0] as blob:
         assert blob.read() == b""
 
@@ -1922,7 +2013,7 @@ def test_blob_extension_inline_threshold_per_column(tmp_path):
 
     desc = ds.to_table(columns=["inline_blob", "packed_blob"])
     assert desc.column("inline_blob").chunk(0).field("kind").to_pylist() == [0]
-    assert desc.column("packed_blob").chunk(0).field("kind").to_pylist() == [1]
+    assert desc.column("packed_blob").chunk(0).field("kind").to_pylist() == [4]
 
 
 def test_blob_extension_threshold_metadata_persists_after_reopen(tmp_path):
@@ -2015,7 +2106,8 @@ def test_blob_extension_dedicated_threshold_precedes_inline_threshold(tmp_path):
                 inline_size_threshold=4096,
                 dedicated_size_threshold=1024,
             )
-        ]
+        ],
+        metadata={"lance.blob.managed": "false"},
     )
     table = pa.table({"blob": lance.blob_array([payload])}, schema=schema)
     ds = lance.write_dataset(
@@ -2040,6 +2132,7 @@ def test_blob_extension_write_external(tmp_path):
         data_storage_version="2.2",
         allow_external_blob_outside_bases=True,
     )
+    ds = lance.dataset(ds.uri, read_params={"allow_external_blob_outside_bases": True})
 
     blob = ds.take_blobs("blob", indices=[0])[0]
     assert blob.size() == 5
@@ -2469,6 +2562,11 @@ def test_prepared_managed_blob_sharing_lifecycle(tmp_path, version, nested, prep
 
     ds.tags.delete("shared")
     ds.cleanup_old_versions(retain_versions=1, delete_unverified=True)
+    # Deleted rows still reference the payload until compaction rewrites the file.
+    assert set(dataset_uri.glob("_blobs/*.blob")) == payload_files
+
+    ds.optimize.compact_files()
+    ds.cleanup_old_versions(retain_versions=1, delete_unverified=True)
     assert not list(dataset_uri.glob("_blobs/*.blob"))
     assert ds.take_blobs(blob_column, indices=[0]) == [None]
 
@@ -2476,7 +2574,7 @@ def test_prepared_managed_blob_sharing_lifecycle(tmp_path, version, nested, prep
 @pytest.mark.parametrize("base_id", [None, 7, 2**32 - 1])
 def test_managed_blob_writer_finish_column_and_commit_validation(tmp_path, base_id):
     dataset_uri = tmp_path / "prepared.lance"
-    payload_base = dataset_uri if base_id is None else dataset_uri / "payloads"
+    payload_base = dataset_uri if base_id is None else tmp_path / "payloads"
     writer = LanceFileSession(payload_base).open_managed_blob_writer(base_id=base_id)
     writer.write_blobs(pa.array([b"abc", b"", None]))
     field, values = writer.finish_column("blob")
@@ -2487,15 +2585,28 @@ def test_managed_blob_writer_finish_column_and_commit_validation(tmp_path, base_
     assert values.field("kind").to_pylist() == [4 if base_id is None else 5] * 2 + [
         None
     ]
-    table = pa.Table.from_arrays([values], schema=pa.schema([field]))
+    table = pa.Table.from_arrays(
+        [values],
+        schema=pa.schema([field], metadata={"lance.blob.managed": "false"}),
+    )
     with pytest.raises(
         OSError, match="requires schema metadata lance.blob.managed=true"
     ):
         lance.write_dataset(table, dataset_uri, data_storage_version="2.2")
-    table = table.replace_schema_metadata({"lance.blob.managed": "true"})
+    table = pa.Table.from_arrays([values], schema=pa.schema([field]))
     if base_id is not None:
         with pytest.raises(OSError, match=f"unknown base_id {base_id}"):
             lance.write_dataset(table, dataset_uri, data_storage_version="2.2")
+        nested_base = dataset_uri / "payloads"
+        with pytest.raises(
+            OSError, match=f"Managed blob base_id {base_id} .*nested inside table root"
+        ):
+            lance.write_dataset(
+                table,
+                dataset_uri,
+                data_storage_version="2.2",
+                initial_bases=[DatasetBasePath(nested_base.as_uri(), id=base_id)],
+            )
     table = table.take(pa.array([0, 0, 0, 1, 2]))
     ds = lance.write_dataset(
         table,
@@ -2544,6 +2655,34 @@ def test_blob_descriptor_array_builder_managed(base_id):
     ]
     with pytest.raises(ValueError, match="already finished"):
         builder.append_managed("_blobs/existing.blob", 0, 1)
+
+
+def test_new_blob_v2_table_enables_managed_blobs_by_default(tmp_path):
+    field = lance.blob_field("blob", inline_size_threshold=4)
+    payload = b"0123456789"
+
+    default_table = pa.table(
+        {"blob": lance.blob_array([payload])}, schema=pa.schema([field])
+    )
+    default_ds = lance.write_dataset(
+        default_table, tmp_path / "default.lance", data_storage_version="2.2"
+    )
+    assert default_ds.schema.metadata == {b"lance.blob.managed": b"true"}
+    assert default_ds.to_table().column("blob").chunk(0).field("kind").to_pylist() == [
+        4
+    ]
+
+    opt_out_schema = pa.schema([field], metadata={"lance.blob.managed": "false"})
+    opt_out_table = pa.table(
+        {"blob": lance.blob_array([payload])}, schema=opt_out_schema
+    )
+    opt_out_ds = lance.write_dataset(
+        opt_out_table, tmp_path / "opt_out.lance", data_storage_version="2.2"
+    )
+    assert opt_out_ds.schema.metadata == {b"lance.blob.managed": b"false"}
+    assert opt_out_ds.to_table().column("blob").chunk(0).field("kind").to_pylist() == [
+        1
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2950,7 +3089,10 @@ def test_blob_extension_write_fragments_external_outside_base_allowed(tmp_path):
         external_blob_mode="reference",
         allow_external_blob_outside_bases=True,
     )
-    ds = _commit_blob_fragments(dataset_uri, table.schema, fragments)
+    _commit_blob_fragments(dataset_uri, table.schema, fragments)
+    ds = lance.dataset(
+        dataset_uri, read_params={"allow_external_blob_outside_bases": True}
+    )
 
     blob = ds.take_blobs("blob", indices=[0])[0]
     assert blob.size() == 5
@@ -2974,7 +3116,10 @@ def test_blob_extension_write_fragments_transaction_external_outside_base_allowe
         external_blob_mode="reference",
         allow_external_blob_outside_bases=True,
     )
-    ds = lance.LanceDataset.commit(dataset_uri, transaction)
+    lance.LanceDataset.commit(dataset_uri, transaction)
+    ds = lance.dataset(
+        dataset_uri, read_params={"allow_external_blob_outside_bases": True}
+    )
 
     blob = ds.take_blobs("blob", indices=[0])[0]
     assert blob.size() == 5
@@ -3109,6 +3254,7 @@ def test_blob_extension_write_external_slice(tmp_path):
         data_storage_version="2.2",
         allow_external_blob_outside_bases=True,
     )
+    ds = lance.dataset(ds.uri, read_params={"allow_external_blob_outside_bases": True})
 
     blobs = ds.take_blobs("blob", indices=[0, 1, 2])
     assert len(blobs) == len(payloads)
@@ -3288,7 +3434,7 @@ def test_blob_v2_lazy_preserves_empty_and_null(tmp_path, values, has_sidecar):
         assert descriptions[0]["size"] == 0
     if has_sidecar:
         assert any(
-            description is not None and description["kind"] == 1
+            description is not None and description["kind"] == 4
             for description in descriptions
         )
         assert any(path.suffix == ".blob" for path in _dataset_file_set(dataset_path))
@@ -3604,6 +3750,38 @@ def test_scanner_to_pandas_blob_empty_result(dataset_for_pandas_blob_tests):
 
 
 @pytest.mark.parametrize(
+    ("name", "limit", "ignore_metadata", "expected_index"),
+    [
+        ("doc", None, False, pd.RangeIndex(10, 14, 2, name="doc")),
+        ("doc", 1, False, pd.RangeIndex(1)),
+        ("doc", 0, False, pd.RangeIndex(0)),
+        ("doc", None, True, pd.RangeIndex(2)),
+        (("feed", "id"), None, False, pd.RangeIndex(2)),
+    ],
+)
+def test_to_pandas_blob_only_range_index(
+    tmp_path, name, limit, ignore_metadata, expected_index
+):
+    columns = pd.MultiIndex.from_tuples(
+        [("meta", pd.Timestamp("2000-01-01", tz="UTC"))]
+    )
+    frame = pd.DataFrame(
+        [[1], [2]], columns=columns, index=pd.RangeIndex(10, 14, 2, name=name)
+    )
+    table = pa.Table.from_pandas(frame).append_column(
+        lance.blob_field("payload"), lance.blob_array([b"a", b"b"])
+    )
+    ds = lance.write_dataset(
+        table, tmp_path, max_rows_per_file=1, data_storage_version="2.2"
+    )
+    scan = ds.scanner(columns=["payload"], limit=limit)
+    actual = scan.to_pandas(blob_mode="lazy", ignore_metadata=ignore_metadata)
+    pd.testing.assert_index_equal(actual.index, expected_index, exact=True)
+    assert actual.columns.tolist() == ["payload"]
+    assert [blob.readall() for blob in actual["payload"]] == [b"a", b"b"][:limit]
+
+
+@pytest.mark.parametrize(
     "index",
     [
         pd.Index([71, 93], name="docid"),
@@ -3626,6 +3804,25 @@ def test_to_pandas_lazy_blob_with_stored_index(tmp_path, index, ignore_metadata)
     actual = ds.to_pandas(blob_mode="lazy", ignore_metadata=ignore_metadata)
     actual["attachment"] = [blob.readall() for blob in actual["attachment"]]
     pd.testing.assert_frame_equal(actual, expected)
+
+
+@pytest.mark.parametrize("blob_mode", ["descriptions", "bytes", "lazy"])
+def test_fragment_to_pandas_preserves_scan_ordering(tmp_path, blob_mode):
+    dataset = lance.write_dataset(
+        _complete_blob_table([2, 1, 4, 3], [b"two", b"one", b"four", b"three"]),
+        tmp_path,
+        max_rows_per_file=2,
+        data_storage_version="2.2",
+    )
+    fragment = dataset.get_fragments()[0]
+    ordering = ColumnOrdering("id")
+    scanner = fragment.scanner(order_by=[ordering], limit=1)
+
+    ordering.ascending = False
+    descending = fragment.scanner(order_by=[ordering], limit=1)
+    assert descending.to_table()["id"].to_pylist() == [2]
+    assert scanner.to_table()["id"].to_pylist() == [1]
+    assert scanner.to_pandas(blob_mode=blob_mode)["id"].tolist() == [1]
 
 
 def test_fragment_to_pandas_blob(dataset_for_pandas_blob_tests):
@@ -3726,7 +3923,7 @@ def test_write_nested_blob_v2_and_take_by_field_path(tmp_path):
     )
 
     desc = dataset.to_table(columns=["info.blob"]).column("info.blob").chunk(0)
-    assert desc.field("kind").to_pylist()[:2] == [0, 1]
+    assert desc.field("kind").to_pylist()[:2] == [0, 4]
 
     blobs = dataset.take_blobs("info.blob", indices=[0, 1])
     with blobs[0] as f:

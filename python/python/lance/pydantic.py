@@ -18,14 +18,15 @@ import inspect
 import sys
 import types
 from abc import ABC, abstractmethod
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from enum import Enum
+from numbers import Number
 from typing import Any, Callable, Dict, Generator, List, Type, Union, _GenericAlias
 
 import pyarrow as pa
 import pydantic
 
-from .dependencies import _check_for_numpy
+from .dependencies import _check_for_numpy, _dump_model, _enum_values
 from .dependencies import numpy as np
 
 _PYDANTIC_V2 = hasattr(pydantic, "GetCoreSchemaHandler")
@@ -216,9 +217,21 @@ def get_extras(field: Any, key: str) -> Any:
     """Get extra metadata (from `json_schema_extra`) off a pydantic field."""
     if hasattr(field, "json_schema_extra"):
         # Pydantic v2 FieldInfo
-        return (field.json_schema_extra or {}).get(key)
+        extra = field.json_schema_extra
+        return extra.get(key) if isinstance(extra, dict) else None
     # Pydantic v1 ModelField
     return (field.field_info.extra or {}).get("json_schema_extra", {}).get(key)
+
+
+class _MixedTupleInferenceError(TypeError):
+    pass
+
+
+def _is_mixed_tuple(annotation: Any) -> bool:
+    args = getattr(annotation, "__args__", ())
+    return getattr(annotation, "__origin__", None) is tuple and any(
+        arg is not Ellipsis and arg != args[0] for arg in args[1:]
+    )
 
 
 def _py_type_to_arrow_type(py_type: Type[Any], field: Any) -> pa.DataType:
@@ -256,6 +269,13 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: Any) -> pa.DataType:
                 f"{py_type}. Specify the element type, e.g. List[int] instead "
                 "of a bare List."
             )
+        if _is_mixed_tuple(py_type):
+            raise _MixedTupleInferenceError(
+                f"Cannot infer an Arrow list for {py_type}: all tuple elements must "
+                "have the same type. Use a nested BaseModel for named fields or "
+                "pass an explicit schema when writing (schema=dataset.schema "
+                "for compatible appends)."
+            )
         child = args[0]
         return _pydantic_list_child_to_arrow(child, field)
     raise TypeError(
@@ -263,15 +283,14 @@ def _py_type_to_arrow_type(py_type: Type[Any], field: Any) -> pa.DataType:
     )
 
 
+def _model_fields(model: Type[pydantic.BaseModel]) -> dict[str, Any]:
+    return model.model_fields if hasattr(model, "model_fields") else model.__fields__
+
+
 def _pydantic_model_to_fields(model: Type[pydantic.BaseModel]) -> List[pa.Field]:
-    if hasattr(model, "model_fields"):
-        # Pydantic v2
-        return [
-            _pydantic_to_field(name, field)
-            for name, field in model.model_fields.items()
-        ]
-    # Pydantic v1
-    return [_pydantic_to_field(name, field) for name, field in model.__fields__.items()]
+    return [
+        _pydantic_to_field(name, field) for name, field in _model_fields(model).items()
+    ]
 
 
 def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
@@ -397,6 +416,233 @@ def _pydantic_to_field(name: str, field: Any) -> pa.Field:
     return pa.field(name, dt, is_nullable(field))
 
 
+def _contains_integer_storage(dtype: pa.DataType) -> bool:
+    if isinstance(dtype, pa.BaseExtensionType):
+        return _contains_integer_storage(dtype.storage_type)
+    if pa.types.is_dictionary(dtype):
+        return _contains_integer_storage(dtype.value_type)
+    return (
+        pa.types.is_integer(dtype)
+        or pa.types.is_boolean(dtype)
+        or pa.types.is_temporal(dtype)
+        or any(
+            _contains_integer_storage(dtype.field(i).type)
+            for i in range(dtype.num_fields)
+        )
+    )
+
+
+def _checked_tuple_value(value, stored, annotation, model_field):
+    if not stored.is_valid:
+        return None
+    dtype = stored.type
+    if isinstance(dtype, pa.BaseExtensionType) or pa.types.is_dictionary(dtype):
+        return _checked_tuple_value(value, stored.value, annotation, model_field)
+    if isinstance(value, pa.Scalar):
+        value = value.as_py()
+    annotation = _unwrap_optional_annotation(annotation) or annotation
+    if pa.types.is_struct(dtype):
+        if isinstance(value, (dict, list)):
+            names = [field.name for field in dtype]
+            row = _model_row(value, names)
+            value = (row.get(name) for name in names)
+        fields = (
+            _model_fields(annotation)
+            if inspect.isclass(annotation)
+            and issubclass(annotation, pydantic.BaseModel)
+            else {}
+        )
+        items = []
+        for i, (item, field) in enumerate(zip(value, dtype, strict=True)):
+            child = fields.get(field.name)
+            child_type = (
+                _field_annotation(child)
+                if child is not None
+                else _sequence_item_type(annotation, i)
+            )
+            items.append(
+                _checked_tuple_value(
+                    item,
+                    stored[field.name],
+                    child_type,
+                    child if child is not None else model_field,
+                )
+            )
+        return tuple(items)
+    elif hasattr(stored, "values"):
+        if isinstance(value, dict):
+            value = value.items()
+        return [
+            _checked_tuple_value(
+                item, result, _sequence_item_type(annotation, i), model_field
+            )
+            for i, (item, result) in enumerate(zip(value, stored.values, strict=True))
+        ]
+    elif pa.types.is_date(dtype) and isinstance(value, datetime):
+        timestamp = _py_type_to_arrow_type(datetime, model_field)
+        return pa.scalar(value, type=timestamp).cast(dtype).as_py()
+    elif pa.types.is_temporal(dtype) and (
+        isinstance(value, (datetime, time, timedelta))
+        or (
+            _check_for_numpy(value)
+            and isinstance(value, (np.datetime64, np.timedelta64))
+        )
+    ):
+        source = pa.scalar(value)
+        if any(
+            same_kind(source.type) and same_kind(dtype)
+            for same_kind in (
+                pa.types.is_timestamp,
+                pa.types.is_time,
+                pa.types.is_duration,
+            )
+        ):
+            source.cast(dtype)
+    elif isinstance(value, Number):
+        result = stored.value if pa.types.is_temporal(dtype) else stored.as_py()
+        if isinstance(result, int):
+            integer = int(value)
+            if integer != result or value != integer:
+                raise ValueError(
+                    f"Tuple element {value!r} cannot be stored as {result!r}"
+                )
+    return value
+
+
+def _sequence_item_type(annotation, index):
+    args = getattr(annotation, "__args__", ())
+    origin = getattr(annotation, "__origin__", None)
+    if args and (origin is list or (origin is tuple and args[-1] is Ellipsis)):
+        return args[0]
+    if origin is tuple and index < len(args):
+        return args[index]
+    return None
+
+
+def _model_row(value, fields):
+    if isinstance(value, pa.StructScalar):
+        value = value.as_py()
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        if all(isinstance(key, str) for key in value):
+            return value.copy()
+        row = {}
+        for key, item in value.items():
+            name = (
+                key.decode("utf-8", errors="surrogateescape")
+                if isinstance(key, bytes)
+                else key
+            )
+            row.setdefault(name, item)
+        return row
+    if isinstance(value, tuple) and (
+        not value
+        or not all(
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and isinstance(item[0], (str, bytes))
+            for item in value
+        )
+    ):
+        return dict(zip(fields, value, strict=True))
+    # Use indices so Arrow can check the field names without coercing the values.
+    positions = pa.scalar(
+        [(name, i) for i, (name, _) in enumerate(value)],
+        type=pa.struct([(name, pa.int64()) for name in fields]),
+    ).as_py()
+    return {name: value[i][1] for name, i in positions.items() if i is not None}
+
+
+def _source_type_for_schema(values, annotation, field, target):
+    annotation = _unwrap_optional_annotation(annotation) or annotation
+    if _is_mixed_tuple(annotation):
+        values = [_enum_values(value, preserve_tuples=True) for value in values]
+        if _contains_integer_storage(target):
+            # Arrow can truncate Python floats when building an integer array.
+            column = pa.array(values, type=target)
+            values = [
+                _checked_tuple_value(value, scalar, annotation, field)
+                for value, scalar in zip(values, column, strict=True)
+            ]
+        return target, values
+    try:
+        dtype = _pydantic_type_to_arrow_type(annotation, field)
+    except _MixedTupleInferenceError:
+        args = getattr(annotation, "__args__", ())
+        if (
+            args
+            and getattr(annotation, "__origin__", None) in (list, tuple)
+            and isinstance(
+                target, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+            )
+        ):
+            rows = [list(row) if row is not None else None for row in values]
+            items = (item for row in rows if row is not None for item in row)
+            child, prepared = _source_type_for_schema(
+                items, args[0], field, target.value_type
+            )
+            prepared = (
+                iter(prepared) if prepared is not None else map(_enum_values, items)
+            )
+            return pa.list_(child), [
+                [next(prepared) for _ in row] if row is not None else None
+                for row in rows
+            ]
+        if (
+            inspect.isclass(annotation)
+            and issubclass(annotation, pydantic.BaseModel)
+            and pa.types.is_struct(target)
+        ):
+            fields = _model_fields(annotation)
+            rows = [_model_row(value, fields) for value in values]
+            source_schema = _prepare_pydantic_rows(annotation, rows, pa.schema(target))
+            return pa.struct(source_schema), rows
+        raise
+    return dtype, None
+
+
+def _prepare_pydantic_rows(model, rows, schema: pa.Schema) -> pa.Schema:
+    fields = _model_fields(model)
+    source_fields = []
+    prepared_columns = {}
+    for target in schema:
+        field = fields.get(target.name)
+        if field is not None:
+            values = (
+                row[target.name] if row is not None and target.name in row else None
+                for row in rows
+            )
+            source_type, prepared = _source_type_for_schema(
+                values, _field_annotation(field), field, target.type
+            )
+            if prepared is not None:
+                prepared_columns[target.name] = prepared
+            source_fields.append(pa.field(target.name, source_type, is_nullable(field)))
+    for i, row in enumerate(rows):
+        if row is not None:
+            if prepared_columns:
+                rows[i] = {
+                    name: prepared_columns[name][i]
+                    if name in prepared_columns
+                    else _enum_values(row[name])
+                    for name in fields
+                    if name in row
+                }
+            else:
+                rows[i] = _enum_values(row)
+    return pa.schema(source_fields)
+
+
+def _pydantic_table_with_schema(model, data, schema: pa.Schema) -> pa.Table:
+    fields = _model_fields(model)
+    if list(fields) != schema.names:
+        raise ValueError(f"Model fields {list(fields)} do not match {schema.names}")
+    rows = [_dump_model(item, use_field_names=True) for item in data]
+    source_schema = _prepare_pydantic_rows(model, rows, schema)
+    return pa.Table.from_pylist(rows, schema=source_schema).cast(schema)
+
+
 def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
     """Convert a [Pydantic Model][pydantic.BaseModel] to a
        [PyArrow Schema][pyarrow.Schema].
@@ -416,6 +662,13 @@ def pydantic_to_schema(model: Type[pydantic.BaseModel]) -> pa.Schema:
     -------
     pyarrow.Schema
         The Arrow Schema
+
+    Raises
+    ------
+    TypeError
+        If a tuple has different element types, Lance cannot infer an Arrow
+        list for it. Use a nested ``BaseModel`` for named fields, or pass an
+        explicit Arrow schema when writing.
 
     Examples
     --------

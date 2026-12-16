@@ -52,6 +52,7 @@ use crate::dataset::Dataset;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::ivf::IVFIndex;
+use crate::index::vector::ivf::search_memory::{PartitionReservation, with_partition_holder};
 use crate::index::vector::ivf::v2::GLOBAL_TOPK_CHUNK_BYTES;
 use crate::io::exec::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
 use crate::{Error, Result};
@@ -452,25 +453,27 @@ pub async fn warp_score(
             let pre_filter = segment_filters[segment_id].clone();
             let to_similarity = conversions[segment_id];
             async move {
-                let prepared = if segment.index.partition_size(partition) == 0 {
-                    None
+                let (prepared, holder) = if segment.index.partition_size(partition) == 0 {
+                    (None, None)
                 } else {
                     let queries = tokens
                         .iter()
                         .map(|&token| partition_query(selection, segment, token, partition))
                         .collect::<Vec<_>>();
-                    Some(
+                    let (prepared, holder) = with_partition_holder(
                         segment
                             .index
-                            .prepare_partition_rows(partition, &queries, pre_filter, metrics)
-                            .await?,
+                            .prepare_partition_rows(partition, &queries, pre_filter, metrics),
                     )
+                    .await;
+                    (Some(prepared?), Some(holder))
                 };
                 Result::Ok(PreparedPartition {
                     index: segment.index.clone(),
                     to_similarity,
                     tokens,
                     prepared,
+                    _holder: holder,
                 })
             }
         })
@@ -560,6 +563,8 @@ struct PreparedPartition {
     tokens: Vec<usize>,
     /// The prepared scan; `None` for an empty partition.
     prepared: Option<PreparedPartitionRows>,
+    /// Keeps the read reservations of what the scan loaded until it is scored.
+    _holder: Option<Arc<PartitionReservation>>,
 }
 
 impl PreparedPartition {
@@ -646,6 +651,7 @@ fn score_batch(
             to_similarity,
             tokens,
             prepared,
+            _holder,
         } in partitions
         {
             let Some(prepared) = prepared else {
@@ -1089,7 +1095,7 @@ impl ExecutionPlan for WarpExec {
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let pre_filter = build_prefilter(
-            context,
+            context.clone(),
             partition,
             &self.prefilter_source,
             self.dataset.clone(),
@@ -1105,7 +1111,8 @@ impl ExecutionPlan for WarpExec {
         let query = self.query.clone();
         let dim = self.dim;
         let params = self.params;
-        let metrics = AnnIndexMetrics::new(&self.metrics, partition);
+        let metrics = AnnIndexMetrics::new(&self.metrics, partition)
+            .with_read_budget(&self.dataset.session, &context);
         let reduction_metrics = WarpReductionMetrics::new(&self.metrics, partition);
 
         let search = async move {

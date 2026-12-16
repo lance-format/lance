@@ -92,10 +92,8 @@ async fn apply_deletion(
     .unwrap();
 
     let deletion_file = fragment.deletion_file.as_ref().unwrap();
-    let key = DeletionFileKey {
-        fragment_id: fragment.id,
-        deletion_file,
-    };
+    let key =
+        DeletionFileKey::try_new(fragment.id, deletion_file, &dataset.manifest.base_paths).unwrap();
     dataset
         .table_state
         .metadata_cache

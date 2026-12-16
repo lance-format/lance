@@ -118,9 +118,8 @@ payload kind.
 Positions and sizes count bytes from the beginning of the selected object.
 The exclusive end is `position + size`; arithmetic must not overflow.
 
-Packed and Dedicated remain the default out-of-line storage kinds without the
-[Managed opt-in](#capability-and-compatibility). They are not deprecated by this
-specification.
+Packed and Dedicated are valid out-of-line storage kinds and are not deprecated
+by this specification.
 
 | Kind | Object | `position` | `size` | `blob_id` | `blob_uri` |
 |---|---|---|---|---|---|
@@ -162,6 +161,34 @@ objects and truncated ranges may fail only when read.
 Both Managed kinds use a non-empty canonical relative `blob_uri`: no `://`,
 backslashes, leading or trailing slash, empty components, or `.` or `..`
 components.
+
+Every Managed reference must use one of these canonical payload paths
+relative to the resolved base.
+
+- `_blobs/<path>.blob`, including nested object names.
+- An adopted sidecar, `data/<stem>/<encoded_blob_id>.blob` at a dataset
+  root or `<stem>/<encoded_blob_id>.blob` at a non-dataset base. The encoded
+  ID is exactly 32 binary digits with at least one `1`, as specified in [Sidecar Resolution](#sidecar-resolution).
+- The transitional upload path `_blobs/<namespace>/<attempt>/<object>.payload`.
+
+Every top-level directory beginning with `_` except `_blobs/` is reserved,
+including `_versions/`, `_indices/`, `_deletions/`, `_transactions/` and `_fri/`.
+
+Registering a base inside the owning table root for Managed payloads is
+unsupported. Writers and committers must reject Managed references to such
+bases even when `blob_uri` is canonical relative to the base. For a table
+rooted at `T`, base `T/_blobs` is invalid both for `receipt.blob` and for
+`_blobs/<uuid>.blob` written via `target_bases`. Use base `T` with `blob_uri`
+`_blobs/receipt.blob` for the first object.
+
+Cleanup must validate Managed paths and base bindings in all participating
+snapshots, including every branch in a cleanup cascade. If any Managed path
+is noncanonical or any Managed reference uses a registered base nested inside
+the owning table root, cleanup must report an error and abort the entire
+operation before deleting anything, even if only an older snapshot contains
+the invalid reference.
+
+Resolve the base according to the descriptor kind.
 
 - **Kind 4:** locate the row's fragment and the `DataFile` supplying the blob
   field. Use that file's `base_id` binding, or the current dataset root if absent.
@@ -232,10 +259,11 @@ ID. Both sidecar kinds, like Managed objects, contain raw bytes without framing.
 
 ## Writer Policy
 
-Without the [Managed opt-in](#capability-and-compatibility), byte inputs use
-Inline, Packed, or Dedicated according to placement thresholds. With the opt-in,
-out-of-line payloads use Managed kinds instead; packing multiple values and
+Writers choose Inline, Packed, Dedicated, or Managed descriptors for byte inputs
+according to their storage and placement policy; packing multiple values and
 dedicating an object to one value do not require different Managed kinds.
+Writers that emit Managed descriptors or rely on Managed retention must activate
+`FLAG_MANAGED_BLOBS` (see [Capability and Compatibility](#capability-and-compatibility)).
 Readers always follow the recorded descriptor, independent of placement policy.
 
 In **reference mode**, URI input becomes External without copying bytes.
@@ -281,17 +309,28 @@ Packed and Dedicated cannot be copied unchanged into a different data-file
 namespace. Resolve the sidecar first, then record its relative path, including
 `data/` when appropriate. For any Managed rewrite, use kind 5 when retaining
 an explicit source base; kind 4 requires the destination file to resolve to
-the same implicit base. Ordinary row compaction does not repack Managed objects
-or reclaim their unused ranges. Without the opt-in, compaction uses byte-input
-placement for Lance-owned payloads.
+the same implicit base. Ordinary row compaction does not repack Managed objects or reclaim their unused
+ranges. Writers not using Managed storage rewrite Lance-owned payloads using
+their byte-input placement policy.
 
 ### Garbage Collection
 
 Protected snapshots include the latest version, retained history, tags, and
-branch references under the table's cleanup policy. Managed liveness is the
-union of references from their live rows. Cleanup follows each snapshot's
-schema, descriptor files, deletion state, and base bindings, including nested
-fields. It needs no payload reads or per-object manifest inventory.
+branch references, including untagged descendants using parent storage.
+Managed liveness is the
+union of references in active physical file-column pairs across those snapshots.
+For each Blob v2 leaf in the snapshot schema, including leaves under Struct,
+List and LargeList, follow its physical column mapping in every base data file
+and overlay that contains the field. Resolve descriptors with that snapshot's
+base bindings. A missing mapping for such a field in a 2.2 or 2.3 file is an
+error. Earlier files and legacy Inline columns contribute no Managed references.
+
+Read all slots without applying deletion vectors or merging overlay coverage.
+A deletion vector alone leaves the payload readable with `include_deleted_rows`
+while the fragment is unchanged. Both `drop_columns` and `replace_column`
+immediately release the old mapping in the new snapshot, even if sibling
+columns keep the same file. Cleanup can reclaim exclusive objects once no
+protected snapshot uses that mapping or otherwise references those objects.
 
 Inline lifetime follows its data file. Packed and Dedicated sidecars remain
 protected by their owning data files, and adopted sidecars also remain
@@ -299,8 +338,17 @@ protected by Managed references. Any live range retains the whole object;
 removing the producing data file or deleting other ranges does not free it.
 External objects are never deleted by Lance.
 
+For a compliance purge, compact affected columns to remove deleted Inline
+values and release dedicated objects and fully dead packs. Ordinary compaction
+preserves the live ranges of a shared pack in place. Force pack evacuation
+(rewrite all surviving ranges into new objects) to purge holes in such packs.
+Remove tags and branches that pin the old data, expire the old snapshots, and
+run cleanup to remove the released objects and files.
+
 Cleanup may delete unreferenced objects only within its own storage namespace
-and under the rules for expired versions and uncommitted objects. References
+and under the rules for expired versions and uncommitted objects. An ambiguous
+store match protects a retained object but cannot prove that an object was
+committed in an expired version. References
 must be established before deletion; failures reading required manifests or
 descriptors must stop cleanup. Referencing another dataset's base does not grant
 deletion authority, and a missing source manifest does not prove descendant
@@ -312,26 +360,31 @@ A shallow clone preserves source locations, including kind 4's implicit base
 through `DataFile.base_id`. It relies on continued source retention, such as a
 source tag, and does not independently extend object lifetime.
 
-A deep clone copies Lance-owned payloads into destination storage. Local Managed
-objects keep their relative paths, allowing their descriptor files to be copied
-unchanged. Registered-base objects are copied and their references rebound to
-the destination. The clone must survive removal of the source dataset. External
+A deep clone guarantees payload fidelity only for rows live after applying
+source deletion vectors. Deleted slots may be blank in the clone and must not
+retain references to uncopied Managed objects in base files or overlays.
+The clone must validate Managed payload paths and base bindings even when
+copying descriptor files unchanged. Local Managed objects keep their relative
+paths, allowing files without deletions to be copied unchanged.
+Registered-base objects are copied and their references rebound to the
+destination. The clone must survive removal of the source dataset. External
 references remain externally owned in both clone modes.
 
 ## Capability and Compatibility
 
-Schema metadata `lance.blob.managed = "true"` opts writes and compaction into
-Managed storage. Absent metadata or `"false"` selects the existing placement
-policy; other values are invalid. Prepared Managed references require the opt-in.
-Committing `"true"` activates `FLAG_MANAGED_BLOBS = 16384` (`1 << 14`) in both
-`reader_feature_flags` and `writer_feature_flags`, even without new blob files.
-A manifest with only one bit set is invalid.
+`FLAG_MANAGED_BLOBS = 16384` (`1 << 14`) in both `reader_feature_flags` and
+`writer_feature_flags` declares that a table may contain Managed descriptors or
+sidecars adopted across data-file rewrites. A manifest with only one bit set is
+invalid. Writers must set both bits before or when publishing Managed
+descriptors; writer defaults and configuration controls are implementation
+choices (see the
+[Blob Columns guide](../../guide/blob.md#managed-objects-and-client-compatibility)).
 
-Both bits remain set in subsequent versions, including after removing the
-opt-in, dropping blob fields, or restoring an older snapshot. Activation does
-not rewrite existing files: flagged snapshots can contain all six kinds, and
-supporting readers must understand Packed and Dedicated as well as Managed.
-Clients without the capability must reject flagged snapshots.
+Both bits remain set in subsequent versions, including after dropping blob
+fields or restoring an older snapshot. Activation does not rewrite existing
+files: flagged snapshots can contain all six kinds, and supporting readers must
+understand Packed and Dedicated as well as Managed. Clients without the
+capability must reject flagged snapshots.
 
 Before enabling Managed storage, upgrade or stop **all** maintenance clients.
 Older clients can run cleanup through cached handles or unflagged historical

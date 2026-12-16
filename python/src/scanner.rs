@@ -28,7 +28,7 @@ use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
 use futures::{Stream, TryStreamExt};
 use lance::dataset::scanner::{
-    ColumnOrdering, ExecutionSummaryCounts, QueryFilter, RowAddrTreeMap,
+    ColumnOrdering, ExecutionSummaryCounts, QueryFilter, RowAddrTreeMap, SplitOptions,
 };
 use lance_arrow::RecordBatchExt;
 use lance_index::scalar::FullTextSearchQuery;
@@ -237,6 +237,34 @@ impl Scanner {
         Ok((scanner, name))
     }
 
+    /// Plan splits as `(fragment_id, row_offset, row_count)` slices.
+    #[pyo3(signature = (max_rows=None, max_bytes=None))]
+    fn plan_splits(
+        self_: PyRef<'_, Self>,
+        max_rows: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> PyResult<Vec<Vec<(u32, u64, u64)>>> {
+        let scanner = self_.scanner.clone();
+        let options = SplitOptions {
+            max_rows,
+            max_bytes,
+        };
+        let splits = rt()
+            .spawn(Some(self_.py()), async move {
+                scanner.plan_splits(&options).await
+            })?
+            .infer_error()?;
+        Ok(splits
+            .into_iter()
+            .map(|split| {
+                split
+                    .into_iter()
+                    .map(|slice| (slice.fragment_id, slice.row_offset, slice.row_count))
+                    .collect()
+            })
+            .collect())
+    }
+
     #[pyo3(signature = (output_limit=None))]
     fn to_pyarrow(
         self_: PyRef<'_, Self>,
@@ -337,7 +365,7 @@ pub struct PyFullTextQuery {
 #[pymethods]
 impl PyFullTextQuery {
     #[staticmethod]
-    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None))]
+    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None, json_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn match_query(
         query: String,
@@ -348,6 +376,7 @@ impl PyFullTextQuery {
         operator: &str,
         prefix_length: u32,
         document_granularity: Option<&str>,
+        json_path: Option<&str>,
     ) -> PyResult<Self> {
         let mut query = MatchQuery::new(query)
             .with_column(Some(column))
@@ -364,6 +393,9 @@ impl PyFullTextQuery {
                 DocumentGranularity::try_from(document_granularity)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?,
             );
+        }
+        if let Some(json_path) = json_path {
+            query = query.with_json_path(json_path).infer_error()?;
         }
         Ok(Self {
             inner: query.into(),

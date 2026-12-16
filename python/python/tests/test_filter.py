@@ -247,6 +247,7 @@ def test_illegal_predicates(dataset):
         "str > 10",
         "str AN",
         "🥞",
+        "int > 0 LIMIT 1",
     ]
     for expr in bad_parse:
         with pytest.raises(ValueError, match="Invalid user input: *"):

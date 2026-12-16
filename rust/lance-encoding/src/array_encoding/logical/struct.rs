@@ -462,6 +462,37 @@ impl ChildState {
             dictionary_rows,
         })
     }
+
+    /// Sums known variable-width payload bytes across queued pages independently,
+    /// preserving earlier pages' known bytes even when a later page reports an
+    /// unknown width (`u64::MAX` sentinel from `PrimitiveFieldDecoder::max_rows_to_drain`).
+    /// Also returns whether every covered page reported a known width.
+    fn known_prefix_bytes_with_completeness(&self, num_rows: u64) -> Result<(u64, bool)> {
+        let mut remaining = num_rows;
+        let mut known_bytes = 0u64;
+        let mut all_known = true;
+        for page in &self.scheduled {
+            if remaining == 0 {
+                break;
+            }
+            let rows_in_page = page.rows_left().min(remaining);
+            if rows_in_page == 0 {
+                continue;
+            }
+            let limit = page.max_rows_to_drain(rows_in_page, u64::MAX)?;
+            if limit.bytes < u64::MAX {
+                known_bytes = known_bytes.saturating_add(limit.bytes);
+            } else {
+                all_known = false;
+            }
+            remaining -= rows_in_page;
+        }
+        Ok((known_bytes, all_known && remaining == 0))
+    }
+
+    fn known_prefix_bytes(&self, num_rows: u64) -> Result<u64> {
+        Ok(self.known_prefix_bytes_with_completeness(num_rows)?.0)
+    }
 }
 
 // Wrapper around ChildState that orders using rows_unawaited
@@ -515,6 +546,74 @@ impl SimpleStructDecoder {
     pub(crate) fn with_column_contexts(mut self, contexts: Vec<ColumnContext>) -> Self {
         self.column_contexts = Some(contexts.into());
         self
+    }
+
+    /// Sum known variable-width payload bytes across all direct `Utf8`/`Binary`
+    /// children for a candidate prefix of `rows` rows.
+    ///
+    /// Strictly monotonically non-decreasing in `rows` even across mixed
+    /// known-width and unknown-width pages.
+    pub(crate) fn known_byte_array_prefix_bytes(&self, rows: u64) -> Result<u64> {
+        let mut total = 0u64;
+        for (child, field) in self.children.iter().zip(self.child_fields.iter()) {
+            if matches!(field.data_type(), DataType::Utf8 | DataType::Binary) {
+                total = total.saturating_add(child.known_prefix_bytes(rows)?);
+            }
+        }
+        Ok(total)
+    }
+
+    /// Sum known variable-width payload bytes across all direct `Utf8`/`Binary`
+    /// children, returning `None` if any `Utf8`/`Binary` child spans a page with
+    /// unknown byte width.
+    pub(crate) fn exact_byte_array_prefix_bytes(&self, rows: u64) -> Result<Option<u64>> {
+        let mut total = 0u64;
+        let mut saw_byte_array = false;
+        for (child, field) in self.children.iter().zip(self.child_fields.iter()) {
+            if matches!(field.data_type(), DataType::Utf8 | DataType::Binary) {
+                saw_byte_array = true;
+                let (bytes, all_known) = child.known_prefix_bytes_with_completeness(rows)?;
+                if !all_known {
+                    return Ok(None);
+                }
+                total = total.saturating_add(bytes);
+            }
+        }
+        Ok(saw_byte_array.then_some(total))
+    }
+
+    /// Soft byte-target prefix limit for V2.0 `BatchDecodeStream`, separate from
+    /// hard Arrow i32-offset / dictionary safety checks. Always returns at least
+    /// 1 row when `max_rows > 0` so an oversized singleton drains cleanly.
+    pub(crate) fn soft_byte_limit(&self, max_rows: u64, soft_byte_budget: u64) -> Result<u64> {
+        if max_rows <= 1 {
+            return Ok(max_rows);
+        }
+        let estimated = |rows: u64| -> Result<u64> {
+            let payload = self.known_byte_array_prefix_bytes(rows)?;
+            if payload == 0 {
+                Ok(0)
+            } else {
+                // Charge Arrow i32 offsets (4 B), validity/alignment, and downstream
+                // system columns (e.g. 8 B `_rowaddr`) so batches stay under
+                // `rechunk_stream_by_size` without leaving tiny remainder slices.
+                Ok(payload.saturating_add(rows.saturating_mul(16)))
+            }
+        };
+        if estimated(max_rows)? <= soft_byte_budget {
+            return Ok(max_rows);
+        }
+        let mut lo = 1u64;
+        let mut hi = max_rows;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if estimated(mid)? <= soft_byte_budget {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(lo)
     }
 
     async fn do_wait_for_loaded(&mut self, loaded_need: u64) -> Result<()> {

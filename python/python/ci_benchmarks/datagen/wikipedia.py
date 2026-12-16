@@ -184,7 +184,7 @@ def _create(dataset_uri: str):
         dataset_uri,
         schema=SCHEMA,
         mode="create",
-        use_legacy_format=False,
+        data_storage_version="stable",
     )
 
     row_count = ds.count_rows()

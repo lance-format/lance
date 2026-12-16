@@ -25,7 +25,7 @@ use crate::dataset::index::LanceIndexStoreExt;
 use crate::index::api::{DatasetIndexExt, IndexSegmentStatistics};
 use crate::index::loading::{DatasetIndexInternalExt, find_frag_reuse_index_meta};
 use crate::index::scalar::{self, IndexDetails};
-use crate::index::segment::segment_has_vector_details;
+use crate::index::segment::{current_minor_version, segment_has_vector_details, segment_is_behind};
 use crate::index::vector::details::{derive_vector_index_type, vector_details_as_json};
 use crate::{Dataset, Error, Result};
 
@@ -501,6 +501,15 @@ pub(super) async fn serialize_regular_index_statistics(
     }
     let mut indices_stats = Vec::with_capacity(metadatas.len());
     let mut index_uri = None;
+    // Kept apart from each segment's statistics, which belong to its plugin.
+    let mut segment_formats = Vec::with_capacity(metadatas.len());
+    // Under a tagged history a stored bitmap is not coverage, so it cannot
+    // show that a segment has nothing left to rebuild.
+    let tagged = crate::index::loading::load_all_indices(ds)
+        .await?
+        .iter()
+        .any(lance_table::system_index::frag_reuse::metadata::is_tagged);
+    let mut num_segments_behind = 0;
     for metadata in metadatas {
         let statistics = statistics_by_uuid.remove(&metadata.uuid).ok_or_else(|| {
             Error::invalid_input(format!(
@@ -511,6 +520,19 @@ pub(super) async fn serialize_regular_index_statistics(
         if !statistics.index_type_uri.is_empty() {
             index_uri.get_or_insert(statistics.index_type_uri);
         }
+        // A segment without live coverage has nothing to rebuild.
+        let behind = segment_is_behind(&ds.manifest, metadata)
+            && (tagged
+                || metadata
+                    .effective_fragment_bitmap(&ds.table_state.fragment_bitmap)
+                    .is_none_or(|coverage| !coverage.is_empty()));
+        num_segments_behind += behind as usize;
+        segment_formats.push(json!({
+            "uuid": metadata.uuid.to_string(),
+            "minor_version": metadata.minor_version,
+            "current_minor_version": current_minor_version(metadata),
+            "behind": behind,
+        }));
         indices_stats.push(statistics.statistics);
     }
     let index_uri = index_uri.unwrap_or_else(|| "unknown".to_string());
@@ -545,6 +567,8 @@ pub(super) async fn serialize_regular_index_statistics(
         "num_segments": num_indices,
         "indices": indices_stats.clone(),
         "segments": indices_stats,
+        "segment_formats": segment_formats,
+        "num_segments_behind": num_segments_behind,
         "num_indexed_fragments": num_indexed_fragments,
         "num_indexed_rows": num_indexed_rows,
         "num_unindexed_fragments": num_unindexed_fragments,

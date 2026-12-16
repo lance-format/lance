@@ -6,7 +6,6 @@ use std::borrow::Cow;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
-use async_trait::async_trait;
 use background_iterator::BackgroundIterator;
 use datafusion_common::DataFusionError;
 use datafusion_execution::RecordBatchStream;
@@ -20,6 +19,7 @@ use datafusion_physical_plan::{
 use futures::{StreamExt, TryStreamExt};
 use lance_core::Result;
 use lance_core::datatypes::Schema;
+use lance_derive::async_trait;
 use lance_io::stream::{
     RecordBatchStreamAdapter as LanceStreamAdapter, SendableRecordBatchStream as LanceBatchStream,
     infer_write_schema,
@@ -272,6 +272,12 @@ pub const PARTITIONS_SEARCHED_METRIC: &str = "partitions_searched";
 /// were prepared.
 pub const INDEX_SEGMENTS_SKIPPED_METRIC: &str = "index_segments_skipped";
 pub const FIND_PARTITIONS_ELAPSED_METRIC: &str = "find_partitions_elapsed";
+/// Scalar index searches a plan started, including those served from the
+/// index cache, which [`INDICES_LOADED_METRIC`] does not count. It counts
+/// searches, not indices or predicates: `a = 1 OR a = 2` searches one index
+/// twice, and a predicate that an `AND` short-circuit skips counts nothing.
+/// A plan that searched no scalar index omits the metric.
+pub const SCALAR_INDEX_EVALUATIONS_METRIC: &str = "scalar_index_evaluations";
 pub const SCALAR_INDEX_SEARCH_TIME_METRIC: &str = "search_time";
 pub const SCALAR_INDEX_SER_TIME_METRIC: &str = "serialization_time";
 pub const SCALAR_INDEX_MIN_ALLOWED_METRIC: &str = "min_allowed";

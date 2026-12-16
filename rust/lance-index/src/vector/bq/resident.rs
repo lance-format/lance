@@ -615,7 +615,10 @@ impl ResidentColumnStore {
             .filter_map(|field| Some((field.as_ref(), resident_width(field)?)))
             .collect();
         let num_rows = reader.num_rows();
-        let load_stats = IoStats::new();
+        let load_stats = match io_stats {
+            Some(stats) => IoStats::with_recorder(stats.recorder()),
+            None => IoStats::new(),
+        };
         let batch = if fields.is_empty() || num_rows == 0 {
             None
         } else {
@@ -680,9 +683,6 @@ impl ResidentColumnStore {
         stats.resident_columns_load_requests.add(loaded.iops);
         stats.resident_columns_load_bytes.add(loaded.bytes_read);
         stats.resident_columns_load_ns.add_elapsed(started);
-        if let Some(io_stats) = io_stats {
-            io_stats.add_scan_stats(&loaded);
-        }
         Ok(Self {
             columns,
             num_rows,

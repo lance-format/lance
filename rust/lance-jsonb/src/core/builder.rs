@@ -10,6 +10,7 @@ use byteorder::WriteBytesExt;
 
 use super::constants::*;
 use super::jentry::JEntry;
+use super::jentry::container_header;
 use crate::OwnedJsonb;
 use crate::RawJsonb;
 use crate::core::ExtensionItem;
@@ -34,7 +35,7 @@ impl<'a> ArrayBuilder<'a> {
 
     pub(crate) fn build(self) -> Result<OwnedJsonb> {
         let mut buf = Vec::new();
-        let header = ARRAY_CONTAINER_TAG | self.items.len() as u32;
+        let header = container_header(ARRAY_CONTAINER_TAG, self.items.len())?;
         buf.write_u32::<BigEndian>(header)?;
 
         let mut jentry_index = reserve_jentries(&mut buf, self.items.len() * 4);
@@ -61,30 +62,30 @@ fn append_jsonb_item(buf: &mut Vec<u8>, jentry_index: &mut usize, item: JsonbIte
         }
         JsonbItem::Number(num) => match num {
             NumberItem::Raw(data) => {
-                let jentry = JEntry::make_number_jentry(data.len());
+                let jentry = JEntry::make_number_jentry(data.len())?;
                 replace_jentry(buf, jentry, jentry_index);
                 buf.extend_from_slice(data);
             }
             NumberItem::Number(num) => {
                 let len = num.compact_encode(&mut *buf)?;
-                let jentry = JEntry::make_number_jentry(len);
+                let jentry = JEntry::make_number_jentry(len)?;
                 replace_jentry(buf, jentry, jentry_index);
             }
         },
         JsonbItem::String(data) => {
-            let jentry = JEntry::make_string_jentry(data.len());
+            let jentry = JEntry::make_string_jentry(data.len())?;
             replace_jentry(buf, jentry, jentry_index);
             buf.extend_from_slice(data.as_bytes());
         }
         JsonbItem::Extension(ext) => match ext {
             ExtensionItem::Raw(data) => {
-                let jentry = JEntry::make_extension_jentry(data.len());
+                let jentry = JEntry::make_extension_jentry(data.len())?;
                 replace_jentry(buf, jentry, jentry_index);
                 buf.extend_from_slice(data);
             }
             ExtensionItem::Extension(ext) => {
                 let len = ext.compact_encode(&mut *buf)?;
-                let jentry = JEntry::make_extension_jentry(len);
+                let jentry = JEntry::make_extension_jentry(len)?;
                 replace_jentry(buf, jentry, jentry_index);
             }
         },
@@ -115,7 +116,7 @@ fn append_raw_jsonb_data(
         replace_jentry(buf, scalar_jentry, jentry_index);
         buf.extend_from_slice(data);
     } else {
-        let jentry = JEntry::make_container_jentry(raw_jsonb.len());
+        let jentry = JEntry::make_container_jentry(raw_jsonb.len())?;
         replace_jentry(buf, jentry, jentry_index);
         buf.extend_from_slice(raw_jsonb.data);
     }

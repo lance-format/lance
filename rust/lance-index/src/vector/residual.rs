@@ -97,7 +97,7 @@ where
         residuals.extend(iter::zip(vector, c).map(|(v, cent)| *v - *cent));
     }
     debug_assert_eq!(residuals.len(), vectors.len());
-    let residual_arr = PrimitiveArray::<T>::from_iter_values(residuals);
+    let residual_arr = PrimitiveArray::<T>::from(residuals);
     debug_assert_eq!(residual_arr.len(), vectors.len());
     Ok(FixedSizeListArray::try_new_from_values(
         residual_arr,

@@ -11,10 +11,8 @@ pub async fn read_dataset_deletion_file(
     fragment_id: u64,
     deletion_file: &DeletionFile,
 ) -> lance_core::Result<Arc<DeletionVector>> {
-    lance_table_runtime::io::deletion::read_table_deletion_file(
-        &dataset.table_view().to_table(),
-        fragment_id,
-        deletion_file,
-    )
-    .await
+    dataset
+        .table_view()
+        .read_deletion_file(fragment_id, deletion_file)
+        .await
 }

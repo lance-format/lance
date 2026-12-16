@@ -92,7 +92,7 @@ impl Dataset {
             .blob_handling(BlobHandling::AllDescriptions)
             .with_row_address();
         let mut descriptors = scan.try_into_stream().await?;
-        let table = self.table_view().to_table();
+        let view = self.table_view();
 
         let mut keys = ObjectKeys::new(schema);
         // Several base IDs can resolve to one client. Keep one representative
@@ -103,7 +103,7 @@ impl Dataset {
             for (field_id, ancestry) in leaves {
                 // The locator caches data-file paths for each visited fragment.
                 // Retain them only while consuming this descriptor batch.
-                let mut locator = BlobLocator::new(&table, *field_id as u32);
+                let mut locator = BlobLocator::new(view, *field_id as u32);
                 for row in stored_blob_rows(&batch, ancestry)? {
                     let (addr, blob) = row?;
                     let (base, relative, required_end) = match blob {

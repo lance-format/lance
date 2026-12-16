@@ -29,7 +29,7 @@ pub trait ScalarIndexExtension: IndexExtension {
     // TODO: implement this trait and wire it in
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait VectorIndexExtension: IndexExtension {
     async fn create_index(
         &self,
@@ -102,7 +102,7 @@ mod test {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl Index for MockIndex {
         fn as_any(&self) -> &dyn Any {
             self
@@ -129,7 +129,7 @@ mod test {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl VectorIndex for MockIndex {
         async fn search(
             &self,
@@ -251,7 +251,7 @@ mod test {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl VectorIndexExtension for MockIndexExtension {
         async fn create_index(
             &self,

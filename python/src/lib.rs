@@ -283,6 +283,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<FFILanceTableProvider>()?;
     m.add_class::<Scanner>()?;
     m.add_class::<Dataset>()?;
+    m.add_class::<dataset::PyTagSnapshot>()?;
     m.add_class::<DatasetBasePath>()?;
     m.add_class::<FileFragment>()?;
     m.add_class::<OverlayWriter>()?;
@@ -521,11 +522,10 @@ impl FFILanceTableProvider {
         py: Python<'py>,
         session: Bound<PyAny>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        let a_lance_table_provider = Arc::new(LanceTableProvider::new(
-            self.dataset.clone(),
-            self.with_row_id,
-            self.with_row_addr,
-        ));
+        let a_lance_table_provider = Arc::new(
+            LanceTableProvider::new(self.dataset.clone(), self.with_row_id, self.with_row_addr)
+                .with_arrow_output(),
+        );
 
         let codec = ffi_logical_codec_from_pycapsule(session)?;
         let ffi_provider = FFI_TableProvider::new_with_ffi_codec(

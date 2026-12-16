@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use crate::blob::{
     BlobArrayBuilder, BlobDescriptorArrayBuilder, BlobFile, BlobWriteSources, blob_field,
 };
-use crate::dataset::blob::test_util::managed_blob_schema;
+use crate::dataset::blob::test_util::unmanaged_blob_schema;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::fragment::FileFragment;
@@ -720,7 +720,7 @@ async fn restores_target_and_completed_parts_from_checkpoint(
 
 #[tokio::test]
 async fn blob_part_requires_an_id_lease_before_writing() {
-    let schema = Arc::new(ArrowSchema::new(vec![blob_field("blob", true)]));
+    let schema = Arc::new(unmanaged_blob_schema(vec![blob_field("blob", true)]));
     let mut blobs = BlobArrayBuilder::new(1);
     blobs.push_bytes(b"old").unwrap();
     let original = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
@@ -1041,9 +1041,9 @@ fn nested_blob_source_batch(item: Field, values: ArrayRef, managed: bool) -> Rec
     .unwrap();
     let fields = vec![Field::new("nested", nested.data_type().clone(), true)];
     let schema = if managed {
-        managed_blob_schema(fields)
-    } else {
         ArrowSchema::new(fields)
+    } else {
+        unmanaged_blob_schema(fields)
     };
     RecordBatch::try_new(Arc::new(schema), vec![Arc::new(nested)]).unwrap()
 }
@@ -1219,7 +1219,7 @@ async fn fragment_copies_registered_blob_ranges_with_bounded_requests() {
     const MAX_REQUEST: usize = 8 * 1024 * 1024;
     let field = blob_field("blob", true);
     let batch = RecordBatch::try_new(
-        Arc::new(ArrowSchema::new(vec![field.clone()])),
+        Arc::new(unmanaged_blob_schema(vec![field.clone()])),
         vec![new_null_array(field.data_type(), 3)],
     )
     .unwrap();

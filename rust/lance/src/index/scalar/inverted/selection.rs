@@ -5,8 +5,11 @@ use std::sync::Arc;
 
 use lance_index::IndexCriteria;
 use lance_index::pbold::InvertedIndexDetails;
-use lance_index::scalar::inverted::{DocumentGranularity, is_inverted_details_type};
+use lance_index::scalar::inverted::{
+    DocumentGranularity, InvertedIndexParams, is_inverted_details_type,
+};
 use lance_table::format::IndexMetadata;
+use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 
 use super::{
     ResolvedFtsField, load_segment_details, load_segments, resolve_fts_field,
@@ -14,7 +17,9 @@ use super::{
 };
 use crate::index::DatasetIndexExt;
 use crate::index::field_dependencies::input_field_ids;
-use crate::index::scalar::fetch_index_details;
+use crate::index::loading::load_all_indices;
+use crate::index::scalar::{fetch_index_details, index_matches_criteria};
+use crate::index::segment::{index_is_usable, segment_has_inverted_details};
 use crate::{Dataset, Error, Result};
 
 /// The logical index remains bound even when execution searches no indexed segments.
@@ -153,5 +158,168 @@ pub async fn load_segments_with_index_name(
             selected.validate_target(dataset, column, document_granularity)?;
             Ok(Some(selected.segments.to_vec()))
         }
+    }
+}
+
+/// Select withdrawn definitions for FTS discovery and analyzer lookup.
+///
+/// Only supported inverted definitions in tagged histories provide this
+/// configuration fallback. Their postings remain excluded from query planning.
+pub(crate) fn withdrawn_fts_definitions(
+    stored: &[IndexMetadata],
+) -> impl Iterator<Item = &IndexMetadata> {
+    let has_tagged_history = stored
+        .iter()
+        .any(|index| index.name == FRAG_REUSE_INDEX_NAME && index.index_version == 1);
+    stored.iter().filter(move |index| {
+        has_tagged_history
+            && index_is_usable(index)
+            && segment_has_inverted_details(index)
+            && index
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|bitmap| bitmap.is_empty())
+    })
+}
+
+/// Read the selected analyzer without making withdrawn postings queryable.
+/// Tagged column replacement withdraws coverage but preserves the analyzer
+/// contract for flat searches over the replacement values.
+pub(crate) async fn load_fts_tokenizer_params(
+    dataset: &Dataset,
+    column: &str,
+    document_granularity: DocumentGranularity,
+    index_name: Option<&str>,
+) -> Result<Option<InvertedIndexParams>> {
+    if let Some(segments) =
+        load_segments_with_index_name(dataset, column, document_granularity, index_name).await?
+    {
+        let segment = segments
+            .first()
+            .ok_or_else(|| Error::internal("FTS tokenizer metadata has no segment"))?;
+        return super::load_segment_params(dataset, segment).await.map(Some);
+    }
+
+    let stored = load_all_indices(dataset).await?;
+    let criteria = IndexCriteria::default()
+        .for_column(column)
+        .supports_fts()
+        .with_fts_document_granularity(document_granularity);
+    for index in withdrawn_fts_definitions(&stored) {
+        let Some(field) = index
+            .keyed_field()
+            .and_then(|id| dataset.schema().field_by_id(id))
+        else {
+            continue;
+        };
+        if index_matches_criteria(index, &criteria, &[field], true, dataset.schema())? {
+            return super::load_segment_params(dataset, index).await.map(Some);
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_index::pbold::BTreeIndexDetails;
+    use lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION;
+    use roaring::RoaringBitmap;
+    use uuid::Uuid;
+
+    #[rstest::rstest]
+    #[case::without_history(None, &[])]
+    #[case::untagged_history(Some(0), &[])]
+    #[case::tagged_history(Some(1), &["withdrawn_fts", "other_withdrawn_fts"])]
+    #[case::unsupported_history(Some(2), &[])]
+    fn withdrawn_fts_definitions_require_supported_tagged_history(
+        #[case] history_version: Option<i32>,
+        #[case] expected: &[&str],
+    ) {
+        let inverted = IndexMetadata {
+            uuid: Uuid::nil(),
+            fields: vec![0],
+            covering_fields: vec![],
+            name: "withdrawn_fts".into(),
+            dataset_version: 1,
+            fragment_bitmap: Some(RoaringBitmap::new()),
+            index_details: Some(Arc::new(
+                prost_types::Any::from_msg(&InvertedIndexDetails::default()).unwrap(),
+            )),
+            index_version: INVERTED_ROW_ADDR_DOMAIN_VERSION as i32,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+        let mut stored = vec![
+            inverted.clone(),
+            IndexMetadata {
+                name: "covered_fts".into(),
+                fragment_bitmap: Some([5].into_iter().collect()),
+                ..inverted.clone()
+            },
+            IndexMetadata {
+                name: "unknown_coverage_fts".into(),
+                fragment_bitmap: None,
+                ..inverted.clone()
+            },
+            IndexMetadata {
+                name: "unsupported_version_fts".into(),
+                index_version: i32::MAX,
+                ..inverted.clone()
+            },
+            IndexMetadata {
+                name: "unsupported_field_fts".into(),
+                fields: vec![-1],
+                ..inverted.clone()
+            },
+            IndexMetadata {
+                name: "unknown_type".into(),
+                index_details: Some(Arc::new(prost_types::Any {
+                    type_url: "/example.UnknownIndexDetails".into(),
+                    value: vec![],
+                })),
+                ..inverted.clone()
+            },
+            IndexMetadata {
+                name: "missing_details".into(),
+                index_details: None,
+                ..inverted.clone()
+            },
+            IndexMetadata {
+                name: "btree".into(),
+                index_details: Some(Arc::new(
+                    prost_types::Any::from_msg(&BTreeIndexDetails::default()).unwrap(),
+                )),
+                index_version: 0,
+                ..inverted.clone()
+            },
+        ];
+        if let Some(index_version) = history_version {
+            stored.push(IndexMetadata {
+                name: FRAG_REUSE_INDEX_NAME.into(),
+                fields: vec![],
+                index_details: Some(Arc::new(prost_types::Any {
+                    type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                    value: vec![],
+                })),
+                index_version,
+                ..inverted.clone()
+            });
+        }
+        stored.push(IndexMetadata {
+            name: "other_withdrawn_fts".into(),
+            fields: vec![1],
+            ..inverted
+        });
+
+        let selected = withdrawn_fts_definitions(&stored)
+            .map(|index| index.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(selected, expected);
     }
 }

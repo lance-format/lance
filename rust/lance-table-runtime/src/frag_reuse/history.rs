@@ -25,9 +25,11 @@ use roaring::{RoaringBitmap, RoaringTreemap};
 use super::{live_source_row_addrs, load_frag_reuse_index_details, normalize_source_fragments};
 use crate::Table;
 use crate::commit::load_all_indices;
+use lance_table::system_index::frag_reuse::history::{
+    FragReuseHistory, HistoryFormat, RetentionContext,
+};
 use lance_table::system_index::frag_reuse::retention::{
-    ReuseVersionReachIndex, compute_v0_retention, index_postdates_rewrite,
-    stable_v0_trimmable_versions,
+    ReuseVersionReachIndex, index_postdates_rewrite,
 };
 use lance_table::transaction::action::Action;
 use lance_table::transaction::{Operation, RewriteGroup};
@@ -415,12 +417,16 @@ fn first_needing_indices<'a>(
     needing
 }
 
-/// How many of the oldest versions a cleanup of a stable-row-id table removes:
-/// those before the first version an index of `indices` still needs. The kept
-/// versions stay a complete suffix of the history, so an address they map
-/// translates through every later move.
-pub fn trimmable_versions(versions: &[FragReuseVersion], indices: &[IndexMetadata]) -> usize {
-    stable_v0_trimmable_versions(versions, indices)
+/// Which `versions` some index of `indices` still needs under the legacy
+/// rule, which reads neither live fragments nor usability.
+fn v0_retention(versions: &[FragReuseVersion], indices: &[IndexMetadata]) -> Result<Vec<bool>> {
+    let no_fragments = RoaringBitmap::new();
+    let versions: Vec<&FragReuseVersion> = versions.iter().collect();
+    FragReuseHistory::legacy_retention(
+        HistoryFormat::Legacy,
+        &versions,
+        &RetentionContext::new(indices, &no_fragments),
+    )
 }
 
 fn find_version(
@@ -570,17 +576,17 @@ async fn validate_non_stable_v0_trim(
     else {
         return Ok(());
     };
-    if !replaces_frag_reuse_entry(new_indices, removed_indices) {
+    if !removed_indices.iter().any(is_frag_reuse_index_entry) {
         return Ok(());
     }
     let base_indices = load_all_indices(base, None).await?;
-    let (Ok(Some(replaced)), Ok(Some(proposed))) = (
+    let (Ok(Some(replaced)), Ok(proposed)) = (
         sole_v0_entry(&base_indices),
         sole_v0_entry(proposed_indices),
     ) else {
         return Ok(());
     };
-    if replaced == proposed
+    if proposed == Some(replaced)
         && replaced.base_id.is_none_or(|id| {
             base.manifest.base_paths.get(&id) == proposed_manifest.base_paths.get(&id)
         })
@@ -588,10 +594,38 @@ async fn validate_non_stable_v0_trim(
         return Ok(());
     }
     let recorded = load_frag_reuse_index_details(base, replaced).await?;
-    let published = load_proposed_history(base, proposed_manifest, proposed).await?;
-    let Some(dropped) =
-        first_dropped_required_version(&recorded.versions, &published.versions, proposed_indices)?
-    else {
+    let published = match proposed {
+        Some(entry) => Some(load_proposed_history(base, proposed_manifest, entry).await?),
+        None => None,
+    };
+    let kept = published
+        .as_ref()
+        .map_or(&[][..], |entry| entry.versions.as_slice());
+    let live_claims;
+    let indices = if published.is_none() {
+        // Removing the whole v0 entry safely loses coverage on retired
+        // sources. A projected claim on a live fragment would survive.
+        let live: RoaringBitmap = proposed_manifest
+            .fragments
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        live_claims = proposed_indices
+            .iter()
+            .filter(|index| !is_system_index(index))
+            .cloned()
+            .map(|mut index| {
+                if let Some(bitmap) = &mut index.fragment_bitmap {
+                    *bitmap &= &live;
+                }
+                index
+            })
+            .collect::<Vec<_>>();
+        live_claims.as_slice()
+    } else {
+        proposed_indices
+    };
+    let Some(dropped) = first_dropped_required_version(&recorded.versions, kept, indices)? else {
         return Ok(());
     };
     let seen = read.load().await.map_err(|error| {
@@ -626,7 +660,7 @@ fn first_dropped_required_version_with_comparisons<'a>(
     published: &[FragReuseVersion],
     proposed_indices: &[IndexMetadata],
 ) -> Result<(Option<&'a FragReuseVersion>, usize)> {
-    let required = compute_v0_retention(recorded, proposed_indices);
+    let required = v0_retention(recorded, proposed_indices)?;
     let mut published_by_stamp: HashMap<u64, Vec<&FragReuseVersion>> =
         HashMap::with_capacity(published.len());
     for candidate in published {
@@ -678,7 +712,7 @@ fn classify_non_stable_v0_trim_drop(
             .chain(supplied_indices.iter())
             .cloned()
             .collect();
-        let read_required = compute_v0_retention(read_versions, &known_indices);
+        let read_required = v0_retention(read_versions, &known_indices)?;
         if read_required[read_pos] {
             return Err(Error::invalid_input(format!(
                 "Cannot remove the fragment reuse version stamped {stamp}: an index in the \
@@ -1039,6 +1073,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
         let groups = [RewriteGroup {
             old_fragments: vec![Fragment::new(6), Fragment::new(7)],
@@ -1143,7 +1179,25 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
+    }
+
+    /// How many of the oldest versions a cleanup of a stable-row-id table
+    /// removes.
+    fn trimmable_versions(versions: &[FragReuseVersion], indices: &[IndexMetadata]) -> usize {
+        let no_fragments = RoaringBitmap::new();
+        let versions: Vec<&FragReuseVersion> = versions.iter().collect();
+        FragReuseHistory::legacy_retention(
+            HistoryFormat::LegacyStableRowIds,
+            &versions,
+            &RetentionContext::new(indices, &no_fragments),
+        )
+        .unwrap()
+        .iter()
+        .take_while(|kept| !**kept)
+        .count()
     }
 
     #[test]

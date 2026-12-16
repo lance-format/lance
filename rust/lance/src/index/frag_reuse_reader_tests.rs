@@ -8,6 +8,7 @@ use super::tests::{
 use super::*;
 use crate::dataset::WriteParams;
 use crate::index::create::CreateIndexBuilder;
+use crate::index::frag_reuse::{FriQueryPlanKey, resolve_query_segment_coverages};
 use crate::index::frag_reuse_remapping::vector_supports_batch_remapping;
 use crate::index::vector::dedup::{DuplicatePairsOptions, find_duplicate_pairs_with_options};
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
@@ -2131,6 +2132,8 @@ async fn tagged_coverage_filtering_bypasses_system_indexes() {
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     });
     persist_fixture(&mut dataset, indices).await;
 
@@ -2160,8 +2163,6 @@ async fn tagged_coverage_filtering_bypasses_system_indexes() {
 
 #[tokio::test]
 async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() {
-    use crate::index::frag_reuse::resolve_query_segment_coverages;
-
     let dir = lance_core::utils::tempfile::TempStrDir::default();
     let mut root = lance_datagen::gen_batch()
         .col("i", lance_datagen::array::step::<Int32Type>())
@@ -2235,11 +2236,167 @@ async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() 
     }
 }
 
+async fn tagged_fts_with_false_coverage(uri: &str, external: bool) -> (Dataset, IndexMetadata) {
+    let batch = arrow_array::record_batch!(
+        ("i", Int32, [0, 1, 2, 3]),
+        ("text", Utf8, ["old", "old", "new", "new"])
+    )
+    .unwrap();
+    let rows = |start| RecordBatchIterator::new([Ok(batch.slice(start, 2))], batch.schema());
+    let mut dataset = Dataset::write(
+        rows(0),
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &lance_index::scalar::InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset.append(rows(2), None).await.unwrap();
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::BTree,
+            Some("i_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Only the BTree publication covers F1. Give FTS the same claim and
+    // carry it through a tagged rewrite whose output lacks row lineage.
+    let mut stored = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    let text = stored
+        .iter_mut()
+        .find(|idx| idx.name == "text_idx")
+        .unwrap();
+    assert!(text.fragment_bitmap.as_mut().unwrap().insert(1));
+    persist_fixture(&mut dataset, stored).await;
+    let (transition, mut dest) = compact_fragment(&dataset, 1, 10).await;
+    dest.row_id_meta = dataset.fragments()[1].row_id_meta.clone();
+    dest.last_updated_at_version_meta = None;
+    let live = vec![dataset.fragments()[0].clone(), dest];
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    let fri = install(&mut dataset, content, live, external).await;
+    (dataset, fri)
+}
+
+#[tokio::test]
+async fn default_fts_statistics_skip_external_reuse_ledger() {
+    use crate::dataset::optimize::tests::undeferrable_withdrawal::open_with_budgeted_failing_reads;
+    use crate::index::IndexScanStatisticsOptions;
+    use std::sync::atomic::Ordering;
+
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let (mut dataset, fri) = tagged_fts_with_false_coverage(dir.as_str(), true).await;
+    let stored = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap();
+    persist_fixture(&mut dataset, stored.as_ref().clone()).await;
+    let (dataset, remaining) = open_with_budgeted_failing_reads(
+        dir.as_str(),
+        format!("{}/details.binpb", fri.uuid),
+        usize::MAX,
+    )
+    .await;
+    let stats = dataset
+        .index_scan_statistics("text_idx", IndexScanStatisticsOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(remaining.load(Ordering::SeqCst), usize::MAX);
+    assert!(stats.coverage.is_none());
+    assert!(stats.segments[0].covered_fragment_ids.is_none());
+
+    let detailed = IndexScanStatisticsOptions::default().with_segment_stats(true);
+    dataset
+        .index_scan_statistics("text_idx", detailed)
+        .await
+        .unwrap_err();
+    assert!(remaining.load(Ordering::SeqCst) < usize::MAX);
+    remaining.store(0, Ordering::SeqCst);
+
+    // The two new rows are absent from the postings despite the stored claim.
+    let hits = dataset
+        .scan()
+        .with_fts_index_name("text_idx")
+        .unwrap()
+        .full_text_search(lance_index::scalar::FullTextSearchQuery::new("new".into()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = hits["i"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3]);
+    let stats = dataset
+        .index_scan_statistics("text_idx", detailed)
+        .await
+        .unwrap();
+    assert_eq!(
+        stats.coverage.unwrap().uncovered_fragment_ids,
+        RoaringBitmap::from_iter([10])
+    );
+}
+
+#[tokio::test]
+async fn tagged_fts_withdrawals_keep_both_query_plans_warm() {
+    let (dataset, fri) = tagged_fts_with_false_coverage("memory://", false).await;
+    let listing = dataset.load_indices().await.unwrap();
+    let claimed = listing.iter().find(|idx| idx.name == "text_idx").unwrap();
+    assert_eq!(
+        claimed.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0, 10]))
+    );
+    let cache = dataset
+        .index_cache
+        .with_key_prefix(dataset.table_state.manifest_location.path.as_ref());
+    let mut plans = HashMap::new();
+    for _ in 0..2 {
+        for (name, expected) in [
+            ("i_idx", RoaringBitmap::from_iter([0, 10])),
+            ("text_idx", RoaringBitmap::from_iter([0])),
+        ] {
+            let segment = dataset.load_index_by_name(name).await.unwrap().unwrap();
+            assert_eq!(segment.fragment_bitmap.as_ref(), Some(&expected));
+            let resolved = resolve_query_segment_coverages(&dataset, &[&segment])
+                .await
+                .unwrap();
+            assert_eq!(resolved, [expected]);
+            let key = FriQueryPlanKey {
+                fri_uuid: &fri.uuid,
+                withdrawn_segment: (name == "text_idx").then_some(segment.uuid),
+            };
+            let plan = cache.get_with_key(&key).await.unwrap();
+            let first_plan = plans.entry(name).or_insert_with(|| plan.clone());
+            assert!(Arc::ptr_eq(first_plan, &plan), "rebuilt the {name} plan");
+        }
+    }
+}
+
 #[tokio::test]
 async fn tagged_remapping_plans_coverage_once_per_snapshot() {
     use crate::index::frag_reuse::{
-        FriQueryPlanKey, OpenPurpose, ResolvedRemapping, open_row_id_remapping,
-        open_row_id_remapping_with_plan, resolve_query_segment_coverages,
+        OpenPurpose, ResolvedRemapping, open_row_id_remapping, open_row_id_remapping_with_plan,
     };
 
     let mut dataset = fixture().await;
@@ -2291,6 +2448,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
         .with_key_prefix(dataset.table_state.manifest_location.path.as_ref());
     let key = FriQueryPlanKey {
         fri_uuid: &fri.uuid,
+        withdrawn_segment: None,
     };
     assert!(
         plan_cache.get_with_key(&key).await.is_none(),
@@ -2434,7 +2592,7 @@ async fn tagged_remapping_plans_coverage_once_per_snapshot() {
 #[tokio::test]
 async fn committed_sources_own_their_manifest_bitmap_in_every_plan() {
     use crate::index::frag_reuse::{
-        FriQueryPlanKey, SegmentRemappingPlan, open_row_id_remapping, plan_staged_segments,
+        SegmentRemappingPlan, open_row_id_remapping, plan_staged_segments,
     };
 
     let mut dataset = fixture().await;
@@ -2522,6 +2680,7 @@ async fn committed_sources_own_their_manifest_bitmap_in_every_plan() {
         .with_key_prefix(dataset.table_state.manifest_location.path.as_ref())
         .get_with_key(&FriQueryPlanKey {
             fri_uuid: &fri.uuid,
+            withdrawn_segment: None,
         })
         .await
         .unwrap();
@@ -3547,7 +3706,7 @@ async fn vector_prefilter_scopes_to_subset_with_fri_translation() {
 async fn fts_prefilter_scopes_to_subset_with_fri_translation() {
     let dataset = scoped_prefilter_dataset(|dataset| {
         Box::pin(async move {
-            let direct = CreateIndexBuilder::new(
+            CreateIndexBuilder::new(
                 dataset,
                 &["text"],
                 IndexType::Inverted,
@@ -3557,28 +3716,7 @@ async fn fts_prefilter_scopes_to_subset_with_fri_translation() {
             .fragments(vec![10])
             .execute_uncommitted()
             .await
-            .unwrap();
-            // An uncommitted inverted index only has staged partition files; the
-            // CreateIndex commit normally merges them into the root layout the
-            // reader probes (`metadata.lance`). A CreateIndex commit is refused
-            // on a tagged history at this layer and the fixture persists the
-            // manifest directly, so run that finalize step here.
-            use crate::dataset::index::LanceIndexStoreExt;
-            let store = lance_index::scalar::lance_format::LanceIndexStore::from_dataset_for_new(
-                dataset,
-                &direct.uuid,
-            )
-            .unwrap();
-            let index_dir = dataset.indices_dir().join(direct.uuid.to_string());
-            lance_index::scalar::inverted::builder::merge_index_files(
-                dataset.table_state.object_store.as_ref(),
-                &index_dir,
-                Arc::new(store),
-                Arc::new(crate::index::NoopIndexBuildProgress),
-            )
-            .await
-            .unwrap();
-            direct
+            .unwrap()
         })
     })
     .await;
@@ -3836,6 +3974,8 @@ async fn install_history(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     indices.push(fri.clone());
     Arc::make_mut(&mut dataset.manifest).fragments = live.into();

@@ -28,6 +28,8 @@ pub mod pcodec;
 pub mod range;
 pub mod rle;
 pub(crate) mod sequence;
+#[cfg(feature = "bitpacking")]
+pub(crate) mod shifted_bitpacking;
 pub mod value;
 
 pub(crate) fn try_vec_with_capacity<T>(num_values: u64, label: &str) -> Result<Vec<T>> {

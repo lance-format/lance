@@ -112,6 +112,9 @@ test_data/venv
 .benchmarks/
 
 # Auto-built docs
+docs/src/community/contributors.json
+docs/src/community/avatars/
+docs/.cache/
 docs/src/format/catalog/**
 docs/src/format/namespace/**
 docs/src/format/layout.png

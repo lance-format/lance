@@ -227,6 +227,15 @@ fn convert_java_compaction_options_to_rust(
         )?
         .l()?;
 
+    let io_buffer_size = env
+        .call_method(
+            &java_options,
+            "getIoBufferSize",
+            "()Ljava/util/Optional;",
+            &[],
+        )?
+        .l()?;
+
     let mut options = build_compaction_options(
         env,
         &target_rows_per_fragment,
@@ -247,6 +256,7 @@ fn convert_java_compaction_options_to_rust(
         &data_storage_version,
         Some(&source_budget_mode),
         &data_cache_bytes,
+        &io_buffer_size,
         config,
     )?;
     apply_repack_options(env, &mut options, &max_data_files_per_fragment, &scope)?;

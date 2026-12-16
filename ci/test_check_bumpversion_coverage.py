@@ -144,3 +144,18 @@ def test_render_substitutes_the_version_and_unescapes_braces():
 
 def test_render_leaves_unrelated_placeholders_alone():
     assert render("{major}.{minor}", current_version=VERSION) == "{major}.{minor}"
+
+
+def test_flags_replacement_that_renames_the_dependency():
+    config = bumpversion("lance-core").replace(
+        "replace = 'lance-core =", "replace = 'lance-file ="
+    )
+    assert titles(cargo("lance-core"), config) == ["Invalid bumpversion replacement"]
+
+
+@pytest.mark.parametrize(
+    "pin", ["{current_version}", "{{new_version}}", "{new_version", "<next>"]
+)
+def test_flags_replacement_that_does_not_expand_the_new_pin(pin):
+    config = bumpversion("lance").replace("={new_version}", f"={pin}")
+    assert titles(cargo("lance"), config) == ["Invalid bumpversion replacement"]

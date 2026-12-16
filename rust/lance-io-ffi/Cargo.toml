@@ -1,0 +1,49 @@
+[package]
+name = "lance-io-ffi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Versioned C interface for object store providers built separately from Lance"
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+lance-core = { workspace = true, optional = true }
+lance-io = { workspace = true, optional = true }
+log.workspace = true
+object_store.workspace = true
+tokio.workspace = true
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+arrow-array.workspace = true
+lance.workspace = true
+lance-datagen.workspace = true
+libloading.workspace = true
+object_store = { workspace = true, features = ["integration"] }
+rstest.workspace = true
+tempfile.workspace = true
+
+[features]
+default = ["export", "host"]
+# Provider side: serve any object_store::ObjectStore through the C interface. Links no Lance code.
+export = []
+# Host side: register a provider received through the C interface as a lance-io ObjectStoreProvider.
+host = ["dep:lance-core", "dep:lance-io", "dep:url"]
+
+# A provider compiled as its own shared library, so the tests cross a real library boundary.
+[[example]]
+name = "ffi_fixture"
+crate-type = ["cdylib"]
+required-features = ["export"]
+
+[lints]
+workspace = true

@@ -12,9 +12,10 @@ which allows users to do aggregation larger-than-memory.
 ## Hybrid search on a dataset
 
 Rust, Python and Java callers can run the following SQL through `Dataset.sql`.
-The two searches use the selected dataset version and combine their candidates
-with reciprocal rank fusion. The four arguments are string literals. The first
-names the dataset registered by the SQL builder, which defaults to `dataset`.
+The two searches use the selected dataset version and fuse their candidates,
+by default with reciprocal rank fusion. The four arguments are string
+literals. The first names the dataset registered by the SQL builder, which
+defaults to `dataset`.
 
 ```sql
 SELECT id, _relevance_score
@@ -23,6 +24,31 @@ FROM hybrid(
     '{"column":"embedding","q":[0.1,0.2]}',
     '{"match":{"column":"text","terms":"lakehouse"}}',
     '{"vector_candidates":100,"fts_candidates":100,"limit":10}'
+)
+ORDER BY _relevance_score DESC, id
+```
+
+The options object's `fusion` selects how the candidate sets combine. The
+default `"rrf"` sums `1 / (rrf_k + rank)` over each row's appearances, with
+`rrf_k` defaulting to 60. `"weighted"` instead min-max normalizes the finite
+candidate distances and full-text scores within each branch so the best
+candidate maps to 1 and the worst to 0; smaller distances and larger full-text
+scores are better. If all finite values in a branch are equal, each finite
+candidate maps to 0.5. Null and non-finite values contribute nothing. The
+normalized vector and full-text values are weighted by `alpha` and `1 - alpha`
+(default 0.5). Each row's relevance is the sum of these weighted values over
+the branches in which it appears, so larger `alpha` values favor vector
+similarity. An `alpha` of 0 or 1 does not drop a branch: rows found only by the
+zero-weighted branch still appear with a relevance of 0 and can fill the
+remaining `limit` slots, ordered by row ID among other rows scored 0:
+
+```sql
+SELECT id, _relevance_score
+FROM hybrid(
+    'dataset',
+    '{"column":"embedding","q":[0.1,0.2]}',
+    '{"match":{"column":"text","terms":"lakehouse"}}',
+    '{"vector_candidates":100,"fts_candidates":100,"limit":10,"fusion":"weighted","alpha":0.7}'
 )
 ORDER BY _relevance_score DESC, id
 ```

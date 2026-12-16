@@ -10,13 +10,13 @@ use std::{
 };
 
 use arrow_array::{Float32Array, RecordBatch, UInt32Array};
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use lance_arrow::RecordBatchExt;
 use lance_core::ROW_ID;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, datatypes::Schema};
+use lance_derive::async_trait;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_io::traits::Reader;
 use lance_linalg::distance::DistanceType;

@@ -13,7 +13,7 @@ use crate::format::pb;
 use crate::format::pb_actions;
 use crate::format::{BasePath, Fragment, IndexFile, IndexMetadata, overlay::DataOverlayFile};
 use crate::system_index::mem_wal::CompactedSsTable;
-use crate::transaction::action::CompositeOperation;
+use crate::transaction::action::{Action, CompositeOperation};
 use crate::transaction::{
     DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
     UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets, translate_config_updates,
@@ -486,6 +486,7 @@ impl TryFrom<&pb::transaction::rewrite::RewrittenIndex> for RewrittenIndex {
                         .collect(),
                 )
             },
+            new_minor_version: message.new_minor_version,
         })
     }
 }
@@ -509,6 +510,35 @@ impl TryFrom<pb::transaction::rewrite::RewriteGroup> for RewriteGroup {
     }
 }
 
+fn pb_data_fragment(fragment: &Fragment) -> Result<pb::DataFragment> {
+    if let Some(deletion_file) = &fragment.deletion_file {
+        deletion_file.validate_location()?;
+    }
+    Ok(pb::DataFragment::from(fragment))
+}
+
+fn pb_fragments(fragments: &[Fragment]) -> Result<Vec<pb::DataFragment>> {
+    fragments.iter().map(pb_data_fragment).collect()
+}
+
+fn pb_rewrite_group(value: &RewriteGroup) -> Result<pb::transaction::rewrite::RewriteGroup> {
+    Ok(pb::transaction::rewrite::RewriteGroup {
+        old_fragments: pb_fragments(&value.old_fragments)?,
+        new_fragments: pb_fragments(&value.new_fragments)?,
+    })
+}
+
+fn pb_composite_operation(value: &CompositeOperation) -> Result<pb_actions::CompositeOperation> {
+    for step in &value.steps {
+        for action in &step.actions {
+            if let Action::SetDeletionFile(set_deletion_file) = action {
+                set_deletion_file.deletion_file().validate_location()?;
+            }
+        }
+    }
+    Ok(pb_actions::CompositeOperation::from(value))
+}
+
 impl TryFrom<&Transaction> for pb::Transaction {
     type Error = Error;
 
@@ -516,7 +546,7 @@ impl TryFrom<&Transaction> for pb::Transaction {
         let operation = match &value.operation {
             Operation::Append { fragments } => {
                 pb::transaction::Operation::Append(pb::transaction::Append {
-                    fragments: fragments.iter().map(pb::DataFragment::from).collect(),
+                    fragments: pb_fragments(fragments)?,
                 })
             }
             Operation::Clone {
@@ -537,10 +567,7 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 deleted_fragment_ids,
                 predicate,
             } => pb::transaction::Operation::Delete(pb::transaction::Delete {
-                updated_fragments: updated_fragments
-                    .iter()
-                    .map(pb::DataFragment::from)
-                    .collect(),
+                updated_fragments: pb_fragments(updated_fragments)?,
                 deleted_fragment_ids: deleted_fragment_ids.clone(),
                 predicate: predicate.clone(),
             }),
@@ -551,7 +578,7 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 initial_bases,
             } => {
                 pb::transaction::Operation::Overwrite(pb::transaction::Overwrite {
-                    fragments: fragments.iter().map(pb::DataFragment::from).collect(),
+                    fragments: pb_fragments(fragments)?,
                     schema: Fields::from(schema).0,
                     schema_metadata: Default::default(), // TODO: handle metadata
                     config_upsert_values: config_upsert_values
@@ -579,10 +606,7 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 rewritten_indices,
                 frag_reuse_index: _,
             } => pb::transaction::Operation::Rewrite(pb::transaction::Rewrite {
-                groups: groups
-                    .iter()
-                    .map(pb::transaction::rewrite::RewriteGroup::from)
-                    .collect(),
+                groups: groups.iter().map(pb_rewrite_group).collect::<Result<_>>()?,
                 rewritten_indices: rewritten_indices
                     .iter()
                     .map(|rewritten| rewritten.into())
@@ -607,7 +631,7 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 schema,
                 preserves_nullability,
             } => pb::transaction::Operation::Merge(pb::transaction::Merge {
-                fragments: fragments.iter().map(pb::DataFragment::from).collect(),
+                fragments: pb_fragments(fragments)?,
                 schema: Fields::from(schema).0,
                 schema_metadata: Default::default(), // TODO: handle metadata
                 preserves_nullability: *preserves_nullability,
@@ -628,11 +652,8 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 updated_fragment_offsets,
             } => pb::transaction::Operation::Update(pb::transaction::Update {
                 removed_fragment_ids: removed_fragment_ids.clone(),
-                updated_fragments: updated_fragments
-                    .iter()
-                    .map(pb::DataFragment::from)
-                    .collect(),
-                new_fragments: new_fragments.iter().map(pb::DataFragment::from).collect(),
+                updated_fragments: pb_fragments(updated_fragments)?,
+                new_fragments: pb_fragments(new_fragments)?,
                 fields_modified: fields_modified.clone(),
                 compacted_sstables: compacted_sstables
                     .iter()
@@ -747,9 +768,9 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 )));
             }
             Operation::CompositeOperation(composite_operation) => {
-                pb::transaction::Operation::CompositeOperation(
-                    pb_actions::CompositeOperation::from(composite_operation),
-                )
+                pb::transaction::Operation::CompositeOperation(pb_composite_operation(
+                    composite_operation,
+                )?)
             }
         };
 
@@ -791,6 +812,7 @@ impl From<&RewrittenIndex> for pb::transaction::rewrite::RewrittenIndex {
                         .collect()
                 })
                 .unwrap_or_default(),
+            new_minor_version: value.new_minor_version,
         }
     }
 }
@@ -861,7 +883,7 @@ mod tests {
     use crate::format::DataFile;
     use crate::format::overlay::OverlayCoverage;
     use crate::transaction::action::{
-        Action, AddDataFile, AddFragment, FieldRef, Ref, RemoveFragment, UserStep,
+        Action, AddDataFile, AddFragment, AddFragmentParts, FieldRef, Ref, RemoveFragment, UserStep,
     };
     use crate::transaction::operation::RewriteGroup;
     use crate::transaction::test_support::sample_index_metadata;
@@ -941,6 +963,60 @@ mod tests {
                 .contains("at least one field must remain indexed"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn test_transaction_rejects_invalid_deletion_file_location() {
+        use crate::format::{DeletionFile, DeletionFileType};
+        use crate::transaction::action::SetDeletionFile;
+
+        let invalid_cases = [
+            (
+                DeletionFile {
+                    read_version: 1,
+                    id: 2,
+                    file_type: DeletionFileType::Bitmap,
+                    num_deleted_rows: Some(1),
+                    base_id: None,
+                    path: Some("_deletions/ab/file.bin".to_string()),
+                    inline: Some(bytes::Bytes::from_static(&[1, 2, 3])),
+                },
+                "both path and inline",
+            ),
+            (
+                DeletionFile {
+                    read_version: 1,
+                    id: 2,
+                    file_type: DeletionFileType::Bitmap,
+                    num_deleted_rows: Some(1),
+                    base_id: None,
+                    path: Some("data/outside_deletions.bin".to_string()),
+                    inline: None,
+                },
+                "_deletions/",
+            ),
+        ];
+
+        for (deletion_file, expected) in invalid_cases {
+            let mut fragment = Fragment::new(1).with_physical_rows(10);
+            fragment.deletion_file = Some(deletion_file.clone());
+            let transaction = Transaction::new(
+                1,
+                Operation::Append {
+                    fragments: vec![fragment],
+                },
+                None,
+            );
+            let err = pb::Transaction::try_from(&transaction).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            assert!(err.to_string().contains(expected), "{err}");
+
+            let err =
+                SetDeletionFile::try_new_unchecked(Ref::Committed(1), deletion_file, None, true)
+                    .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            assert!(err.to_string().contains(expected), "{err}");
+        }
     }
 
     /// A transaction file holds only the suffix layout, so decoding one refuses
@@ -1122,6 +1198,7 @@ mod tests {
                     file_metadata_size_bytes: None,
                 },
             ]),
+            new_minor_version: Some(2),
         };
 
         let message = pb::transaction::rewrite::RewrittenIndex::from(&rewritten_index);
@@ -1136,14 +1213,16 @@ mod tests {
             uuid: uuid.clone(),
             operation: Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
                 "append batch",
-                vec![Action::AddFragment(AddFragment {
-                    id: Ref::Local(0),
-                    physical_rows: 1,
-                    row_id_meta: None,
-                    last_updated_at_version_meta: None,
-                    created_at_version_meta: None,
-                    data_change: true,
-                })],
+                vec![Action::AddFragment(AddFragment::new_unchecked(
+                    AddFragmentParts {
+                        id: Ref::Local(0),
+                        physical_rows: 1,
+                        row_id_meta: None,
+                        last_updated_at_version_meta: None,
+                        created_at_version_meta: None,
+                        data_change: true,
+                    },
+                ))],
             )])),
             tag: None,
             transaction_properties: None,
@@ -1225,21 +1304,24 @@ mod tests {
             .flat_map(|index| {
                 let token = index as u32;
                 [
-                    Action::AddFragment(AddFragment {
+                    Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                         id: Ref::Local(token),
                         physical_rows: 1_000_000,
                         row_id_meta: None,
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
                         data_change,
-                    }),
-                    Action::AddDataFile(AddDataFile {
-                        fragment: Ref::Local(token),
-                        file: wide_data_file(index, Vec::new()),
-                        field_ids: (0..WIDE_COLUMNS).map(FieldRef::Committed).collect(),
-                        data_change,
-                        base: None,
-                    }),
+                    })),
+                    Action::AddDataFile(
+                        AddDataFile::try_new_unchecked(
+                            Ref::Local(token),
+                            wide_data_file(index, Vec::new()),
+                            (0..WIDE_COLUMNS).map(FieldRef::Committed).collect(),
+                            None,
+                            data_change,
+                        )
+                        .unwrap(),
+                    ),
                 ]
             })
             .collect()
@@ -1282,10 +1364,7 @@ mod tests {
         composite(
             (0..100)
                 .map(|id| {
-                    Action::RemoveFragment(RemoveFragment {
-                        fragment: Ref::Committed(id),
-                        data_change: false,
-                    })
+                    Action::RemoveFragment(RemoveFragment::new_unchecked(Ref::Committed(id), false))
                 })
                 .chain(mint_wide_fragments(10, false))
                 .collect(),

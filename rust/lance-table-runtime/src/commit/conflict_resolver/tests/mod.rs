@@ -19,6 +19,7 @@ use crate::test_util::test_commit_table as test_dataset;
 
 mod conflicts;
 mod index_and_config;
+mod messages;
 mod rebase;
 
 /// Helper function for tests to create UpdateConfig operations using old-style parameters
@@ -95,10 +96,8 @@ async fn apply_deletion(delete_rows: &[u32], fragment: &mut Fragment, dataset: &
     .unwrap();
 
     let deletion_file = fragment.deletion_file.as_ref().unwrap();
-    let key = DeletionFileKey {
-        fragment_id: fragment.id,
-        deletion_file,
-    };
+    let key =
+        DeletionFileKey::try_new(fragment.id, deletion_file, &dataset.manifest.base_paths).unwrap();
     dataset
         .state
         .metadata_cache

@@ -38,6 +38,7 @@ use pk::{OwnedPk, PkIndex};
 pub use btree::{BTreeMemIndex, BTreeMemIndexPlugin};
 pub(crate) use filter::{
     IndexedFilter, MemIndexCatalog, evaluate as evaluate_index_filter, plan_filter,
+    plan_scoped_filter,
 };
 pub use fts::{FtsEntry, FtsMemIndex, FtsMemIndexPlugin, FtsParams, FtsQueryExpr, SearchOptions};
 pub(crate) use fts::{QueryLocalFtsIndex, QueryLocalFtsStats, search_cross_column};

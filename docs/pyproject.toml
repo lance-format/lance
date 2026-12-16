@@ -11,7 +11,8 @@ dependencies = [
     "mkdocs-protobuf>=0.1.0",
     "mkdocs-linkcheck>=1.0.0",
     "mkdocs-awesome-pages-plugin>=2.10.1",
-    "requests>=2.31.0"  # mkdocs-linkcheck imports it but doesn't declare it
+    "requests>=2.31.0",  # mkdocs-linkcheck imports it but doesn't declare it
+    "playwright>=1.49",  # renders the contributor card link previews
 ]
 
 [tool.uv]

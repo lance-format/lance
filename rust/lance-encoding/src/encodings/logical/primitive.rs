@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{any::Any, collections::VecDeque, fmt::Debug, ops::Range, sync::Arc, vec};
+use std::{
+    any::Any,
+    collections::VecDeque,
+    fmt::Debug,
+    ops::Range,
+    sync::{Arc, atomic::AtomicU64},
+    vec,
+};
 
 use crate::format::metadata::{self, CompressiveEncoding};
 use arrow_buffer::BooleanBufferBuilder;
@@ -29,6 +36,7 @@ use crate::{
 use crate::format::EncodingUtils;
 
 pub mod blob;
+pub(crate) mod bounded_count;
 mod chunk_index;
 pub mod constant;
 pub mod dict;
@@ -53,7 +61,7 @@ pub use all_null::{
 };
 pub use field::{
     PageSchedulerPool, StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
-    StructuralPrimitiveFieldScheduler,
+    StructuralPrimitiveFieldScheduler, StructuralSelection,
 };
 pub use fullzip_decode::FullZipScheduler;
 pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};
@@ -75,6 +83,45 @@ const DEFAULT_DICT_VALUES_COMPRESSION: &str = "lz4";
 const MAX_LEGACY_RLE_LEVELS: u64 = ((u16::MAX as u64 - std::mem::size_of::<u64>() as u64)
     / (std::mem::size_of::<u16>() as u64 + std::mem::size_of::<u8>() as u64))
     * u8::MAX as u64;
+
+/// Target stored bytes per load for oversized structural pages.
+const LARGE_PAGE_LOAD_BYTES: u64 = 32 * 1024 * 1024;
+/// Minimum simple shard size under tight process cgroup limits.
+const MIN_SIMPLE_PAGE_LOAD_BYTES: u64 = 1024 * 1024;
+const CGROUP_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn cached_cgroup_memory_limit_bytes() -> Option<u64> {
+    type CachedCgroupLimit = Option<(std::time::Instant, Option<u64>)>;
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<CachedCgroupLimit>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+    let mut guard = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    if let Some((sampled_at, limit)) = *guard
+        && now.duration_since(sampled_at) < CGROUP_SAMPLE_INTERVAL
+    {
+        return limit;
+    }
+    let limit = lance_core::memory::cgroup_memory_limit_bytes();
+    *guard = Some((now, limit));
+    limit
+}
+
+/// Returns `(load_bytes, split_threshold_bytes)` for sharded fixed-width structural pages.
+///
+/// Under cgroup limits below 2 GiB, shards stay well below `DEFAULT_MAX_IOP_SIZE`
+/// (16 MiB) so `FileScheduler` does not split and coalesce whole pages. Larger
+/// workers keep single-task reads up to 64 MiB and shard larger pages at 32 MiB.
+fn simple_page_load_policy(memory_limit: Option<u64>) -> (u64, u64) {
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(limit) => {
+            let load_bytes = (limit / 64).clamp(MIN_SIMPLE_PAGE_LOAD_BYTES, LARGE_PAGE_LOAD_BYTES);
+            (load_bytes, load_bytes)
+        }
+        None => (LARGE_PAGE_LOAD_BYTES, 2 * LARGE_PAGE_LOAD_BYTES),
+    }
+}
 
 struct PageLoadTask {
     decoder_fut: BoxFuture<'static, Result<Box<dyn StructuralPageDecoder>>>,
@@ -228,28 +275,27 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
     ) -> Result<Vec<PageLoadTask>>;
+
+    /// Schedule ranges with an optional shared tile-fill budget across pages of
+    /// a single column read job. Schedulers that do not expand ranges into
+    /// cached value tiles delegate directly to [`Self::schedule_ranges`].
+    fn schedule_ranges_with_tile_budget(
+        &self,
+        ranges: &[Range<u64>],
+        io: &Arc<dyn EncodingsIo>,
+        _tile_fill_budget: Option<&Arc<AtomicU64>>,
+    ) -> Result<Vec<PageLoadTask>> {
+        self.schedule_ranges(ranges, io)
+    }
 }
 
 /// A chunk that has been loaded by the miniblock scheduler (but not
 /// yet decoded)
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct LoadedChunk {
     data: LanceBuffer,
     items_in_chunk: u64,
-    byte_range: Range<u64>,
     chunk_idx: usize,
-}
-
-impl Clone for LoadedChunk {
-    fn clone(&self) -> Self {
-        Self {
-            // Safe as we always create borrowed buffers here
-            data: self.data.clone(),
-            items_in_chunk: self.items_in_chunk,
-            byte_range: self.byte_range.clone(),
-            chunk_idx: self.chunk_idx,
-        }
-    }
 }
 
 pub trait CachedPageData: Any + Send + Sync + DeepSizeOf + 'static {

@@ -9,11 +9,11 @@ use std::mem::size_of_val;
 use std::sync::Arc;
 
 use arrow_array::{Float32Array, RecordBatch, UInt32Array};
-use async_trait::async_trait;
 use datafusion_execution::SendableRecordBatchStream;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_io::traits::Reader;
 use lance_linalg::distance::DistanceType;
 use roaring::RoaringBitmap;
@@ -117,6 +117,16 @@ impl VectorIndex for PreTransformIndex {
 
     fn total_partitions(&self) -> usize {
         self.inner.total_partitions()
+    }
+
+    fn preloads_partitions(&self) -> bool {
+        self.inner.preloads_partitions()
+    }
+
+    async fn count_cold_partitions(&self, partition_ids: &[u32], stop_at: usize) -> usize {
+        self.inner
+            .count_cold_partitions(partition_ids, stop_at)
+            .await
     }
 
     async fn prewarm_partitions(&self, partition_ids: &[usize]) -> Result<()> {
@@ -306,6 +316,14 @@ impl VectorIndex for PreTransformIndex {
 
     fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
         self.inner.ivf_partition_entry_counts()
+    }
+
+    fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        self.inner.ivf_partition_payload_bytes()
+    }
+
+    async fn ivf_partition_load_bytes(&self, partition: usize) -> Result<Option<u64>> {
+        self.inner.ivf_partition_load_bytes(partition).await
     }
 
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {

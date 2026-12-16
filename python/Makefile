@@ -74,7 +74,7 @@ lint: lint-python lint-rust ## Check Python and Rust formatting/lints
 lint-python: ## Check Python formatting, linting, and types
 	ruff format --check --diff python
 	ruff check python
-	pyright
+	ty check
 
 lint-rust: ## Check Rust formatting and clippy lints
 	cargo fmt -- --check

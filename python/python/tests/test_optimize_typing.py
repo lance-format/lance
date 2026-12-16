@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-"""Compaction annotation regressions checked by the repository pyright target."""
+"""Compaction annotation regressions checked by the repository ty target."""
 
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,10 +20,16 @@ def test_compaction_json_types(tmp_path: Path) -> None:
     )
     plan = Compaction.plan(
         dataset,
-        {"target_rows_per_fragment": 4, "num_threads": 1, "data_cache_bytes": None},
+        {
+            "target_rows_per_fragment": 4,
+            "num_threads": 1,
+            "data_cache_bytes": None,
+            "commit_message": None,
+            "transaction_properties": None,
+        },
     )
 
-    # Annotated locals pin the JSON helpers' return types in pyright.
+    # Annotated locals pin the JSON helpers' return types in ty.
     plan_json: str = plan.json()
     restored_plan: CompactionPlan = CompactionPlan.from_json(plan_json)
     assert restored_plan == plan
@@ -45,3 +51,13 @@ def test_compaction_json_types(tmp_path: Path) -> None:
 
     cleanup_result: None = dataset.optimize.cleanup_frag_reuse_index()
     assert cleanup_result is None
+
+    metrics = Compaction.commit(
+        dataset,
+        [restored_result],
+        options={
+            "commit_message": "Typed commit",
+            "transaction_properties": {"k": "v"},
+        },
+    )
+    assert metrics.fragments_added == 1

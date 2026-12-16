@@ -49,6 +49,7 @@ use super::index::{
     Positions, PostingList, PostingListGroup, PostingListGroupStorage, PostingTailCodec,
     SharedPositionStream,
 };
+use super::search_memory::CacheBacking;
 use super::tokenizer::{LEGACY_BLOCK_SIZE, validate_block_size};
 
 // ---------------------------------------------------------------------------
@@ -393,6 +394,7 @@ fn serialize_compressed(
 }
 
 fn deserialize_compressed(r: &mut CacheEntryReader<'_>) -> Result<CompressedPostingList> {
+    let backing = CacheBacking::from_entry(r.encoded_entry());
     let header: CompressedPostingHeader = r.read_header()?;
     let posting_tail_codec = proto_to_posting_tail_codec(header.posting_tail_codec());
 
@@ -434,7 +436,8 @@ fn deserialize_compressed(r: &mut CacheEntryReader<'_>) -> Result<CompressedPost
         block_size,
         positions,
         impacts,
-    ))
+    )
+    .with_cache_backing(backing))
 }
 
 // ---------------------------------------------------------------------------
@@ -498,7 +501,11 @@ impl CacheCodecImpl for PostingListGroup {
                         header.count
                     )));
                 }
-                Self::new_packed(batch, posting_tail_codec)
+                let mut group = Self::new_packed(batch, posting_tail_codec)?;
+                if let PostingListGroupStorage::Packed(packed) = &mut group.storage {
+                    packed.cache_backing = CacheBacking::from_entry(r.encoded_entry());
+                }
+                Ok(group)
             }
             other => Err(Error::io(format!(
                 "unknown PostingListGroup variant: {other}"
@@ -545,8 +552,9 @@ impl CacheCodecImpl for Positions {
     fn deserialize(r: &mut CacheEntryReader<'_>) -> Result<Self> {
         let header: PositionsHeader = r.read_header()?;
         let stream_codec = proto_to_position_stream_codec(header.position_stream_codec());
+        let backing = CacheBacking::from_entry(r.encoded_entry());
         read_position_sections(r, header.position_storage(), stream_codec)?
-            .map(Self)
+            .map(|positions| Self(positions, backing))
             .ok_or_else(|| {
                 Error::io("Positions cache entry cannot encode the None variant".to_string())
             })
@@ -1192,7 +1200,7 @@ mod tests {
 
     #[test]
     fn positions_legacy_roundtrip() {
-        let positions = Positions(CompressedPositionStorage::LegacyPerDoc(legacy_positions(
+        let positions = Positions::new(CompressedPositionStorage::LegacyPerDoc(legacy_positions(
             &[&[1, 2, 3], &[], &[10]],
         )));
         let restored = roundtrip_positions(&positions);
@@ -1206,7 +1214,7 @@ mod tests {
             vec![0u32, 8],
             Bytes::from(vec![0xAAu8; 24]),
         );
-        let positions = Positions(CompressedPositionStorage::SharedStream(stream));
+        let positions = Positions::new(CompressedPositionStorage::SharedStream(stream));
         let restored = roundtrip_positions(&positions);
         assert_position_storage_eq(&positions.0, &restored.0);
     }
@@ -1365,6 +1373,27 @@ mod tests {
             Bytes::from(v).slice(pad..pad + payload.len())
         }
 
+        struct TrackedCacheBytes {
+            bytes: Bytes,
+            _lifetime: Arc<()>,
+        }
+
+        impl AsRef<[u8]> for TrackedCacheBytes {
+            fn as_ref(&self) -> &[u8] {
+                self.bytes.as_ref()
+            }
+        }
+
+        fn tracked_aligned_bytes(payload: &[u8]) -> (Bytes, std::sync::Weak<()>) {
+            let lifetime = Arc::new(());
+            let owner = Arc::downgrade(&lifetime);
+            let bytes = Bytes::from_owner(TrackedCacheBytes {
+                bytes: aligned_bytes(payload),
+                _lifetime: lifetime,
+            });
+            (bytes, owner)
+        }
+
         fn compressed_with_shared_positions() -> PostingList {
             let blocks =
                 LargeBinaryArray::from_opt_vec(vec![Some(&[9u8; 48][..]), Some(&[1u8; 48])]);
@@ -1390,10 +1419,11 @@ mod tests {
         /// non-aligned starting offset.
         #[test]
         fn compressed_sections_are_zero_copy_through_envelope() {
-            let serialized = aligned_bytes(&serialize_entry(compressed_with_shared_positions()));
+            let encoded = serialize_entry(compressed_with_shared_positions());
+            let (serialized, owner) = tracked_aligned_bytes(&encoded);
             let restored = codec().deserialize(&serialized).hit().unwrap();
-            let restored = restored.downcast::<PostingList>().unwrap();
-            let PostingList::Compressed(restored) = restored.as_ref() else {
+            let posting = restored.downcast::<PostingList>().unwrap();
+            let PostingList::Compressed(restored) = posting.as_ref() else {
                 panic!("expected Compressed");
             };
 
@@ -1413,12 +1443,20 @@ mod tests {
                 panic!("expected shared stream");
             };
             assert!(points_in(stream.bytes().as_ptr() as usize));
+            let positions = stream.clone();
+            drop((posting, serialized));
+            assert!(owner.upgrade().is_some());
+            drop(positions);
+            assert!(owner.upgrade().is_none());
         }
 
         /// A packed group's single IPC batch and all posting views decoded from
         /// it must borrow the cache entry's aligned input buffer.
         #[test]
         fn packed_group_sections_are_zero_copy_through_envelope() {
+            use crate::scalar::inverted::FtsSearchMemory;
+            use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
             let postings = vec![
                 vec![vec![9; 48], vec![9; 48]],
                 vec![vec![1; 48], vec![1; 48]],
@@ -1428,46 +1466,85 @@ mod tests {
                 packed_group_with_impacts(&postings, &impacts, PostingTailCodec::VarintDelta, 256);
 
             let group_codec = CacheCodec::from_impl::<PostingListGroup>();
-            let any: ArcAny = Arc::new(group);
-            let mut buf = Vec::new();
-            group_codec.serialize(&any, &mut buf).unwrap();
-            let serialized = aligned_bytes(&buf);
+            let encoded = serialize_typed_entry(group);
+            let (serialized, owner) = tracked_aligned_bytes(&encoded);
 
-            let restored = group_codec.deserialize(&serialized).hit().unwrap();
+            let backing_size = encoded.len() + 64;
+            let restored = group_codec
+                .deserialize_with_backing_size(&serialized, backing_size)
+                .hit()
+                .unwrap();
             let restored = restored.downcast::<PostingListGroup>().unwrap();
-
-            let base = serialized.as_ptr() as usize;
-            let end = base + serialized.len();
-            let points_in = |ptr: usize| ptr >= base && ptr < end;
+            let start = serialized.as_ptr() as usize;
+            let input = start..start + serialized.len();
 
             assert!(restored.is_packed());
             assert_eq!(restored.len(), 2);
-            for slot in 0..restored.len() {
+            let read_member = |slot| {
                 let member = restored
                     .posting_list(slot, Some(7.0), Some(3))
                     .unwrap()
                     .unwrap();
                 let PostingList::Compressed(member) = member else {
-                    panic!("expected Compressed member");
+                    panic!("expected compressed member");
                 };
-                for buf in member.blocks.to_data().buffers() {
-                    assert!(
-                        points_in(buf.as_ptr() as usize),
-                        "group member blocks buffer was realigned out of the input — \
-                        misaligned IPC section",
-                    );
+                let impacts = member.impacts.as_ref().expect("packed impacts");
+                for array in [&member.blocks, impacts.entries()] {
+                    for buffer in array.to_data().buffers() {
+                        assert!(input.contains(&(buffer.as_ptr() as usize)));
+                        // Arrow reports the extent of the IPC message. A view
+                        // still pins the cache allocation that contains it.
+                        assert!(buffer.capacity() < input.len());
+                    }
                 }
-                let impacts = member
+                member
+            };
+            let mut first = read_member(0);
+            let mut second = read_member(1);
+            let mut first_again = read_member(0);
+            assert_eq!(
+                first.blocks.values().data_ptr(),
+                second.blocks.values().data_ptr()
+            );
+            assert!(
+                first
                     .impacts
                     .as_ref()
-                    .expect("packed impacts should decode");
-                for buf in impacts.entries().to_data().buffers() {
-                    assert!(
-                        points_in(buf.as_ptr() as usize),
-                        "group member impact buffer was realigned out of the input",
-                    );
-                }
+                    .unwrap()
+                    .shares_derived_state_with(first_again.impacts.as_ref().unwrap())
+            );
+
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+            let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+            let pins = memory
+                .pin_postings(&[
+                    first.allocations(),
+                    second.allocations(),
+                    first_again.allocations(),
+                ])
+                .unwrap();
+            let mut pinned_bytes = 0;
+            for (posting, pins) in [&mut first, &mut second, &mut first_again]
+                .into_iter()
+                .zip(pins)
+            {
+                assert_eq!(
+                    pins.iter().filter(|pin| pin.size() == backing_size).count(),
+                    1
+                );
+                pinned_bytes += pins.iter().map(|pin| pin.size()).sum::<usize>();
+                posting.pin_for_query(pins);
             }
+            assert!(pool.reserved() + 2 * backing_size <= pinned_bytes);
+            drop((first_again, restored, serialized));
+            assert!(owner.upgrade().is_some());
+            let before = pool.reserved();
+            drop(first);
+            assert!(owner.upgrade().is_some());
+            assert!(pool.reserved() < before && pool.reserved() >= backing_size);
+            drop(second);
+            assert!(owner.upgrade().is_none());
+            assert_eq!(pool.reserved(), 0);
         }
 
         /// The plain posting's row-id/frequency IPC section must also decode

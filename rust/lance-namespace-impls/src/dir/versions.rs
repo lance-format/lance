@@ -293,6 +293,47 @@ impl DirectoryNamespace {
             .await
     }
 
+    /// Resolve an attached version without listing the branch history for each tag.
+    pub(super) async fn find_stored_version(
+        &self,
+        table_uri: &str,
+        version: i64,
+    ) -> Result<Option<TableVersion>> {
+        let Ok(number) = u64::try_from(version) else {
+            return Ok(None);
+        };
+        let table_path = self.object_store_path_from_uri(table_uri)?;
+        let lookup = async |scheme: ManifestNamingScheme| {
+            let path = scheme.manifest_path(&table_path, number);
+            match self.object_store.inner.head(&path).await {
+                Ok(mut meta) => {
+                    // HEAD can return a re-encoded location. Keep the request path
+                    // that successfully addressed this manifest.
+                    meta.location = path;
+                    Ok(Some(table_version(number, meta)))
+                }
+                Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+                Err(error) => Err(lance_core::Error::from(NamespaceError::Internal {
+                    message: format!("Failed to stat manifest {path}: {error}"),
+                })),
+            }
+        };
+        let (v1, v2) = futures::try_join!(
+            lookup(ManifestNamingScheme::V1),
+            lookup(ManifestNamingScheme::V2)
+        )?;
+        match (v1, v2) {
+            // A partial path migration may have both names. Preserve the
+            // version choice made by an existing reader on this store.
+            (Some(_), Some(_)) => Ok(self
+                .list_versions_under(&table_path, true, None)
+                .await?
+                .into_iter()
+                .find(|record| record.version == version)),
+            (legacy, current) => Ok(current.or(legacy)),
+        }
+    }
+
     /// Seek to a dense window of V2 versions on an ordered store. The caller
     /// falls back to numeric selection if cleanup left holes or V1 keys could
     /// contribute to the window (including a duplicate at a page boundary).

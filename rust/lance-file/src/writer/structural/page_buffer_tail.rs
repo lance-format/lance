@@ -26,6 +26,7 @@ pub(super) struct PageBufferTail {
     byte_budget: usize,
     pending_aligned_bytes: usize,
     buffers: Vec<DeferredPageBuffer>,
+    deferral_enabled: bool,
 }
 
 impl PageBufferTail {
@@ -34,11 +35,16 @@ impl PageBufferTail {
             byte_budget,
             pending_aligned_bytes: 0,
             buffers: Vec::new(),
+            deferral_enabled: true,
         }
     }
 
+    pub(super) fn disable_deferral(&mut self) {
+        self.deferral_enabled = false;
+    }
+
     pub(super) fn defer(&mut self, column_index: u32, bytes: &[u8]) -> bool {
-        if bytes.is_empty() || bytes.len() > MAX_DEFERRED_BUFFER_SIZE {
+        if !self.deferral_enabled || bytes.is_empty() || bytes.len() > MAX_DEFERRED_BUFFER_SIZE {
             return false;
         }
         let pending_aligned_bytes =

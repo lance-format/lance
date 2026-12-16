@@ -14,13 +14,13 @@ use arrow_buffer::ArrowNativeType;
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use async_recursion::async_recursion;
-use async_trait::async_trait;
 use lance_arrow::*;
 use lance_core::datatypes::{
     Encoding, Field, NullabilityComparison, Schema, SchemaCompareOptions,
     first_decimal32_or_decimal64_field,
 };
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_io::object_store::ObjectStore;
 use lance_io::traits::{WriteExt, Writer};
 use object_store::path::Path;

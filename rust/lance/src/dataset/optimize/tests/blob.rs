@@ -4,6 +4,7 @@
 //! Compaction tests for the blob contract area.
 
 use super::*;
+use crate::dataset::blob::test_util::TrackedExternalBlob;
 
 #[tokio::test]
 async fn test_compact_blob_columns() {
@@ -821,28 +822,17 @@ async fn test_compact_blob_v2_all_null_and_all_external_fragments() {
 #[tokio::test]
 async fn test_compact_blob_v2_external_with_multiple_base_ids() {
     use crate::BlobArrayBuilder;
-    use lance_core::utils::tempfile::TempDir;
-    use lance_table::format::BasePath;
 
-    let test_dir = TempDir::default();
-    let base_a_dir = TempDir::default();
-    let base_b_dir = TempDir::default();
-
-    let path_a = base_a_dir.std_path().join("data-a.bin");
-    std::fs::write(&path_a, b"from-base-a").unwrap();
-    let uri_a = format!("file://{}", path_a.display());
-    let base_uri_a = format!("file://{}", base_a_dir.std_path().display());
-
-    let path_b = base_b_dir.std_path().join("data-b.bin");
-    std::fs::write(&path_b, b"from-base-b").unwrap();
-    let uri_b = format!("file://{}", path_b.display());
-    let base_uri_b = format!("file://{}", base_b_dir.std_path().display());
+    let test_dir = TempStrDir::default();
+    let base_a = TrackedExternalBlob::new(1, "base_a", b"from-base-a");
+    let base_b = TrackedExternalBlob::new(2, "base_b", b"from-base-b");
+    let external_blobs = [&base_a, &base_b];
 
     let mut blob_builder = BlobArrayBuilder::new(4);
-    blob_builder.push_uri(uri_a.clone()).unwrap();
-    blob_builder.push_uri(uri_b).unwrap();
+    blob_builder.push_uri(&base_a.uri).unwrap();
+    blob_builder.push_uri(&base_b.uri).unwrap();
     blob_builder.push_bytes(b"inline-data").unwrap();
-    blob_builder.push_uri(uri_a).unwrap();
+    blob_builder.push_uri(&base_a.uri).unwrap();
     let blob_array: ArrayRef = blob_builder.finish().unwrap();
 
     let id_array: ArrayRef = Arc::new(Int32Array::from(vec![0, 1, 2, 3]));
@@ -856,24 +846,22 @@ async fn test_compact_blob_v2_external_with_multiple_base_ids() {
 
     let mut dataset = Dataset::write(
         reader,
-        &test_dir.path_str(),
+        &test_dir,
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
             max_rows_per_file: 2,
-            initial_bases: Some(vec![
-                BasePath {
-                    id: 1,
-                    name: Some("base_a".to_string()),
-                    path: base_uri_a,
-                    is_dataset_root: false,
-                },
-                BasePath {
-                    id: 2,
-                    name: Some("base_b".to_string()),
-                    path: base_uri_b,
-                    is_dataset_root: false,
-                },
-            ]),
+            initial_bases: Some(
+                external_blobs
+                    .iter()
+                    .map(|blob| blob.base.clone())
+                    .collect(),
+            ),
+            base_store_params: Some(
+                external_blobs
+                    .iter()
+                    .map(|blob| (blob.base.path.clone(), blob.store_params()))
+                    .collect(),
+            ),
             ..Default::default()
         }),
     )
@@ -881,6 +869,9 @@ async fn test_compact_blob_v2_external_with_multiple_base_ids() {
     .unwrap();
 
     assert_eq!(dataset.get_fragments().len(), 2);
+    for blob in external_blobs {
+        let _ = blob.tracker.incremental_stats();
+    }
 
     compact_files(
         &mut dataset,
@@ -894,6 +885,9 @@ async fn test_compact_blob_v2_external_with_multiple_base_ids() {
     .unwrap();
 
     assert_eq!(dataset.get_fragments().len(), 1);
+    for blob in external_blobs {
+        blob.assert_no_payload_io();
+    }
 
     let mut blob_values = read_blob_bytes_by_index(&Arc::new(dataset.clone()), "blob").await;
     blob_values.sort_by_key(|(id, _)| *id);
@@ -906,6 +900,10 @@ async fn test_compact_blob_v2_external_with_multiple_base_ids() {
             (3, Some(b"from-base-a".to_vec()))
         ]
     );
+    for blob in external_blobs {
+        let stats = blob.tracker.incremental_stats();
+        lance_io::assert_io_gt!(stats, read_bytes, 0);
+    }
 }
 #[tokio::test]
 async fn test_compact_blob_v2_large_blobs() {

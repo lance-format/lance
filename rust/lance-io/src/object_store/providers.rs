@@ -69,9 +69,22 @@ pub enum CommitHandlerType {
     Unsafe,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait ObjectStoreProvider: std::fmt::Debug + Sync + Send {
     async fn new_store(&self, base_path: Url, params: &ObjectStoreParams) -> Result<ObjectStore>;
+
+    /// Build a store for an authorized table or base read.
+    ///
+    /// Providers whose resolved target can drift across credential refreshes
+    /// (such as unpinned Hugging Face stores) can override this to pin the
+    /// initial revision.
+    async fn new_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<ObjectStore> {
+        self.new_store(base_path, params).await
+    }
 
     /// Override the default commit policy for stores built by this provider.
     ///
@@ -190,18 +203,23 @@ impl std::hash::Hash for ProviderIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ObjectStoreCacheKey {
     provider: ProviderIdentity,
-    cache_path: String,
+    metrics_base: String,
+    #[cfg(feature = "huggingface")]
+    hf_authority: Option<String>,
     params: ObjectStoreParams,
     accessor_id: Option<String>,
     scheduler_error_mode: SchedulerErrorMode,
+    pin_default_revision: bool,
 }
 
 impl ObjectStoreCacheKey {
     fn new(
         provider: &Arc<dyn ObjectStoreProvider>,
-        cache_path: String,
+        metrics_base: String,
+        #[cfg(feature = "huggingface")] hf_authority: Option<String>,
         params: &ObjectStoreParams,
         scheduler_error_mode: SchedulerErrorMode,
+        pin_default_revision: bool,
     ) -> Self {
         let mut params = params.clone();
         let accessor_id = params
@@ -210,10 +228,13 @@ impl ObjectStoreCacheKey {
             .map(|accessor| accessor.accessor_id());
         Self {
             provider: ProviderIdentity(Arc::downgrade(provider)),
-            cache_path,
+            metrics_base,
+            #[cfg(feature = "huggingface")]
+            hf_authority,
             params,
             accessor_id,
             scheduler_error_mode,
+            pin_default_revision,
         }
     }
 }
@@ -400,13 +421,23 @@ impl ObjectStoreRegistry {
         params: &ObjectStoreParams,
         metrics_base: &str,
         scheduler_error_mode: SchedulerErrorMode,
+        authorized_read: bool,
     ) -> Result<Arc<ObjectStore>> {
-        let mut store = provider.new_store(base_path, params).await?;
+        let mut store = if authorized_read {
+            provider
+                .new_store_for_authorized_read(base_path, params)
+                .await?
+        } else {
+            provider.new_store(base_path, params).await?
+        };
         let mutation_backend = store.selected_mutation_backend();
+        let uses_opendal_path_encoding = store.uses_opendal_path_encoding();
+        let native_s3_lister_backend = store.has_native_s3_lister();
         // Providers only know the explicit parameter; the storage option is
         // applied here so every store honours it the same way.
         if let Some(block_size) = params.resolved_block_size()? {
             store.block_size = block_size;
+            store.has_explicit_block_size = true;
         }
         // Also apply the option to out-of-tree providers that construct a store
         // without consulting these params. Built-in providers already set it.
@@ -425,12 +456,18 @@ impl ObjectStoreRegistry {
             .or_else(|| store.commit_handler_type())
             .unwrap_or_default();
 
+        let mut directory_store = store.selected_directory_store().map(|store| store.traced());
         store.inner = store.inner.traced();
 
         // Label metrics by the store's unique prefix (e.g. `s3$bucket`,
         // `az$container@account`) so multiple stores on one cloud differ, or by
         // the dataset URI when the label mode asks for it.
         crate::object_store::meter_store(&mut store.inner, &mut store.io_tracker, metrics_base);
+
+        if let Some(directory_store) = &mut directory_store {
+            crate::object_store::meter_store(directory_store, &mut store.io_tracker, metrics_base);
+        }
+        store.set_directory_store(directory_store);
 
         if let Some(wrapper) = &params.object_store_wrapper {
             store.apply_wrapper(wrapper.as_ref());
@@ -440,8 +477,14 @@ impl ObjectStoreRegistry {
         if let Some(external) = &mut store.external_blob_inner {
             external.inner = store.io_tracker.wrap("", external.inner.clone());
         }
+        let directory_store = store
+            .selected_directory_store()
+            .map(|inner| store.io_tracker.wrap("", inner));
         store.inner = store.io_tracker.wrap("", store.inner);
+        store.set_directory_store(directory_store);
+        store.set_opendal_path_encoding(uses_opendal_path_encoding);
         store.commit_handler_type = Some((commit_handler_type, Arc::downgrade(&store.inner)));
+        store.set_native_s3_lister(native_s3_lister_backend && store.paginated_lister.is_some());
         if let Some(kind) = mutation_backend
             && !store.has_wrapper()
         {
@@ -460,6 +503,24 @@ impl ObjectStoreRegistry {
         &self,
         base_path: Url,
         params: &ObjectStoreParams,
+    ) -> Result<Arc<ObjectStore>> {
+        self.new_store_impl(base_path, params, false).await
+    }
+
+    #[doc(hidden)]
+    pub async fn new_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<Arc<ObjectStore>> {
+        self.new_store_impl(base_path, params, true).await
+    }
+
+    async fn new_store_impl(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        authorized_read: bool,
     ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building a
@@ -481,6 +542,7 @@ impl ObjectStoreRegistry {
             params,
             &metrics_base,
             scheduler_error_mode,
+            authorized_read,
         )
         .await
     }
@@ -506,6 +568,24 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
     ) -> Result<Arc<ObjectStore>> {
+        self.get_store_impl(base_path, params, false).await
+    }
+
+    #[doc(hidden)]
+    pub async fn get_store_for_authorized_read(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+    ) -> Result<Arc<ObjectStore>> {
+        self.get_store_impl(base_path, params, true).await
+    }
+
+    async fn get_store_impl(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        authorized_read: bool,
+    ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building or
         // caching a store for this location. Params already resolved for a
@@ -527,14 +607,35 @@ impl ObjectStoreRegistry {
             self.set_min_prune_threshold(threshold);
         }
 
-        // Keyed by the metrics identity rather than the bare prefix: in
-        // `dataset` label mode that is the dataset URI, so datasets sharing a
-        // bucket get separate stores and their metrics stay attributed.
+        // Dataset metrics labels require separate metered stores per dataset.
         let store_prefix =
             provider.calculate_object_store_prefix(&base_path, params.storage_options())?;
-        let cache_path = crate::object_store::metrics_base(&store_prefix, &base_path);
-        let cache_key =
-            ObjectStoreCacheKey::new(&provider, cache_path.clone(), params, scheduler_error_mode);
+        let metrics_base = crate::object_store::metrics_base(&store_prefix, &base_path);
+        // Legacy HF prefixes can be shared by distinct repositories. Include
+        // the full authority independently of the label attached to the store.
+        #[cfg(feature = "huggingface")]
+        let hf_authority = if scheme == "hf" {
+            Some(super::hf_storage_authority(
+                &super::parse_hf_url(&base_path)?,
+                params.storage_options(),
+            )?)
+        } else {
+            None
+        };
+        #[cfg(feature = "huggingface")]
+        let pin_default_revision =
+            authorized_read && huggingface::needs_default_revision_pin(&base_path, params)?;
+        #[cfg(not(feature = "huggingface"))]
+        let pin_default_revision = false;
+        let cache_key = ObjectStoreCacheKey::new(
+            &provider,
+            metrics_base.clone(),
+            #[cfg(feature = "huggingface")]
+            hf_authority,
+            params,
+            scheduler_error_mode,
+            pin_default_revision,
+        );
 
         // Check if we have a cached store for this base path and params
         {
@@ -602,8 +703,9 @@ impl ObjectStoreRegistry {
                 provider,
                 base_path,
                 params,
-                &cache_path,
+                &metrics_base,
                 scheduler_error_mode,
+                authorized_read,
             )
             .await?;
 
@@ -686,6 +788,8 @@ impl Default for ObjectStoreRegistry {
         providers.insert("oss".into(), Arc::new(oss::OssStoreProvider));
         #[cfg(feature = "tencent")]
         providers.insert("cos".into(), Arc::new(tencent::TencentStoreProvider));
+        #[cfg(feature = "tencent")]
+        providers.insert("cosn".into(), Arc::new(tencent::TencentStoreProvider));
         #[cfg(feature = "huggingface")]
         providers.insert("hf".into(), Arc::new(huggingface::HuggingfaceStoreProvider));
         #[cfg(feature = "tos")]
@@ -786,7 +890,7 @@ mod tests {
     #[derive(Debug)]
     struct DummyProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for DummyProvider {
         async fn new_store(
             &self,
@@ -800,7 +904,7 @@ mod tests {
     #[derive(Debug)]
     struct StableStorageOptionsProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl StorageOptionsProvider for StableStorageOptionsProvider {
         async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
             Ok(None)
@@ -814,7 +918,7 @@ mod tests {
     #[derive(Debug)]
     struct SchedulerModeIgnoringStoreProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for SchedulerModeIgnoringStoreProvider {
         async fn new_store(
             &self,
@@ -828,7 +932,7 @@ mod tests {
     /// A lister that exists only to be handed to a wrapper.
     struct StubLister;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl PaginatedListStore for StubLister {
         async fn list_paginated(
             &self,
@@ -843,7 +947,7 @@ mod tests {
     #[derive(Debug)]
     struct PaginatedProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for PaginatedProvider {
         async fn new_store(
             &self,
@@ -1154,7 +1258,7 @@ mod tests {
         fail: bool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for SlowProvider {
         async fn new_store(
             &self,
@@ -1398,7 +1502,7 @@ mod tests {
             _registry: Arc<ObjectStoreRegistry>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl StorageOptionsProvider for RegistryHoldingStorageOptionsProvider {
             async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
                 Ok(None)
@@ -1457,7 +1561,7 @@ mod tests {
     #[derive(Debug)]
     struct UnsafeMemoryProvider;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl ObjectStoreProvider for UnsafeMemoryProvider {
         async fn new_store(
             &self,

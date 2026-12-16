@@ -31,7 +31,13 @@ mod tests {
             (BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "8".into()),
             (BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.into(), "24".into()),
         ]));
-        let schema = Arc::new(Schema::new(vec![field]));
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![field],
+            HashMap::from([(
+                lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                "false".to_string(),
+            )]),
+        ));
         let mut blobs = BlobArrayBuilder::new(8);
         for size in [16, 16, 32, 4, 16, 16, 32, 4] {
             blobs.push_bytes(vec![size as u8; size]).unwrap();
@@ -193,7 +199,13 @@ mod tests {
             (BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "8".into()),
             (BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.into(), "24".into()),
         ]));
-        let schema = Arc::new(Schema::new(vec![field]));
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![field],
+            HashMap::from([(
+                lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                "false".to_string(),
+            )]),
+        ));
         let mut blobs = BlobArrayBuilder::new(1000);
         for row in 0..1000 {
             blobs.push_bytes(vec![row as u8; 16]).unwrap();

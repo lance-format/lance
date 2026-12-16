@@ -41,6 +41,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -199,6 +200,58 @@ public class CompactionTest {
             assertThrows(IllegalArgumentException.class, () -> invalid.execute(dataset))
                 .getMessage()
                 .contains("data_cache_bytes"));
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testIoBufferSize(boolean distributed, @TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("io_buffer").toString());
+      fixture.createEmptyDataset().close();
+      fixture.write(1, 10).close();
+      try (Dataset dataset = fixture.write(2, 10)) {
+        long ioBufferSize = 64L * 1024 * 1024;
+        CompactionOptions options =
+            serializeAndDeserialize(
+                CompactionOptions.builder()
+                    .withTargetRowsPerFragment(100)
+                    .withIoBufferSize(ioBufferSize)
+                    .build());
+        assertEquals(Optional.of(ioBufferSize), options.getIoBufferSize());
+        if (distributed) {
+          CompactionPlan plan = Compaction.planCompaction(dataset, options);
+          assertEquals(Optional.of(ioBufferSize), plan.getCompactionOptions().getIoBufferSize());
+          CompactionTask task = serializeAndDeserialize(plan.getCompactionTasks().get(0));
+          assertEquals(Optional.of(ioBufferSize), task.getCompactionOptions().getIoBufferSize());
+          RewriteResult result = task.execute(dataset);
+          Compaction.commitCompaction(
+              dataset, Collections.singletonList(result), plan.getCompactionOptions());
+          dataset.checkoutLatest();
+        } else {
+          dataset.compact(options);
+        }
+        assertEquals(1, dataset.getFragments().size());
+        assertEquals(20, dataset.countRows());
+      }
+    }
+  }
+
+  @Test
+  public void testNegativeIoBufferSize(@TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.resolve("negative_io").toString());
+      fixture.createEmptyDataset().close();
+      fixture.write(1, 2).close();
+      try (Dataset dataset = fixture.write(2, 2)) {
+        CompactionOptions options = CompactionOptions.builder().withIoBufferSize(-1).build();
+        assertTrue(
+            assertThrows(IllegalArgumentException.class, () -> dataset.compact(options))
+                .getMessage()
+                .contains("io_buffer_size must be non-negative, got -1"));
       }
     }
   }

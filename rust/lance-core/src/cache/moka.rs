@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use async_trait::async_trait;
+use lance_derive::async_trait;
 
 use crate::Result;
 use crate::deepsize::Context;

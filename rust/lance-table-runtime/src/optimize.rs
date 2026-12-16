@@ -23,6 +23,9 @@ use crate::blob::BlobPayloadInventory;
 use crate::write::cleanup_data_fragments;
 
 mod binary_copy;
+pub(crate) mod budget;
+#[cfg(test)]
+mod budget_tests;
 mod column_layout;
 #[doc(hidden)]
 pub mod commit;
@@ -36,7 +39,7 @@ pub mod remapping;
 #[doc(hidden)]
 pub mod repack;
 
-pub use column_layout::FragmentColumnLayoutStats;
+pub use column_layout::{FragmentColumnLayoutStats, column_layout_stats};
 pub use commit::{
     CompactionCommitError, CompactionPhaseOutcome, commit_compaction, commit_compaction_with_hooks,
     commit_compaction_with_outcome,
@@ -55,6 +58,10 @@ pub use planning::{
     SourceBudgetSummary, TaskData, plan_compaction,
 };
 pub use remapping::{IgnoreRemap, IndexRemapper, RemapResult, RemappedIndex};
+pub use repack::{
+    RepackFileSpec, RepackFragmentRequest, RepackPlanWithOutputBases,
+    execute_repack_plan_with_output_bases, plan_repack_columns_with_output_bases,
+};
 
 use execution::{
     compaction_snapshot, refuse_stale_output_clustering, resolve_rewrite_output_base,

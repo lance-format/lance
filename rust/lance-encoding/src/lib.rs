@@ -52,6 +52,12 @@ pub enum SubmittedIoRequest {
 /// In general, it is assumed that this trait will be implemented by some kind of "file reader"
 /// or "file scheduler".  The encodings here are all limited to accessing a single file.
 pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
+    /// The optional recorder attached by [`Self::with_io_stats`]. A decoder can
+    /// charge intermediate buffers without retaining the I/O scheduler.
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        None
+    }
+
     /// Submit an I/O request
     ///
     /// The response must contain a `Bytes` object for each range requested even if the underlying
@@ -152,6 +158,17 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Returns a version of this I/O service that allows guarded secondary
+    /// coalescing for multi-wave cloud bursts.
+    ///
+    /// Intended only for decoded tabular page-data reads whose returned buffers
+    /// are decoded and dropped immediately, not for cached page initialization
+    /// or raw slice APIs that retain `Bytes::slice` handles.
+    #[doc(hidden)]
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        None
+    }
+
     /// How many bytes the scan behind this I/O service reads ahead of the
     /// decoder before it waits for the decoder to consume them (the scan's
     /// `io_buffer_size`): `Some(0)` if it never waits, and `None` if this
@@ -159,6 +176,12 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
     /// [`Self::with_bypass_backpressure`] reports the same budget, although its
     /// own reads never wait on it.
     fn io_buffer_size(&self) -> Option<u64> {
+        None
+    }
+
+    /// Maximum size of a speculative single-range read that fits the I/O
+    /// budget and is submitted without splitting. `None` if unsupported.
+    fn max_single_prefetch_size(&self) -> Option<u64> {
         None
     }
 

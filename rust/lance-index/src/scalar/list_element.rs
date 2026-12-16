@@ -64,7 +64,6 @@ use arrow_array::{
     UInt64Array, cast::AsArray, new_null_array,
 };
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, SortOptions};
-use async_trait::async_trait;
 use datafusion_common::{DataFusionError, ScalarValue, tree_node::TreeNode};
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_expr::{Expr, Operator, ScalarUDF, expr::ScalarFunction, utils::split_conjunction};
@@ -79,6 +78,7 @@ use lance_core::{
 };
 use lance_datafusion::udf::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
 use lance_datafusion_exec::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use lance_derive::async_trait;
 use lance_index_core::remapping::{BatchRowIdRemapper, RowAddrTranslator};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use prost::Message;
@@ -1377,6 +1377,14 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         false
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         LIST_ELEMENT_INDEX_VERSION
     }
@@ -1434,6 +1442,14 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
     /// them in batches.
     fn supports_batch_row_id_remapping(&self) -> bool {
         BTreeIndexPlugin.supports_batch_row_id_remapping()
+    }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(0)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
     }
 
     /// Loads the target through the B-tree's own batch path. The snapshot and
@@ -2237,6 +2253,153 @@ mod tests {
             };
             assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
             assert!(err.to_string().contains("row addresses"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_list_element_prefetch_eviction_and_v1_non_retention() {
+        let plugin = ListElementIndexPlugin;
+        let os = Arc::new(ObjectStore::memory().with_io_parallelism(4).unwrap());
+        let dir = object_store::path::Path::from("list_element_prefetch_eviction");
+        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            os.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::with_capacity(64 << 20)),
+        ));
+        let request = plugin
+            .new_training_request(
+                &serde_json::json!({"keys": ["label", "confidence"], "zone_size": 4}).to_string(),
+                &Field::new(VALUE_COLUMN_NAME, list_type(), true),
+            )
+            .unwrap();
+        let rows_data = rows();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, list_type(), true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                list(&rows_data),
+                Arc::new(UInt64Array::from_iter_values(0..rows_data.len() as u64)),
+            ],
+        )
+        .unwrap();
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(vec![Ok(batch)]),
+        ));
+        let created = plugin
+            .train_index(data, store.as_ref(), request, None, noop_progress())
+            .await
+            .unwrap();
+
+        // Test BOTH `load_index` (legacy remapper) and `load_index_with_remapping` (batch remapper).
+        for use_batch_remap in [false, true] {
+            let cache = LanceCache::with_backend(Arc::new(
+                lance_core::cache::QuickCacheBackend::with_capacity(64 << 20),
+            ));
+            let target_cache = cache.with_key_prefix(TARGET_CACHE_PREFIX);
+            let loaded = if use_batch_remap {
+                plugin
+                    .load_index_with_remapping(
+                        store.clone(),
+                        &created.index_details,
+                        created.index_version,
+                        None,
+                        &cache,
+                    )
+                    .await
+                    .unwrap()
+            } else {
+                plugin
+                    .load_index(
+                        store.clone(),
+                        &created.index_details,
+                        created.index_version,
+                        None,
+                        &cache,
+                    )
+                    .await
+                    .unwrap()
+            };
+
+            let seeded =
+                crate::scalar::btree::get_cached_page_reader(&target_cache, "page_data.lance")
+                    .await
+                    .expect("list-element remote BTree target must seed BTreePageReaderKey");
+            let weak_seeded = Arc::downgrade(&seeded);
+            drop(seeded);
+
+            // Evicting `cache` must drop the prefetched reader while `ListElementIndex` stays alive!
+            cache.clear().await;
+            assert!(
+                weak_seeded.upgrade().is_none(),
+                "evicting target BTreePageReaderKey must drop prefetched reader while ListElementIndex stays alive (batch={use_batch_remap})"
+            );
+            drop(loaded);
+        }
+
+        // Legacy V1 `page_data.lance` file under a ListElementIndex target must not be retained
+        // in `index_cache` by either `load_index` or `load_index_with_remapping`.
+        use object_store::ObjectStoreExt;
+        let v1_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../test_data/v0.18.2/index_no_details.lance/_indices/f1fc279b-59f2-4617-a3e7-057af5fee009/page_data.lance",
+        );
+        let v1_page_bytes = std::fs::read(v1_fixture).unwrap();
+        let v1_dir = object_store::path::Path::from("list_element_prefetch_v1");
+        let lookup_bytes = os
+            .inner
+            .get(&dir.clone().join("page_lookup.lance"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        os.put(&v1_dir.clone().join("page_lookup.lance"), &lookup_bytes)
+            .await
+            .unwrap();
+        os.put(&v1_dir.clone().join("page_data.lance"), &v1_page_bytes)
+            .await
+            .unwrap();
+        let v1_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            os,
+            v1_dir,
+            Arc::new(LanceCache::no_cache()),
+        ));
+        for use_batch_remap in [false, true] {
+            let v1_cache = LanceCache::with_capacity(64 << 20);
+            let target_cache = v1_cache.with_key_prefix(TARGET_CACHE_PREFIX);
+            let _loaded = if use_batch_remap {
+                plugin
+                    .load_index_with_remapping(
+                        v1_store.clone(),
+                        &created.index_details,
+                        created.index_version,
+                        None,
+                        &v1_cache,
+                    )
+                    .await
+                    .unwrap()
+            } else {
+                plugin
+                    .load_index(
+                        v1_store.clone(),
+                        &created.index_details,
+                        created.index_version,
+                        None,
+                        &v1_cache,
+                    )
+                    .await
+                    .unwrap()
+            };
+            assert!(
+                crate::scalar::btree::get_cached_page_reader(&target_cache, "page_data.lance")
+                    .await
+                    .is_none(),
+                "legacy V1 page reader must never be retained in ListElement target cache (batch={use_batch_remap})"
+            );
         }
     }
 }

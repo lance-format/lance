@@ -59,6 +59,18 @@ def test_valid_vector_inputs(value):
     assert dim == 3
 
 
+@pytest.mark.parametrize("contiguous", [False, True], ids=["strided", "contiguous"])
+def test_coerce_numpy_batch_owns_values(contiguous):
+    matrix = np.array([[1, 9, np.nan], [2, 9, 3]], dtype=np.float32)[::-1, ::2]
+    if contiguous:
+        matrix = np.ascontiguousarray(matrix)
+    query, dim = _coerce_query_vector(matrix)
+
+    matrix[:] = 0
+    assert dim == 2
+    assert query.equals(pa.array([[2, 3], [1, None]], type=pa.list_(pa.float32())))
+
+
 QUERIES = [[1, 0], [0, 1]]
 
 
@@ -140,6 +152,17 @@ def vector_dataset(tmp_path):
         tmp_path / "vectors",
         max_rows_per_file=2,
     )
+
+
+@pytest.mark.parametrize("values", [QUERIES[0], QUERIES], ids=["single", "batch"])
+def test_nearest_series_with_integer_labels(vector_dataset, values):
+    import pandas as pd
+
+    query = pd.Series(values, index=[4, 5])
+    options = {"column": "vector", "k": 1, "use_index": False}
+    expected = vector_dataset.to_table(nearest={**options, "q": values})
+    actual = vector_dataset.to_table(nearest={**options, "q": query})
+    assert actual.equals(expected)
 
 
 def test_batch_search_with_arrow_queries(vector_dataset, arrow_queries):

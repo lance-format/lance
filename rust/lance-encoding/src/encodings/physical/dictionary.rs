@@ -387,10 +387,7 @@ mod tests {
     }
 
     fn flat_decoder(bits_per_value: u64) -> Box<dyn BlockDecompressor> {
-        Box::new(ValueDecompressor::from_flat(&Flat {
-            bits_per_value,
-            data: None,
-        }))
+        Box::new(ValueDecompressor::from_flat(&Flat { bits_per_value }))
     }
 
     fn decoded_u64(block: DataBlock) -> Vec<u64> {

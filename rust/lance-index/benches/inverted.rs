@@ -18,7 +18,9 @@ use lance_core::ROW_ADDR;
 use lance_core::cache::LanceCache;
 use lance_index::prefilter::NoFilter;
 use lance_index::scalar::inverted::document_tokenizer::DocType;
-use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
+use lance_index::scalar::inverted::query::{
+    FtsSearchParams, Operator, Tokens, collect_query_tokens,
+};
 use lance_index::scalar::inverted::{InvertedIndex, InvertedIndexBuilder};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{
@@ -235,6 +237,96 @@ fn bench_inverted(c: &mut Criterion) {
             }
         })
     });
+
+    // Fuzziness 1 expands each word to the vocabulary terms one edit away, so
+    // every query position holds dozens of alternatives. Document 0 holds both
+    // words of every pair, so each query has a match. One such query can take
+    // seconds, so every iteration runs the same pairs instead of cycling: a
+    // faster build would otherwise time a different mix of queries.
+    let fuzzy_params = Arc::new(params.clone().with_fuzziness(Some(1)));
+    c.bench_function(format!("invert_fuzzy_and_search({TOTAL})").as_str(), |b| {
+        b.to_async(&rt).iter(|| async {
+            for query in phrase_pairs.iter().take(3) {
+                let (row_ids, _) = invert_index
+                    .bm25_search(
+                        query.clone(),
+                        fuzzy_params.clone(),
+                        Operator::And,
+                        no_filter.clone(),
+                        Arc::new(NoOpMetricsCollector),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!row_ids.is_empty());
+            }
+        })
+    });
+
+    // Code lines where the identifier `new_dataset` is on one row in 16 and its
+    // first subword `new` on every row. With `split_identifiers` and
+    // `preserve_original`, the query `new_dataset` puts both at its first
+    // position, which AND and phrase queries score as one clause.
+    const CODE_ROWS: usize = 65_536;
+    let code_docs = LargeStringArray::from_iter_values((0..CODE_ROWS).map(|row| {
+        if row % 16 == 0 {
+            format!("let dataset = new_dataset(uri_{row}).await?;")
+        } else {
+            format!("let dataset = Dataset::new(uri_{row}).await?;")
+        }
+    }));
+    let code_batch = RecordBatch::try_new(
+        batch.schema(),
+        vec![
+            Arc::new(code_docs),
+            Arc::new(UInt64Array::from_iter_values(0..CODE_ROWS as u64)),
+        ],
+    )
+    .unwrap();
+    let code_tempdir = tempfile::tempdir().unwrap();
+    let code_store = make_store(code_tempdir.path());
+    let code_index = rt.block_on(async {
+        let stream =
+            RecordBatchStreamAdapter::new(code_batch.schema(), stream::iter(vec![Ok(code_batch)]));
+        let mut builder = InvertedIndexBuilder::new(
+            InvertedIndexParams::code()
+                .split_identifiers(true)
+                .preserve_original(true)
+                .with_position(true),
+        );
+        builder
+            .update(Box::pin(stream), code_store.as_ref(), None)
+            .await
+            .unwrap();
+        InvertedIndex::load(code_store, None, &LanceCache::no_cache())
+            .await
+            .unwrap()
+    });
+    let identifier = Arc::new(collect_query_tokens(
+        "new_dataset",
+        &mut code_index.tokenizer(),
+    ));
+    for (kind, params) in [("and", &params), ("phrase", &phrase_params)] {
+        c.bench_function(
+            format!("invert_identifier_{kind}_search({CODE_ROWS})").as_str(),
+            |b| {
+                b.to_async(&rt).iter(|| async {
+                    let (row_ids, _) = code_index
+                        .bm25_search(
+                            identifier.clone(),
+                            params.clone().into(),
+                            Operator::And,
+                            no_filter.clone(),
+                            Arc::new(NoOpMetricsCollector),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(row_ids.len(), 10);
+                })
+            },
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

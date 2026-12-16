@@ -63,7 +63,7 @@ impl DeepSizeOf for FlatFloatStorage {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl QuantizerStorage for FlatFloatStorage {
     type Metadata = FlatMetadata;
 
@@ -247,7 +247,7 @@ impl DeepSizeOf for FlatBinStorage {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl QuantizerStorage for FlatBinStorage {
     type Metadata = FlatMetadata;
 

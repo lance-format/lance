@@ -15,7 +15,7 @@ package org.lance.index;
 
 import java.util.Optional;
 
-/** Receives stage-level progress while Lance builds or finalizes an index. */
+/** Receives stage-level progress while Lance builds an index. */
 public interface IndexBuildProgress {
 
   /**
@@ -24,8 +24,8 @@ public interface IndexBuildProgress {
    * <p>Implementations must be thread-safe. Lance may invoke callbacks concurrently from native
    * runtime threads. Callbacks may re-enter read-only methods on the same {@code Dataset} through
    * JNI. Conflicting write re-entry from a callback is rejected; unrelated concurrent callers keep
-   * their normal wait behavior. Concurrent create/merge index builds on the same Dataset handle are
-   * serialized. An exception thrown by this method terminates the index operation.
+   * their normal wait behavior. Index builds that commit on the same Dataset handle are serialized.
+   * An exception thrown by this method terminates the index operation.
    *
    * @param stage stable, index-type-specific stage name
    * @param total number of work units, or empty when the total is unknown

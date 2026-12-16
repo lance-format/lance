@@ -217,7 +217,7 @@ pub(super) fn execute(
     }
     let id = scope
         .next_plan
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| Error::internal("merge diagnostic subplan id overflow"))?
         + 1;
     let captured = plan.clone();

@@ -3,9 +3,9 @@
 
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
-use async_trait::async_trait;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result, datatypes::Schema};
+use lance_derive::async_trait;
 
 use super::background_iterator::BackgroundIterator;
 use super::{RecordBatchStreamAdapter, SendableRecordBatchStream};

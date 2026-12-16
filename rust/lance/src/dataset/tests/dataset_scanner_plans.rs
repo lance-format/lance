@@ -618,7 +618,7 @@ async fn test_null_check_with_late_materialized_column() {
         let plan = scan.explain_plan(true).await.unwrap();
         assert!(
             plan.contains("projection=[id, los.item.idx]")
-                && plan.contains("projection=[los], source=stream(_rowid)"),
+                && plan.contains("projection=[los.item.data], source=stream(_rowid)"),
             "{filter}:\n{plan}"
         );
         let batch = scan.try_into_batch().await.unwrap();
@@ -1707,7 +1707,7 @@ FilterExec: _distance@... IS NOT NULL
               SortExec: TopK(fetch=11), expr=...
                 KNNVectorDistance: metric=l2
                   LanceRead: uri=..., projection=[vec], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=--
-                    ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
+                    ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=10/10
           LanceRead: uri=..., projection=[vec], source=stream(_rowid)
             SortExec: TopK(fetch=11), expr=...
               ANNSubIndex: name=..., k=11, deltas=1, metric=L2
@@ -1738,7 +1738,7 @@ CoalesceBatchesExec: target_batch_size=8192
     } else {
         "LanceRead: uri=..., projection=[s], num_fragments=4, range_before=None, \
         range_after=None, row_id=false, row_addr=false, full_filter=i > Int32(10), refine_filter=--
-          ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
+          ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/420"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1772,7 +1772,7 @@ MaterializeIndex: query=[i > 10]@i_idx(BTree)"
     } else {
         "LanceRead: uri=..., projection=[], num_fragments=4, range_before=None, \
         range_after=None, row_id=false, row_addr=true, full_filter=i > Int32(10), refine_filter=--
-          ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
+          ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/420"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1800,7 +1800,7 @@ ProjectionExec: expr=[_rowid@2 as _rowid, s@1 as s]
     } else {
         "LanceRead: uri=..., projection=[s], num_fragments=5, range_before=None, \
         range_after=None, row_id=false, row_addr=false, full_filter=i > Int32(10), refine_filter=--
-          ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
+          ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/430"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1821,7 +1821,7 @@ ProjectionExec: expr=[_rowaddr@2 as _rowaddr, _rowid@1 as _rowid]
     } else {
         "LanceRead: uri=..., projection=[], num_fragments=5, range_before=None, \
         range_after=None, row_id=false, row_addr=true, full_filter=i > Int32(10), refine_filter=--
-          ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
+          ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/430"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1851,7 +1851,7 @@ ProjectionExec: expr=[_rowid@2 as _rowid, s@1 as s]
         "ProjectionExec: expr=[regexp_match(s@0, .*) as matches]
   LanceRead: uri=..., projection=[s], num_fragments=5, range_before=None, \
   range_after=None, row_id=false, row_addr=false, full_filter=i > Int32(10), refine_filter=--
-ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
+ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/430"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1869,13 +1869,15 @@ ScalarIndexQuery: query=[i > 10]@i_idx(BTree)"
     dataset.make_fts_index().await?;
     log::info!("Test case: Full text search (match query)");
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   MatchQuery: column=s, query=[hello]"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchQuery: column=s, query=[hello]"#
     };
     assert_plan_equals(
@@ -1891,13 +1893,15 @@ MatchQuery: column=s, query=[hello]"#
 
     log::info!("Test case: Full text search (phrase query)");
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   PhraseQuery: column=s, query=hello world"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 PhraseQuery: column=s, query=hello world"#
     };
     assert_plan_equals(
@@ -1914,13 +1918,15 @@ PhraseQuery: column=s, query=hello world"#
 
     log::info!("Test case: Full text search (boost query)");
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   CompoundFtsScorer: query=Boosting(positive=Match(MatchQuery { column: Some("s"), terms: "hello", ... }), negative=Match(MatchQuery { column: Some("s"), terms: "world", ... }), negative_boost=1)"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 CompoundFtsScorer: query=Boosting(positive=Match(MatchQuery { column: Some("s"), terms: "hello", ... }), negative=Match(MatchQuery { column: Some("s"), terms: "world", ... }), negative_boost=1)"#
     };
     assert_plan_equals(
@@ -1939,8 +1945,9 @@ CompoundFtsScorer: query=Boosting(positive=Match(MatchQuery { column: Some("s"),
 
     log::info!("Test case: Full text search with prefilter");
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   MatchQuery: column=s, query=[hello]
     CoalescePartitionsExec
@@ -1950,8 +1957,9 @@ CoalesceBatchesExec: target_batch_size=8192
           FilterExec: i@0 > 10
             LanceScan: uri=..., projection=[i], row_id=true, row_addr=false, ordered=false, range=None"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchQuery: column=s, query=[hello]
   PrefilterUnion: scalar_fragments=4, evaluated_fragments=5
     ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
@@ -1975,26 +1983,28 @@ MatchQuery: column=s, query=[hello]
     // candidates. The flat input reads through FilteredReadExec: legacy emits
     // a LanceScan, v2 emits a LanceRead with empty filters.
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   MatchCorpus
-    SortExec: expr=[_score@1 DESC NULLS LAST], preserve_partitioning=[false]
+    SortExec: expr=[_score@1 DESC NULLS LAST, _rowaddr@0 ASC NULLS LAST], preserve_partitioning=[false]
       CoalescePartitionsExec
         UnionExec
           MatchQuery: column=s, query=[hello]
           FlatMatchQuery: column=s, query=hello
-            LanceScan: uri=..., projection=[s], row_id=true, row_addr=false, ordered=true, range=None"#
+            LanceScan: uri=..., projection=[s], row_id=false, row_addr=true, ordered=true, range=None"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchCorpus
-  SortExec: expr=[_score@1 DESC NULLS LAST], preserve_partitioning=[false]
+  SortExec: expr=[_score@1 DESC NULLS LAST, _rowaddr@0 ASC NULLS LAST], preserve_partitioning=[false]
     CoalescePartitionsExec
       UnionExec
         MatchQuery: column=s, query=[hello]
         FlatMatchQuery: column=s, query=hello
-          LanceRead: uri=..., projection=[s], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=--, refine_filter=--"#
+          LanceRead: uri=..., projection=[s], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=--, refine_filter=--"#
     };
     dataset.append_new_data().await?;
     assert_plan_equals(
@@ -2010,13 +2020,15 @@ MatchCorpus
 
     log::info!("Test case: Full text search with unindexed rows and fast_search");
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   MatchQuery: column=s, query=[hello]"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchQuery: column=s, query=[hello]"#
     };
     assert_plan_equals(
@@ -2038,11 +2050,12 @@ MatchQuery: column=s, query=[hello]"#
     // Keep the BTree prefilter in separate candidate inputs so it restricts
     // emitted matches without changing corpus statistics.
     let expected = if data_storage_version == LanceFileVersion::Legacy {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  Take: columns="_rowid, _score, (s)"
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  Take: columns="_rowaddr, _score, (s)"
 CoalesceBatchesExec: target_batch_size=8192
   MatchCorpus
-    SortExec: expr=[_score@1 DESC NULLS LAST], preserve_partitioning=[false]
+    SortExec: expr=[_score@1 DESC NULLS LAST, _rowaddr@0 ASC NULLS LAST], preserve_partitioning=[false]
       CoalescePartitionsExec
         UnionExec
           MatchQuery: column=s, query=[hello]
@@ -2053,7 +2066,7 @@ CoalesceBatchesExec: target_batch_size=8192
                   FilterExec: i@0 > 10
                     LanceScan: uri=..., projection=[i], row_id=true, row_addr=false, ordered=false, range=None
           FlatMatchQuery: column=s, query=hello
-            LanceScan: uri=..., projection=[s], row_id=true, row_addr=false, ordered=true, range=None
+            LanceScan: uri=..., projection=[s], row_id=false, row_addr=true, ordered=true, range=None
             CoalescePartitionsExec
               UnionExec
                 MaterializeIndex: query=[i > 10]@i_idx(BTree)
@@ -2061,10 +2074,11 @@ CoalesceBatchesExec: target_batch_size=8192
                   FilterExec: i@0 > 10
                     LanceScan: uri=..., projection=[i], row_id=true, row_addr=false, ordered=false, range=None"#
     } else {
-        r#"ProjectionExec: expr=[s@2 as s, _score@1 as _score, _rowid@0 as _rowid]
-  LanceRead: uri=..., projection=[s], source=stream(_rowid)
+        r#"ProjectionExec: expr=[s@3 as s, _score@2 as _score, _rowid@0 as _rowid]
+  AddRowIdExec
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
 MatchCorpus
-  SortExec: expr=[_score@1 DESC NULLS LAST], preserve_partitioning=[false]
+  SortExec: expr=[_score@1 DESC NULLS LAST, _rowaddr@0 ASC NULLS LAST], preserve_partitioning=[false]
     CoalescePartitionsExec
       UnionExec
         MatchQuery: column=s, query=[hello]
@@ -2072,7 +2086,7 @@ MatchCorpus
             ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
             LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)
         FlatMatchQuery: column=s, query=hello
-          LanceRead: uri=..., projection=[s], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=--, refine_filter=--
+          LanceRead: uri=..., projection=[s], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=--, refine_filter=--
           LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)"#
     };
     assert_plan_equals(

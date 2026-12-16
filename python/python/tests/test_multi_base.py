@@ -15,7 +15,53 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from lance import DatasetBasePath
+from lance.dataset import LANCE_COMMIT_MESSAGE_KEY
 from lance.fragment import write_fragments
+
+
+@pytest.mark.parametrize("commit_kind", ["operation", "transaction", "batch"])
+def test_commit_uri_preserves_independent_base_params(commit_kind):
+    name = uuid.uuid4().hex
+    uri = f"shared-memory://commit-{name}/table"
+    base_uri = f"shared-memory://base-{name}/data"
+    base_store_params = {base_uri: {}}
+    initial = pa.table({"id": [0], "value": [10]})
+    dataset = lance.write_dataset(
+        initial,
+        uri,
+        initial_bases=[DatasetBasePath(base_uri, name="archive")],
+        target_bases=["archive"],
+        base_store_params=base_store_params,
+    )
+
+    if commit_kind == "operation":
+        # Arrow schemas open the URI early to resolve field IDs for the operation.
+        result = lance.LanceDataset.commit(
+            uri,
+            lance.LanceOperation.Project(initial.schema.remove(1)),
+            read_version=dataset.version,
+            base_store_params=base_store_params,
+        )
+        expected = {"id": [0]}
+    else:
+        fragments = write_fragments(
+            pa.table({"id": [1], "value": [11]}), dataset, mode="append"
+        )
+        transaction = lance.Transaction(
+            dataset.version, lance.LanceOperation.Append(fragments)
+        )
+        if commit_kind == "batch":
+            result = lance.LanceDataset.commit_batch(
+                uri, [transaction], base_store_params=base_store_params
+            )["dataset"]
+        else:
+            result = lance.LanceDataset.commit(
+                uri, transaction, base_store_params=base_store_params
+            )
+        expected = {"id": [0, 1], "value": [10, 11]}
+
+    assert result.version == dataset.version + 1
+    assert result.to_table().sort_by("id").to_pydict() == expected
 
 
 class TestMultiBase:
@@ -1087,6 +1133,41 @@ class TestAddBases:
         result = dataset.to_table().to_pandas()
         assert len(result) == 30
         assert set(result["id"]) == set(range(30))
+
+    def test_add_bases_with_commit_message(self):
+        """Test that commit_message is stored on add_bases transactions."""
+        data = pd.DataFrame({"id": range(10), "value": range(10)})
+        lance.write_dataset(
+            data,
+            self.primary_uri,
+            mode="create",
+            initial_bases=[DatasetBasePath(self.initial_base, name="initial_base")],
+            target_bases=["initial_base"],
+        )
+
+        dataset = lance.dataset(self.primary_uri)
+        dataset.add_bases(
+            [DatasetBasePath(self.new_base1, name="new_base1")],
+            commit_message="Add new_base1",
+        )
+        reopened = lance.dataset(self.primary_uri)
+        assert reopened.read_transaction(reopened.version).transaction_properties == {
+            LANCE_COMMIT_MESSAGE_KEY: "Add new_base1"
+        }
+
+        reopened.add_bases(
+            [DatasetBasePath(self.new_base2, name="new_base2")],
+            transaction_properties={
+                "team": "data-platform",
+                LANCE_COMMIT_MESSAGE_KEY: "Ignored",
+            },
+            commit_message="Preferred message",
+        )
+        reopened2 = lance.dataset(self.primary_uri)
+        assert reopened2.read_transaction(reopened2.version).transaction_properties == {
+            "team": "data-platform",
+            LANCE_COMMIT_MESSAGE_KEY: "Preferred message",
+        }
 
 
 class TestWriteFragmentsWithTargetBases:

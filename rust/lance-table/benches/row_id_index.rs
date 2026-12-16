@@ -556,9 +556,17 @@ fn bench_get_many(c: &mut Criterion) {
                     }
                 })
                 .collect();
+            let resolve_per_key = |keys: &[u64]| {
+                let mut addresses = Vec::with_capacity(keys.len());
+                for &key in keys {
+                    addresses.push(u64::from(index.get(key).unwrap().unwrap()));
+                }
+                UInt64Array::from(addresses)
+            };
             for keys in &batches {
                 let resolved = index.get_many(keys).unwrap();
-                for (key, address) in keys.iter().zip(&resolved) {
+                let per_key = resolve_per_key(keys);
+                for (i, (key, address)) in keys.iter().zip(&resolved).enumerate() {
                     // Ranges are uneven when `fragments` does not divide `rows`,
                     // so locate the owning fragment instead of dividing by a
                     // single stride.
@@ -573,6 +581,7 @@ fn bench_get_many(c: &mut Criterion) {
                         *address,
                         Some(RowAddress::new_from_parts(fragment_id, offset as u32))
                     );
+                    assert_eq!(per_key.value(i), u64::from(address.unwrap()));
                 }
             }
             group.throughput(criterion::Throughput::Elements(count as u64));
@@ -586,6 +595,20 @@ fn bench_get_many(c: &mut Criterion) {
                     std::hint::black_box(result)
                 });
             });
+            // AddRowAddrExec resolves non-null keys individually and wraps the
+            // collected physical addresses in an Arrow array.
+            group.bench_with_input(
+                BenchmarkId::new(format!("{pattern}/per_key"), count),
+                &batches,
+                |b, batches| {
+                    let mut next = 0;
+                    b.iter(|| {
+                        let result = resolve_per_key(std::hint::black_box(&batches[next]));
+                        next = (next + 1) % batches.len();
+                        std::hint::black_box(result)
+                    });
+                },
+            );
         }
     }
     group.finish();

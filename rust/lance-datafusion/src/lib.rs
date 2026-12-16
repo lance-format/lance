@@ -24,6 +24,8 @@ pub mod pb {
     include!("pb/lance.datafusion.rs");
 }
 mod numeric_coercion;
+mod orderable_scalar;
+pub use orderable_scalar::OrderableScalarValue;
 #[doc(hidden)]
 pub mod signed_zero;
 pub mod spill;

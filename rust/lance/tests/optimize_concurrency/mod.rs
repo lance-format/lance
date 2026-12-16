@@ -27,7 +27,7 @@ struct CheckOptimizeConcurrency {
     stages: AtomicUsize,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl IndexBuildProgress for CheckOptimizeConcurrency {
     async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> lance_core::Result<()> {
         assert_eq!(limit_compute_concurrency(usize::MAX), 1);

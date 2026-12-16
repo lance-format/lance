@@ -121,6 +121,7 @@ impl<'a> CacheEntryWriter<'a> {
 /// [`RecordBatch`]es borrow from the input allocation.
 pub struct CacheEntryReader<'a> {
     data: &'a Bytes,
+    backing_size: usize,
     offset: usize,
     version: u32,
 }
@@ -131,9 +132,21 @@ impl<'a> CacheEntryReader<'a> {
     pub fn new(data: &'a Bytes, offset: usize, version: u32) -> Self {
         Self {
             data,
+            backing_size: data.len(),
             offset,
             version,
         }
+    }
+
+    pub(super) fn with_backing_size(mut self, backing_size: usize) -> Self {
+        self.backing_size = backing_size;
+        self
+    }
+
+    /// The serialized input and the retained bytes of its backing allocation.
+    /// Zero-copy IPC buffers and raw sections share this allocation.
+    pub fn encoded_entry(&self) -> (&Bytes, usize) {
+        (self.data, self.backing_size)
     }
 
     /// The `type_version` from the envelope. Branch on this for backward compat.

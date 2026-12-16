@@ -22,6 +22,8 @@ pub mod filtered_read;
 #[cfg(feature = "substrait")]
 pub mod filtered_read_proto;
 pub mod fts;
+#[cfg(test)]
+pub(crate) mod index_join;
 pub(crate) mod knn;
 pub mod minhash;
 mod optimizer;
@@ -53,9 +55,12 @@ pub use minhash::{FlatMinHashExec, MinHashSearchExec};
 pub use optimizer::get_physical_optimizer;
 pub use prefilter_union::PrefilterUnionExec;
 pub use projection::project;
+pub(crate) use projection::{
+    arrow_descriptor_fields, export_blob_descriptors, with_field_metadata,
+};
 pub use pushdown_scan::{LancePushdownScanExec, ScanConfig};
 pub use row_addr_mask::RowAddrMaskFilterExec;
-pub use rowids::{AddRowAddrExec, AddRowOffsetExec};
+pub use rowids::{AddRowAddrExec, AddRowIdExec, AddRowOffsetExec};
 pub(crate) use scan::LanceStream;
 pub use scan::{LanceScanConfig, LanceScanExec};
 pub use take::TakeExec;
@@ -114,4 +119,7 @@ impl FragmentIdColumn {
 ///
 /// This does not include changes to the behavior of the nodes unless that behavior is a change
 /// in semantic meaning.
-pub const LANCE_RELATIONAL_ALGEBRA_VERSION: u32 = 1;
+///
+/// Version 2 adds the mask domain to index results. Upgrade consumers before
+/// allowing version 2 producers to send results across a plan boundary.
+pub const LANCE_RELATIONAL_ALGEBRA_VERSION: u32 = 2;

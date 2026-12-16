@@ -13,6 +13,7 @@ rust-version.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+lance-derive.workspace = true
 bytes.workspace = true
 arrow.workspace = true
 lance-core.workspace = true

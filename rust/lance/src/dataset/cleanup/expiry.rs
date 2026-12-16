@@ -271,6 +271,18 @@ impl VersionExpiry {
             && (self.is_hard_expired(timestamp) || self.thinning_rule(version, timestamp).is_some())
     }
 
+    /// True when a version-only policy decides expiry from the version number
+    /// alone, so the manifest's commit time is not needed.
+    ///
+    /// [`Self::is_expired_by_version`] is stricter: skipping a manifest read
+    /// there also drops the `verified_files` evidence the main sweep collects.
+    /// Here the read only supplies the commit time, so a version-only policy
+    /// can skip it.
+    pub(super) fn is_old_by_version(&self, version: u64) -> bool {
+        matches!(self.expiration, Expiration::All)
+            && self.legacy_policy.matches_version_filters(version)
+    }
+
     pub(super) fn classify(&self, version: u64, timestamp: DateTime<Utc>) -> Verdict {
         // Versions at or above the read version are current, in progress, or
         // committed since this cleanup started. Detached versions set the high
@@ -776,6 +788,51 @@ mod tests {
         )
         .unwrap();
         assert!(!retention.is_expired_by_version(1));
+    }
+
+    #[test]
+    fn branch_source_expiry_needs_no_commit_time_only_for_version_policies() {
+        let expiry = |policy: CleanupPolicy| {
+            VersionExpiry::new(&policy, None, at_hour(0), None, 20).unwrap()
+        };
+
+        let by_version = expiry(CleanupPolicy {
+            before_version: Some(10),
+            ..Default::default()
+        });
+        assert!(by_version.is_old_by_version(9));
+        assert!(!by_version.is_old_by_version(10));
+        assert!(!by_version.is_old_by_version(11));
+
+        let listed = expiry(CleanupPolicy {
+            versions: Some(HashSet::from([3, 4])),
+            ..Default::default()
+        });
+        assert!(listed.is_old_by_version(3));
+        assert!(!listed.is_old_by_version(5));
+
+        // Commit-time policies must still read the manifest.
+        let timed = expiry(CleanupPolicy {
+            before_timestamp: Some(at_hour(100)),
+            ..Default::default()
+        });
+        assert!(!timed.is_old_by_version(3));
+
+        let thinned = VersionExpiry::new(
+            &CleanupPolicy {
+                before_version: Some(10),
+                ..Default::default()
+            },
+            Some(&[keep_one(DAY, 2 * DAY)]),
+            at_hour(0),
+            Some(ThinningAnchor {
+                version: 20,
+                timestamp: at_hour(0),
+            }),
+            20,
+        )
+        .unwrap();
+        assert!(!thinned.is_old_by_version(3));
     }
 
     #[test]

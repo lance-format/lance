@@ -510,6 +510,22 @@ pub fn handle_from_session(session: Arc<LanceSession>) -> jlong {
     Box::into_raw(boxed) as jlong
 }
 
+/// Creates a new handle that shares the session behind `handle`.
+///
+/// Java calls this while holding the session's read lock, so the handle cannot be released during
+/// the clone. The new handle must be released with `releaseNative`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Session_cloneHandleNative(
+    _env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+) -> jlong {
+    // Safety: Java only passes a non-zero handle created by createNative or handle_from_session,
+    // and holds the read lock that keeps releaseNative from running until this call returns.
+    let session = unsafe { &*(handle as *const Arc<LanceSession>) };
+    handle_from_session(session.clone())
+}
+
 /// Compares two session handles to see if they point to the same underlying session.
 /// This is needed because each call to handle_from_session creates a new Box,
 /// resulting in different pointer addresses even for the same session.

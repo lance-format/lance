@@ -167,24 +167,19 @@ mod tests {
     fn test_every_report_logs_one_event_with_its_operation_id() {
         let _emitting = EMITTING.lock().unwrap_or_else(PoisonError::into_inner);
         let build = crate::memory::OperationReport::new("create_index", "ivf_pq".to_string());
-        let merge = OperationReport::new("merge_index_metadata", "inverted".to_string());
+        let inverted = OperationReport::new("create_index", "inverted".to_string());
         let compaction = OperationReport::for_operation("compaction", None);
-        assert_ne!(build.id, merge.id);
-        assert_ne!(merge.id, compaction.id);
+        assert_ne!(build.id, inverted.id);
+        assert_ne!(inverted.id, compaction.id);
         let mut mock = subscriber::mock();
         for fields in [
             event_fields(&build, "operation_start", None, None),
-            event_fields(&merge, "operation_start", None, None),
+            event_fields(&inverted, "operation_start", None, None),
             event_fields(&build, "stage_start", Some("shuffle"), None),
-            event_fields(&merge, "stage_start", Some("remap_partition_files"), None),
+            event_fields(&inverted, "stage_start", Some("load_data"), None),
             event_fields(&build, "stage_complete", Some("shuffle"), Some(2048)),
-            event_fields(
-                &merge,
-                "stage_complete",
-                Some("remap_partition_files"),
-                None,
-            ),
-            event_fields(&merge, "operation_complete", None, None),
+            event_fields(&inverted, "stage_complete", Some("load_data"), None),
+            event_fields(&inverted, "operation_complete", None, None),
             event_fields(&build, "operation_complete", None, Some(4096)),
             event_fields(&compaction, "operation_start", None, None),
             event_fields(&compaction, "stage_complete", Some("commit"), Some(512)),
@@ -200,12 +195,12 @@ mod tests {
         let (subscriber, handle) = mock.only().run_with_handle();
         tracing::subscriber::with_default(subscriber, || {
             build.start();
-            merge.start();
+            inverted.start();
             build.stage_start("shuffle");
-            merge.stage_start("remap_partition_files");
+            inverted.stage_start("load_data");
             build.stage_complete("shuffle", Some(2048));
-            merge.stage_complete("remap_partition_files", None);
-            merge.complete(None);
+            inverted.stage_complete("load_data", None);
+            inverted.complete(None);
             build.complete(Some(4096));
             compaction.start();
             compaction.stage_complete("commit", Some(512));

@@ -845,7 +845,17 @@ fn coalesced_ranges(
     Ok(ranges)
 }
 
-#[async_trait::async_trait]
+fn partition_artifact_read_batch_rows(code_width: usize, memory_limit: Option<u64>) -> u32 {
+    let row_bytes = size_of::<u64>().saturating_add(code_width);
+    let (byte_bounded_rows, _) =
+        lance_index::vector::v3::shuffler::shuffle_read_batch_rows_and_readahead(
+            row_bytes,
+            memory_limit,
+        );
+    byte_bounded_rows.min(BUCKET_BUFFER_ROWS as u32).max(1)
+}
+
+#[lance_derive::async_trait]
 impl ShuffleReader for PartitionArtifactShuffleReader {
     async fn read_partition(
         &self,
@@ -859,12 +869,16 @@ impl ShuffleReader for PartitionArtifactShuffleReader {
             .reader
             .get_or_try_init(|| self.open_bucket(file))
             .await?;
-        // The IVF window admits a whole partition. Cap individual decoder
-        // batches to keep a large partition from requiring one Arrow allocation.
+        // Cap individual decoder batches by both BUCKET_BUFFER_ROWS and the
+        // byte-derived row cap so wide PQ codes stay within the decode budget.
+        let batch_rows = partition_artifact_read_batch_rows(
+            self.code_width as usize,
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        );
         let stream = reader
             .read_stream(
                 ReadBatchParams::Ranges(partition.ranges.clone()),
-                BUCKET_BUFFER_ROWS as u32,
+                batch_rows,
                 1,
                 FilterExpression::no_filter(),
             )
@@ -1501,5 +1515,84 @@ mod tests {
                 [row_id]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_partition_artifact_reader_respects_byte_bounded_batch_cap() {
+        // At 512B PQ code width + 8B row_id = 520 B/row:
+        // Under 384 MiB cgroup -> target 6 MiB -> <= 12,096 rows (strictly < BUCKET_BUFFER_ROWS=32,768).
+        let cap_384m = partition_artifact_read_batch_rows(512, Some(384 * 1024 * 1024));
+        assert!(
+            cap_384m < BUCKET_BUFFER_ROWS as u32 && cap_384m as usize * 520 <= 6 * 1024 * 1024,
+            "unexpected 384 MiB cap: {cap_384m}"
+        );
+        let cap_uncapped = partition_artifact_read_batch_rows(512, None);
+        assert!(
+            cap_uncapped < BUCKET_BUFFER_ROWS as u32
+                && cap_uncapped as usize * 520 <= 8 * 1024 * 1024,
+            "unexpected uncapped cap: {cap_uncapped}"
+        );
+
+        // Write 20,000 wide (512B) PQ rows into partition 0 and assert the reader
+        // never emits a batch larger than the byte-derived cap.
+        let code_width = 512usize;
+        let num_rows = 20_000usize;
+        let artifact = tempfile::tempdir().unwrap();
+        let uri = artifact.path().to_str().unwrap();
+        let mut builder = PartitionArtifactBuilder::try_new(uri, 1, code_width, None)
+            .await
+            .unwrap();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(PART_ID_COLUMN, DataType::UInt32, false),
+            Field::new(
+                PQ_CODE_COLUMN,
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::UInt8, true)),
+                    code_width as i32,
+                ),
+                true,
+            ),
+        ]));
+        let row_ids = UInt64Array::from_iter_values(0..num_rows as u64);
+        let part_ids = UInt32Array::from(vec![0u32; num_rows]);
+        let codes = FixedSizeListArray::try_new_from_values(
+            UInt8Array::from(vec![3u8; num_rows * code_width]),
+            code_width as i32,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(row_ids), Arc::new(part_ids), Arc::new(codes)],
+        )
+        .unwrap();
+        builder.append_batch(&batch).await.unwrap();
+        builder.finish("metadata.json", None).await.unwrap();
+
+        let reader = PartitionArtifactShuffleReader::try_open(
+            Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+            uri,
+            None,
+            1,
+            code_width as i32,
+        )
+        .await
+        .unwrap();
+        let mut stream = reader.read_partition(0).await.unwrap().unwrap();
+        let mut max_batch_rows = 0usize;
+        let mut total_rows = 0usize;
+        while let Some(b) = stream.try_next().await.unwrap() {
+            max_batch_rows = max_batch_rows.max(b.num_rows());
+            total_rows += b.num_rows();
+        }
+        assert_eq!(total_rows, num_rows);
+        let expected_cap = partition_artifact_read_batch_rows(
+            code_width,
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        ) as usize;
+        assert!(
+            max_batch_rows <= expected_cap,
+            "PartitionArtifactShuffleReader emitted {max_batch_rows} rows, exceeding cap {expected_cap}"
+        );
     }
 }

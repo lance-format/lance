@@ -415,6 +415,10 @@ fn ex_dot_scalar<const EX_BITS: u8>(ex_query: &[f32], codes: &[u8]) -> f32 {
 /// Dot product of an `f32` query and full codes stored as high/low blocked
 /// planes. The selected kernel fixes their widths and combines the codes
 /// before accumulation. The query is padded to whole 64-dimensional blocks.
+///
+/// # Panics
+/// The kernel panics if the high and low planes have incompatible lengths.
+/// Prefix kernels also require each plane to cover exactly the padded query.
 pub type ExDotLayeredFn = fn(&[f32], &[u8], &[u8]) -> f32;
 
 /// Resolve the layered `4 + 4` dot kernel once.
@@ -512,7 +516,24 @@ fn select_prefix_kernel<const H: i32, const L: i32>() -> ExDotLayeredFn {
     prefix_scalar::<H, L>
 }
 
+// Every prefix implementation, including the publicly exposed profiling
+// variants, must validate its slices before entering the pointer-based loop.
+#[inline]
+fn check_prefix_lengths<const H: i32, const L: i32>(q: &[f32], hi: &[u8], lo: &[u8]) {
+    assert_eq!(
+        hi.len(),
+        q.len() * H as usize / 8,
+        "RaBitQ high plane length"
+    );
+    assert_eq!(
+        lo.len(),
+        q.len() * L as usize / 8,
+        "RaBitQ low plane length"
+    );
+}
+
 fn prefix_scalar<const H: i32, const L: i32>(q: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
+    check_prefix_lengths::<H, L>(q, hi, lo);
     let mut sum = 0.0;
     for (block, query) in q.as_chunks::<64>().0.iter().enumerate() {
         let mut high = [0; 64];
@@ -586,7 +607,11 @@ const LAYERED_GROUP_BYTES: usize = 8;
 
 fn ex_dot_layered_scalar(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
     debug_assert_eq!(ex_query.len() % EX_DOT_BLOCK_DIMS, 0);
-    debug_assert_eq!(hi.len(), lo.len());
+    assert_eq!(
+        hi.len(),
+        lo.len(),
+        "RaBitQ high and low plane lengths must match"
+    );
     debug_assert!(hi.len() * 2 <= ex_query.len());
     let mut sum = 0.0f32;
     let mut hi_codes = [0u8; 64];
@@ -625,6 +650,8 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u1(ptr: *const u8) -> [__m128i; 1] {
+        // SAFETY: The caller provides a complete 2-byte code group; all reads stay within
+        // it and require no alignment.
         let (b0, b1) = unsafe { (ptr.read(), ptr.add(1).read()) };
         let bytes = _mm_set_epi64x(splat_byte(b1) as i64, splat_byte(b0) as i64);
         let bit_select = _mm_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
@@ -638,6 +665,8 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u2(ptr: *const u8) -> [__m128i; 4] {
+        // SAFETY: The caller provides a complete 16-byte code group; all reads stay within
+        // it and require no alignment.
         let raw = unsafe { _mm_loadu_si128(ptr as *const __m128i) };
         let mask = _mm_set1_epi8(0b11);
         [
@@ -664,7 +693,11 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u3(ptr: *const u8) -> [__m128i; 4] {
+        // SAFETY: The caller provides a complete 24-byte code group; all reads stay within
+        // it and require no alignment.
         let mut runs = unsafe { unpack_u2(ptr) };
+        // SAFETY: The caller provides a complete 24-byte code group; all reads stay within
+        // it and require no alignment.
         let plane = unsafe { (ptr.add(16) as *const u64).read_unaligned() };
         for (k, run) in runs.iter_mut().enumerate() {
             *run = _mm_or_si128(*run, top_plane_run(plane, k, 2));
@@ -677,6 +710,8 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u4(ptr: *const u8) -> [__m128i; 1] {
+        // SAFETY: The caller provides a complete 8-byte code group; all reads stay within
+        // it and require no alignment.
         let word = unsafe { (ptr as *const u64).read_unaligned() };
         let mask = 0x0f0f_0f0f_0f0f_0f0fu64;
         [_mm_set_epi64x(
@@ -688,8 +723,14 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u5(ptr: *const u8) -> [__m128i; 4] {
+        // SAFETY: The caller provides a complete 40-byte code group; all reads stay within
+        // it and require no alignment.
         let blk0 = unsafe { _mm_loadu_si128(ptr as *const __m128i) };
+        // SAFETY: The caller provides a complete 40-byte code group; all reads stay within
+        // it and require no alignment.
         let blk1 = unsafe { _mm_loadu_si128(ptr.add(16) as *const __m128i) };
+        // SAFETY: The caller provides a complete 40-byte code group; all reads stay within
+        // it and require no alignment.
         let plane = unsafe { (ptr.add(32) as *const u64).read_unaligned() };
         let mask = _mm_set1_epi8(0x0f);
         let mut runs = [
@@ -707,8 +748,14 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u6(ptr: *const u8) -> [__m128i; 4] {
+        // SAFETY: The caller provides a complete 48-byte code group; all reads stay within
+        // it and require no alignment.
         let blk0 = unsafe { _mm_loadu_si128(ptr as *const __m128i) };
+        // SAFETY: The caller provides a complete 48-byte code group; all reads stay within
+        // it and require no alignment.
         let blk1 = unsafe { _mm_loadu_si128(ptr.add(16) as *const __m128i) };
+        // SAFETY: The caller provides a complete 48-byte code group; all reads stay within
+        // it and require no alignment.
         let blk2 = unsafe { _mm_loadu_si128(ptr.add(32) as *const __m128i) };
         let mask6 = _mm_set1_epi8(0x3f);
         let mask2 = _mm_set1_epi8(0b1100_0000u8 as i8);
@@ -730,7 +777,11 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u7(ptr: *const u8) -> [__m128i; 4] {
+        // SAFETY: The caller provides a complete 56-byte code group; all reads stay within
+        // it and require no alignment.
         let mut runs = unsafe { unpack_u6(ptr) };
+        // SAFETY: The caller provides a complete 56-byte code group; all reads stay within
+        // it and require no alignment.
         let plane = unsafe { (ptr.add(48) as *const u64).read_unaligned() };
         for (k, run) in runs.iter_mut().enumerate() {
             *run = _mm_or_si128(*run, top_plane_run(plane, k, 6));
@@ -743,7 +794,11 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u4x4(ptr: *const u8) -> [__m128i; 4] {
+        // SAFETY: The caller provides a complete 32-byte code group; all reads stay within
+        // it and require no alignment.
         let v0 = unsafe { _mm_loadu_si128(ptr as *const __m128i) };
+        // SAFETY: The caller provides a complete 32-byte code group; all reads stay within
+        // it and require no alignment.
         let v1 = unsafe { _mm_loadu_si128(ptr.add(16) as *const __m128i) };
         let mask = _mm_set1_epi8(0x0f);
         let lo0 = _mm_and_si128(v0, mask);
@@ -761,6 +816,8 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u8x4(ptr: *const u8) -> [__m128i; 4] {
+        // SAFETY: The caller provides a complete 64-byte code group; all reads stay within
+        // it and require no alignment.
         unsafe {
             [
                 _mm_loadu_si128(ptr as *const __m128i),
@@ -774,6 +831,8 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u8x16(ptr: *const u8) -> [__m128i; 1] {
+        // SAFETY: The caller provides a complete 16-byte code group; all reads stay within
+        // it and require no alignment.
         [unsafe { _mm_loadu_si128(ptr as *const __m128i) }]
     }
 
@@ -782,8 +841,12 @@ mod x86 {
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn fma16_avx2(codes: __m128i, query: *const f32, acc: &mut [__m256; 2]) {
         let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(codes));
+        // SAFETY: The caller provides 16 readable query floats. The unaligned loads cover
+        // only that run.
         acc[0] = _mm256_fmadd_ps(lo, unsafe { _mm256_loadu_ps(query) }, acc[0]);
         let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(codes)));
+        // SAFETY: The caller provides 16 readable query floats. The unaligned loads cover
+        // only that run.
         acc[1] = _mm256_fmadd_ps(hi, unsafe { _mm256_loadu_ps(query.add(8)) }, acc[1]);
     }
 
@@ -802,6 +865,8 @@ mod x86 {
     #[target_feature(enable = "avx512f")]
     unsafe fn fma16_avx512(codes: __m128i, query: *const f32, acc: &mut __m512) {
         let values = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(codes));
+        // SAFETY: The caller provides 16 readable query floats. The unaligned loads cover
+        // only that run.
         *acc = _mm512_fmadd_ps(values, unsafe { _mm512_loadu_ps(query) }, *acc);
     }
 
@@ -826,6 +891,8 @@ mod x86 {
                         // and the query run in bounds.
                         let runs = unsafe { $unpack(codes.as_ptr().add(group * GROUP_BYTES)) };
                         for (run, codes16) in runs.into_iter().enumerate() {
+                            // SAFETY: group < full_groups bounds the query group; each run
+                            // reads 16 floats with this function's enabled target features.
                             unsafe {
                                 fma16_avx2(
                                     codes16,
@@ -840,8 +907,13 @@ mod x86 {
                         // Zero-pad the final partial code group on the stack.
                         let mut padded = [0u8; GROUP_BYTES];
                         padded[..codes.len() - consumed].copy_from_slice(&codes[consumed..]);
+                        // SAFETY: The initialized stack array contains one complete code
+                        // group for this unpacker.
                         let runs = unsafe { $unpack(padded.as_ptr()) };
                         for (run, codes16) in runs.into_iter().enumerate() {
+                            // SAFETY: full_groups < groups leaves a complete query group;
+                            // each run reads 16 floats with this function's enabled target
+                            // features.
                             unsafe {
                                 fma16_avx2(
                                     codes16,
@@ -851,6 +923,8 @@ mod x86 {
                             };
                         }
                     }
+                    // SAFETY: This function already requires AVX2, and the reduction only
+                    // operates on registers.
                     unsafe { reduce_add_avx2(acc) }
                 }
             }
@@ -878,6 +952,8 @@ mod x86 {
                         // and the query run in bounds.
                         let runs = unsafe { $unpack(codes.as_ptr().add(group * GROUP_BYTES)) };
                         for (run, codes16) in runs.into_iter().enumerate() {
+                            // SAFETY: group < full_groups bounds the query group; each run
+                            // reads 16 floats with this function's enabled target features.
                             unsafe {
                                 fma16_avx512(
                                     codes16,
@@ -891,8 +967,13 @@ mod x86 {
                     if consumed < codes.len() && full_groups < groups {
                         let mut padded = [0u8; GROUP_BYTES];
                         padded[..codes.len() - consumed].copy_from_slice(&codes[consumed..]);
+                        // SAFETY: The initialized stack array contains one complete code
+                        // group for this unpacker.
                         let runs = unsafe { $unpack(padded.as_ptr()) };
                         for (run, codes16) in runs.into_iter().enumerate() {
+                            // SAFETY: full_groups < groups leaves a complete query group;
+                            // each run reads 16 floats with this function's enabled target
+                            // features.
                             unsafe {
                                 fma16_avx512(
                                     codes16,
@@ -919,8 +1000,12 @@ mod x86 {
                     }
                     let mut acc = [_mm512_setzero_ps(); 4];
                     for group in 0..query.len() / 64 {
+                        // SAFETY: The checked code length contains one complete group for
+                        // each 64 query floats.
                         let runs = unsafe { $unpack(codes.as_ptr().add(group * 8 * $bits)) };
                         for (run, bytes) in runs.into_iter().enumerate() {
+                            // SAFETY: Each group contains 64 query floats and run is below
+                            // four; AVX-512F is enabled.
                             unsafe {
                                 fma16_avx512(
                                     bytes,
@@ -975,6 +1060,8 @@ mod x86 {
             let mut acc1 = _mm512_setzero_ps();
             let mut group = 0usize;
             while group + 4 <= full_groups {
+                // SAFETY: Four full groups contain eight code bytes and 64 query floats;
+                // all loads are unaligned.
                 unsafe {
                     let word = (codes.as_ptr().add(group * 2) as *const u64).read_unaligned();
                     let qptr = ex_query.as_ptr().add(group * 16);
@@ -1001,6 +1088,8 @@ mod x86 {
                 group += 4;
             }
             while group < full_groups {
+                // SAFETY: group < full_groups leaves two code bytes and 16 query floats;
+                // all loads are unaligned.
                 unsafe {
                     let mask = (codes.as_ptr().add(group * 2) as *const u16).read_unaligned();
                     let q = _mm512_loadu_ps(ex_query.as_ptr().add(group * 16));
@@ -1015,6 +1104,8 @@ mod x86 {
             let consumed = full_groups * 2;
             if consumed < codes.len() && full_groups < groups {
                 let mask = codes[consumed] as u16;
+                // SAFETY: full_groups < groups leaves 16 readable query floats for the
+                // partial code group.
                 unsafe {
                     let q = _mm512_loadu_ps(ex_query.as_ptr().add(full_groups * 16));
                     if full_groups.is_multiple_of(2) {
@@ -1044,8 +1135,14 @@ mod x86 {
             let full_blocks = (codes.len() / 32).min(blocks);
             let mut acc = [_mm512_setzero_ps(); 2];
             for block in 0..full_blocks {
+                // SAFETY: block < full_blocks bounds a complete code block and all four
+                // 16-float query runs.
                 let runs = unsafe { unpack_u4x4(codes.as_ptr().add(block * 32)) };
+                // SAFETY: block < full_blocks bounds a complete code block and all four
+                // 16-float query runs. This function has AVX-512F.
                 let qptr = unsafe { ex_query.as_ptr().add(block * 64) };
+                // SAFETY: block < full_blocks bounds a complete code block and all four
+                // 16-float query runs. This function has AVX-512F.
                 unsafe {
                     fma16_avx512(runs[0], qptr, &mut acc[0]);
                     fma16_avx512(runs[1], qptr.add(16), &mut acc[1]);
@@ -1057,8 +1154,14 @@ mod x86 {
             if consumed < codes.len() && full_blocks < blocks {
                 let mut padded = [0u8; 32];
                 padded[..codes.len() - consumed].copy_from_slice(&codes[consumed..]);
+                // SAFETY: The initialized stack array contains one complete code group for
+                // this unpacker.
                 let runs = unsafe { unpack_u4x4(padded.as_ptr()) };
+                // SAFETY: full_blocks < blocks leaves a complete 64-float query block for
+                // the padded tail. This function has AVX-512F.
                 let qptr = unsafe { ex_query.as_ptr().add(full_blocks * 64) };
+                // SAFETY: full_blocks < blocks leaves a complete 64-float query block for
+                // the padded tail. This function has AVX-512F.
                 unsafe {
                     fma16_avx512(runs[0], qptr, &mut acc[0]);
                     fma16_avx512(runs[1], qptr.add(16), &mut acc[1]);
@@ -1083,8 +1186,14 @@ mod x86 {
             let full_blocks = (codes.len() / 64).min(blocks);
             let mut acc = [_mm512_setzero_ps(); 2];
             for block in 0..full_blocks {
+                // SAFETY: block < full_blocks bounds a complete code block and all four
+                // 16-float query runs.
                 let runs = unsafe { unpack_u8x4(codes.as_ptr().add(block * 64)) };
+                // SAFETY: block < full_blocks bounds a complete code block and all four
+                // 16-float query runs. This function has AVX-512F.
                 let qptr = unsafe { ex_query.as_ptr().add(block * 64) };
+                // SAFETY: block < full_blocks bounds a complete code block and all four
+                // 16-float query runs. This function has AVX-512F.
                 unsafe {
                     fma16_avx512(runs[0], qptr, &mut acc[0]);
                     fma16_avx512(runs[1], qptr.add(16), &mut acc[1]);
@@ -1096,8 +1205,14 @@ mod x86 {
             if consumed < codes.len() && full_blocks < blocks {
                 let mut padded = [0u8; 64];
                 padded[..codes.len() - consumed].copy_from_slice(&codes[consumed..]);
+                // SAFETY: The initialized stack array contains one complete code group for
+                // this unpacker.
                 let runs = unsafe { unpack_u8x4(padded.as_ptr()) };
+                // SAFETY: full_blocks < blocks leaves a complete 64-float query block for
+                // the padded tail. This function has AVX-512F.
                 let qptr = unsafe { ex_query.as_ptr().add(full_blocks * 64) };
+                // SAFETY: full_blocks < blocks leaves a complete 64-float query block for
+                // the padded tail. This function has AVX-512F.
                 unsafe {
                     fma16_avx512(runs[0], qptr, &mut acc[0]);
                     fma16_avx512(runs[1], qptr.add(16), &mut acc[1]);
@@ -1115,7 +1230,11 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_u4x2_scalar(hi: *const u8, lo: *const u8) -> __m128i {
+        // SAFETY: The caller provides eight readable bytes in each plane; the load is
+        // unaligned.
         let hi_word = unsafe { (hi as *const u64).read_unaligned() };
+        // SAFETY: The caller provides eight readable bytes in each plane; the load is
+        // unaligned.
         let lo_word = unsafe { (lo as *const u64).read_unaligned() };
         let mask = 0x0f0f_0f0f_0f0f_0f0fu64;
         let dims_0_7 = ((hi_word & mask) << 4) | (lo_word & mask);
@@ -1131,7 +1250,11 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn unpack_u4x2_block(hi: *const u8, lo: *const u8) -> [__m128i; 4] {
+        // SAFETY: The caller provides 32 readable bytes in each plane; the load is
+        // unaligned.
         let hi_plane = unsafe { _mm256_loadu_si256(hi as *const __m256i) };
+        // SAFETY: The caller provides 32 readable bytes in each plane; the load is
+        // unaligned.
         let lo_plane = unsafe { _mm256_loadu_si256(lo as *const __m256i) };
         let low_mask = _mm256_set1_epi8(0x0f);
         let high_mask = _mm256_set1_epi8(0xf0u8 as i8);
@@ -1160,9 +1283,17 @@ mod x86 {
     #[target_feature(enable = "sse2")]
     unsafe fn unpack_prefix_plane<const BITS: i32>(ptr: *const u8) -> [__m128i; 4] {
         match BITS {
+            // SAFETY: The caller provides BITS * 8 bytes for one block; the four runs
+            // partition those bytes.
             1 => std::array::from_fn(|run| unsafe { unpack_u1(ptr.add(run * 2))[0] }),
+            // SAFETY: The caller provides BITS * 8 bytes for one block; the four runs
+            // partition those bytes.
             2 => unsafe { unpack_u2(ptr) },
+            // SAFETY: The caller provides BITS * 8 bytes for one block; the four runs
+            // partition those bytes.
             3 => unsafe { unpack_u3(ptr) },
+            // SAFETY: The caller provides BITS * 8 bytes for one block; the four runs
+            // partition those bytes.
             4 => std::array::from_fn(|run| unsafe { unpack_u4(ptr.add(run * 8))[0] }),
             _ => unreachable!("validated prefix width"),
         }
@@ -1175,12 +1306,18 @@ mod x86 {
         lo: *const u8,
     ) -> [__m128i; 4] {
         if L != 2 {
+            // SAFETY: The caller provides H * 8 high bytes and L * 8 low bytes; this branch
+            // reads only its plane width.
             let high = unsafe { unpack_prefix_plane::<H>(hi) };
+            // SAFETY: The caller provides H * 8 high bytes and L * 8 low bytes; this branch
+            // reads only its plane width.
             let low = unsafe { unpack_prefix_plane::<L>(lo) };
             return std::array::from_fn(|run| {
                 _mm_or_si128(_mm_slli_epi16::<L>(high[run]), low[run])
             });
         }
+        // SAFETY: The caller provides H * 8 high bytes and L * 8 low bytes; this branch
+        // reads only its plane width.
         let low = unsafe { _mm_loadu_si128(lo.cast()) };
         let mask = _mm_set1_epi8(3);
         let lows = [
@@ -1190,6 +1327,8 @@ mod x86 {
             _mm_and_si128(_mm_srli_epi16::<6>(low), mask),
         ];
         let highs = if H == 2 {
+            // SAFETY: The caller provides H * 8 high bytes and L * 8 low bytes; this branch
+            // reads only its plane width.
             let high = unsafe { _mm_loadu_si128(hi.cast()) };
             let high_mask = _mm_set1_epi8(12);
             [
@@ -1199,6 +1338,8 @@ mod x86 {
                 _mm_and_si128(_mm_srli_epi16::<4>(high), high_mask),
             ]
         } else {
+            // SAFETY: The caller provides H * 8 high bytes and L * 8 low bytes; this branch
+            // reads only its plane width.
             let high = unsafe { _mm256_loadu_si256(hi.cast()) };
             let nibble = _mm256_set1_epi8(15);
             // Position the high codes before splitting into 16-dimensional runs.
@@ -1218,8 +1359,7 @@ mod x86 {
     }
     #[target_feature(enable = "avx2,fma")]
     unsafe fn prefix_avx2<const H: i32, const L: i32>(q: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
-        debug_assert_eq!(hi.len(), q.len() * H as usize / 8);
-        debug_assert_eq!(lo.len(), q.len() * L as usize / 8);
+        super::check_prefix_lengths::<H, L>(q, hi, lo);
         let mut acc = [_mm256_setzero_ps(); 2];
         for block in 0..q.len() / 64 {
             // SAFETY: complete 64-dimensional padded blocks cover both planes.
@@ -1230,9 +1370,13 @@ mod x86 {
                 )
             };
             for (run, codes) in runs.into_iter().enumerate() {
+                // SAFETY: block < q.len() / 64 and run is below four, so 16
+                // query floats remain; target features match this function.
                 unsafe { fma16_avx2(codes, q.as_ptr().add(block * 64 + run * 16), &mut acc) };
             }
         }
+        // SAFETY: This function already requires AVX2, and the reduction only operates on
+        // registers.
         unsafe { reduce_add_avx2(acc) }
     }
     pub(super) fn prefix_avx2_dispatch<const H: i32, const L: i32>(
@@ -1249,8 +1393,7 @@ mod x86 {
         hi: &[u8],
         lo: &[u8],
     ) -> f32 {
-        debug_assert_eq!(hi.len(), q.len() * H as usize / 8);
-        debug_assert_eq!(lo.len(), q.len() * L as usize / 8);
+        super::check_prefix_lengths::<H, L>(q, hi, lo);
         let mut acc = [_mm512_setzero_ps(); CHAINS];
         for block in 0..q.len() / 64 {
             // SAFETY: complete 64-dimensional padded blocks cover both planes.
@@ -1261,6 +1404,8 @@ mod x86 {
                 )
             };
             for (run, codes) in runs.into_iter().enumerate() {
+                // SAFETY: block < q.len() / 64 and run is below four, so 16
+                // query floats remain; target features match this function.
                 unsafe {
                     fma16_avx512(
                         codes,
@@ -1291,8 +1436,12 @@ mod x86 {
         // SAFETY: dispatcher checks CPU features.
         // Match the accumulation order of the equivalent native width.
         if H + L == 2 || H + L == 6 {
+            // SAFETY: The selector checks AVX-512F and AVX2 before returning this
+            // function. The planes must satisfy the prefix kernel's length contract.
             unsafe { prefix_avx512::<H, L, 4>(q, hi, lo) }
         } else {
+            // SAFETY: The selector checks AVX-512F and AVX2 before returning this
+            // function. The planes must satisfy the prefix kernel's length contract.
             unsafe { prefix_avx512::<H, L, 2>(q, hi, lo) }
         }
     }
@@ -1306,8 +1455,7 @@ mod x86 {
     }
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx2")]
     unsafe fn prefix_vbmi<const H: i32>(q: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
-        debug_assert_eq!(hi.len(), q.len() * H as usize / 8);
-        debug_assert_eq!(lo.len(), q.len() / 4);
+        super::check_prefix_lengths::<H, 2>(q, hi, lo);
         // Each word selects one bit field from each of its eight source bytes.
         const BYTE_SHIFTS: i64 = 0x3830_2820_1810_0800;
         const SHIFT_TWO: i64 = 0x0202_0202_0202_0202;
@@ -1345,10 +1493,14 @@ mod x86 {
                 _mm_loadu_si128(lo.as_ptr().add(block * 16).cast())
             });
             let high_source = if H == 2 {
+                // SAFETY: The high plane must hold H * 8 bytes per query block;
+                // this branch reads those bytes without requiring alignment.
                 _mm512_broadcast_i32x4(unsafe {
                     _mm_loadu_si128(hi.as_ptr().add(block * 16).cast())
                 })
             } else {
+                // SAFETY: The high plane must hold H * 8 bytes per query block;
+                // this branch reads those bytes without requiring alignment.
                 let source = _mm512_broadcast_i64x4(unsafe {
                     _mm256_loadu_si256(hi.as_ptr().add(block * 32).cast())
                 });
@@ -1369,6 +1521,8 @@ mod x86 {
                 _mm512_extracti32x4_epi32::<3>(packed),
             ];
             for (run, codes) in runs.into_iter().enumerate() {
+                // SAFETY: block < q.len() / 64 and run is below four, so 16
+                // query floats remain; target features match this function.
                 unsafe {
                     fma16_avx512(
                         codes,
@@ -1397,7 +1551,11 @@ mod x86 {
             #[target_feature(enable = "avx2", enable = "fma")]
             unsafe fn $name(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
                 debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
-                debug_assert_eq!(hi.len(), lo.len());
+                assert_eq!(
+                    hi.len(),
+                    lo.len(),
+                    "RaBitQ high and low plane lengths must match"
+                );
                 let groups = (ex_query.len() / 16).min(hi.len() / super::LAYERED_GROUP_BYTES);
                 let mut acc = [_mm256_setzero_ps(); 2];
                 for group in 0..groups {
@@ -1408,8 +1566,12 @@ mod x86 {
                             lo.as_ptr().add(group * super::LAYERED_GROUP_BYTES),
                         )
                     };
+                    // SAFETY: groups is bounded by the query length; each iteration has 16
+                    // readable floats and the required target features are enabled.
                     unsafe { fma16_avx2(codes16, ex_query.as_ptr().add(group * 16), &mut acc) };
                 }
+                // SAFETY: This function already requires AVX2, and the reduction only
+                // operates on registers.
                 unsafe { reduce_add_avx2(acc) }
             }
 
@@ -1422,7 +1584,11 @@ mod x86 {
             #[target_feature(enable = "avx512f")]
             unsafe fn $name(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
                 debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
-                debug_assert_eq!(hi.len(), lo.len());
+                assert_eq!(
+                    hi.len(),
+                    lo.len(),
+                    "RaBitQ high and low plane lengths must match"
+                );
                 let groups = (ex_query.len() / 16).min(hi.len() / super::LAYERED_GROUP_BYTES);
                 let mut acc = [_mm512_setzero_ps(); 2];
                 for group in 0..groups {
@@ -1433,6 +1599,8 @@ mod x86 {
                             lo.as_ptr().add(group * super::LAYERED_GROUP_BYTES),
                         )
                     };
+                    // SAFETY: groups is bounded by the query length; each iteration has 16
+                    // readable floats and the required target features are enabled.
                     unsafe {
                         fma16_avx512(
                             codes16,
@@ -1467,7 +1635,11 @@ mod x86 {
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn dot_layered_avx2(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
         debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
-        debug_assert_eq!(hi.len(), lo.len());
+        assert_eq!(
+            hi.len(),
+            lo.len(),
+            "RaBitQ high and low plane lengths must match"
+        );
         const BLOCK_BYTES: usize = super::EX_DOT_BLOCK_DIMS / 2;
         let blocks = (ex_query.len() / super::EX_DOT_BLOCK_DIMS).min(hi.len() / BLOCK_BYTES);
         let mut acc = [_mm256_setzero_ps(); 2];
@@ -1480,6 +1652,8 @@ mod x86 {
                 )
             };
             for (run, codes16) in runs.into_iter().enumerate() {
+                // SAFETY: The loop bounds leave a complete query group for every run, and
+                // this function enables the FMA helper's target features.
                 unsafe {
                     fma16_avx2(
                         codes16,
@@ -1491,6 +1665,8 @@ mod x86 {
                 };
             }
         }
+        // SAFETY: This function already requires AVX2, and the reduction only operates on
+        // registers.
         unsafe { reduce_add_avx2(acc) }
     }
 
@@ -1502,7 +1678,11 @@ mod x86 {
     #[target_feature(enable = "avx512f", enable = "avx2")]
     unsafe fn dot_layered_avx512(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
         debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
-        debug_assert_eq!(hi.len(), lo.len());
+        assert_eq!(
+            hi.len(),
+            lo.len(),
+            "RaBitQ high and low plane lengths must match"
+        );
         const BLOCK_BYTES: usize = super::EX_DOT_BLOCK_DIMS / 2;
         let blocks = (ex_query.len() / super::EX_DOT_BLOCK_DIMS).min(hi.len() / BLOCK_BYTES);
         let mut acc = [_mm512_setzero_ps(); 2];
@@ -1515,6 +1695,8 @@ mod x86 {
                 )
             };
             for (run, codes16) in runs.into_iter().enumerate() {
+                // SAFETY: The loop bounds leave a complete query group for every run, and
+                // this function enables the FMA helper's target features.
                 unsafe {
                     fma16_avx512(
                         codes16,
@@ -1543,6 +1725,8 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn unpack_u1(ptr: *const u8) -> [uint8x16_t; 1] {
+        // SAFETY: The caller provides a complete 2-byte code group; all reads stay within
+        // it and require no alignment.
         let (b0, b1) = unsafe { (ptr.read(), ptr.add(1).read()) };
         let bytes = vcombine_u8(vdup_n_u8(b0), vdup_n_u8(b1));
         let bit_select = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
@@ -1552,6 +1736,8 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn unpack_u2(ptr: *const u8) -> [uint8x16_t; 4] {
+        // SAFETY: The caller provides a complete 16-byte code group; all reads stay within
+        // it and require no alignment.
         let raw = unsafe { vld1q_u8(ptr) };
         let mask = vdupq_n_u8(0b11);
         [
@@ -1576,7 +1762,11 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn unpack_u3(ptr: *const u8) -> [uint8x16_t; 4] {
+        // SAFETY: The caller provides a complete 24-byte code group; all reads stay within
+        // it and require no alignment.
         let mut runs = unsafe { unpack_u2(ptr) };
+        // SAFETY: The caller provides a complete 24-byte code group; all reads stay within
+        // it and require no alignment.
         let plane = unsafe { (ptr.add(16) as *const u64).read_unaligned() };
         for (k, run) in runs.iter_mut().enumerate() {
             *run = vorrq_u8(*run, top_plane_run(plane, k, 2));
@@ -1588,6 +1778,8 @@ mod neon {
     #[target_feature(enable = "neon")]
     unsafe fn unpack_u4(ptr: *const u8) -> [uint8x16_t; 1] {
         // Pure NEON 8-byte unpack: low nibbles -> dims 0..7, high nibbles -> dims 8..15.
+        // SAFETY: The caller provides a complete 8-byte code group; all reads stay within
+        // it and require no alignment.
         let raw = unsafe { vld1_u8(ptr) };
         let lo = vand_u8(raw, vdup_n_u8(0x0f));
         let hi = vshr_n_u8::<4>(raw);
@@ -1597,8 +1789,14 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn unpack_u5(ptr: *const u8) -> [uint8x16_t; 4] {
+        // SAFETY: The caller provides a complete 40-byte code group; all reads stay within
+        // it and require no alignment.
         let blk0 = unsafe { vld1q_u8(ptr) };
+        // SAFETY: The caller provides a complete 40-byte code group; all reads stay within
+        // it and require no alignment.
         let blk1 = unsafe { vld1q_u8(ptr.add(16)) };
+        // SAFETY: The caller provides a complete 40-byte code group; all reads stay within
+        // it and require no alignment.
         let plane = unsafe { (ptr.add(32) as *const u64).read_unaligned() };
         let mask = vdupq_n_u8(0x0f);
         let mut runs = [
@@ -1616,8 +1814,14 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn unpack_u6(ptr: *const u8) -> [uint8x16_t; 4] {
+        // SAFETY: The caller provides a complete 48-byte code group; all reads stay within
+        // it and require no alignment.
         let blk0 = unsafe { vld1q_u8(ptr) };
+        // SAFETY: The caller provides a complete 48-byte code group; all reads stay within
+        // it and require no alignment.
         let blk1 = unsafe { vld1q_u8(ptr.add(16)) };
+        // SAFETY: The caller provides a complete 48-byte code group; all reads stay within
+        // it and require no alignment.
         let blk2 = unsafe { vld1q_u8(ptr.add(32)) };
         let mask6 = vdupq_n_u8(0x3f);
         let stolen = vorrq_u8(
@@ -1638,7 +1842,11 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn unpack_u7(ptr: *const u8) -> [uint8x16_t; 4] {
+        // SAFETY: The caller provides a complete 56-byte code group; all reads stay within
+        // it and require no alignment.
         let mut runs = unsafe { unpack_u6(ptr) };
+        // SAFETY: The caller provides a complete 56-byte code group; all reads stay within
+        // it and require no alignment.
         let plane = unsafe { (ptr.add(48) as *const u64).read_unaligned() };
         for (k, run) in runs.iter_mut().enumerate() {
             *run = vorrq_u8(*run, top_plane_run(plane, k, 6));
@@ -1649,6 +1857,8 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn unpack_u8x16(ptr: *const u8) -> [uint8x16_t; 1] {
+        // SAFETY: The caller provides a complete 16-byte code group; all reads stay within
+        // it and require no alignment.
         [unsafe { vld1q_u8(ptr) }]
     }
 
@@ -1662,6 +1872,8 @@ mod neon {
         let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo)));
         let c2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi)));
         let c3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi)));
+        // SAFETY: The caller provides 16 readable query floats. The unaligned loads cover
+        // only that run.
         unsafe {
             acc[0] = vfmaq_f32(acc[0], c0, vld1q_f32(query));
             acc[1] = vfmaq_f32(acc[1], c1, vld1q_f32(query.add(4)));
@@ -1689,6 +1901,8 @@ mod neon {
                         // and the query run in bounds.
                         let runs = unsafe { $unpack(codes.as_ptr().add(group * GROUP_BYTES)) };
                         for (run, codes16) in runs.into_iter().enumerate() {
+                            // SAFETY: group < full_groups bounds the query group; each run
+                            // reads 16 floats with this function's enabled target features.
                             unsafe {
                                 fma16_neon(
                                     codes16,
@@ -1703,8 +1917,13 @@ mod neon {
                         // Zero-pad the final partial code group on the stack.
                         let mut padded = [0u8; GROUP_BYTES];
                         padded[..codes.len() - consumed].copy_from_slice(&codes[consumed..]);
+                        // SAFETY: The initialized stack array contains one complete code
+                        // group for this unpacker.
                         let runs = unsafe { $unpack(padded.as_ptr()) };
                         for (run, codes16) in runs.into_iter().enumerate() {
+                            // SAFETY: full_groups < groups leaves a complete query group;
+                            // each run reads 16 floats with this function's enabled target
+                            // features.
                             unsafe {
                                 fma16_neon(
                                     codes16,
@@ -1778,6 +1997,8 @@ mod neon {
                 // Zero-pad the final partial 8-byte code group on the stack.
                 let mut padded = [0u8; GROUP_BYTES];
                 padded[..codes.len() - consumed].copy_from_slice(&codes[consumed..]);
+                // SAFETY: padded contains a complete eight-byte code group and full_groups
+                // < groups leaves 16 query floats; NEON is enabled.
                 unsafe {
                     let [codes16] = unpack_u4(padded.as_ptr());
                     fma16_neon(
@@ -1798,7 +2019,11 @@ mod neon {
     #[target_feature(enable = "neon")]
     unsafe fn unpack_u4x2(hi: *const u8, lo: *const u8) -> uint8x16_t {
         // Plane byte `b` holds dim `b` (low nibble) and dim `8 + b` (high nibble).
+        // SAFETY: The caller provides eight readable bytes in each plane; the load is
+        // unaligned.
         let hi_plane = unsafe { vld1_u8(hi) };
+        // SAFETY: The caller provides eight readable bytes in each plane; the load is
+        // unaligned.
         let lo_plane = unsafe { vld1_u8(lo) };
         let low_mask = vdup_n_u8(0x0f);
         let dims_0_7 = vorr_u8(
@@ -1813,9 +2038,17 @@ mod neon {
     #[target_feature(enable = "neon")]
     unsafe fn unpack_prefix_plane<const BITS: i32>(ptr: *const u8) -> [uint8x16_t; 4] {
         match BITS {
+            // SAFETY: The caller provides BITS * 8 bytes for one block; the four runs
+            // partition those bytes.
             1 => std::array::from_fn(|run| unsafe { unpack_u1(ptr.add(run * 2))[0] }),
+            // SAFETY: The caller provides BITS * 8 bytes for one block; the four runs
+            // partition those bytes.
             2 => unsafe { unpack_u2(ptr) },
+            // SAFETY: The caller provides BITS * 8 bytes for one block; the four runs
+            // partition those bytes.
             3 => unsafe { unpack_u3(ptr) },
+            // SAFETY: The caller provides BITS * 8 bytes for one block; the four runs
+            // partition those bytes.
             4 => std::array::from_fn(|run| unsafe { unpack_u4(ptr.add(run * 8))[0] }),
             _ => unreachable!("validated prefix width"),
         }
@@ -1823,15 +2056,18 @@ mod neon {
 
     #[target_feature(enable = "neon")]
     unsafe fn prefix_neon<const H: i32, const L: i32>(q: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
-        debug_assert_eq!(hi.len(), q.len() * H as usize / 8);
-        debug_assert_eq!(lo.len(), q.len() * L as usize / 8);
+        super::check_prefix_lengths::<H, L>(q, hi, lo);
         let mut acc = [vdupq_n_f32(0.0); 4];
         for block in 0..q.len() / 64 {
             // SAFETY: each plane stores whole 64-dimensional padded blocks.
             let high = unsafe { unpack_prefix_plane::<H>(hi.as_ptr().add(block * H as usize * 8)) };
+            // SAFETY: The low plane must hold L * 8 bytes per query block;
+            // this load reads those bytes without requiring alignment.
             let low = unsafe { unpack_prefix_plane::<L>(lo.as_ptr().add(block * L as usize * 8)) };
             for run in 0..4 {
                 let codes = vorrq_u8(vshlq_n_u8::<L>(high[run]), low[run]);
+                // SAFETY: block < q.len() / 64 and run is below four, so 16
+                // query floats remain; target features match this function.
                 unsafe { fma16_neon(codes, q.as_ptr().add(block * 64 + run * 16), &mut acc) };
             }
         }
@@ -1852,7 +2088,11 @@ mod neon {
     #[target_feature(enable = "neon")]
     unsafe fn dot_layered_neon(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
         debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
-        debug_assert_eq!(hi.len(), lo.len());
+        assert_eq!(
+            hi.len(),
+            lo.len(),
+            "RaBitQ high and low plane lengths must match"
+        );
         let groups = (ex_query.len() / 16).min(hi.len() / super::LAYERED_GROUP_BYTES);
         let mut acc = [vdupq_n_f32(0.0); 4];
         for group in 0..groups {
@@ -1863,6 +2103,8 @@ mod neon {
                     lo.as_ptr().add(group * super::LAYERED_GROUP_BYTES),
                 )
             };
+            // SAFETY: The loop bounds leave a complete query group for every run, and this
+            // function enables the FMA helper's target features.
             unsafe { fma16_neon(codes16, ex_query.as_ptr().add(group * 16), &mut acc) };
         }
         vaddvq_f32(vaddq_f32(
@@ -1964,9 +2206,43 @@ mod tests {
     }
 
     #[rstest]
+    #[case::short_high(true, false)]
+    #[case::empty_high(true, true)]
+    #[case::short_low(false, false)]
+    #[case::empty_low(false, true)]
+    fn test_prefix_kernels_reject_short_planes(
+        #[values(3, 4, 5, 6, 7, 8, 9)] bits: u8,
+        #[case] shorten_high: bool,
+        #[case] empty: bool,
+    ) {
+        let layout = crate::vector::bq::layered::RQLayout::try_new(bits).unwrap();
+        let mut hi = vec![0; 8 * layout.high_bits as usize];
+        let mut lo = vec![0; 8 * layout.low_bits as usize];
+        let short = if shorten_high { &mut hi } else { &mut lo };
+        short.truncate(if empty { 0 } else { short.len() - 1 });
+        for (name, kernel) in ex_dot_prefix_kernel_variants(bits) {
+            let panic = std::panic::catch_unwind(|| kernel(&[0.0; 64], &hi, &lo))
+                .expect_err("short RaBitQ planes must be rejected");
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap();
+            let expected = if bits == 9 {
+                "RaBitQ high and low plane lengths must match"
+            } else if shorten_high {
+                "RaBitQ high plane length"
+            } else {
+                "RaBitQ low plane length"
+            };
+            assert!(message.contains(expected), "{name}, bits={bits}: {message}");
+        }
+    }
+
+    #[rstest]
     fn test_prefix_kernels(
         #[values(3, 4, 5, 6, 7, 8, 9)] bits: u8,
-        #[values(7, 64, 72, 128, 1024, 1536, 2048)] dim: usize,
+        #[values(0, 7, 64, 72, 128, 1024, 1536, 2048)] dim: usize,
     ) {
         let mut rng = SmallRng::seed_from_u64(1234);
         let layout = crate::vector::bq::layered::RQLayout::try_new(bits).unwrap();
@@ -2008,7 +2284,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_layered_kernel_matches_8bit(#[values(64, 128, 1024, 1536, 2048)] dim: usize) {
+    fn test_layered_kernel_matches_8bit(#[values(0, 64, 128, 1024, 1536, 2048)] dim: usize) {
         let mut rng = SmallRng::seed_from_u64(dim as u64);
         let values: Vec<u8> = (0..dim).map(|_| rng.random()).collect();
         let hi_values: Vec<u8> = values.iter().map(|v| v >> 4).collect();
