@@ -1622,7 +1622,7 @@ def test_get_row_addresses(tmp_path: Path):
     with pytest.raises(pa.ArrowInvalid):
         ds.get_row_addresses(pa.array([-1], type=pa.int64()))
 
-    plain = lance.write_dataset(table, tmp_path / "plain")
+    plain = lance.write_dataset(table, tmp_path / "plain", max_rows_per_file=3)
     assert plain.get_row_addresses([0, None, 1 << 32]).to_pylist() == [
         0,
         None,
@@ -1632,8 +1632,14 @@ def test_get_row_addresses(tmp_path: Path):
     values = np.array([7, 2**64 - 1, 9, 1 << 32, 1 << 32], dtype=np.uint64)
     row_ids = pa.array(values, mask=np.array([False, False, True, False, False]))
     addresses = plain.get_row_addresses(row_ids.slice(1))
+    single_chunk = plain.get_row_addresses(pa.chunked_array([row_ids.slice(1)]))
+    chunks = pa.chunked_array([row_ids.slice(1, 2), row_ids.slice(3)])
+    chunked_addresses = plain.get_row_addresses(chunks)
     values[1] = 0
     assert addresses.to_pylist() == [2**64 - 1, None, 1 << 32, 1 << 32]
+    assert single_chunk.equals(addresses)
+    assert chunked_addresses.equals(addresses)
+    assert len(plain.get_row_addresses(pa.chunked_array([], type=pa.uint64()))) == 0
 
 
 def _list_manifests(versions_dir):
