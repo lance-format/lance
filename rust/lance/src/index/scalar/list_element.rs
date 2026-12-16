@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use lance_core::datatypes::Field;
 use lance_index::pb::ListElementIndexDetails;
+use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::list_element::ListElementIndex;
 use lance_index::scalar::{CreatedIndex, ScalarIndex, TrainingCriteria, TrainingOrdering};
 use lance_table::format::IndexMetadata;
@@ -49,7 +50,14 @@ pub(in crate::index) async fn merge_segments(
     let opened = open_dyn_sources(dataset, merge.field_path(), merge.segments(), staged).await?;
     let sources = downcast_sources::<ListElementIndex>(&opened, merge.segments(), "ListElement")?;
     let (uuid, store) = merge.new_store(dataset)?;
-    let created = ListElementIndex::merge_segments(&sources, new_data, &store, &filters).await?;
+    let created = ListElementIndex::merge_segments(
+        &sources,
+        new_data,
+        &store,
+        &filters,
+        &NoopIndexBuildProgress,
+    )
+    .await?;
     Ok(merge.build_metadata(
         uuid,
         coverage,
