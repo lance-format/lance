@@ -51,6 +51,8 @@ import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.namespace.LanceNamespace;
 import org.lance.operation.UpdateConfig;
 import org.lance.operation.UpdateMap;
+import org.lance.schema.BatchUdf;
+import org.lance.schema.BatchUdfBridge;
 import org.lance.schema.ColumnAlteration;
 import org.lance.schema.LanceSchema;
 import org.lance.schema.SqlExpressions;
@@ -60,6 +62,7 @@ import org.lance.util.JsonUtils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
+import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
@@ -984,6 +987,40 @@ public class Dataset implements Closeable {
 
   private native void nativeAddColumnsByReader(
       long arrowStreamMemoryAddress, Optional<Long> batchSize);
+
+  /**
+   * Add columns computed by a user-defined function applied to each batch of existing rows.
+   *
+   * @param udf The function mapping a batch of input rows to the new columns
+   * @param outputSchema The schema of the batches returned by {@code udf}
+   * @param readColumns The columns passed to {@code udf}; all columns if empty
+   * @param batchSize The number of rows to read at a time from the source dataset
+   */
+  public void addColumns(
+      BatchUdf udf,
+      Schema outputSchema,
+      Optional<List<String>> readColumns,
+      Optional<Long> batchSize) {
+    Preconditions.checkNotNull(udf, "udf cannot be null");
+    Preconditions.checkNotNull(outputSchema, "outputSchema cannot be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
+        Data.exportSchema(allocator, outputSchema, null, arrowSchema);
+        nativeAddColumnsByBatchUdf(
+            new BatchUdfBridge(udf, allocator),
+            arrowSchema.memoryAddress(),
+            readColumns,
+            batchSize);
+      }
+    }
+  }
+
+  private native void nativeAddColumnsByBatchUdf(
+      BatchUdfBridge bridge,
+      long outputSchemaAddress,
+      Optional<List<String>> readColumns,
+      Optional<Long> batchSize);
 
   /**
    * Add columns to the dataset.
