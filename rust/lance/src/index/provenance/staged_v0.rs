@@ -24,7 +24,7 @@ use crate::index::frag_reuse_with_stable_row_ids::is_hidden_by_frag_reuse;
 use crate::index::scalar::SCALAR_INDEX_PLUGIN_REGISTRY;
 use crate::index::segment::{
     index_is_usable, segment_has_bloomfilter_details, segment_has_btree_details,
-    segment_has_zonemap_details,
+    segment_has_inverted_details, segment_has_zonemap_details,
 };
 use crate::{Dataset, Error, Result};
 
@@ -65,6 +65,35 @@ pub(super) async fn fresh_fragments_with_build_receipts(
                     )
                     .await?;
                     continue;
+                }
+                if !is_known_version && segment.dataset_version >= dataset.version_id() {
+                    if segment_has_inverted_details(&segment) {
+                        validate_staged_coverage_record(
+                            dataset,
+                            &segment,
+                            &record,
+                            snapshot.clone(),
+                            Some(dataset),
+                        )
+                        .await?;
+                    }
+                    let recorded: RoaringBitmap = record.fragments.iter().copied().collect();
+                    if segment
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|coverage| !coverage.is_subset(&recorded))
+                    {
+                        add_restamped_build_sources(
+                            dataset,
+                            segment,
+                            record,
+                            snapshot,
+                            &mut sources,
+                            &mut unverified,
+                        )
+                        .await?;
+                        continue;
+                    }
                 }
                 if check_srid_merge_receipt {
                     let build = validate_build(dataset, &segment, Some((record, snapshot))).await?;

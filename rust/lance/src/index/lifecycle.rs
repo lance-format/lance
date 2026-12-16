@@ -55,11 +55,10 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    in_local_optimize_scope, normalize_merge_source_coverage, normalize_staged_coverage_with_built,
-    normalize_staged_publication, plain_fts_coverage_requires_verification,
-    prune_stale_segment_coverage, record_built_coverage, record_written_coverage,
-    remap_merged_segment_coverage, replay_staged_segments, restore_staged_v0_sources,
-    validate_srid_merge_sources, with_local_optimize_coverage,
+    in_local_optimize_scope, normalize_staged_coverage_with_built, normalize_staged_publication,
+    plain_fts_coverage_requires_verification, prune_stale_segment_coverage, record_built_coverage,
+    record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
+    restore_staged_v0_sources, validate_srid_merge_sources, with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -500,11 +499,8 @@ impl Dataset {
         // Staged segments are unknown to the snapshot plan: on a tagged table
         // they are planned here as one group and every open below uses that
         // plan (see `frag_reuse::plan_staged_segments`).
-        if all_vector {
+        if all_vector || frag_reuse::TaggedHistory::find(self).await?.is_some() {
             normalize_staged_coverage_with_built(self, &mut source_segments, local_built_indices)
-                .await?;
-        } else {
-            normalize_merge_source_coverage(self, &mut source_segments, local_built_indices)
                 .await?;
         }
         let staged = if all_vector {

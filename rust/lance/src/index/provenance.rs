@@ -171,6 +171,7 @@ pub(super) async fn remap_merged_segment_coverage(
                  a flat scan. Rebuild the index to cover them."
             );
         }
+        normalize_staged_coverage_with_built(dataset, segments, local_built_indices).await?;
         return Ok(None);
     };
 
@@ -1556,50 +1557,6 @@ pub(crate) async fn normalize_staged_coverage_with_built(
     for segment in segments {
         let unverified =
             unverified_coverage(dataset, segment, None, None, local_built_indices, true).await?;
-        withdraw_unverified_coverage(segment, &unverified);
-    }
-    Ok(())
-}
-
-/// Normalize live coverage of scalar merge inputs before staged planning or
-/// v0 remapping. Committed non-SRID inputs whose bitmaps were already
-/// translated by [`load_all_indices`] keep those projected fragments for the
-/// v0 freshness check, while any uncommitted or restamped live coverage must
-/// pass [`unverified_coverage`].
-pub(crate) async fn normalize_merge_source_coverage(
-    dataset: &Dataset,
-    segments: &mut [IndexMetadata],
-    local_built_indices: &[IndexMetadata],
-) -> Result<()> {
-    let v0_reuse = if !dataset.manifest.uses_stable_row_ids()
-        && frag_reuse::TaggedHistory::find(dataset).await?.is_none()
-    {
-        dataset
-            .open_frag_reuse_index(&NoOpMetricsCollector)
-            .await?
-            .filter(|reuse| append::fragment_reuse_affects_segments(reuse, segments.iter()))
-    } else {
-        None
-    };
-    let v0_listing = match &v0_reuse {
-        Some(_) => Some(load_all_indices(dataset).await?),
-        None => None,
-    };
-    for segment in segments {
-        let mut unverified =
-            unverified_coverage(dataset, segment, None, None, local_built_indices, true).await?;
-        if !unverified.is_empty()
-            && let (Some(reuse), Some(listing)) = (&v0_reuse, &v0_listing)
-            && segment.fragment_bitmap.as_ref().is_some_and(|coverage| {
-                append::fragment_reuse_affects_segment(reuse, coverage, segment.dataset_version)
-            })
-            && let Some(listed) = listing
-                .iter()
-                .find(|listed| same_physical_segment(listed, segment))
-            && let Some(projected) = &listed.fragment_bitmap
-        {
-            unverified -= projected;
-        }
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
