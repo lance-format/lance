@@ -40,9 +40,13 @@ use crate::rt;
 ///     Defaults to a registry with only the built-in schemes. Register a
 ///     provider on it to open URIs under a scheme Lance does not ship.
 /// read_memory_limit : int, optional
-///     Maximum bytes of read memory shared across datasets opened with this
-///     session. Index and metadata caches are bounded by their own capacities
-///     and are not counted toward this limit. ``None`` leaves reads unbounded.
+///     Soft read memory budget in bytes shared across datasets opened with this
+///     session. Reads wait while read-ahead would exceed the budget, though a
+///     reader holding no memory may temporarily exceed it (one query at a time)
+///     so oversized units and ``read_memory_limit=0`` still make forward
+///     progress. ``Dataset.take`` charges the budget without waiting, and index
+///     caches, metadata caches, and already-emitted batches are not counted.
+///     ``None`` leaves reads unbounded.
 ///
 /// ``index_cache_backend`` is mutually exclusive with
 /// ``index_cache_size_bytes``. ``metadata_cache_backend`` is mutually
@@ -376,7 +380,7 @@ impl Session {
         self.inner.size_bytes()
     }
 
-    /// Return the session read memory limit in bytes, or ``None`` if unbounded.
+    /// Return the configured session read memory budget in bytes, or ``None`` if unbounded.
     ///
     /// Examples
     /// --------

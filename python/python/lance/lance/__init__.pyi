@@ -457,15 +457,18 @@ class _Session:
         the URIs of datasets opened with this session. It defaults to a registry
         with only the built-in schemes.
 
-        ``read_memory_limit`` bounds the bytes of read memory shared across
-        datasets opened with this session. Index and metadata caches are bounded
-        by their own capacities and are not counted toward this limit. ``None``
-        leaves reads unbounded.
+        ``read_memory_limit`` sets a soft read memory budget in bytes shared
+        across datasets opened with this session. Reads wait while read-ahead
+        would exceed the budget, though a reader holding no memory may
+        temporarily exceed it (one query at a time) so oversized units and
+        ``read_memory_limit=0`` still make forward progress. Index and metadata
+        caches and already-emitted batches are not counted. ``None`` leaves
+        reads unbounded.
         """
         ...
     def size_bytes(self) -> int: ...
     def read_memory_limit(self) -> Optional[int]:
-        """Return the session read memory limit in bytes, or ``None`` if unbounded."""
+        """Return the configured read memory budget in bytes, or ``None``."""
         ...
     def index_cache_size_bytes(self) -> int: ...
     def cache_diagnostics(
