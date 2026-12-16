@@ -5471,20 +5471,32 @@ mod tests {
         let batches = pq_code_batches(&arrow_schema, 12, width);
 
         let mut outputs = Vec::new();
-        for max_pending in [None, Some(0), Some(1), Some(4), Some(100)] {
+        // `None` writes inline; `Some(n)` defers explicitly and `Some(n)` with
+        // `encode_ahead` defers through `write_batch` and the writer options.
+        let modes = [None, Some(0), Some(1), Some(4), Some(100)]
+            .into_iter()
+            .map(|n| (n, false))
+            .chain([(Some(4), true), (Some(100), true)]);
+        for (max_pending, encode_ahead) in modes {
             let tmp_path = TempObjFile::default();
             let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+            let options = FileWriterOptions {
+                encode_ahead_batches: max_pending.filter(|_| encode_ahead),
+                ..Default::default()
+            };
             let mut writer = create_writer(
                 obj_store.create(&tmp_path).await.unwrap(),
                 lance_schema,
                 version,
-                FileWriterOptions::default(),
+                options,
             )
             .unwrap();
             for batch in &batches {
                 match max_pending {
-                    None => writer.write_batch(batch).await.unwrap(),
-                    Some(n) => writer.write_batch_deferred(batch, n).await.unwrap(),
+                    Some(n) if !encode_ahead => {
+                        writer.write_batch_deferred(batch, n).await.unwrap()
+                    }
+                    _ => writer.write_batch(batch).await.unwrap(),
                 }
             }
             writer.add_schema_metadata("foo", "bar");
@@ -5573,6 +5585,7 @@ mod tests {
             data_cache_bytes: Some(1024),
             max_page_bytes: Some(1024),
             keep_original_array: None,
+            encode_ahead_batches: None,
         };
         let mut writer = create_writer(
             Box::new(FailingWriter {
@@ -5733,6 +5746,7 @@ mod tests {
                 data_cache_bytes: Some(1024),
                 max_page_bytes: Some(1024),
                 keep_original_array: None,
+                encode_ahead_batches: None,
             },
         )
         .unwrap();

@@ -92,6 +92,17 @@ pub struct FileWriterOptions {
     /// Do not enable this for arrays arriving through the Arrow C data
     /// interface because a small child array can keep an entire batch alive.
     pub keep_original_array: Option<bool>,
+    /// How many batches' page encodes may run ahead of their in-order writes
+    /// in the 2.1 and later writers.
+    ///
+    /// With this set, `write_batch` behaves like `write_batch_deferred` with
+    /// this depth, so a caller that writes many batches in a row gets the pages
+    /// of several batches encoded in parallel. `tell` then reports only the
+    /// bytes of batches already written, so a size limit checked against it
+    /// may be exceeded by up to this many batches. `None` or 0 writes each
+    /// batch before taking the next. Ignored for schemas with blob columns,
+    /// whose out-of-line buffers are written as each batch is encoded.
+    pub encode_ahead_batches: Option<usize>,
 }
 
 impl FileWriterOptions {
