@@ -9,6 +9,7 @@ use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table::format::{DETACHED_VERSION_MASK, Manifest, operation_may_change_schema, pb};
 use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme};
+use lance_table::transaction::action::Action;
 use lance_table::transaction::{
     FragReuseUpdate, Operation, Transaction, canonicalize_non_reusable_field_ids,
     validate_detached_non_reusable_field_ids, validate_non_reusable_field_id_transition,
@@ -55,6 +56,16 @@ async fn do_commit_detached_transaction(
     if build_config.clustering_definitions().is_some() {
         return Err(Error::invalid_input(
             "a clustering definitions list cannot be committed detached",
+        ));
+    }
+    if let Operation::CompositeOperation(composite) = &transaction.operation
+        && composite
+            .iter_actions()
+            .any(|action| matches!(action, Action::AddClustering(_)))
+    {
+        return Err(Error::invalid_input(
+            "AddClustering cannot be committed detached; allocate clustering definitions \
+             on the main version chain",
         ));
     }
     let mut transaction = transaction.clone();

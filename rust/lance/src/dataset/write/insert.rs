@@ -1348,6 +1348,10 @@ mod test {
                     row_id_meta: fragment.row_id_meta,
                     last_updated_at_version_meta: fragment.last_updated_at_version_meta,
                     created_at_version_meta: fragment.created_at_version_meta,
+                    clustering_id: fragment
+                        .clustering_id
+                        .map(|id| Ref::Committed(u64::from(id))),
+                    metadata: Arc::new(fragment.metadata),
                     data_change: true,
                 },
             )));
