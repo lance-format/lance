@@ -1062,6 +1062,45 @@ The lambda rewrite described here applies to row filters. Projection expressions
 using DataFusion's native lambda functions retain their existing behavior; use
 `filter_elements` in projections and updates for the semantics described above.
 
+Use `transform_elements` to derive new values from each struct element:
+
+```python
+labels = "transform_elements(detections, 'upper(label)')"
+table = dataset.to_table(columns={"labels": labels})
+```
+
+The expression is a non-null SQL string literal over the element fields and may
+only call immutable functions. Its result type determines the returned element
+type, including numeric, string, boolean, and struct values. For example:
+
+```sql
+transform_elements(detections, 'confidence * 100')
+transform_elements(
+    filter_elements(detections, 'label = ''car'''),
+    'named_struct(''label'', upper(label), ''confidence'', confidence)'
+)
+```
+
+Element order and list lengths are preserved. NULL lists remain NULL, empty
+lists remain empty, and NULL struct elements remain NULL even for constant
+expressions. Expressions never evaluate backing values under NULL lists or
+NULL elements. Fields below nested NULL structs read as NULL; expressions such
+as `coalesce` may replace those NULL field values. List returns List, LargeList
+returns LargeList, and FixedSizeList returns List. Primitive input elements are
+not supported.
+
+The function works in projections, row filters, and updates:
+
+```python
+dataset.update({
+    "detections": "transform_elements(detections, "
+    "'named_struct(''label'', upper(label), ''confidence'', confidence)')"
+})
+```
+
+`transform_elements` is experimental. It evaluates list values during the scan;
+it does not use a `listelement` index or promise a performance improvement.
+
 ### Random read
 
 One distinct feature of Lance, as columnar format, is that it allows you to read random samples quickly.
