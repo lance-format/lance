@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::conjunction::{SplitCorpus, published_floor, split_conjunction, split_search};
 use super::*;
+use crate::scalar::inverted::LEGACY_BLOCK_SIZE;
 
 #[rstest]
 fn bulk_and_and_classic_publish_identical_query_order_score_bits(
@@ -912,5 +914,106 @@ fn bulk_and_shared_floor_keeps_a_tie_whatever_order_partitions_finish_in(
             forward_bulk && reverse_bulk,
             "expected the bulk AND path to be exercised"
         );
+    }
+}
+
+// A same-position group of two members (`bulk_conjunction/group.rs`).
+
+/// `(salt, modulus, residues, max_frequency)`: a term on the documents whose
+/// draw under `salt`, modulo `modulus`, is one of `residues`. Terms of one
+/// salt and modulus are identical, nested or disjoint as their residues are.
+const GROUP_TERMS: [(u32, u32, &[u32], u32); 14] = [
+    (1, 2, &[0], 2),       // t0: common, weak
+    (2, 25, &[0], 4),      // t1: rare, strong
+    (3, 3, &[0], 3),       // t2
+    (4, 5, &[0], 2),       // t3
+    (5, 5, &[0, 1, 2], 3), // t4: dense
+    (6, 150, &[0], 5),     // t5: very rare
+    (7, 4, &[0], 3),       // t6
+    (7, 4, &[1], 2),       // t7: disjoint from t6
+    (7, 4, &[0, 1], 2),    // t8: holds t6
+    (7, 4, &[0], 1),       // t9: t6's documents
+    (8, 2, &[0], 2),       // t10: half the documents
+    (8, 2, &[1], 2),       // t11: the other half
+    (9, 3, &[0], 3),       // t12
+    (2, 25, &[0], 4),      // t13: t1, with no finite block bound
+];
+
+#[cfg_attr(coverage, coverage(off))]
+fn group_corpus(block_size: usize) -> SplitCorpus {
+    let draw = |doc: u32, salt: u32| {
+        let mixed = (doc ^ salt.wrapping_mul(0x9e37_79b9)).wrapping_mul(0x85eb_ca6b);
+        (mixed ^ (mixed >> 13)).wrapping_mul(0xc2b2_ae35) >> 7
+    };
+    let num_docs = (MAX_POSTING_BLOCK_SIZE * 12 + 37) as u32;
+    let lengths = (0..num_docs).map(|doc| 1 + draw(doc, 0) % 24).collect();
+    let terms = (GROUP_TERMS.iter())
+        .map(|&(salt, modulus, residues, max_frequency)| {
+            (0..num_docs)
+                .filter(|&doc| residues.contains(&(draw(doc, salt) % modulus)))
+                .map(|doc| (doc, 1 + draw(doc, salt ^ 0x5bd1) % max_frequency))
+                .unzip()
+        })
+        .collect();
+    let mut corpus = SplitCorpus::new(lengths, terms, block_size);
+    corpus.unbounded_term = Some(13);
+    corpus
+}
+
+/// The bulk path with a group of two returns the classic loop's candidates,
+/// order, pairs, lengths, number scored and published floor, alone and under
+/// a sibling's floor (inclusive while it holds the floor up).
+#[rstest]
+// `t1` (rare, strong) beside `t0` (common, weak): the split holds.
+#[case::group_follows_split(&[&[0, 1][..], &[2]], LEGACY_BLOCK_SIZE, false, Some(true))]
+#[case::group_leads_split(&[&[3, 1][..], &[4]], LEGACY_BLOCK_SIZE, true, Some(true))]
+// `t5` is seldom in a window: the essential member often has no document there.
+#[case::essential_often_empty(&[&[0, 5][..], &[2]], LEGACY_BLOCK_SIZE, false, Some(true))]
+// A fuzzy term with two expansions: two rare words, seldom on one document.
+#[case::fuzzy_two_expansions(&[&[1, 5][..], &[2]], LEGACY_BLOCK_SIZE, true, None)]
+#[case::disjoint(&[&[6, 7][..], &[2]], LEGACY_BLOCK_SIZE, false, None)]
+// An identifier and its subword under `preserve_original`: one holds the other.
+#[case::nested(&[&[6, 8][..], &[2]], LEGACY_BLOCK_SIZE, false, None)]
+#[case::identical(&[&[6, 9][..], &[2]], LEGACY_BLOCK_SIZE, false, None)]
+#[case::three_clauses(&[&[0, 1][..], &[2], &[4]], LEGACY_BLOCK_SIZE, false, Some(true))]
+#[case::four_clauses(&[&[0, 1][..], &[2], &[4], &[12]], LEGACY_BLOCK_SIZE, false, Some(true))]
+// Members of 256-entry blocks over a window twice as wide: the union is cut.
+#[case::union_longer_than_a_block(&[&[10, 11][..], &[12]], MAX_POSTING_BLOCK_SIZE, false, None)]
+// A following group with an infinite member bound: no frequency prune under a floor.
+#[case::member_without_bound(&[&[0, 13][..], &[2]], LEGACY_BLOCK_SIZE, false, None)]
+fn test_bulk_group_matches_classic(
+    #[case] clauses: &[&[usize]],
+    #[case] block_size: usize,
+    #[case] is_group_lead: bool,
+    #[case] is_split: Option<bool>,
+) {
+    let corpus = group_corpus(block_size);
+    let wand = split_conjunction(&corpus, clauses, true);
+    assert_eq!(wand.lead[0].has_grouped_terms(), is_group_lead);
+    let sibling_floor = published_floor(&corpus, clauses);
+    let (mut num_split, mut num_cut, mut num_without_essential, mut num_unpruned) = (0, 0, 0, 0);
+    for shared_floor in [None, Some(sibling_floor)] {
+        for limit in [None, Some(100), Some(10), Some(3), Some(1)] {
+            let search = |mode| split_search(&corpus, clauses, limit, true, shared_floor, mode);
+            let ((bulk, stats, _), (classic, classic_stats, _)) =
+                (search(BulkAndMode::Auto), search(BulkAndMode::Off));
+            assert!(!bulk.0.is_empty(), "{limit:?} {shared_floor:?}");
+            assert_eq!(bulk, classic, "{limit:?} {shared_floor:?}");
+            assert!(stats.windows_sliced > 0 && classic_stats.windows_sliced == 0);
+            num_split += stats.windows_with_non_essential_members;
+            num_cut += stats.group_union_cuts;
+            num_without_essential += stats.group_windows_without_essential;
+            num_unpruned += stats.windows_floor_unpruned;
+        }
+    }
+    if let Some(is_split) = is_split {
+        assert_eq!(num_split > 0, is_split);
+    }
+    assert_eq!(num_cut > 0, block_size == MAX_POSTING_BLOCK_SIZE);
+    if clauses[0] == [0, 5] {
+        assert!(num_without_essential > 0);
+    }
+    if !is_group_lead {
+        assert_eq!(num_unpruned > 0, clauses[0].contains(&13));
     }
 }
