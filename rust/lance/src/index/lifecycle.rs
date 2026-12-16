@@ -55,10 +55,11 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    in_local_optimize_scope, normalize_staged_coverage, normalize_staged_publication,
-    plain_fts_coverage_requires_verification, prune_stale_segment_coverage, record_built_coverage,
-    record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    restore_staged_v0_sources, validate_srid_merge_sources, with_local_optimize_coverage,
+    in_local_optimize_scope, normalize_merge_source_coverage, normalize_staged_coverage_with_built,
+    normalize_staged_publication, plain_fts_coverage_requires_verification,
+    prune_stale_segment_coverage, record_built_coverage, record_written_coverage,
+    remap_merged_segment_coverage, replay_staged_segments, restore_staged_v0_sources,
+    validate_srid_merge_sources, with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -499,8 +500,12 @@ impl Dataset {
         // Staged segments are unknown to the snapshot plan: on a tagged table
         // they are planned here as one group and every open below uses that
         // plan (see `frag_reuse::plan_staged_segments`).
-        if all_vector || frag_reuse::TaggedHistory::find(self).await?.is_some() {
-            normalize_staged_coverage(self, &mut source_segments).await?;
+        if all_vector {
+            normalize_staged_coverage_with_built(self, &mut source_segments, local_built_indices)
+                .await?;
+        } else {
+            normalize_merge_source_coverage(self, &mut source_segments, local_built_indices)
+                .await?;
         }
         let staged = if all_vector {
             None
@@ -514,8 +519,14 @@ impl Dataset {
             .collect();
         let remapped_fragments = if !all_vector {
             let index_name = source_segments[0].name.clone();
-            remap_merged_segment_coverage(self, &index_name, &mut source_segments, staged.as_ref())
-                .await?
+            remap_merged_segment_coverage(
+                self,
+                &index_name,
+                &mut source_segments,
+                staged.as_ref(),
+                local_built_indices,
+            )
+            .await?
         } else {
             None
         };
@@ -574,6 +585,7 @@ impl Dataset {
         // Keep physical admission for each source before it opens through v0.
         // Its projected fragments can contain rows from other sources as well.
         let staged = if has_srid_fri && v0_remapped {
+            let live = self.fragment_bitmap().as_ref();
             Some(
                 source_segments
                     .iter()
@@ -585,6 +597,12 @@ impl Dataset {
                                 segment.uuid
                             ))
                         })?;
+                        let kept_live = segment
+                            .fragment_bitmap
+                            .as_ref()
+                            .map(|bitmap| bitmap & live)
+                            .unwrap_or_default();
+                        let physical = (&physical - live) | (&physical & kept_live);
                         Ok((
                             segment.uuid,
                             frag_reuse::SegmentRemappingPlan::V0Merge(physical),

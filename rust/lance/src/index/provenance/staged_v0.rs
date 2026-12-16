@@ -12,9 +12,9 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use super::{
-    Freshness, History, Snapshot, StagedCoverageRecord, fragments_with_freshness, fresh_fragments,
-    fresh_fragments_in_history, has_overlay_newer_than, read_staged_coverage_record,
-    same_physical_segment, validate_staged_coverage_record,
+    Freshness, History, Snapshot, StagedCoverageRecord, fragments_with_freshness,
+    fresh_fragments_in_history, has_overlay_newer_than, local_built_coverage,
+    read_staged_coverage_record, same_physical_segment, validate_staged_coverage_record,
 };
 use crate::index::frag_reuse::{self, SegmentRemappingPlan};
 use crate::index::frag_reuse_remapping::{
@@ -32,26 +32,48 @@ pub(super) async fn fresh_fragments_with_build_receipts(
     dataset: &Dataset,
     reuse: &CompactFragReuseIndex,
     segments: &[IndexMetadata],
+    local_built_indices: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
-    if !dataset.manifest.uses_stable_row_ids() {
-        return fresh_fragments(dataset, reuse, segments).await;
-    }
+    let registered = dataset
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await?;
     let mut history = History::new(dataset).await?;
     let mut sources = Vec::with_capacity(segments.len());
     let mut unverified = RoaringBitmap::new();
     for segment in segments.iter().cloned() {
-        let build =
-            if uses_build_receipt(&segment) && segment.dataset_version < dataset.version_id() {
-                validate_build(
-                    dataset,
-                    &segment,
-                    read_staged_coverage_record(dataset, &segment).await?,
-                )
-                .await?
-            } else {
-                None
-            };
-        add_build_sources(segment, build, &mut sources, &mut unverified);
+        let is_known_version = registered
+            .iter()
+            .any(|stored| same_physical_segment(stored, &segment))
+            || (segment.dataset_version == dataset.manifest.version
+                && local_built_coverage(local_built_indices, &segment).is_some());
+        let check_srid_merge_receipt = dataset.manifest.uses_stable_row_ids()
+            && uses_build_receipt(&segment)
+            && segment.dataset_version < dataset.version_id();
+        if !is_known_version || check_srid_merge_receipt {
+            let receipt = read_staged_coverage_record(dataset, &segment).await?;
+            if let Some((record, snapshot)) = receipt {
+                if record.snapshot_version < segment.dataset_version {
+                    add_restamped_build_sources(
+                        dataset,
+                        segment,
+                        record,
+                        snapshot,
+                        &mut sources,
+                        &mut unverified,
+                    )
+                    .await?;
+                    continue;
+                }
+                if check_srid_merge_receipt {
+                    let build = validate_build(dataset, &segment, Some((record, snapshot))).await?;
+                    add_build_sources(segment, build, &mut sources, &mut unverified);
+                    continue;
+                }
+            }
+        }
+        sources.push(segment);
     }
     fragments_with_freshness(
         &mut history,
@@ -165,6 +187,15 @@ pub(super) async fn validate_build(
     if record.snapshot_version < segment.dataset_version {
         return Ok(None);
     }
+    validate_build_from_record(dataset, segment, record, snapshot).await
+}
+
+async fn validate_build_from_record(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    record: StagedCoverageRecord,
+    snapshot: Option<Arc<Dataset>>,
+) -> Result<Option<ValidatedBuild>> {
     let Some(built) =
         validate_staged_coverage_record(dataset, segment, &record, snapshot, None).await?
     else {
@@ -188,6 +219,15 @@ pub(super) async fn validate_build(
 
 impl ValidatedBuild {
     fn fresh_at_build(&self, segment: &IndexMetadata, physical: &RoaringBitmap) -> RoaringBitmap {
+        self.fresh_at_version(segment, physical, segment.dataset_version)
+    }
+
+    fn fresh_at_version(
+        &self,
+        segment: &IndexMetadata,
+        physical: &RoaringBitmap,
+        watermark: u64,
+    ) -> RoaringBitmap {
         let fields: Vec<_> = segment
             .fields
             .iter()
@@ -202,7 +242,7 @@ impl ValidatedBuild {
                 self.snapshot.fragment(*id).is_some_and(|fragment| {
                     !has_overlay_newer_than(
                         fragment,
-                        segment.dataset_version,
+                        watermark,
                         &fields,
                         &self.snapshot.manifest().schema,
                     )
@@ -210,6 +250,35 @@ impl ValidatedBuild {
             })
             .collect()
     }
+}
+
+/// Anchor a restamped segment at its validated receipt snapshot, or mark its
+/// coverage unverified when the receipt cannot prove that snapshot.
+pub(super) async fn add_restamped_build_sources(
+    dataset: &Dataset,
+    mut segment: IndexMetadata,
+    record: StagedCoverageRecord,
+    snapshot: Option<Arc<Dataset>>,
+    sources: &mut Vec<IndexMetadata>,
+    unverified: &mut RoaringBitmap,
+) -> Result<()> {
+    let Some(coverage) = segment.fragment_bitmap.as_ref().cloned() else {
+        return Ok(());
+    };
+    let Some(build) = validate_build_from_record(dataset, &segment, record, snapshot).await? else {
+        *unverified |= &coverage;
+        segment.fragment_bitmap = Some(RoaringBitmap::new());
+        sources.push(segment);
+        return Ok(());
+    };
+    let build_version = build.snapshot.manifest().version;
+    let physical = &coverage & &build.physical;
+    let anchored = build.fresh_at_version(&segment, &physical, build_version);
+    *unverified |= &coverage - &anchored;
+    segment.dataset_version = build_version;
+    segment.fragment_bitmap = Some(anchored);
+    sources.push(segment);
+    Ok(())
 }
 
 /// Anchor only the physical coverage named by the receipt. Replay unproven

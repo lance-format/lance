@@ -2385,3 +2385,477 @@ async fn test_restamped_staged_btree_rejects_stale_coverage_after_overlay(
         assert_eq!(indexed, expected, "unexpected rows for {age}");
     }
 }
+
+async fn commit_single_int32_overlay(
+    dataset: Dataset,
+    fragment_id: u64,
+    row_offset: u32,
+    field_id: i32,
+    new_value: i32,
+    filename: &str,
+) -> Dataset {
+    use lance_file::writer::FileWriterOptions;
+    use lance_io::utils::CachedFileSize;
+
+    use crate::dataset::WriteDestination;
+    use crate::dataset::transaction::DataOverlayGroup;
+
+    let read_version = dataset.version().version;
+    let overlay_schema = dataset.schema().project_by_ids(&[field_id], true);
+    let path = dataset.table_state.base.clone().join("data").join(filename);
+    let obj_writer = dataset
+        .table_state
+        .object_store
+        .create(&path)
+        .await
+        .unwrap();
+    let file_version = dataset.manifest.data_storage_format.lance_file_format();
+    let mut writer = lance_file::versions::create_writer(
+        file_version,
+        obj_writer,
+        overlay_schema,
+        FileWriterOptions::default(),
+    )
+    .unwrap();
+    writer
+        .write_column(0, Arc::new(Int32Array::from(vec![Some(new_value)])))
+        .await
+        .unwrap();
+    let summary = writer.finish().await.unwrap();
+    let mut data_file = DataFile::new_unstarted(filename.to_string(), file_version);
+    data_file.fields = writer
+        .field_id_to_column_indices()
+        .iter()
+        .map(|(id, _)| *id as i32)
+        .collect::<Vec<_>>()
+        .into();
+    data_file.column_indices = writer
+        .field_id_to_column_indices()
+        .iter()
+        .map(|(_, col)| *col as i32)
+        .collect::<Vec<_>>()
+        .into();
+    data_file.file_size_bytes = CachedFileSize::new(summary.size_bytes);
+    let overlay = DataOverlayFile {
+        data_file,
+        coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([row_offset])),
+        committed_version: 0,
+    };
+    Dataset::commit(
+        WriteDestination::Dataset(Arc::new(dataset)),
+        Operation::DataOverlay {
+            groups: vec![DataOverlayGroup {
+                fragment_id,
+                overlays: vec![overlay],
+            }],
+        },
+        Some(read_version),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap()
+}
+
+async fn scan_age_ids(dataset: &Dataset, age: i32, use_index: bool) -> Vec<i32> {
+    use arrow_array::cast::AsArray;
+
+    let batches = dataset
+        .scan()
+        .filter(&format!("age = {age}"))
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .use_scalar_index(use_index)
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut ids: Vec<i32> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[rstest::rstest]
+#[case::listed_v0_plus_live_restamp(true, false)]
+#[case::uncommitted_v0_plus_live_restamp(false, false)]
+#[case::retired_after_restamp(false, true)]
+#[tokio::test]
+async fn test_mixed_v0_merge_rejects_restamped_overlay_on_row_addr_btree(
+    #[case] use_listed_v0_segment: bool,
+    #[case] compact_after_restamp: bool,
+) {
+    use crate::index::CreateIndexBuilder;
+
+    let test_dir = TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new("age", DataType::Int32, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..24)),
+            Arc::new(Int32Array::from_iter_values((0..24).map(|v| v * 10))),
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        &test_dir,
+        Some(WriteParams {
+            max_rows_per_file: 6,
+            enable_stable_row_ids: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Ensure an index exists so deferred compaction records v0 fragment reuse.
+    CreateIndexBuilder::new(
+        &mut dataset,
+        &["age"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("age_idx".to_string())
+    .fragments(vec![2, 3])
+    .await
+    .unwrap();
+
+    if compact_after_restamp {
+        let staged_retired = CreateIndexBuilder::new(
+            &mut dataset,
+            &["age"],
+            IndexType::BTree,
+            &ScalarIndexParams::default(),
+        )
+        .name("age_idx".to_string())
+        .replace(true)
+        .fragments(vec![2, 3])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        let mut dataset =
+            commit_single_int32_overlay(dataset, 2, 0, 1, 888, "overlay_frag2_888.lance").await;
+        let mut restamped_retired = staged_retired;
+        restamped_retired.dataset_version = dataset.manifest.version;
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 12,
+                excluded_fragment_ids: vec![0, 1],
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            dataset
+                .open_frag_reuse_index(&NoOpMetricsCollector)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let live_seg = CreateIndexBuilder::new(
+            &mut dataset,
+            &["age"],
+            IndexType::BTree,
+            &ScalarIndexParams::default(),
+        )
+        .name("age_idx".to_string())
+        .replace(true)
+        .fragments(vec![0, 1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+
+        let merged = dataset
+            .merge_existing_index_segments(vec![restamped_retired, live_seg])
+            .await
+            .unwrap();
+        assert_eq!(
+            merged.fragment_bitmap,
+            Some(RoaringBitmap::from_iter([0, 1])),
+            "compacted group containing overlaid fragment 2 must be dropped despite restamp"
+        );
+        dataset
+            .commit_existing_index_segments("age_idx", "age", vec![merged])
+            .await
+            .unwrap();
+        for (age, expected) in [
+            (888, vec![12]),
+            (120, vec![]),
+            (10, vec![1]),
+            (180, vec![18]),
+        ] {
+            let indexed = scan_age_ids(&dataset, age, true).await;
+            let flat = scan_age_ids(&dataset, age, false).await;
+            assert_eq!(indexed, flat, "indexed vs flat mismatch for age={age}");
+            assert_eq!(indexed, expected, "unexpected rows for age={age}");
+        }
+        return;
+    }
+
+    let uncommitted_v0 = if !use_listed_v0_segment {
+        Some(
+            CreateIndexBuilder::new(
+                &mut dataset,
+                &["age"],
+                IndexType::BTree,
+                &ScalarIndexParams::default(),
+            )
+            .name("age_idx".to_string())
+            .replace(true)
+            .fragments(vec![2, 3])
+            .execute_uncommitted()
+            .await
+            .unwrap(),
+        )
+    } else {
+        None
+    };
+
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 12,
+            excluded_fragment_ids: vec![0, 1],
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let v0_seg = match uncommitted_v0 {
+        Some(seg) => seg,
+        None => {
+            let listed = dataset
+                .load_indices_by_name("age_idx")
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(listed.fragment_bitmap, Some(RoaringBitmap::from_iter([4])));
+            listed
+        }
+    };
+
+    let staged_live = CreateIndexBuilder::new(
+        &mut dataset,
+        &["age"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("age_idx".to_string())
+    .replace(true)
+    .fragments(vec![0, 1])
+    .execute_uncommitted()
+    .await
+    .unwrap();
+
+    // Commit V+1 overlay on fragment 1 offset 0 (id = 6: age 60 -> 999) and restamp to V+1.
+    let mut dataset =
+        commit_single_int32_overlay(dataset, 1, 0, 1, 999, "overlay_frag1_999.lance").await;
+    let mut restamped_live = staged_live;
+    restamped_live.dataset_version = dataset.manifest.version;
+
+    let merged = dataset
+        .merge_existing_index_segments(vec![v0_seg, restamped_live])
+        .await
+        .unwrap();
+    assert_eq!(
+        merged.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0, 4])),
+        "mixed v0 merge must keep fresh fragment 0 + remapped fragment 4 and withdraw overlaid fragment 1"
+    );
+    dataset
+        .commit_existing_index_segments("age_idx", "age", vec![merged])
+        .await
+        .unwrap();
+
+    for (age, expected) in [(999, vec![6]), (60, vec![]), (10, vec![1]), (180, vec![18])] {
+        let indexed = scan_age_ids(&dataset, age, true).await;
+        let flat = scan_age_ids(&dataset, age, false).await;
+        assert_eq!(indexed, flat, "indexed vs flat mismatch for age={age}");
+        assert_eq!(indexed, expected, "unexpected rows for age={age}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_srid_mixed_v0_merge_rejects_restamped_overlay_on_bloomfilter() {
+    use crate::dataset::WriteDestination;
+    use crate::index::CreateIndexBuilder;
+
+    let bf_params = ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter);
+    let setup_srid_bf_dataset = |dir: &str| {
+        let bf_params = bf_params.clone();
+        let dir = dir.to_string();
+        async move {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, true),
+                Field::new("age", DataType::Int32, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(0..24)),
+                    Arc::new(Int32Array::from_iter_values((0..24).map(|v| v * 10))),
+                ],
+            )
+            .unwrap();
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+            let mut dataset = Dataset::write(
+                reader,
+                &dir,
+                Some(WriteParams {
+                    max_rows_per_file: 6,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            CreateIndexBuilder::new(&mut dataset, &["age"], IndexType::BloomFilter, &bf_params)
+                .name("age_bf".to_string())
+                .fragments(vec![2, 3])
+                .await
+                .unwrap();
+            dataset
+        }
+    };
+
+    // 1. Raw CreateIndex rejects a restamped SRID BloomFilter whose retired [2, 3] sources were overlaid before compaction.
+    let retired_dir = TempStrDir::default();
+    let mut retired_ds = setup_srid_bf_dataset(&retired_dir).await;
+    let staged_retired = CreateIndexBuilder::new(
+        &mut retired_ds,
+        &["age"],
+        IndexType::BloomFilter,
+        &bf_params,
+    )
+    .name("age_bf".to_string())
+    .replace(true)
+    .fragments(vec![2, 3])
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    let mut retired_ds =
+        commit_single_int32_overlay(retired_ds, 2, 0, 1, 888, "overlay_bf_frag2_888.lance").await;
+    let mut restamped_retired = staged_retired;
+    restamped_retired.dataset_version = retired_ds.manifest.version;
+    compact_files(
+        &mut retired_ds,
+        CompactionOptions {
+            target_rows_per_fragment: 12,
+            excluded_fragment_ids: vec![0, 1],
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let raw_err = Dataset::commit(
+        WriteDestination::Dataset(Arc::new(retired_ds.clone())),
+        Operation::CreateIndex {
+            new_indices: vec![restamped_retired],
+            removed_indices: Vec::new(),
+        },
+        Some(retired_ds.version_id()),
+        None,
+        None,
+        Arc::new(Default::default()),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&raw_err, Error::InvalidInput { source, .. } if source.to_string().contains("unverified fragments")),
+        "expected raw CreateIndex to reject restamped retired SRID BloomFilter after overlay, got: {raw_err:?}"
+    );
+
+    // 2. Mixed v0 merge: committed BloomFilter over [2, 3] compacted to [4] + restamped live BloomFilter over [0, 1] after V+1 overlay.
+    let merge_dir = TempStrDir::default();
+    let mut dataset = setup_srid_bf_dataset(&merge_dir).await;
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 12,
+            excluded_fragment_ids: vec![0, 1],
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let v0_seg = dataset
+        .load_indices_by_name("age_bf")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let staged_live =
+        CreateIndexBuilder::new(&mut dataset, &["age"], IndexType::BloomFilter, &bf_params)
+            .name("age_bf".to_string())
+            .replace(true)
+            .fragments(vec![0, 1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+    let mut dataset =
+        commit_single_int32_overlay(dataset, 1, 0, 1, 999, "overlay_bf_frag1_999.lance").await;
+    let mut restamped_live = staged_live;
+    restamped_live.dataset_version = dataset.manifest.version;
+
+    let merged = dataset
+        .merge_existing_index_segments(vec![v0_seg, restamped_live])
+        .await
+        .unwrap();
+    assert_eq!(
+        merged.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0, 4])),
+        "SRID BloomFilter mixed v0 merge must withdraw overlaid fragment 1 and keep [0, 4]"
+    );
+    dataset
+        .commit_existing_index_segments("age_bf", "age", vec![merged])
+        .await
+        .unwrap();
+
+    for (age, expected) in [(999, vec![6]), (60, vec![]), (10, vec![1]), (180, vec![18])] {
+        let indexed = scan_age_ids(&dataset, age, true).await;
+        let flat = scan_age_ids(&dataset, age, false).await;
+        assert_eq!(indexed, flat, "SRID BloomFilter mismatch for age={age}");
+        assert_eq!(indexed, expected, "unexpected rows for age={age}");
+    }
+}

@@ -1762,19 +1762,24 @@ impl OptimizeIndexMerge {
                 if inputs.len() == 1 && !may_hold_stale_postings(&dataset, &inputs[0]) {
                     return Ok(None);
                 }
+                let task_built: Vec<IndexMetadata> = task_results
+                    .iter()
+                    .filter(|result| result.group == self.group)
+                    .map(|result| result.segment.clone())
+                    .collect();
                 if segment_has_vector_details(&inputs[0]) {
-                    super::provenance::normalize_staged_coverage(&dataset, &mut inputs).await?;
+                    super::provenance::normalize_staged_coverage_with_built(
+                        &dataset,
+                        &mut inputs,
+                        &task_built,
+                    )
+                    .await?;
                     let field = keyed_field(&dataset, &inputs[0])?;
                     let merged =
                         merge_vector_segments(&dataset, field.id, inputs, progress).await?;
                     super::provenance::record_written_coverage(&dataset, &merged).await?;
                     merged
                 } else {
-                    let task_built: Vec<IndexMetadata> = task_results
-                        .iter()
-                        .filter(|result| result.group == self.group)
-                        .map(|result| result.segment.clone())
-                        .collect();
                     dataset
                         .merge_existing_index_segments_with_built(inputs, &task_built)
                         .await?

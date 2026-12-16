@@ -84,6 +84,7 @@ pub(super) async fn remap_merged_segment_coverage(
     index_name: &str,
     segments: &mut [IndexMetadata],
     staged: Option<&frag_reuse::StagedRemappingPlans>,
+    local_built_indices: &[IndexMetadata],
 ) -> Result<Option<RoaringBitmap>> {
     // Under a tagged history the merge opens each source through the
     // translating loader with its staged plan, so the merged files hold live
@@ -170,13 +171,16 @@ pub(super) async fn remap_merged_segment_coverage(
                  a flat scan. Rebuild the index to cover them."
             );
         }
-        normalize_staged_coverage(dataset, segments).await?;
         return Ok(None);
     };
 
-    let fresh =
-        staged_v0::fresh_fragments_with_build_receipts(dataset, &frag_reuse_index, segments)
-            .await?;
+    let fresh = staged_v0::fresh_fragments_with_build_receipts(
+        dataset,
+        &frag_reuse_index,
+        segments,
+        local_built_indices,
+    )
+    .await?;
     let merged_coverage = carry_coverage(
         dataset,
         index_name,
@@ -1103,7 +1107,7 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
             || retired_sources.clone(),
             |build| &retired_sources - &build.physical,
         );
-        verify_srid_fri_zonemap_source(dataset, segment, live, unproven, record).await?;
+        verify_srid_fri_zonemap_source(dataset, segment, live, unproven, record.clone()).await?;
     }
     if let Some(entry) = published_v0
         && !retired_sources.is_empty()
@@ -1120,7 +1124,21 @@ pub(crate) async fn validate_srid_fri_staged_coverage(
         let mut history = History::new(dataset).await?;
         let mut builds = Vec::with_capacity(2);
         let mut unverified = RoaringBitmap::new();
-        staged_v0::add_build_sources(source, build, &mut builds, &mut unverified);
+        if let Some((record, snapshot)) = record
+            && record.snapshot_version < source.dataset_version
+        {
+            staged_v0::add_restamped_build_sources(
+                dataset,
+                source,
+                record,
+                snapshot,
+                &mut builds,
+                &mut unverified,
+            )
+            .await?;
+        } else {
+            staged_v0::add_build_sources(source, build, &mut builds, &mut unverified);
+        }
         let stale = fragments_with_freshness(
             &mut history,
             &reuse,
@@ -1241,9 +1259,6 @@ pub(super) async fn validate_srid_merge_sources(
     let same_snapshot = sources
         .iter()
         .all(|source| source.dataset_version == dataset.manifest.version);
-    let remaps_sources = v0
-        .as_ref()
-        .is_some_and(|reuse| append::fragment_reuse_affects_segments(reuse, sources.iter()));
     for (source, historical) in sources.iter_mut().zip(historical_sources) {
         // Attached history cannot prove the origin of copied postings from
         // an earlier receiptless merge built on a detached snapshot.
@@ -1286,13 +1301,6 @@ pub(super) async fn validate_srid_merge_sources(
             without_build_proof |= &unproven;
         } else {
             withdraw_unverified_coverage(source, &unproven);
-        }
-        // The non-remapping path already normalizes live coverage. Check it
-        // here when a sibling's v0 rewrite can advance the output watermark.
-        if remaps_sources {
-            let unverified =
-                unverified_coverage(dataset, source, None, None, local_built_indices, true).await?;
-            withdraw_unverified_coverage(source, &unverified);
         }
     }
     Ok(without_build_proof)
@@ -1537,8 +1545,61 @@ pub(crate) async fn normalize_staged_coverage(
     dataset: &Dataset,
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
+    normalize_staged_coverage_with_built(dataset, segments, &[]).await
+}
+
+pub(crate) async fn normalize_staged_coverage_with_built(
+    dataset: &Dataset,
+    segments: &mut [IndexMetadata],
+    local_built_indices: &[IndexMetadata],
+) -> Result<()> {
     for segment in segments {
-        let unverified = unverified_coverage(dataset, segment, None, None, &[], true).await?;
+        let unverified =
+            unverified_coverage(dataset, segment, None, None, local_built_indices, true).await?;
+        withdraw_unverified_coverage(segment, &unverified);
+    }
+    Ok(())
+}
+
+/// Normalize live coverage of scalar merge inputs before staged planning or
+/// v0 remapping. Committed non-SRID inputs whose bitmaps were already
+/// translated by [`load_all_indices`] keep those projected fragments for the
+/// v0 freshness check, while any uncommitted or restamped live coverage must
+/// pass [`unverified_coverage`].
+pub(crate) async fn normalize_merge_source_coverage(
+    dataset: &Dataset,
+    segments: &mut [IndexMetadata],
+    local_built_indices: &[IndexMetadata],
+) -> Result<()> {
+    let v0_reuse = if !dataset.manifest.uses_stable_row_ids()
+        && frag_reuse::TaggedHistory::find(dataset).await?.is_none()
+    {
+        dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await?
+            .filter(|reuse| append::fragment_reuse_affects_segments(reuse, segments.iter()))
+    } else {
+        None
+    };
+    let v0_listing = match &v0_reuse {
+        Some(_) => Some(load_all_indices(dataset).await?),
+        None => None,
+    };
+    for segment in segments {
+        let mut unverified =
+            unverified_coverage(dataset, segment, None, None, local_built_indices, true).await?;
+        if !unverified.is_empty()
+            && let (Some(reuse), Some(listing)) = (&v0_reuse, &v0_listing)
+            && segment.fragment_bitmap.as_ref().is_some_and(|coverage| {
+                append::fragment_reuse_affects_segment(reuse, coverage, segment.dataset_version)
+            })
+            && let Some(listed) = listing
+                .iter()
+                .find(|listed| same_physical_segment(listed, segment))
+            && let Some(projected) = &listed.fragment_bitmap
+        {
+            unverified -= projected;
+        }
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
@@ -1619,6 +1680,7 @@ async fn find_registered_v0_sources(
             dataset,
             reuse,
             std::slice::from_ref(original),
+            &[],
         )
         .await?;
         if destinations.is_subset(&fresh) {
