@@ -12,6 +12,14 @@ increments the shared major version number.
 
 ## Unreleased
 
+* The `simple` and `code` full-text tokenizers now keep Unicode combining marks
+  inside words. If your indexed text contains such marks, rebuild these indices
+  with `create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)`
+  and the original options. Until the rebuild, searches can miss older rows
+  because their postings contain the old word fragments. For example, searching
+  for `नमस्ते` now looks for one term where an older index stored two. Historical
+  unpartitioned indices continue to use their original word boundaries.
+
 * With `analyzer="code"` and `split_identifiers=True`, full-text search now
   finds `__init__` by its subword `init`. Rebuild existing indices that use
   identifier splitting after upgrading so searches for `init` include older

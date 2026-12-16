@@ -3,12 +3,13 @@
 
 use std::{iter::Peekable, str::CharIndices};
 
+use crate::word_marks::is_mark;
 use crate::{Token, TokenStream, Tokenizer};
 
 /// Tokenizer for code-like text.
 ///
-/// Identifiers are Unicode alphanumeric characters plus `_`. Other characters
-/// are lexical boundaries. When operator indexing is enabled, recognized
+/// Identifiers begin with a Unicode letter, number or `_`. Combining marks
+/// continue an identifier. When operator indexing is enabled, recognized
 /// multi-character operators use longest-match tokenization. A leading `<`
 /// or `>` is a single token so nested type arguments remain searchable.
 /// A single period separates identifiers, while `?.`, `..`, `..=`, and
@@ -64,10 +65,6 @@ impl Tokenizer for CodeLexTokenizer {
     }
 }
 
-fn is_identifier_char(ch: char) -> bool {
-    ch == '_' || ch.is_alphanumeric()
-}
-
 fn is_operator_char(ch: char) -> bool {
     matches!(
         ch,
@@ -118,8 +115,8 @@ impl TokenStream for CodeLexTokenStream<'_> {
     fn advance(&mut self) -> bool {
         self.token.text.clear();
         while let Some((offset_from, ch)) = self.chars.next() {
-            let token_end = if is_identifier_char(ch) {
-                self.search_token_end(is_identifier_char)
+            let token_end = if ch == '_' || (ch.is_alphanumeric() && !is_mark(ch)) {
+                self.search_token_end(|ch| ch == '_' || ch.is_alphanumeric() || is_mark(ch))
             } else if self.index_operators
                 && (is_operator_char(ch) || self.text[offset_from..].starts_with(".."))
             {
@@ -191,6 +188,10 @@ mod tests {
     #[case::comparison_with_equals("x<=y>=z", &["x", "<", "=", "y", ">", "=", "z"])]
     #[case::arrows("x->y=>z", &["x", "->", "y", "=>", "z"])]
     #[case::dots("α?.β..γ..=δ...ε.ζ.", &["α", "?.", "β", "..", "γ", "..=", "δ", "...", "ε", "ζ"])]
+    #[case::combining_marks(
+        "cafe\u{301}<<नाम>>..=x.y",
+        &["cafe\u{301}", "<", "<", "नाम", ">", ">", "..=", "x", "y"],
+    )]
     fn test_code_lex_tokenizer_splits_adjacent_operators(
         #[case] text: &str,
         #[case] expected: &[&str],
