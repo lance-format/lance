@@ -1947,7 +1947,7 @@ impl InvertedIndex {
         }
     }
 
-    pub(super) fn has_resident_document_projections(&self) -> bool {
+    pub(in crate::scalar::inverted) fn has_resident_document_projections(&self) -> bool {
         if self.document_projections_resident.load(Ordering::Acquire) {
             return true;
         }
