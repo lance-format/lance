@@ -110,8 +110,16 @@ impl WorkingManifest {
         action: &str,
         index: &IndexMetadata,
     ) -> ApplyResult<()> {
-        if self.uses_stable_row_ids() && self.carries_tagged_history() {
-            check_stores_row_addrs(action, index)?;
+        if self.uses_stable_row_ids()
+            && self.carries_tagged_history()
+            && stores_stable_row_ids(index)
+        {
+            return Err(ApplyError::rejected(format!(
+                "{action} cannot extend index '{}' (segment {}) on this table: the segment stores \
+                 stable row ids rather than row addresses, and the table carries a tagged \
+                 fragment reuse history, which translates row addresses",
+                index.name, index.uuid
+            )));
         }
         Ok(())
     }
@@ -142,7 +150,7 @@ impl WorkingManifest {
             {
                 let entry = self.indices[position].clone();
                 let ledger = self.decode_history(&entry, &self.history_content(&entry)?)?;
-                self.check_adjusted_index_coverage(&ledger, is_tagged(&entry))?;
+                self.check_adjusted_index_coverage(&ledger)?;
                 if is_tagged(&entry) && !rebound_fields.is_empty() {
                     self.withdraw_along_lineage(&entry, ledger, rebound_fields);
                 }
@@ -187,7 +195,7 @@ impl WorkingManifest {
             let ledger =
                 FragReuseLedger::decode_content(index_version, Bytes::copy_from_slice(&content))
                     .map_err(ApplyError::Internal)?;
-            self.check_adjusted_index_coverage(&ledger, index_version != 0)?;
+            self.check_adjusted_index_coverage(&ledger)?;
         }
 
         if changes.trim && current.is_some() {
@@ -264,11 +272,7 @@ impl WorkingManifest {
         Ok(true)
     }
 
-    fn check_adjusted_index_coverage(
-        &self,
-        ledger: &FragReuseLedger,
-        history_is_tagged: bool,
-    ) -> ApplyResult<()> {
+    fn check_adjusted_index_coverage(&self, ledger: &FragReuseLedger) -> ApplyResult<()> {
         if self.adjusted_index_coverage.is_empty() {
             return Ok(());
         }
@@ -281,13 +285,9 @@ impl WorkingManifest {
             let Some(added) = self.adjusted_index_coverage.get(&index.uuid) else {
                 continue;
             };
-            if self.current_manifest.uses_stable_row_ids() {
-                if history_is_tagged {
-                    check_stores_row_addrs("AdjustIndexCoverage", index)?;
-                }
-                if index.can_follow_stable_row_ids() {
-                    continue;
-                }
+            self.check_index_beside_tagged_history("AdjustIndexCoverage", index)?;
+            if self.current_manifest.uses_stable_row_ids() && index.can_follow_stable_row_ids() {
+                continue;
             }
             if let Some(coverage) = index.fragment_bitmap.as_ref() {
                 let added = added & coverage;
@@ -527,18 +527,6 @@ impl WorkingManifest {
 /// ids rather than row addresses. A system index answers no row queries.
 fn stores_stable_row_ids(index: &IndexMetadata) -> bool {
     !is_system_index(index) && !index.results_are_row_addrs()
-}
-
-fn check_stores_row_addrs(action: &str, index: &IndexMetadata) -> ApplyResult<()> {
-    if stores_stable_row_ids(index) {
-        return Err(ApplyError::rejected(format!(
-            "{action} cannot extend index '{}' (segment {}) on this table: the segment stores \
-             stable row ids rather than row addresses, and the table carries a tagged fragment \
-             reuse history, which translates row addresses",
-            index.name, index.uuid
-        )));
-    }
-    Ok(())
 }
 
 fn source_digest(fragment: &Fragment) -> ApplyResult<pb_fri::FragmentDigest> {
