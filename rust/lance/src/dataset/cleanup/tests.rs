@@ -91,8 +91,15 @@ mod detached;
 mod frag_reuse_map_gc;
 
 mod indices;
+mod inventory;
 
 mod managed_blobs;
+
+tokio::task_local! {
+    pub(super) static FAIL_CHILD_SPILL: Arc<tokio::sync::Notify>;
+    pub(super) static FULL_BLOB_CACHES: ();
+    pub(super) static FAIL_CHILD_PLAN: Arc<tokio::sync::Notify>;
+}
 
 mod manifests;
 
@@ -414,6 +421,28 @@ struct MockDatasetFixture {
 }
 
 impl MockDatasetFixture {
+    fn assert_no_data_lists(&self, dataset: &Dataset) {
+        let stats = dataset.table_state.object_store.io_stats_snapshot();
+        for prefix in [
+            dataset.data_dir(),
+            dataset.table_state.base.clone().join("_blobs"),
+        ] {
+            assert_eq!(
+                stats
+                    .requests
+                    .iter()
+                    .filter(|r| r.method.starts_with("list") && r.path.prefix_matches(&prefix))
+                    .count(),
+                0,
+                "{stats:?}"
+            );
+        }
+        assert!(
+            stats.requests.iter().any(|r| r.method.starts_with("list")),
+            "{stats:?}"
+        );
+    }
+
     fn try_new_in_memory() -> Result<Self> {
         let mut fixture = Self::try_new()?;
         fixture.dataset_path = format!("shared-memory://{}/my_db", Uuid::new_v4());
@@ -693,6 +722,40 @@ impl MockDatasetFixture {
         let db = self.open().await?;
         let count = db.count_rows(None).await?;
         Ok(count)
+    }
+}
+
+// Global buffers can precede or follow pages. Locate the actual page bytes
+// before simulating legacy data or checking overlap with cleanup GETs.
+async fn page_ranges(store: &Arc<ObjectStore>, path: &Path) -> Vec<std::ops::Range<u64>> {
+    let scheduler = lance_io::scheduler::ScanScheduler::new(
+        store.clone(),
+        lance_io::scheduler::SchedulerConfig::max_bandwidth(store),
+    );
+    let file = scheduler
+        .open_file(path, &lance_io::utils::CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let metadata = lance_file::reader::FileReader::read_all_metadata(&file)
+        .await
+        .unwrap();
+    let ranges = metadata
+        .column_infos
+        .iter()
+        .flat_map(|column| column.page_infos.iter())
+        .flat_map(|page| page.buffer_offsets_and_sizes.iter())
+        .filter(|(_, size)| *size != 0)
+        .map(|&(offset, size)| offset..offset + size)
+        .collect::<Vec<_>>();
+    assert!(!ranges.is_empty());
+    ranges
+}
+
+// Fixtures that edit descriptor bytes to simulate a legacy writer must
+// invalidate the current writer's summary of the unmodified descriptors.
+fn invalidate_summary(bytes: &mut [u8]) {
+    if let Some(start) = bytes.windows(4).position(|w| w == b"LBRS") {
+        bytes[start + 8] ^= 1;
     }
 }
 

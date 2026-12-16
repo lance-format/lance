@@ -183,6 +183,9 @@ impl<'a> CleanupTask<'a> {
                 },
             )
             .await?;
+        if self.fast_path {
+            self.scan_column_plan(&inspection).await?;
+        }
         Ok(inspection.into_inner().unwrap())
     }
 
@@ -317,7 +320,9 @@ impl<'a> CleanupTask<'a> {
                     "Skipping old manifest removed by concurrent cleanup"
                 );
                 // Its record may still be there if that cleanup stopped early.
-                if let Some(identity) = location.identity {
+                if !self.fast_path
+                    && let Some(identity) = location.identity
+                {
                     inspection
                         .lock()
                         .unwrap()
@@ -349,8 +354,18 @@ impl<'a> CleanupTask<'a> {
         let verdict = expiry.classify(manifest.version, manifest.timestamp());
         let in_working_set = retain_bucket_survivor || verdict.is_retained();
         if manifest.has_managed_blobs() {
-            self.inspect_manifest_blobs(&manifest, &location, in_working_set, inspection)
-                .await?;
+            if self.fast_path {
+                inspection.lock().unwrap().column_plan.add(
+                    &self.dataset.table_state.base,
+                    &manifest,
+                    &location,
+                    in_working_set,
+                    None,
+                )?;
+            } else {
+                self.inspect_manifest_blobs(&manifest, &location, in_working_set, inspection)
+                    .await?;
+            }
         }
         let base_data = self.base_data_references(&manifest, in_working_set).await?;
         let mut inspection = inspection.lock().unwrap();

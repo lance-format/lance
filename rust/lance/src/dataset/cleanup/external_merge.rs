@@ -148,22 +148,25 @@ pub(super) struct MergeStats {
 
 // Staged descriptors are replayed in listing order. Close the append handle between
 // flushes so compaction can use the full descriptor limit, even with a fan-in of two.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct DescriptorQueue {
-    buffer: Vec<CleanupFile>,
+    buffer: std::sync::Arc<Vec<CleanupFile>>,
     bytes: usize,
-    disk: Option<Scratch>,
+    disk: Option<std::sync::Arc<Scratch>>,
     records: usize,
+    replay_budget: usize,
+    #[cfg(test)]
+    fds: std::sync::Arc<OpenFiles>,
 }
 
 impl DescriptorQueue {
     pub(super) async fn push(&mut self, file: CleanupFile, merge: &mut PayloadMerge) -> Result<()> {
         self.bytes += size_of::<CleanupFile>() + file.path.as_ref().len();
-        self.buffer.push(file);
+        std::sync::Arc::make_mut(&mut self.buffer).push(file);
         if self.bytes <= merge.config.memory_budget_bytes {
             return Ok(());
         }
-        let batch = std::mem::take(&mut self.buffer);
+        let batch = std::sync::Arc::unwrap_or_clone(std::mem::take(&mut self.buffer));
         self.records += batch.len();
         self.bytes = 0;
         for file in &batch {
@@ -173,13 +176,21 @@ impl DescriptorQueue {
             }
             merge.charge(13 + len as u64)?;
         }
+        self.replay_budget = merge.config.memory_budget_bytes;
+        #[cfg(test)]
+        let fds = {
+            self.fds = merge.fds.clone();
+            self.fds.clone()
+        };
         let disk = self.disk.take();
         self.disk = Some(
             tokio::task::spawn_blocking(move || {
                 let disk = match disk {
                     Some(path) => path,
-                    None => Scratch(Some(tempfile::tempdir()?)),
+                    None => std::sync::Arc::new(Scratch(Some(tempfile::tempdir()?))),
                 };
+                #[cfg(test)]
+                let _writer = fds.open();
                 let mut writer = BufWriter::new(
                     File::options()
                         .create(true)
@@ -203,47 +214,60 @@ impl DescriptorQueue {
 
     pub(super) fn stream(self) -> BoxStream<'static, Result<CleanupFile>> {
         let disk = stream::try_unfold(
-            (self.disk, None, self.records),
-            |(disk, reader, remaining)| async move {
-                if remaining == 0 {
-                    return Ok(None);
-                }
-                tokio::task::spawn_blocking(move || {
-                    let mut reader = match reader {
-                        Some(reader) => reader,
-                        None => BufReader::new(File::open(
-                            disk.as_ref().unwrap().path().join("descriptors"),
-                        )?),
-                    };
-                    let count = remaining.min(1024);
-                    let mut files = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        let mut header = [0; 13];
-                        reader.read_exact(&mut header)?;
-                        let len = u32::from_le_bytes(header[..4].try_into().unwrap());
-                        files.push(Ok(CleanupFile {
-                            path: Path::parse(read_string(&mut reader, len)?)?,
-                            kind: CleanupFileKind::Data,
-                            unverified: header[4] != 0,
-                            size_bytes: u64::from_le_bytes(header[5..].try_into().unwrap()),
-                        }));
+            (self.disk, 0u64, self.records),
+            move |(disk, offset, remaining)| {
+                #[cfg(test)]
+                let fds = self.fds.clone();
+                async move {
+                    if remaining == 0 {
+                        return Ok(None);
                     }
-                    Ok::<_, Error>(Some((
-                        stream::iter(files),
-                        (disk, Some(reader), remaining - count),
-                    )))
-                })
-                .await?
+                    tokio::task::spawn_blocking(move || {
+                        // No descriptor may remain open while the consumer compacts runs.
+                        #[cfg(test)]
+                        let _reader = fds.open();
+                        let mut reader = BufReader::new(File::open(
+                            disk.as_ref().unwrap().path().join("descriptors"),
+                        )?);
+                        reader.seek(std::io::SeekFrom::Start(offset))?;
+                        let mut files = Vec::new();
+                        let mut bytes = 0;
+                        for _ in 0..remaining.min(1024) {
+                            let mut header = [0; 13];
+                            reader.read_exact(&mut header)?;
+                            let len = u32::from_le_bytes(header[..4].try_into().unwrap());
+                            files.push(Ok(CleanupFile {
+                                path: Path::parse(read_string(&mut reader, len)?)?,
+                                kind: CleanupFileKind::Data,
+                                unverified: header[4] != 0,
+                                size_bytes: u64::from_le_bytes(header[5..].try_into().unwrap()),
+                            }));
+                            bytes += size_of::<CleanupFile>() + len as usize;
+                            if bytes >= self.replay_budget {
+                                break;
+                            }
+                        }
+                        let count = files.len();
+                        Ok::<_, Error>(Some((
+                            stream::iter(files),
+                            (disk, reader.stream_position()?, remaining - count),
+                        )))
+                    })
+                    .await?
+                }
             },
         );
         disk.try_flatten()
-            .chain(stream::iter(self.buffer.into_iter().map(Ok)))
+            .chain(stream::iter(
+                (0..self.buffer.len()).map(move |i| Ok(self.buffer[i].clone())),
+            ))
             .boxed()
     }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct PayloadMerge {
+    pub(super) expired: DescriptorQueue,
     pub config: PayloadMergeConfig,
     pub(super) unresolved_local_reference: bool,
     buffer: Vec<(usize, Entry)>,
@@ -257,6 +281,13 @@ pub(super) struct PayloadMerge {
 }
 
 impl PayloadMerge {
+    pub(super) async fn stage_expired(&mut self, file: CleanupFile) -> Result<()> {
+        let mut queue = std::mem::take(&mut self.expired);
+        queue.push(file, self).await?;
+        self.expired = queue;
+        Ok(())
+    }
+
     pub(super) async fn reference(&mut self, key: String, retained: bool) -> Result<()> {
         self.push(Entry {
             key,
@@ -371,7 +402,11 @@ impl PayloadMerge {
         Ok(output)
     }
 
-    fn charge(&mut self, bytes: u64) -> Result<()> {
+    pub(super) fn spill_bytes(&self) -> u64 {
+        self.stats.spill_bytes_written
+    }
+
+    pub(super) fn charge(&mut self, bytes: u64) -> Result<()> {
         if bytes > self.config.max_spill_bytes - self.stats.spill_bytes_written {
             return Err(Error::Cleanup {
                 message: format!(
@@ -425,6 +460,15 @@ impl PayloadMerge {
         Ok(path)
     }
 
+    #[cfg(test)]
+    pub(super) async fn corrupt_spill(&mut self) -> Result<()> {
+        self.reference("live".into(), true).await?;
+        self.spill()?;
+        let path = &self.runs.values().next().unwrap()[0][0];
+        File::options().write(true).open(path)?.set_len(8)?;
+        Ok(())
+    }
+
     /// Read disk runs on the blocking pool with backpressure from deletion.
     pub(super) async fn candidates(
         self,
@@ -468,6 +512,13 @@ impl PayloadMerge {
                 paths = next;
             }
             self.stats.peak_open_fds = self.stats.peak_open_fds.max(paths.len());
+            // Validate every partition before any branch can delete. Drop each
+            // reader set before opening the next to respect the merge FD limit.
+            Merge::open(
+                &paths,
+                #[cfg(test)]
+                &self.fds,
+            )?;
             partitions.push(paths);
         }
         let memory = self.buffer.into_iter().map(|(_, entry)| Ok(entry));
@@ -607,6 +658,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replay_and_compaction_share_limits() -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut merge = PayloadMerge {
+            config: PayloadMergeConfig {
+                memory_budget_bytes: 1,
+                max_open_fds: 3,
+                partition_count: 1,
+                max_spill_bytes: 4096,
+            },
+            ..Default::default()
+        };
+        let mut queue = DescriptorQueue::default();
+        for i in 0..8 {
+            queue
+                .push(listed(Path::from(format!("{i}.blob")), 1), &mut merge)
+                .await?;
+        }
+        let queue_bytes = merge.spill_bytes();
+        assert_eq!(queue_bytes, 8 * (13 + 6));
+        let mut replay = queue.stream();
+        while let Some(file) = replay.try_next().await? {
+            assert_eq!(merge.fds.live.load(SeqCst), 0);
+            merge.list(file.path.to_string(), file, false).await?;
+        }
+        assert_eq!(merge.fds.peak.load(SeqCst), 3);
+        assert!(merge.spill_bytes() > queue_bytes);
+        merge.config.max_spill_bytes = merge.spill_bytes();
+        let Err(error) = merge.candidates().await else {
+            panic!("expected cumulative spill limit")
+        };
+        assert!(error.to_string().contains("max_spill_bytes"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn cancelled_descriptor_replay_releases_scratch() {
         let mut merge = PayloadMerge::default();
         merge.config.memory_budget_bytes = 1;
@@ -662,7 +748,9 @@ mod tests {
             file.write_all(&u32::MAX.to_le_bytes())?;
         }
         drop(file);
-        let error = merge.finish()?.1.next().unwrap().unwrap_err();
+        let Err(error) = merge.finish() else {
+            panic!("accepted corrupt run")
+        };
         assert!(error.to_string().contains(if truncate {
             "run length"
         } else {
@@ -684,7 +772,9 @@ mod tests {
             ..Default::default()
         };
         let mut producers = ReferencedFiles::default();
-        producers.data_paths.insert(Path::from("data/live.lance"));
+        producers
+            .data_paths
+            .insert(Path::from("data/live.lance"), 0);
         let mut expected = HashSet::new();
         for i in 0..4_000u64 {
             let prefix = match i % 4 {
