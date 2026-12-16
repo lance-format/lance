@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod table_stats;
+
 #[tokio::test]
 async fn test_create_table() {
     let (namespace, _temp_dir) = create_test_namespace().await;
@@ -853,6 +855,14 @@ async fn test_alter_table_alter_columns_rename() {
     );
 }
 
+#[rstest]
+#[case::known_sizes(0)]
+#[case::unknown_size(1)]
+#[tokio::test]
+async fn test_get_table_stats_uses_manifest_file_sizes(#[case] unknown_sizes: usize) {
+    table_stats::assert_manifest_file_sizes(unknown_sizes).await;
+}
+
 #[tokio::test]
 async fn test_get_table_stats() {
     use lance_namespace::models::{CountTableRowsRequest, GetTableStatsRequest};
@@ -870,10 +880,14 @@ async fn test_get_table_stats() {
 
     // Stats and row counts read the branch the request names, and a
     // version resolves on that branch.
-    create_branch_with_commits(&namespace, "items", "exp", 1).await;
+    let branch = create_branch_with_commits(&namespace, "items", "exp", 1).await;
     req.branch = Some("exp".to_string());
     let response = namespace.get_table_stats(req).await.unwrap();
     assert_eq!(response.num_rows, 5);
+    assert_eq!(
+        response.total_bytes as u64,
+        branch.manifest().summary().total_files_size
+    );
 
     let versions = list_versions(&namespace, "items", Some("exp")).await;
     let branch_latest = versions.unwrap().iter().map(|v| v.version).max();
@@ -914,6 +928,8 @@ async fn test_get_table_stats_excludes_deleted_rows() {
     assert_eq!(response.num_rows, 2);
     assert_eq!(response.fragment_stats.num_fragments, 1);
     assert_eq!(response.fragment_stats.lengths.max, 2);
+    let dataset = open_dataset(&namespace, "items").await;
+    assert_eq!(dataset.count_deleted_rows().await.unwrap(), 1);
 }
 
 #[tokio::test]
