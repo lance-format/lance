@@ -673,8 +673,11 @@ Generally these conflicts are rebaseable or retryable.</p>
 <ul>
 <li>Merge (only if there are overlapping fragments)</li>
 <li>Rewrite (only if there are overlapping fragments)</li>
-<li>DataReplacement (only if there are overlapping fragments)</li>
+<li>DataReplacement (only if fragments overlap and <code>data_change</code> is either true or absent)</li>
 </ul>
+<p>A delete can rebase over an overlapping DataReplacement with <code>data_change</code> set to false. The replacement preserves the
+values used by the delete predicate and the physical row offsets used by the deletion vector. For each fragment the
+delete updates, the rebased transaction uses the current data files.</p>
 <p>These operations conflict with delete but can potentially be rebased. The deletion
 masks from the two operations will be merged. However, if both operations modified
 the same rows, then the conflict becomes a retryable conflict.</p>
