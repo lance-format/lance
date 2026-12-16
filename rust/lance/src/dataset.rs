@@ -1422,7 +1422,8 @@ impl Dataset {
     ///
     /// # Returns
     ///
-    /// * `RemovalStats` - Statistics about the removal operation
+    /// * `RemovalStats` - Statistics only. To observe warnings about skipped blob
+    ///   deletions, use [`Self::cleanup`] and [`CleanupOperation::execute_with_report`].
     #[instrument(level = "debug", skip(self))]
     pub fn cleanup_with_policy(
         &self,

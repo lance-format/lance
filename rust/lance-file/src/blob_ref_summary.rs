@@ -13,7 +13,21 @@ use bytes::{Buf, BufMut, Bytes};
 use lance_core::datatypes::{BlobKind, Schema};
 
 use crate::raw_section::crc32c_bytes;
-use crate::reader::FileReader;
+use crate::reader::{
+    FileReader, chunked_read,
+    structural::{has_blob_v2_descriptor_layout, stored_physical_fields},
+};
+use lance_encoding::{
+    decoder::PageEncoding,
+    format::{
+        metadata::{
+            compressive_encoding::Compression, page_layout::Layout,
+            variable_packed_struct::field_encoding::Layout as PackedLayout,
+        },
+        pb23::value_plane::Codec,
+    },
+};
+use lance_io::scheduler::FileScheduler;
 
 pub(crate) const PREFIX: &str = "lance:blob_v2_ref_summary";
 pub(crate) const KEY: &str = "lance:blob_v2_ref_summary_v1";
@@ -47,7 +61,158 @@ pub struct ManagedBlobExtent {
     pub max_end: u64,
 }
 
+fn physical_summary(
+    schema: &Schema,
+    count: u32,
+    mut fields: ManagedBlobRefSummary,
+) -> Option<ManagedBlobRefSummary> {
+    let stored = stored_physical_fields(schema, count).ok()?;
+    // Two incorrect packing markers can cancel in the total column count.
+    if stored
+        .iter()
+        .any(|f| f.is_packed_struct() && !f.is_blob_v2())
+    {
+        return None;
+    }
+    let mut ids = std::collections::HashSet::new();
+    if stored
+        .iter()
+        .any(|field| field.id < 0 || !ids.insert(field.id))
+    {
+        return None;
+    }
+    let mut columns = ManagedBlobRefSummary::new();
+    for (index, field) in stored.into_iter().enumerate() {
+        if field.is_blob_v2()
+            && field.is_packed_struct()
+            && has_blob_v2_descriptor_layout(field)
+            && let Some(objects) = fields.remove(&field.id)
+        {
+            columns.insert(i32::try_from(index).ok()?, objects);
+        }
+    }
+    Some(columns)
+}
+
+fn is_descriptor_page(page: &PageEncoding) -> bool {
+    let encoding = match page {
+        PageEncoding::Structural(layout) => match &layout.layout {
+            Some(Layout::FullZipLayout(zip)) => zip.value_compression.as_ref(),
+            _ => None,
+        },
+        PageEncoding::Planar(layout) => match layout.values.as_ref().and_then(|v| v.codec.as_ref())
+        {
+            Some(Codec::Zipped(zip)) => zip.compression.as_ref(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(Compression::VariablePackedStruct(packed)) =
+        encoding.and_then(|e| e.compression.as_ref())
+    else {
+        return false;
+    };
+    // kind, position, size, blob_id, blob_uri. A constant can occupy zero bits.
+    packed.fields.len() == 5
+        && packed
+            .fields
+            .iter()
+            .zip([8, 64, 64, 32, 0])
+            .all(|(field, width)| match field.layout {
+                Some(PackedLayout::BitsPerValue(0)) => matches!(
+                    field.value.as_ref().and_then(|v| v.compression.as_ref()),
+                    Some(Compression::Constant(_))
+                ),
+                Some(PackedLayout::BitsPerValue(bits)) => bits == width,
+                Some(PackedLayout::BitsPerLength(_)) => width == 0,
+                None => false,
+            })
+}
+
+fn summary_index(schema: &Schema, count: usize) -> Option<u32> {
+    let index = schema.metadata.get(KEY)?.parse::<u32>().ok()?;
+    (index != 0 && (index as usize) < count).then_some(index)
+}
+
 impl FileReader {
+    /// Look up a physical column using only the stored schema and global buffers.
+    /// Returns None when the column cannot be mapped or has no valid summary.
+    ///
+    /// ```
+    /// # async fn example(file: &lance_io::scheduler::FileScheduler) -> lance_core::Result<()> {
+    /// let refs = lance_file::reader::FileReader::read_managed_blob_column_summary(file, 0).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn read_managed_blob_column_summary(
+        file: &FileScheduler,
+        column: i32,
+    ) -> lance_core::Result<Option<BTreeMap<ManagedBlobObject, ManagedBlobExtent>>> {
+        Ok(Self::read_managed_blob_columns(file, usize::MAX)
+            .await?
+            .remove(&column))
+    }
+
+    /// Read the index once, keyed by physical column. Missing columns require
+    /// descriptor scans. Skip oversized buffers before allocating or decoding.
+    ///
+    /// ```
+    /// # async fn example(file: &lance_io::scheduler::FileScheduler) -> lance_core::Result<()> {
+    /// let columns = lance_file::reader::FileReader::read_managed_blob_columns(file, 1 << 20).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn read_managed_blob_columns(
+        file: &FileScheduler,
+        budget: usize,
+    ) -> lance_core::Result<ManagedBlobRefSummary> {
+        let (schema, buffers, version, footer) = Self::read_schema_layout(file).await?;
+        let Some(index) = summary_index(&schema, buffers.len()) else {
+            return Ok(Default::default());
+        };
+        if !matches!(
+            version,
+            crate::version::ConcreteFileVersion::V2_2 | crate::version::ConcreteFileVersion::V2_3
+        ) {
+            return Ok(Default::default());
+        }
+        let range = buffers[index as usize]
+            .checked_range(index as usize, file.reader().size_u64().await?)?;
+        // Allow for tree nodes, including sparsely populated per-field maps.
+        if range.end - range.start > (budget / 64) as u64 {
+            return Ok(Default::default());
+        }
+        let bytes = chunked_read::read_range_chunked_scheduler(file, range, 0).await?;
+        let Some(mut summaries) =
+            decode(&bytes).and_then(|fields| physical_summary(&schema, footer.num_columns, fields))
+        else {
+            return Ok(Default::default());
+        };
+        let metadata = footer.column_meta_start..footer.global_buff_offsets_start;
+        if summaries.is_empty() || metadata.end - metadata.start > (budget / 8) as u64 {
+            return Ok(Default::default());
+        }
+        let bytes = chunked_read::read_range_chunked_scheduler(file, metadata, 0).await?;
+        let Ok(columns) = Self::read_all_column_metadata(bytes, &footer) else {
+            return Ok(Default::default());
+        };
+        let projection = crate::versions::read_projection(version)?;
+        let Some(decode_column) = projection.structural_column_decoder() else {
+            return Ok(Default::default());
+        };
+        summaries.retain(|&index, _| {
+            decode_column(index as u32, &columns[index as usize]).is_ok_and(|column| {
+                matches!(
+                    column.encoding.column_encoding,
+                    Some(lance_encoding::format::pb::column_encoding::ColumnEncoding::Values(()))
+                ) && !column.page_infos.is_empty()
+                    && column
+                        .page_infos
+                        .iter()
+                        .all(|page| is_descriptor_page(&page.encoding))
+            })
+        });
+        Ok(summaries)
+    }
+
     /// Read the optional Managed Blob index without reading column pages.
     /// Keys are file-local field IDs from this reader's footer schema. After a
     /// merge, overwrite or import remaps `DataFile.fields`, translate manifest IDs
@@ -64,17 +229,9 @@ impl FileReader {
     pub async fn read_managed_blob_ref_summary(
         &self,
     ) -> lance_core::Result<Option<ManagedBlobRefSummary>> {
-        let Some(index) = self
-            .schema()
-            .metadata
-            .get(KEY)
-            .and_then(|value| value.parse::<u32>().ok())
-        else {
+        let Some(index) = summary_index(self.schema(), self.metadata().file_buffers.len()) else {
             return Ok(None);
         };
-        if index == 0 || index as usize >= self.metadata().file_buffers.len() {
-            return Ok(None);
-        }
         Ok(decode(&self.read_global_buffer(index).await?))
     }
 }
@@ -171,6 +328,19 @@ mod tests {
     use crate::versions::create_writer;
     use arrow_array::record_batch;
     use rstest::rstest;
+
+    #[test]
+    fn physical_columns_use_only_file_local_ids() {
+        let batch = record_batch!(("a", Int32, [1]), ("b", Int32, [2])).unwrap();
+        let mut schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        schema.fields[0].id = 1;
+        schema.fields[1].id = 0;
+        let empty = || BTreeMap::from([(0, BTreeMap::new())]);
+        assert!(physical_summary(&schema, 1, empty()).is_none());
+        assert!(physical_summary(&schema, 2, empty()).unwrap().is_empty());
+        schema.fields[0].id = 0;
+        assert!(physical_summary(&schema, 2, empty()).is_none());
+    }
 
     #[test]
     fn summary_v1_distinguishes_implicit_and_explicit_zero() {

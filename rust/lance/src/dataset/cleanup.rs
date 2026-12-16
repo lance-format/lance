@@ -46,6 +46,8 @@ mod expiry;
 mod external_merge;
 mod file_verdict;
 mod inspection;
+mod inventory;
+pub use inventory::{InventoryEntry, InventoryStream};
 mod locations;
 pub(super) use locations::is_local_scheme;
 pub(super) use managed_blobs::payload_key;
@@ -89,7 +91,8 @@ use tracing::info;
 
 #[derive(Clone, Debug, Default)]
 struct ReferencedFiles {
-    data_paths: HashSet<Path>,
+    // A zero length means no manifest reported the file size.
+    data_paths: HashMap<Path, u64>,
     sidecar_owners: HashSet<Path>,
     delete_paths: HashSet<Path>,
     tx_paths: HashSet<Path>,
@@ -115,8 +118,14 @@ struct LocalExternalData {
     sidecar_dirs: HashSet<Path>,
 }
 
+/// Cleanup counts only. An unresolved retained local reference skips managed
+/// `.blob` and `.payload` deletion without counting a failed delete. Cleanup logs a
+/// warning and increments `lance_cleanup_unresolved_local_reference_skips_total`
+/// with metrics enabled. Use [`CleanupOperation::execute_with_report`] for warnings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemovalStats {
+    /// Estimated bytes removed. Unknown file sizes and shared pack ranges can
+    /// undercount the size of deleted objects.
     pub bytes_removed: u64,
     pub old_versions: u64,
     pub data_files_removed: u64,
@@ -246,10 +255,30 @@ struct CleanupRunResult {
     removed_manifests: HashSet<Path>,
     candidate_files: Vec<CleanupCandidateFile>,
     candidate_files_truncated: bool,
+    unresolved_local_reference: bool,
     referenced_branches: Vec<CleanupReferencedBranch>,
 }
 
+/// Statistics and warnings from the same [`CleanupOperation::execute_with_report`] run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanupReport {
+    /// Aggregate removal statistics, including cascaded cleanup.
+    pub stats: RemovalStats,
+    /// Non-fatal warnings about skipped deletions.
+    pub warnings: Vec<String>,
+}
+
 impl CleanupRunResult {
+    fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.unresolved_local_reference {
+            warnings.push(
+                "Skipped managed .blob and .payload deletions because a retained version has an unresolved local reference".to_string(),
+            );
+        }
+        warnings
+    }
+
     fn record_file(
         &mut self,
         file: &CleanupFile,
@@ -273,6 +302,7 @@ impl CleanupRunResult {
 
     fn merge(&mut self, other: Self, candidate_file_limit: Option<usize>) {
         self.stats.merge(&other.stats);
+        self.unresolved_local_reference |= other.unresolved_local_reference;
         self.removed_manifests.extend(other.removed_manifests);
         self.referenced_branches.extend(other.referenced_branches);
         if let Some(limit) = candidate_file_limit {
@@ -386,6 +416,10 @@ async fn run_cascade_children<F: Future<Output = Result<CleanupRunResult>>>(
 
 #[derive(Clone, Debug)]
 struct CleanupTask<'a> {
+    discovery_start: DateTime<Utc>,
+    fast_path: bool,
+    inventory: Option<Arc<inventory::Inventory>>,
+    unverified_min_age: TimeDelta,
     // Shared by every manifest and cascaded branch in this run, including previews.
     tags: Arc<RetentionTags>,
     managed_scan_permits: Arc<Semaphore>,
@@ -416,6 +450,10 @@ struct ExpiredManifest {
 /// Information about the dataset that we learn by inspecting all of the manifests
 #[derive(Debug, Default)]
 struct CleanupInspection {
+    column_plan: managed_blobs::ColumnPlan,
+    file_summaries: managed_blobs::FileSummaries,
+    summary_hits: u64,
+    summary_fallbacks: u64,
     payloads: Arc<tokio::sync::Mutex<external_merge::PayloadMerge>>,
     cached_reference_bytes: usize,
     cached_index_bytes: usize,
@@ -504,6 +542,9 @@ const DEFAULT_EXPLANATION_MAX_CANDIDATE_FILES: usize = 1_000;
 /// remove, or [`Self::execute`] to re-evaluate the current dataset state and
 /// delete files.
 pub struct CleanupOperation<'a> {
+    fast_path: bool,
+    inventory: Option<Arc<inventory::Inventory>>,
+    unverified_min_age: Duration,
     dataset: &'a Dataset,
     policy: CleanupPolicy,
     payload_merge: PayloadMergeConfig,
@@ -519,6 +560,9 @@ impl<'a> CleanupOperation<'a> {
         Self {
             dataset,
             policy,
+            fast_path: false,
+            inventory: None,
+            unverified_min_age: Duration::from_secs(UNVERIFIED_THRESHOLD_DAYS as u64 * 86400),
             max_candidate_files: DEFAULT_EXPLANATION_MAX_CANDIDATE_FILES,
             payload_merge: Default::default(),
             max_isolated_payload_delete_failures: 16,
@@ -526,6 +570,48 @@ impl<'a> CleanupOperation<'a> {
             delete_rate_limit: None,
             retention_policy: None,
         }
+    }
+
+    /// Derive data files and Managed payloads from expired snapshots without
+    /// listing data/ or _blobs/. Leave unreferenced uploads and ordinary sidecars
+    /// for a completeness sweep. Inventory and delete_unverified take precedence.
+    /// Summary reads avoid HEAD when the manifest records file_size_bytes.
+    /// Otherwise reading the footer may require a HEAD to determine file size.
+    /// If the physical Blob column plan exceeds its 64 MiB budget, cleanup
+    /// stops before deletion. Inventory and listing sweeps bypass this index.
+    ///
+    /// ```
+    /// # async fn example(dataset: &lance::Dataset) -> lance_core::Result<()> {
+    /// dataset.cleanup(Default::default()).fast_path(true).execute().await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn fast_path(mut self, enabled: bool) -> Self {
+        self.fast_path = enabled;
+        self
+    }
+
+    /// Replace data/ and _blobs/ listings with a complete inventory. The input
+    /// is consumed once and replayed across explanations and execution. Only
+    /// objects strictly older than the minimum age at the earlier of discovery
+    /// start and inventory completion qualify, even if a manifest verifies them.
+    ///
+    /// ```
+    /// # use lance::dataset::cleanup::InventoryStream;
+    /// # async fn example(dataset: &lance::Dataset, inventory: Box<dyn InventoryStream>) -> lance_core::Result<()> {
+    /// dataset.cleanup(Default::default()).with_inventory(inventory)
+    ///     .with_unverified_min_age(std::time::Duration::from_secs(86400)).execute().await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn with_inventory(mut self, inventory: Box<dyn InventoryStream>) -> Self {
+        self.inventory = Some(Arc::new(inventory::Inventory::new(inventory)));
+        self
+    }
+
+    /// Protect unverified objects for this long (default seven days), measured
+    /// from the inventory watermark or run start for listings. See [Self::with_inventory].
+    pub fn with_unverified_min_age(mut self, age: Duration) -> Self {
+        self.unverified_min_age = age;
+        self
     }
 
     /// Set the managed payload join limits for each dataset in this cleanup.
@@ -674,14 +760,13 @@ impl<'a> CleanupOperation<'a> {
         )?;
         let read_version = cleanup.read_version;
         let result = cleanup.run().await?;
-        let warnings = if result.candidate_files_truncated {
-            vec![format!(
+        let mut warnings = result.warnings();
+        if result.candidate_files_truncated {
+            warnings.push(format!(
                 "candidate_files truncated to {} entries",
                 self.max_candidate_files
-            )]
-        } else {
-            Vec::new()
-        };
+            ));
+        }
         Ok(CleanupExplanation {
             read_version,
             stats: result.stats,
@@ -695,12 +780,37 @@ impl<'a> CleanupOperation<'a> {
 
     /// Execute cleanup by re-evaluating the current dataset state.
     ///
+    /// An unresolved retained local reference skips managed `.blob` and `.payload`
+    /// deletion, logs a warning and, with metrics enabled, increments
+    /// `lance_cleanup_unresolved_local_reference_skips_total`. Use
+    /// [`Self::execute_with_report`] for execution warnings or [`Self::explain`]
+    /// for a preview that may differ if the dataset changes.
+    ///
     /// File removal returns `NotSupported` if the namespace cannot guarantee
     /// that version history is derived from storage. [`Self::explain`] remains available.
     pub async fn execute(&self) -> Result<RemovalStats> {
+        Ok(self.execute_with_report().await?.stats)
+    }
+
+    /// Execute once with the same semantics as [`Self::execute`], returning warnings
+    /// from that run without a separate preview.
+    ///
+    /// ```
+    /// # async fn example(operation: lance::dataset::cleanup::CleanupOperation<'_>) -> lance::Result<()> {
+    /// let report = operation.execute_with_report().await?;
+    /// for warning in report.warnings {
+    ///     tracing::warn!("{warning}");
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn execute_with_report(&self) -> Result<CleanupReport> {
         info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&self.dataset.table_state.uri);
         let cleanup = CleanupTask::new(self, CleanupAction::Execute)?;
-        Ok(cleanup.run().await?.stats)
+        let result = cleanup.run().await?;
+        Ok(CleanupReport {
+            warnings: result.warnings(),
+            stats: result.stats,
+        })
     }
 }
 
@@ -761,6 +871,13 @@ impl<'a> CleanupTask<'a> {
             ))
         });
         Ok(Self {
+            fast_path: operation.fast_path
+                && !operation.policy.delete_unverified
+                && operation.inventory.is_none(),
+            inventory: operation.inventory.clone(),
+            discovery_start: utc_now(),
+            unverified_min_age: TimeDelta::from_std(operation.unverified_min_age)
+                .map_err(|_| Error::invalid_input("Unverified minimum age is too large"))?,
             tags: Arc::default(),
             managed_scan_permits,
             delete_execution,
@@ -816,7 +933,15 @@ impl<'a> CleanupTask<'a> {
                 let _phase = telemetry::PhaseTimer::start("cascade");
                 let mut datasets = Vec::new();
                 for (name, _) in cascade_candidates {
-                    datasets.push(self.dataset.checkout_version((name.as_str(), None)).await?);
+                    let table = self
+                        .dataset
+                        .table_view()
+                        .checkout_branch_with_manifest_observer(
+                            &name,
+                            telemetry::record_manifest_open,
+                        )
+                        .await?;
+                    datasets.push(Dataset::from_table(table, self.dataset.session()));
                 }
                 // Resolve descendants first. Each ancestor must ignore the manifests
                 // planned for removal even though they stay on disk until step 3.
@@ -828,7 +953,7 @@ impl<'a> CleanupTask<'a> {
                     else {
                         continue;
                     };
-                    let child = cascade_branch_task(
+                    let mut child = cascade_branch_task(
                         operation
                             .with_payload_merge_config(self.payload_merge)?
                             .with_max_isolated_payload_delete_failures(
@@ -839,6 +964,10 @@ impl<'a> CleanupTask<'a> {
                         self.delete_execution.clone(),
                         Some(self.managed_scan_permits.clone()),
                     )?;
+                    child.inventory = self.inventory.clone();
+                    child.discovery_start = self.discovery_start;
+                    child.fast_path = self.fast_path && !child.policy.delete_unverified;
+                    child.unverified_min_age = self.unverified_min_age;
                     let mut preview = child.clone();
                     if self.action.deletes_files() {
                         preview.action = CleanupAction::CascadePreflight;
@@ -909,7 +1038,10 @@ impl<'a> CleanupTask<'a> {
         // Measure unverified file age at the start of manifest discovery so
         // files cannot age into eligibility while this run inspects manifests.
         let verification_threshold =
-            now - TimeDelta::try_days(UNVERIFIED_THRESHOLD_DAYS).expect("TimeDelta::try_days");
+            now.checked_sub_signed(self.unverified_min_age)
+                .ok_or_else(|| {
+                    Error::invalid_input("Unverified minimum age exceeds timestamp range")
+                })?;
         let has_keep_one = self.retention_policy.as_ref().is_some_and(|rules| {
             rules
                 .iter()
@@ -978,6 +1110,19 @@ impl<'a> CleanupTask<'a> {
         // into this dataset's managed directories after branching, so their
         // references matter even if their source version is already retained.
         let mut inspection = CleanupInspection::default();
+        #[cfg(test)]
+        if self.phase_barrier.is_some()
+            && current_branch.is_some()
+            && let Ok(ready) = tests::FAIL_CHILD_PLAN.try_with(Arc::clone)
+        {
+            ready.notified().await;
+            inspection.column_plan.budget = Some(1);
+        }
+        #[cfg(test)]
+        if tests::FULL_BLOB_CACHES.try_with(|_| ()).is_ok() {
+            inspection.cached_index_bytes = self.payload_merge.memory_budget_bytes / 8;
+            inspection.cached_reference_bytes = self.payload_merge.memory_budget_bytes / 4;
+        }
         inspection.payloads.lock().await.config = self.payload_merge;
         if !referenced_branches.is_empty() {
             let _phase = telemetry::PhaseTimer::start("branch_lineage");
