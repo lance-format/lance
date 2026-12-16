@@ -652,7 +652,8 @@ pub async fn search_vector_segment(
 ///
 /// Fetches every unique candidate row ID in a single physical take and matches
 /// surviving rows by `_rowid` so deleted or absent stable row IDs are omitted
-/// cleanly. Supports both shard-local single-pass refinement (pass final `k`
+/// cleanly. Candidates with non-finite distances are omitted before ranking.
+/// Supports both shard-local single-pass refinement (pass final `k`
 /// and bounds) and Mode A owner-local refinement (pass `k = candidates.len()`,
 /// `lower_bound = None`, `upper_bound = None` so the caller can apply global
 /// bounds across owners).
@@ -744,7 +745,14 @@ pub async fn refine_vector_candidates(
             selected,
         )
         .await?;
-        top.extend_batch(&distances, query_index, 1.0)?;
+        let (row_ids, distances) = scored_columns(&distances)?;
+        for (row_id, distance) in row_ids.iter().zip(distances.iter()) {
+            if let (Some(row_id), Some(distance)) = (row_id, distance)
+                && distance.is_finite()
+            {
+                top.push(query_index, row_id, distance);
+            }
+        }
     }
     Ok(top.finish(is_batch, score_domain))
 }

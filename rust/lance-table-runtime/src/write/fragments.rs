@@ -26,18 +26,16 @@ use lance_table::format::Fragment;
 use object_store::path::Path;
 use tracing::info;
 
-use super::bases::blob_v2_external_base_resolver;
+use super::bases::blob_base_resolver;
 use super::dictionary_budget::DictionaryValueBudget;
 use super::file::{GenericWriter, WriterOptions, open_writer};
 use super::schema::{
-    prepare_write_schema, promote_legacy_blob_schema, split_row_lineage_fields,
-    validate_blob_v2_write_schema, validate_legacy_blob_write_schema, validate_row_limits,
+    prepare_write_schema, promote_legacy_blob_schema_for_version, split_row_lineage_fields,
+    validate_external_blob_write_params, validate_format_and_blob_schema, validate_row_limits,
 };
 use super::schema_adapter::SchemaAdapter;
 use super::seeds::{SeedCollector, WriteSeedHook};
-use super::{
-    ExternalBlobMode, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats,
-};
+use super::{PRIMARY_BASE_ID, TargetBaseInfo, WriteMode, WriteParams, WriteStats};
 use crate::Table;
 use crate::blob::{
     BlobPayloadInventory, ExternalBaseResolver, SidecarRewrite, prepared_to_logical_blob_schema,
@@ -692,13 +690,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
     if dataset.is_none() {
         assign_new_table_field_ids(&mut normalized_schema, inherited_field_ids)?;
     }
-    let normalized_schema = match version {
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            promote_legacy_blob_schema(&normalized_schema)?
-        }
-        _ => normalized_schema,
-    };
-    let version_name = format!("{version:?}");
+    let normalized_schema = promote_legacy_blob_schema_for_version(version, normalized_schema)?;
     let mut schema = prepare_write_schema(
         dataset,
         normalized_schema,
@@ -707,14 +699,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         inherited_field_ids,
     )?;
     schema.fields.extend(lineage_fields);
-    match version {
-        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
-            validate_legacy_blob_write_schema(&schema, &version_name)?;
-        }
-        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            validate_blob_v2_write_schema(&schema)?;
-        }
-    }
+    validate_format_and_blob_schema(&schema, version)?;
     let seeds = if !matches!(params.mode, WriteMode::Overwrite) {
         SeedCollector::for_write(version, dataset, &schema, seed_hook).await?
     } else {
@@ -857,7 +842,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     };
     let external_base_resolver = match version {
         ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            blob_v2_external_base_resolver(dataset, &params, schema).await?
+            blob_base_resolver(dataset, &params, schema, Some((&object_store, base_dir))).await?
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
     };
@@ -902,18 +887,6 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     .await
 }
 
-fn validate_external_blob_write_params(params: &WriteParams) -> Result<()> {
-    if params.external_blob_mode == ExternalBlobMode::Ingest
-        && params.allow_external_blob_outside_bases
-    {
-        return Err(Error::invalid_input(
-            "allow_external_blob_outside_bases only applies when external_blob_mode=\"reference\"",
-        ));
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -954,11 +927,14 @@ mod tests {
                 .with_inline_size_threshold(1)
                 .with_dedicated_size_threshold(NonZeroUsize::new(2).unwrap()),
         );
-        RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![field])),
-            vec![blobs.finish().unwrap()],
-        )
-        .unwrap()
+        let schema = ArrowSchema::new_with_metadata(
+            vec![field],
+            std::collections::HashMap::from([(
+                lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                "false".to_string(),
+            )]),
+        );
+        RecordBatch::try_new(Arc::new(schema), vec![blobs.finish().unwrap()]).unwrap()
     }
 
     async fn data_file_paths(store: &ObjectStore, dir: &Path) -> BTreeSet<Path> {

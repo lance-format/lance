@@ -965,7 +965,7 @@ impl LsmScanner {
                 session,
                 caller.clone(),
                 self.store_params.as_ref(),
-                collector.collect()?,
+                collector.collect_uncompacted().await?,
                 &self.pk_columns,
             )
             .expect("strict count has an explicit read budget");
@@ -1020,7 +1020,7 @@ impl LsmScanner {
         pks: &RecordBatch,
         watermarks: Option<&HashMap<Uuid, FreshTierWatermark>>,
     ) -> Result<Vec<bool>> {
-        let sources = self.build_collector().collect()?;
+        let sources = self.build_collector().collect_uncompacted().await?;
         if watermarks.is_none()
             && let Some((session, caller)) = self.strict_count_session()?
         {

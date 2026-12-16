@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod folded_match;
 mod should_maxscore;
 
 use std::cell::RefCell;
@@ -4146,9 +4147,9 @@ enum LoadedDocuments {
     },
 }
 
-struct StableCompoundSearch {
-    resolver: FtsStableRowIdResolver,
-    pool: Arc<dyn MemoryPool>,
+pub(super) struct StableCompoundSearch {
+    pub(super) resolver: FtsStableRowIdResolver,
+    pub(super) pool: Arc<dyn MemoryPool>,
 }
 
 struct LoadedPartition {
@@ -4849,6 +4850,71 @@ pub async fn compound_search_with_stable_row_ids(
 // into an internal forwarding struct.
 #[allow(clippy::too_many_arguments)]
 async fn compound_search_impl(
+    indices: &[Arc<InvertedIndex>],
+    query: &FtsQuery,
+    params: &FtsSearchParams,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: Arc<dyn MetricsCollector>,
+    base_scorer: Option<Arc<MemBM25Scorer>>,
+    initial_score_floor: Option<f32>,
+    prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
+    stable_order: Option<StableCompoundSearch>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    let limit = params.limit.unwrap_or(usize::MAX);
+    if limit == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    match folded_match::try_fold_compound_query(
+        indices,
+        query,
+        params,
+        metrics.as_ref(),
+        base_scorer.clone(),
+        prepared_leaves,
+    )
+    .await?
+    {
+        folded_match::FoldedMatchOutcome::Empty => {
+            if let Some(score_floor) = initial_score_floor {
+                checked_score(score_floor, "initial compound score floor")?;
+            }
+            prefilter.wait_for_ready().await?;
+            #[cfg(test)]
+            folded_match::mark_folded_wand_dispatch();
+            return Ok((Vec::new(), Vec::new()));
+        }
+        folded_match::FoldedMatchOutcome::Folded(folded) => {
+            prefilter.wait_for_ready().await?;
+            #[cfg(test)]
+            folded_match::mark_folded_wand_dispatch();
+            return folded_match::execute_folded_match_search(
+                indices,
+                folded,
+                prefilter,
+                metrics,
+                initial_score_floor,
+                stable_order,
+            )
+            .await;
+        }
+        folded_match::FoldedMatchOutcome::NotFoldable => {}
+    }
+    compound_search_with_scorer_plan(
+        indices,
+        query,
+        params,
+        prefilter,
+        metrics,
+        base_scorer,
+        initial_score_floor,
+        prepared_leaves,
+        stable_order,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn compound_search_with_scorer_plan(
     indices: &[Arc<InvertedIndex>],
     query: &FtsQuery,
     params: &FtsSearchParams,

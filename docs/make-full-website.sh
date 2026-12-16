@@ -298,6 +298,7 @@ copy_file_if_exists "$repo_root/CONTRIBUTING.md" "$docs_src/community/project-sp
 copy_file_if_exists "$repo_root/release_process.md" "$docs_src/community/project-specific/lance/release.md"
 copy_file_if_exists "$repo_root/rust/CONTRIBUTING.md" "$docs_src/community/project-specific/lance/rust.md"
 copy_file_if_exists "$repo_root/python/CONTRIBUTING.md" "$docs_src/community/project-specific/lance/python.md"
+copy_file_if_exists "$repo_root/java/CONTRIBUTING.md" "$docs_src/community/project-specific/lance/java.md"
 copy_file_if_exists "$repo_root/docs/CONTRIBUTING.md" "$docs_src/community/project-specific/lance/docs.md"
 
 project_entries=(
@@ -346,5 +347,6 @@ nav:
   - Release: release.md
   - Rust: rust.md
   - Python: python.md
+  - Java: java.md
   - Docs: docs.md
 EOF

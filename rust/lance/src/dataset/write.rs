@@ -40,12 +40,16 @@ pub(crate) mod seeds;
 pub mod update;
 
 pub use super::progress::{WriteProgressFn, WriteStats};
-pub use commit::{CommitBuilder, DEFAULT_COMMIT_TIMEOUT};
+pub use commit::{
+    CommitArtifacts, CommitBuilder, CommitDecision, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+};
 pub use delete::{DeleteBuilder, DeleteResult, UncommittedDelete};
 pub use insert::InsertBuilder;
 pub use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
 pub use lance_table_runtime::write::{
-    AutoCleanupParams, ExternalBlobMode, GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode,
+    AutoCleanupParams, DeletionArtifacts, DeletionWriteOptions, ExternalBlobMode, FragmentDeletion,
+    GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, UpdatedDeletionFile, WriteMode,
+    WrittenFragments,
 };
 pub(crate) use lance_table_runtime::write::{
     cleanup_data_fragments, dictionary_budget, validate_and_resolve_target_bases_with_primary,
@@ -103,10 +107,11 @@ impl<S: StreamingWriteSource> RuntimeWriteSource for DataFusionWriteSource<S> {
 impl Dataset {
     /// Encode one managed part and return its serializable description.
     ///
-    /// Lance generates a unique staging name in the target's base. With schema
-    /// metadata `lance.blob.managed=true`, Managed Blob payloads use independent
-    /// `_blobs/<uuid>.blob` objects in that base. Otherwise payloads use sidecars
-    /// addressed relative to the final data file. Every
+    /// Lance generates a unique staging name in the target's base. When the
+    /// table has `lance.blob.managed=true` (the default for newly created v2.2+
+    /// Blob v2 tables), Managed Blob payloads use independent
+    /// `_blobs/<uuid>.blob` objects in that base. Otherwise payloads use
+    /// sidecars addressed relative to the final data file. Every
     /// non-empty logical Inline value is spilled so final concatenation never
     /// copies Blob payload bytes. Managed parts accept `blob_ids=None`; only
     /// file-relative sidecars require disjoint reservations. Supplied ranges

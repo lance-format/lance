@@ -3,6 +3,7 @@
 
 //! Python merge-insert builder.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::pyarrow::PyArrowType;
@@ -24,7 +25,7 @@ use crate::rt;
 use crate::utils::PyLance;
 
 use super::replayable::replayable_provider;
-use super::{Dataset, convert_reader, set_committed_dataset};
+use super::{Dataset, LANCE_COMMIT_MESSAGE_KEY, convert_reader, set_committed_dataset};
 
 #[pyclass(name = "_MergeInsertBuilder", module = "_lib", subclass)]
 pub struct MergeInsertBuilder {
@@ -148,6 +149,17 @@ impl MergeInsertBuilder {
     ) -> PyResult<PyRefMut<'a, Self>> {
         slf.builder
             .data_storage_version(version.parse().infer_error()?);
+        Ok(slf)
+    }
+
+    pub fn commit_message(
+        mut slf: PyRefMut<'_, Self>,
+        message: String,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.builder.with_transaction_properties(HashMap::from([(
+            LANCE_COMMIT_MESSAGE_KEY.to_string(),
+            message,
+        )]));
         Ok(slf)
     }
 

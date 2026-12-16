@@ -32,8 +32,8 @@ use lance_table::system_index::frag_reuse::{
     FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
 use lance_table::transaction::action::{
-    Action, AddField, AlterField, CompositeOperation, ConfigUpdate, DropField, FieldRef, Ref,
-    SetDeletionFile, TombstoneFieldData, UserStep,
+    Action, AddClustering, AddField, AlterField, CompositeOperation, ConfigUpdate, DropField,
+    FieldRef, Ref, ReserveFragmentIds, SetDeletionFile, TombstoneFieldData, UserStep,
 };
 use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
 use object_store::path::Path;
@@ -189,9 +189,10 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
         .await
         .unwrap();
     assert!(cached.config.contains_key("other"));
-    let parent = super::transactions::read_rebase_parent_manifest(&latest, second_location.version)
-        .await
-        .unwrap();
+    let (parent, _) =
+        super::transactions::read_rebase_parent_manifest(&latest, second_location.version)
+            .await
+            .unwrap();
     assert_eq!(
         parent.config.get("touch").map(String::as_str),
         Some("value")
@@ -538,6 +539,54 @@ async fn standalone_v1_commit_lists_history_once(
         pages.load(Ordering::Relaxed),
         3,
         "five V1 manifests need one scan of three pages"
+    );
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn standalone_managed_writer_requires_its_catalog_reader(
+    #[values(false, true)] pinned: bool,
+) {
+    use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
+    use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
+
+    #[derive(Debug)]
+    struct Catalog;
+    #[lance_derive::async_trait]
+    impl lance_namespace::LanceNamespace for Catalog {
+        fn namespace_id(&self) -> String {
+            "test".into()
+        }
+    }
+
+    let table = test_commit_table(2, 1).await;
+    let handler = ExternalManifestCommitHandler {
+        external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
+            Arc::new(Catalog),
+            vec!["t".to_string()],
+            table.state.base.clone(),
+        )),
+    };
+    let transaction = append_transaction(&table, "extra.lance", &[3]).await;
+    let build = ManifestBuildConfig::default();
+    let config = CommitConfig::default();
+    let mut options =
+        CommitTransactionOptions::new(&build, &config, table.manifest_location().naming_scheme);
+    options.expected_latest_version = pinned.then_some(table.version_id());
+    let err = commit_transaction(
+        &table,
+        &table.state.object_store,
+        &handler,
+        &transaction,
+        options,
+        CommitHooks::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("managed commit requires a catalog reader"),
+        "{err}"
     );
 }
 
@@ -1317,6 +1366,174 @@ fn action_set(table: &Table, actions: Vec<Action>) -> Transaction {
     )
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn clustering_allocation_rejects_detached_commits(
+    #[values(false, true)] is_already_active: bool,
+) {
+    let mut read = Arc::new(test_commit_table(4, 2).await);
+    if is_already_active {
+        let activate = action_set(
+            &read,
+            vec![Action::AddClustering(
+                AddClustering::try_new(0, vec![FieldRef::Committed(0)], "provider".into(), 1)
+                    .unwrap(),
+            )],
+        );
+        read = Arc::new(
+            CommitBuilder::new(read)
+                .with_experimental_composite_operations(true)
+                .execute(activate)
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        read.manifest.uses_non_reusable_field_ids(),
+        is_already_active
+    );
+    let pending = action_set(
+        &read,
+        vec![Action::AddClustering(
+            AddClustering::try_new(0, vec![FieldRef::Committed(1)], "provider".into(), 1).unwrap(),
+        )],
+    );
+    let files_before = read
+        .state
+        .object_store
+        .inner
+        .list(None)
+        .map_ok(|object| object.location)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let error = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .with_detached(true)
+        .execute(pending.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("AddClustering cannot be committed detached"),
+        "{error}"
+    );
+    assert_eq!(read.latest_version_id().await.unwrap(), read.version_id());
+    let files_after = read
+        .state
+        .object_store
+        .inner
+        .list(None)
+        .map_ok(|object| object.location)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(files_after, files_before);
+
+    let committed = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(pending)
+        .await
+        .unwrap();
+    let definition = committed.manifest.clustering.last().unwrap();
+    assert_eq!(definition.id, read.manifest.max_clustering_id + 1);
+    assert_eq!(definition.columns, vec![1]);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn clustering_rejects_legacy_id_reuse_with_equal_endpoint_schemas(
+    #[values(false, true)] named_operations: bool,
+) {
+    let read = Arc::new(test_commit_table(0, 0).await);
+    assert!(!read.manifest.uses_non_reusable_field_ids());
+    let drop_field = if named_operations {
+        Transaction::new_from_version(
+            read.version_id(),
+            Operation::Project {
+                schema: read.schema().project(&["a"]).unwrap(),
+                preserves_nullability: true,
+            },
+        )
+    } else {
+        action_set(
+            &read,
+            vec![Action::DropField(DropField::new(FieldRef::Committed(1)))],
+        )
+    };
+    let dropped = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(drop_field)
+        .await
+        .unwrap();
+    let add_field = if named_operations {
+        Transaction::new_from_version(
+            dropped.version_id(),
+            Operation::Merge {
+                fragments: vec![],
+                schema: read.schema().clone(),
+                preserves_nullability: true,
+            },
+        )
+    } else {
+        action_set(
+            &dropped,
+            vec![Action::AddField(AddField::new(
+                0,
+                read.schema().field_by_id(1).unwrap().clone(),
+            ))],
+        )
+    };
+    let readded = CommitBuilder::new(Arc::new(dropped))
+        .with_experimental_composite_operations(true)
+        .execute(add_field)
+        .await
+        .unwrap();
+    assert_eq!(read.schema(), readded.schema());
+    let pending = action_set(
+        &read,
+        vec![Action::AddClustering(
+            AddClustering::try_new(0, vec![FieldRef::Committed(1)], "provider".into(), 1).unwrap(),
+        )],
+    );
+    let error = CommitBuilder::new(Arc::new(readded))
+        .with_experimental_composite_operations(true)
+        .execute(pending)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { version: 2, .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("across a schema change"),
+        "{error}"
+    );
+    assert_eq!(read.latest_version_id().await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn clustering_replays_legacy_keys_after_a_schema_free_commit() {
+    let read = test_commit_table(0, 0).await;
+    assert!(!read.manifest.uses_non_reusable_field_ids());
+    let concurrent = action_set(
+        &read,
+        vec![Action::ReserveFragmentIds(ReserveFragmentIds::new(1))],
+    );
+    let pending = action_set(
+        &read,
+        vec![Action::AddClustering(
+            AddClustering::try_new(0, vec![FieldRef::Committed(0)], "provider".into(), 1).unwrap(),
+        )],
+    );
+    let committed = commit_after(read, concurrent, pending).await.unwrap();
+    assert_eq!(committed.version_id(), 3);
+    assert!(committed.manifest.uses_non_reusable_field_ids());
+    assert_eq!(committed.manifest.clustering[0].columns, vec![0]);
+}
+
 /// Commit `theirs` on top of `read`, then `ours`, which read `read` too.
 async fn commit_after(
     read: Table,
@@ -1681,10 +1898,9 @@ async fn standalone_named_operation_conflict_names_the_concurrent_step() {
     );
     let ours = Transaction::new_from_version(
         read.version_id(),
-        Operation::Delete {
-            updated_fragments: vec![],
-            deleted_fragment_ids: vec![1],
-            predicate: "a >= 2".into(),
+        Operation::Project {
+            schema: read.manifest.schema.clone(),
+            preserves_nullability: true,
         },
     );
 
@@ -1692,9 +1908,79 @@ async fn standalone_named_operation_conflict_names_the_concurrent_step() {
 
     assert_eq!(
         conflict_message(&error),
-        "Commit conflict with a concurrent step \"add column 'c'\" (version 2) in this Delete. \
-         Retry the operation."
+        "Commit conflict with a concurrent step \"add column 'c'\" (version 2) in this Project: \
+         the schema changed. Retry the operation."
     );
+}
+
+/// A named operation is checked against an action set over the whole window,
+/// so a key a later named commit changed is not blamed on the action set, and
+/// a key nobody else changed lands.
+#[rstest::rstest]
+#[case::changed_by_the_named_commit(
+    "k",
+    Some(
+        "Commit conflict with concurrent commits (versions 2–3) in this UpdateConfig: config key 'k' changed. Retry the operation."
+    )
+)]
+#[case::changed_by_nobody("j", None)]
+#[tokio::test]
+async fn standalone_named_operation_over_a_mixed_window(
+    #[case] named_key: &str,
+    #[case] expected: Option<&str>,
+) {
+    let update_config = |table: &Table, key: &str| {
+        Transaction::new_from_version(
+            table.version_id(),
+            Operation::UpdateConfig {
+                config_updates: Some(translate_config_updates(
+                    &HashMap::from([(key.to_owned(), "value".to_owned())]),
+                    &[],
+                )),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: Default::default(),
+            },
+        )
+    };
+    let read = Arc::new(test_commit_table(4, 2).await);
+    let theirs = action_set(
+        &read,
+        vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+            UpdateMap {
+                update_entries: vec![("a", Some("1")).into()],
+                replace: false,
+            },
+        ))],
+    );
+    let after_theirs = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(theirs)
+        .await
+        .unwrap();
+    CommitBuilder::new(Arc::new(after_theirs.clone()))
+        .execute(update_config(&after_theirs, named_key))
+        .await
+        .unwrap();
+
+    let result = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(update_config(&read, "k"))
+        .await;
+
+    match expected {
+        Some(message) => {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
+                "{error:?}"
+            );
+            assert_eq!(conflict_message(&error), message);
+        }
+        None => {
+            result.unwrap();
+        }
+    }
 }
 
 /// A set that fails at the version it read too was malformed to begin with: a

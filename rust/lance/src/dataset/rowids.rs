@@ -41,8 +41,11 @@ pub async fn load_row_id_sequence(
     dataset: &Dataset,
     fragment: &Fragment,
 ) -> Result<Arc<RowIdSequence>> {
-    lance_table_runtime::rowids::load_row_id_sequence(&dataset.table_view().to_table(), fragment)
-        .await
+    lance_table_runtime::rowids::load_row_id_sequence_from_context(
+        &dataset.table_view().read_context(),
+        fragment,
+    )
+    .await
 }
 
 /// Decode the row id sequence of `fragment`, bypassing every cache.
@@ -62,8 +65,8 @@ pub async fn load_row_version_sequence(
     fragment: &Fragment,
     kind: RowVersionKind,
 ) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
-    lance_table_runtime::rowids::load_row_version_sequence(
-        &dataset.table_view().to_table(),
+    lance_table_runtime::rowids::load_row_version_sequence_from_context(
+        &dataset.table_view().read_context(),
         fragment,
         kind,
     )
@@ -84,8 +87,11 @@ pub async fn load_spilled_row_lineage<'a>(
 
 /// Read the fragment's row ID sequence from its carrier data file.
 pub async fn read_spilled_row_ids(dataset: &Dataset, fragment: &Fragment) -> Result<RowIdSequence> {
-    lance_table_runtime::rowids::read_spilled_row_ids(&dataset.table_view().to_table(), fragment)
-        .await
+    lance_table_runtime::rowids::read_spilled_row_ids_from_context(
+        &dataset.table_view().read_context(),
+        fragment,
+    )
+    .await
 }
 
 /// Read the version sequence stored under the given reserved field id.
@@ -94,8 +100,8 @@ pub async fn read_spilled_versions(
     fragment: &Fragment,
     field_id: i32,
 ) -> Result<RowDatasetVersionSequence> {
-    lance_table_runtime::rowids::read_spilled_versions(
-        &dataset.table_view().to_table(),
+    lance_table_runtime::rowids::read_spilled_versions_from_context(
+        &dataset.table_view().read_context(),
         fragment,
         field_id,
     )
@@ -114,12 +120,12 @@ pub fn load_row_id_sequences<'a>(
     dataset: &'a Dataset,
     fragments: &'a [Fragment],
 ) -> impl Stream<Item = Result<(u32, Arc<RowIdSequence>)>> + 'a {
-    let table = Arc::new(dataset.table_view().to_table());
+    let read_ctx = Arc::new(dataset.table_view().read_context());
     futures::stream::iter(fragments)
         .map(move |fragment| {
-            let table = table.clone();
+            let read_ctx = read_ctx.clone();
             async move {
-                lance_table_runtime::rowids::load_row_id_sequence(&table, fragment)
+                lance_table_runtime::rowids::load_row_id_sequence_from_context(&read_ctx, fragment)
                     .map_ok(move |seq| (fragment.id as u32, seq))
                     .await
             }
@@ -1244,6 +1250,60 @@ mod test {
             second.get(9).unwrap(),
             Some(RowAddress::new_from_parts(0, 9))
         );
+    }
+
+    #[tokio::test]
+    async fn test_row_id_index_reuses_warm_spilled_sequences_after_delete() -> Result<()> {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let batch = sequence_batch(0..48);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 8,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        dataset
+            .update_config([
+                (SPILL_ROW_LINEAGE_CONFIG_KEY, "true"),
+                (INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, "0"),
+            ])
+            .await?;
+        compact(&mut dataset, 16).await;
+
+        // A cold index build should leave the sequence cache empty.
+        let mut dataset = Dataset::open(dir.as_str()).await?;
+        let store = dataset.object_store(None).await?;
+        let before = get_row_id_index(&dataset).await?.unwrap();
+        let fragments = &dataset.manifest().fragments;
+        assert_eq!(fragments.len(), 3);
+        for fragment in fragments.iter() {
+            assert!(matches!(fragment.row_id_meta, Some(RowIdMeta::Column)));
+            store.io_stats_incremental();
+            load_row_id_sequence(&dataset, fragment).await?;
+            assert!(store.io_stats_incremental().read_iops > 0);
+        }
+
+        dataset.delete("id = 1").await?;
+        for fragment in dataset.get_fragments() {
+            fragment.get_deletion_vector().await?;
+        }
+        // Only the deletion vector changed. Rebuild the index for this snapshot
+        // without rereading the cached row IDs or reusing stale visibility.
+        store.io_stats_incremental();
+        let after = get_row_id_index(&dataset).await?.unwrap();
+        let reads = store.io_stats_incremental();
+        assert!(before.get(1)?.is_some());
+        assert_eq!(after.get(1)?, None);
+        for id in [2, 17, 40] {
+            assert!(before.get(id)?.is_some());
+            assert_eq!(after.get(id)?, before.get(id)?);
+        }
+        assert_eq!(reads.read_iops, 0);
+        Ok(())
     }
 
     #[tokio::test]

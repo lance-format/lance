@@ -65,7 +65,7 @@ use super::Dataset;
 use super::fragment::FileFragment;
 use super::hash_joiner::HashJoiner;
 use super::schema_evolution::{cleanup_new_column_data_files, merge_introduces_required_field};
-use super::transaction::{Operation, Transaction};
+use super::transaction::{Operation, TransactionBuilder};
 use super::update_join::late_materialize::{
     materialize_payloads_allowing_oversized_row, unique_column_name,
 };
@@ -334,23 +334,38 @@ pub(super) async fn merge_dataset(
     stream: Box<dyn RecordBatchReader + Send>,
     left_on: &str,
     right_on: &str,
+    transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
-    merge_dataset_with_options(
+    merge_dataset_with_options_and_properties(
         dataset,
         stream,
         left_on,
         right_on,
         MergeJoinOptions::resolve_default(),
+        transaction_properties,
     )
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn merge_dataset_with_options(
     dataset: &mut Dataset,
     stream: Box<dyn RecordBatchReader + Send>,
     left_on: &str,
     right_on: &str,
     options: MergeJoinOptions,
+) -> Result<()> {
+    merge_dataset_with_options_and_properties(dataset, stream, left_on, right_on, options, None)
+        .await
+}
+
+async fn merge_dataset_with_options_and_properties(
+    dataset: &mut Dataset,
+    stream: Box<dyn RecordBatchReader + Send>,
+    left_on: &str,
+    right_on: &str,
+    options: MergeJoinOptions,
+    transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
     let original_fragments = dataset.get_fragments();
     let (updated_fragments, new_schema) = merge_fragments_with_options(
@@ -364,15 +379,16 @@ pub(super) async fn merge_dataset_with_options(
     .await?;
 
     let preserves_nullability = !merge_introduces_required_field(dataset.schema(), &new_schema);
-    let transaction = Transaction::new(
+    let transaction = TransactionBuilder::new(
         dataset.manifest.version,
         Operation::Merge {
             fragments: updated_fragments,
             schema: new_schema,
             preserves_nullability,
         },
-        None,
-    );
+    )
+    .transaction_properties(transaction_properties.map(Arc::new))
+    .build();
 
     // Once `apply_commit` has been invoked, an error does not prove the commit did not land;
     // leave newly written files for dataset GC rather than risking live-data loss.

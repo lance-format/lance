@@ -89,10 +89,7 @@ impl DatasetTestCases {
             results: &mut Vec<Vec<(&'a str, IndexType)>>,
         ) {
             if current_idx == options.len() {
-                // Only add non-empty combinations (filter out all-None case)
-                if !current_combination.is_empty() {
-                    results.push(current_combination);
-                }
+                results.push(current_combination);
                 return;
             }
 
@@ -331,4 +328,47 @@ fn fill_deleted_rows(batch: &RecordBatch, deletions: DeletionState) -> RecordBat
 
     // Use interleave to reorder according to our indices
     arrow::compute::interleave_record_batch(&[batch, &all_fillers], &indices).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::record_batch;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::no_columns(vec![], vec![vec![]])]
+    #[case::unindexed_only(vec![("value", vec![None])], vec![vec![]])]
+    #[case::mixed(
+        vec![("value", vec![None, Some(IndexType::Bitmap)])],
+        vec![vec![], vec![("value", IndexType::Bitmap)]],
+    )]
+    #[case::multiple_columns(
+        vec![
+            ("value", vec![None, Some(IndexType::Bitmap)]),
+            ("other", vec![None, Some(IndexType::BTree)]),
+        ],
+        vec![
+            vec![],
+            vec![("other", IndexType::BTree)],
+            vec![("value", IndexType::Bitmap)],
+            vec![("value", IndexType::Bitmap), ("other", IndexType::BTree)],
+        ],
+    )]
+    #[case::indexed_only(
+        vec![("value", vec![Some(IndexType::Bitmap), Some(IndexType::BTree)])],
+        vec![vec![("value", IndexType::Bitmap)], vec![("value", IndexType::BTree)]],
+    )]
+    fn test_generate_index_combinations(
+        #[case] index_options: Vec<(&str, Vec<Option<IndexType>>)>,
+        #[case] expected: Vec<Vec<(&str, IndexType)>>,
+    ) {
+        let batch = record_batch!(("id", Int32, [0])).unwrap();
+        let mut cases = DatasetTestCases::from_data(batch);
+        for (column, index_types) in index_options {
+            cases = cases.with_index_types(column, index_types);
+        }
+        assert_eq!(cases.generate_index_combinations(), expected);
+    }
 }

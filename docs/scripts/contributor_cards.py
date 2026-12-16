@@ -31,6 +31,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -261,9 +262,16 @@ def fetch_subprojects(cache):
     for name, slug_ in subprojects():
         path = cache / f"{name}.git"
         try:
-            if path.exists():
-                git(path, "fetch", "-q", "--filter=blob:none", "origin", "+refs/heads/*:refs/heads/*")
+            # --git-dir, not -C: a broken copy must fail here, not let git find the
+            # checkout around the cache and fetch every branch into it
+            usable = path.exists() and subprocess.run(
+                ["git", "--git-dir", str(path), "rev-parse", "--is-bare-repository"],
+                capture_output=True, text=True).stdout.strip() == "true"
+            if usable:
+                subprocess.run(["git", "--git-dir", str(path), "fetch", "-q", "--filter=blob:none", "origin",
+                                "+refs/heads/*:refs/heads/*"], check=True, capture_output=True, text=True)
             else:
+                shutil.rmtree(path, ignore_errors=True)
                 cache.mkdir(parents=True, exist_ok=True)
                 subprocess.run(["git", "clone", "-q", "--bare", "--filter=blob:none",
                                 f"https://github.com/{slug_}", str(path)], check=True, capture_output=True)

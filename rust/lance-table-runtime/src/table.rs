@@ -29,9 +29,8 @@ use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-use tokio::sync::OnceCell;
 
-use crate::base::{has_any_entry, log_unregistered_base_scoped_options};
+use crate::base::{BaseObjectStores, has_any_entry, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
 use crate::manifest::TaggedManifest;
@@ -80,12 +79,12 @@ pub fn validate_commit_handler(
     catalog: &dyn VersionTagResolver,
     handler: &dyn CommitHandler,
 ) -> Result<()> {
-    if handler
-        .version_tag_resolver()
-        .is_none_or(|other| other.table_identity() != catalog.table_identity())
-    {
+    if handler.version_tag_resolver().is_none_or(|other| {
+        other.table_identity() != catalog.table_identity()
+            || other.versions_derived_from_storage() != catalog.versions_derived_from_storage()
+    }) {
         return Err(Error::invalid_input(
-            "commit_handler must preserve the managed table's namespace and table identity",
+            "commit_handler must preserve the managed table's namespace and table identity and version storage semantics",
         ));
     }
     Ok(())
@@ -119,16 +118,20 @@ pub struct TableState {
     pub(crate) base_object_stores: BaseObjectStores,
 }
 
+pub enum SnapshotTransaction {
+    Loaded(Arc<Transaction>),
+    Inline {
+        reader: Box<dyn lance_io::traits::Reader>,
+        position: usize,
+    },
+    Sidecar(Option<String>),
+}
+
 pub struct CatchUpSnapshot {
-    pub transaction: Arc<Transaction>,
+    pub transaction: SnapshotTransaction,
     /// Raw index metadata from this publication, if it has an index section.
     pub indices: Option<Arc<Vec<IndexMetadata>>>,
 }
-
-/// The cell coalesces concurrent first resolutions into one build.
-/// Keyed by `(base_id, base_path)` so cloned manifest views that rebind the same
-/// `base_id` to a different bucket or URI cannot share an object store.
-type BaseObjectStores = Arc<Mutex<HashMap<(u32, String), Arc<OnceCell<Arc<ObjectStore>>>>>>;
 
 impl TableState {
     /// Initialize runtime bindings and derived metadata for a loaded snapshot.
@@ -292,8 +295,12 @@ impl TableState {
             .snapshot_manifest
             .as_ref()
             .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest));
+        // A managed catch-up can replace the physical manifest with a
+        // different registered key. An ETag is only unique within its key.
         if is_same_manifest
             && !self.is_manifest_view
+            && (self.catch_up_snapshot.is_none()
+                || self.commit_handler.version_tag_resolver().is_none())
             && let Some(e_tag) = self.manifest_location.e_tag.as_deref()
         {
             return (Cow::Borrowed(cache), Some(e_tag));
@@ -404,6 +411,7 @@ impl<'a> TableView<'a> {
         version_number: Option<u64>,
         branch: Option<&str>,
         pinned_branch: Option<BranchIdentifier>,
+        on_manifest_open: fn(),
     ) -> Result<Option<Table>> {
         let standardized_branch = branch.and_then(refs::standardize_branch);
         // Reject malformed names at the boundary (mirroring the branch CRUD
@@ -484,16 +492,16 @@ impl<'a> TableView<'a> {
             )
             .await?
         } else {
-            (
-                Table::get_manifest(
-                    &self.state.object_store,
-                    &manifest_location,
-                    &new_location.uri,
-                    &self.state.session,
-                )
-                .await?,
+            let (manifest, _) = Table::get_manifest_with_tail(
+                &self.state.object_store,
+                &mut manifest_location.clone(),
+                &new_location.uri,
+                &self.state.session,
                 None,
+                on_manifest_open,
             )
+            .await?;
+            (manifest, None)
         };
 
         if tagged
@@ -559,17 +567,35 @@ impl<'a> TableView<'a> {
         .await
     }
 
+    /// Check out a branch tip, notifying the caller before an uncached manifest read.
+    #[doc(hidden)]
+    pub async fn checkout_branch_with_manifest_observer(
+        &self,
+        branch: &str,
+        on_manifest_open: fn(),
+    ) -> Result<Table> {
+        Ok(self
+            .checkout_by_ref(None, Some(branch), None, on_manifest_open)
+            .await?
+            .unwrap_or_else(|| self.to_table()))
+    }
+
     /// Resolve the requested snapshot. A matching manifest needs no replacement.
     pub async fn checkout_version(&self, version: impl Into<refs::Ref>) -> Result<Option<Table>> {
         let reference: refs::Ref = version.into();
         match reference {
             refs::Ref::Version(branch, version_number) => {
-                self.checkout_by_ref(version_number, branch.as_deref(), None)
+                self.checkout_by_ref(version_number, branch.as_deref(), None, || {})
                     .await
             }
             refs::Ref::VersionNumber(version_number) => {
-                self.checkout_by_ref(Some(version_number), self.manifest.branch.as_deref(), None)
-                    .await
+                self.checkout_by_ref(
+                    Some(version_number),
+                    self.manifest.branch.as_deref(),
+                    None,
+                    || {},
+                )
+                .await
             }
             refs::Ref::Tag(tag_name) => {
                 let tag_contents = self.tags().get(tag_name.as_str()).await?;
@@ -596,6 +622,7 @@ impl<'a> TableView<'a> {
                 Some(target.version),
                 target.branch.as_deref(),
                 Some(identifier),
+                || {},
             )
             .await?;
         if target.branch.is_some() {
@@ -747,13 +774,12 @@ impl<'a> TableView<'a> {
         if need_io.is_empty() {
             return Ok(num_rows);
         }
-        let table = Arc::new(self.to_table());
-        let fragments: Vec<FileFragment> = need_io
-            .into_iter()
-            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
-            .collect();
-        stream::iter(fragments)
-            .map(|fragment| async move { fragment.live_rows().await })
+        let read_ctx = self.read_context();
+        stream::iter(need_io.into_iter().cloned())
+            .map(move |fragment| {
+                let read_ctx = read_ctx.clone();
+                async move { read_ctx.live_rows(&fragment).await }
+            })
             .buffer_unordered(16)
             .try_fold(num_rows, |total, rows| {
                 futures::future::ready(Ok(total + rows))
@@ -778,13 +804,12 @@ impl<'a> TableView<'a> {
         if need_io.is_empty() {
             return Ok(deleted_rows);
         }
-        let table = Arc::new(self.to_table());
-        let fragments: Vec<FileFragment> = need_io
-            .into_iter()
-            .map(|fragment| FileFragment::new(table.clone(), fragment.clone()))
-            .collect();
-        stream::iter(fragments)
-            .map(|fragment| async move { fragment.count_deletions().await })
+        let read_ctx = self.read_context();
+        stream::iter(need_io.into_iter().cloned())
+            .map(move |fragment| {
+                let read_ctx = read_ctx.clone();
+                async move { read_ctx.count_deletions(&fragment).await }
+            })
             .buffer_unordered(self.state.object_store.io_parallelism())
             .try_fold(deleted_rows, |total, count| {
                 futures::future::ready(Ok(total + count))

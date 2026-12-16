@@ -46,6 +46,13 @@ pub fn managed_blob_schema(fields: Vec<Field>) -> Schema {
     )
 }
 
+pub fn unmanaged_blob_schema(fields: Vec<Field>) -> Schema {
+    Schema::new_with_metadata(
+        fields,
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string())]),
+    )
+}
+
 pub struct BlobTestFixture {
     pub _test_dir: TempStrDir,
     pub dataset: Arc<Dataset>,
@@ -225,7 +232,7 @@ pub async fn create_multi_base_blob_v2_fixture(
         blob_column = blob_column.with_metadata(metadata);
     }
 
-    let schema = Arc::new(Schema::new(vec![
+    let schema = Arc::new(unmanaged_blob_schema(vec![
         Field::new("id", DataType::UInt32, false),
         blob_column,
     ]));

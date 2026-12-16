@@ -21,7 +21,7 @@ use crate::dataset::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use crate::dataset::write::{
-    CommitBuilder, write_fragments_internal, write_fragments_internal_impl,
+    CommitArtifacts, CommitBuilder, write_fragments_internal, write_fragments_internal_impl,
 };
 use crate::index::DatasetIndexExt;
 use crate::index::visibility::IndexVisibility;
@@ -29,7 +29,7 @@ use crate::{
     Dataset,
     datafusion::dataframe::{LanceTableProvider, SessionContextExt},
     dataset::{
-        transaction::{Operation, Transaction},
+        transaction::{Operation, Transaction, TransactionBuilder},
         versions,
         write::merge_insert::logical_plan::{MergeInsertPlanner, WriteSink},
     },
@@ -170,6 +170,7 @@ impl MergeInsertJob {
             dataset: self.dataset.clone(),
             params: self.params.clone(),
             write_params: self.write_params.clone(),
+            transaction_properties: self.transaction_properties.clone(),
             spill_session_context: self.spill_session_context.clone(),
             spill_execution_options: self.spill_execution_options.clone(),
             uses_caller_runtime: self.uses_caller_runtime,
@@ -1470,8 +1471,19 @@ impl MergeInsertJob {
 
         // Assert that the execution produces no output (this is a write operation)
         if let Some(batch) = stream.next().await {
-            let batch = batch?;
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(error) => {
+                    if let Some(payloads) = created_blob_payloads(plan.as_ref()) {
+                        payloads.delete_all().await;
+                    }
+                    return Err(error.into());
+                }
+            };
             if batch.num_rows() > 0 {
+                if let Some(payloads) = created_blob_payloads(plan.as_ref()) {
+                    payloads.delete_all().await;
+                }
                 return Err(Error::invalid_input(format!(
                     "Expected no output from write operation, got {} rows",
                     batch.num_rows()
@@ -1853,9 +1865,11 @@ impl MergeInsertJob {
         let can_use_fast_path = self.can_use_create_plan(provider.schema().as_ref()).await?;
 
         if can_use_fast_path {
-            let (transaction, stats, affected_rows, inserted_rows_filter) = self
+            let transaction_properties = self.transaction_properties.clone();
+            let (mut transaction, stats, affected_rows, inserted_rows_filter) = self
                 .execute_uncommitted_v2(provider, source_mode, prepared_source)
                 .await?;
+            transaction.transaction_properties = transaction_properties;
             return Ok(UncommittedMergeInsert {
                 transaction,
                 affected_rows,
@@ -2199,7 +2213,9 @@ impl MergeInsertJob {
             .into_inner()
             .unwrap();
 
-        let transaction = Transaction::new(self.dataset.manifest.version, operation, None);
+        let transaction = TransactionBuilder::new(self.dataset.manifest.version, operation)
+            .transaction_properties(self.transaction_properties.clone())
+            .build();
 
         Ok(UncommittedMergeInsert {
             transaction,
@@ -2896,12 +2912,28 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
         data.stats.num_attempts = self.attempt_count.load(Ordering::SeqCst);
 
         // The dataset argument is the refreshed per-attempt dataset (the same
-        // manifest execute_impl resolved against); keep a handle so conflict
+        // manifest execute_impl resolved against); keep a handle so target-base
         // cleanup resolves bases added between attempts.
-        let cleanup_dataset = dataset.clone();
+        let new_fragments = match &data.transaction.operation {
+            Operation::Update { new_fragments, .. } => new_fragments.clone(),
+            _ => Vec::new(),
+        };
+        let target_bases_info = if new_fragments.is_empty() {
+            None
+        } else {
+            resolve_target_bases(&dataset, &self.job.params)
+                .await
+                .ok()
+                .flatten()
+        };
         let mut commit_builder = CommitBuilder::new(dataset)
             .with_skip_auto_cleanup(self.job.params.skip_auto_cleanup)
-            .with_inserted_row_count(data.stats.num_inserted_rows);
+            .with_inserted_row_count(data.stats.num_inserted_rows)
+            .with_artifacts(
+                CommitArtifacts::new()
+                    .with_data_fragments(new_fragments)
+                    .with_target_bases(target_bases_info),
+            );
         if let Some(commit_retries) = self.job.params.commit_retries {
             commit_builder = commit_builder.with_max_retries(commit_retries);
         }
@@ -2909,35 +2941,8 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
             commit_builder = commit_builder.with_affected_rows(affected_rows);
         }
 
-        let new_fragments = match &data.transaction.operation {
-            Operation::Update { new_fragments, .. } => new_fragments.clone(),
-            _ => Vec::new(),
-        };
-        match commit_builder.execute(data.transaction).await {
-            Ok(new_dataset) => Ok((Arc::new(new_dataset), data.stats)),
-            Err(e) => {
-                // A retryable conflict discards this attempt and re-executes it,
-                // so its data files are provably uncommitted; remove them
-                // (including files routed to target bases, which version cleanup
-                // never scans). Other commit errors may be ambiguous about
-                // whether the manifest was written, so leave the files alone.
-                if matches!(e, Error::RetryableCommitConflict { .. }) && !new_fragments.is_empty() {
-                    let target_bases_info =
-                        resolve_target_bases(&cleanup_dataset, &self.job.params)
-                            .await
-                            .ok()
-                            .flatten();
-                    cleanup_data_fragments(
-                        &cleanup_dataset.table_state.object_store,
-                        &cleanup_dataset.table_state.base,
-                        target_bases_info.as_deref(),
-                        &new_fragments,
-                    )
-                    .await;
-                }
-                Err(e)
-            }
-        }
+        let new_dataset = commit_builder.execute(data.transaction).await?;
+        Ok((Arc::new(new_dataset), data.stats))
     }
 
     fn update_dataset(&mut self, dataset: Arc<Dataset>) {

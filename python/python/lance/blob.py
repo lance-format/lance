@@ -357,10 +357,10 @@ class BlobIterator:
         self.binary_iter = binary_iter
 
     def __next__(self) -> Optional[IO[bytes]]:
-        value = next(self.binary_iter)
+        value = next(self.binary_iter).as_py()
         if value is None:
             return None
-        return io.BytesIO(value.as_py())
+        return io.BytesIO(value)
 
 
 class BlobColumn:

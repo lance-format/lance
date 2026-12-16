@@ -6,6 +6,87 @@
 use super::*;
 
 #[tokio::test]
+async fn duplicate_live_column_needs_room_for_temporary_bindings() -> Result<()> {
+    let fixture = MockDatasetFixture::try_new_in_memory()?;
+    let batch = managed_blob_batch();
+    fixture
+        .create_with_data(RecordBatchIterator::new(
+            [Ok(batch.clone())],
+            batch.schema(),
+        ))
+        .await?;
+    let dataset = fixture.load().await?;
+    let deletes = super::base_paths::count_deletes(&fixture);
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.base_paths.insert(
+        1,
+        BasePath {
+            id: 1,
+            name: None,
+            path: "x".repeat(8192),
+            is_dataset_root: false,
+        },
+    );
+    let mut state = CleanupInspection::default();
+    state.column_plan.budget = Some(12 * 1024);
+    let mut register = || {
+        state.column_plan.add(
+            &dataset.table_state.base,
+            &manifest,
+            dataset.manifest_location(),
+            true,
+            None,
+        )
+    };
+    register()?;
+    assert_contains!(
+        register().unwrap_err().to_string(),
+        "Blob column plan exceeds 12288 bytes"
+    );
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn vanished_blob_representative(#[values(true, false)] retained: bool) -> Result<()> {
+    let fixture = MockDatasetFixture::try_new_in_memory()?;
+    let batch = managed_blob_batch();
+    fixture
+        .create_with_data(RecordBatchIterator::new(
+            [Ok(batch.clone())],
+            batch.schema(),
+        ))
+        .await?;
+    let dataset = fixture.load().await?;
+    let task = CleanupTask::new(
+        &dataset.cleanup(Default::default()).fast_path(true),
+        CleanupAction::Execute,
+    )?;
+    let mut state = CleanupInspection::default();
+    let location = dataset.manifest_location();
+    state.column_plan.add(
+        &dataset.table_state.base,
+        &dataset.manifest,
+        location,
+        retained,
+        None,
+    )?;
+    dataset
+        .table_state
+        .object_store
+        .delete(&location.path)
+        .await?;
+    let result = task.scan_column_plan(&Mutex::new(state)).await;
+    if retained {
+        assert!(result.unwrap_err().is_not_found());
+    } else {
+        result?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn cleanup_ignores_old_manifest_removed_after_listing() {
     let fixture = MockDatasetFixture::try_new().unwrap();
     fixture.create_some_data().await.unwrap();

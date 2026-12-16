@@ -23,6 +23,9 @@ use lance_table::io::commit::{
     CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
     ManifestNamingScheme, ManifestWriter,
 };
+use lance_table::transaction::action::{
+    Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref, UserStep,
+};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1883,6 +1886,10 @@ impl GateNextCommitHandler {
 
 #[lance_derive::async_trait]
 impl CommitHandler for GateNextCommitHandler {
+    fn is_manifest_write_once(&self) -> bool {
+        self.inner.is_manifest_write_once()
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         self.inner.is_version_not_found_definitive()
     }
@@ -2719,6 +2726,159 @@ async fn test_append_conflicts_with_concurrent_schema_change(
     }
 }
 
+/// `batch` appended as an action set over `read`, staged but not committed.
+async fn stage_action_append(read: &Arc<Dataset>, batch: RecordBatch) -> Transaction {
+    let Operation::Append { fragments } = InsertBuilder::new(read.clone())
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![batch])
+        .await
+        .unwrap()
+        .operation
+    else {
+        unreachable!("an uncommitted append stages Operation::Append");
+    };
+    let mut actions = Vec::new();
+    for (token, fragment) in (0u32..).zip(fragments) {
+        actions.push(Action::AddFragment(AddFragment::new_unchecked(
+            AddFragmentParts {
+                id: Ref::Local(token),
+                physical_rows: fragment.physical_rows.unwrap() as u64,
+                row_id_meta: None,
+                last_updated_at_version_meta: None,
+                created_at_version_meta: None,
+                clustering_id: fragment
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
+                metadata: Arc::new(fragment.metadata),
+                data_change: true,
+            },
+        )));
+        for mut file in fragment.files {
+            let fields = file
+                .fields
+                .iter()
+                .copied()
+                .map(FieldRef::Committed)
+                .collect();
+            file.fields = Default::default();
+            actions.push(Action::AddDataFile(
+                AddDataFile::try_new_unchecked(Ref::Local(token), file, fields, None, true)
+                    .unwrap(),
+            ));
+        }
+    }
+    Transaction::new_from_version(
+        read.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "append", actions,
+        )])),
+    )
+}
+
+/// On a table whose field ids are reusable, a column added after a drop may
+/// take the dropped field's id. An action append that read before both is
+/// adapted to the drop: its values for the dropped field never show up in
+/// the column that took its id.
+#[tokio::test]
+async fn test_action_append_over_a_drop_then_an_add_reusing_the_id() {
+    let batch = record_batch!(("id", Int64, [1, 2])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    // A data file of its own, so the drop removes it and nothing references
+    // the id any more.
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("x".into(), "id * 10".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let read = Arc::new(dataset.clone());
+    let append_batch = record_batch!(("id", Int64, [3]), ("x", Int64, [7])).unwrap();
+    let append = stage_action_append(&read, append_batch).await;
+
+    let x_id = dataset.schema().field("x").unwrap().id;
+    dataset.drop_columns(&["x"]).await.unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("y".into(), "CAST(NULL AS BIGINT)".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dataset.schema().field("y").unwrap().id, x_id);
+
+    let committed = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(append)
+        .await
+        .unwrap();
+    let reopened = read
+        .checkout_version(committed.version().version)
+        .await
+        .unwrap();
+    let rows = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows["id"].as_ref(), &Int64Array::from(vec![1, 2, 3]));
+    assert_eq!(
+        rows["y"].as_ref(),
+        &Int64Array::from(vec![None, None, None])
+    );
+}
+
+/// An action set appending values for a field that a cast replaces since it
+/// read cannot be adapted as it is to a drop: the cast field would read its
+/// rows as null. A cast that also renames the field is still a replacement.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_action_append_conflicts_with_concurrent_cast(#[values(false, true)] rename: bool) {
+    let batch = record_batch!(("id", Int64, [1, 2]), ("x", Int64, [Some(5), None])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let read = Arc::new(dataset.clone());
+
+    let append_batch = record_batch!(("id", Int64, [3]), ("x", Int64, [7])).unwrap();
+    let append = stage_action_append(&read, append_batch).await;
+
+    let mut cast = ColumnAlteration::new("x".into()).cast_to(DataType::Int32);
+    if rename {
+        cast = cast.rename("y".into());
+    }
+    dataset.alter_columns(&[cast]).await.unwrap();
+
+    let error = CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(append)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+
+    let reopened = read
+        .checkout_version(dataset.version().version)
+        .await
+        .unwrap();
+    let name = if rename { "y" } else { "x" };
+    let rows = reopened.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows[name].as_ref(), &Int32Array::from(vec![Some(5), None]));
+}
+
 #[rstest::rstest]
 #[case::rename("rename")]
 #[case::nullable_add("add")]
@@ -3492,12 +3652,13 @@ mod composite {
     };
     use lance_linalg::distance::DistanceType;
     use lance_table::feature_flags::{
-        FLAG_COVERED_INDEX_METADATA, FLAG_MANAGED_BLOBS, MANAGED_BLOBS_META_KEY,
+        FLAG_COVERED_INDEX_METADATA, FLAG_MANAGED_BLOBS, FLAG_OBJECT_METADATA,
+        MANAGED_BLOBS_META_KEY,
     };
     use lance_table::format::key_existence::{FilterType, KeyExistenceFilter};
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
     use lance_table::format::{
-        BasePath, DataFile, DeletionFile, DeletionFileType, IndexMetadata, RowIdMeta,
+        BasePath, DataFile, DeletionFile, DeletionFileType, Fragment, IndexMetadata, RowIdMeta,
     };
     use lance_table::rowids::{RowIdSequence, write_row_ids};
     use lance_table::system_index::mem_wal::{
@@ -3733,6 +3894,8 @@ mod composite {
                             row_id_meta: None,
                             last_updated_at_version_meta: None,
                             created_at_version_meta: None,
+                            clustering_id: None,
+                            metadata: Default::default(),
                             data_change: true,
                         })),
                     ],
@@ -3755,6 +3918,8 @@ mod composite {
                         row_id_meta: None,
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                     })),
                     Action::AddDataFile(
@@ -4011,6 +4176,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -4247,6 +4414,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
@@ -4255,6 +4424,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
             ],
@@ -4307,6 +4478,8 @@ mod composite {
                     )),
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -4347,6 +4520,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 },
             ))]
@@ -4595,6 +4770,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -4618,6 +4795,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -4782,6 +4961,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -5134,6 +5315,8 @@ mod composite {
             base: None,
             created_at: None,
             dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: false,
             minor_version: 0,
         })
@@ -5154,11 +5337,34 @@ mod composite {
             .collect()
     }
 
+    #[rstest::rstest]
+    #[case::plain(false)]
+    #[case::metadata(true)]
     #[tokio::test]
-    async fn test_one_commit_appends_and_indexes_what_it_appended() {
-        let dataset = test_dataset(false).await;
+    async fn test_one_commit_appends_and_indexes_what_it_appended(#[case] has_metadata: bool) {
+        let dir = TempStrDir::default();
+        let data =
+            arrow_array::record_batch!(("a", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap();
+        let dataset = InsertBuilder::new(dir.as_str())
+            .with_params(&WriteParams {
+                max_rows_per_file: 5,
+                ..Default::default()
+            })
+            .execute(vec![data])
+            .await
+            .unwrap();
         let existing = dataset.fragments()[0].id;
         let file = existing_data_file(&dataset, 0);
+        let fragment_metadata = Arc::new(if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "fragment".into())])
+        } else {
+            HashMap::new()
+        });
+        let segment_metadata = Arc::new(if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "segment".into())])
+        } else {
+            HashMap::new()
+        });
 
         let dataset = commit(
             dataset,
@@ -5169,6 +5375,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: fragment_metadata.clone(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -5183,10 +5391,14 @@ mod composite {
                 ),
                 // The index covers the fragment this same commit minted, which
                 // has no id until the commit lands.
-                Action::AddIndexSegment(index_segment(
-                    "by_a",
-                    vec![Ref::Committed(existing), Ref::Local(0)],
-                )),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        metadata: segment_metadata.clone(),
+                        ..index_segment("by_a", vec![Ref::Committed(existing), Ref::Local(0)])
+                            .into_parts()
+                    })
+                    .unwrap(),
+                ),
             ],
         )
         .await;
@@ -5195,6 +5407,28 @@ mod composite {
         assert_eq!(
             index_coverage(&dataset, "by_a").await,
             vec![existing as u32, appended as u32]
+        );
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.fragments().len(), 3);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 15);
+        assert_eq!(
+            &reopened.fragments().last().unwrap().metadata,
+            fragment_metadata.as_ref()
+        );
+        let indices = load_all_indices(&reopened).await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(&indices[0].metadata, segment_metadata.as_ref());
+        assert_eq!(
+            index_coverage(&reopened, "by_a").await,
+            vec![existing as u32, appended as u32]
+        );
+        assert_eq!(
+            reopened.manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            has_metadata
+        );
+        assert_eq!(
+            reopened.manifest.reader_feature_flags & FLAG_OBJECT_METADATA,
+            0
         );
     }
 
@@ -5528,6 +5762,10 @@ mod composite {
                 base: metadata.base_id.map(|id| Ref::Committed(id as u64)),
                 created_at: metadata.created_at,
                 dataset_version: Some(metadata.dataset_version),
+                clustering_id: metadata
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
+                metadata: Arc::new(metadata.metadata),
                 data_change: false,
                 minor_version: 0,
             })
@@ -5681,6 +5919,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -5977,6 +6217,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6123,6 +6365,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -6190,6 +6434,56 @@ mod composite {
                 .unwrap();
             assert_eq!(landed.fragments().len(), committed.fragments().len() + 1);
         }
+    }
+
+    /// A key assertion is a precondition on its own commit, as legacy merge
+    /// insert's inserted-key filter is: a legacy append that landed first fails
+    /// it, since the append does not say which keys it inserted, and one that
+    /// lands after it is not held to it.
+    #[tokio::test]
+    async fn test_a_key_assertion_against_a_concurrent_legacy_append() {
+        fn asserting(dataset: &Dataset) -> Vec<Action> {
+            let mut actions = append_with_field_zero(dataset);
+            actions.push(Action::AssertUniqueKeys(
+                AssertUniqueKeys::try_new_unchecked(
+                    vec![FieldRef::Committed(0)],
+                    KeyExistenceFilter {
+                        field_ids: vec![0],
+                        filter: FilterType::ExactSet([11u64].into_iter().collect()),
+                    },
+                )
+                .unwrap(),
+            ));
+            actions
+        }
+        fn legacy_append(dataset: &Dataset) -> Transaction {
+            let mut fragment = Fragment::new(0);
+            fragment.physical_rows = Some(5);
+            fragment.files.push(existing_overlay_file(dataset, 0));
+            Transaction::new(
+                dataset.version().version,
+                Operation::Append {
+                    fragments: vec![fragment],
+                },
+                None,
+            )
+        }
+
+        let original = test_dataset(false).await;
+        let appended = CommitBuilder::new(Arc::new(original.clone()))
+            .execute(legacy_append(&original))
+            .await
+            .unwrap();
+        commit_expecting_conflict(&appended, original.version().version, asserting(&original))
+            .await;
+
+        let original = test_dataset(false).await;
+        let asserted = commit(original.clone(), asserting(&original)).await;
+        let landed = CommitBuilder::new(Arc::new(asserted))
+            .execute(legacy_append(&original))
+            .await
+            .unwrap();
+        assert_eq!(landed.fragments().len(), original.fragments().len() + 2);
     }
 
     fn overlay_action(dataset: &Dataset, fragment: u64) -> Action {
@@ -6271,6 +6565,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6398,6 +6694,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -6517,6 +6815,10 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: written
+                        .clustering_id
+                        .map(|id| Ref::Committed(u64::from(id))),
+                    metadata: Arc::new(written.metadata.clone()),
                     data_change: false,
                 },
             )));

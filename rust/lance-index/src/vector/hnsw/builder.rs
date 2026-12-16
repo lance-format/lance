@@ -1807,6 +1807,10 @@ impl IvfSubIndex for HNSW {
     type BuildParams = HnswBuildParams;
     type QueryParams = HnswQueryParams;
 
+    fn clone_for_query(&self) -> Result<Self> {
+        Ok(self.clone())
+    }
+
     fn query_params(query: &Query, _query_key: &ArrayRef, dist_q_c: f32) -> Self::QueryParams {
         Self::QueryParams::from_query(query, dist_q_c, DEFAULT_MIN_EF)
     }

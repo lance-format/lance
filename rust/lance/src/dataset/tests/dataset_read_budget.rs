@@ -41,7 +41,7 @@ use lance_encoding::constants::{
     COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
 };
 use lance_encoding::decoder::DecoderConfig;
-use lance_file::reader::{FileReader, FileReaderOptions};
+use lance_file::reader::{FileReader, FileReaderOptions, ReadEstimate};
 use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
@@ -50,6 +50,7 @@ use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
+use mock_instant::thread_local::MockClock;
 use rand::{Rng, RngCore, SeedableRng};
 use rstest::rstest;
 
@@ -183,24 +184,111 @@ async fn open_with(dir: &str, session: Session) -> Arc<Dataset> {
     Arc::new(dataset)
 }
 
-#[tokio::test]
-async fn decoded_width_requires_a_complete_file_and_survives_append() {
-    let dir = TempStrDir::default();
+fn compressed_strings() -> RecordBatch {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("value", DataType::Utf8, false).with_metadata(HashMap::from([(
             COMPRESSION_META_KEY.into(),
             "zstd".into(),
         )])),
     ]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
+    RecordBatch::try_new(
+        schema,
         vec![Arc::new(StringArray::from(vec![
             "small".to_owned(),
             "a".repeat(4096),
             "b".repeat(4096),
         ]))],
     )
+    .unwrap()
+}
+
+#[rstest]
+#[case::scan(false)]
+#[case::filtered_read(true)]
+#[tokio::test]
+async fn rebuilt_nodes_use_decoded_widths_in_a_cold_session(#[case] filtered: bool) {
+    // Reopened snapshots need a nonzero commit timestamp to establish identity.
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempStrDir::default();
+    let batch = compressed_strings();
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(params),
+    )
+    .await
     .unwrap();
+    let limit = Some(16 * 1024 * 1024);
+    let source = open(&dir, limit).await;
+    assert!(source.snapshot_identity().is_some());
+    source.scan().batch_size(1).try_into_batch().await.unwrap();
+    let widths = source
+        .get_fragment(0)
+        .unwrap()
+        .cached_decoded_column_widths(source.schema());
+    let value = source.schema().field("value").unwrap();
+    let mean = widths.get(value).unwrap();
+    let target = open(&dir, limit).await;
+    assert_eq!(
+        target
+            .get_fragment(0)
+            .unwrap()
+            .cached_decoded_column_widths(target.schema())
+            .get(value),
+        None
+    );
+    let batches = if filtered {
+        let build = |ds: &Arc<Dataset>| {
+            FilteredReadExec::try_new(ds.clone(), FilteredReadOptions::basic_full_read(ds), None)
+                .unwrap()
+        };
+        let read = build(&source).with_decoded_column_widths(widths);
+        let read = read
+            .with_projection(read.options().projection.clone())
+            .unwrap();
+        let rebuilt = build(&target);
+        assert!(rebuilt.decoded_column_widths().is_none());
+        let rebuilt = read.carry_read_estimates(rebuilt);
+        assert_eq!(
+            rebuilt.decoded_column_widths().unwrap().get(value),
+            Some(mean)
+        );
+        collect(&rebuilt).await
+    } else {
+        let build = |ds: &Arc<Dataset>| fragment_scan(ds, None, LanceScanConfig::default());
+        let scan = build(&source).with_decoded_column_widths(widths);
+        let rebuilt = build(&target);
+        assert!(rebuilt.decoded_column_widths().is_none());
+        let rebuilt = scan.carry_read_estimates(rebuilt);
+        assert_eq!(
+            rebuilt.decoded_column_widths().unwrap().get(value),
+            Some(mean)
+        );
+        collect(&rebuilt).await
+    };
+    let read = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(
+        read["value"].as_string::<i32>(),
+        batch["value"].as_string::<i32>()
+    );
+    let stats = target.session.read_budget().unwrap().stats();
+    assert!(
+        stats.peak_reserved_bytes >= (mean * batch.num_rows() as f64) as u64,
+        "{stats:?}"
+    );
+    assert_released(&target);
+}
+
+#[tokio::test]
+async fn decoded_width_requires_a_complete_file_and_survives_append() {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempStrDir::default();
+    let batch = compressed_strings();
+    let schema = batch.schema();
     let input = || RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone());
     let params = WriteParams {
         data_storage_version: Some(LanceFileVersion::V2_2),
@@ -221,6 +309,18 @@ async fn decoded_width_requires_a_complete_file_and_survives_append() {
             .await
             .unwrap()
     };
+    let cached = |id| {
+        let fragment = dataset.get_fragment(id).unwrap();
+        let store = &dataset.table_state.object_store;
+        store.io_stats_incremental();
+        let widths = fragment.cached_decoded_column_widths(dataset.schema());
+        let io = store.io_stats_incremental();
+        assert!(io.requests.is_empty(), "{io:?}");
+        assert_eq!((io.read_iops, io.read_bytes), (0, 0));
+        widths
+    };
+    let value = dataset.schema().field("value").unwrap();
+    assert_eq!(cached(0).get(value), None);
     let cold = estimate(&dataset, 0).await;
     assert!(cold.baseline.unknown_bytes > 0);
     assert!(cold.with_widths.is_none());
@@ -239,6 +339,7 @@ async fn decoded_width_requires_a_complete_file_and_survives_append() {
         .await
         .unwrap();
     assert_eq!(partial[0].num_rows(), 1);
+    assert_eq!(cached(0).get(value), None);
     assert_eq!(estimate(&dataset, 0).await, cold);
 
     // A complete fragment can be learned even when the scan covers only a
@@ -259,9 +360,25 @@ async fn decoded_width_requires_a_complete_file_and_survives_append() {
     let initial = warm.with_widths.unwrap();
     assert_eq!(initial.bytes, warm.baseline.bytes);
     assert!(initial.decoded_bytes >= 2 * 4096);
+    let learned = cached(0);
+    let mean = learned.get(value).unwrap();
+    assert!(mean >= 8192.0 / 3.0);
+    assert!(cached(1).is_empty());
+
     assert!(estimate(&dataset, 1).await.with_widths.is_none());
 
+    let scan =
+        |ds: &Dataset| fragment_scan(&Arc::new(ds.clone()), None, LanceScanConfig::default());
+    let previous = scan(&dataset).with_decoded_column_widths(learned);
     dataset.append(input(), None).await.unwrap();
+    let current = scan(&dataset);
+    assert_eq!(previous.schema(), current.schema());
+    assert!(
+        previous
+            .carry_read_estimates(current)
+            .decoded_column_widths()
+            .is_none()
+    );
     assert_eq!(estimate(&dataset, 0).await, warm);
     assert!(estimate(&dataset, 2).await.with_widths.is_none());
 
@@ -504,6 +621,12 @@ async fn decoded_width_follows_physical_children_across_a_rename() {
         .unwrap();
     let warm = estimate(&dataset).await;
     assert!(warm.with_widths.is_some());
+    let learned = dataset
+        .get_fragment(0)
+        .unwrap()
+        .cached_decoded_column_widths(&before_rename);
+    assert!(learned.get(&before_rename.fields[0]).is_some());
+    assert_eq!(learned.get(&dataset.schema().fields[0]), None);
 
     dataset
         .alter_columns(&[
@@ -524,6 +647,15 @@ async fn decoded_width_follows_physical_children_across_a_rename() {
         before_rename.fields[0].children[0].id
     );
     assert!(estimate(&dataset).await.with_widths.is_none());
+    assert_eq!(learned.get(&renamed.fields[0]), None);
+    assert_eq!(
+        dataset
+            .get_fragment(0)
+            .unwrap()
+            .cached_decoded_column_widths(&renamed)
+            .get(&renamed.fields[0]),
+        None
+    );
 
     let reopened = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
         .with_session(dataset.session.clone())
@@ -2490,6 +2622,79 @@ async fn test_read_budget_blob_v2_payloads(#[case] limit: u64) {
 }
 
 #[rstest]
+#[case::indexed(true)]
+#[case::flat(false)]
+#[tokio::test]
+async fn fullzip_row_index_is_charged_until_decoder_drop(#[case] indexed: bool) {
+    let field = Field::new("text", DataType::Utf8, indexed).with_metadata(HashMap::from([
+        (
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_FULLZIP.into(),
+        ),
+        (COMPRESSION_META_KEY.into(), "none".into()),
+    ]));
+    let schema = Arc::new(ArrowSchema::new(vec![field]));
+    let strings = StringArray::from(vec![
+        Some("a"),
+        (!indexed).then_some("b"),
+        Some("c"),
+        Some("d"),
+    ]);
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(strings)]).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], schema),
+        "memory://",
+        Some(WriteParams {
+            session: Some(Arc::new(Session::default().with_read_memory_limit(1))),
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let reader = dataset
+        .get_fragment(0)
+        .unwrap()
+        .open(dataset.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    let budget = dataset.session.read_budget().unwrap();
+    let scan = ScanBudget::new(budget.reader(QueryId::unique()), Default::default());
+    // Cover even a coalesced read of the whole file so only decoder scratch
+    // can grow the reservation. The first batch leaves half the page queued.
+    let estimate = ReadEstimate {
+        bytes: 1 << 20,
+        decoded_bytes: 256,
+        unknown_bytes: 0,
+    };
+    let unit = scan.admission().reserve(4, estimate).await;
+    let mut batches = reader
+        .with_io_stats(unit.clone())
+        .read_ranges(Arc::from([0..4]), 2)
+        .await
+        .unwrap()
+        .buffered(1);
+    let first = batches.try_next().await.unwrap().unwrap();
+    assert_eq!(
+        first["text"].as_string::<i32>(),
+        batch.slice(0, 2)["text"].as_string::<i32>()
+    );
+    let index_bytes = if indexed {
+        5 * (3 * size_of::<usize>() + size_of::<u64>()) as u64
+    } else {
+        0
+    };
+    assert_eq!(
+        budget.reserved_bytes(),
+        estimate.total_bytes() + index_bytes
+    );
+    drop(batches);
+    assert_eq!(budget.reserved_bytes(), estimate.total_bytes());
+    drop(unit);
+    assert_released_eventually(&dataset).await;
+}
+
+#[rstest]
 #[case::no_read_budget(None)]
 #[case::session_read_budget(Some(32 * 1024))]
 #[tokio::test]
@@ -3981,4 +4186,654 @@ async fn test_row_stream_probe_lifecycle_stale_cancel_and_error() {
     .await;
     assert!(err.is_err(), "expected injected storage error to propagate");
     assert_released_eventually(&failing_ds).await;
+}
+
+/// Derives a child `TaskContext` from `parent` by cloning its `SessionConfig`
+/// and overriding `batch_size`, mirroring operators such as Sophon's
+/// `ExecutionBatchSize`.
+fn derive_task_context_with_batch_size(parent: &Arc<TaskContext>, rows: usize) -> Arc<TaskContext> {
+    let config = parent.session_config().clone().with_batch_size(rows);
+    Arc::new(TaskContext::new(
+        parent.task_id(),
+        parent.session_id(),
+        config,
+        parent.scalar_functions().clone(),
+        parent.higher_order_functions().clone(),
+        parent.aggregate_functions().clone(),
+        parent.window_functions().clone(),
+        parent.runtime_env(),
+    ))
+}
+
+/// Derives a child `TaskContext` from a separate base `SessionConfig` template
+/// while forwarding any `QueryId` extension (or propagating `QueryId::of(parent)`
+/// when `parent` is unstamped), mirroring template-based routed context builders.
+fn derive_task_context_from_template(
+    parent: &Arc<TaskContext>,
+    propagate_unstamped: bool,
+) -> Arc<TaskContext> {
+    let mut config = datafusion::prelude::SessionConfig::new().with_batch_size(32);
+    if let Some(query_id) = parent.session_config().get_extension::<QueryId>() {
+        config.set_extension(query_id);
+    } else if propagate_unstamped {
+        config.set_extension(Arc::new(QueryId::of(parent)));
+    }
+    Arc::new(TaskContext::new(
+        parent.task_id(),
+        parent.session_id(),
+        config,
+        parent.scalar_functions().clone(),
+        parent.higher_order_functions().clone(),
+        parent.aggregate_functions().clone(),
+        parent.window_functions().clone(),
+        parent.runtime_env(),
+    ))
+}
+
+#[test]
+fn test_query_id_for_context_inheritance_and_fallback() {
+    use crate::io::exec::utils::query_id_for_context;
+    use datafusion::prelude::SessionConfig;
+
+    // 1. Stamped root: cloned SessionConfig, nested derivation, and template forwarding all inherit.
+    let explicit = QueryId::unique();
+    let root = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_extension(Arc::new(explicit.clone()))),
+    );
+    let derived = derive_task_context_with_batch_size(&root, 17);
+    let nested = derive_task_context_with_batch_size(&derived, 9);
+    let templated = derive_task_context_from_template(&nested, false);
+    assert_eq!(query_id_for_context(&root), explicit);
+    assert_eq!(query_id_for_context(&derived), explicit);
+    assert_eq!(query_id_for_context(&nested), explicit);
+    assert_eq!(query_id_for_context(&templated), explicit);
+
+    // 2. Legacy unset fallback: unstamped context resolves to QueryId::of(&ctx).
+    let unstamped_root = Arc::new(TaskContext::default());
+    assert_eq!(
+        query_id_for_context(&unstamped_root),
+        QueryId::of(&unstamped_root)
+    );
+    // Deriving without propagating QueryId preserves distinct fallback identity.
+    let unstamped_derived = derive_task_context_with_batch_size(&unstamped_root, 17);
+    assert_eq!(
+        query_id_for_context(&unstamped_derived),
+        QueryId::of(&unstamped_derived)
+    );
+    assert_ne!(
+        query_id_for_context(&unstamped_derived),
+        query_id_for_context(&unstamped_root)
+    );
+    // Deriving with unstamped-root propagation matches root and survives nested derivation.
+    let propagated = derive_task_context_from_template(&unstamped_root, true);
+    let propagated_nested = derive_task_context_with_batch_size(&propagated, 7);
+    assert_eq!(
+        query_id_for_context(&propagated),
+        QueryId::of(&unstamped_root)
+    );
+    assert_eq!(
+        query_id_for_context(&propagated_nested),
+        QueryId::of(&unstamped_root)
+    );
+
+    // 3. Independent roots (stamped, default, and cached SessionContext) never share identity.
+    let other_stamped = Arc::new(
+        TaskContext::default()
+            .with_session_config(SessionConfig::new().with_extension(Arc::new(QueryId::unique()))),
+    );
+    assert_ne!(
+        query_id_for_context(&root),
+        query_id_for_context(&other_stamped)
+    );
+    assert_ne!(
+        query_id_for_context(&unstamped_root),
+        query_id_for_context(&Arc::new(TaskContext::default()))
+    );
+    let exec_opts = lance_datafusion::exec::LanceExecutionOptions::default();
+    let cached_session = lance_datafusion::exec::get_session_context(&exec_opts);
+    let cached_a = lance_datafusion::exec::get_task_context(&cached_session, &exec_opts).unwrap();
+    let cached_b = lance_datafusion::exec::get_task_context(&cached_session, &exec_opts).unwrap();
+    assert_ne!(
+        query_id_for_context(&cached_a),
+        query_id_for_context(&cached_b)
+    );
+}
+
+/// Every budgeted DataFusion reader surface (`FilteredReadExec` scan,
+/// `FilteredReadExec` row stream, `LanceScanExec`, `TakeExec`, and index reads
+/// via `IndexMetrics::with_read_budget` / `OrderedIndexScanExec`) shares the
+/// root query's forced overdraft when executed under a derived `TaskContext`.
+#[rstest]
+#[case::stamped_cloned(true, false)]
+#[case::stamped_nested_and_templated(true, true)]
+#[case::unstamped_root_propagated(false, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_derived_task_context_shares_overdraft_across_all_budgeted_readers(
+    #[case] stamped_root: bool,
+    #[case] use_template_forward: bool,
+) {
+    use datafusion::prelude::SessionConfig;
+
+    let dir = TempStrDir::default();
+    let rows = write(&dir, LanceFileVersion::V2_2, Shape::Int, 2, None).await;
+    // Create a BTree scalar index on `id` so index-backed budgeted paths
+    // (`IndexMetrics::with_read_budget` and `OrderedIndexScanExec`) are covered.
+    let mut unbudgeted = (*open(&dir, None).await).clone();
+    unbudgeted
+        .create_index(
+            &["id"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let unbudgeted = Arc::new(unbudgeted);
+
+    // Limit = 1 forces every unit through the budget's single overdraft.
+    let dataset = open_with(&dir, Session::default().with_read_memory_limit(1)).await;
+    let budget = dataset.session.read_budget().unwrap().clone();
+
+    let (root_ctx, root_query_id) = if stamped_root {
+        let qid = QueryId::unique();
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_extension(Arc::new(qid.clone()))),
+        );
+        (ctx, qid)
+    } else {
+        let ctx = Arc::new(TaskContext::default());
+        let qid = QueryId::of(&ctx);
+        (ctx, qid)
+    };
+
+    let derived_ctx = if use_template_forward {
+        let mid = derive_task_context_from_template(&root_ctx, !stamped_root);
+        derive_task_context_with_batch_size(&mid, 64)
+    } else {
+        derive_task_context_with_batch_size(&root_ctx, 64)
+    };
+    assert!(!Arc::ptr_eq(&root_ctx, &derived_ctx));
+
+    // Hold the budget's sole overdraft under the root query identity so any
+    // reader resolving a different QueryId would deadlock waiting for overdraft.
+    let upstream_overdraft = budget
+        .reader(root_query_id.clone())
+        .admission()
+        .reserve(1024)
+        .await;
+
+    // 1. FilteredReadExec::execute (plain scan)
+    let expected_full = read(&unbudgeted, Read::Scan, 1024, rows).await;
+    let filtered_plan = FilteredReadExec::try_new(
+        dataset.clone(),
+        FilteredReadOptions::basic_full_read(&dataset).with_batch_size(256),
+        None,
+    )
+    .unwrap();
+    let filtered_batches: Vec<RecordBatch> = within(
+        30,
+        filtered_plan
+            .execute(0, derived_ctx.clone())
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_id(filtered_batches).unwrap(), expected_full);
+
+    // 2. FilteredReadExec::execute_row_stream
+    let keys = RecordBatch::try_from_iter([(
+        ROW_ID,
+        Arc::new(UInt64Array::from(vec![0u64, 1, 2, 3])) as ArrayRef,
+    )])
+    .unwrap();
+    let keys_schema = keys.schema();
+    let row_stream_input =
+        MemorySourceConfig::try_new_exec(&[vec![keys]], keys_schema, None).unwrap();
+    let row_stream_plan = FilteredReadExec::try_new(
+        dataset.clone(),
+        FilteredReadOptions::basic_full_read(&dataset).with_batch_size(4),
+        Some(row_stream_input),
+    )
+    .unwrap();
+    let row_stream_batches: Vec<RecordBatch> = within(
+        30,
+        row_stream_plan
+            .execute(0, derived_ctx.clone())
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .unwrap();
+    let row_stream_rows: usize = row_stream_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(row_stream_rows, 4);
+
+    // 3. LanceScanExec::execute
+    let scan_plan = fragment_scan(
+        &dataset,
+        Some(&["id", "value"]),
+        LanceScanConfig {
+            batch_size: 256,
+            ..Default::default()
+        },
+    );
+    let scan_batches: Vec<RecordBatch> = within(
+        30,
+        scan_plan
+            .execute(0, derived_ctx.clone())
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_id(scan_batches).unwrap(), expected_full);
+
+    // 4. TakeExec::execute (upstream scan + downstream take both under derived context)
+    let take_plan = take_exec(&dataset, &dataset, 256);
+    let take_batches: Vec<RecordBatch> = within(
+        30,
+        take_plan
+            .execute(0, derived_ctx.clone())
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .unwrap();
+    let take_projected: Vec<RecordBatch> = take_batches
+        .into_iter()
+        .map(|batch| {
+            let schema = batch.schema();
+            batch
+                .project(&[
+                    schema.index_of("id").unwrap(),
+                    schema.index_of("value").unwrap(),
+                ])
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(by_id(take_projected).unwrap(), expected_full);
+
+    // 5. IndexMetrics::with_read_budget + OrderedIndexScanExec (BTree ordered scan)
+    let mut ordered_scanner = dataset.scan();
+    ordered_scanner
+        .project(&["id"])
+        .unwrap()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "id".to_string(),
+        )]))
+        .unwrap()
+        .limit(Some(64), None)
+        .unwrap();
+    let ordered_plan = ordered_scanner.create_plan().await.unwrap();
+    let ordered_batches: Vec<RecordBatch> = within(
+        30,
+        datafusion::physical_plan::collect(ordered_plan, derived_ctx.clone()),
+    )
+    .await
+    .unwrap();
+    let ordered_rows: usize = ordered_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(ordered_rows, 64);
+
+    // Filtered BTree scalar-index query (IndexMetrics::with_read_budget)
+    let mut filter_scanner = dataset.scan();
+    filter_scanner
+        .project(&["id"])
+        .unwrap()
+        .filter("id >= 10 AND id < 20")
+        .unwrap();
+    let filter_plan = filter_scanner.create_plan().await.unwrap();
+    let filter_batches: Vec<RecordBatch> = within(
+        30,
+        datafusion::physical_plan::collect(filter_plan, derived_ctx.clone()),
+    )
+    .await
+    .unwrap();
+    let filter_rows: usize = filter_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(filter_rows, 10);
+
+    drop(upstream_overdraft);
+    assert_released(&dataset);
+}
+
+/// `ReadMemoryBudget::wait_for_overdraft` wakes on the root query identity when
+/// a reader running under a derived `TaskContext` acquires the overdraft, and
+/// observes release once that stream is dropped.
+#[rstest]
+#[case::stamped_root(true)]
+#[case::unstamped_root_propagated(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_derived_task_context_overdraft_observed_by_wait_for_overdraft(
+    #[case] stamped_root: bool,
+) {
+    use datafusion::prelude::SessionConfig;
+
+    let dir = TempStrDir::default();
+    write(&dir, LanceFileVersion::V2_2, Shape::VarBinary, 2, None).await;
+    let dataset = open(&dir, Some(1)).await;
+    let budget = dataset.session.read_budget().unwrap().clone();
+
+    let (root_ctx, observed_query_id) = if stamped_root {
+        let qid = QueryId::unique();
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_extension(Arc::new(qid.clone()))),
+        );
+        (ctx, qid)
+    } else {
+        let ctx = Arc::new(TaskContext::default());
+        let qid = QueryId::of(&ctx);
+        (ctx, qid)
+    };
+    let derived_ctx = if stamped_root {
+        derive_task_context_with_batch_size(&root_ctx, 16)
+    } else {
+        derive_task_context_from_template(&root_ctx, true)
+    };
+
+    let wait_budget = budget.clone();
+    let wait_qid = observed_query_id.clone();
+    let overdraft_task =
+        tokio::spawn(async move { wait_budget.wait_for_overdraft(&wait_qid).await });
+
+    let plan = FilteredReadExec::try_new(
+        dataset.clone(),
+        FilteredReadOptions::basic_full_read(&dataset).with_batch_size(16),
+        None,
+    )
+    .unwrap();
+    let mut stream = plan.execute(0, derived_ctx).unwrap();
+    let first_batch = within(30, stream.try_next()).await.unwrap();
+    assert!(first_batch.is_some());
+
+    let hold = within(30, overdraft_task).await.unwrap();
+    drop(stream);
+    within(30, hold.released()).await;
+    assert!(!hold.is_held());
+    assert_released_eventually(&dataset).await;
+}
+
+/// Independent and concurrent root contexts (stamped with distinct `QueryId`s,
+/// unstamped `TaskContext::default()`, or created via `get_task_context` on a
+/// cached `SessionContext`) never share an overdraft.
+#[rstest]
+#[case::distinct_stamped_roots(true)]
+#[case::cached_session_unstamped_roots(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_independent_roots_do_not_share_query_id_overdraft(#[case] stamped: bool) {
+    use datafusion::prelude::SessionConfig;
+
+    let dir = TempStrDir::default();
+    write(&dir, LanceFileVersion::V2_2, Shape::Int, 2, None).await;
+    let dataset = open(&dir, Some(1)).await;
+    let budget = dataset.session.read_budget().unwrap().clone();
+
+    let (root_a, root_b, qid_a) = if stamped {
+        let qid_a = QueryId::unique();
+        let qid_b = QueryId::unique();
+        let a = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_extension(Arc::new(qid_a.clone()))),
+        );
+        let b = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_extension(Arc::new(qid_b))),
+        );
+        (a, b, qid_a)
+    } else {
+        let opts = lance_datafusion::exec::LanceExecutionOptions::default();
+        let session = lance_datafusion::exec::get_session_context(&opts);
+        let a = lance_datafusion::exec::get_task_context(&session, &opts).unwrap();
+        let b = lance_datafusion::exec::get_task_context(&session, &opts).unwrap();
+        let qid_a = QueryId::of(&a);
+        (a, b, qid_a)
+    };
+    let derived_b = if stamped {
+        derive_task_context_with_batch_size(&root_b, 32)
+    } else {
+        root_b.clone()
+    };
+
+    // Query A holds the sole overdraft.
+    let held_by_a = budget.reader(qid_a).admission().reserve(1024).await;
+    let plan_b = FilteredReadExec::try_new(
+        dataset.clone(),
+        FilteredReadOptions::basic_full_read(&dataset).with_batch_size(64),
+        None,
+    )
+    .unwrap();
+    let task_b = tokio::spawn(async move {
+        plan_b
+            .execute(0, derived_b)
+            .unwrap()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap()
+    });
+
+    wait_for_waiters(&budget, 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !task_b.is_finished(),
+        "independent root B bypassed root A's overdraft"
+    );
+
+    drop(held_by_a);
+    drop(root_a);
+    let batches = within(30, task_b).await.unwrap();
+    assert!(!batches.is_empty());
+    assert_released(&dataset);
+}
+
+/// Waits under a bounded timeout for both budget counters (`reserved_bytes`,
+/// `waiting_readers`) and both `Weak<TaskContext>` strong counts to drop to 0,
+/// accounting for asynchronous Tokio task abort cleanup after cancellation or
+/// storage failure.
+async fn assert_contexts_and_budget_released_eventually(
+    dataset: &Dataset,
+    root_weak: &std::sync::Weak<TaskContext>,
+    derived_weak: &std::sync::Weak<TaskContext>,
+    phase: &str,
+) {
+    let budget = dataset.session.read_budget().unwrap();
+    for _ in 0..1000 {
+        if budget.reserved_bytes() == 0
+            && budget.waiting_readers() == 0
+            && derived_weak.strong_count() == 0
+            && root_weak.strong_count() == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        budget.reserved_bytes(),
+        0,
+        "read budget retained reserved bytes on {phase}"
+    );
+    assert_eq!(
+        budget.waiting_readers(),
+        0,
+        "read budget left waiting readers on {phase}"
+    );
+    assert_eq!(
+        derived_weak.strong_count(),
+        0,
+        "derived TaskContext leaked on {phase}"
+    );
+    assert_eq!(
+        root_weak.strong_count(),
+        0,
+        "root TaskContext leaked on {phase}"
+    );
+}
+
+/// Inherited `QueryId` introduces no `Arc` reference cycle / `TaskContext` leak
+/// (on normal completion or early cancellation) and causes zero extra storage
+/// requests.
+#[rstest]
+#[case::stamped_root(true)]
+#[case::unstamped_root_propagated(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_inherited_query_id_no_leak_and_no_extra_io(#[case] stamped_root: bool) {
+    use datafusion::prelude::SessionConfig;
+
+    let dir = TempStrDir::default();
+    write(&dir, LanceFileVersion::V2_2, Shape::Int, 2, None).await;
+    let baseline_ds = open(&dir, Some(16 * 1024 * 1024)).await;
+    let dataset = open(&dir, Some(16 * 1024 * 1024)).await;
+
+    let build_plan = |ds: &Arc<Dataset>| {
+        FilteredReadExec::try_new(
+            ds.clone(),
+            FilteredReadOptions::basic_full_read(ds).with_batch_size(1024),
+            None,
+        )
+        .unwrap()
+    };
+
+    // Baseline cold storage request count without QueryId extension.
+    let (baseline_batches, baseline_io) = with_io_stats(&baseline_ds, async {
+        build_plan(&baseline_ds)
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+            .unwrap()
+    })
+    .await;
+
+    // 1. Normal completion under derived context: identical cold IO and zero context retention.
+    let (root_weak, derived_weak, derived_batches, derived_io) = {
+        let root = if stamped_root {
+            Arc::new(TaskContext::default().with_session_config(
+                SessionConfig::new().with_extension(Arc::new(QueryId::unique())),
+            ))
+        } else {
+            Arc::new(TaskContext::default())
+        };
+        let derived = if stamped_root {
+            derive_task_context_with_batch_size(&root, 512)
+        } else {
+            derive_task_context_from_template(&root, true)
+        };
+        let root_weak = Arc::downgrade(&root);
+        let derived_weak = Arc::downgrade(&derived);
+        let (batches, io) = with_io_stats(&dataset, async {
+            build_plan(&dataset)
+                .execute(0, derived.clone())
+                .unwrap()
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .unwrap()
+        })
+        .await;
+        (root_weak, derived_weak, batches, io)
+    };
+    assert_eq!(
+        by_id(derived_batches).unwrap(),
+        by_id(baseline_batches).unwrap()
+    );
+    assert_eq!(derived_io.read_iops, baseline_io.read_iops);
+    assert_eq!(derived_io.read_bytes, baseline_io.read_bytes);
+    assert_contexts_and_budget_released_eventually(
+        &dataset,
+        &root_weak,
+        &derived_weak,
+        "normal completion",
+    )
+    .await;
+
+    // 2. Early cancellation mid-stream also releases contexts and budget cleanly.
+    let (cancel_root_weak, cancel_derived_weak) = {
+        let root = if stamped_root {
+            Arc::new(TaskContext::default().with_session_config(
+                SessionConfig::new().with_extension(Arc::new(QueryId::unique())),
+            ))
+        } else {
+            Arc::new(TaskContext::default())
+        };
+        let derived = if stamped_root {
+            derive_task_context_with_batch_size(&root, 32)
+        } else {
+            derive_task_context_from_template(&root, true)
+        };
+        let root_weak = Arc::downgrade(&root);
+        let derived_weak = Arc::downgrade(&derived);
+        let mut stream = build_plan(&dataset).execute(0, derived.clone()).unwrap();
+        let _ = within(30, stream.try_next()).await.unwrap();
+        drop(stream);
+        (root_weak, derived_weak)
+    };
+    assert_contexts_and_budget_released_eventually(
+        &dataset,
+        &cancel_root_weak,
+        &cancel_derived_weak,
+        "cancellation",
+    )
+    .await;
+
+    // 3. Injected storage I/O error also releases derived/root contexts and budget cleanly.
+    let failing = Arc::new(FailingProxyStore::new());
+    let failing_ds = Arc::new(
+        DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+            .with_session(Arc::new(
+                Session::default().with_read_memory_limit(16 * 1024 * 1024),
+            ))
+            .with_store_params(ObjectStoreParams {
+                object_store_wrapper: Some(failing.clone()),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    let _ = failing_ds.get_fragments()[0]
+        .open(failing_ds.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    for method in ["get_opts", "get_ranges"] {
+        failing.fail_after_n(method, "/data/", 0, "injected read failure");
+    }
+    let (err_root_weak, err_derived_weak) = {
+        let root = if stamped_root {
+            Arc::new(TaskContext::default().with_session_config(
+                SessionConfig::new().with_extension(Arc::new(QueryId::unique())),
+            ))
+        } else {
+            Arc::new(TaskContext::default())
+        };
+        let derived = if stamped_root {
+            derive_task_context_with_batch_size(&root, 32)
+        } else {
+            derive_task_context_from_template(&root, true)
+        };
+        let root_weak = Arc::downgrade(&root);
+        let derived_weak = Arc::downgrade(&derived);
+        let failing_plan = FilteredReadExec::try_new(
+            failing_ds.clone(),
+            FilteredReadOptions::basic_full_read(&failing_ds).with_batch_size(32),
+            None,
+        )
+        .unwrap();
+        let err = within(
+            30,
+            failing_plan
+                .execute(0, derived)
+                .unwrap()
+                .try_collect::<Vec<RecordBatch>>(),
+        )
+        .await;
+        assert!(err.is_err(), "expected injected storage error to propagate");
+        (root_weak, derived_weak)
+    };
+    assert_contexts_and_budget_released_eventually(
+        &failing_ds,
+        &err_root_weak,
+        &err_derived_weak,
+        "storage error",
+    )
+    .await;
 }

@@ -8,6 +8,7 @@ mod deletions;
 mod file_reader;
 mod open_cache;
 mod read_config;
+mod read_context;
 #[doc(hidden)]
 pub mod read_defaults;
 mod reader;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use futures::future::try_join_all;
-use futures::{future, join};
+use futures::join;
 use lance_core::datatypes::Schema;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
@@ -30,7 +31,6 @@ use lance_table::format::{DataFile, DeletionFile, Fragment, Manifest};
 use lance_table::io::deletion::deletion_file_path;
 
 use crate::Table;
-use crate::io::deletion::read_table_deletion_file;
 
 pub(crate) use columns::discard_staged_file;
 #[doc(hidden)]
@@ -40,6 +40,7 @@ pub use file_reader::GenericFileReader;
 pub use file_reader::V1FragmentReader;
 pub use open_cache::FragmentOpenCache;
 pub use read_config::{BaseSchedulers, FragReadConfig};
+pub use read_context::{FragmentReadContext, ScanOptions, scan_fragments};
 pub use reader::FragmentReader;
 pub use session::FragmentSession;
 #[doc(hidden)]
@@ -63,13 +64,24 @@ pub fn trusted_manifest_physical_rows(manifest: &Manifest, fragment: &Fragment) 
 #[derive(Debug, Clone)]
 pub struct FileFragment {
     table: Arc<Table>,
+    read_context: FragmentReadContext,
     metadata: Fragment,
 }
 
 impl FileFragment {
     /// Bind fragment metadata to a table snapshot for reading.
     pub fn new(table: Arc<Table>, metadata: Fragment) -> Self {
-        Self { table, metadata }
+        let read_context = table.read_context();
+        Self {
+            table,
+            read_context,
+            metadata,
+        }
+    }
+
+    /// Borrow the commit-free read context bound to this fragment.
+    pub fn read_context(&self) -> &FragmentReadContext {
+        &self.read_context
     }
 
     /// Borrow the snapshot that supplies the schema and resolves file locations.
@@ -116,35 +128,12 @@ impl FileFragment {
     /// Get the number of rows after applying the fragment's deletions.
     /// Returns a corruption error if deletions exceed the physical row count.
     pub async fn live_rows(&self) -> Result<usize> {
-        let (physical_rows, deleted_rows) =
-            future::try_join(self.physical_rows(), self.count_deletions()).await?;
-        physical_rows.checked_sub(deleted_rows).ok_or_else(|| {
-            Error::corrupt_file(
-                self.table.manifest_location().path.clone(),
-                format!(
-                    "Fragment {} has {deleted_rows} deleted rows but only {physical_rows} physical rows",
-                    self.id()
-                ),
-            )
-        })
+        self.read_context.live_rows(&self.metadata).await
     }
 
     /// Get the number of rows that have been deleted in this fragment.
     pub async fn count_deletions(&self) -> Result<usize> {
-        match &self.metadata().deletion_file {
-            Some(DeletionFile {
-                num_deleted_rows: Some(num_deleted),
-                ..
-            }) => Ok(*num_deleted),
-            _ => {
-                let deletion_vector = self.get_deletion_vector().await?;
-                if let Some(deletion_vector) = deletion_vector {
-                    Ok(deletion_vector.len())
-                } else {
-                    Ok(0)
-                }
-            }
-        }
+        self.read_context.count_deletions(&self.metadata).await
     }
 
     /// Get the number of physical rows in the fragment synchronously
@@ -220,33 +209,7 @@ impl FileFragment {
     /// # }
     /// ```
     pub async fn physical_rows(&self) -> Result<usize> {
-        if let Some(physical_rows) =
-            trusted_manifest_physical_rows(self.table.manifest(), &self.metadata)
-        {
-            return Ok(physical_rows);
-        }
-
-        // Without a trustworthy cached count, a data file must supply the length.
-        if self.metadata.files.is_empty() {
-            return Err(Error::not_found(format!(
-                "Fragment {} does not contain any data",
-                self.id()
-            )));
-        };
-
-        // Just open any file. All of them should have same size.
-        let some_file = &self.metadata.files[0];
-        let reader = self
-            .open_reader(some_file, None, &FragReadConfig::default(), None)
-            .await?
-            .ok_or_else(|| {
-                Error::internal(format!(
-                    "The data file {} did not have any fields contained in the dataset schema",
-                    some_file.path
-                ))
-            })?;
-
-        Ok(reader.len() as usize)
+        self.read_context.physical_rows(&self.metadata).await
     }
 
     /// Validate this [`FileFragment`] and its persisted [`Fragment`] metadata.
@@ -584,14 +547,7 @@ impl FileFragment {
 
     /// Get the deletion vector for this fragment, using the cache if available.
     pub async fn get_deletion_vector(&self) -> Result<Option<Arc<DeletionVector>>> {
-        let Some(deletion_file) = self.metadata.deletion_file.as_ref() else {
-            return Ok(None);
-        };
-
-        let deletion_vector =
-            read_table_deletion_file(&self.table, self.id() as u64, deletion_file).await?;
-
-        Ok(Some(deletion_vector))
+        self.read_context.get_deletion_vector(&self.metadata).await
     }
 
     /// Take rows based on internal local row offsets

@@ -48,42 +48,44 @@ impl StructuralProjection {
     }
 
     pub fn placeholder_values(&self, len: u64) -> Result<DataBlock> {
-        if matches!(&self.data_type, DataType::Struct(fields) if fields.is_empty()) {
-            return Ok(DataBlock::AllNull(crate::data::AllNullDataBlock {
-                num_values: len,
-            }));
-        }
-        fn valid_placeholder(data: ArrayData) -> Result<ArrayData> {
-            if data.data_type() == &DataType::Null {
-                return Ok(data);
-            }
-            let children = if let DataType::Dictionary(_, value) = data.data_type() {
-                vec![valid_placeholder(ArrayData::new_null(
-                    value,
-                    usize::from(!data.is_empty()),
-                ))?]
-            } else {
-                data.child_data()
-                    .iter()
-                    .cloned()
-                    .map(valid_placeholder)
-                    .collect::<Result<Vec<_>>>()?
-            };
-            Ok(data
-                .into_builder()
-                .nulls(None)
-                .child_data(children)
-                .build()?)
-        }
-        let len = usize::try_from(len).map_err(|_| {
-            Error::invalid_input("Structural leaf length exceeds addressable memory")
-        })?;
-        let array = make_array(valid_placeholder(ArrayData::new_null(
-            &self.data_type,
-            len,
-        ))?);
-        Ok(DataBlock::from_decoded_array(array))
+        placeholder_values(&self.data_type, len)
     }
+}
+
+/// Build valid, zero-valued slots hidden by an ancestor or a structural projection.
+pub(super) fn placeholder_values(data_type: &DataType, len: u64) -> Result<DataBlock> {
+    if matches!(data_type, DataType::Struct(fields) if fields.is_empty()) {
+        return Ok(DataBlock::AllNull(crate::data::AllNullDataBlock {
+            num_values: len,
+        }));
+    }
+    let len = usize::try_from(len)
+        .map_err(|_| Error::invalid_input("Structural leaf length exceeds addressable memory"))?;
+    let array = make_array(valid_placeholder(ArrayData::new_null(data_type, len))?);
+    Ok(DataBlock::from_decoded_array(array))
+}
+
+pub(super) fn valid_placeholder(data: ArrayData) -> Result<ArrayData> {
+    if data.data_type() == &DataType::Null {
+        return Ok(data);
+    }
+    let children = if let DataType::Dictionary(_, value) = data.data_type() {
+        vec![valid_placeholder(ArrayData::new_null(
+            value,
+            usize::from(!data.is_empty()),
+        ))?]
+    } else {
+        data.child_data()
+            .iter()
+            .cloned()
+            .map(valid_placeholder)
+            .collect::<Result<Vec<_>>>()?
+    };
+    Ok(data
+        .into_builder()
+        .nulls(None)
+        .child_data(children)
+        .build()?)
 }
 
 struct MetadataBytes(Bytes);
@@ -135,6 +137,10 @@ impl StructuralMetadataIo {
 }
 
 impl EncodingsIo for StructuralMetadataIo {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.inner.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,

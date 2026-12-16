@@ -157,8 +157,6 @@ def resolve_usernames_via_api(
 
 def get_collaborators_with_write() -> set[str]:
     """Get set of GitHub usernames with write permission."""
-    collaborators = set()
-
     # Get collaborators with push/admin/maintain permission
     result = subprocess.run(
         [
@@ -172,12 +170,10 @@ def get_collaborators_with_write() -> set[str]:
         capture_output=True,
         text=True,
     )
-    if result.returncode == 0:
-        for line in result.stdout.strip().split("\n"):
-            if line:
-                collaborators.add(line.lower())
+    if result.returncode != 0:
+        raise SystemExit(f"Could not fetch collaborators: {result.stderr.strip()}")
 
-    return collaborators
+    return {line.lower() for line in result.stdout.splitlines() if line}
 
 
 def main():

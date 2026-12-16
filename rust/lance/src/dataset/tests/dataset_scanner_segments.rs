@@ -393,7 +393,7 @@ async fn test_ann_btree_prefilter_caches_repeated_result() {
     let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree).with_params(
         &serde_json::to_value(BTreeParameters {
             zone_size: Some(ROWS_PER_PAGE),
-            range_id: None,
+            ..Default::default()
         })
         .unwrap(),
     );

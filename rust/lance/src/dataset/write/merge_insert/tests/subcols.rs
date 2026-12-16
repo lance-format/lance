@@ -2876,3 +2876,86 @@ async fn test_merge_insert_literal_column_names_move_rows() {
     .unwrap();
     assert_eq!(actual, expected);
 }
+
+#[tokio::test]
+async fn test_partial_merge_insert_keeps_default_version_for_untouched_rows() {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("val", Int32, [10, 20, 30, 40]),
+        ("extra", Int32, [100, 200, 300, 400])
+    )
+    .unwrap();
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    dataset.migrate_to_stable_row_ids().await.unwrap();
+    let migrated_version = dataset.version().version;
+
+    dataset
+        .update_config([("test.bump".to_string(), "1".to_string())])
+        .await
+        .unwrap();
+
+    let patch = record_batch!(("id", Int32, [1]), ("val", Int32, [999])).unwrap();
+    let (updated_ds, stats) =
+        MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![patch])
+            .await
+            .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+
+    let mut scan = updated_ds.scan();
+    scan.project(&["id", "val", ROW_LAST_UPDATED_AT_VERSION])
+        .unwrap();
+    let scanned = scan.try_into_batch().await.unwrap();
+    let ids = scanned["id"].as_primitive::<Int32Type>().values();
+    let vers = scanned[ROW_LAST_UPDATED_AT_VERSION]
+        .as_primitive::<UInt64Type>()
+        .values();
+    let mut observed: Vec<(i32, u64)> = ids.iter().copied().zip(vers.iter().copied()).collect();
+    observed.sort_unstable();
+    assert_eq!(
+        observed,
+        vec![(0, 1), (1, updated_ds.version().version), (2, 1), (3, 1)]
+    );
+
+    let delta = updated_ds
+        .delta()
+        .compared_against_version(migrated_version)
+        .build()
+        .unwrap();
+    let updated_batches: Vec<RecordBatch> = delta
+        .get_updated_rows()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut updated_ids: Vec<i32> = updated_batches
+        .iter()
+        .flat_map(|batch| {
+            batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    updated_ids.sort_unstable();
+    assert_eq!(updated_ids, vec![1]);
+}

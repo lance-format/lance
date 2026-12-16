@@ -91,6 +91,10 @@ impl LanceEncodingsIo {
 }
 
 impl EncodingsIo for LanceEncodingsIo {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.scheduler.scoped_io_stats()
+    }
+
     fn io_buffer_size(&self) -> Option<u64> {
         Some(self.scheduler.io_buffer_size())
     }

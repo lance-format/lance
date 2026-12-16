@@ -767,6 +767,38 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
         [37, 38, 39]
     );
     assert_eq!(page.page_token.as_deref(), Some("39"));
+
+    // Each continuation starts listing at the beginning of _versions.
+    // Bound the full catch-up to one head probe and one history scan.
+    use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
+    use lance_table::io::commit::external_manifest::ExternalManifestStore;
+    let mut ns = Arc::new(ns);
+    for (name, scheme, ordered) in [("v1", V1, true), ("v2", V2, true), ("unordered", V2, false)] {
+        Arc::make_mut(&mut Arc::get_mut(&mut ns).unwrap().object_store).list_is_lexically_ordered =
+            ordered;
+        let base = ns.base_path.clone().join(format!("{name}.lance"));
+        for version in 1..=205 {
+            ns.object_store
+                .put(&scheme.manifest_path(&base, version), b"m")
+                .await
+                .unwrap();
+        }
+        let history = LanceNamespaceExternalManifestStore::new(
+            ns.clone(),
+            vec![name.to_string()],
+            base.clone(),
+        );
+        let before = entries_listed.load(Ordering::SeqCst);
+        let versions = history
+            .list_versions(base.as_ref(), Some(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(versions.iter().map(|v| v.version).eq((1..=205).rev()));
+        let consumed = entries_listed.load(Ordering::SeqCst) - before;
+        let bound = if scheme == V2 && ordered { 207 } else { 410 };
+        assert!(consumed <= bound, "{name} consumed {consumed} entries");
+    }
 }
 
 #[derive(Debug)]

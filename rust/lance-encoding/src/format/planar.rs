@@ -224,14 +224,8 @@ impl pb23::ZippedValues {
             bits_rep: levels.map_or(0, |l| l.bits_repetition),
             bits_def: levels.map_or(0, |l| l.bits_definition),
             details: Some(details),
-            num_items: self
-                .num_items
-                .try_into()
-                .map_err(|_| Error::invalid_input("Zipped item count exceeds u32"))?,
-            num_visible_items: self
-                .num_visible_items
-                .try_into()
-                .map_err(|_| Error::invalid_input("Zipped leaf count exceeds u32"))?,
+            num_items: self.num_items,
+            num_visible_items: self.num_visible_items,
             value_compression: self.compression.clone(),
             layers,
         })
@@ -249,7 +243,6 @@ pub(crate) fn sparse_values_from_execution(
     {
         Some(Codec::Chunked(mut values)) => {
             values.levels = None;
-            values.num_items = 0;
             Ok(Codec::Chunked(values))
         }
         Some(Codec::Zipped(mut values)) => {
@@ -309,8 +302,8 @@ pub(crate) fn from_dense_execution(layout: metadata::PageLayout) -> Result<pb23:
                         pb23::zipped_values::Addressing::BitsPerOffset(v)
                     }
                 }),
-                num_items: u64::from(m.num_items),
-                num_visible_items: u64::from(m.num_visible_items),
+                num_items: m.num_items,
+                num_visible_items: m.num_visible_items,
             }),
         ),
         Layout::ConstantLayout(m) => {
@@ -344,7 +337,7 @@ mod tests {
     use crate::format::EncodingUtils;
 
     #[rstest::rstest]
-    #[case::zero_items(Some(EncodingUtils::flat(32, None)), 0, "at least one item")]
+    #[case::zero_items(Some(EncodingUtils::flat(32)), 0, "at least one item")]
     #[case::missing_compression(None, 1, "missing chunked dictionary compression")]
     fn incomplete_chunked_dictionary_is_rejected(
         #[case] compression: Option<pb23::CompressiveEncoding>,
@@ -352,7 +345,7 @@ mod tests {
         #[case] message: &str,
     ) {
         let chunked = pb23::ChunkedValues {
-            compression: Some(EncodingUtils::flat(8, None)),
+            compression: Some(EncodingUtils::flat(8)),
             dictionary: Some(pb23::ChunkedDictionary {
                 compression,
                 num_items,

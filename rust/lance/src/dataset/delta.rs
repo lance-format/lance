@@ -7,21 +7,22 @@ use crate::Result;
 use crate::dataset::fragment::FileFragment;
 use crate::dataset::rowids::load_row_id_sequence;
 use crate::dataset::scanner::{
-    BATCH_SIZE_FALLBACK, DatasetRecordBatchStream, get_default_batch_size,
+    BATCH_SIZE_FALLBACK, DatasetRecordBatchStream, Scanner, get_default_batch_size,
 };
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::Schema as ArrowSchema;
 use arrow_schema::SortOptions;
 use chrono::{DateTime, TimeDelta, Utc};
-use datafusion::common::NullEquality;
+use datafusion::common::{Column as LogicalColumn, NullEquality};
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::JoinType;
+use datafusion::logical_expr::{Expr, JoinType};
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::joins::SortMergeJoinExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion_functions::core::expr_ext::FieldAccessor;
 use datafusion_physical_expr::expressions::Column;
 use futures::Stream;
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -34,11 +35,12 @@ use lance_core::WILDCARD;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datafusion::exec::{LanceExecutionOptions, OneShotExec, execute_plan};
+use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_table::format::Fragment;
 use lance_table::rowids::RowIdSequence;
 use lance_table::rowids::segment::U64Segment;
 use lance_table::rowids::version::{RowDatasetVersionMeta, read_dataset_versions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tracing::warn;
 
@@ -335,6 +337,7 @@ pub struct DeltaScanOptions {
 
 impl DeltaScanOptions {
     /// Select user columns from the end snapshot in the requested order.
+    /// Exact top-level names take precedence over interpreted field paths.
     /// An empty selection returns only `_rowid`, `_row_created_at_version`,
     /// and `_row_last_updated_at_version`.
     ///
@@ -655,8 +658,26 @@ impl DatasetDelta {
     /// # }
     /// ```
     pub async fn get_updated_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(RowChange::Updated, &DeltaScanOptions::default())
+        self.get_updated_rows_with_options(&DeltaScanOptions::default())
             .await
+    }
+
+    /// Like [`Self::get_updated_rows`], with [`DeltaScanOptions`] applied only to this read.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset, previous_version: u64) -> Result<()> {
+    /// let delta = dataset.delta().compared_against_version(previous_version).build()?;
+    /// let options = lance::dataset::delta::DeltaScanOptions::default().with_columns(["id"]);
+    /// let rows = delta.get_updated_rows_with_options(&options).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_updated_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows(RowChange::Updated, options).await
     }
 
     /// Get upserted rows between the two versions.
@@ -701,8 +722,26 @@ impl DatasetDelta {
     /// # }
     /// ```
     pub async fn get_upserted_rows(&self) -> Result<DatasetRecordBatchStream> {
-        self.scan_rows(RowChange::Upserted, &DeltaScanOptions::default())
+        self.get_upserted_rows_with_options(&DeltaScanOptions::default())
             .await
+    }
+
+    /// Like [`Self::get_upserted_rows`], with [`DeltaScanOptions`] applied only to this read.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset, previous_version: u64) -> Result<()> {
+    /// let delta = dataset.delta().compared_against_version(previous_version).build()?;
+    /// let options = lance::dataset::delta::DeltaScanOptions::default().with_columns(["id"]);
+    /// let rows = delta.get_upserted_rows_with_options(&options).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_upserted_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        self.scan_rows(RowChange::Upserted, options).await
     }
 
     async fn scan_rows(
@@ -780,27 +819,65 @@ impl DatasetDelta {
             }
         });
 
-        let mut scanner = dataset.scan();
+        let dataset = Arc::new(dataset);
+        let mut scanner = Scanner::new(dataset.clone());
         if let Some(fragments) = fragments {
             scanner.with_fragments(fragments);
         }
-        let system_columns = [ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION];
-        let mut projection =
-            Vec::with_capacity(options.columns.as_ref().map_or(1, Vec::len) + system_columns.len());
         if let Some(columns) = &options.columns {
+            let system_columns = [ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION];
+            let schema = dataset.schema();
+            let mut names = HashSet::with_capacity(columns.len());
+            let mut field_ids = Vec::with_capacity(columns.len());
+            let mut output = Vec::with_capacity(columns.len() + system_columns.len());
             for column in columns {
-                if dataset.schema().field(column).is_none() {
+                let fields = schema
+                    .fields
+                    .iter()
+                    .find(|field| field.name == *column)
+                    .map(|field| vec![field])
+                    .or_else(|| schema.resolve(column));
+                let Some([root, children @ ..]) = fields.as_deref() else {
                     return Err(Error::invalid_input(format!(
                         "Column '{column}' not found in dataset version {end_version}"
                     )));
+                };
+                if !names.insert(column.as_str()) {
+                    return Err(Error::invalid_input(format!(
+                        "Duplicate column name: {column}"
+                    )));
                 }
-                projection.push(column.as_str());
+                field_ids.push(children.last().unwrap_or(root).id);
+                let expr = children.iter().fold(
+                    Expr::Column(LogicalColumn::from_name(&root.name)),
+                    |expr, field| expr.field(field.name.as_str()),
+                );
+                output.push(OutputColumn {
+                    expr,
+                    name: column.clone(),
+                });
             }
+            let projection = dataset
+                .empty_projection()
+                .union_schema(&schema.project_by_ids(&field_ids, true))
+                .with_row_id()
+                .with_row_created_at_version()
+                .with_row_last_updated_at_version();
+            output.extend(system_columns.map(|column| OutputColumn {
+                expr: Expr::Column(LogicalColumn::from_name(column)),
+                name: column.to_owned(),
+            }));
+            scanner
+                .set_projection_plan(ProjectionPlan::from_physical_projection(projection, output));
         } else {
-            projection.push(WILDCARD);
+            // Stable snapshots can contain field names that cannot be parsed as paths.
+            scanner.project_with_transform(&[
+                (WILDCARD, WILDCARD),
+                (ROW_ID, ROW_ID),
+                (ROW_CREATED_AT_VERSION, ROW_CREATED_AT_VERSION),
+                (ROW_LAST_UPDATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION),
+            ])?;
         }
-        projection.extend(system_columns);
-        scanner.project(&projection)?;
 
         // Fragment pruning is conservative; the row filter determines the exact result.
         scanner.filter(&filter)?;
@@ -1235,8 +1312,11 @@ mod tests {
     use tempfile::NamedTempFile;
     use tracing::Level;
 
-    use super::{DeltaScanOptions, RowChange, pruned_fragments, version_meta_may_match};
+    use super::{
+        DatasetDelta, DeltaScanOptions, RowChange, pruned_fragments, version_meta_may_match,
+    };
     use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::utils::test::copy_test_data_to_tmp;
 
     async fn create_test_dataset(
         rows: usize,
@@ -1324,6 +1404,52 @@ mod tests {
         let schema = stream.schema();
         let batches: Vec<_> = stream.try_collect().await.unwrap();
         arrow_select::concat::concat_batches(&schema, &batches).unwrap()
+    }
+
+    #[rstest]
+    #[case::inserted(RowChange::Inserted, vec![(2, 303)])]
+    #[case::updated(RowChange::Updated, vec![(0, 101)])]
+    #[case::upserted(RowChange::Upserted, vec![(0, 101), (2, 303)])]
+    #[tokio::test]
+    async fn test_delta_default_projection_preserves_unnamed_column(
+        #[case] change: RowChange,
+        #[case] expected: Vec<(u64, i32)>,
+    ) {
+        let dir = copy_test_data_to_tmp("v14.0.3/empty_column_name/data.lance").unwrap();
+        let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        let delta = dataset.delta().compared_against_version(1).build().unwrap();
+        let stream = match change {
+            RowChange::Inserted => delta.get_inserted_rows().await,
+            RowChange::Updated => delta.get_updated_rows().await,
+            RowChange::Upserted => delta.get_upserted_rows().await,
+        }
+        .unwrap();
+        let batch = collect_stream(stream).await;
+        let schema = batch.schema();
+        let names: Vec<_> = schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "id",
+                "",
+                ROW_ID,
+                ROW_CREATED_AT_VERSION,
+                ROW_LAST_UPDATED_AT_VERSION
+            ]
+        );
+        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().values();
+        let values = batch[""].as_primitive::<Int32Type>().values();
+        let mut actual: Vec<_> = row_ids
+            .iter()
+            .copied()
+            .zip(values.iter().copied())
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
     }
 
     #[rstest]
@@ -1451,12 +1577,16 @@ mod tests {
         #[case] expected_keys: Vec<i32>,
     ) {
         let dir = lance_core::utils::tempfile::TempStrDir::default();
-        let data = lance_datagen::gen_batch()
-            .col("key", array::step::<Int32Type>())
-            .col("value", array::fill_utf8("initial".into()))
-            .into_reader_rows(RowCount::from(4), BatchCount::from(3));
+        let data = |start_key, batches: u32, value: &str| {
+            lance_datagen::gen_batch()
+                .col("key", array::step_custom::<Int32Type>(start_key, 1))
+                .col("*", array::step_custom::<Int32Type>(100 + start_key, 1))
+                .col("`*`", array::step_custom::<Int32Type>(200 + start_key, 1))
+                .col("value", array::fill_utf8(value.into()))
+                .into_reader_rows(RowCount::from(4), BatchCount::from(batches))
+        };
         let mut dataset = Dataset::write(
-            data,
+            data(0, 3, "initial"),
             dir.as_str(),
             Some(WriteParams {
                 max_rows_per_file: 4,
@@ -1468,7 +1598,7 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.get_fragments().len(), 3);
 
-        dataset = write_dataset_temp(&dir, 12, 4, 1, "inserted", true, true).await;
+        dataset.append(data(12, 1, "inserted"), None).await.unwrap();
         let inserted_file = dataset.manifest.fragments.last().unwrap().files[0]
             .path
             .clone();
@@ -1483,13 +1613,9 @@ mod tests {
             ROW_CREATED_AT_VERSION,
             ROW_LAST_UPDATED_AT_VERSION,
         ];
-        let collect_changes = async |dataset: &Dataset| {
-            let delta = dataset
-                .delta()
-                .with_begin_version(1)
-                .with_end_version(dataset.version().version)
-                .build()
-                .unwrap();
+        let build_delta =
+            |dataset: &Dataset| dataset.delta().compared_against_version(1).build().unwrap();
+        let collect_changes = async |delta: &DatasetDelta| {
             let stream = match change {
                 RowChange::Inserted => delta.get_inserted_rows().await,
                 RowChange::Updated => delta.get_updated_rows().await,
@@ -1517,7 +1643,8 @@ mod tests {
         assert_eq!(full_scan_files.len(), dataset.get_fragments().len());
         // Tiny files can cache inline pages with their metadata, hiding file reads.
         dataset.session().file_metadata_cache().clear().await;
-        let actual = collect_changes(&dataset).await;
+        let delta = build_delta(&dataset);
+        let actual = collect_changes(&delta).await;
         assert_eq!(actual, expected);
         let mut keys = actual["key"].as_primitive::<Int32Type>().values().to_vec();
         keys.sort_unstable();
@@ -1532,24 +1659,20 @@ mod tests {
         assert_eq!(read_files, expected_files);
         assert!(read_files.len() < full_scan_files.len());
 
-        if matches!(change, RowChange::Inserted) {
-            dataset.session().file_metadata_cache().clear().await;
-            let delta = dataset.delta().compared_against_version(1).build().unwrap();
-            let options = DeltaScanOptions::default().with_columns(["key"]);
-            let projected = delta
-                .get_inserted_rows_with_options(&options)
-                .await
-                .unwrap();
-            assert_eq!(
-                collect_stream(projected).await,
-                expected.project(&[0, 2, 3, 4]).unwrap()
-            );
-            assert_eq!(take_read_data_files(&dataset), expected_files);
-            assert_eq!(
-                collect_stream(delta.get_inserted_rows().await.unwrap()).await,
-                expected
-            );
+        dataset.session().file_metadata_cache().clear().await;
+        let options = DeltaScanOptions::default().with_columns(["*"]);
+        let projected = match change {
+            RowChange::Inserted => delta.get_inserted_rows_with_options(&options).await,
+            RowChange::Updated => delta.get_updated_rows_with_options(&options).await,
+            RowChange::Upserted => delta.get_upserted_rows_with_options(&options).await,
         }
+        .unwrap();
+        assert_eq!(
+            collect_stream(projected).await,
+            expected.project(&[1, 4, 5, 6]).unwrap()
+        );
+        assert_eq!(take_read_data_files(&dataset), expected_files);
+        assert_eq!(collect_changes(&delta).await, expected);
 
         for column in [ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION] {
             let mut unknown_dataset = dataset.clone();
@@ -1563,7 +1686,7 @@ mod tests {
             }
             let expected = scan_project_filter(&unknown_dataset, columns, Some(filter)).await;
             assert_eq!(
-                collect_changes(&unknown_dataset).await,
+                collect_changes(&build_delta(&unknown_dataset)).await,
                 expected,
                 "Pruning changed results for {change:?} with missing {column} metadata"
             );
@@ -1589,7 +1712,7 @@ mod tests {
             .unwrap();
         assert!(sequence.runs.len() > 1);
         let expected = scan_project_filter(&dataset, columns, Some(filter)).await;
-        assert_eq!(collect_changes(&dataset).await, expected);
+        assert_eq!(collect_changes(&build_delta(&dataset)).await, expected);
     }
 
     #[rstest]

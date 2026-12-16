@@ -8,8 +8,10 @@ use std::{
 };
 
 use super::{
-    fixed_size_list::StructuralFixedSizeListDecoder, list::StructuralListDecoder,
-    map::StructuralMapDecoder, primitive::StructuralPrimitiveFieldDecoder,
+    fixed_size_list::StructuralFixedSizeListDecoder,
+    list::StructuralListDecoder,
+    map::StructuralMapDecoder,
+    primitive::{StructuralPrimitiveFieldDecoder, StructuralSelection},
 };
 use crate::{
     decoder::{
@@ -23,7 +25,7 @@ use crate::{
     repdef::{CompositeRepDefUnraveler, RepDefBuilder},
 };
 use arrow_array::{Array, ArrayRef, StructArray, cast::AsArray};
-use arrow_schema::{DataType, Fields};
+use arrow_schema::{DataType, Fields, SchemaRef};
 use futures::{
     FutureExt, StreamExt, TryStreamExt,
     future::BoxFuture,
@@ -235,24 +237,47 @@ impl StructuralStructScheduler {
     }
 }
 
+// Both scheduler trees share row coordinates across struct children.
+// Build page mappings only during scheduling, after metadata is available.
+async fn initialize_children<S: StructuralFieldScheduler + ?Sized>(
+    children: &mut [Box<S>],
+    ranges: Option<&[Range<u64>]>,
+    filter: &FilterExpression,
+    context: &SchedulerContext,
+) -> Result<()> {
+    let selection = ranges.map(StructuralSelection::try_new).transpose()?;
+    let mut pending = children
+        .iter_mut()
+        .map(|child| match &selection {
+            Some(selection) => child.initialize_selection(selection, filter, context),
+            None => child.initialize(None, filter, context),
+        })
+        .collect::<FuturesUnordered<_>>();
+    while pending.try_next().await?.is_some() {}
+    Ok(())
+}
+
+fn schedule_children<'a, S: StructuralFieldScheduler + ?Sized>(
+    children: &'a [Box<S>],
+    ranges: &[Range<u64>],
+    filter: &FilterExpression,
+) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+    let mut selection = StructuralSelection::try_new(ranges)?;
+    let num_rows = ranges.iter().map(|r| r.end - r.start).sum();
+    let jobs = children
+        .iter()
+        .map(|child| child.schedule_selection(&mut selection, filter))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Box::new(RepDefStructSchedulingJob::new(jobs, num_rows)))
+}
+
 impl StructuralFieldScheduler for StructuralStructScheduler {
     fn schedule_ranges<'a>(
         &'a self,
         ranges: &[Range<u64>],
         filter: &FilterExpression,
     ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
-        let num_rows = ranges.iter().map(|r| r.end - r.start).sum();
-
-        let child_schedulers = self
-            .children
-            .iter()
-            .map(|child| child.schedule_ranges(ranges, filter))
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(Box::new(RepDefStructSchedulingJob::new(
-            child_schedulers,
-            num_rows,
-        )))
+        schedule_children(&self.children, ranges, filter)
     }
 
     fn initialize<'a>(
@@ -261,21 +286,7 @@ impl StructuralFieldScheduler for StructuralStructScheduler {
         filter: &'a FilterExpression,
         context: &'a SchedulerContext,
     ) -> BoxFuture<'a, Result<()>> {
-        // Struct children share the parent's row coordinates 1:1 (see
-        // `schedule_ranges`), so every child gets the same ranges.
-        let children_initialization = self
-            .children
-            .iter_mut()
-            .map(|child| child.initialize(requested_ranges, filter, context))
-            .collect::<FuturesUnordered<_>>();
-        async move {
-            children_initialization
-                .map(|res| res.map(|_| ()))
-                .try_collect::<Vec<_>>()
-                .await?;
-            Ok(())
-        }
-        .boxed()
+        initialize_children(&mut self.children, requested_ranges, filter, context).boxed()
     }
 }
 
@@ -303,18 +314,7 @@ impl StructuralFieldScheduler for ReusableStructScheduler {
         ranges: &[Range<u64>],
         filter: &FilterExpression,
     ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
-        let num_rows = ranges.iter().map(|r| r.end - r.start).sum();
-
-        let child_schedulers = self
-            .children
-            .iter()
-            .map(|child| child.schedule_ranges(ranges, filter))
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(Box::new(RepDefStructSchedulingJob::new(
-            child_schedulers,
-            num_rows,
-        )))
+        schedule_children(&self.children, ranges, filter)
     }
 
     fn initialize<'a>(
@@ -323,19 +323,7 @@ impl StructuralFieldScheduler for ReusableStructScheduler {
         filter: &'a FilterExpression,
         context: &'a SchedulerContext,
     ) -> BoxFuture<'a, Result<()>> {
-        let children_initialization = self
-            .children
-            .iter_mut()
-            .map(|child| child.initialize(requested_ranges, filter, context))
-            .collect::<FuturesUnordered<_>>();
-        async move {
-            children_initialization
-                .map(|res| res.map(|_| ()))
-                .try_collect::<Vec<_>>()
-                .await?;
-            Ok(())
-        }
-        .boxed()
+        initialize_children(&mut self.children, requested_ranges, filter, context).boxed()
     }
 }
 
@@ -359,6 +347,11 @@ impl crate::decoder::ReusableFieldScheduler for ReusableStructScheduler {
         filter: &'a FilterExpression,
         context: &'a SchedulerContext,
     ) -> BoxFuture<'a, Result<crate::decoder::PinnedPages>> {
+        if let Some(ranges) = requested_ranges
+            && let Err(err) = StructuralSelection::validate(ranges)
+        {
+            return futures::future::ready(Err(err)).boxed();
+        }
         let mut pinned = crate::decoder::PinnedPages::new();
         let pending = FuturesUnordered::new();
         for child in &self.children {
@@ -385,6 +378,7 @@ pub struct StructuralStructDecoder {
     children: Vec<Box<dyn StructuralFieldDecoder>>,
     data_type: DataType,
     child_fields: Fields,
+    pub(crate) view_schema: Option<SchemaRef>,
     // The root decoder is slightly different because it cannot have nulls
     is_root: bool,
     // Includes inherited Struct nulls, which do not change the child schema.
@@ -400,16 +394,53 @@ impl StructuralStructDecoder {
         is_root: bool,
         nullable: bool,
     ) -> Result<Self> {
+        Self::new_with_output(fields, None, should_validate, is_root, nullable)
+    }
+
+    pub(crate) fn new_with_output(
+        fields: Fields,
+        view_schema: Option<SchemaRef>,
+        should_validate: bool,
+        is_root: bool,
+        nullable: bool,
+    ) -> Result<Self> {
         let nullable = !is_root && nullable;
+        let output = view_schema
+            .as_ref()
+            .map_or_else(|| fields.clone(), |schema| schema.fields.clone());
+        if fields.len() != output.len() {
+            return Err(Error::internal(format!(
+                "Expected {} output fields, got {}",
+                fields.len(),
+                output.len()
+            )));
+        }
         let children = fields
             .iter()
-            .map(|field| Self::field_to_decoder(field, should_validate, nullable))
+            .zip(output.iter())
+            .map(|(field, projected)| {
+                if is_root
+                    && matches!(
+                        projected.data_type(),
+                        DataType::BinaryView | DataType::Utf8View
+                    )
+                    && field.data_type() != projected.data_type()
+                {
+                    return Ok(Box::new(
+                        StructuralPrimitiveFieldDecoder::new(field, should_validate)
+                            .with_byte_views(),
+                    ) as Box<dyn StructuralFieldDecoder>);
+                }
+                Self::field_to_decoder(field, should_validate, nullable)
+            })
             .collect::<Result<Vec<_>>>()?;
-        let data_type = DataType::Struct(fields.clone());
         Ok(Self {
-            data_type,
+            // Width estimates and scheduling use the physical type, while
+            // the final StructArray must advertise the projected children.
+            data_type: DataType::Struct(fields),
             children,
-            child_fields: fields,
+            child_fields: output,
+            view_schema,
             is_root,
             nullable,
             column_contexts: None,
@@ -3020,6 +3051,89 @@ mod tests {
                 NestedEstimateCase::StructuralFixedSizeList {
                     has_continuations: true,
                 }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn masked_fsl_dictionary_does_not_consume_a_key_across_pages() {
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..128).map(|i| format!("value-{i}")),
+        ));
+        let keys = Int8Array::from_iter_values(0..=127);
+        let dictionary = DictionaryArray::new(keys, values);
+        let child = StructArray::from(vec![(
+            Arc::new(Field::new("x", dictionary.data_type().clone(), false)),
+            Arc::new(dictionary) as ArrayRef,
+        )]);
+        let item = Arc::new(Field::new("item", child.data_type().clone(), false));
+        let field = Field::new("vectors", DataType::FixedSizeList(item.clone(), 2), true)
+            .with_metadata(HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_SPARSE.to_string(),
+            )]));
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let mut decoder =
+            StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
+        for masked in [true, false] {
+            let vectors = FixedSizeListArray::new(
+                item.clone(),
+                2,
+                Arc::new(child.clone()),
+                masked.then(|| NullBuffer::from_iter((0..64).map(|i| i != 0))),
+            );
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(vectors)]).unwrap();
+            let encoded = encode_batch(
+                &batch,
+                Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+                test_encoding_strategy(TestEncoding::StructuralSparse).as_ref(),
+                &EncodingOptions::default(),
+            )
+            .await
+            .unwrap();
+            load_struct_pages(&mut decoder, &encoded, &[0..if masked { 1 } else { 64 }]).await;
+        }
+        let decoded = decoder.drain(65).unwrap().decode().unwrap().array;
+        decoded.to_data().validate_full().unwrap();
+        let vectors = decoded.as_struct().column(0).as_fixed_size_list();
+        assert!(vectors.is_null(0));
+        assert_eq!(vectors.null_count(), 1);
+        assert_eq!(vectors.values().null_count(), 0);
+        assert_eq!(vectors.values().as_struct().column(0).null_count(), 0);
+        assert_eq!(vectors.values().slice(2, 128).as_struct(), &child);
+    }
+
+    #[tokio::test]
+    async fn sparse_null_fsl_with_valid_struct_children() {
+        let child = StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Int32, false)),
+            Arc::new(Int32Array::from_iter_values(0..6)) as ArrayRef,
+        )]);
+        let vectors = FixedSizeListArray::new(
+            Arc::new(Field::new("item", child.data_type().clone(), false)),
+            2,
+            Arc::new(child),
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let lists = ListArray::new(
+            Arc::new(Field::new("item", vectors.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0_i32, 1, 3].into()),
+            Arc::new(vectors),
+            None,
+        );
+        let field =
+            Field::new("lists", lists.data_type().clone(), false).with_metadata(HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_SPARSE.to_string(),
+            )]));
+        check_nested_estimates(
+            field,
+            Arc::new(lists),
+            TestEncoding::StructuralSparse,
+            &[0..1],
+            NestedEstimateCase::StructuralFixedSizeList {
+                has_continuations: false,
             },
         )
         .await;

@@ -142,7 +142,7 @@ impl PackedStructFixedWidthMiniBlockDecompressor {
                 sum.checked_add(width)
                     .ok_or_else(|| Error::invalid_input("PackedStruct bit width sum overflows"))
             })?;
-        if bits == 0 || bits != flat.bits_per_value || flat.data.is_some() {
+        if bits == 0 || bits != flat.bits_per_value {
             return Err(Error::invalid_input(
                 "PackedStruct field widths must match its plain Flat values",
             ));
@@ -175,6 +175,10 @@ impl PackedStructFixedWidthMiniBlockDecompressor {
 }
 
 impl MiniBlockDecompressor for PackedStructFixedWidthMiniBlockDecompressor {
+    fn allocates_output(&self) -> bool {
+        true
+    }
+
     fn decoded_bytes_from_chunk(
         &self,
         _chunk_buffers: &[LanceBuffer],
@@ -191,42 +195,124 @@ impl MiniBlockDecompressor for PackedStructFixedWidthMiniBlockDecompressor {
     }
 
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
-        let encoded_data_block = self.array_encoding.decompress(data, num_values)?;
+        self.decompress_range(data, num_values, 0..num_values)
+    }
+
+    fn decompress_range(
+        &self,
+        data: Vec<LanceBuffer>,
+        num_values: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<DataBlock> {
+        if range.start > range.end || range.end > num_values {
+            return Err(Error::corrupt_file_named(
+                "packed-struct mini-block",
+                format!(
+                    "selection {:?} exceeds {} values in packed-struct mini-block chunk",
+                    range, num_values
+                ),
+            ));
+        }
+        let selected_values = range.end - range.start;
+        let selected_usize = usize::try_from(selected_values).map_err(|_| {
+            Error::corrupt_file_named(
+                "packed-struct mini-block",
+                format!("packed-struct selection count {selected_values} overflows usize"),
+            )
+        })?;
+
+        let encoded_data_block = self
+            .array_encoding
+            .decompress_range(data, num_values, range)?;
         let DataBlock::FixedWidth(encoded_data_block) = encoded_data_block else {
-            panic!("ValueDecompressor should output FixedWidth DataBlock")
+            return Err(Error::corrupt_file_named(
+                "packed-struct mini-block",
+                "packed-struct inner mini-block decompressor must output FixedWidth DataBlock",
+            ));
         };
 
-        let bytes_per_values = self
-            .bits_per_values
-            .iter()
-            .map(|bits_per_value| *bits_per_value as usize / 8)
-            .collect::<Vec<_>>();
+        if !encoded_data_block.bits_per_value.is_multiple_of(8) {
+            return Err(Error::corrupt_file_named(
+                "packed-struct mini-block",
+                format!(
+                    "packed-struct row width {} is not byte-aligned",
+                    encoded_data_block.bits_per_value
+                ),
+            ));
+        }
+        let encoded_bytes_per_row = usize::try_from(encoded_data_block.bits_per_value / 8)
+            .map_err(|_| {
+                Error::corrupt_file_named(
+                    "packed-struct mini-block",
+                    "packed-struct row width overflows usize",
+                )
+            })?;
 
-        assert!(encoded_data_block.bits_per_value % 8 == 0);
-        let encoded_bytes_per_row = (encoded_data_block.bits_per_value / 8) as usize;
-
-        // use a prefix_sum vector as a helper to reconstruct to `StructDataBlock`.
-        let mut prefix_sum = vec![0; self.bits_per_values.len()];
-        for i in 0..(self.bits_per_values.len() - 1) {
-            prefix_sum[i + 1] = prefix_sum[i] + bytes_per_values[i];
+        let mut total_child_bytes = 0usize;
+        for &bits_per_value in &self.bits_per_values {
+            if !bits_per_value.is_multiple_of(8) {
+                return Err(Error::corrupt_file_named(
+                    "packed-struct mini-block",
+                    format!("packed-struct child width {bits_per_value} is not byte-aligned"),
+                ));
+            }
+            let width = usize::try_from(bits_per_value / 8).map_err(|_| {
+                Error::corrupt_file_named(
+                    "packed-struct mini-block",
+                    "packed-struct child width overflows usize",
+                )
+            })?;
+            total_child_bytes = total_child_bytes.checked_add(width).ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "packed-struct mini-block",
+                    "packed-struct child widths overflow usize",
+                )
+            })?;
+        }
+        if total_child_bytes > encoded_bytes_per_row {
+            return Err(Error::corrupt_file_named(
+                "packed-struct mini-block",
+                format!(
+                    "packed-struct child widths ({total_child_bytes}B) exceed row width ({encoded_bytes_per_row}B)"
+                ),
+            ));
         }
 
         let bytes = encoded_data_block.data.as_ref();
-        let mut children_data_block = vec![];
-        for i in 0..self.bits_per_values.len() {
-            let child_buf_size = bytes_per_values[i] * num_values as usize;
-            let mut child_buf: Vec<u8> = Vec::with_capacity(child_buf_size);
+        let required_bytes = selected_usize
+            .checked_mul(encoded_bytes_per_row)
+            .ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "packed-struct mini-block",
+                    "packed-struct byte length overflows usize",
+                )
+            })?;
+        if bytes.len() < required_bytes {
+            return Err(Error::corrupt_file_named(
+                "packed-struct mini-block",
+                format!(
+                    "packed-struct inner buffer has {} bytes, expected at least {required_bytes}",
+                    bytes.len()
+                ),
+            ));
+        }
 
-            for j in 0..num_values as usize {
-                // the start of the data at this row is `j * encoded_bytes_per_row`, and the offset for this field is `prefix_sum[i]`, this field has length `bytes_per_values[i]`.
-                let start = prefix_sum[i] + (j * encoded_bytes_per_row);
-                child_buf.extend_from_slice(&bytes[start..start + bytes_per_values[i]]);
+        let mut children_data_block = Vec::with_capacity(self.bits_per_values.len());
+        let mut field_offset = 0usize;
+        for &bits_per_value in &self.bits_per_values {
+            let width = (bits_per_value / 8) as usize;
+            let mut child_buf: Vec<u8> = Vec::with_capacity(width * selected_usize);
+
+            for j in 0..selected_usize {
+                let start = field_offset + (j * encoded_bytes_per_row);
+                child_buf.extend_from_slice(&bytes[start..start + width]);
             }
+            field_offset += width;
 
             let child = DataBlock::FixedWidth(FixedWidthDataBlock {
                 data: LanceBuffer::from(child_buf),
-                bits_per_value: self.bits_per_values[i],
-                num_values,
+                bits_per_value,
+                num_values: selected_values,
                 block_info: BlockInfo::default(),
             });
             children_data_block.push(child);
@@ -397,7 +483,7 @@ fn check_struct_validity(data: DataBlock, field_length: usize) -> Result<StructD
 pub(crate) const MAX_INLINE_CONSTANT_BYTES: usize = 256;
 
 /// Maximum byte length `L` for encoding an equal-length variable-width child as fixed-width
-/// `Variable { offsets: Range(0, L), values: None }` when doing so promotes the entire packed
+/// `Variable { offsets: Range(0, L) }` when doing so promotes the entire packed
 /// struct row to fixed-width `ZippedValues` (eliminating `rep_index`).
 ///
 /// Chosen from Local NVMe and AWS S3 ablation benchmarks: `64 B` covers 48-byte Managed Blob v2
@@ -1310,10 +1396,11 @@ impl PackedStructVariablePerValueEncoder {
                     } => {
                         debug_assert!(allow_fixed_range);
                         let bits = (len as u64) * 8;
-                        let range_encoding = EncodingUtils::variable(
-                            EncodingUtils::range(bits_per_offset as u64, 0, len as u64),
-                            None,
-                        );
+                        let range_encoding = EncodingUtils::variable(EncodingUtils::range(
+                            bits_per_offset as u64,
+                            0,
+                            len as u64,
+                        ));
                         field_metadata.push(EncodingUtils::packed_struct_field_fixed(
                             range_encoding,
                             bits,
@@ -1664,10 +1751,7 @@ impl PerValueCompressor for PackedStructFixedPerValueEncoder {
 
         Ok((
             PerValueDataBlock::Fixed(data_block),
-            EncodingUtils::packed_struct(
-                EncodingUtils::flat(bits_per_row, None),
-                field_bits_per_value,
-            ),
+            EncodingUtils::packed_struct(EncodingUtils::flat(bits_per_row), field_bits_per_value),
         ))
     }
 }
@@ -2405,10 +2489,7 @@ impl PackedStructFixedPerValueDecompressor {
             .bits_per_value
             .iter()
             .map(|&bits_per_value| {
-                let flat = crate::format::metadata::Flat {
-                    bits_per_value,
-                    data: None,
-                };
+                let flat = crate::format::metadata::Flat { bits_per_value };
                 PackedStructFixedFieldDecoder {
                     bits_per_value,
                     decompressor: Box::new(ValueDecompressor::from_flat(&flat)),
@@ -3053,13 +3134,13 @@ mod tests {
         let fixed_decompressor = Arc::from(
             crate::compression::DecompressionStrategy::create_fixed_per_value_decompressor(
                 &strategy,
-                &EncodingUtils::flat(32, None),
+                &EncodingUtils::flat(32),
             )?,
         );
         let variable_decompressor = Arc::from(
             crate::compression::DecompressionStrategy::create_variable_per_value_decompressor(
                 &strategy,
-                &EncodingUtils::variable(EncodingUtils::flat(32, None), None),
+                &EncodingUtils::variable(EncodingUtils::flat(32)),
             )?,
         );
 
@@ -3278,10 +3359,7 @@ mod tests {
         #[case] expected: Option<u64>,
     ) {
         let description = PackedStruct {
-            values: Some(Box::new(EncodingUtils::flat(
-                bits_per_values.iter().sum(),
-                None,
-            ))),
+            values: Some(Box::new(EncodingUtils::flat(bits_per_values.iter().sum()))),
             bits_per_value: bits_per_values,
         };
         let decompressor =
@@ -3381,10 +3459,7 @@ mod tests {
         );
 
         let fixed_child: Arc<dyn FixedPerValueDecompressor> = Arc::new(
-            ValueDecompressor::from_flat(&crate::format::metadata::Flat {
-                bits_per_value: 32,
-                data: None,
-            }),
+            ValueDecompressor::from_flat(&crate::format::metadata::Flat { bits_per_value: 32 }),
         );
         let decompressor = PackedStructVariablePerValueDecompressor::new(vec![
             VariablePackedStructFieldDecoder {
@@ -3536,13 +3611,13 @@ mod tests {
                 EncodingUtils::constant(Some(0_u64.to_le_bytes().to_vec().into())),
                 0,
             ),
-            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64, None), 64),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64), 64),
             EncodingUtils::packed_struct_field_fixed(
                 EncodingUtils::constant(Some(0_u32.to_le_bytes().to_vec().into())),
                 0,
             ),
             EncodingUtils::packed_struct_field_fixed(
-                EncodingUtils::variable(EncodingUtils::range(32, 0, 48), None),
+                EncodingUtils::variable(EncodingUtils::range(32, 0, 48)),
                 384,
             ),
         ]);
@@ -3603,7 +3678,7 @@ mod tests {
                 0,
             ),
             EncodingUtils::packed_struct_field_fixed(
-                EncodingUtils::variable(EncodingUtils::range(64, 0, 4), None),
+                EncodingUtils::variable(EncodingUtils::range(64, 0, 4)),
                 32,
             ),
         ]);
@@ -3647,7 +3722,7 @@ mod tests {
                 0,
             ),
             EncodingUtils::packed_struct_field_variable(
-                EncodingUtils::variable(EncodingUtils::flat(32, None), None),
+                EncodingUtils::variable(EncodingUtils::flat(32)),
                 32,
             ),
         ]);
@@ -3775,16 +3850,14 @@ mod tests {
         assert!(
             planar_utf8
                 .create_fixed_per_value_decompressor(&EncodingUtils::variable(
-                    EncodingUtils::range(64, 0, 4),
-                    None
+                    EncodingUtils::range(64, 0, 4)
                 ))
                 .is_err()
         );
         assert!(
             planar_u32
                 .create_fixed_per_value_decompressor(&EncodingUtils::variable(
-                    EncodingUtils::range(32, 0, 4),
-                    None
+                    EncodingUtils::range(32, 0, 4)
                 ))
                 .is_err()
         );
@@ -3792,7 +3865,6 @@ mod tests {
         // Variable(Range) signed i32::MAX overflow rejected BEFORE allocation.
         let var_meta = crate::format::metadata::Variable {
             offsets: Some(Box::new(EncodingUtils::range(32, 0, 16))),
-            values: None,
         };
         let range_dec =
             FixedLengthVariablePerValueDecompressor::try_new(&var_meta, Some(&DataType::Utf8))?;
@@ -3818,7 +3890,6 @@ mod tests {
         assert!(std::str::from_utf8(&split_utf8_bytes).is_ok());
         let var2 = crate::format::metadata::Variable {
             offsets: Some(Box::new(EncodingUtils::range(32, 0, 2))),
-            values: None,
         };
         let range2_dec =
             FixedLengthVariablePerValueDecompressor::try_new(&var2, Some(&DataType::Utf8))?;
@@ -4549,6 +4620,117 @@ mod tests {
                 .unwrap(),
             &var257_arr
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_packed_struct_miniblock_decompress_range_and_allocates_output() -> Result<()> {
+        let num_values = 64u64;
+        let col0: Vec<u8> = (0..num_values as u8).map(|i| i.wrapping_mul(3)).collect();
+        let col1: Vec<u32> = (0..num_values as u32).map(|i| i * 1000 + 7).collect();
+        let col2: Vec<u64> = (0..num_values).map(|i| i * 1_000_000 + 99).collect();
+
+        let mut struct_block = DataBlock::Struct(StructDataBlock {
+            children: vec![
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::from(col0.clone()),
+                    bits_per_value: 8,
+                    num_values,
+                    block_info: BlockInfo::default(),
+                }),
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::reinterpret_vec(col1.clone()),
+                    bits_per_value: 32,
+                    num_values,
+                    block_info: BlockInfo::default(),
+                }),
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::reinterpret_vec(col2.clone()),
+                    bits_per_value: 64,
+                    num_values,
+                    block_info: BlockInfo::default(),
+                }),
+            ],
+            block_info: BlockInfo::default(),
+            validity: None,
+        });
+        if let DataBlock::Struct(ref mut sb) = struct_block {
+            for child in &mut sb.children {
+                child.compute_stat();
+            }
+        }
+        struct_block.compute_stat();
+        let encoder = PackedStructFixedWidthMiniBlockEncoder::default();
+        let (compressed, encoding) = encoder.compress(
+            MiniBlockCompressionContext::new(0, true, true),
+            struct_block,
+        )?;
+        let Compression::PackedStruct(packed_meta) = encoding.compression.unwrap() else {
+            panic!("expected PackedStruct encoding");
+        };
+        let decompressor = PackedStructFixedWidthMiniBlockDecompressor::new(&packed_meta);
+        assert!(decompressor.allocates_output());
+
+        let chunk = &compressed.chunks[0];
+        let chunk_values = chunk.num_values(0, compressed.num_values);
+        assert_eq!(chunk_values, num_values);
+        let chunk_buf = compressed.data[0].slice_with_length(0, chunk.buffer_sizes[0] as usize);
+        let input_start = chunk_buf.as_ptr() as usize;
+        let input_end = input_start + chunk_buf.len();
+
+        let ranges = [
+            0..0,
+            13..13,
+            num_values..num_values,
+            0..1,
+            27..28,
+            (num_values - 1)..num_values,
+            5..21,
+            0..num_values,
+        ];
+        for r in ranges {
+            let decoded =
+                decompressor.decompress_range(vec![chunk_buf.clone()], num_values, r.clone())?;
+            let DataBlock::Struct(sb) = decoded else {
+                panic!("expected StructDataBlock");
+            };
+            assert_eq!(sb.children.len(), 3);
+            let s = r.start as usize;
+            let e = r.end as usize;
+
+            let expected_slices: [&[u8]; 3] = [
+                &col0[s..e],
+                bytemuck::cast_slice(&col1[s..e]),
+                bytemuck::cast_slice(&col2[s..e]),
+            ];
+            let expected_bits = [8u64, 32, 64];
+            for (idx, child) in sb.children.into_iter().enumerate() {
+                let DataBlock::FixedWidth(fw) = child else {
+                    panic!("expected FixedWidth child");
+                };
+                assert_eq!(fw.bits_per_value, expected_bits[idx]);
+                assert_eq!(fw.num_values, r.end - r.start);
+                assert_eq!(fw.data.as_ref(), expected_slices[idx]);
+                let arrow_buf = fw.data.into_buffer();
+                assert_eq!(arrow_buf.capacity(), arrow_buf.len());
+                if !arrow_buf.is_empty() {
+                    let ptr = arrow_buf.as_ptr() as usize;
+                    assert!(ptr < input_start || ptr >= input_end);
+                }
+            }
+        }
+
+        for bad in [
+            num_values..(num_values + 1),
+            std::ops::Range { start: 10, end: 4 },
+            0..(num_values + 1),
+        ] {
+            let err = decompressor
+                .decompress_range(vec![chunk_buf.clone()], num_values, bad)
+                .unwrap_err();
+            assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+        }
 
         Ok(())
     }
