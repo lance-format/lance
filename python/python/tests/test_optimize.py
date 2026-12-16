@@ -16,6 +16,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from lance.commit import CommitConflictError
+from lance.dataset import LANCE_COMMIT_MESSAGE_KEY
 from lance.file import LanceFileReader
 from lance.lance import Compaction
 from lance.optimize import (
@@ -2230,3 +2231,96 @@ def test_cleanup_frag_reuse_index_concurrent_conflict(tmp_path: Path):
     version_latest = stale.version
     stale.optimize.cleanup_frag_reuse_index()
     assert stale.version == version_latest
+
+
+def test_compaction_commit_message(tmp_path: Path):
+    # 1. Standard compact_files with commit_message
+    ds1 = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "ds1", max_rows_per_file=2
+    )
+    ds1.optimize.compact_files(
+        target_rows_per_fragment=4,
+        num_threads=1,
+        commit_message="Compact small files",
+    )
+    reopened1 = lance.dataset(tmp_path / "ds1")
+    assert reopened1.read_transaction(reopened1.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Compact small files"
+    }
+
+    # 2. commit_message takes precedence over transaction_properties key
+    ds2 = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "ds2", max_rows_per_file=2
+    )
+    ds2.optimize.compact_files(
+        target_rows_per_fragment=4,
+        num_threads=1,
+        commit_message="Preferred message",
+        transaction_properties={
+            "job_id": "compact-1",
+            LANCE_COMMIT_MESSAGE_KEY: "Ignored",
+        },
+    )
+    reopened2 = lance.dataset(tmp_path / "ds2")
+    assert reopened2.read_transaction(reopened2.version).transaction_properties == {
+        "job_id": "compact-1",
+        LANCE_COMMIT_MESSAGE_KEY: "Preferred message",
+    }
+
+    # 3. Column repack path
+    ds3 = lance.write_dataset(pa.table({"a": range(4)}), tmp_path / "ds3")
+    ds3.add_columns({"c1": "a + 1"})
+    ds3.add_columns({"c2": "a + 2"})
+    ds3.optimize.compact_files(
+        max_data_files_per_fragment=1,
+        scope="repack_columns",
+        num_threads=1,
+        commit_message="Repack columns",
+    )
+    reopened3 = lance.dataset(tmp_path / "ds3")
+    assert reopened3.read_transaction(reopened3.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Repack columns"
+    }
+
+    # 4. Distributed Compaction.plan + Compaction.commit
+    ds4 = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "ds4", max_rows_per_file=2
+    )
+    plan = Compaction.plan(
+        ds4,
+        {
+            "target_rows_per_fragment": 4,
+            "num_threads": 1,
+            "commit_message": "Plan option",
+        },
+    )
+    results = [task.execute(ds4) for task in plan.tasks]
+    Compaction.commit(
+        ds4,
+        results,
+        options={
+            "commit_message": "Distributed compact",
+            "transaction_properties": {"worker": "w1"},
+        },
+    )
+    reopened4 = lance.dataset(tmp_path / "ds4")
+    assert reopened4.read_transaction(reopened4.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Distributed compact",
+        "worker": "w1",
+    }
+
+    # 5. Passing None leaves transaction_properties unset
+    ds5 = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "ds5", max_rows_per_file=2
+    )
+    Compaction.execute(
+        ds5,
+        {
+            "target_rows_per_fragment": 4,
+            "num_threads": 1,
+            "commit_message": None,
+            "transaction_properties": None,
+        },
+    )
+    reopened5 = lance.dataset(tmp_path / "ds5")
+    assert reopened5.read_transaction(reopened5.version).transaction_properties == {}
