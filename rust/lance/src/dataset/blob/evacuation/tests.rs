@@ -21,7 +21,7 @@ use lance_core::{Error, cache::LanceCache};
 use lance_core::{ROW_ADDR, datatypes::BlobHandling, utils::tempfile::TempStrDir};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions};
-use lance_file::version::LanceFileVersion;
+use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::{feature_flags::MANAGED_BLOBS_META_KEY, format::BasePath};
@@ -722,6 +722,68 @@ async fn write_columns(
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("shared.blob"), b"0123456789").unwrap();
     ds
+}
+
+#[tokio::test]
+async fn mixed_version_rejects_unsupported_default_before_copy() {
+    let dir = TempStrDir::default();
+    let mut values = BlobDescriptorArrayBuilder::new("blob");
+    values.extend([reference(0, 1), reference(2, 1)]).unwrap();
+    let ds = fixture(&dir, values, false, None).await;
+    let overwrite = Operation::Overwrite {
+        schema: ds.schema().clone(),
+        fragments: ds.manifest.fragments.to_vec(),
+        config_upsert_values: None,
+        initial_bases: None,
+    };
+    let version = ds.version_id();
+    let mut ds = CommitBuilder::new(Arc::new(ds))
+        .with_storage_format(LanceFileVersion::V2_1)
+        .execute(Transaction::new(version, overwrite, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        ds.manifest.data_storage_format.lance_file_format(),
+        ConcreteFileVersion::V2_1
+    );
+    assert_eq!(
+        ds.manifest.fragments[0].files[0].file_version().unwrap(),
+        ConcreteFileVersion::V2_2
+    );
+    let version = ds.version_id();
+    let files = data_files(&dir);
+    let error = ds.evacuate_blob_packs(force()).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error.to_string().contains("cannot write Blob v2"),
+        "{error}"
+    );
+
+    // Inspect staging before the public API can reclaim failed writes.
+    let mut artifacts = CommitArtifacts::new();
+    let error = stage(
+        &ds.table_view().to_table(),
+        &force(),
+        &PinnedObjects::default(),
+        &mut artifacts,
+    )
+    .await
+    .unwrap_err();
+    assert!(artifacts.is_empty(), "{error}");
+    assert!(
+        error.to_string().contains("cannot write Blob v2"),
+        "{error}"
+    );
+    let reopened = Arc::new(Dataset::open(&dir).await.unwrap());
+    assert_eq!(reopened.version_id(), version);
+    assert_eq!(data_files(&dir), files);
+    let blobs = std::path::Path::new(dir.as_ref()).join("_blobs");
+    assert_eq!(fs::read_dir(blobs).unwrap().count(), 1);
+    let values = reopened.take_blobs_by_indices(&[0], "blob").await.unwrap();
+    assert_eq!(
+        values[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        b"0"
+    );
 }
 
 #[rstest]

@@ -32,7 +32,7 @@ use crate::{
     Table, TableStorage,
     commit::CommitArtifacts,
     fragment::{FileFragment, FragReadConfig, FragmentReader},
-    write::{SeedCollector, WriteParams, write_fragments_direct},
+    write::{SeedCollector, WriteParams, write_fragments_direct, writes_blob_v2},
 };
 
 /// Selection policy for `Dataset::evacuate_blob_packs`.
@@ -573,6 +573,13 @@ pub async fn stage(
             "min_dead_bytes_ratio must be in [0, 1] and min_reclaim_to_rewrite_ratio must be finite and non-negative",
         ));
     }
+    // Mixed-version tables can contain newer Blob files than the replacement writer targets.
+    let version = table.manifest.data_storage_format.lance_file_format();
+    if !writes_blob_v2(version) {
+        return Err(Error::invalid_input(format!(
+            "Pack evacuation cannot write Blob v2 replacements with the default Lance format {version}; version 2.2 or later is required"
+        )));
+    }
     let mut plan = candidates(table, options).await?;
     let mut metrics = PackEvacuationMetrics::default();
     let selected = select_objects(options, pinned, &mut plan).await?;
@@ -582,7 +589,7 @@ pub async fn stage(
     // Replacements are written one leaf at a time, even when every sibling is
     // selected. A v15 reader projecting a sibling from another file restores
     // the logical Blob instead of its descriptor to read the parent's validity.
-    if table.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V2_2 {
+    if version == ConcreteFileVersion::V2_2 {
         let fields = plan
             .columns
             .iter()
