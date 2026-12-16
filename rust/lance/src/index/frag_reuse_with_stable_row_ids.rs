@@ -921,11 +921,8 @@ mod tests {
         VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf)
     }
 
-    /// Only the refusal before training names the index kind. A vector build
-    /// is the only one known to store row IDs before it runs: the legacy
-    /// IVF_PQ writer and precomputed partition inputs are not part of the
-    /// row-address migration. None of the precomputed inputs exist, so a
-    /// build that got past the refusal would fail differently.
+    /// The precomputed inputs don't exist, so a build that got past the
+    /// refusal would fail with a different error.
     #[rstest]
     #[case::legacy_writer(IndexType::IvfPq, legacy_ivf_pq())]
     #[case::precomputed_partitions(
@@ -1280,7 +1277,7 @@ mod tests {
     /// deletion after the compaction is masked in the address domain.
     #[rstest]
     #[case::built_before_compaction(false)]
-    #[case::built_under_frag_reuse(true)]
+    #[case::built_after_compaction(true)]
     #[tokio::test]
     async fn test_address_vector_index_applies_frag_reuse(#[case] is_built_after_compaction: bool) {
         let mut dataset = stable_row_id_dataset("memory://").await;
@@ -1329,6 +1326,8 @@ mod tests {
         );
         dataset.delete("i = 41").await.unwrap();
 
+        // k exceeds the 50 live rows (60 minus the 10 deleted), so both scans
+        // return every row.
         let query = Float32Array::from(vec![0.5; 4]);
         let nearest = |use_index: bool| {
             let dataset = dataset.clone();

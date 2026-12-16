@@ -1237,8 +1237,7 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
     )
-    # The legacy IVF_PQ writer is the one build that still stores stable row
-    # IDs.
+    # The legacy IVF_PQ writer still stores stable row IDs.
     legacy_ivf_pq = dict(
         num_partitions=1, num_sub_vectors=2, index_file_version="legacy"
     )
