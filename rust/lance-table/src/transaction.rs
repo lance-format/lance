@@ -49,8 +49,8 @@ pub(crate) mod test_support;
 pub use builder::{Transaction, TransactionBuilder};
 pub use manifest_build::RANGE_SEGMENTS_CONFIG_KEY;
 pub use operation::{
-    DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex,
-    TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets, reordered_sources,
+    DataOverlayGroup, DataReplacementGroup, FragmentColumnRewrite, Operation, RewriteGroup,
+    RewrittenIndex, TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets, reordered_sources,
 };
 pub use prepare::{FragReuseUpdate, PreparedIndices};
 pub use row_version::has_writer_placed_lineage;

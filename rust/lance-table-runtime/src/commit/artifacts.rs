@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_io::object_store::ObjectStore;
-use lance_table::format::Fragment;
+use lance_table::format::{DataFile, Fragment};
 use object_store::path::Path;
 
 use crate::blob::BlobPayloadInventory;
-use crate::write::{TargetBaseInfo, cleanup_data_fragments};
+use crate::write::{TargetBaseInfo, cleanup_data_files, cleanup_data_fragments};
 
 /// Uncommitted storage artifacts attached to a commit attempt.
 ///
@@ -16,6 +16,7 @@ use crate::write::{TargetBaseInfo, cleanup_data_fragments};
 #[derive(Default, Clone)]
 pub struct CommitArtifacts {
     pub data_fragments: Vec<Fragment>,
+    pub data_files: Vec<DataFile>,
     pub target_bases: Option<Vec<TargetBaseInfo>>,
     pub blob_payloads: Option<BlobPayloadInventory>,
     pub deletion_files: Vec<String>,
@@ -27,6 +28,7 @@ impl std::fmt::Debug for CommitArtifacts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CommitArtifacts")
             .field("data_fragments", &self.data_fragments.len())
+            .field("data_files", &self.data_files.len())
             .field("target_bases", &self.target_bases.as_ref().map(|b| b.len()))
             .field("has_blob_payloads", &self.blob_payloads.is_some())
             .field("deletion_files", &self.deletion_files)
@@ -43,6 +45,11 @@ impl CommitArtifacts {
 
     pub fn with_data_fragments(mut self, fragments: Vec<Fragment>) -> Self {
         self.data_fragments = fragments;
+        self
+    }
+
+    pub fn with_data_files(mut self, files: Vec<DataFile>) -> Self {
+        self.data_files = files;
         self
     }
 
@@ -77,6 +84,7 @@ impl CommitArtifacts {
 
     pub fn is_empty(&self) -> bool {
         self.data_fragments.is_empty()
+            && self.data_files.is_empty()
             && self.blob_payloads.as_ref().is_none_or(|b| b.is_empty())
             && self.deletion_files.is_empty()
             && self.minted_index_dirs.is_empty()
@@ -86,6 +94,7 @@ impl CommitArtifacts {
     /// Merge the artifacts owned by `other` into `self`.
     pub fn extend(&mut self, other: Self) {
         self.data_fragments.extend(other.data_fragments);
+        self.data_files.extend(other.data_files);
         if let Some(other_bases) = other.target_bases {
             match &mut self.target_bases {
                 Some(bases) => {
@@ -132,6 +141,15 @@ impl CommitArtifacts {
             )
             .await;
         }
+        if !self.data_files.is_empty() {
+            cleanup_data_files(
+                object_store,
+                base_path,
+                self.target_bases.as_deref(),
+                &self.data_files,
+            )
+            .await;
+        }
         if let Some(payloads) = self.blob_payloads {
             payloads.delete_all().await;
         }
@@ -143,7 +161,10 @@ impl CommitArtifacts {
             if let Err(error) = object_store.delete(&full_path).await
                 && !error.is_not_found()
             {
-                log::warn!("Failed to remove uncommitted deletion file '{full_path}': {error}");
+                log::warn!(
+                    "Failed to remove uncommitted deletion file '{}': {error}",
+                    full_path
+                );
             }
         }
         for directory in self.minted_index_dirs {

@@ -1185,9 +1185,10 @@ async fn test_merge_insert_subcols_in_place_stable_row_id_rebase(
             updated_fragment_offsets,
             ..
         } => {
-            let UpdatedFragmentOffsets(off_map) = updated_fragment_offsets
-                .as_ref()
-                .expect("a RewriteColumns update must carry its patched offsets");
+            let crate::dataset::transaction::UpdatedFragmentOffsets(off_map) =
+                updated_fragment_offsets
+                    .as_ref()
+                    .expect("a RewriteColumns update must carry its patched offsets");
             let frag_id = ds.get_fragments()[0].id() as u64;
             let offsets = off_map
                 .get(&frag_id)
