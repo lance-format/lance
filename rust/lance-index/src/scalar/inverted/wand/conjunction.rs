@@ -11,8 +11,8 @@ use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
 use crate::scalar::inverted::{DocInfo, PostingList};
 
 use super::bounds::{
-    ScoreContribution, conservative_score_sum, next_up_f64, score_contributions_in_query_order,
-    score_sum_cannot_compete, score_sum_upper_bound_factor,
+    CompetitiveFloorMode, ScoreContribution, conservative_score_sum, next_up_f64,
+    score_contributions_in_query_order, score_sum_cannot_compete, score_sum_upper_bound_factor,
 };
 use super::doc_source::WandDocuments;
 use super::posting::PostingIterator;
@@ -33,6 +33,36 @@ pub(super) fn member_split_may_shorten(
 ) -> bool {
     MEMBER_SPLIT_MAX_SHARE_DENOMINATOR.saturating_mul(least_member_cost)
         <= MEMBER_SPLIT_MAX_SHARE_NUMERATOR.saturating_mul(shortest_clause_cost)
+}
+
+/// The per-document rule with every clause at its block bound `bounds[clause]`
+/// and the group at `index` at the non-essential members' summed bound:
+/// whether no document on which only those members are present can compete.
+pub(super) fn member_split_rule(
+    bounds: &[f32],
+    index: usize,
+    threshold: f32,
+    floor_mode: CompetitiveFloorMode,
+) -> impl Fn(f32) -> bool + '_ {
+    let upper_bound_factor = score_sum_upper_bound_factor(bounds.len());
+    move |non_essential_bound: f32| {
+        let bound_of = |clause: usize| {
+            if clause == index {
+                non_essential_bound
+            } else {
+                bounds[clause]
+            }
+        };
+        score_sum_cannot_compete(
+            bound_of(0),
+            (1..bounds.len())
+                .map(|clause| f64::from(bound_of(clause)))
+                .sum::<f64>(),
+            threshold,
+            upper_bound_factor,
+            floor_mode,
+        )
+    }
 }
 
 impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
@@ -523,32 +553,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         );
         let bounds = &self.and_clause_bounds;
         let threshold = self.threshold;
-        let upper_bound_factor = score_sum_upper_bound_factor(self.num_terms);
         let floor_mode = self.floor_mode;
         for index in 0..self.lead.len() {
             if !self.lead[index].may_split_members() {
                 continue;
             }
-            // The per-document rule, with this clause's bound replaced by the
-            // non-essential members' sum.
-            let cannot_compete = |non_essential_bound: f32| {
-                let bound_of = |clause: usize| {
-                    if clause == index {
-                        non_essential_bound
-                    } else {
-                        bounds[clause]
-                    }
-                };
-                score_sum_cannot_compete(
-                    bound_of(0),
-                    (1..bounds.len())
-                        .map(|clause| f64::from(bound_of(clause)))
-                        .sum::<f64>(),
-                    threshold,
-                    upper_bound_factor,
-                    floor_mode,
-                )
-            };
+            let cannot_compete = member_split_rule(bounds, index, threshold, floor_mode);
             // The rule is monotone in its sums: where a zero bound can compete,
             // no member set is non-essential, so no member is read.
             if !cannot_compete(0.0) {
