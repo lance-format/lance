@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod offset_deletions;
+
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -139,7 +141,7 @@ async fn test_offset_mapping_skips_wholly_deleted_fragment() {
 #[rstest]
 #[case::past_end(&[7], 7)]
 #[case::after_valid_index(&[0, 8], 8)]
-#[case::before_valid_index(&[9, 1, 10], 9)]
+#[case::first_invalid_in_request_order(&[10, 1, 9], 10)]
 #[tokio::test]
 async fn test_take_index_out_of_bounds(#[case] indices: &[u64], #[case] reported: u64) {
     // Two fragments of four rows with one deletion leave seven live rows.
@@ -157,7 +159,7 @@ async fn test_take_index_out_of_bounds(#[case] indices: &[u64], #[case] reported
 #[rstest]
 #[case::last_fragment(&[23], &[31], &[7], true, true)]
 #[case::duplicates_unordered(&[23, 21, 23, 22], &[31, 29, 31, 30], &[7], true, true)]
-#[case::multiple_fragments(&[23, 0, 22, 3], &[31, 1, 30, 5], &[0, 1, 7], true, true)]
+#[case::multiple_fragments(&[23, 0, 22, 3, 23], &[31, 1, 30, 5, 31], &[0, 1, 7], true, true)]
 #[case::empty(&[], &[], &[], true, true)]
 #[case::empty_missing_deletion_counts(&[], &[], &[], true, false)]
 #[case::no_deletions(&[31, 28, 31, 0], &[31, 28, 31, 0], &[], false, true)]
@@ -178,7 +180,7 @@ async fn test_take_selected_deletion_reads(
             fragment.deletion_file.as_mut().unwrap().num_deleted_rows = None;
         }
     }
-    let expected_paths: Vec<_> = expected_deletion_fragments
+    let mut expected_paths: Vec<_> = expected_deletion_fragments
         .iter()
         .map(|&slot| deletion_path(&table, slot))
         .collect();
@@ -189,7 +191,10 @@ async fn test_take_selected_deletion_reads(
     if offsets.is_empty() {
         assert_eq!(table.state.object_store.io_stats_snapshot().read_iops, 0);
     }
-    assert_eq!(deletion_reads(&table), expected_paths);
+    let mut actual_paths = deletion_reads(&table);
+    actual_paths.sort_unstable();
+    expected_paths.sort_unstable();
+    assert_eq!(actual_paths, expected_paths);
 }
 
 #[tokio::test]

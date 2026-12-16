@@ -25,7 +25,7 @@ use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use lance_table::format::{BasePath, DeletionFile, Fragment, Manifest};
+use lance_table::format::{BasePath, Fragment, Manifest};
 use lance_table::rowids::{FragmentRowOffset, compute_row_offset_array};
 use object_store::path::Path;
 
@@ -257,16 +257,22 @@ impl FragmentReadContext {
 
     /// Count deleted rows in `fragment`, falling back to reading its deletion vector when needed.
     pub async fn count_deletions(&self, fragment: &Fragment) -> Result<usize> {
-        match &fragment.deletion_file {
-            Some(DeletionFile {
-                num_deleted_rows: Some(num_deleted),
-                ..
-            }) => Ok(*num_deleted),
-            _ => Ok(self
-                .get_deletion_vector(fragment)
-                .await?
-                .map_or(0, |dv| dv.len())),
+        Ok(self.deletion_count(fragment).await?.0)
+    }
+
+    async fn deletion_count(
+        &self,
+        fragment: &Fragment,
+    ) -> Result<(usize, Option<Arc<DeletionVector>>)> {
+        if let Some(count) = fragment
+            .deletion_file
+            .as_ref()
+            .and_then(|file| file.num_deleted_rows)
+        {
+            return Ok((count, None));
         }
+        let dv = self.get_deletion_vector(fragment).await?;
+        Ok((dv.as_ref().map_or(0, |dv| dv.len()), dv))
     }
 
     /// Count physical rows in `fragment`, falling back to a data file when cached counts are untrusted.
@@ -298,9 +304,17 @@ impl FragmentReadContext {
 
     /// Count live rows (`physical_rows - deleted_rows`) in `fragment`.
     pub async fn live_rows(&self, fragment: &Fragment) -> Result<usize> {
-        let (physical_rows, deleted_rows) =
-            future::try_join(self.physical_rows(fragment), self.count_deletions(fragment)).await?;
-        physical_rows.checked_sub(deleted_rows).ok_or_else(|| {
+        Ok(self.live_rows_with_deletions(fragment).await?.0)
+    }
+
+    // Return any deletion vector loaded to recover a missing count.
+    pub(crate) async fn live_rows_with_deletions(
+        &self,
+        fragment: &Fragment,
+    ) -> Result<(usize, Option<Arc<DeletionVector>>)> {
+        let (physical_rows, (deleted_rows, dv)) =
+            future::try_join(self.physical_rows(fragment), self.deletion_count(fragment)).await?;
+        let live_rows = physical_rows.checked_sub(deleted_rows).ok_or_else(|| {
             Error::corrupt_file(
                 self.manifest_path.clone(),
                 format!(
@@ -308,7 +322,8 @@ impl FragmentReadContext {
                     fragment.id
                 ),
             )
-        })
+        })?;
+        Ok((live_rows, dv))
     }
 
     /// Compute starting logical offsets and deletion vectors across `fragments` in order.
