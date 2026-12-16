@@ -29,8 +29,7 @@ use arrow_array::{
     },
 };
 use arrow_buffer::{
-    ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer,
-    ScalarBuffer,
+    ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer,
 };
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::DataType;
@@ -201,6 +200,10 @@ impl FixedWidthDataBlock {
                 builder.append(byte != 0);
             }
             builder.finish().into_inner()
+        } else if self.data.is_empty() {
+            // A zero-capacity Vec<u8> has a byte-aligned dangling pointer.
+            // Arrow validates alignment even for empty wider primitive arrays.
+            Buffer::default()
         } else {
             self.data.into_buffer()
         };
@@ -390,13 +393,7 @@ impl DataBlockBuilderImpl for FixedWidthDataBlockBuilder {
 
     fn finish(self: Box<Self>) -> DataBlock {
         let num_values = (self.values.len() / self.bytes_per_value as usize) as u64;
-        let data = if self.values.is_empty() {
-            // A zero-capacity Vec<u8> has a byte-aligned dangling pointer.
-            // Arrow validates alignment even for empty wider primitive arrays.
-            LanceBuffer::from(Buffer::from(MutableBuffer::new(0)))
-        } else {
-            LanceBuffer::from(self.values)
-        };
+        let data = LanceBuffer::from(self.values);
         DataBlock::FixedWidth(FixedWidthDataBlock {
             data,
             bits_per_value: self.bits_per_value,
