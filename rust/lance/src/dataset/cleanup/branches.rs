@@ -87,6 +87,7 @@ impl<'a> CleanupTask<'a> {
                                 &state.object_store.inner,
                             )
                             .await?;
+                        super::telemetry::record_manifest_open();
                         read_manifest(&state.object_store, &location.path, location.size)
                             .await
                             .map(Arc::new)

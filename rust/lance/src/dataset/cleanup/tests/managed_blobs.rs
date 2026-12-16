@@ -102,7 +102,21 @@ async fn managed_directory_symlink_preserves_live_target(
         }),
         link_target.is_some()
     );
-    cleanup.execute().await?;
+    #[cfg(feature = "metrics")]
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let report = cleanup.execute_with_report().await?;
+    assert_eq!(report.stats, explanation.stats);
+    assert_eq!(report.warnings.len(), usize::from(link_target.is_some()));
+    if link_target.is_some() {
+        assert!(explanation.warnings.contains(&report.warnings[0]));
+    }
+    #[cfg(feature = "metrics")]
+    assert_eq!(
+        cleanup_counters(&recorder)(telemetry::METRIC_BLOB_SKIPS, ""),
+        u64::from(link_target.is_some())
+    );
     assert_eq!(std::fs::read(task.join("alias/a.payload"))?, b"a");
     assert_eq!(
         task.join("live/orphan.payload").exists(),
@@ -386,9 +400,37 @@ async fn fast_summary_cleanup(#[values(false, true)] corrupt: bool) -> Result<()
     );
     let before = fixture.count_files().await?.num_bytes;
     store.io_stats_incremental();
+    #[cfg(feature = "metrics")]
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let removed = operation.execute().await?;
     fixture.assert_no_data_lists(&dataset);
     let stats = store.io_stats_incremental();
+    #[cfg(feature = "metrics")]
+    {
+        let count = cleanup_counters(&recorder);
+        assert_eq!(
+            count(telemetry::METRIC_BLOB_SUMMARIES, "hit"),
+            state.summary_hits
+        );
+        assert_eq!(
+            count(telemetry::METRIC_BLOB_SUMMARIES, "fallback"),
+            state.summary_fallbacks
+        );
+        assert_eq!(count(telemetry::METRIC_FAST_PATH_CANDIDATES, ""), 3);
+        // Each small manifest fits in one GET, including the column plan's rereads.
+        let manifest_reads = stats
+            .requests
+            .iter()
+            .filter(|r| r.path.extension() == Some("manifest") && r.method.starts_with("get"))
+            .count();
+        assert!(manifest_reads > 0);
+        assert_eq!(
+            count(telemetry::METRIC_MANIFEST_OPENS, ""),
+            manifest_reads as u64
+        );
+    }
     assert!(
         !stats.requests.iter().any(|r| r.method == "head"),
         "{stats:?}"

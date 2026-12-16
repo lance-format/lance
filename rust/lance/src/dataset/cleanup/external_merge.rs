@@ -276,6 +276,7 @@ pub(super) struct PayloadMerge {
     runs: std::collections::BTreeMap<usize, Vec<Vec<PathBuf>>>,
     next_run: usize,
     stats: MergeStats,
+    replay_bytes: u64,
     #[cfg(test)]
     fds: std::sync::Arc<OpenFiles>,
 }
@@ -406,7 +407,13 @@ impl PayloadMerge {
         self.stats.spill_bytes_written
     }
 
-    pub(super) fn charge(&mut self, bytes: u64) -> Result<()> {
+    pub(super) fn charge_replay(&mut self, bytes: u64) -> Result<()> {
+        self.charge(bytes)?;
+        self.replay_bytes += bytes;
+        Ok(())
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<()> {
         if bytes > self.config.max_spill_bytes - self.stats.spill_bytes_written {
             return Err(Error::Cleanup {
                 message: format!(
@@ -473,7 +480,12 @@ impl PayloadMerge {
     pub(super) async fn candidates(
         self,
     ) -> Result<(MergeStats, BoxStream<'static, Result<CleanupFile>>)> {
+        let replay_bytes = self.replay_bytes;
         let (stats, files) = tokio::task::spawn_blocking(move || self.finish()).await??;
+        super::telemetry::record_spill(
+            stats.spill_bytes_written - replay_bytes,
+            stats.partitions_spilled,
+        );
         if stats.partitions_spilled == 0 {
             return Ok((stats, stream::iter(files).boxed()));
         }
@@ -809,15 +821,27 @@ mod tests {
                 .flatten()
                 .all(|level| level.len() < limit - 1)
         );
-        let (stats, files) = merge.finish()?;
+        #[cfg(feature = "metrics")]
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        #[cfg(feature = "metrics")]
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let (stats, mut files) = merge.candidates().await?;
+        #[cfg(feature = "metrics")]
+        {
+            let count = crate::dataset::cleanup::tests::cleanup_counters(&recorder);
+            assert_eq!(
+                count(crate::dataset::cleanup::telemetry::METRIC_SPILL_BYTES, ""),
+                stats.spill_bytes_written
+            );
+        }
         assert!(stats.spill_bytes_written > 0);
         assert_eq!(stats.partitions_spilled, 8);
         assert_eq!(stats.peak_open_fds, limit);
-        for file in files {
-            let file = file?;
+        while let Some(file) = files.try_next().await? {
             assert!(expected.remove(&(file.path, file.size_bytes)));
         }
         use std::sync::atomic::Ordering::SeqCst;
+        drop(files);
         assert_eq!(fds.live.load(SeqCst), 0);
         assert_eq!(fds.peak.load(SeqCst), limit);
         assert!(expected.is_empty());

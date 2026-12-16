@@ -42,6 +42,7 @@ async fn read_cleanup_manifest(
     location: &ManifestLocation,
     include_indexes: bool,
 ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+    telemetry::record_manifest_open();
     let manifest = read_manifest(object_store, &location.path, location.size).await?;
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
@@ -113,6 +114,7 @@ impl<'a> CleanupTask<'a> {
                         self.dataset.table_state.object_store.inner.as_ref(),
                     )
                     .await?;
+                telemetry::record_manifest_open();
                 let manifest = read_manifest(
                     &self.dataset.table_state.object_store,
                     &location.path,

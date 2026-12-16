@@ -118,6 +118,10 @@ struct LocalExternalData {
     sidecar_dirs: HashSet<Path>,
 }
 
+/// Cleanup counts only. An unresolved retained local reference skips managed
+/// `.blob` and `.payload` deletion without counting a failed delete. Cleanup logs a
+/// warning and increments `lance_cleanup_unresolved_local_reference_skips_total`
+/// with metrics enabled. Use [`CleanupOperation::execute_with_report`] for warnings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemovalStats {
     /// Estimated bytes removed. Unknown file sizes and shared pack ranges can
@@ -255,7 +259,26 @@ struct CleanupRunResult {
     referenced_branches: Vec<CleanupReferencedBranch>,
 }
 
+/// Statistics and warnings from the same [`CleanupOperation::execute_with_report`] run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanupReport {
+    /// Aggregate removal statistics, including cascaded cleanup.
+    pub stats: RemovalStats,
+    /// Non-fatal warnings about skipped deletions.
+    pub warnings: Vec<String>,
+}
+
 impl CleanupRunResult {
+    fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.unresolved_local_reference {
+            warnings.push(
+                "Skipped managed .blob and .payload deletions because a retained version has an unresolved local reference".to_string(),
+            );
+        }
+        warnings
+    }
+
     fn record_file(
         &mut self,
         file: &CleanupFile,
@@ -737,17 +760,12 @@ impl<'a> CleanupOperation<'a> {
         )?;
         let read_version = cleanup.read_version;
         let result = cleanup.run().await?;
-        let mut warnings = Vec::new();
+        let mut warnings = result.warnings();
         if result.candidate_files_truncated {
             warnings.push(format!(
                 "candidate_files truncated to {} entries",
                 self.max_candidate_files
             ));
-        }
-        if result.unresolved_local_reference {
-            warnings.push(
-                "Skipped managed .blob and .payload deletions because a retained version has an unresolved local reference".to_string(),
-            );
         }
         Ok(CleanupExplanation {
             read_version,
@@ -762,12 +780,37 @@ impl<'a> CleanupOperation<'a> {
 
     /// Execute cleanup by re-evaluating the current dataset state.
     ///
+    /// An unresolved retained local reference skips managed `.blob` and `.payload`
+    /// deletion, logs a warning and, with metrics enabled, increments
+    /// `lance_cleanup_unresolved_local_reference_skips_total`. Use
+    /// [`Self::execute_with_report`] for execution warnings or [`Self::explain`]
+    /// for a preview that may differ if the dataset changes.
+    ///
     /// File removal returns `NotSupported` if the namespace cannot guarantee
     /// that version history is derived from storage. [`Self::explain`] remains available.
     pub async fn execute(&self) -> Result<RemovalStats> {
+        Ok(self.execute_with_report().await?.stats)
+    }
+
+    /// Execute once with the same semantics as [`Self::execute`], returning warnings
+    /// from that run without a separate preview.
+    ///
+    /// ```
+    /// # async fn example(operation: lance::dataset::cleanup::CleanupOperation<'_>) -> lance::Result<()> {
+    /// let report = operation.execute_with_report().await?;
+    /// for warning in report.warnings {
+    ///     tracing::warn!("{warning}");
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn execute_with_report(&self) -> Result<CleanupReport> {
         info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&self.dataset.table_state.uri);
         let cleanup = CleanupTask::new(self, CleanupAction::Execute)?;
-        Ok(cleanup.run().await?.stats)
+        let result = cleanup.run().await?;
+        Ok(CleanupReport {
+            warnings: result.warnings(),
+            stats: result.stats,
+        })
     }
 }
 

@@ -111,6 +111,7 @@ impl Inventory {
                         .last_modified
                         .is_none_or(|time| time >= threshold || time > watermark)
                     {
+                        super::telemetry::record_inventory("excluded");
                         continue;
                     }
                     entries
@@ -124,6 +125,7 @@ impl Inventory {
                             merge,
                         )
                         .await?;
+                    super::telemetry::record_inventory("admitted");
                 }
                 initialized = true;
                 Ok::<_, Error>(Snapshot {
@@ -132,7 +134,8 @@ impl Inventory {
                     spill_bytes: merge.spill_bytes() - start,
                 })
             })
-            .await?;
+            .await
+            .inspect_err(|_| super::telemetry::record_inventory("failed"))?;
         if entries.age != age {
             return Err(Error::invalid_input(
                 "Changing the minimum age after reading an inventory requires a new inventory",
@@ -141,7 +144,7 @@ impl Inventory {
         // Each replay has its own dataset merge. Include the shared snapshot
         // in its cumulative limit, without charging the initializer twice.
         if !initialized {
-            merge.charge(entries.spill_bytes)?;
+            merge.charge_replay(entries.spill_bytes)?;
         }
         Ok(entries.entries.clone().stream())
     }

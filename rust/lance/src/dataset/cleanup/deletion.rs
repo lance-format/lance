@@ -563,6 +563,9 @@ impl<'a> CleanupTask<'a> {
                         parent = dir_path.parent();
                     }
                 }
+                if self.fast_path && file.kind == CleanupFileKind::Data {
+                    telemetry::record_fast_path_candidate();
+                }
                 telemetry::record_candidate(file.kind);
                 Ok(file)
             });

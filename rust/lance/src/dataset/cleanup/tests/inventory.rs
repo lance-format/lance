@@ -84,6 +84,12 @@ async fn inventory_sweep(#[values(false, true)] fail: bool) -> Result<()> {
         });
     }
     let mut entries = entries.into_iter().map(Ok).collect::<Vec<_>>();
+    #[cfg(feature = "metrics")]
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    #[cfg(feature = "metrics")]
+    let admitted = if fail { 1 } else { entries.len() as u64 - 3 };
     if fail {
         entries.insert(1, Err(Error::invalid_input("incomplete inventory")));
     }
@@ -111,6 +117,25 @@ async fn inventory_sweep(#[values(false, true)] fail: bool) -> Result<()> {
         let stats = operation.execute().await?;
         assert_eq!(stats, preview.stats);
         assert_eq!(stats.old_versions, 1);
+    }
+    #[cfg(feature = "metrics")]
+    {
+        let count = cleanup_counters(&recorder);
+        assert_eq!(count(telemetry::METRIC_INVENTORY, "admitted"), admitted);
+        assert_eq!(
+            count(telemetry::METRIC_INVENTORY, "excluded"),
+            if fail { 0 } else { 3 }
+        );
+        assert_eq!(
+            count(telemetry::METRIC_INVENTORY, "failed"),
+            u64::from(fail)
+        );
+        assert_eq!(
+            count(telemetry::METRIC_SPILL_PARTITIONS, ""),
+            if fail { 0 } else { 2 }
+        );
+        assert_eq!(count(telemetry::METRIC_SPILL_BYTES, "") > 0, !fail);
+        assert_eq!(count(telemetry::METRIC_FAST_PATH_CANDIDATES, ""), 0);
     }
     fixture.assert_no_data_lists(&dataset);
     for (path, _, remove) in objects {

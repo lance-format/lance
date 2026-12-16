@@ -990,6 +990,33 @@ impl ExternalManifestStore for IdentifiedStore {
     }
 }
 
+#[cfg(feature = "metrics")]
+pub(super) fn cleanup_counters(
+    recorder: &metrics_util::debugging::DebuggingRecorder,
+) -> impl Fn(&str, &str) -> u64 {
+    let snapshot = recorder.snapshotter().snapshot().into_vec();
+    move |name, outcome| {
+        snapshot
+            .iter()
+            .filter_map(|(key, _, _, value)| {
+                let key = key.key();
+                let label = key
+                    .labels()
+                    .find(|l| l.key() == "outcome")
+                    .map_or("", |l| l.value());
+                match value {
+                    metrics_util::debugging::DebugValue::Counter(n)
+                        if key.name() == name && label == outcome =>
+                    {
+                        Some(*n)
+                    }
+                    _ => None,
+                }
+            })
+            .sum()
+    }
+}
+
 /// A cleanup run publishes one sample per phase and the counts each phase
 /// produced.
 #[cfg(feature = "metrics")]
