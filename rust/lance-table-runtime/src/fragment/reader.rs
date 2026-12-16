@@ -927,7 +927,12 @@ impl FragmentReader {
             })
             .collect::<Vec<_>>();
         let merged = if system_columns_only || base_reads.is_empty() {
-            let selected_rows = params.to_offsets_total(total_num_rows).len();
+            // An overlay-only read already knows its row count; expanding the
+            // selection to offsets would allocate one u32 per row.
+            let selected_rows = match &overlay_read {
+                Some(overlay_read) => overlay_read.selection.num_rows(),
+                None => params.to_offsets_total(total_num_rows).len(),
+            };
             Self::row_count_tasks(selected_rows as u64, batch_size)
         } else {
             // Read each data file, these reads should produce streams of equal sized

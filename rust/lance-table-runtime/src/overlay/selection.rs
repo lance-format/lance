@@ -100,7 +100,7 @@ impl OverlayReadSelection {
         }
     }
 
-    pub(super) fn num_rows(&self) -> usize {
+    pub(crate) fn num_rows(&self) -> usize {
         self.num_rows
     }
 
