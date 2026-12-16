@@ -19,12 +19,15 @@ use std::io::Cursor;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
 use lance_core::datatypes::{BlobHandling, Projection};
-use lance_core::{Error, Result};
+use lance_core::{
+    Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION, ROW_CREATED_AT_VERSION_FIELD, ROW_ID,
+    ROW_ID_FIELD, ROW_LAST_UPDATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION_FIELD, Result,
+};
 use lance_datafusion::pb;
 use lance_datafusion::substrait::{
     encode_substrait, parse_substrait, prune_schema_for_substrait, validate_substrait_expr,
@@ -160,15 +163,55 @@ pub fn filtered_read_exec_to_proto_with_table_v2(
     Ok(message)
 }
 
+/// The input schema a read's filters are encoded against: the dataset schema,
+/// followed by the row metadata columns (`_rowid`, `_rowaddr`,
+/// `_row_last_updated_at_version`, `_row_created_at_version`) that `filters`
+/// reference, in the order [`Projection::to_schema`] appends them.
+///
+/// The encoded message carries this schema, so a decoder resolves those
+/// columns without knowing which ones the filters use. Callers that encode a
+/// read's filters themselves should prune the result with
+/// [`prune_schema_for_substrait`], as this module does.
+pub fn filter_input_schema<'a>(
+    dataset_schema: &ArrowSchema,
+    filters: impl IntoIterator<Item = &'a Expr>,
+) -> ArrowSchema {
+    let referenced: Vec<String> = filters
+        .into_iter()
+        .flat_map(|filter| filter.column_refs())
+        .map(|column| column.name.clone())
+        .collect();
+    let row_metadata = [
+        (ROW_ID, &*ROW_ID_FIELD),
+        (ROW_ADDR, &*ROW_ADDR_FIELD),
+        (
+            ROW_LAST_UPDATED_AT_VERSION,
+            &*ROW_LAST_UPDATED_AT_VERSION_FIELD,
+        ),
+        (ROW_CREATED_AT_VERSION, &*ROW_CREATED_AT_VERSION_FIELD),
+    ]
+    .into_iter()
+    .filter(|(name, _)| {
+        referenced.iter().any(|column| column == name) && dataset_schema.index_of(name).is_err()
+    })
+    .map(|(_, field)| Arc::new(field.clone()));
+    let fields: Vec<Arc<ArrowField>> = dataset_schema
+        .fields()
+        .iter()
+        .cloned()
+        .chain(row_metadata)
+        .collect();
+    ArrowSchema::new_with_metadata(fields, dataset_schema.metadata().clone())
+}
+
 fn encode_filtered_read(
     exec: &FilteredReadExec,
     state: &SessionState,
     table: pb::TableIdentifier,
 ) -> Result<pb::FilteredReadExecProto> {
     exec.dataset().ensure_published()?;
-    let dataset_schema: ArrowSchema = exec.dataset().schema().into();
     let plan = exec.plan();
-    for expr in exec
+    let filters: Vec<&Expr> = exec
         .options()
         .refine_filter
         .iter()
@@ -177,13 +220,15 @@ fn encode_filtered_read(
             plan.iter()
                 .flat_map(|plan| plan.filters.values().map(AsRef::as_ref)),
         )
-    {
-        validate_substrait_expr(expr, &dataset_schema)?;
+        .collect();
+    let input_schema = filter_input_schema(&exec.dataset().schema().into(), filters.clone());
+    for expr in filters {
+        validate_substrait_expr(expr, &input_schema)?;
     }
-    // Use the pruned dataset schema for filter encoding — filters can reference columns
+    // Use the pruned input schema for filter encoding — filters can reference columns
     // outside the projection (e.g. SELECT name WHERE age > 10), and some dataset columns
     // may have types that Substrait cannot serialize (e.g. FixedSizeList, Float16).
-    let filter_schema = Arc::new(prune_schema_for_substrait(&exec.dataset().schema().into()));
+    let filter_schema = Arc::new(prune_schema_for_substrait(&input_schema));
     let options = fr_options_to_proto(exec.options(), &filter_schema, state)?;
 
     let plan = match plan {
@@ -2264,6 +2309,106 @@ mod tests {
         assert!(back.filters.contains_key(&1));
         // After roundtrip, the decoded expressions should be shared via Arc too
         assert!(Arc::ptr_eq(&back.filters[&0], &back.filters[&1]));
+    }
+
+    /// A filter on row metadata columns encodes against those columns, and the
+    /// decoded read returns the rows the original read returns.
+    #[rstest]
+    #[case::unplanned(false)]
+    #[case::planned(true)]
+    #[tokio::test]
+    async fn test_exec_roundtrip_row_metadata_filter(#[case] planned: bool) {
+        use crate::dataset::WriteParams;
+        use datafusion_expr::{col, lit};
+        use lance_datagen::{BatchCount, RowCount};
+
+        let mut dataset = gen_batch()
+            .col("x", array::step::<UInt32Type>())
+            .into_ram_dataset_with_params(
+                FragmentCount::from(2),
+                FragmentRowCount::from(50),
+                Some(WriteParams {
+                    max_rows_per_file: 50,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let first_version = dataset.manifest.version;
+        let appended = gen_batch()
+            .col("x", array::step_custom::<UInt32Type>(1000, 1))
+            .into_reader_rows(RowCount::from(10), BatchCount::from(1));
+        dataset.append(appended, None).await.unwrap();
+        let dataset = Arc::new(dataset);
+
+        let filter = col(ROW_LAST_UPDATED_AT_VERSION)
+            .gt(lit(first_version))
+            .and(col(ROW_CREATED_AT_VERSION).gt(lit(first_version)))
+            .or(col(ROW_ID).lt(lit(3_u64)));
+        let projection = dataset
+            .empty_projection()
+            .union_column("x", OnMissing::Error)
+            .unwrap()
+            .with_row_created_at_version();
+        let options = FilteredReadOptions::new(projection)
+            .with_filter(None, Some(filter))
+            .unwrap();
+        let exec = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+        if planned {
+            exec.get_or_create_plan(Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+        }
+        let state = SessionContext::new().state();
+        let proto = filtered_read_exec_to_proto(&exec, &state).await.unwrap();
+        let wire_schema = schema_from_bytes(
+            proto
+                .options
+                .as_ref()
+                .unwrap()
+                .filter_schema_ipc
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut wire_columns: Vec<&str> = wire_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect();
+        assert_eq!(
+            wire_columns.split_off(1),
+            [ROW_ID, ROW_LAST_UPDATED_AT_VERSION, ROW_CREATED_AT_VERSION]
+        );
+        assert_eq!(proto.plan.is_some(), planned);
+
+        let decoded = filtered_read_exec_from_proto(proto, Some(dataset.clone()), None, &state)
+            .await
+            .unwrap();
+        let read = |exec: FilteredReadExec| async move {
+            let batches = collect(Arc::new(exec), Arc::new(TaskContext::default()))
+                .await
+                .unwrap();
+            let mut rows: Vec<(u32, u64)> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let x = batch["x"].as_primitive::<UInt32Type>().clone();
+                    let created = batch[ROW_CREATED_AT_VERSION]
+                        .as_primitive::<arrow_array::types::UInt64Type>()
+                        .clone();
+                    (0..batch.num_rows()).map(move |i| (x.value(i), created.value(i)))
+                })
+                .collect();
+            rows.sort_unstable();
+            rows
+        };
+        let expected: Vec<(u32, u64)> = (0..3)
+            .map(|x| (x, first_version))
+            .chain((1000..1010).map(|x| (x, dataset.manifest.version)))
+            .collect();
+        assert_eq!(read(exec).await, expected);
+        assert_eq!(read(decoded).await, expected);
     }
 
     /// A planned read hands every fragment the same filter, so the encoded
