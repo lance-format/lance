@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use crate::caches::{IndexMetadataKey, ManifestKey, ManifestTransactionKey, TransactionKey};
 use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs};
 
-pub(crate) mod loads;
+pub mod loads;
 mod tagged_manifest;
 mod tagged_reader;
 pub use tagged_manifest::TaggedManifest;
@@ -1090,7 +1090,8 @@ impl Table {
                 },
             )
             .await?;
-        *manifest_location = loaded.location;
+        manifest_location.size = loaded.location.size;
+        manifest_location.e_tag = loaded.location.e_tag;
         Ok((loaded.manifest, loaded.indices))
     }
 

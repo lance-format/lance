@@ -91,6 +91,7 @@ impl TableSession {
     /// (not externally supplied or shared across independent sessions).
     #[doc(hidden)]
     pub fn with_private_metadata_cache(mut self) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.metadata_cache_is_shared = false;
         self
     }
@@ -279,6 +280,7 @@ impl TableSession {
         mut self,
         policy: UnregisteredExternalBlobPolicy,
     ) -> Self {
+        self.manifest_loads = ManifestLoads::default();
         self.unregistered_external_blob_policy = policy;
         self
     }

@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use lance_core::error::CloneableError;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, Manifest};
@@ -21,17 +20,18 @@ struct ManifestLoadKey {
     version: u64,
     size: Option<u64>,
     e_tag: Option<String>,
+    identity: Option<String>,
     prefetched_expected_size: Option<Option<u64>>,
 }
 
 #[derive(Clone)]
-pub(crate) struct LoadedManifest {
-    pub(crate) location: ManifestLocation,
-    pub(crate) manifest: Arc<Manifest>,
-    pub(crate) indices: Option<Arc<Vec<IndexMetadata>>>,
+pub struct LoadedManifest {
+    pub location: ManifestLocation,
+    pub manifest: Arc<Manifest>,
+    pub indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
-type Load = OnceCell<std::result::Result<LoadedManifest, CloneableError>>;
+type Load = OnceCell<LoadedManifest>;
 
 #[derive(Default)]
 struct ActiveLoad {
@@ -40,7 +40,7 @@ struct ActiveLoad {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct ManifestLoads(Arc<Mutex<HashMap<Arc<ManifestLoadKey>, ActiveLoad>>>);
+pub struct ManifestLoads(Arc<Mutex<HashMap<Arc<ManifestLoadKey>, ActiveLoad>>>);
 
 struct PendingLoad<'a> {
     loads: &'a ManifestLoads,
@@ -63,7 +63,7 @@ impl Drop for PendingLoad<'_> {
 }
 
 impl ManifestLoads {
-    pub(crate) async fn load<Fut: Future<Output = Result<LoadedManifest>>>(
+    pub async fn load<Fut: Future<Output = Result<LoadedManifest>>>(
         &self,
         store: &ObjectStore,
         location: &ManifestLocation,
@@ -79,6 +79,7 @@ impl ManifestLoads {
             version: location.version,
             size: location.size,
             e_tag: location.e_tag.clone(),
+            identity: location.identity.clone(),
             prefetched_expected_size: tail.map(|tail| tail.expected_size),
         });
         let cell = {
@@ -95,13 +96,128 @@ impl ManifestLoads {
             key,
             cell,
         };
-        // OnceCell lets a waiter take over if the initializing caller is
-        // cancelled. A completed error is shared with the current waiters.
-        pending
-            .cell
-            .get_or_init(|| async { loader().await.map_err(CloneableError::new) })
+        // A failure or cancellation leaves the cell empty so a waiter can retry
+        // and receive its own error with the original variant.
+        pending.cell.get_or_try_init(loader).await.cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{pending, ready};
+    use std::pin::pin;
+
+    use futures::poll;
+    use lance_table::io::commit::ManifestNamingScheme;
+    use tokio::sync::oneshot;
+
+    fn fixture() -> LoadedManifest {
+        LoadedManifest {
+            location: ManifestLocation {
+                path: Path::from("test.manifest"),
+                size: Some(64),
+                version: 1,
+                naming_scheme: ManifestNamingScheme::V2,
+                e_tag: Some("generation-1".into()),
+                identity: None,
+                last_modified: None,
+            },
+            manifest: Arc::new(Manifest::new(
+                lance_core::datatypes::Schema::default(),
+                Arc::new(Vec::new()),
+                Default::default(),
+                HashMap::new(),
+            )),
+            indices: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_callers_share_success_until_last_caller_leaves() {
+        let loads = ManifestLoads::default();
+        let uri = "memory://";
+        let (store, _) = ObjectStore::from_uri(uri).await.unwrap();
+        let fixture = fixture();
+        let location = &fixture.location;
+        let (send, receive) = oneshot::channel();
+        let mut first = pin!(loads.load(&store, location, uri, None, || async {
+            receive.await.unwrap();
+            Ok(fixture.clone())
+        }));
+        assert!(poll!(&mut first).is_pending());
+        let mut second = pin!(loads.load(&store, location, uri, None, || async {
+            panic!("the first caller should load the manifest");
+        }));
+        assert!(poll!(&mut second).is_pending());
+
+        send.send(()).unwrap();
+        let first = first.await.unwrap();
+        assert_eq!(loads.0.lock().unwrap().len(), 1);
+        let second = second.await.unwrap();
+        assert!(Arc::ptr_eq(&first.manifest, &second.manifest));
+        assert!(loads.0.lock().unwrap().is_empty());
+
+        let later = loads
+            .load(&store, location, uri, None, || {
+                let mut next = fixture.clone();
+                next.manifest = Arc::new(fixture.manifest.as_ref().clone());
+                ready(Ok(next))
+            })
             .await
-            .clone()
-            .map_err(CloneableError::into_inner)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first.manifest, &later.manifest));
+        assert!(loads.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiter_takes_over_cancelled_load() {
+        let loads = ManifestLoads::default();
+        let uri = "memory://";
+        let (store, _) = ObjectStore::from_uri(uri).await.unwrap();
+        let fixture = fixture();
+        let location = &fixture.location;
+        let mut first = Box::pin(loads.load(&store, location, uri, None, pending));
+        assert!(poll!(&mut first).is_pending());
+        let mut second =
+            pin!(loads.load(&store, location, uri, None, || ready(Ok(fixture.clone()))));
+        assert!(poll!(&mut second).is_pending());
+
+        drop(first);
+        let loaded = second.await.unwrap();
+        assert!(Arc::ptr_eq(&loaded.manifest, &fixture.manifest));
+        assert!(loads.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn each_failed_caller_gets_its_own_error_variant() {
+        let loads = ManifestLoads::default();
+        let uri = "memory://";
+        let (store, _) = ObjectStore::from_uri(uri).await.unwrap();
+        let fixture = fixture();
+        let location = &fixture.location;
+        let (send, receive) = oneshot::channel();
+        let mut first = pin!(loads.load(&store, location, uri, None, || async {
+            receive.await.unwrap();
+            Err(Error::internal("first caller failed".to_owned()))
+        }));
+        assert!(poll!(&mut first).is_pending());
+        let mut second = pin!(loads.load(&store, location, uri, None, || {
+            ready(Err(Error::not_found("second caller failed")))
+        }));
+        assert!(poll!(&mut second).is_pending());
+
+        send.send(()).unwrap();
+        let Err(first) = first.await else {
+            panic!("expected first error")
+        };
+        assert!(matches!(first, Error::Internal { .. }));
+        assert!(first.to_string().contains("first caller failed"));
+        let Err(second) = second.await else {
+            panic!("expected second error")
+        };
+        assert!(matches!(second, Error::NotFound { .. }));
+        assert!(second.to_string().contains("second caller failed"));
+        assert!(loads.0.lock().unwrap().is_empty());
     }
 }
