@@ -63,7 +63,6 @@ use deletion::{create_delete_limiter, validate_delete_concurrency, validate_dele
 use expiry::VersionExpiry;
 pub use external_merge::PayloadMergeConfig;
 use managed_blobs::ManagedScanKey;
-use mem_wal::MemWalBlobProtection;
 use policy::build_cleanup_operation;
 use retention::validate_retention_policy;
 pub use retention::{CleanupRule, RetentionPolicy, parse_cleanup_policy};
@@ -490,8 +489,10 @@ struct CleanupInspection {
     /// `_fri/` garbage collection is skipped for the run rather than risking
     /// row maps the branch references invisibly.
     skip_frag_reuse_gc: bool,
-    /// Live MemWAL generation protection for `_blobs/` GC.
-    mem_wal_blobs: MemWalBlobProtection,
+    /// Skip `_blobs/` and sidecar GC when MemWAL state cannot be inspected.
+    skip_managed_blob_gc: bool,
+    /// Min protected MemWAL generation per `dir_id` (`None` = protect all generations).
+    mem_wal_blob_floors: HashMap<String, Option<HashMap<uuid::Uuid, u64>>>,
     /// The earliest timestamp of all retained manifests.
     earliest_retained_manifest_time: Option<DateTime<Utc>>,
     /// The latest timestamp of all manifests that will be removed.
@@ -1143,9 +1144,8 @@ impl<'a> CleanupTask<'a> {
         let expiry = expiry
             .with_tagged(tagged_versions)
             .with_branch_held(branch_held);
-        // Inspect live MemWAL generation floors before scanning base-table
-        // manifests so any generation already closed in Phase 1 has its
-        // compacted blobs observed in Phase 2 (`process_manifests`).
+        // Snapshot MemWAL generation floors before scanning base manifests so
+        // any generation already closed here is observed in `process_manifests`.
         self.inspect_mem_wal_managed_blobs(&mut inspection).await;
         let inspection = {
             let _phase = telemetry::PhaseTimer::start("manifest_sweep");

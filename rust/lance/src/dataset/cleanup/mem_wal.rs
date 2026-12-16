@@ -1,32 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Discovery and generation-based protection of managed blobs owned by live
-//! MemWAL state.
+//! Generation-based protection for MemWAL managed blobs under `_blobs/`.
 //!
-//! MemWAL writers (`ShardWriter`) store managed blob payloads directly under
-//! the base table's `_blobs/` directory with generation-tagged filenames:
-//!
-//! ```text
-//! {base}/_blobs/{blob_uuid}.mw.{shard_id}.{generation}.blob           (legacy dir_id == "")
-//! {base}/_blobs/{blob_uuid}.mw_{dir_id}.{shard_id}.{generation}.blob  (named dir_id)
-//! ```
-//!
-//! Each shard's minimum protected generation (`min_protected_generation`) is
-//! computed in Phase 1 (before scanning base-table manifests) from a single
-//! bulk listing of `{base}/{mem_wal_dir}/` plus one `ShardManifest` GET per
-//! shard — requiring zero WAL entry reads and zero SSTable opens:
-//!
-//! - Generations `>= min_protected_generation` are unconditionally skipped
-//!   during `_blobs/` GC (even when `delete_unverified = true`).
-//! - Generations `< min_protected_generation` fall through to normal base-table
-//!   `_blobs/` garbage collection (compacted blobs stay protected by retained
-//!   base manifests and are reclaimed when those versions expire; unreferenced
-//!   orphans follow normal `delete_unverified` / `UNVERIFIED_THRESHOLD_DAYS`
-//!   rules).
-//! - Any MemWAL directory discovered only during Phase 2 (`process_manifests`,
-//!   e.g. from a dataset handle opened before MemWAL initialization) has all of
-//!   its generation-tagged blobs skipped for this run.
+//! Phase 1 computes each shard's minimum protected generation from one bulk
+//! listing plus one `ShardManifest` GET per shard (no WAL or SSTable reads).
+//! Generations `>= floor` are kept; older ones fall through to normal `_blobs/` GC.
 
 use std::collections::{HashMap, HashSet};
 
@@ -50,40 +29,14 @@ use crate::dataset::mem_wal::util::{
 use crate::index::DatasetIndexExt;
 use crate::index::mem_wal::load_mem_wal_index_details;
 
-/// MemWAL generation-level protection state for `_blobs/` garbage collection.
-#[derive(Debug, Default)]
-pub(super) struct MemWalBlobProtection {
-    /// Per-`dir_id` protection state:
-    /// - `Some(floors)`: inspected before Phase 2; skip generations `>= floors[shard_id]`.
-    /// - `None`: discovered only during Phase 2 (`process_manifests`); skip all generations.
-    dirs: HashMap<String, Option<HashMap<Uuid, u64>>>,
-    /// Set on any unexpected error inspecting MemWAL metadata: skip `_blobs/`
-    /// and sidecar GC for the run rather than risking live MemWAL payloads.
-    pub(super) skip_gc: bool,
-}
-
-impl MemWalBlobProtection {
-    fn record_inspected_dir(&mut self, dir_id: String, shard_floors: HashMap<Uuid, u64>) {
-        self.dirs.insert(dir_id, Some(shard_floors));
-    }
-
-    /// Record a `dir_id` seen on a retained base manifest during Phase 2.
-    ///
-    /// Directories already inspected in Phase 1 keep their shard generation
-    /// floors; late-discovered directories (e.g. from a stale handle) default
-    /// to `None`, protecting all of their generation-tagged blobs for this run.
-    pub(super) fn record_retained_dir(&mut self, dir_id: String) {
-        self.dirs.entry(dir_id).or_insert(None);
-    }
-
-    /// Returns `true` when `relative_path` is a MemWAL generation-tagged blob
-    /// owned by a live generation or a late-discovered MemWAL directory.
-    pub(super) fn is_protected(&self, relative_path: &Path) -> bool {
+impl CleanupInspection {
+    /// Whether `relative_path` belongs to a live MemWAL generation or late-discovered directory.
+    pub(super) fn is_mem_wal_blob_protected(&self, relative_path: &Path) -> bool {
         let Some((dir_id, shard_id, generation)) = parse_mem_wal_managed_blob_path(relative_path)
         else {
             return false;
         };
-        match self.dirs.get(&dir_id) {
+        match self.mem_wal_blob_floors.get(&dir_id) {
             Some(None) => true,
             Some(Some(floors)) => floors
                 .get(&shard_id)
@@ -93,17 +46,13 @@ impl MemWalBlobProtection {
     }
 }
 
-/// Per-shard summary collected from a single bulk listing of `{base}/{mem_wal_dir}/`.
 #[derive(Debug, Default)]
 struct ShardListing {
-    /// Highest manifest version found under `{shard_id}/manifest/*.binpb`.
     max_manifest_version: Option<u64>,
-    /// Smallest generation `G` with a committed `{hash}_gen_{G}/_versions/...`
-    /// directory still present on disk.
     min_on_disk_sstable_gen: Option<u64>,
 }
 
-/// Parse `{random_hash}_gen_{generation}` SSTable directory names into `generation`.
+/// Parse `{hash}_gen_{generation}` SSTable directory names.
 fn parse_sstable_generation(name: &str) -> Option<u64> {
     let (prefix, generation) = name.rsplit_once("_gen_")?;
     if prefix.is_empty() {
@@ -112,8 +61,7 @@ fn parse_sstable_generation(name: &str) -> Option<u64> {
     generation.parse::<u64>().ok()
 }
 
-/// Read a specific shard manifest version directly (1 GET request).
-/// Returns `Ok(None)` if that version was pruned concurrently (`NotFound`).
+/// Read one shard manifest version; returns `Ok(None)` if concurrently pruned.
 async fn read_shard_manifest_at_version(
     store: &ObjectStore,
     base: &Path,
@@ -145,15 +93,10 @@ async fn read_shard_manifest_at_version(
 }
 
 impl<'a> CleanupTask<'a> {
-    /// Inspect live MemWAL directories referenced by the initiating dataset
-    /// snapshot before Phase 2 `process_manifests`, populating
-    /// `inspection.mem_wal_blobs`.
-    ///
-    /// Fails closed: any unexpected error loading indexes, listing MemWAL
-    /// state, or reading a shard manifest sets `inspection.mem_wal_blobs.skip_gc`.
+    /// Snapshot live MemWAL generation floors before Phase 2; fails closed on error.
     pub(super) async fn inspect_mem_wal_managed_blobs(&self, inspection: &mut CleanupInspection) {
         let dir_ids = self.initial_mem_wal_dir_ids(inspection).await;
-        if dir_ids.is_empty() || inspection.mem_wal_blobs.skip_gc {
+        if dir_ids.is_empty() || inspection.skip_managed_blob_gc {
             return;
         }
         if !self.should_inspect_mem_wal(inspection).await {
@@ -163,9 +106,7 @@ impl<'a> CleanupTask<'a> {
         for dir_id in dir_ids {
             match self.inspect_mem_wal_dir(&dir_id).await {
                 Ok(floors) => {
-                    inspection
-                        .mem_wal_blobs
-                        .record_inspected_dir(dir_id, floors);
+                    inspection.mem_wal_blob_floors.insert(dir_id, Some(floors));
                 }
                 Err(error) => {
                     warn!(
@@ -175,7 +116,7 @@ impl<'a> CleanupTask<'a> {
                         "Cannot inspect MemWAL managed blob state; \
                          skipping managed blob garbage collection for this run"
                     );
-                    inspection.mem_wal_blobs.skip_gc = true;
+                    inspection.skip_managed_blob_gc = true;
                     break;
                 }
             }
@@ -193,7 +134,7 @@ impl<'a> CleanupTask<'a> {
                     "Cannot load dataset indexes to check MemWAL references; \
                      skipping managed blob garbage collection for this run"
                 );
-                inspection.mem_wal_blobs.skip_gc = true;
+                inspection.skip_managed_blob_gc = true;
                 return dir_ids;
             }
         };
@@ -211,7 +152,7 @@ impl<'a> CleanupTask<'a> {
                             "Cannot decode MemWAL index details; \
                              skipping managed blob garbage collection for this run"
                         );
-                        inspection.mem_wal_blobs.skip_gc = true;
+                        inspection.skip_managed_blob_gc = true;
                         return HashSet::new();
                     }
                 }
@@ -220,8 +161,7 @@ impl<'a> CleanupTask<'a> {
         dir_ids
     }
 
-    /// Skip MemWAL I/O on tables that have no blob columns and no existing
-    /// files in `_blobs/`.
+    /// Skip MemWAL I/O when the table has no blob columns and `_blobs/` is empty.
     async fn should_inspect_mem_wal(&self, inspection: &mut CleanupInspection) -> bool {
         if self
             .dataset
@@ -249,7 +189,7 @@ impl<'a> CleanupTask<'a> {
                     "Cannot check _blobs directory for MemWAL cleanup; \
                      skipping managed blob garbage collection for this run"
                 );
-                inspection.mem_wal_blobs.skip_gc = true;
+                inspection.skip_managed_blob_gc = true;
                 false
             }
         }
@@ -259,9 +199,7 @@ impl<'a> CleanupTask<'a> {
         let store = &self.dataset.table_state.object_store;
         let prefix = mem_wal_path(&self.dataset.table_state.base, dir_id);
 
-        // Single bulk listing of `{base}/{mem_wal_dir}/` discovers every shard,
-        // its highest manifest version, and its smallest committed on-disk
-        // SSTable generation.
+        // Discover shards, latest manifest versions, and committed on-disk SSTable gens.
         let mut shards: HashMap<Uuid, ShardListing> = HashMap::new();
         let mut listing = store.read_dir_all(&prefix, None);
         while let Some(item) = listing.next().await {
@@ -302,9 +240,7 @@ impl<'a> CleanupTask<'a> {
                     }
                 }
                 name => {
-                    // Only treat an on-disk SSTable directory as committed when
-                    // it contains `_versions/`, so crashed partial flushes do
-                    // not pin closed generations indefinitely.
+                    // Require `_versions/` so crashed partial flushes do not pin old gens.
                     if let Some(generation) = parse_sstable_generation(name)
                         && rel_parts.next().is_some_and(|p| p.as_ref() == "_versions")
                     {
@@ -345,8 +281,7 @@ impl<'a> CleanupTask<'a> {
         let base = &self.dataset.table_state.base;
 
         let Some(max_version) = listing.max_manifest_version else {
-            // A shard directory exists with no manifest yet; conservatively
-            // protect all 1-based generations until a manifest lands.
+            // No manifest yet; protect all 1-based generations.
             return Ok(1);
         };
 
@@ -355,8 +290,7 @@ impl<'a> CleanupTask<'a> {
             {
                 Some(manifest) => manifest,
                 None => {
-                    // Listed manifest version was pruned concurrently; fall back
-                    // once to scanning the shard's current latest manifest.
+                    // Concurrently pruned; fall back to current latest manifest.
                     let manifest_store =
                         ShardManifestStore::new(store.clone(), base, dir_id, shard_id, 2);
                     match manifest_store.refresh_latest().await? {
@@ -366,6 +300,7 @@ impl<'a> CleanupTask<'a> {
                 }
             };
 
+        // Cover both manifest and on-disk SSTables (flushed but not yet in manifest or still read).
         let min_manifest_sstable_gen = manifest.sstables.iter().map(|s| s.generation).min();
         let min_sstable_gen = match (min_manifest_sstable_gen, listing.min_on_disk_sstable_gen) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -373,9 +308,7 @@ impl<'a> CleanupTask<'a> {
             (None, None) => None,
         };
 
-        // Always protect `current_generation` and above (even if `Sealed`,
-        // because `drop_mem_wal` rollback can reactivate a sealed shard and
-        // resume writing at `current_generation`).
+        // Always protect >= current_generation (a Sealed shard can be reactivated).
         Ok(match min_sstable_gen {
             Some(sstable_gen) => sstable_gen.min(manifest.current_generation),
             None => manifest.current_generation,
@@ -391,11 +324,8 @@ mod tests {
     fn test_parse_sstable_generation() {
         assert_eq!(parse_sstable_generation("a1b2c3d4_gen_1"), Some(1));
         assert_eq!(parse_sstable_generation("deadbeef_gen_42"), Some(42));
-        assert_eq!(parse_sstable_generation("wal"), None);
-        assert_eq!(parse_sstable_generation("manifest"), None);
-        assert_eq!(parse_sstable_generation("blobs_1"), None);
-        assert_eq!(parse_sstable_generation("_gen_1"), None);
-        assert_eq!(parse_sstable_generation("a1b2c3d4_gen_abc"), None);
-        assert_eq!(parse_sstable_generation("a1b2c3d4_gen_"), None);
+        for invalid in ["wal", "manifest", "_gen_1", "a1b2_gen_abc", "a1b2_gen_"] {
+            assert_eq!(parse_sstable_generation(invalid), None);
+        }
     }
 }

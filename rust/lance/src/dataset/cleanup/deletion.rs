@@ -134,7 +134,7 @@ impl<'a> CleanupTask<'a> {
         if inspection.skip_local_data_gc {
             warn!(target: "lance::dataset::cleanup", "Skipping local data garbage collection because a retained base is unresolved");
         }
-        if inspection.mem_wal_blobs.skip_gc {
+        if inspection.skip_managed_blob_gc {
             warn!(target: "lance::dataset::cleanup", "Skipping managed blob garbage collection because MemWAL references could not be inspected");
         }
         debug!(target: "lance::dataset::cleanup", summary_hits = inspection.summary_hits, summary_fallbacks = inspection.summary_fallbacks, "managed blob summary reads");
@@ -324,7 +324,7 @@ impl<'a> CleanupTask<'a> {
                     }))
                 })
                 .boxed()
-        } else if inspection.mem_wal_blobs.skip_gc {
+        } else if inspection.skip_managed_blob_gc {
             build_listing_stream(data_dir.clone(), unmodified_since)
         } else {
             stream::select(
@@ -412,7 +412,7 @@ impl<'a> CleanupTask<'a> {
                 CleanupFileKind::Data,
             ),
         ];
-        if !inspection.mem_wal_blobs.skip_gc {
+        if !inspection.skip_managed_blob_gc {
             local_staging_roots.push((blobs_dir.clone(), CleanupFileKind::Data));
         }
         if self.fast_path {
@@ -451,7 +451,7 @@ impl<'a> CleanupTask<'a> {
                     .read_local_staging_files(&dir)
                     .try_filter_map(move |meta| {
                         let is_protected = is_blobs_dir
-                            && inspection_ref.mem_wal_blobs.is_protected(&remove_prefix(
+                            && inspection_ref.is_mem_wal_blob_protected(&remove_prefix(
                                 &meta.location,
                                 &self.dataset.table_state.base,
                             ));
@@ -1087,7 +1087,7 @@ impl<'a> CleanupTask<'a> {
         {
             return Ok(None);
         }
-        if inspection.mem_wal_blobs.skip_gc
+        if inspection.skip_managed_blob_gc
             && matches!(
                 file.reference,
                 FileReference::ManagedBlob(_) | FileReference::BlobSidecar { .. }
@@ -1096,7 +1096,7 @@ impl<'a> CleanupTask<'a> {
             return Ok(None);
         }
         if matches!(file.reference, FileReference::ManagedBlob(_))
-            && inspection.mem_wal_blobs.is_protected(&relative_path)
+            && inspection.is_mem_wal_blob_protected(&relative_path)
         {
             return Ok(None);
         }

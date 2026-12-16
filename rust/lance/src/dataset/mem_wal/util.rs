@@ -171,19 +171,8 @@ pub fn mem_wal_path(base_path: &Path, dir_id: &str) -> Path {
     base_path.clone().join(mem_wal_dir_name(dir_id))
 }
 
-/// Filename suffix (inserted between `<blob_uuid>.` and `.blob`) for managed
-/// blobs written by a MemWAL shard generation directly under `{base}/_blobs/`.
-///
-/// Format:
-/// - Legacy (`dir_id == ""`): `mw.{shard_id}.{generation}`
-/// - Named (`dir_id != ""`): `mw_{dir_id}.{shard_id}.{generation}`
-///
-/// Combined with `<blob_uuid>` and `.blob`, this produces flat keys:
-/// - `_blobs/{blob_uuid}.mw.{shard_id}.{generation}.blob`
-/// - `_blobs/{blob_uuid}.mw_{dir_id}.{shard_id}.{generation}.blob`
-///
-/// Leading with `<blob_uuid>` preserves S3 key-prefix scatter and avoids
-/// nested generation directories under `_blobs/`.
+/// Suffix between `<blob_uuid>.` and `.blob` for MemWAL blobs under `_blobs/`:
+/// `mw.{shard_id}.{gen}` (legacy `""`) or `mw_{dir_id}.{shard_id}.{gen}`.
 pub fn mem_wal_blobs_suffix(dir_id: &str, shard_id: &Uuid, generation: u64) -> String {
     debug_assert!(
         !dir_id.contains(['.', '/', '#']),
@@ -196,15 +185,8 @@ pub fn mem_wal_blobs_suffix(dir_id: &str, shard_id: &Uuid, generation: u64) -> S
     }
 }
 
-/// Parse a dataset-relative path under `_blobs/` to see if it belongs to a
-/// MemWAL shard generation:
-/// - Legacy (`dir_id == ""`): `_blobs/{blob_uuid}.mw.{shard_id}.{generation}.blob`
-/// - Named (`dir_id != ""`): `_blobs/{blob_uuid}.mw_{dir_id}.{shard_id}.{generation}.blob`
-///
-/// Also matches hidden `LocalFileSystem` staging files carrying a `#<digits>`
-/// suffix after `.blob`.
-///
-/// Returns `(dir_id, shard_id, generation)` when matched.
+/// Parse `_blobs/{blob_uuid}.mw[_{dir_id}].{shard_id}.{gen}.blob[#<digits>]`
+/// (including `LocalFileSystem` `#<digits>` staging files) into `(dir_id, shard_id, generation)`.
 pub fn parse_mem_wal_managed_blob_path(relative_path: &Path) -> Option<(String, Uuid, u64)> {
     let mut parts = relative_path.parts();
     if parts.next()?.as_ref() != "_blobs" {
@@ -432,85 +414,36 @@ mod tests {
         let blob_id = Uuid::parse_str("9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d").unwrap();
         let shard_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
 
-        let legacy_suffix = mem_wal_blobs_suffix("", &shard_id, 3);
-        assert_eq!(legacy_suffix, "mw.550e8400-e29b-41d4-a716-446655440000.3");
-        let legacy_blob = Path::parse(format!("_blobs/{blob_id}.{legacy_suffix}.blob")).unwrap();
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(&legacy_blob),
-            Some((String::new(), shard_id, 3))
-        );
+        for (dir_id, gen_num, expected) in [
+            ("", 3, format!("mw.{shard_id}.3")),
+            ("a1b2c3d4", 12, format!("mw_a1b2c3d4.{shard_id}.12")),
+            ("mw", 1, format!("mw_mw.{shard_id}.1")),
+        ] {
+            let suffix = mem_wal_blobs_suffix(dir_id, &shard_id, gen_num);
+            assert_eq!(suffix, expected);
+            for ext in ["", "#12345"] {
+                let path = Path::parse(format!("_blobs/{blob_id}.{suffix}.blob{ext}")).unwrap();
+                assert_eq!(
+                    parse_mem_wal_managed_blob_path(&path),
+                    Some((dir_id.to_string(), shard_id, gen_num))
+                );
+            }
+        }
 
-        let dir_suffix = mem_wal_blobs_suffix("a1b2c3d4", &shard_id, 12);
-        assert_eq!(
-            dir_suffix,
-            "mw_a1b2c3d4.550e8400-e29b-41d4-a716-446655440000.12"
-        );
-        let dir_blob = Path::parse(format!("_blobs/{blob_id}.{dir_suffix}.blob")).unwrap();
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(&dir_blob),
-            Some(("a1b2c3d4".to_string(), shard_id, 12))
-        );
-
-        // `dir_id == "mw"` remains distinct from legacy `""` (`mw_mw` vs `mw`).
-        let mw_suffix = mem_wal_blobs_suffix("mw", &shard_id, 1);
-        assert_eq!(mw_suffix, "mw_mw.550e8400-e29b-41d4-a716-446655440000.1");
-        let mw_blob = Path::parse(format!("_blobs/{blob_id}.{mw_suffix}.blob")).unwrap();
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(&mw_blob),
-            Some(("mw".to_string(), shard_id, 1))
-        );
-
-        // Hidden LocalFileSystem staging file (`#<digits>`) matches too.
-        let staging_blob =
-            Path::parse(format!("_blobs/{blob_id}.{dir_suffix}.blob#12345")).unwrap();
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(&staging_blob),
-            Some(("a1b2c3d4".to_string(), shard_id, 12))
-        );
-
-        // Non-MemWAL or malformed paths return None.
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(
-                &Path::parse(format!("_blobs/{blob_id}.blob")).unwrap()
-            ),
-            None
-        );
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(
-                &Path::parse(format!("_blobs/{blob_id}.mw_.{shard_id}.1.blob")).unwrap()
-            ),
-            None
-        );
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(
-                &Path::parse(format!("_blobs/not-a-uuid.mw.{shard_id}.1.blob")).unwrap()
-            ),
-            None
-        );
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(
-                &Path::parse(format!("_blobs/{blob_id}.mw.not-a-uuid.1.blob")).unwrap()
-            ),
-            None
-        );
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(
-                &Path::parse(format!("_blobs/{blob_id}.mw.{shard_id}.notnum.blob")).unwrap()
-            ),
-            None
-        );
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(
-                &Path::parse(format!("_blobs/{blob_id}.{dir_suffix}.blob#abc")).unwrap()
-            ),
-            None
-        );
-        assert_eq!(
-            parse_mem_wal_managed_blob_path(
-                &Path::parse(format!("_blobs/nested/{blob_id}.{dir_suffix}.blob")).unwrap()
-            ),
-            None
-        );
+        for invalid in [
+            format!("_blobs/{blob_id}.blob"),
+            format!("_blobs/{blob_id}.mw_.{shard_id}.1.blob"),
+            format!("_blobs/not-a-uuid.mw.{shard_id}.1.blob"),
+            format!("_blobs/{blob_id}.mw.not-a-uuid.1.blob"),
+            format!("_blobs/{blob_id}.mw.{shard_id}.notnum.blob"),
+            format!("_blobs/{blob_id}.mw_a1b2c3d4.{shard_id}.12.blob#abc"),
+            format!("_blobs/nested/{blob_id}.mw_a1b2c3d4.{shard_id}.12.blob"),
+        ] {
+            assert_eq!(
+                parse_mem_wal_managed_blob_path(&Path::parse(invalid).unwrap()),
+                None
+            );
+        }
     }
 
     #[test]
