@@ -259,9 +259,21 @@ def _dict_source(data_obj: dict[str, object], schema=None) -> _WriteSource:
     return _coerce_source(batch)
 
 
+def _fill_missing_keys(rows: list[object]) -> list[object]:
+    # Arrow infers columns from the first row only, dropping keys that appear later.
+    if not all(isinstance(row, dict) for row in rows):
+        return rows
+    keys = dict.fromkeys(key for row in rows for key in row)
+    if all(len(row) == len(keys) for row in rows):
+        return rows
+    return [{key: row.get(key) for key in keys} for row in rows]
+
+
 @_coerce_source.register(list)
 def _list_source(data_obj: list[object], schema=None) -> _WriteSource:
     if data_obj and isinstance(data_obj[0], dict):
+        if schema is None:
+            data_obj = _fill_missing_keys(data_obj)
         batch = pa.RecordBatch.from_pylist(data_obj, schema=schema)
         return _coerce_source(batch)
     if data_obj and _is_pydantic_base_model(data_obj[0]):

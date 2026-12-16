@@ -13551,6 +13551,36 @@ def test_create_table_from_pylist(tmp_path):
     assert ds.to_table() == pa.Table.from_pylist(data)
 
 
+@pytest.mark.parametrize("operation", ["create", "append", "merge"])
+def test_pylist_keeps_keys_from_later_rows(tmp_path, operation):
+    rows = [{"id": 1}, {"id": 2, "score": 42}, {"id": 3, "label": "new"}]
+    expected = pa.table(
+        {"id": [1, 2, 3], "score": [None, 42, None], "label": [None, None, "new"]}
+    )
+
+    if operation == "create":
+        ds = lance.write_dataset(rows, tmp_path)
+    elif operation == "append":
+        ds = lance.write_dataset(expected.slice(0, 0), tmp_path)
+        ds.insert(rows)
+    else:
+        original = pa.table(
+            {"id": [1, 2, 3], "score": [None, 10, None], "label": [None, None, "old"]}
+        )
+        ds = lance.write_dataset(original, tmp_path)
+        ds.merge_insert("id").when_matched_update_all().execute(rows)
+
+    assert ds.to_table().sort_by("id") == expected
+    assert rows[0] == {"id": 1}
+
+
+def test_pylist_with_schema_ignores_extra_keys(tmp_path):
+    rows = [{"id": 1}, {"id": 2, "score": 42, "other": 5}]
+    schema = pa.schema([("score", pa.int32()), ("id", pa.int64())])
+    ds = lance.write_dataset(rows, tmp_path, schema=schema)
+    assert ds.to_table() == pa.Table.from_pylist(rows, schema=schema)
+
+
 def test_create_table_from_pydict(tmp_path):
     dat = {
         "foo": [1, 3],
