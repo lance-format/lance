@@ -995,16 +995,9 @@ impl ListElementIndex {
 
     /// Merge the encoded B-trees of segments with the same recorded key field
     /// IDs and types, in order. Key names may differ after a field rename.
+    /// Pass unencoded lists and their row addresses in `new_data`, or `None`
+    /// to merge only the retained entries from the source segments.
     pub async fn merge_segments(
-        segments: &[&Self],
-        dest_store: &dyn IndexStore,
-        filters: &[Option<OldIndexDataFilter>],
-    ) -> Result<CreatedIndex> {
-        Self::merge_segments_with_new_data(segments, None, dest_store, filters).await
-    }
-
-    /// Merge existing postings and replacement lists read from the current snapshot.
-    pub async fn merge_segments_with_new_data(
         segments: &[&Self],
         new_data: Option<SendableRecordBatchStream>,
         dest_store: &dyn IndexStore,
@@ -1965,7 +1958,7 @@ mod tests {
         let segments = segments
             .each_ref()
             .map(|s| s.as_any().downcast_ref::<ListElementIndex>().unwrap());
-        let merged = ListElementIndex::merge_segments(&segments, &dest, &[None, None]).await;
+        let merged = ListElementIndex::merge_segments(&segments, None, &dest, &[None, None]).await;
         if let Some(expected_error) = expected_error {
             let err = merged.err().expect("incompatible key definitions merged");
             assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
