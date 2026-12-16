@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::scalar::inverted::search_memory::{CacheBacking, PostingAllocations};
+use crate::scalar::inverted::search_memory::{CacheBacking, PostingAllocations, PostingLease};
 use datafusion_execution::memory_pool::MemoryReservation;
 use lance_io::read_budget::Reservation;
 
@@ -442,11 +442,18 @@ impl FirstDocsState {
     }
 }
 
+#[derive(Debug)]
+struct QueryPins {
+    _backing: Vec<Arc<MemoryReservation>>,
+    // Return the pool charges before waking a waiting load.
+    _lease: Option<PostingLease>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompressedPostingList {
     // Only a query view carries pins. Drop them before the allocation identities
     // can be reused by a later read.
-    query_pins: Option<Arc<[Arc<MemoryReservation>]>>,
+    query_pins: Option<Arc<QueryPins>>,
     // A query view's read charges, kept while no cache keeps its bytes in RAM
     // and no pin accounts for them.
     read_charges: Vec<Arc<Reservation>>,
@@ -584,8 +591,15 @@ impl CompressedPostingList {
         allocations
     }
 
-    pub(in super::super) fn pin_for_query(&mut self, pins: Vec<Arc<MemoryReservation>>) {
-        self.query_pins = Some(pins.into());
+    pub(in super::super) fn pin_for_query(
+        &mut self,
+        pins: Vec<Arc<MemoryReservation>>,
+        lease: Option<PostingLease>,
+    ) {
+        self.query_pins = Some(Arc::new(QueryPins {
+            _backing: pins,
+            _lease: lease,
+        }));
         // The pins now account for the bytes.
         self.read_charges.clear();
     }

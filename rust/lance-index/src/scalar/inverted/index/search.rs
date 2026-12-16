@@ -1277,7 +1277,7 @@ impl InvertedIndex {
                     let load_memory_pool = memory_pool.clone();
                     let load_memory = memory.clone();
                     let load_stable_resolver = stable_resolver;
-                    let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
+                    let load = move |(partition_ordinal, part): (usize, Arc<InvertedPartition>)| {
                         let tokens = load_tokens.clone();
                         let params = load_params.clone();
                         let mask = load_mask.clone();
@@ -1364,7 +1364,6 @@ impl InvertedIndex {
                                     metrics.as_ref(),
                                     PostingLoadOptions::cache_aware_exact(),
                                     partition_term_ids,
-                                    memory.as_deref(),
                                 ),
                                 coordinate_projection,
                                 async {
@@ -1410,6 +1409,15 @@ impl InvertedIndex {
                                 (addr_reservation, lookup_reservation, lengths_memory),
                             )))
                         }
+                    };
+                    let admission = memory.clone();
+                    let loads = chunk.into_iter().map(|input| {
+                        FetchedPostings::load_with_admission(
+                            admission.as_deref(),
+                            input,
+                            &load,
+                            |loaded| &mut loaded.3,
+                        )
                     });
                     let loads = stream::iter(loads)
                         .buffer_unordered(io_parallelism)
@@ -2094,7 +2102,7 @@ impl InvertedIndex {
                     let load_mask = mask.clone();
                     let load_metrics = metrics.clone();
                     let load_memory = memory.clone();
-                    let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
+                    let load = move |(partition_ordinal, part): (usize, Arc<InvertedPartition>)| {
                         let tokens = load_tokens.clone();
                         let params = load_params.clone();
                         let mask = load_mask.clone();
@@ -2137,7 +2145,6 @@ impl InvertedIndex {
                                     metrics.as_ref(),
                                     PostingLoadOptions::cache_aware_exact(),
                                     partition_term_ids,
-                                    memory.as_deref(),
                                 ),
                                 async {
                                     match documents.cached_lengths() {
@@ -2167,6 +2174,15 @@ impl InvertedIndex {
                                 lengths_memory,
                             )))
                         }
+                    };
+                    let admission = memory.clone();
+                    let loads = chunk.into_iter().map(|input| {
+                        FetchedPostings::load_with_admission(
+                            admission.as_deref(),
+                            input,
+                            &load,
+                            |loaded| &mut loaded.4,
+                        )
                     });
                     let loads = stream::iter(loads)
                         .buffer_unordered(io_parallelism)

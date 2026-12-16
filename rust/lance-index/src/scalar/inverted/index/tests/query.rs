@@ -5,7 +5,9 @@ use super::*;
 use crate::scalar::inverted::FtsSearchMemory;
 use crate::scalar::inverted::InvertedIndexPlugin;
 use crate::scalar::registry::ScalarIndexPlugin;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion_execution::memory_pool::{
+    GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_io::object_store::WrappingObjectStore;
 use object_store::list::PaginatedListStore;
@@ -951,6 +953,160 @@ async fn prepared_results(
     }
     results.sort_unstable();
     results
+}
+
+// Isolate posting pressure from the hard limits on lengths, scoring and output.
+#[derive(Debug)]
+struct PostingPool {
+    postings: GreedyMemoryPool,
+    largest_leaf: std::sync::atomic::AtomicUsize,
+    other: GreedyMemoryPool,
+}
+
+impl PostingPool {
+    fn pool(&self, reservation: &MemoryReservation) -> &dyn MemoryPool {
+        if reservation.consumer().name() == "FTS search postings" {
+            &self.postings
+        } else {
+            &self.other
+        }
+    }
+}
+
+impl std::fmt::Display for PostingPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl MemoryPool for PostingPool {
+    fn name(&self) -> &str {
+        "posting pool"
+    }
+    fn grow(&self, reservation: &MemoryReservation, bytes: usize) {
+        assert_eq!(reservation.consumer().name(), "FTS search postings");
+        assert_eq!(
+            self.postings.reserved(),
+            0,
+            "overlapping posting overdrafts"
+        );
+        self.largest_leaf
+            .fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.postings.grow(reservation, bytes);
+    }
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        bytes: usize,
+    ) -> datafusion_common::Result<()> {
+        self.pool(reservation).try_grow(reservation, bytes)
+    }
+    fn shrink(&self, reservation: &MemoryReservation, bytes: usize) {
+        self.pool(reservation).shrink(reservation, bytes);
+    }
+    fn reserved(&self) -> usize {
+        self.postings.reserved() + self.other.reserved()
+    }
+    fn memory_limit(&self) -> MemoryLimit {
+        self.other.memory_limit()
+    }
+}
+
+#[rstest::rstest]
+#[case::single_term(vec!["alpha"], None, 4)]
+#[case::phrase(vec!["alpha", "beta"], Some(0), 2)]
+#[tokio::test]
+async fn test_posting_admission_preserves_ranked_hits(
+    #[case] terms: Vec<&str>,
+    #[case] slop: Option<u32>,
+    #[case] hits: usize,
+) {
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::memory().into(),
+        object_store::path::Path::from("index"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    for id in [0, 1] {
+        write_pair_partition_with_position(
+            &store,
+            id,
+            &[("alpha", "beta", id * 2), ("beta", "alpha", id * 2 + 1)],
+            true,
+        )
+        .await;
+    }
+    let (index, _cache) = load_prewarmed_index(
+        store,
+        vec![0, 1],
+        InvertedIndexParams::default().with_position(true),
+    )
+    .await;
+    let params = Arc::new(
+        FtsSearchParams::new()
+            .with_limit(Some(4))
+            .with_phrase_slop(slop),
+    );
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(&index),
+            Tokens::new(
+                terms.into_iter().map(str::to_owned).collect(),
+                DocType::Text,
+            ),
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let search = async |memory| {
+        let (docs, locations) = index
+            .bm25_search_prepared_with_locations(
+                prepared.clone(),
+                params.clone(),
+                Operator::And,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                memory,
+            )
+            .await
+            .unwrap();
+        docs.iter()
+            .zip(locations.iter())
+            .map(|(doc, &location)| (doc.row_id, doc.score.0.to_bits(), location))
+            .collect::<Vec<_>>()
+    };
+    let expected = search(None).await;
+    assert_eq!(expected.len(), hits);
+    // Even one leaf exceeds this budget. Identical partitions must never
+    // overlap their posting reservations, even for a two-cursor phrase.
+    let constrained = Arc::new(PostingPool {
+        postings: GreedyMemoryPool::new(1),
+        largest_leaf: Default::default(),
+        other: GreedyMemoryPool::new(1 << 20),
+    });
+    let pool: Arc<dyn MemoryPool> = constrained.clone();
+    let actual = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        search(FtsSearchMemory::for_pool(&pool)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(actual, expected);
+    let one_leaf = constrained
+        .largest_leaf
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert!(one_leaf > 1);
+    assert_eq!(pool.reserved(), 0);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(PostingPool {
+        postings: GreedyMemoryPool::new(one_leaf),
+        largest_leaf: Default::default(),
+        other: GreedyMemoryPool::new(1 << 20),
+    });
+    assert_eq!(search(FtsSearchMemory::for_pool(&pool)).await, expected);
+    assert_eq!(pool.reserved(), 0);
 }
 
 #[tokio::test]
