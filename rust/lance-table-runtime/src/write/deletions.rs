@@ -129,6 +129,17 @@ impl DeletionArtifacts {
         self.updated.is_empty() && self.removed_fragment_ids.is_empty()
     }
 
+    /// Relative object-store paths for every external deletion file in this batch.
+    pub fn external_relative_paths(&self) -> Vec<String> {
+        self.updated
+            .iter()
+            .filter_map(|entry| {
+                let df = entry.deletion_file.as_ref().filter(|df| !df.is_inline())?;
+                Some(relative_deletion_file_path(entry.fragment_id, df))
+            })
+            .collect()
+    }
+
     /// Materialize legacy [`AppliedDeletions`] by cloning only the fragments in
     /// `view` whose deletion files changed.
     pub fn into_applied_deletions(self, view: TableView<'_>) -> Result<AppliedDeletions> {

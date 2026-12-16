@@ -151,6 +151,18 @@ impl<'a> InsertBuilder<'a> {
         .await
     }
 
+    pub(crate) async fn write_uncommitted_fragments_with_artifacts(
+        &self,
+        data: Vec<RecordBatch>,
+    ) -> Result<(WrittenFragments, super::CommitArtifacts)> {
+        let (params, session) = self.runtime_params();
+        Box::pin(
+            self.runtime_builder(&params, &session)
+                .write_uncommitted_fragments_with_artifacts(data),
+        )
+        .await
+    }
+
     /// Write data files from a stream and return the physical
     /// [`WrittenFragments`] without wrapping them in a [`Transaction`].
     pub async fn write_uncommitted_fragments_stream(
@@ -161,6 +173,18 @@ impl<'a> InsertBuilder<'a> {
         Box::pin(
             self.runtime_builder(&params, &session)
                 .write_uncommitted_fragments_stream(DataFusionWriteSource(source)),
+        )
+        .await
+    }
+
+    pub(crate) async fn write_uncommitted_fragments_stream_with_artifacts(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<(WrittenFragments, super::CommitArtifacts)> {
+        let (params, session) = self.runtime_params();
+        Box::pin(
+            self.runtime_builder(&params, &session)
+                .write_uncommitted_fragments_stream_with_artifacts(DataFusionWriteSource(source)),
         )
         .await
     }

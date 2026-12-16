@@ -219,7 +219,7 @@ async fn commit_artifacts_reclaimed_only_on_confirmed_not_published() {
     let store = table.state.object_store.clone();
     let base = table.state.base.clone();
 
-    // 1. Confirmed NotPublished (e.g. CompositeOperation without opt-in): reclaims data & index dir.
+    // 1. Confirmed NotPublished (e.g. CompositeOperation without opt-in): reclaims data, deletion & index dir.
     let transaction = append_transaction(&table, "early-reject.lance", &[1, 2]).await;
     let Operation::Append { fragments } = &transaction.operation else {
         unreachable!()
@@ -228,14 +228,19 @@ async fn commit_artifacts_reclaimed_only_on_confirmed_not_published() {
         .clone()
         .join("data")
         .join(fragments[0].files[0].path.as_str());
+    let del_rel = "_deletions/0-1-99.arrow".to_string();
+    let del_path = base.clone().join("_deletions").join("0-1-99.arrow");
+    store.put(&del_path, b"del-bytes").await.unwrap();
     let idx_dir = table.indices_dir().join(Uuid::new_v4().to_string());
     let idx_file = idx_dir.clone().join("index.idx");
     store.put(&idx_file, b"index-bytes").await.unwrap();
     assert!(store.exists(&data_path).await.unwrap());
+    assert!(store.exists(&del_path).await.unwrap());
     assert!(store.exists(&idx_file).await.unwrap());
 
     let artifacts = CommitArtifacts::new()
         .with_data_fragments(fragments.clone())
+        .with_deletion_files(vec![del_rel])
         .with_minted_index_dirs(vec![idx_dir.clone()]);
     let composite_reject = Transaction::new(
         table.version_id(),
@@ -249,6 +254,7 @@ async fn commit_artifacts_reclaimed_only_on_confirmed_not_published() {
         .expect_err("unopted composite operation must fail");
     assert!(matches!(err, Error::NotSupported { .. }), "{err}");
     assert!(!store.exists(&data_path).await.unwrap());
+    assert!(!store.exists(&del_path).await.unwrap());
     assert!(!store.exists(&idx_file).await.unwrap());
 
     // 2. Timeout / Unknown outcome: artifacts must NOT be deleted.
