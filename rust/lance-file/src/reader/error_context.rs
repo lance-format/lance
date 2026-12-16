@@ -7,9 +7,10 @@ use arrow_array::{RecordBatchIterator, RecordBatchReader};
 use arrow_schema::ArrowError;
 use futures::{StreamExt, stream::BoxStream};
 use lance_arrow::RecordBatchExt;
-use lance_core::Error;
+use lance_core::{Error, error::CorruptFileSnafu};
 use lance_encoding::decoder::{DecodeColumnError, ReadBatchTask};
 use object_store::path::Path;
+use snafu::IntoError as _;
 
 use super::CachedProjectionPlan;
 
@@ -61,7 +62,46 @@ pub(super) fn with_file_context(path: &Path, error: Error) -> Error {
             location,
             backtrace,
         },
+        // Concurrent requests receive one failure behind an `Arc`, so the
+        // inner error cannot be moved. Rebuild the same variant around it.
+        Error::Shared { source: shared } => match shared.find_root() {
+            Error::CorruptFile {
+                path: section,
+                source,
+                ..
+            } if section != path && !source.is::<ReadFileError>() => {
+                let section = section.clone();
+                CorruptFileSnafu { path: section }
+                    .into_error(context(Box::new(SharedCause(shared))))
+            }
+            Error::Wrapped { error, .. } if error.is::<DecodeColumnError>() => {
+                Error::wrapped(context(Box::new(SharedCause(shared))))
+            }
+            _ => Error::Shared { source: shared },
+        },
         other => other,
+    }
+}
+
+/// Stands in for the boxed cause of a shared [`Error::CorruptFile`] or
+/// [`Error::Wrapped`] root, with the same message. Its source is the shared
+/// error itself, so callers can still reach the original typed error.
+#[derive(Debug)]
+struct SharedCause(Arc<Error>);
+
+impl std::fmt::Display for SharedCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.find_root() {
+            Error::CorruptFile { source, .. } => source.fmt(f),
+            Error::Wrapped { error, .. } => error.fmt(f),
+            other => other.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SharedCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
     }
 }
 

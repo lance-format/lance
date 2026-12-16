@@ -210,6 +210,54 @@ fn file_context_is_idempotent_for_corruption() {
     check_corruption(&with_file_context(&path, error), &path, "page");
 }
 
+/// A batched read hands the same failure to every waiting request as
+/// `Error::Shared` while other requests still hold it.
+#[test]
+fn file_context_names_file_for_shared_errors() {
+    let path = Path::from("data.lance");
+    let corrupt = Arc::new(Error::corrupt_file_named("page", "truncated metadata read"));
+    let _other_waiter = corrupt.clone();
+    let error = with_file_context(&path, Error::Shared { source: corrupt });
+    check_corruption(&error, &path, "page");
+    check_corruption(&with_file_context(&path, error), &path, "page");
+
+    let column = Arc::new(Error::from(DecodeColumnError {
+        field_name: "age".into(),
+        field_id: 7,
+        source: Error::internal("malformed page"),
+    }));
+    let _other_waiter = column.clone();
+    let error = with_file_context(&path, Error::Shared { source: column });
+    let message = error.to_string();
+    assert_eq!(message.matches("data.lance").count(), 1, "{message}");
+    assert!(message.contains("column 'age' (id 7)"), "{message}");
+    // The original typed error stays reachable through the source chain.
+    let shared = std::iter::successors(error.source(), |&e| e.source())
+        .find_map(|e| e.downcast_ref::<Error>())
+        .expect("missing shared error in source chain");
+    let Error::Wrapped { error: root, .. } = shared.find_root() else {
+        panic!("expected the wrapped column error, got {shared:?}");
+    };
+    assert!(root.is::<DecodeColumnError>());
+}
+
+#[test]
+fn file_context_keeps_shared_errors_that_already_name_the_file() {
+    let path = Path::from("data.lance");
+    let named = Arc::new(with_file_context(
+        &path,
+        Error::corrupt_file_named("page", "bad offset"),
+    ));
+    let _other_waiter = named.clone();
+    let error = with_file_context(&path, Error::Shared { source: named });
+    assert!(matches!(error, Error::Shared { .. }), "{error:?}");
+    assert_eq!(
+        error.to_string().matches("data.lance").count(),
+        1,
+        "{error}"
+    );
+}
+
 #[rstest]
 #[case::input(Error::invalid_input("bad row"))]
 #[case::unsupported(Error::not_supported("layout"))]

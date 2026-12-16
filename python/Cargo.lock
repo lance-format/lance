@@ -4427,6 +4427,7 @@ dependencies = [
  "prost",
  "prost-types",
  "serde",
+ "snafu",
  "tokio",
  "tracing",
 ]

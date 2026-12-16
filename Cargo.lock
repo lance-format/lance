@@ -5064,6 +5064,7 @@ dependencies = [
  "rand 0.9.5",
  "rstest",
  "serde",
+ "snafu",
  "test-log",
  "tokio",
  "tracing",
