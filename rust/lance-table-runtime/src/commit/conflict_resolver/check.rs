@@ -355,6 +355,13 @@ impl<'a> TransactionRebase<'a> {
             if !self.modified_fragment_ids.contains(&updated.id) {
                 continue;
             }
+            if matches!(&self.transaction.operation, Operation::Delete { .. })
+                && !matches!(&other.operation, Operation::Delete { .. })
+            {
+                // The other operation may have moved or changed the rows this
+                // delete targets, so an overlapping row still needs a retry.
+                self.delete_row_overlap_requires_retry = true;
+            }
             let Some((original, needs_rewrite)) = self.initial_fragments.get_mut(&updated.id)
             else {
                 return Err(self.retryable_conflict_err(other, version));

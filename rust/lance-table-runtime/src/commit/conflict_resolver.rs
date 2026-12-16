@@ -117,6 +117,11 @@ pub struct TransactionRebase<'a> {
     /// settle it at commit time. A same-name CreateIndex that changed what
     /// the index is (its fields or type) still conflicts.
     staged_replay: bool,
+    /// A concurrent non-delete operation modified a fragment this delete also
+    /// modifies. Overlapping rows then still conflict: that operation may have
+    /// moved or changed the rows the delete predicate selected on, even when the
+    /// rows are now covered by the same deletion vector.
+    delete_row_overlap_requires_retry: bool,
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements

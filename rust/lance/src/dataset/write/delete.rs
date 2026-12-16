@@ -979,6 +979,54 @@ mod tests {
         assert_eq!(deleted_rows, expected_deleted);
     }
 
+    /// A delete that overlaps rows a concurrent delete already removed rebases
+    /// without a retryable conflict: the two deletion vectors union, and deleting
+    /// an already-deleted row is a no-op. See #6149.
+    #[rstest]
+    #[tokio::test]
+    async fn test_overlapping_delete_rebases_without_retry(
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "i",
+            DataType::UInt32,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(UInt32Array::from_iter_values(0..10))])
+                .unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                enable_stable_row_ids,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 1);
+
+        let mut base = dataset.clone();
+        let stale = dataset.clone();
+        base.delete("i < 3").await.unwrap();
+
+        // Rows 0..3 are already gone and 3..5 are still live, so the stale delete
+        // covers both an overlapping and a new range.
+        let result = DeleteBuilder::new(Arc::new(stale), "i < 5")
+            .conflict_retries(0)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.num_deleted_rows, 5);
+        assert_eq!(result.new_dataset.version().version, 3);
+        assert_eq!(result.new_dataset.count_rows(None).await.unwrap(), 5);
+
+        let remaining = result.new_dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            remaining["i"].as_primitive::<UInt32Type>().values(),
+            &(5..10).collect::<Vec<u32>>()[..]
+        );
+    }
+
     #[tokio::test]
     #[rstest]
     async fn test_delete_concurrency(#[values(false, true)] enable_stable_row_ids: bool) {

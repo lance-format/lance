@@ -233,9 +233,20 @@ async fn test_conflicting_rebase(
     assert_io_eq!(io_stats, write_iops, 0);
 
     let res = rebase.finish(&latest_dataset).await;
-    assert!(matches!(res, Err(Error::RetryableCommitConflict { .. })));
 
     let io_stats = dataset.state.object_store.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0, "deletion file should be cached");
-    assert_io_eq!(io_stats, write_iops, 0, "failed before writing");
+    if ours == "delete_partial" && other == "delete_partial" {
+        // Both deletes target the same row: the deletion vectors union instead
+        // of forcing a retry (#6149).
+        let rebased = res.unwrap();
+        assert_eq!(rebased.read_version, latest_dataset.manifest.version);
+        assert!(
+            io_stats.write_iops > 0,
+            "the merged deletion file is written"
+        );
+    } else {
+        assert!(matches!(res, Err(Error::RetryableCommitConflict { .. })));
+        assert_io_eq!(io_stats, write_iops, 0, "failed before writing");
+    }
 }
