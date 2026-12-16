@@ -911,6 +911,9 @@ pub struct Manifest {
     ///    writers implement these logical types.
     /// * 1 << 24: some index segment retained by this manifest sets
     ///    IndexMetadata.index_feature_flags to a nonzero value.
+    /// * 1 << 27: this snapshot or an ancestor promoted a field in place.
+    ///    Readers must interpret field_promotions when reading data and indices.
+    ///    Both feature words retain this bit, including on clone and restore.
     #[prost(uint64, tag = "9")]
     pub reader_feature_flags: u64,
     /// Feature flags for writers.
@@ -935,6 +938,8 @@ pub struct Manifest {
     ///    recognize.
     /// * 1 << 26: table_uuid is present. Writers must preserve the UUID across
     ///    versions and branches. This bit must never be set in reader_feature_flags.
+    /// * 1 << 27: paired with the reader bit for field_promotions. Requires
+    ///    non-reusable field IDs. New data and index keys use the target type.
     #[prost(uint64, tag = "10")]
     pub writer_feature_flags: u64,
     /// Highest fragment id ever allocated or reserved in this lineage.
@@ -1047,6 +1052,12 @@ pub struct Manifest {
     /// This field must be present if and only if writer bit 26 is set.
     #[prost(message, optional, tag = "27")]
     pub table_uuid: ::core::option::Option<Uuid>,
+    /// One entry per live promoted field. Order is immaterial. An entry permits
+    /// the specified source type in existing files for that field only. Keep it
+    /// until the field is dropped, even after rewriting all of its files.
+    /// A nonempty list requires bit 27 in both feature words.
+    #[prost(message, repeated, tag = "28")]
+    pub field_promotions: ::prost::alloc::vec::Vec<FieldPromotion>,
 }
 /// Nested message and enum types in `Manifest`.
 pub mod manifest {
@@ -1136,6 +1147,28 @@ impl ::prost::Name for Manifest {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.table.Manifest".into()
+    }
+}
+/// Snapshot state for one promoted field. Together with the file schema,
+/// this entry lets readers interpret existing values without reading the
+/// transaction that promoted the field.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FieldPromotion {
+    /// Required live top-level field ID. Zero is valid, absence is invalid.
+    #[prost(int32, optional, tag = "1")]
+    pub field_id: ::core::option::Option<i32>,
+    /// The target must match the field's logical type in this manifest.
+    #[prost(enumeration = "TypePromotion", tag = "2")]
+    pub promotion: i32,
+}
+impl ::prost::Name for FieldPromotion {
+    const NAME: &'static str = "FieldPromotion";
+    const PACKAGE: &'static str = "lance.table";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.table.FieldPromotion".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.table.FieldPromotion".into()
     }
 }
 /// external dataset base path
@@ -1966,6 +1999,37 @@ impl ::prost::Name for ShardingField {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.table.ShardingField".into()
+    }
+}
+/// A source and target logical type for an identity-preserving table schema
+/// change. Unspecified and unknown pairs are invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TypePromotion {
+    Unspecified = 0,
+    Int32ToInt64 = 1,
+    Float32ToFloat64 = 2,
+}
+impl TypePromotion {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TYPE_PROMOTION_UNSPECIFIED",
+            Self::Int32ToInt64 => "TYPE_PROMOTION_INT32_TO_INT64",
+            Self::Float32ToFloat64 => "TYPE_PROMOTION_FLOAT32_TO_FLOAT64",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TYPE_PROMOTION_UNSPECIFIED" => Some(Self::Unspecified),
+            "TYPE_PROMOTION_INT32_TO_INT64" => Some(Self::Int32ToInt64),
+            "TYPE_PROMOTION_FLOAT32_TO_FLOAT64" => Some(Self::Float32ToFloat64),
+            _ => None,
+        }
     }
 }
 /// Lifecycle status of a WAL shard. Drives drop-table two-phase commit:

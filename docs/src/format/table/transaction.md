@@ -642,9 +642,9 @@ same id, name, or path.
 
 !!! note "Readers before v14.0.0 fail on a `CompositeOperation`"
 
-    Any reader can open and scan a table version committed as a
-    `CompositeOperation`: the inline transaction lives in manifest field 23,
-    which older readers ignore
+    A reader that supports the manifest's required features can scan a
+    version committed as a `CompositeOperation`. The inline transaction
+    lives in manifest field 23, which older readers ignore
     ([#9482](https://github.com/lance-format/lance/pull/9482), v14.0.0). A
     reader before v14.0.0 that decodes the transaction itself, to read the
     transaction history or to check a concurrent commit for conflicts, fails
@@ -815,6 +815,52 @@ the history, so the overlap never returns a row twice. Apply does not prune the
 overlap; dropping the superseded segment is the index maintenance's concern,
 and it only ever loses coverage; it is never a conflict.
 
+### PromoteField in Transaction V2
+
+`PromoteField` requests a [table-level type promotion](schema.md#table-level-type-promotion)
+in a `CompositeOperation`. Its `field` identifies the column and
+`promotion` selects the source and target pair defined by the table format.
+A decoder that does not recognize this action must reject the entire
+operation. An optional facet of `AlterField` could be silently ignored.
+
+<details>
+<summary>PromoteField protobuf message</summary>
+
+```protobuf
+%%% proto.message.PromoteField %%%
+```
+
+</details>
+
+#### Applying the action
+
+The read version must already use non-reusable field IDs. Require a
+committed reference to the same live top-level field with the specified
+source type at read and at apply. Reject local or reserved references,
+a missing field, an unknown or unspecified pair, and repeated promotion.
+
+On each commit attempt, resolve the field in the target snapshot as
+modified by preceding actions. Apply the [table's promotion rules](schema.md#publishing-a-promotion)
+to that state. For example, an earlier `DropIndex` can remove an
+incompatible dependency. Subsequent actions see the promoted type.
+The promotion emits no row changes.
+
+Validate the entire operation before publishing its manifest. Reject
+any action that introduces a source-typed file or index segment for the
+promoted field, including an action preceding `PromoteField`. Later actions
+must preserve the [manifest invariants](schema.md#manifest-invariants)
+for all live promoted fields.
+
+#### Conflicts on replay
+
+A writer that read the old type must conflict if an intervening promotion
+changes a field whose data, overlays, index keys or coverage it publishes,
+or whose old definition it would reinstall. This includes rewrites marked
+`data_unchanged`. Check intervening versions even when paths and IDs match.
+Conversely, a promotion can follow an append if the newly committed files
+also satisfy the source requirements. A concurrent drop, replacement or
+promotion of the same field conflicts. A rename alone preserves identity.
+
 ### Isolation
 
 Two `CompositeOperation`s conflict when they change the same part of the
@@ -833,9 +879,10 @@ declaring the column it read makes the second commit conflict.
 
 ### Compatibility
 
-A `CompositeOperation` produces an ordinary manifest, so a reader that scans a
-table whose latest version was written this way needs no knowledge of the
-feature. Readers are affected in two places:
+Scanning a snapshot does not require decoding its `CompositeOperation`.
+Readers must still support the [features required by the manifest](versioning.md#current-feature-flags).
+In particular, a reader without type promotion support must refuse a
+snapshot with `FLAG_TYPE_PROMOTION` even if it ignores the transaction.
 
 - A reader that decodes the transaction itself — reading the transaction
   history, or checking a concurrent commit for conflicts — sees an operation it

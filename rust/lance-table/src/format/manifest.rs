@@ -1374,6 +1374,11 @@ impl TryFrom<pb::Manifest> for Manifest {
     type Error = Error;
 
     fn try_from(p: pb::Manifest) -> Result<Self> {
+        if !p.field_promotions.is_empty() {
+            return Err(Error::not_supported(
+                "Field promotions are not supported by this version of Lance",
+            ));
+        }
         let timestamp_nanos = p.timestamp.map(|ts| {
             let sec = ts.seconds as u128 * 1e9 as u128;
             let nanos = ts.nanos as u128;
@@ -1520,6 +1525,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
         clustering: m.clustering.iter().map(pb::Clustering::from).collect(),
         max_clustering_id: m.max_clustering_id,
         table_uuid: m.table_uuid.as_ref().map(Into::into),
+        field_promotions: Vec::new(),
         writer_version: m
             .writer_version
             .as_ref()
@@ -1640,6 +1646,20 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::datatypes::Field;
     use roaring::RoaringBitmap;
+
+    #[test]
+    fn field_promotions_cannot_be_silently_discarded() {
+        let manifest = pb::Manifest {
+            field_promotions: vec![pb::FieldPromotion {
+                field_id: Some(0),
+                promotion: pb::TypePromotion::Int32ToInt64 as i32,
+            }],
+            ..Default::default()
+        };
+        let error = Manifest::try_from(manifest).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains("Field promotions"), "{error}");
+    }
 
     #[test]
     fn clustering_proto_retains_definitions_references_and_generic_metadata() {

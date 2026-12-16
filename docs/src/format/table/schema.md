@@ -392,16 +392,120 @@ Field IDs enable efficient schema evolution:
 - **Reorder Columns**: Change field order in schema; IDs remain the same
 - **Metadata or Nullability Change**: Preserve the field ID
 - **Type Replacement**: A cast creates a replacement field with a new ID and retires the old
-  identity. This keeps one logical type bound to an ID in every version that references it
+  identity. Only [type promotion](#table-level-type-promotion) may change a live field's type in place
 - **Overwrite**: When `max_allocated_field_id` is set, replace all fields and assign every field,
   including nested fields, a new ID above the previous high-water mark. This applies even when
   names and types are unchanged. References to old field IDs do not identify the replacement fields
 
 The use of field IDs ensures that data files can be correctly interpreted even as the schema changes over time.
 
+### Table-Level Type Promotion
+
+Type promotion widens a top-level primitive field while preserving its
+ID, name, position, nullability and metadata. These rules apply regardless
+of the transaction API used to commit the change. Readers can interpret
+a promoted field from the snapshot and its files alone, even after the
+transaction history expires.
+
+#### Supported conversions
+
+The table format defines two valid `TypePromotion` values.
+
+- `TYPE_PROMOTION_INT32_TO_INT64` (1). Sign-extend each `int32` value to `int64`.
+- `TYPE_PROMOTION_FLOAT32_TO_FLOAT64` (2). Convert each finite `float` exactly
+  to `double`, including subnormal values. Preserve the sign of zero and
+  infinity. For a NaN, preserve its sign, set all 11 exponent bits and
+  copy the 23 fraction bits into the high bits of the 52-bit fraction,
+  filling the remaining 29 bits with zeros.
+
+Both conversions preserve nulls. They produce no row changes. A promotion
+does not advance the field ID allocator or change row versions.
+
+#### Publishing a promotion
+
+The table must already use [non-reusable field IDs](#field-id-assignment).
+Before promoting a field, the writer must verify that its logical type
+and the stored type of each live binding match the source type. Check
+every index that uses the field as a key or covering field under the
+manifest's active index metadata rules. Retained
+[Bitmap keys](../index/scalar/bitmap.md#promoted-integer-keys) must also
+have the source type. Reject incompatible dependencies. Promotion itself
+leaves existing data files and index segments in place.
+
+In one atomic commit, the writer must change the field's logical type to
+the target, add its entry to `Manifest.field_promotions` and set
+`FLAG_TYPE_PROMOTION` in both [feature words](versioning.md#current-feature-flags).
+For the promoted field, only files and segments carried over from the
+preceding snapshot may use the source type. New bindings for this field
+in the same commit must use the target type. A writer that prepared
+data for this field under the old type must not publish it after
+promotion, even if the field ID and file paths are unchanged.
+
+#### Manifest invariants
+
+`Manifest.field_promotions` records one `FieldPromotion` per live promoted
+field. Each entry requires a distinct, present, nonnegative `field_id`
+and a known, nonzero `promotion`. The field must exist in the manifest
+schema with the pair's target type. The entry permits the source type
+only for that ID. Reject a manifest that violates these rules or the
+[feature flag requirements](versioning.md#current-feature-flags).
+
+<details>
+<summary>FieldPromotion protobuf message</summary>
+
+```protobuf
+%%% proto.message.FieldPromotion %%%
+```
+
+</details>
+
+The field must have a plain primitive logical type. Dictionary types and
+metadata keys beginning with `ARROW:extension:` or `lance-encoding:` are
+invalid for this field. It must have `unenforced_primary_key` false and
+`unenforced_clustering_key_position` zero. No clustering definition or
+live overlay mapping may reference it. The table must have no MemWAL
+state. The only permitted index dependency is a
+[single-key Bitmap](../index/scalar/bitmap.md#promoted-integer-keys)
+on a field promoted from `int32`. These restrictions apply to subsequent
+commits as well as the promotion itself.
+
+Keep the entry across renames, reordering and rewrites, even after the
+last source file is gone. Remove it when the field is dropped or replaced,
+including by an overwrite. Never transfer it by name. A clone or restore
+takes the selected snapshot's schema, entries, files and indices together.
+Restore still obeys the [field ID rules](#field-id-assignment) and retains
+the required feature bits. Reading an earlier version uses its own schema.
+
+#### Reading and writing files
+
+1. For each fragment, find the live binding of the promoted ID in
+   `DataFile.fields`. A missing binding still yields a column of nulls
+   in the target type. Reject duplicate live bindings.
+2. For a bound field, require a data file of version 2.1, 2.2 or 2.3.
+   Take the corresponding nonnegative `column_indices` entry. It indexes
+   the physical columns of the file's own `FileDescriptor.schema` in global
+   buffer 0. Starting at zero, traverse the schema depth first in field
+   order. Count a leaf, packed struct or Blob as one column and skip its
+   descendants. For other containers count only their children recursively.
+   Reject a missing descriptor, an out-of-range index or a selected field
+   that is not a top-level primitive. The file-local ID, name and schema
+   position need not match those in the manifest.
+3. Decode using the stored type. Widen source values as specified above
+   and use target values directly. Reject any other type or an invalid
+   mapping. Without an entry, no such widening is permitted. Files with
+   identical mappings can have different stored types.
+4. Evaluate predicates and return values in the target type. Use source
+   statistics for pruning only when their interpretation in the target
+   type proves that no matching row can be skipped. Otherwise read the
+   candidate rows. Never narrow a predicate operand to the source type.
+
+New and rewritten data for the promoted field must use the target type.
+Copying encoded source pages under a target-type descriptor is invalid.
+Compaction must decode and widen such pages before writing them.
+
 ### Blob Identity Namespace
 
-The rules above apply to a Blob field in the manifest schema and to its logical children. For
+The field ID rules apply to a Blob field in the manifest schema and to its logical children. For
 example, assume `image` has field ID 0, `data` has ID 1, and `uri` has ID 2. Writer input and the
 manifest schema have this logical shape:
 

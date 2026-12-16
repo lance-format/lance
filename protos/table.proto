@@ -175,6 +175,9 @@ message Manifest {
    *   writers implement these logical types.
    * * 1 << 24: some index segment retained by this manifest sets
    *   IndexMetadata.index_feature_flags to a nonzero value.
+   * * 1 << 27: this snapshot or an ancestor promoted a field in place.
+   *   Readers must interpret field_promotions when reading data and indices.
+   *   Both feature words retain this bit, including on clone and restore.
    */
   uint64 reader_feature_flags = 9;
 
@@ -200,6 +203,8 @@ message Manifest {
    *   recognize.
    * * 1 << 26: table_uuid is present. Writers must preserve the UUID across
    *   versions and branches. This bit must never be set in reader_feature_flags.
+   * * 1 << 27: paired with the reader bit for field_promotions. Requires
+   *   non-reusable field IDs. New data and index keys use the target type.
    */
   uint64 writer_feature_flags = 10;
 
@@ -343,7 +348,35 @@ message Manifest {
    * This field must be present if and only if writer bit 26 is set.
    */
   optional UUID table_uuid = 27;
+
+  /* One entry per live promoted field. Order is immaterial. An entry permits
+   * the specified source type in existing files for that field only. Keep it
+   * until the field is dropped, even after rewriting all of its files.
+   * A nonempty list requires bit 27 in both feature words.
+   */
+  repeated FieldPromotion field_promotions = 28;
+
 } // Manifest
+
+/* A source and target logical type for an identity-preserving table schema
+ * change. Unspecified and unknown pairs are invalid.
+ */
+enum TypePromotion {
+  TYPE_PROMOTION_UNSPECIFIED = 0;
+  TYPE_PROMOTION_INT32_TO_INT64 = 1;
+  TYPE_PROMOTION_FLOAT32_TO_FLOAT64 = 2;
+}
+
+/* Snapshot state for one promoted field. Together with the file schema,
+ * this entry lets readers interpret existing values without reading the
+ * transaction that promoted the field.
+ */
+message FieldPromotion {
+  // Required live top-level field ID. Zero is valid, absence is invalid.
+  optional int32 field_id = 1;
+  // The target must match the field's logical type in this manifest.
+  TypePromotion promotion = 2;
+}
 
 // external dataset base path
 message BasePath {

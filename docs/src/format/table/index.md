@@ -42,6 +42,10 @@ references. It then records the largest ID assigned after activation. When a man
   set the new high-water mark to at least the largest ID it assigned. The writer must fail if an
   assigned ID does not fit in an `int32`.
 
+`field_promotions` identifies fields whose existing files may still use a
+specific narrower type. The [type promotion rules](schema.md#table-level-type-promotion)
+define how to interpret those files and their indices.
+
 <details>
 <summary>Manifest protobuf message</summary>
 
