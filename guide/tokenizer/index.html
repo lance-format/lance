@@ -169,6 +169,10 @@ code analyzer:</p>
 the code analyzer disables stemming and stop-word removal unless explicitly
 overridden. The exception is <code>max_token_length</code>: omitting it keeps the default
 length limit of 40 UTF-8 bytes, while <code>max_token_length=None</code> disables the limit.</p>
+<p>The <code>simple</code> and <code>code</code> tokenizers keep combining marks attached to the preceding
+word. For example, each treats <code>नमस्ते</code> as one word. With ASCII folding enabled,
+both <code>"naïve"</code> and <code>"nai\u0308ve"</code> (an <code>i</code> followed by a combining diaeresis) produce
+the search term <code>naive</code>. The length limit applies to the original UTF-8 spelling.</p>
 <h3 id="token-length-limit">Token length limit<a class="headerlink" href="#token-length-limit" title="Permanent link">&para;</a></h3>
 <p><code>max_token_length</code> is an exclusive limit in UTF-8 bytes, not characters. Tokens
 whose encoded length is at least the limit are removed. With the default of 40,
@@ -191,9 +195,9 @@ equivalent and infers the same profile:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">ds</span><span class="o">.</span><span class="n">create_scalar_index</span><span class="p">(</span><span class="s2">"source"</span><span class="p">,</span> <span class="s2">"INVERTED"</span><span class="p">,</span> <span class="n">analyzer</span><span class="o">=</span><span class="s2">"code"</span><span class="p">)</span>
 </span></code></pre></div>
 <p>Indexes built with the code analyzer require FTS format v3.</p>
-<p>Identifiers are Unicode alphanumeric characters plus <code>_</code>. Everything else is a
-lexical boundary. Punctuation such as <code>@</code>, <code>#</code>, <code>$</code>, and the single period in
-<code>object.field</code> is dropped.</p>
+<p>Identifiers start with a Unicode letter, number or <code>_</code> and may also contain
+combining marks. Other characters delimit identifiers. Punctuation such as
+<code>@</code>, <code>#</code>, <code>$</code>, and the single period in <code>object.field</code> is dropped.</p>
 <p>The code profile changes the defaults and adds four flags:</p>
 <table>
 <thead>
