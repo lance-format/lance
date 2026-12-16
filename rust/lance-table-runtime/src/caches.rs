@@ -381,7 +381,7 @@ impl CacheKey for RowIdSequenceKey<'_> {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.row-id-sequence-key", 3)
+        CacheKeySchema::new("lance.dataset.row-id-sequence-key", 4)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
@@ -398,6 +398,8 @@ impl CacheKey for RowIdSequenceKey<'_> {
                     Some(file) => {
                         builder.write_str(&file.path);
                         builder.write_u64(file.base_id.map_or(u64::MAX, u64::from));
+                        builder.write_u32(file.file_major_version);
+                        builder.write_u32(file.file_minor_version);
                         // The same file may be projected through a different physical column.
                         for (field, column) in file.fields.iter().zip(file.column_indices.iter()) {
                             if *field == ROW_ID_FIELD_ID {
@@ -433,7 +435,7 @@ impl CacheKey for ResolvedRowIdSequenceKey<'_> {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.spilled-row-id-sequence-key", 1)
+        CacheKeySchema::new("lance.dataset.spilled-row-id-sequence-key", 2)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
