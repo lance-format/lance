@@ -518,14 +518,16 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
             data_storage_version=safe_data_storage_version(self.compat_version),
             enable_stable_row_ids=True,
         )
-        dataset.create_index("vec", "IVF_PQ", num_partitions=2, num_sub_vectors=4)
-        # Only a build that has the migration writes a row-address index; an
-        # older one writes the row-id domain and the current build preserves
-        # it. See `_index_is_row_address_domain`.
+        # Only a build that has the migration writes a row-address index, and
+        # only on a dataset that opts in; an older one writes the row-id domain
+        # and the current build preserves it. See
+        # `_index_is_row_address_domain`.
         if self._running_in_old_venv:
             self._marker.unlink(missing_ok=True)
         else:
+            dataset.update_config({"lance.vector_index.row_addr_domain": "true"})
             self._marker.touch()
+        dataset.create_index("vec", "IVF_PQ", num_partitions=2, num_sub_vectors=4)
 
     def _assert_queryable(self, expect_index_used: bool):
         ds = lance.dataset(self.path)

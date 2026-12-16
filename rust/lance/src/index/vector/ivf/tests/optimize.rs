@@ -41,6 +41,13 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     )
     .await
     .unwrap();
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            "true",
+        )])
+        .await
+        .unwrap();
     // A single partition keeps `check_partition_adjustment` from selecting a split
     // or a join, which would legitimately merge every segment.
     dataset

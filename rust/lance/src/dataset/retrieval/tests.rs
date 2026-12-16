@@ -1795,6 +1795,12 @@ async fn vector_hits_cross_fragments_are_reported_as_row_ids() {
     const ROWS: i32 = 40;
     const PER_FRAGMENT: usize = 10;
     let mut ds = write_vector_dataset(ROWS, 8, PER_FRAGMENT, true).await;
+    ds.update_config([(
+        crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+        "true",
+    )])
+    .await
+    .unwrap();
     assert!(ds.manifest().uses_stable_row_ids());
     assert_eq!(ds.fragments().len(), 4);
     let params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
@@ -1894,6 +1900,12 @@ async fn vector_hits_cross_fragments_are_reported_as_row_ids() {
 #[tokio::test]
 async fn vector_predicate_is_translated_into_the_segment_domain() {
     let mut ds = write_vector_dataset(40, 8, 10, true).await;
+    ds.update_config([(
+        crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+        "true",
+    )])
+    .await
+    .unwrap();
     ds.create_index(
         &["vec"],
         IndexType::Vector,
@@ -1960,6 +1972,12 @@ async fn vector_late_search_returns_allowed_rows_it_never_probed(
     #[values(false, true)] is_batch: bool,
 ) {
     let mut ds = write_vector_dataset(40, 8, 10, true).await;
+    ds.update_config([(
+        crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+        "true",
+    )])
+    .await
+    .unwrap();
     let batch = vector_batch(0, 40, 8);
     let vectors = batch["vec"].as_fixed_size_list();
     // Two centroids at opposite ends, so row 39 is not in row 0's partition.

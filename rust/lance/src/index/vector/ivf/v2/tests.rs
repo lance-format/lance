@@ -10922,11 +10922,13 @@ async fn test_request_planner_preloads_partitions(
     assert_eq!(governed[1].1.iops, 0, "{:?}", governed[1].1);
 }
 
-/// Four rows per fragment under stable row ids, so a row id and its row
-/// address are different numbers for every row past the first fragment.
+/// Four fragments under stable row ids, so a row id and its row address are
+/// different numbers for every row past the first fragment. The dataset opts
+/// into the row-address domain, so a vector index built on it stores
+/// addresses.
 async fn multi_fragment_stable_row_id_dataset(uri: &str, rows: usize) -> (Dataset, RecordBatch) {
     let (batch, schema) = make_seeded_vector_batch(rows);
-    let dataset = Dataset::write(
+    let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
         uri,
         Some(WriteParams {
@@ -10937,9 +10939,52 @@ async fn multi_fragment_stable_row_id_dataset(uri: &str, rows: usize) -> (Datase
     )
     .await
     .unwrap();
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            "true",
+        )])
+        .await
+        .unwrap();
     assert!(dataset.manifest().uses_stable_row_ids());
     assert!(dataset.get_fragments().len() > 1);
     (dataset, batch)
+}
+
+/// Stable row ids alone keep a new vector index in the row-id domain: only
+/// the dataset's opt-in moves a build to row addresses. A segment built
+/// before the opt-in is withdrawn keeps the domain it was built in.
+#[tokio::test]
+async fn test_vector_index_stays_in_row_id_domain_without_opt_in() {
+    const ROWS: usize = 64;
+    let dir = TempStrDir::default();
+    let (mut dataset, _batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            None,
+        )])
+        .await
+        .unwrap();
+    let params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].index_version,
+        IndexType::IvfFlat.row_id_domain_version()
+    );
+    assert!(!segments[0].results_are_row_addrs());
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(
+        columns.contains(&ROW_ID.to_string())
+            && !columns.contains(&lance_core::ROW_ADDR.to_string()),
+        "a row-id-domain auxiliary file names its identity column {ROW_ID}: {columns:?}"
+    );
 }
 
 /// A segment whose auxiliary file names its identity column for one domain

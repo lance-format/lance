@@ -322,6 +322,13 @@ mod direct_consumers_report_row_ids {
         .await
         .unwrap();
         dataset
+            .update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                "true",
+            )])
+            .await
+            .unwrap();
+        dataset
             .create_index(
                 &["hash"],
                 IndexType::Vector,
@@ -372,6 +379,13 @@ async fn index_statistics_report_each_segment_identity_domain() {
     )
     .await
     .unwrap();
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            "true",
+        )])
+        .await
+        .unwrap();
     dataset
         .create_index(
             &["vector"],
@@ -440,6 +454,13 @@ async fn partition_identifiers_translate_to_live_row_ids(
     .await
     .unwrap();
     dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            "true",
+        )])
+        .await
+        .unwrap();
+    dataset
         .create_index(
             &["vector"],
             IndexType::Vector,
@@ -461,9 +482,16 @@ async fn partition_identifiers_translate_to_live_row_ids(
         batches
             .iter()
             .flat_map(|batch| {
-                // `read_partition` presents the identity column as `_rowid`
-                // whichever domain the file names it in.
-                batch[ROW_ID]
+                // `read_partition` names the identity column for the domain
+                // it holds, so a caller expecting row ids cannot misread
+                // addresses as them.
+                let identity = if stable_row_ids {
+                    lance_core::ROW_ADDR
+                } else {
+                    ROW_ID
+                };
+                assert_eq!(batch.schema().field(0).name(), identity);
+                batch[identity]
                     .as_primitive::<arrow::datatypes::UInt64Type>()
                     .values()
                     .to_vec()

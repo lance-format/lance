@@ -2240,6 +2240,29 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         &self.reader
     }
 
+    /// Stream rows `range` of the auxiliary file in batches of `batch_size`,
+    /// every column named by [`Self::file_schema`].
+    ///
+    /// Reading through [`Self::reader`] directly yields the identity column
+    /// under the file's own name, which a row-address-domain file spells
+    /// `_rowaddr`; everything downstream of this storage looks for `_rowid`.
+    pub async fn read_range_stream(
+        &self,
+        range: Range<usize>,
+        batch_size: u32,
+        batch_readahead: u32,
+    ) -> Result<std::pin::Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
+        self.reader
+            .read_stream_projected(
+                ReadBatchParams::Range(range),
+                batch_size,
+                batch_readahead,
+                self.whole_file_projection(),
+                FilterExpression::no_filter(),
+            )
+            .await
+    }
+
     pub fn ivf(&self) -> &IvfModel {
         &self.ivf
     }

@@ -102,9 +102,8 @@ use crate::index::vector::utils::{
 
 use super::v2::IVFIndex;
 use super::{
-    has_unowned_fragment_rows,
+    fresh_vector_build_address_domain, has_unowned_fragment_rows,
     ivf::load_precomputed_partitions_if_available,
-    ivf_params_name_rows_by_row_id,
     partition_artifact::PartitionArtifactShuffleReader,
     remap_for_owned_fragments, resolve_shared_remap,
     utils::{self, get_vector_type},
@@ -1140,7 +1139,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                 .quantizer
                 .as_ref()
                 .ok_or_else(|| Error::invalid_input("quantizer not set before remapping"))?;
-            let mut storage_fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
+            // A remap rewrites the segment it reads and keeps its domain, so
+            // the streamed output names its identity the way the rest of the
+            // remap's output does.
+            let identity_field =
+                pipeline::segment_identity_field::<S, Q>(self.writes_row_addr_identity())?;
+            let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
             storage_fields.extend(quantizer.extra_fields());
             let storage_schema = Arc::new(arrow_schema::Schema::new(storage_fields));
             let row_bytes =
@@ -1153,7 +1157,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     remap_concurrency,
                 )
             });
-            Some((storage_schema, row_bytes, threshold_bytes))
+            Some((identity_field, storage_schema, row_bytes, threshold_bytes))
         } else {
             None
         };
@@ -1166,15 +1170,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             // `partition_size` reads the auxiliary storage row count (unlike
             // `ivf_model().lengths`, which is 0 for `FlatIndex` sub-indices).
             let part_rows = existing_index.partition_size(part_id);
-            let stream_schema =
-                flat_rq_stream_ctx
-                    .as_ref()
-                    .and_then(|(schema, row_bytes, threshold_bytes)| {
-                        (part_rows > 0 && part_rows.saturating_mul(*row_bytes) > *threshold_bytes)
-                            .then(|| Arc::clone(schema))
-                    });
+            let stream_schema = flat_rq_stream_ctx.as_ref().and_then(
+                |(identity_field, schema, row_bytes, threshold_bytes)| {
+                    (part_rows > 0 && part_rows.saturating_mul(*row_bytes) > *threshold_bytes)
+                        .then(|| (identity_field.clone(), Arc::clone(schema)))
+                },
+            );
             async move {
-                if let Some(storage_schema) = stream_schema {
+                if let Some((identity_field, storage_schema)) = stream_schema {
                     if let Some(counter) = streamed_partition_counter {
                         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -1183,6 +1186,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                         part_id,
                         mapping,
                         owned_fragments,
+                        identity_field,
                         storage_schema,
                     );
                     return Result::Ok(Budgeted::untracked(PartitionBuildResult::streamed(
@@ -1480,24 +1484,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     }
 
     /// The identity domain the partitions this build reads and writes are in:
-    /// whatever the segments it extends store, and the address domain for a
-    /// fresh build. A split or join re-reads raw vectors by this.
-    ///
-    /// A precomputed input names its rows by row id, whoever produced it
-    /// (see [`vector_params_name_rows_by_row_id`]), so a build handed one
-    /// stays in the row-id domain however fresh it is. `create_index` stamps
-    /// the same decision onto the segment's `index_version`, so the two agree.
+    /// whatever the segments it extends store, and for a fresh build what
+    /// [`fresh_vector_build_address_domain`] decides -- the same decision
+    /// `create_index` stamps onto the segment's `index_version`, so the two
+    /// agree. A split or join re-reads raw vectors by this.
     fn address_domain(&self) -> bool {
-        if self
-            .ivf_params
-            .as_ref()
-            .is_some_and(ivf_params_name_rows_by_row_id)
-        {
-            return false;
+        match self.existing_indices.first() {
+            Some(existing) => existing.stores_row_addrs(),
+            None => self.dataset.as_ref().is_some_and(|dataset| {
+                fresh_vector_build_address_domain(dataset, self.ivf_params.as_ref())
+            }),
         }
-        self.existing_indices
-            .first()
-            .is_none_or(ExistingIndex::stores_row_addrs)
     }
 
     async fn write_partitions(&self, build_stream: BuildStream) -> Result<Vec<IndexFile>> {
@@ -2082,6 +2079,7 @@ async fn merge_partitions(
                         }
 
                         if storage_writer.is_none() {
+                            check_identity_column(batch.schema_ref(), &identity_field)?;
                             let storage_schema: Schema = batch.schema_ref().as_ref().try_into()?;
                             storage_writer = Some(file_versions::create_writer(
                                 format_version,
@@ -2236,9 +2234,34 @@ async fn merge_partitions(
     ])
 }
 
+/// Fail unless `schema`, about to create the auxiliary file's writer, names
+/// its identity column `identity_field`.
+///
+/// The `index_version` the segment is stamped with fixes that name, and a
+/// reader refuses a file whose column disagrees with it when it opens the
+/// segment. Checking here turns a writer path that forgot to rename the
+/// column into a failed build instead of a committed, unreadable segment.
+pub(super) fn check_identity_column(
+    schema: &arrow_schema::Schema,
+    identity_field: &Field,
+) -> Result<()> {
+    if schema.column_with_name(identity_field.name()).is_none() {
+        return Err(Error::internal(format!(
+            "vector index auxiliary file would be written without its identity column '{}'; \
+             the batch schema has columns {:?}",
+            identity_field.name(),
+            schema.fields().iter().map(|f| f.name()).collect::<Vec<_>>(),
+        )));
+    }
+    Ok(())
+}
+
 /// Rename a storage batch's `_rowid` column to the name the auxiliary file
 /// gives it. A no-op when the file keeps the `_rowid` name.
-fn rename_identity_column(batch: RecordBatch, identity_field: &Field) -> Result<RecordBatch> {
+pub(super) fn rename_identity_column(
+    batch: RecordBatch,
+    identity_field: &Field,
+) -> Result<RecordBatch> {
     if identity_field.name() == ROW_ID {
         return Ok(batch);
     }

@@ -944,9 +944,10 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
         // Appending a row-address delta to a row-id-domain index would leave
         // one index holding both numbering systems, and -- because the delta
         // inherits that index's `index_version` -- announcing the wrong one.
-        address_domain: existing_sources
-            .first()
-            .is_none_or(ExistingIndex::stores_row_addrs),
+        address_domain: match existing_sources.first() {
+            Some(existing) => existing.stores_row_addrs(),
+            None => crate::index::vector::fresh_vector_build_address_domain(dataset, None),
+        },
         ..BuildOptions::new(
             dataset.clone(),
             column.to_owned(),

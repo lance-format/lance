@@ -101,9 +101,9 @@ class VectorIndexReader:
         assert reader.num_partitions() == 4
         partition = reader.read_partition(0)
         assert "_rowid" in partition.column_names
-        # `_rowid` holds whatever the index stores; translate before using it
-        # as a row id.
-        row_ids = reader.to_row_ids(partition["_rowid"])
+        # The identity column is the first one, named for what the index
+        # stores; translate it before using it as a row id.
+        row_ids = reader.to_row_ids(partition.column(0))
         assert len(row_ids) == partition.num_rows
 
     Exceptions
@@ -139,16 +139,20 @@ class VectorIndexReader:
         """
         Whether this index stores row addresses rather than row IDs.
 
-        From the row-address migration on, a vector index stores each vector's
-        physical row address, ``(fragment_id << 32) | offset``, in the column
-        :meth:`read_partition` returns as ``_rowid``. An index built before the
-        migration, or on a dataset without stable row IDs, stores row IDs
-        there. Every segment of one index agrees on this.
+        An index in the row-address domain stores each vector's physical row
+        address, ``(fragment_id << 32) | offset``, and :meth:`read_partition`
+        returns it as ``_rowaddr``. Any other index stores row IDs, returned
+        as ``_rowid``. Every segment of one index agrees on this.
+
+        On a dataset with stable row IDs, a new vector index is built in the
+        row-address domain only when the dataset's
+        ``lance.vector_index.row_addr_domain`` config is ``"true"``; this
+        opt-in is temporary. Without stable row IDs the two domains coincide.
 
         Returns
         -------
         bool
-            True when ``_rowid`` holds row addresses.
+            True when the index stores row addresses.
         """
 
         formats = self.stats.get("segment_formats") or []
@@ -158,7 +162,7 @@ class VectorIndexReader:
         self, identifiers: Union[pa.Array, pa.ChunkedArray]
     ) -> pa.UInt64Array:
         """
-        Translate a ``_rowid`` column from :meth:`read_partition` into row IDs.
+        Translate the identity column from :meth:`read_partition` into row IDs.
 
         Row IDs are what the rest of the API speaks: they are what a search
         reports and what :meth:`LanceDataset.take_row_ids` accepts. This is a
@@ -173,7 +177,8 @@ class VectorIndexReader:
         Parameters
         ----------
         identifiers : pyarrow.Array or pyarrow.ChunkedArray
-            The ``_rowid`` column of a partition, as this index stores it.
+            The ``_rowaddr`` or ``_rowid`` column of a partition, as this
+            index stores it.
 
         Returns
         -------
@@ -209,23 +214,23 @@ class VectorIndexReader:
         Returns
         -------
         pa.Table
-            A pyarrow table for the given partition, containing the identifier
-            column ``_rowid`` and quantized vectors (if with_vector is True).
+            A pyarrow table for the given partition: the identifier column
+            first, then quantized vectors (if with_vector is True).
 
         Notes
         -----
-        This reports what the partition physically holds, so ``_rowid`` is in
-        the index's own identity domain: row addresses when
-        :attr:`results_are_row_addrs` is true, and row IDs otherwise.
-        Translating here would deny callers that want the physical identifiers
-        -- a remap, a storage audit -- the ones they came for.
+        This reports what the partition physically holds, under a column named
+        for it: ``_rowaddr`` holding row addresses when
+        :attr:`results_are_row_addrs` is true, and ``_rowid`` holding row IDs
+        otherwise. Translating here would deny callers that want the physical
+        identifiers -- a remap, a storage audit -- the ones they came for.
 
-        So a caller that wants row IDs, or that means to feed this column to
-        :meth:`LanceDataset.take_row_ids`, must translate it first with
+        So a caller that wants row IDs, or that means to feed the identifiers
+        to :meth:`LanceDataset.take_row_ids`, must translate them first with
         :meth:`to_row_ids`, which is a no-op on an index that stores row IDs::
 
             partition = reader.read_partition(0)
-            row_ids = reader.to_row_ids(partition["_rowid"])
+            row_ids = reader.to_row_ids(partition.column(0))
             rows = dataset.take_row_ids(row_ids.drop_null().to_pylist())
         """
 

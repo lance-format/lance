@@ -705,16 +705,20 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
     }
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn eager_rq_filtered_scores_follow_stable_ids_after_compaction() {
+async fn eager_rq_filtered_scores_follow_stable_ids_after_compaction(
+    #[values(false, true)] row_addr_domain: bool,
+) {
     let dir = TempStrDir::default();
-    let (mut dataset, batch) = native_fixture_with_stable_ids(dir.as_str(), true).await;
+    let (mut dataset, batch) =
+        native_fixture_with_stable_ids(dir.as_str(), true, row_addr_domain).await;
     assert!(dataset.manifest().uses_stable_row_ids());
     let predicate = "i % 3 != 1";
     // The index is searched directly here, below the exec that translates its
-    // hits, so its prefilter and its results are both in the row-address
-    // domain the segment stores. The addresses are read after the compaction
-    // below, where the rows end up.
+    // hits, so its prefilter and its results are both in the domain the
+    // segment stores. They are read after the compaction below, where an
+    // address-domain segment's rows end up.
     let predicate_live = "i % 3 != 1 AND i % 5 != 0 AND i % 11 != 2";
     dataset.delete("i % 5 = 0").await.unwrap();
     compact_files(&mut dataset, CompactionOptions::default(), None)
@@ -723,8 +727,17 @@ async fn eager_rq_filtered_scores_follow_stable_ids_after_compaction() {
     assert_eq!(dataset.fragments().len(), 1);
     dataset.delete("i % 11 = 2").await.unwrap();
     let dataset = Dataset::open(dir.as_str()).await.unwrap();
-    let allowed = super::row_addrs_matching(&dataset, predicate).await;
-    let expected_live = super::row_addrs_matching(&dataset, predicate_live).await;
+    let (allowed, expected_live) = if row_addr_domain {
+        (
+            super::row_addrs_matching(&dataset, predicate).await,
+            super::row_addrs_matching(&dataset, predicate_live).await,
+        )
+    } else {
+        (
+            super::row_ids_matching(&dataset, predicate).await,
+            super::row_ids_matching(&dataset, predicate_live).await,
+        )
+    };
     assert_eq!(allowed, expected_live);
     let indices = dataset.load_indices().await.unwrap();
     let index = dataset
@@ -747,7 +760,7 @@ async fn eager_rq_filtered_scores_follow_stable_ids_after_compaction() {
         Arc::new(dataset),
         &indices,
         Some(async move { Ok(mask) }.boxed()),
-        true,
+        row_addr_domain,
     );
     let actual = search_global(&index, &query, Arc::new(filter))
         .await

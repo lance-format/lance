@@ -66,12 +66,9 @@ impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
         sub_index_params: S::BuildParams,
         frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     ) -> Self {
-        // A build started from parameters alone extends nothing, so it is in
-        // the row-address domain like every fresh build -- unless its rows
-        // are named by something else, which names them by row id.
-        let address_domain = !ivf_params
-            .as_ref()
-            .is_some_and(ivf_params_name_rows_by_row_id);
+        // A build started from parameters alone extends nothing, so it takes
+        // a fresh build's domain.
+        let address_domain = fresh_vector_build_address_domain(&dataset, ivf_params.as_ref());
         Self {
             store: dataset.table_state.object_store.as_ref().clone(),
             format_version: dataset_format_version(&dataset),
@@ -653,9 +650,12 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         let limits = fresh_partition_build_limits(S::name() == HNSW::name());
         let stream_oversized_flat: Option<OversizedPartitionStreamFn> =
             if S::name() == lance_index::vector::flat::index::FlatIndex::name() {
-                let mut storage_fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
+                let identity_field =
+                    segment_identity_field::<S, Q>(options.writes_row_addr_identity())?;
+                let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
                 storage_fields.extend(quantizer.extra_fields());
                 let stream_config = streaming::FreshFlatStreamConfig {
+                    identity_field,
                     store: options.store.clone(),
                     storage_path: options.index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME),
                     format_version: options.format_version,
@@ -1676,6 +1676,29 @@ pub(super) fn merge_partition_graphs<S: IvfSubIndex + 'static, Q: Quantization +
     Ok((merged.storage, S::load(merged.graph.to_batch()?)?))
 }
 
+/// The identity field the auxiliary file of an `S`/`Q` segment is written
+/// with. Every path that writes one -- ordinary, streamed and remapped
+/// partitions alike -- takes its column name from here.
+///
+/// The name follows from the version the segment will be stamped with,
+/// through the one rule a reader checks it against
+/// (`identity_column_for_version`); nothing picks the name on its own.
+pub(super) fn segment_identity_field<S: IvfSubIndex, Q: Quantization>(
+    writes_row_addr_identity: bool,
+) -> Result<arrow_schema::Field> {
+    let index_type_name = index_type_string(S::name().try_into()?, Q::quantization_type());
+    let index_version = if writes_row_addr_identity {
+        VECTOR_ROW_ADDR_DOMAIN_VERSION
+    } else {
+        IndexType::try_from(index_type_name.as_str())?.row_id_domain_version() as u32
+    };
+    Ok(if identity_column_for_version(index_version) == ROW_ADDR {
+        ROW_ADDR_FIELD.as_ref().clone()
+    } else {
+        ROW_ID_FIELD.as_ref().clone()
+    })
+}
+
 pub(super) fn merge_layout<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     quantizer: &Q,
     sub_index_params: Option<&S::BuildParams>,
@@ -1684,19 +1707,7 @@ pub(super) fn merge_layout<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
 ) -> Result<MergeLayout> {
     let quantization_type = Q::quantization_type();
     let index_type_name = index_type_string(S::name().try_into()?, quantization_type);
-    // The column name follows from the version this segment will be stamped
-    // with, through the one rule a reader checks it against
-    // (`identity_column_for_version`); nothing picks the name on its own.
-    let index_version = if writes_row_addr_identity {
-        VECTOR_ROW_ADDR_DOMAIN_VERSION
-    } else {
-        IndexType::try_from(index_type_name.as_str())?.row_id_domain_version() as u32
-    };
-    let identity_field = if identity_column_for_version(index_version) == ROW_ADDR {
-        ROW_ADDR_FIELD.as_ref().clone()
-    } else {
-        ROW_ID_FIELD.as_ref().clone()
-    };
+    let identity_field = segment_identity_field::<S, Q>(writes_row_addr_identity)?;
     let mut storage_fields = vec![identity_field.clone(), quantizer.field()];
     storage_fields.extend(quantizer.extra_fields());
     let transposed = match quantization_type {
@@ -2395,7 +2406,7 @@ pub(in crate::index::vector) mod tests {
         );
         let batch =
             RecordBatch::try_from_iter_with_nullable([("vec", Arc::new(lists) as ArrayRef, true)])?;
-        let dataset = Dataset::write(
+        let mut dataset = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
             "memory://",
             Some(crate::dataset::WriteParams {
@@ -2405,6 +2416,12 @@ pub(in crate::index::vector) mod tests {
             }),
         )
         .await?;
+        dataset
+            .update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                "true",
+            )])
+            .await?;
         // The base segment below is built from a dataset scan, so it stores
         // whatever domain such a build is in. The supplied replacement rows
         // have to name the same identities or the merge would mix the two.

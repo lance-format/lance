@@ -321,25 +321,56 @@ pub async fn vector_index_row_addrs_to_row_ids(
 /// contract; until then, relabelling their output would be the silent
 /// corruption this returning `false` prevents.
 ///
+/// A build also stays in the row-id domain unless the dataset opts in through
+/// [`VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY`]; see
+/// [`fresh_vector_build_address_domain`].
+///
 /// Without stable row ids a row id and a row address are the same number, so
 /// no build stores anything an older reader cannot read.
 pub(crate) fn vector_build_stores_row_addrs(dataset: &Dataset, params: &VectorIndexParams) -> bool {
     dataset.manifest.uses_stable_row_ids()
         && !matches!(params.version, IndexFileVersion::Legacy)
-        && !vector_params_name_rows_by_row_id(params)
+        && fresh_vector_build_address_domain(
+            dataset,
+            match params.stages.first() {
+                Some(StageParams::Ivf(ivf)) => Some(ivf),
+                _ => None,
+            },
+        )
 }
 
-/// Whether `params` feeds the build identities a separate producer chose, which
+/// Dataset config key that opts new vector index segments into the
+/// row-address domain.
+///
+/// Until searching and compacting address-domain vector segments is as fast as
+/// the row-id domain, a vector build on a dataset with stable row ids keeps
+/// storing row ids unless this key is set to `"true"`. Segments already in the
+/// row-address domain keep it whatever the key says: reading, extending and
+/// remapping them does not consult it. The key is temporary and will be
+/// removed once the row-address domain becomes the default.
+pub const VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY: &str = "lance.vector_index.row_addr_domain";
+
+/// The identity domain a vector build that extends no existing segment
+/// stores: row addresses only when the dataset opts in through
+/// [`VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY`] and no precomputed input names
+/// the rows by row id (see [`ivf_params_name_rows_by_row_id`]).
+///
+/// Every fresh-build path decides its domain here, so that the column the
+/// auxiliary file writes and the `index_version` `create_index` stamps agree.
+pub(crate) fn fresh_vector_build_address_domain(
+    dataset: &Dataset,
+    ivf_params: Option<&IvfBuildParams>,
+) -> bool {
+    let opted_in = dataset
+        .manifest
+        .config
+        .get(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    opted_in && !ivf_params.is_some_and(ivf_params_name_rows_by_row_id)
+}
+
+/// Whether `ivf` feeds the build identities a separate producer chose, which
 /// are row ids. See [`vector_build_stores_row_addrs`].
-pub(crate) fn vector_params_name_rows_by_row_id(params: &VectorIndexParams) -> bool {
-    matches!(
-        params.stages.first(),
-        Some(StageParams::Ivf(ivf)) if ivf_params_name_rows_by_row_id(ivf)
-    )
-}
-
-/// The [`IvfBuildParams`] half of [`vector_params_name_rows_by_row_id`], for
-/// the builder, which holds the IVF stage on its own.
 pub(crate) fn ivf_params_name_rows_by_row_id(ivf: &IvfBuildParams) -> bool {
     ivf.precomputed_partitions_file.is_some()
         || ivf.precomputed_shuffle_buffers.is_some()
@@ -498,12 +529,15 @@ impl<'a> LogicalIvfView<'a> {
     /// The returned stream preserves segment boundaries only implicitly through
     /// concatenation order; callers should treat it as a merged partition view.
     ///
-    /// This reports what the partitions physically hold, so its `_rowid`
-    /// column is in the index's own identity domain: row addresses when
-    /// [`LogicalVectorIndex::results_are_row_addrs`] is true, and row ids
-    /// otherwise. A caller that needs row ids on an address-domain index must
-    /// translate them, as a search does at the exec boundary; translating here
-    /// would deny the other callers the physical identifiers they came for.
+    /// This reports what the partitions physically hold, under a column named
+    /// for it: `_rowaddr` holding row addresses when
+    /// [`LogicalVectorIndex::results_are_row_addrs`] is true, and `_rowid`
+    /// holding row ids otherwise. A caller that needs row ids on an
+    /// address-domain index must translate them, as a search does at the exec
+    /// boundary; translating here would deny the other callers the physical
+    /// identifiers they came for. Naming the column for its domain makes a
+    /// caller that expects row ids fail on a missing `_rowid` rather than take
+    /// the wrong rows.
     pub async fn read_partition(
         &self,
         partition_id: usize,
@@ -524,8 +558,36 @@ impl<'a> LogicalIvfView<'a> {
         match schema {
             Some(schema) => {
                 let merged = stream::select_all(partition_streams);
-                let stream = RecordBatchStreamAdapter::new(schema, merged);
-                Ok(Box::pin(stream))
+                if !self.logical_index.results_are_row_addrs() {
+                    return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, merged)));
+                }
+                // Every storage reader names the identity `_rowid`, whatever
+                // the file calls it.
+                let schema = Arc::new(Schema::new_with_metadata(
+                    schema
+                        .fields()
+                        .iter()
+                        .map(|field| {
+                            if field.name() == lance_core::ROW_ID {
+                                Arc::new(lance_core::ROW_ADDR_FIELD.as_ref().clone())
+                            } else {
+                                field.clone()
+                            }
+                        })
+                        .collect::<arrow_schema::Fields>(),
+                    schema.metadata().clone(),
+                ));
+                let renamed_schema = schema.clone();
+                let renamed = merged.and_then(move |batch| {
+                    futures::future::ready(
+                        arrow_array::RecordBatch::try_new(
+                            renamed_schema.clone(),
+                            batch.columns().to_vec(),
+                        )
+                        .map_err(datafusion::error::DataFusionError::from),
+                    )
+                });
+                Ok(Box::pin(RecordBatchStreamAdapter::new(schema, renamed)))
             }
             None => Ok(Box::pin(RecordBatchStreamAdapter::new(
                 Arc::new(Schema::empty()),

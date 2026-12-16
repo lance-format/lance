@@ -3982,11 +3982,18 @@ def test_read_partition(indexed_dataset):
         VectorIndexReader(indexed_dataset, "id_idx")
 
 
-@pytest.mark.parametrize("stable_row_ids", [False, True])
-def test_read_partition_identifiers_translate_to_row_ids(tmp_path, stable_row_ids):
-    # A partition reports what it physically stores, so `_rowid` is in the
-    # index's own domain. `to_row_ids` is the documented adaptation, and is the
-    # identity for an index that stores row ids already.
+@pytest.mark.parametrize(
+    "stable_row_ids,row_addr_domain",
+    [(False, False), (True, False), (True, True)],
+    ids=["address_ids", "stable_ids_default", "stable_ids_row_addr_domain"],
+)
+def test_read_partition_identifiers_translate_to_row_ids(
+    tmp_path, stable_row_ids, row_addr_domain
+):
+    # A partition reports what it physically stores, under a column named for
+    # it: `_rowaddr` for an index in the row-address domain, `_rowid`
+    # otherwise. `to_row_ids` is the documented adaptation, and is the identity
+    # for an index that stores row ids already.
     vectors = np.random.default_rng(7).random((256, 8), dtype=np.float32)
     table = vec_to_table(vectors)
     dataset = lance.write_dataset(
@@ -3995,21 +4002,30 @@ def test_read_partition_identifiers_translate_to_row_ids(tmp_path, stable_row_id
         max_rows_per_file=64,
         enable_stable_row_ids=stable_row_ids,
     )
+    if row_addr_domain:
+        dataset.update_config({"lance.vector_index.row_addr_domain": "true"})
     dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     reader = VectorIndexReader(dataset, "vector_idx")
-    assert reader.results_are_row_addrs == stable_row_ids
+    # Stable row ids alone keep the index in the row-id domain; only the
+    # dataset's opt-in moves it.
+    assert reader.results_are_row_addrs == (stable_row_ids and row_addr_domain)
 
-    stored = reader.read_partition(0)["_rowid"]
+    partition = reader.read_partition(0)
+    identity = "_rowaddr" if reader.results_are_row_addrs else "_rowid"
+    assert partition.column_names[0] == identity
+    stored = partition[identity]
     row_ids = reader.to_row_ids(stored)
     assert row_ids.null_count == 0
-    # The dataset spans four fragments, so the stored identifiers are addresses
-    # well past the row count either way -- what differs is whether they are
-    # also the row ids.
-    assert max(stored.to_pylist()) >= 1 << 32
     if stable_row_ids:
         assert sorted(row_ids.to_pylist()) == list(range(256))
+        if row_addr_domain:
+            # Four fragments, so addresses run well past the row count.
+            assert max(stored.to_pylist()) >= 1 << 32
+        else:
+            assert row_ids.to_pylist() == stored.to_pylist()
     else:
         # Without stable row ids a row id is its address: nothing to translate.
+        assert max(stored.to_pylist()) >= 1 << 32
         assert row_ids.to_pylist() == stored.to_pylist()
 
     # The documented follow-on works on the translated ids.
@@ -4032,13 +4048,14 @@ def test_read_partition_drops_identifiers_of_deleted_rows(tmp_path):
         max_rows_per_file=16,
         enable_stable_row_ids=True,
     )
+    dataset.update_config({"lance.vector_index.row_addr_domain": "true"})
     dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     # Row 20 sits in the middle of the second fragment, which keeps its other
     # 15 rows.
     dataset.delete("id = 20")
 
     reader = VectorIndexReader(lance.dataset(tmp_path / "deleted.lance"), "vector_idx")
-    stored = reader.read_partition(0)["_rowid"]
+    stored = reader.read_partition(0)["_rowaddr"]
     row_ids = reader.to_row_ids(stored)
     assert len(row_ids) == len(stored)
     assert row_ids.null_count == 1
