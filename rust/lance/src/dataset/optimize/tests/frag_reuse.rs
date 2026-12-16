@@ -2974,9 +2974,9 @@ async fn test_defer_index_remap_allows_a_repack_only_plan() {
     );
 }
 /// The mirror image: once an FRI is live, a row-id-domain index cannot be
-/// added, because the FRI would be applied to it on load. Vector indices are
-/// the only kind that still is: every scalar index type, Inverted included,
-/// now trains in row-address domain.
+/// added, because the FRI would be applied to it on load. Only vector builds
+/// that store stable row IDs still are: every scalar index type now trains in
+/// row-address domain.
 #[tokio::test]
 async fn test_create_row_id_domain_index_rejected_under_frag_reuse() {
     let mut dataset = zonemap_stable_row_id_dataset("memory://").await;
