@@ -16,7 +16,8 @@ use arrow_array::{
     Int64Array, PrimitiveArray, UInt64Array,
 };
 use arrow_buffer::i256;
-use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
+use arrow_ord::ord::make_comparator;
+use arrow_schema::{DataType, Field, FieldRef, SortOptions, TimeUnit};
 use datafusion::common::{Result, ScalarValue, exec_datafusion_err, exec_err, internal_err};
 use datafusion::functions_aggregate::{
     average::Avg,
@@ -29,12 +30,19 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::NullState;
 
 /// Select a mergeable implementation only for the affected built-in signatures.
-/// Keep the original function name, result type and scalar MIN/MAX accumulators.
-pub(super) fn specialize(function: &mut Arc<AggregateUDF>, input: &DataType, grouped: bool) {
+/// Keep the original function name and result type.
+pub(super) fn specialize(
+    function: &mut Arc<AggregateUDF>,
+    input: &DataType,
+    grouped: bool,
+    distinct: bool,
+) {
     let original = function.inner();
-    if (grouped && input.is_floating() && (original.is::<Min>() || original.is::<Max>()))
-        || (matches!(input, DataType::Duration(_)) && original.is::<Avg>())
-    {
+    // DISTINCT leaves extrema unchanged, but a sum and count cannot deduplicate durations.
+    let extrema = (original.is::<Min>() || original.is::<Max>())
+        && ((grouped && input.is_floating()) || matches!(input, DataType::Struct(_)));
+    let duration_avg = !distinct && matches!(input, DataType::Duration(_)) && original.is::<Avg>();
+    if extrema || duration_avg {
         *function = Arc::new(AggregateUDF::from(ScannerAggregate {
             original: function.clone(),
             signature: Signature::exact(vec![input.clone()], Volatility::Immutable),
@@ -68,6 +76,12 @@ impl AggregateUDFImpl for ScannerAggregate {
                 sum: DurationSum::default(),
             }));
         }
+        if matches!(args.return_type(), DataType::Struct(_)) {
+            return Ok(Box::new(StructExtrema {
+                value: ScalarValue::try_from(args.return_type())?,
+                order: self.extrema_order(),
+            }));
+        }
         self.original.accumulator(args)
     }
 
@@ -89,19 +103,15 @@ impl AggregateUDFImpl for ScannerAggregate {
         self.original.state_fields(args)
     }
 
-    fn groups_accumulator_supported(&self, _args: AccumulatorArgs) -> bool {
-        true
+    fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
+        !matches!(args.return_type(), DataType::Struct(_))
     }
 
     fn create_groups_accumulator(
         &self,
         args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
-        let order = if self.original.inner().is::<Min>() {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
+        let order = self.extrema_order();
         match args.return_type() {
             DataType::Float16 => Ok(Box::new(FloatExtrema::<Float16Type>::new(order))),
             DataType::Float32 => Ok(Box::new(FloatExtrema::<Float32Type>::new(order))),
@@ -112,6 +122,63 @@ impl AggregateUDFImpl for ScannerAggregate {
             })),
             other => internal_err!("unexpected scanner accumulator type {other}"),
         }
+    }
+}
+
+impl ScannerAggregate {
+    fn extrema_order(&self) -> Ordering {
+        if self.original.inner().is::<Min>() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    }
+}
+
+// DataFusion's struct comparison treats a null child as equal to any value.
+// Use Arrow's lexicographic order so merging in reverse cannot change the winner.
+// The scalar accumulator also serves grouped queries via DataFusion's adapter.
+#[derive(Debug)]
+struct StructExtrema {
+    value: ScalarValue,
+    order: Ordering,
+}
+
+impl Accumulator for StructExtrema {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let values = values[0].as_ref();
+        let compare = make_comparator(values, values, SortOptions::default())?;
+        let Some(best) = (0..values.len())
+            .filter(|&i| values.is_valid(i))
+            .reduce(|a, b| if compare(b, a) == self.order { b } else { a })
+        else {
+            return Ok(());
+        };
+        if !self.value.is_null() {
+            let current = self.value.to_array()?;
+            let compare = make_comparator(values, current.as_ref(), SortOptions::default())?;
+            if compare(best, 0) != self.order {
+                return Ok(());
+            }
+        }
+        self.value = ScalarValue::try_from_array(values, best)?.compacted();
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.update_batch(states)
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![self.evaluate()?])
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        Ok(self.value.clone())
+    }
+
+    fn size(&self) -> usize {
+        size_of::<Self>() - size_of::<ScalarValue>() + self.value.size()
     }
 }
 
