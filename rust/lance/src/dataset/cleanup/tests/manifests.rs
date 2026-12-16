@@ -25,6 +25,7 @@ async fn duplicate_live_column_needs_room_for_temporary_bindings() -> Result<()>
             name: None,
             path: "x".repeat(8192),
             is_dataset_root: false,
+            remove_when_unreferenced: false,
         },
     );
     let mut state = CleanupInspection::default();
