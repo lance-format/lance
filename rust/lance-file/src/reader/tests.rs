@@ -1008,7 +1008,7 @@ async fn test_list_structure_long_rows(
 }
 
 /// A nullable list of nullable lists whose inner list is long enough to cross chunks.
-fn dense_repetition_index_batch(long_list_len: i32) -> RecordBatch {
+pub(super) fn dense_repetition_index_batch(long_list_len: i32) -> RecordBatch {
     let metadata = HashMap::from([
         (
             STRUCTURAL_ENCODING_META_KEY.to_owned(),
@@ -2407,6 +2407,7 @@ pub(super) async fn collect_read_tasks(
 /// default reader configuration.
 async fn read_file_with_mutated_bytes(
     version: LanceFileVersion,
+    section: &str,
     batch: RecordBatch,
     pattern: &[u8],
     patch_offset: usize,
@@ -2456,7 +2457,7 @@ async fn read_file_with_mutated_bytes(
     )
     .await
     .unwrap();
-    file_reader
+    let result = file_reader
         .read_stream(
             lance_io::ReadBatchParams::RangeFull,
             1024,
@@ -2465,7 +2466,11 @@ async fn read_file_with_mutated_bytes(
         )
         .await?
         .try_collect::<Vec<_>>()
-        .await
+        .await;
+    if let Err(error) = &result {
+        super::error_context_tests::check_decode_errors(file_reader, &fs, section, error).await;
+    }
+    result
 }
 
 #[tokio::test]
@@ -2570,6 +2575,7 @@ async fn test_default_reader_rejects_out_of_bounds_variable_width_offsets(
         .collect::<Vec<u8>>();
     let error = read_file_with_mutated_bytes(
         version,
+        "variable width data block",
         batch,
         &offsets_tail_pattern,
         8,
@@ -2634,6 +2640,7 @@ async fn test_default_reader_rejects_non_monotonic_storage_dictionary_offsets(
         .collect::<Vec<u8>>();
     let error = read_file_with_mutated_bytes(
         version,
+        "variable width data block",
         batch,
         &offsets_tail_pattern,
         4,
@@ -2684,6 +2691,7 @@ async fn test_default_reader_rejects_out_of_bounds_miniblock_offsets(
         .collect::<Vec<u8>>();
     let error = read_file_with_mutated_bytes(
         version,
+        "binary mini-block",
         batch,
         &chunk_offsets_pattern,
         12,

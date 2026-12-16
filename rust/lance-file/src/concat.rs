@@ -31,7 +31,7 @@ use prost::Message;
 use prost_types::Any;
 
 use crate::{
-    reader::{CachedFileMetadata, FileReader, RawFileMetadataOpen},
+    reader::{CachedFileMetadata, FileReader, RawFileMetadataOpen, file_context},
     version::ConcreteFileVersion,
     versions,
     writer::{FileWriteSummary, FileWriterOptions},
@@ -1165,11 +1165,11 @@ where
             "concat_files requires at least one complete input file",
         ));
     }
-    let raw_metadata = futures::future::try_join_all(
-        ordered_inputs
-            .iter()
-            .map(|input| FileReader::read_raw_metadata_for_dispatch(&input.scheduler)),
-    )
+    let raw_metadata = futures::future::try_join_all(ordered_inputs.iter().map(|input| async {
+        FileReader::read_raw_metadata_for_dispatch(&input.scheduler)
+            .await
+            .map_err(file_context(&input.scheduler))
+    }))
     .await?;
     if target.version == ConcreteFileVersion::V1
         || raw_metadata
@@ -1182,9 +1182,10 @@ where
     }
     let metadata = raw_metadata
         .into_iter()
-        .map(|metadata| match metadata {
+        .zip(ordered_inputs.iter())
+        .map(|(metadata, input)| match metadata {
             RawFileMetadataOpen::Current { version, metadata } => {
-                versions::finish_metadata(version, metadata)
+                versions::finish_metadata(version, metadata).map_err(file_context(&input.scheduler))
             }
             RawFileMetadataOpen::Legacy { .. } => Err(Error::internal(
                 "legacy concat input reached current metadata finalization".to_string(),
