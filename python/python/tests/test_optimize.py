@@ -63,6 +63,53 @@ def test_compaction_options_keys_are_optional():
     assert "reclaim_dead_columns" in CompactionOptions.__optional_keys__
 
 
+@pytest.mark.parametrize("api", ["plan", "plan_with_budget", "execute", "commit"])
+def test_compaction_none_uses_dataset_defaults(tmp_path: Path, api):
+    data = pa.table({"a": range(12)})
+    dataset = lance.write_dataset(data, tmp_path / "dataset", max_rows_per_file=2)
+    configured_options = {
+        "target_rows_per_fragment": 4,
+        "max_rows_per_group": 2,
+        "materialize_deletions": False,
+        "materialize_deletions_threshold": 0.25,
+        "defer_index_remap": True,
+    }
+    dataset.update_config(
+        {
+            f"lance.compaction.{key}": str(value).lower()
+            for key, value in configured_options.items()
+        }
+    )
+    options: CompactionOptions = {
+        "target_rows_per_fragment": None,
+        "max_rows_per_group": None,
+        "materialize_deletions": None,
+        "materialize_deletions_threshold": None,
+        "defer_index_remap": None,
+    }
+
+    if api in ("plan", "plan_with_budget"):
+        if api == "plan":
+            plan = Compaction.plan(dataset, options)
+        else:
+            plan = Compaction.plan_with_budget(dataset, options).plan
+        planned_options = json.loads(plan.json())["options"]
+        for key, value in configured_options.items():
+            assert planned_options[key] == value
+        assert len(plan.tasks) == 3
+    else:
+        if api == "execute":
+            metrics = Compaction.execute(dataset, options)
+        else:
+            tasks = Compaction.plan(dataset, {}).tasks
+            metrics = Compaction.commit(
+                dataset, [task.execute(dataset) for task in tasks], options
+            )
+        assert metrics.fragments_removed == 6
+        assert metrics.fragments_added == 3
+        assert dataset.to_table().sort_by("a") == data
+
+
 @pytest.mark.parametrize("api", ["optimizer", "execute", "plan"])
 @pytest.mark.parametrize(
     "data_cache_bytes,expected_pages", [(None, 1), (0, 8), (1024, 8)]
