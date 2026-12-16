@@ -31,6 +31,7 @@ use crate::{Error, Result};
 use super::Scanner;
 
 mod accumulators;
+mod tuple_count;
 
 /// Aggregate expression from Substrait or DataFusion.
 #[derive(Debug, Clone)]
@@ -234,39 +235,64 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
 
     /// Count distinct non-null values per group. See [`AggregateExpr::builder`].
     pub fn count_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
-        self.distinct(functions_aggregate::count::count_udaf(), column)
+        self.distinct(functions_aggregate::count::count_udaf(), [column])
+    }
+
+    /// Count distinct tuples per group, skipping rows with a null in any argument.
+    /// For one column, use [`Self::count_distinct`].
+    ///
+    /// ```
+    /// # use lance::dataset::scanner::AggregateExpr;
+    /// let agg = AggregateExpr::builder()
+    ///     .count_distinct_columns("shop", "customer", []).alias("pairs")
+    ///     .count_distinct_columns("shop", "customer", ["day"]).alias("visits")
+    ///     .build();
+    /// ```
+    pub fn count_distinct_columns<S: Into<String>>(
+        self,
+        first: S,
+        second: S,
+        rest: impl IntoIterator<Item = S>,
+    ) -> AggregateExprBuilder<true> {
+        self.distinct(
+            functions_aggregate::count::count_udaf(),
+            [first, second].into_iter().chain(rest),
+        )
     }
 
     /// Sum each distinct non-null value once per group.
     pub fn sum_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
-        self.distinct(functions_aggregate::sum::sum_udaf(), column)
+        self.distinct(functions_aggregate::sum::sum_udaf(), [column])
     }
 
     /// Average the distinct non-null values per group. As in a single scan,
     /// integer inputs are converted to `Float64` before deduplication.
     pub fn avg_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
-        self.distinct(functions_aggregate::average::avg_udaf(), column)
+        self.distinct(functions_aggregate::average::avg_udaf(), [column])
     }
 
     /// Add `MIN(DISTINCT column)`. Duplicates do not affect the minimum.
     pub fn min_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
-        self.distinct(functions_aggregate::min_max::min_udaf(), column)
+        self.distinct(functions_aggregate::min_max::min_udaf(), [column])
     }
 
     /// Add `MAX(DISTINCT column)`. Duplicates do not affect the maximum.
     pub fn max_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
-        self.distinct(functions_aggregate::min_max::max_udaf(), column)
+        self.distinct(functions_aggregate::min_max::max_udaf(), [column])
     }
 
     fn distinct(
         mut self,
         function: Arc<AggregateUDF>,
-        column: impl Into<String>,
+        columns: impl IntoIterator<Item = impl Into<String>>,
     ) -> AggregateExprBuilder<true> {
         self.aggregates
             .push(Expr::AggregateFunction(AggregateFunction::new_udf(
                 function,
-                vec![col(column.into())],
+                columns
+                    .into_iter()
+                    .map(|column| col(column.into()))
+                    .collect(),
                 true,
                 None,
                 vec![],
@@ -529,6 +555,14 @@ impl Scanner {
                         .as_ref()
                         .is_some_and(|agg| !agg.group_by.is_empty());
                     accumulators::specialize(&mut function, ty, grouped, agg_func.params.distinct);
+                } else if agg_func.params.order_by.is_empty()
+                    && agg_func.params.distinct
+                    && func.inner().is::<Count>()
+                    && coerced_args.len() > 1
+                {
+                    function = Arc::new(AggregateUDF::from(tuple_count::TupleCount::try_new(
+                        &coerced_fields,
+                    )?));
                 }
                 Ok(Expr::AggregateFunction(AggregateFunction::new_udf(
                     function,

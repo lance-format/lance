@@ -2992,21 +2992,37 @@ mod tests {
         let mut measure = simple_agg_measure(0, 0);
         measure.measure.as_mut().unwrap().invocation = AggregationInvocation::Distinct as i32;
         measure.filter = Some(agg_field_ref(1));
-        let bytes =
-            create_aggregate_plan(vec![measure], vec![], vec![], vec![agg_extension(0, "sum")]);
+        let mut pairs = measure.clone();
+        let count = pairs.measure.as_mut().unwrap();
+        count.function_reference = 1;
+        count.arguments.push(FunctionArgument {
+            arg_type: Some(ArgType::Value(agg_field_ref(2))),
+        });
+        let bytes = create_aggregate_plan(
+            vec![measure, pairs],
+            vec![],
+            vec![],
+            vec![agg_extension(0, "sum"), agg_extension(1, "count")],
+        );
         let schema = Arc::new(Schema::new(vec![
             Field::new("x", DataType::Int32, true),
             Field::new("keep", DataType::Boolean, true),
+            Field::new("tag", DataType::Utf8, true),
         ]));
         let agg = crate::substrait::parse_substrait_aggregate(&bytes, schema, &session_state())
             .await
             .unwrap();
-        let [Expr::AggregateFunction(function)] = agg.aggregates.as_slice() else {
-            panic!("expected one aggregate function, got {:?}", agg.aggregates);
+        let [Expr::AggregateFunction(sum), Expr::AggregateFunction(count)] =
+            agg.aggregates.as_slice()
+        else {
+            panic!("expected two aggregate functions, got {:?}", agg.aggregates);
         };
-        assert!(function.params.distinct);
-        assert_eq!(function.params.args, [col("x")]);
-        assert_eq!(function.params.filter.as_deref(), Some(&col("keep")));
+        for function in [sum, count] {
+            assert!(function.params.distinct);
+            assert_eq!(function.params.filter.as_deref(), Some(&col("keep")));
+        }
+        assert_eq!(sum.params.args, [col("x")]);
+        assert_eq!(count.params.args, [col("x"), col("tag")]);
     }
 
     #[tokio::test]
