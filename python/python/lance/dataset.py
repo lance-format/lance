@@ -2932,12 +2932,21 @@ class LanceDataset(pa.dataset.Dataset):
             encoded_predicate, conflict_retries, retry_timeout, commit_message
         )
 
-    def truncate_table(self) -> None:
+    def truncate_table(self, *, commit_message: Optional[str] = None) -> None:
         """
         Truncate the dataset by deleting all rows.
         The schema is preserved and a new version is created.
+
+        Parameters
+        ----------
+        commit_message : str, optional
+            Message to store on the truncate transaction. It is available in
+            the transaction properties returned by :meth:`read_transaction`.
         """
-        self._ds.truncate_table()
+        if commit_message is not None:
+            self._ds.delete("true", None, None, commit_message)
+        else:
+            self._ds.truncate_table()
         self._list_indices_res = None
 
     def insert(
@@ -3428,7 +3437,11 @@ class LanceDataset(pa.dataset.Dataset):
         return self._ds.base_paths()
 
     def add_bases(
-        self, new_bases: list, transaction_properties: Optional[Dict[str, str]] = None
+        self,
+        new_bases: list,
+        transaction_properties: Optional[Dict[str, str]] = None,
+        *,
+        commit_message: Optional[str] = None,
     ):
         """
         Add new base paths to the dataset for multi-base storage.
@@ -3444,13 +3457,21 @@ class LanceDataset(pa.dataset.Dataset):
             to add. Each base path should have a unique name and path.
         transaction_properties : Optional[Dict[str, str]]
             Optional key-value pairs for audit metadata.
+        commit_message : str, optional
+            Message to store as ``__lance_commit_message`` in the transaction
+            properties. If both ``commit_message`` and
+            ``transaction_properties`` contain ``__lance_commit_message``,
+            ``commit_message`` takes precedence.
 
         Returns
         -------
         LanceDataset
             Returns self to allow method chaining.
         """
-        self._ds.add_bases(new_bases, transaction_properties)
+        merged_properties = _merge_message_to_properties(
+            commit_message, transaction_properties
+        )
+        self._ds.add_bases(new_bases, merged_properties)
         return self
 
     def cleanup_old_versions(
