@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use lance_io::object_store::{ObjectStore, is_local_storage_uri};
@@ -36,10 +37,19 @@ pub async fn copy_blob_columns(
         None => Default::default(),
     };
     let hook = Arc::new(LanceWriteSeedHook::new(source.session.clone()));
-    let copy_parallelism = crate::dataset::deep_clone_copy_parallelism_for_stores(
+    let mut copy_parallelism = crate::dataset::deep_clone_copy_parallelism_for_stores(
         &source.table_state.object_store,
         &store,
     )?;
+    // Payloads on a registered base stream from that base's store, which may be
+    // remote even when the primary store and the target are local.
+    let base_ids: HashSet<u32> = references.iter().filter_map(|(id, _)| *id).collect();
+    for id in base_ids {
+        let base_store = source_table.object_store(Some(id)).await?;
+        copy_parallelism = copy_parallelism.min(
+            crate::dataset::deep_clone_copy_parallelism_for_stores(&base_store, &store)?,
+        );
+    }
     Box::pin(
         lance_table_runtime::blob::copy_blob_columns_with_initial_lock(
             &source_table,

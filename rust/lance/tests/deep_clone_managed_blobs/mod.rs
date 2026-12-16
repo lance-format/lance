@@ -19,6 +19,7 @@ use lance_derive::async_trait;
 use lance_file::version::LanceFileVersion;
 use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+use lance_table::format::BasePath;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -26,11 +27,23 @@ use object_store::{
 };
 use uuid::Uuid;
 
-/// Records the peak number of `.blob` reads in flight.
-#[derive(Debug, Default)]
+/// Records the peak number of `.blob` reads in flight. Each read waits for
+/// `hold_until` reads to have overlapped, so the peak does not depend on scheduling.
+#[derive(Debug)]
 struct BlobReadProbe {
     in_flight: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
+    hold_until: usize,
+}
+
+impl BlobReadProbe {
+    fn new(hold_until: usize) -> Self {
+        Self {
+            in_flight: Default::default(),
+            peak: Default::default(),
+            hold_until,
+        }
+    }
 }
 
 impl WrappingObjectStore for BlobReadProbe {
@@ -39,6 +52,7 @@ impl WrappingObjectStore for BlobReadProbe {
             inner: original,
             in_flight: self.in_flight.clone(),
             peak: self.peak.clone(),
+            hold_until: self.hold_until,
         })
     }
 
@@ -56,6 +70,7 @@ struct BlobReadProbeStore {
     inner: Arc<dyn ObjectStore>,
     in_flight: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
+    hold_until: usize,
 }
 
 impl fmt::Display for BlobReadProbeStore {
@@ -89,10 +104,9 @@ impl ObjectStore for BlobReadProbeStore {
         }
         let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(in_flight, Ordering::SeqCst);
-        // Wait for a second read to start, so overlap does not depend on
-        // scheduling. Serial copies never get one and time out.
-        let _ = tokio::time::timeout(Duration::from_secs(1), async {
-            while self.peak.load(Ordering::SeqCst) < 2 {
+        // Bounded copies never reach `hold_until` and time out.
+        let _ = tokio::time::timeout(Duration::from_millis(300), async {
+            while self.peak.load(Ordering::SeqCst) < self.hold_until {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
@@ -122,14 +136,10 @@ impl ObjectStore for BlobReadProbeStore {
     }
 }
 
-/// Deep clone copies Managed Blob objects within the same bounded window as
-/// the clone's data files, not one at a time.
-#[tokio::test]
-async fn deep_clone_copies_managed_blobs_concurrently() {
-    const BLOBS: usize = 8;
-    let source_dir = TempStrDir::default();
-    let source_uri: &str = source_dir.as_ref();
-    let target = format!("shared-memory://managed-clone-{}/table", Uuid::new_v4());
+const BLOBS: usize = 8;
+
+/// Write `BLOBS` dedicated Managed Blobs and return their payloads.
+async fn write_managed_blobs(uri: &str, params: WriteParams) -> Vec<Vec<u8>> {
     let payloads: Vec<Vec<u8>> = (0..BLOBS).map(|i| vec![i as u8; 32]).collect();
     let mut blobs = BlobArrayBuilder::new(BLOBS);
     for payload in &payloads {
@@ -147,18 +157,42 @@ async fn deep_clone_copies_managed_blobs_concurrently() {
         HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())]),
     ));
     let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..params
+    };
     Dataset::write(
         RecordBatchIterator::new([Ok(batch)], schema),
-        source_uri,
-        Some(WriteParams {
-            data_storage_version: Some(LanceFileVersion::V2_2),
-            ..Default::default()
-        }),
+        uri,
+        Some(params),
     )
     .await
     .unwrap();
+    payloads
+}
 
-    let probe = Arc::new(BlobReadProbe::default());
+async fn assert_blobs(dataset: Dataset, payloads: &[Vec<u8>]) {
+    let indices = (0..BLOBS as u64).collect::<Vec<_>>();
+    let values = Arc::new(dataset)
+        .take_blobs_by_indices(&indices, "blob")
+        .await
+        .unwrap();
+    for (value, payload) in values.iter().zip(payloads) {
+        let blob = value.as_ref().unwrap();
+        assert_eq!(blob.read().await.unwrap().as_ref(), payload.as_slice());
+    }
+}
+
+/// Deep clone copies Managed Blob objects within the same bounded window as
+/// the clone's data files, not one at a time.
+#[tokio::test]
+async fn deep_clone_copies_managed_blobs_concurrently() {
+    let source_dir = TempStrDir::default();
+    let source_uri: &str = source_dir.as_ref();
+    let target = format!("shared-memory://managed-clone-{}/table", Uuid::new_v4());
+    let payloads = write_managed_blobs(source_uri, WriteParams::default()).await;
+
+    let probe = Arc::new(BlobReadProbe::new(2));
     let mut source = DatasetBuilder::from_uri(source_uri)
         .with_store_params(ObjectStoreParams {
             object_store_wrapper: Some(probe.clone()),
@@ -170,17 +204,53 @@ async fn deep_clone_copies_managed_blobs_concurrently() {
     assert!(source.manifest.has_managed_blobs());
 
     let version = source.version().version;
-    let cloned = Arc::new(source.deep_clone(&target, version, None).await.unwrap());
+    let cloned = source.deep_clone(&target, version, None).await.unwrap();
     let peak = probe.peak.load(Ordering::SeqCst);
     assert!(peak > 1, "peak blob copies in flight: {peak}");
+    assert_blobs(cloned, &payloads).await;
+}
 
-    let indices = (0..BLOBS as u64).collect::<Vec<_>>();
-    let values = cloned
-        .take_blobs_by_indices(&indices, "blob")
+/// Payloads on a registered remote base stay within the streaming copy bound
+/// even when the primary store and the clone target are both local.
+#[tokio::test]
+async fn deep_clone_bounds_managed_blobs_on_remote_base() {
+    let source_dir = TempStrDir::default();
+    let source_uri: &str = source_dir.as_ref();
+    let target_dir = TempStrDir::default();
+    let target_uri: &str = target_dir.as_ref();
+    let base_uri = format!("shared-memory://managed-base-{}/base", Uuid::new_v4());
+    let base_id = 7;
+    let payloads = write_managed_blobs(
+        source_uri,
+        WriteParams {
+            initial_bases: Some(vec![BasePath::new(base_id, base_uri.clone(), None, false)]),
+            target_bases: Some(vec![base_id]),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let probe = Arc::new(BlobReadProbe::new(BLOBS));
+    let mut source = DatasetBuilder::from_uri(source_uri)
+        .with_base_store_params(
+            &base_uri,
+            ObjectStoreParams {
+                object_store_wrapper: Some(probe.clone()),
+                ..Default::default()
+            },
+        )
+        .load()
         .await
         .unwrap();
-    for (value, payload) in values.iter().zip(&payloads) {
-        let blob = value.as_ref().unwrap();
-        assert_eq!(blob.read().await.unwrap().as_ref(), payload.as_slice());
-    }
+    assert_eq!(source.manifest.fragments[0].files[0].base_id, Some(base_id));
+
+    let version = source.version().version;
+    let cloned = source.deep_clone(target_uri, version, None).await.unwrap();
+    let peak = probe.peak.load(Ordering::SeqCst);
+    // The default streaming bound is four; local I/O parallelism is higher.
+    assert!(
+        (2..=4).contains(&peak),
+        "peak blob copies in flight: {peak}"
+    );
+    assert_blobs(cloned, &payloads).await;
 }
