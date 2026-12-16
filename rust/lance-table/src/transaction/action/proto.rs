@@ -183,6 +183,9 @@ macro_rules! define_action_proto {
                     $(Some(pb_actions::action::Action::$variant(action)) => {
                         Ok(Self::$variant(action.try_into()?))
                     })*
+                    Some(pb_actions::action::Action::MoveField(_)) => Err(Error::not_supported(
+                        "MoveField actions are not supported by this version of Lance",
+                    )),
                     // An action written by a newer Lance decodes to no known
                     // variant, because protobuf drops the field it does not
                     // know. Reject rather than skip: silently dropping an
@@ -563,6 +566,28 @@ mod tests {
             "{name}: {error:?}"
         );
         assert!(error.to_string().contains("committed or local"), "{error}");
+    }
+
+    #[test]
+    fn test_move_field_is_rejected_until_implemented() {
+        let message = pb_actions::Action {
+            action: Some(pb_actions::action::Action::MoveField(
+                pb_actions::MoveField {
+                    field: Some(FieldRef::Committed(0).into()),
+                    position: Some(pb_actions::move_field::Position::First(())),
+                },
+            )),
+        };
+        let mut step = pb_actions::UserStep::from(&UserStep::new(
+            "move a field",
+            all_actions(None, Arc::default()),
+        ));
+        step.actions.insert(1, message);
+        let error =
+            CompositeOperation::try_from(pb_actions::CompositeOperation { steps: vec![step] })
+                .unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains("MoveField"), "{error}");
     }
 
     #[test]

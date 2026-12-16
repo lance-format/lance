@@ -729,6 +729,50 @@ correctness. Apply rejects an unchanged tombstone whose fields are not all
 re-bound that way, and an `AddDataFile` whose `data_unchanged` differs from
 that of the tombstone it re-binds.
 
+### Column Order
+
+`AddField` appends a field to its parent's children or to the top-level
+fields. A subsequent `MoveField` can place a new or existing top-level
+column first or immediately after another column in the same commit.
+
+<details>
+<summary>MoveField protobuf message</summary>
+
+```protobuf
+%%% proto.message.MoveField %%%
+```
+
+</details>
+
+Apply resolves `field` and, for the `after` position, the anchor against
+the schema left by preceding actions. A committed reference must identify
+the same field from the read version through this action. A local reference
+must name a preceding `AddField` in this operation, including an earlier
+step. Reject the entire operation if a reference or position is missing,
+either reference is unresolved, reserved or nested, or both resolve to the
+same field.
+
+Remove the field with its entire subtree. For `first`, insert it at the
+start. For `after`, locate the anchor in the remaining list and insert
+immediately after it. Preserve the relative order of all other fields.
+Moving a field already in position succeeds without changing the schema.
+
+The resulting schema determines the default column order. Explicit
+projections retain the requested order. The move changes no field IDs,
+parent links, allocation counters, file mappings, index coverage or row
+versions. It emits no row changes. Reading the reordered schema requires
+no new manifest feature. A transaction decoder that does not recognize
+`MoveField` must reject the whole operation.
+
+A move depends on the original column order unless it follows a
+`ResetTable` in the same operation. For any such dependency, compare the
+ordered top-level IDs of the read and target versions before replaying
+any actions. A difference conflicts, as does dropping and reusing either
+committed reference even if the lists match. A rename or an append of
+rows alone does not change this order. After a reset, a move can refer
+only to live fields added since the last reset. An intervening reset by
+another writer still conflicts.
+
 ### Fragment Reuse History
 
 The [fragment reuse history](../index/system/frag_reuse.md) is not an index in
