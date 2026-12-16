@@ -10966,6 +10966,32 @@ def test_dataset_restore_from(tmp_path: Path):
     assert reopened.count_rows() == 100
 
 
+def test_dataset_restore_commit_message(tmp_path: Path):
+    lance.write_dataset(pa.table({"a": range(4)}), tmp_path)
+    ds = lance.dataset(tmp_path)
+    ds.delete("a >= 2")
+
+    v1 = ds.checkout_version(1)
+    v1.restore(commit_message="Revert delete")
+    reopened = lance.dataset(tmp_path)
+    assert reopened.count_rows() == 4
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Revert delete"
+    }
+
+    v2 = ds.checkout_version(2)
+    v2.restore_from(expected_latest_version=3, commit_message="Fenced restore")
+    reopened = lance.dataset(tmp_path)
+    assert reopened.count_rows() == 2
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Fenced restore"
+    }
+
+    v1.restore()
+    reopened = lance.dataset(tmp_path)
+    assert reopened.read_transaction(reopened.version).transaction_properties == {}
+
+
 def test_mixed_mode_overwrite(tmp_path: Path):
     data = pa.table({"a": range(100)})
     dataset = lance.write_dataset(data, tmp_path, data_storage_version="legacy")

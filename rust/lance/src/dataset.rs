@@ -1270,16 +1270,26 @@ impl Dataset {
 
     /// Restore the currently checked out version of the dataset as the latest version.
     pub async fn restore(&mut self) -> Result<()> {
+        self.restore_with_transaction_properties(None).await
+    }
+
+    /// Restore the currently checked out version of the dataset as the latest version,
+    /// attaching optional transaction properties to the restore commit.
+    pub async fn restore_with_transaction_properties(
+        &mut self,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         let (latest_manifest, _) = self.latest_manifest().await?;
         let latest_version = latest_manifest.version;
 
-        let transaction = Transaction::new(
+        let transaction = TransactionBuilder::new(
             latest_version,
             Operation::Restore {
                 version: self.manifest.version,
             },
-            None,
-        );
+        )
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
 
         self.apply_commit(transaction, &Default::default(), &Default::default())
             .await?;
@@ -1318,13 +1328,26 @@ impl Dataset {
     /// }
     /// ```
     pub async fn restore_from(&mut self, expected_latest_version: u64) -> Result<()> {
-        let transaction = Transaction::new(
+        self.restore_from_with_transaction_properties(expected_latest_version, None)
+            .await
+    }
+
+    /// Restore the currently checked out version if `expected_latest_version`
+    /// is still the dataset's latest version, attaching optional transaction
+    /// properties to the restore commit.
+    pub async fn restore_from_with_transaction_properties(
+        &mut self,
+        expected_latest_version: u64,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        let transaction = TransactionBuilder::new(
             expected_latest_version,
             Operation::Restore {
                 version: self.manifest.version,
             },
-            None,
-        );
+        )
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
         self.apply_commit_with_expected_latest_version(
             transaction,
             &Default::default(),

@@ -3348,15 +3348,26 @@ class LanceDataset(pa.dataset.Dataset):
             ds._uri = ds._ds.uri
         return ds
 
-    def restore(self):
+    def restore(self, *, commit_message: Optional[str] = None) -> None:
         """
         Restore the currently checked out version as the latest version of the dataset.
 
         This creates a new commit.
-        """
-        self._ds.restore()
 
-    def restore_from(self, expected_latest_version: int) -> None:
+        Parameters
+        ----------
+        commit_message : str, optional
+            Message to store on the restore transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
+        """
+        self._ds.restore(commit_message=commit_message)
+
+    def restore_from(
+        self,
+        expected_latest_version: int,
+        *,
+        commit_message: Optional[str] = None,
+    ) -> None:
         """
         Restore the currently checked out version as the latest version of the
         dataset, but only if ``expected_latest_version`` is still the latest.
@@ -3379,6 +3390,9 @@ class LanceDataset(pa.dataset.Dataset):
         expected_latest_version : int
             The latest version the caller observed and validated before deciding
             to restore.
+        commit_message : str, optional
+            Message to store on the restore transaction. It is available in the
+            transaction properties returned by :meth:`read_transaction`.
 
         Examples
         --------
@@ -3393,7 +3407,7 @@ class LanceDataset(pa.dataset.Dataset):
         ...     target.version
         3
         """
-        self._ds.restore_from(expected_latest_version)
+        self._ds.restore_from(expected_latest_version, commit_message=commit_message)
 
     def base_paths(self) -> Dict[int, DatasetBasePath]:
         """Return the base paths registered in the current dataset snapshot.
