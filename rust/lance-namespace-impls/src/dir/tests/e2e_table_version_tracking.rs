@@ -2428,6 +2428,27 @@ async fn test_query_table_no_limit() {
 }
 
 #[tokio::test]
+async fn test_query_table_offset_without_limit() {
+    let (namespace, _temp_dir, table_id) = create_ns_with_table().await;
+
+    // k=0 means no limit, but the offset must still skip rows.
+    let request = QueryTableRequest {
+        id: Some(table_id),
+        k: 0,
+        offset: Some(1),
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(request).await.unwrap();
+
+    let cursor = Cursor::new(bytes.to_vec());
+    let reader = FileReader::try_new(cursor, None).unwrap();
+    let batches: Vec<_> = reader.into_iter().map(|b| b.unwrap()).collect();
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, 2);
+}
+
+#[tokio::test]
 async fn test_query_table_with_columns() {
     let (namespace, _temp_dir, table_id) = create_ns_with_table().await;
 

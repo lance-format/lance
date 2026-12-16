@@ -487,6 +487,7 @@ impl ValueEncoder {
         loop {
             cum_dim *= current.dimension;
             let mut child = *current.child;
+            let layer_has_validity = matches!(child, DataBlock::Nullable(_));
             if let DataBlock::Nullable(nullable) = child {
                 // Each item will need this many bytes of validity prepended to it
                 bytes_per_row += cum_dim.div_ceil(8) as usize;
@@ -512,16 +513,21 @@ impl ValueEncoder {
                     // All inner values are null.  Add all-zero validity bits so that
                     // bytes_per_row > 0 and the FullZip layout doesn't write bits_per_value=0,
                     // which would crash the reader when there are also no ctrl-word bytes.
-                    bytes_per_row += cum_dim.div_ceil(8) as usize;
-                    validity_iters.push(PerValueFslValidityIter {
-                        buffer: LanceBuffer::from(vec![
-                            0u8;
-                            cum_dim.div_ceil(8) as usize
-                                * num_values as usize
-                        ]),
-                        bits_per_row: cum_dim as usize,
-                        offset: 0,
-                    });
+                    // A nullable wrapper (as produced when decoding zipped rows) already
+                    // supplied this layer's validity, and `fsl_to_encoding` describes a
+                    // single validity layer either way.
+                    if !layer_has_validity {
+                        bytes_per_row += cum_dim.div_ceil(8) as usize;
+                        validity_iters.push(PerValueFslValidityIter {
+                            buffer: LanceBuffer::from(vec![
+                                0u8;
+                                cum_dim.div_ceil(8) as usize
+                                    * num_values as usize
+                            ]),
+                            bits_per_row: cum_dim as usize,
+                            offset: 0,
+                        });
+                    }
                     data_bytes_per_row = 0;
                     data_buffer = LanceBuffer::empty();
                     break;
@@ -1235,8 +1241,8 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use arrow_array::{
-        Array, ArrayRef, Decimal128Array, FixedSizeListArray, Int32Array, ListArray, NullArray,
-        UInt8Array, make_array, new_null_array, types::UInt32Type,
+        Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Int32Array, ListArray,
+        NullArray, UInt8Array, make_array, new_null_array, types::UInt32Type,
     };
     use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow_schema::{DataType, Field, TimeUnit};
@@ -1304,6 +1310,57 @@ mod tests {
             decoder
                 .decompress(Some(payload.slice_with_length(0, payload.len() - 1)), 2)
                 .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::raw("none")]
+    #[case::lz4("lz4")]
+    #[test]
+    fn test_vector_dictionary_items_decoded_with_all_null_children(#[case] compression: &str) {
+        // Vector dictionaries decode their items from zipped rows before storing
+        // them, so an all-null child arrives as a nullable all-null block.
+        let array = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            4,
+            Arc::new(Float32Array::new_null(8)),
+            None,
+        );
+        let data_type = array.data_type().clone();
+        let (PerValueDataBlock::Fixed(rows), encoding) = PerValueCompressor::compress(
+            &ValueEncoder::default(),
+            DataBlock::from_array(array.clone()),
+        )
+        .unwrap() else {
+            panic!("fixed-size-list rows should have a fixed width");
+        };
+        let Some(Compression::FixedSizeList(description)) = encoding.compression else {
+            panic!("expected a fixed-size-list encoding");
+        };
+        let items = FixedPerValueDecompressor::decompress(
+            &ValueDecompressor::from_fsl(&description).unwrap(),
+            rows,
+            2,
+        )
+        .unwrap();
+        let DataBlock::FixedSizeList(fsl) = &items else {
+            panic!("expected fixed-size-list items");
+        };
+        assert!(matches!(fsl.child.as_ref(), DataBlock::Nullable(_)));
+
+        let params = CompressionFieldParams {
+            compression: Some(compression.to_string()),
+            ..Default::default()
+        };
+        let encoder = try_fixed_size_list_block(&items, &params).unwrap().unwrap();
+        let (payload, encoding) = encoder.compress(items).unwrap();
+        let decoder = DefaultDecompressionStrategy::default()
+            .create_block_decompressor(&encoding)
+            .unwrap();
+        let decoded = decoder.decompress(payload, 2).unwrap();
+        assert_eq!(
+            decoded.into_arrow(data_type, true).unwrap(),
+            array.to_data()
         );
     }
 

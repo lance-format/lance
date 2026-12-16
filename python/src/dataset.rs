@@ -137,7 +137,7 @@ pub(crate) mod sql;
 pub mod stats;
 pub(crate) mod write;
 
-const LANCE_COMMIT_MESSAGE_KEY: &str = "__lance_commit_message";
+pub(crate) const LANCE_COMMIT_MESSAGE_KEY: &str = "__lance_commit_message";
 const INDEX_PROGRESS_QUEUE_SIZE: usize = 1024;
 
 type PyBlobBytes = Option<Py<PyBytes>>;
@@ -4098,13 +4098,26 @@ impl Dataset {
         Ok(PyArrowType(reader))
     }
 
-    #[pyo3(signature = (keys))]
-    fn delete_config_keys(&mut self, keys: Vec<String>) -> PyResult<()> {
+    #[pyo3(signature = (keys, *, commit_message = None))]
+    fn delete_config_keys(
+        &mut self,
+        keys: Vec<String>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let delete_updates: HashMap<String, Option<String>> =
             keys.into_iter().map(|k| (k, None)).collect();
-        rt().block_on(None, async { new_self.update_config(delete_updates).await })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        rt().block_on(None, async {
+            let mut builder = new_self.update_config(delete_updates);
+            if let Some(message) = commit_message {
+                builder = builder.with_transaction_properties(HashMap::from([(
+                    LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                    message,
+                )]));
+            }
+            builder.await
+        })?
+        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4136,21 +4149,29 @@ impl Dataset {
         self.ds.metadata().clone()
     }
 
-    #[pyo3(signature = (values, *, replace = false))]
+    #[pyo3(signature = (values, *, replace = false, commit_message = None))]
     fn update_metadata(
         &mut self,
         values: HashMap<String, Option<String>>,
         replace: bool,
+        commit_message: Option<String>,
     ) -> PyResult<HashMap<String, String>> {
         let mut new_self = self.ds.as_ref().clone();
-        let result = if replace {
-            rt().block_on(None, async {
-                new_self.update_metadata(values).replace().await
+        let result = rt()
+            .block_on(None, async {
+                let mut builder = new_self.update_metadata(values);
+                if replace {
+                    builder = builder.replace();
+                }
+                if let Some(message) = commit_message {
+                    builder = builder.with_transaction_properties(HashMap::from([(
+                        LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                        message,
+                    )]));
+                }
+                builder.await
             })?
-        } else {
-            rt().block_on(None, async { new_self.update_metadata(values).await })?
-        }
-        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(result)
     }
@@ -4172,42 +4193,56 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (values, *, replace = false))]
+    #[pyo3(signature = (values, *, replace = false, commit_message = None))]
     fn update_config(
         &mut self,
         values: HashMap<String, Option<String>>,
         replace: bool,
+        commit_message: Option<String>,
     ) -> PyResult<HashMap<String, String>> {
         let mut new_self = self.ds.as_ref().clone();
-        let new_config = if replace {
-            rt().block_on(None, async {
-                new_self.update_config(values).replace().await
+        let new_config = rt()
+            .block_on(None, async {
+                let mut builder = new_self.update_config(values);
+                if replace {
+                    builder = builder.replace();
+                }
+                if let Some(message) = commit_message {
+                    builder = builder.with_transaction_properties(HashMap::from([(
+                        LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                        message,
+                    )]));
+                }
+                builder.await
             })?
-        } else {
-            rt().block_on(None, async { new_self.update_config(values).await })?
-        }
-        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(new_config)
     }
 
-    #[pyo3(signature = (values, *, replace = false))]
+    #[pyo3(signature = (values, *, replace = false, commit_message = None))]
     fn update_schema_metadata(
         &mut self,
         values: HashMap<String, Option<String>>,
         replace: bool,
+        commit_message: Option<String>,
     ) -> PyResult<HashMap<String, String>> {
         let mut new_self = self.ds.as_ref().clone();
-        let result = if replace {
-            rt().block_on(None, async {
-                new_self.update_schema_metadata(values).replace().await
+        let result = rt()
+            .block_on(None, async {
+                let mut builder = new_self.update_schema_metadata(values);
+                if replace {
+                    builder = builder.replace();
+                }
+                if let Some(message) = commit_message {
+                    builder = builder.with_transaction_properties(HashMap::from([(
+                        LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                        message,
+                    )]));
+                }
+                builder.await
             })?
-        } else {
-            rt().block_on(None, async {
-                new_self.update_schema_metadata(values).await
-            })?
-        }
-        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(result)
     }
@@ -4216,11 +4251,12 @@ impl Dataset {
         Ok(self.ds.schema().metadata.clone())
     }
 
-    #[pyo3(signature = (field_updates, *, replace = false))]
+    #[pyo3(signature = (field_updates, *, replace = false, commit_message = None))]
     fn update_field_metadata(
         &mut self,
         field_updates: HashMap<u32, HashMap<String, Option<String>>>,
         replace: bool,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let ds_clone = self.ds.as_ref().clone();
         let new_self = rt()
@@ -4236,6 +4272,12 @@ impl Dataset {
                         builder = builder.update(field_id as i32, converted_updates)?;
                     }
                 }
+                if let Some(message) = commit_message {
+                    builder = builder.with_transaction_properties(HashMap::from([(
+                        LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                        message,
+                    )]));
+                }
                 builder.await?;
                 Ok(new_self)
             })?
@@ -4244,11 +4286,12 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (field_updates, *, replace = false))]
+    #[pyo3(signature = (field_updates, *, replace = false, commit_message = None))]
     fn update_field_metadata_by_path(
         &mut self,
         field_updates: HashMap<String, HashMap<String, Option<String>>>,
         replace: bool,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let ds_clone = self.ds.as_ref().clone();
         let new_self = rt()
@@ -4263,6 +4306,12 @@ impl Dataset {
                     } else {
                         builder = builder.update(field_path.as_str(), converted_updates)?;
                     }
+                }
+                if let Some(message) = commit_message {
+                    builder = builder.with_transaction_properties(HashMap::from([(
+                        LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                        message,
+                    )]));
                 }
                 builder.await?;
                 Ok(new_self)

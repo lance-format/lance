@@ -3120,7 +3120,8 @@ impl DecodePageTask for FixedFullZipDecodeTask {
                 let values_buf = LanceBuffer::from(values);
                 let fixed_data = FixedWidthDataBlock {
                     bits_per_value: self.bytes_per_value as u64 * 8,
-                    block_info: BlockInfo::new(),
+                    // The private task item has fresh, unused stats. Move them into the codec input.
+                    block_info: fixed_data.block_info,
                     data: values_buf,
                     num_values: visible_items,
                 };
@@ -4824,10 +4825,13 @@ pub(super) mod tests {
     #[case::nonzero_padding(1, None)]
     fn fixed_full_zip_reads_padded_nil_page(#[case] padding: u8, #[case] expected: Option<&[u8]>) {
         #[derive(Debug)]
-        struct IdentityFixedDecompressor;
+        struct IdentityFixedDecompressor {
+            input_info: BlockInfo,
+        }
 
         impl FixedPerValueDecompressor for IdentityFixedDecompressor {
             fn decompress(&self, data: FixedWidthDataBlock, _: u64) -> crate::Result<DataBlock> {
+                assert!(Arc::ptr_eq(&data.block_info.0, &self.input_info.0));
                 Ok(DataBlock::FixedWidth(data))
             }
 
@@ -4836,6 +4840,7 @@ pub(super) mod tests {
             }
         }
 
+        let block_info = BlockInfo::new();
         let page = [[1_u8, 2, 3, 4], [5, 6, 7, 8]]
             .iter()
             .flat_map(|value| std::iter::once(padding).chain(value.iter().copied()))
@@ -4843,7 +4848,9 @@ pub(super) mod tests {
         let task = Box::new(FixedFullZipDecodeTask {
             details: Arc::new(FullZipDecodeDetails {
                 value_decompressor: PerValueDecompressor::Fixed(Arc::new(
-                    IdentityFixedDecompressor,
+                    IdentityFixedDecompressor {
+                        input_info: block_info.clone(),
+                    },
                 )),
                 def_meaning: Arc::from([]),
                 ctrl_word_parser: ControlWordParser::NIL,
@@ -4856,7 +4863,7 @@ pub(super) mod tests {
                     data: LanceBuffer::from(page),
                     bits_per_value: 32,
                     num_values: 2,
-                    block_info: BlockInfo::new(),
+                    block_info,
                 }),
                 rows_in_buf: 2,
             }],

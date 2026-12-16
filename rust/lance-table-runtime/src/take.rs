@@ -24,13 +24,14 @@ use lance_core::datatypes::{Projection, Schema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_OFFSET, Result};
+use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::bitmap_to_ranges;
 use lance_table::format::Fragment;
 use lance_table::rowids::compute_row_offset_array;
 
-use crate::fragment::FragmentReadContext;
+use crate::fragment::{BaseSchedulers, FragmentReadContext};
 use crate::rowids::resolve_take_row_ids;
 use crate::{FragReadConfig, FragmentReader, Table, TableView};
 
@@ -313,17 +314,62 @@ impl<'a> TableView<'a> {
             .with_row_created_at_version(projection.with_row_created_at_version)
             .with_row_last_updated_at_version(projection.with_row_last_updated_at_version)
             .with_ignore_deletions(options.ignore_deletions);
+        // Cap primary-base multi-fragment take concurrency when the caller did
+        // not pass an explicit `io_parallelism` override: one shared
+        // `ScanScheduler` bounds the I/O buffer budget, while scaling its IOP
+        // slots across multiple fragments (up to 16x store parallelism, capped
+        // at 1,024) preserves cloud throughput across many S3 objects without
+        // spawning 64 independent schedulers (4,096 sockets).
+        const MAX_AUTO_MULTI_FRAG_IO_PARALLELISM: usize = 1024;
+        const MAX_AUTO_MULTI_FRAG_SCALE: usize = 16;
+
         let store = &self.state.object_store;
         let mut fragment_concurrency = store.io_parallelism();
-        if let Some(io_parallelism) = options.io_parallelism {
-            fragment_concurrency = fragment_concurrency.min(io_parallelism.get() as usize);
-            let config = SchedulerConfig::max_bandwidth(store);
-            read_config = read_config.with_scan_scheduler(ScanScheduler::new_with_io_parallelism(
-                store.clone(),
-                config,
-                io_parallelism,
-            ));
-        }
+        let config = SchedulerConfig::max_bandwidth(store);
+        let scan_scheduler = match options.io_parallelism {
+            Some(io_parallelism) => {
+                fragment_concurrency = fragment_concurrency.min(io_parallelism.get() as usize);
+                ScanScheduler::new_with_io_parallelism(store.clone(), config, io_parallelism)
+            }
+            None => {
+                // Only auto-scale multi-fragment cloud IOPs when the store is
+                // running at its unmodified cloud default parallelism. Any
+                // user override (such as `LANCE_IO_THREADS=1/2/4` or
+                // `ObjectStoreParams::io_parallelism`) or sub-default store
+                // keeps `ScanScheduler::new(store, config)` so neither global
+                // nor per-file concurrency can exceed the configured cap, even
+                // when fragment workloads are unbalanced.
+                let store_io_parallelism = store.io_parallelism();
+                let default_io_parallelism = store.default_io_parallelism();
+                let active_fragments =
+                    count_distinct_fragments(&row_addrs, MAX_AUTO_MULTI_FRAG_SCALE)
+                        .min(fragment_concurrency);
+                if active_fragments > 1
+                    && store.is_cloud()
+                    && store_io_parallelism == default_io_parallelism
+                    && store_io_parallelism >= DEFAULT_CLOUD_IO_PARALLELISM
+                {
+                    let scaled = store_io_parallelism
+                        .saturating_mul(active_fragments)
+                        .min(MAX_AUTO_MULTI_FRAG_IO_PARALLELISM)
+                        .max(store_io_parallelism);
+                    match NonZeroU32::new(u32::try_from(scaled).unwrap_or(u32::MAX)) {
+                        Some(cap) => {
+                            ScanScheduler::new_with_io_parallelism(store.clone(), config, cap)
+                        }
+                        None => ScanScheduler::new(store.clone(), config),
+                    }
+                } else {
+                    ScanScheduler::new(store.clone(), config)
+                }
+            }
+        };
+        // Share one primary-base scheduler and one per-base cache across every
+        // fragment read in this take so concurrent fragments do not multiply
+        // independent scheduler budgets or unbounded socket fan-out.
+        read_config = read_config
+            .with_scan_scheduler(scan_scheduler)
+            .with_base_schedulers(BaseSchedulers::max_bandwidth());
 
         let physical_schema = Arc::new(projection.to_bare_schema());
         let mut batch = self
@@ -518,14 +564,16 @@ impl<'a> TableView<'a> {
 
         let read_budget = self.state.session.read_budget().cloned();
         let (batches, _charges): (Vec<RecordBatch>, Vec<Option<Reservation>>) =
-            futures::stream::iter(groups)
-                .map(|(fragment, offsets)| {
+            futures::stream::iter(groups.into_iter().enumerate())
+                .map(|(group_idx, (fragment, offsets))| {
                     read_fragment(
                         read_ctx.clone(),
                         fragment,
                         offsets,
                         schema.clone(),
-                        config.clone(),
+                        config
+                            .clone()
+                            .with_reader_priority(u32::try_from(group_idx).unwrap_or(u32::MAX)),
                         io_stats.clone(),
                         read_budget.clone(),
                     )
@@ -543,6 +591,24 @@ impl<'a> TableView<'a> {
         }
         Ok(concat_batches(first.schema_ref(), &batches)?)
     }
+}
+
+/// Count distinct fragment IDs in `row_addrs`, stopping early at `cap`.
+fn count_distinct_fragments(row_addrs: &[u64], cap: usize) -> usize {
+    if cap <= 1 || row_addrs.is_empty() {
+        return usize::from(!row_addrs.is_empty());
+    }
+    let mut seen: Vec<u32> = Vec::with_capacity(cap);
+    for &addr in row_addrs {
+        let frag_id = RowAddress::from(addr).fragment_id();
+        if !seen.contains(&frag_id) {
+            seen.push(frag_id);
+            if seen.len() >= cap {
+                return cap;
+            }
+        }
+    }
+    seen.len()
 }
 
 /// Charges what reading `ranges` with `reader` loads to the session's read

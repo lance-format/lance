@@ -103,9 +103,11 @@ impl AzureBlobStoreProvider {
 
                 config_map.insert("container".to_string(), container);
 
+                // Object paths already start with the URL path, so it must not
+                // also be the OpenDAL root.
                 let prefix = base_path.path().trim_start_matches('/');
                 if !prefix.is_empty() {
-                    config_map.insert("root".to_string(), format!("/{}", prefix));
+                    config_map.insert("root".to_string(), "/".to_string());
                 }
 
                 Operator::from_iter::<Azblob>(config_map).map_err(|e| {
@@ -133,7 +135,7 @@ impl AzureBlobStoreProvider {
 
                 let root_path = base_path.path().trim_start_matches('/');
                 if !root_path.is_empty() {
-                    config_map.insert("root".to_string(), format!("/{}", root_path));
+                    config_map.insert("root".to_string(), "/".to_string());
                 }
 
                 Operator::from_iter::<Azdls>(config_map).map_err(|e| {
@@ -415,6 +417,44 @@ mod tests {
     use crate::object_store::test_utils::StaticMockStorageOptionsProvider;
     use crate::object_store::{ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn test_opendal_azure_uses_dataset_path_once() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("use_opendal".to_string(), "true".to_string()),
+                    ("account_name".to_string(), "testaccount".to_string()),
+                    ("account_key".to_string(), "dGVzdA==".to_string()),
+                    ("endpoint".to_string(), server.uri()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let (store, base) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "az://container/prefix/table.lance",
+            &params,
+        )
+        .await
+        .unwrap();
+        assert_eq!(base.as_ref(), "prefix/table.lance");
+        // The object is missing; only the key the request names matters.
+        let _ = store.exists(&base.join("probe")).await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.is_empty());
+        for request in requests {
+            let path = request.url.path().to_string();
+            assert_eq!(path, "/container/prefix/table.lance/probe");
+        }
+    }
 
     #[rstest::rstest]
     #[case::canonical("azure_storage_account_name", "account_name")]
