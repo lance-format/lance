@@ -190,7 +190,7 @@ mock_instant = { version = "0.6.0" }
 moka = { version = "0.12", features = ["future", "sync"] }
 ndarray = { version = "0.16.1", features = ["matrixmultiply-threading"] }
 num-traits = "0.2"
-object_store = { version = "0.14.2" }
+object_store = { version = "0.14.3" }
 # Keep OpenDAL's default capabilities without auto-register-services. Its
 # process constructor emits a __text_startup trampoline that can exceed the
 # ARM64 branch range in large dynamic libraries.
