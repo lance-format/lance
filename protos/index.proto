@@ -213,6 +213,8 @@ message VectorIndexDetails {
     }
     uint32 num_bits = 1;
     RotationType rotation_type = 2;
+    // True for a version 4 segment that appends zero coordinates before RaBitQ rotation.
+    bool zero_pad = 3;
   }
 
   // No quantization; vectors are stored as-is.
