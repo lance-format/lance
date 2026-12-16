@@ -234,8 +234,9 @@ impl CompactSsTablesByReference {
         self
     }
 
-    /// Wall-clock budget for rebasing and retrying a conflicting commit.
-    /// Default 300 seconds.
+    /// Wall-clock budget for the whole pass to rebase and retry its
+    /// conflicting commits: registering base paths, the adoption itself, and
+    /// adopting index segments. Default 300 seconds.
     pub fn retry_timeout(mut self, retry_timeout: Duration) -> Self {
         self.retry_timeout = retry_timeout;
         self
@@ -288,7 +289,13 @@ impl CompactSsTablesByReference {
 
         // After every SSTable is known to be adoptable, so a pass that falls
         // back to rewriting leaves no base path behind.
-        let base_ids = self.ensure_bases(&mut dataset, &loaded).await?;
+        let base_ids = self
+            .ensure_bases(
+                &mut dataset,
+                &loaded,
+                self.retry_timeout.saturating_sub(started.elapsed()),
+            )
+            .await?;
 
         let mut attempts = 0u32;
         loop {
@@ -353,8 +360,9 @@ impl CompactSsTablesByReference {
                             .iter()
                             .map(|(index, _)| (&loaded[*index], base_ids[*index]))
                             .collect::<Vec<_>>();
+                        let remaining = self.retry_timeout.saturating_sub(started.elapsed());
                         stats.adopted_index_segments =
-                            match adopt_index_segments(committed, &adopted).await {
+                            match adopt_index_segments(committed, &adopted, remaining).await {
                                 Ok(count) => count,
                                 Err(error) => {
                                     warn!(
@@ -426,6 +434,7 @@ impl CompactSsTablesByReference {
         &self,
         dataset: &mut Dataset,
         loaded: &[LoadedSsTable],
+        retry_timeout: Duration,
     ) -> Result<Vec<Option<u32>>> {
         let wanted = loaded
             .iter()
@@ -458,7 +467,10 @@ impl CompactSsTablesByReference {
                 Operation::UpdateBases { new_bases },
                 None,
             );
+            // Other shards' passes and index catch-up commit to the same
+            // base, so registering the bases waits out contention like the pass.
             match CommitBuilder::new(Arc::new(dataset.clone()))
+                .with_retry_timeout(retry_timeout)
                 .with_skip_auto_cleanup(true)
                 .execute(transaction)
                 .await
@@ -859,6 +871,7 @@ async fn lookup_base(
 async fn adopt_index_segments(
     dataset: Dataset,
     adopted: &[(&LoadedSsTable, Option<u32>)],
+    retry_timeout: Duration,
 ) -> Result<usize> {
     let base_indices = dataset.load_indices().await?;
     let mut new_indices = Vec::new();
@@ -933,6 +946,7 @@ async fn adopt_index_segments(
         None,
     );
     CommitBuilder::new(Arc::new(dataset))
+        .with_retry_timeout(retry_timeout)
         .with_skip_auto_cleanup(true)
         .execute(transaction)
         .await?;
