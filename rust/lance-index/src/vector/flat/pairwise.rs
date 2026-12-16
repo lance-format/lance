@@ -13,7 +13,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use half::f16;
 use lance_core::{Error, Result};
-use lance_linalg::distance::{DistanceType, Dot, L2, hamming::hamming};
+use lance_linalg::distance::{DistanceType, Dot, L2, hamming::hamming_distance_batch_into};
 use num_traits::AsPrimitive;
 
 use crate::vector::pairwise::{
@@ -622,9 +622,7 @@ impl PairKernel for FlatKernel<'_> {
             } => {
                 let x = &anchor[anchor_row * dim..(anchor_row + 1) * dim];
                 let y = &values[candidates.start * dim..candidates.end * dim];
-                for (out, y) in out.iter_mut().zip(y.chunks_exact(*dim)) {
-                    *out = hamming(x, y);
-                }
+                hamming_distance_batch_into(x, y, *dim, out);
             }
         }
     }
