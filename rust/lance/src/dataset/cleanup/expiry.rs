@@ -271,6 +271,21 @@ impl VersionExpiry {
         scoped
     }
 
+    pub(super) fn valid_for(&self, version: u64, read_version: u64) -> bool {
+        self.read_version == read_version
+            && self.first_unthinned_version <= read_version
+            && self
+                .thinning
+                .iter()
+                .all(|rule| !rule.per_interval.is_zero())
+            && self
+                .tagged
+                .iter()
+                .chain(&self.branch_held)
+                .chain(self.legacy_policy.versions.iter().flatten())
+                .all(|&v| v == version)
+    }
+
     pub(super) fn with_tagged(mut self, tagged: HashSet<u64>) -> Self {
         self.tagged = tagged;
         self

@@ -890,7 +890,13 @@ impl<'a> CleanupTask<'a> {
                 } else if retained && !payloads.unresolved_local_reference {
                     warn!(target: "lance::dataset::cleanup", version, fragment_id,
                         "Skipping .blob and .payload deletions because a retained local reference has no resolvable physical path");
-                    super::telemetry::record_blob_skip();
+                    if !matches!(
+                        self.action,
+                        super::CleanupAction::DistributedScan
+                            | super::CleanupAction::CascadePreflight
+                    ) {
+                        super::telemetry::record_blob_skip();
+                    }
                     payloads.unresolved_local_reference = true;
                 }
             }

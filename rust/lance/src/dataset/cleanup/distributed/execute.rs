@@ -5,6 +5,7 @@
 use super::super::deletion::{BULK_DELETE_BATCH_FILES, DeleteState};
 use super::*;
 use crate::dataset::version_retention::ensure_storage_cleanup_supported;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter};
 
 struct Sweep<'a> {
     task: CleanupTask<'a>,
@@ -13,6 +14,64 @@ struct Sweep<'a> {
     threshold: DateTime<Utc>,
 }
 
+// A one-shot stream cannot be reopened after verification. Replay only the
+// exact frames we checked, in stage order, from a private temporary file.
+async fn verify_outputs(
+    header: &CleanupPlanHeader,
+    mut streams: CleanupDeleteStreams<'_>,
+) -> Result<(BufReader<tokio::fs::File>, [u64; 3])> {
+    let mut expected = BTreeMap::new();
+    while let Some(receipt) = streams.receipts.try_next().await? {
+        receipt.validate(header)?;
+        if expected.insert(receipt.partition, receipt.stages).is_some() {
+            return Err(Error::invalid_input("Duplicate cleanup reducer receipt"));
+        }
+    }
+    if expected.len() != header.partitions().get() as usize {
+        return Err(Error::invalid_input("Missing cleanup reducer receipt"));
+    }
+    let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
+    let mut spool = BufWriter::new(tokio::fs::File::from_std(file));
+    let mut counts = [0u64; 3];
+    for (stage, mut records) in [
+        (DeleteStage::Payloads, streams.payloads),
+        (DeleteStage::DescriptorsAndAux, streams.descriptors_and_aux),
+        (DeleteStage::Manifests, streams.manifests),
+    ] {
+        let mut actual = BTreeMap::<u32, Fingerprint>::new();
+        while let Some(record) = records.try_next().await? {
+            record.validate(header)?;
+            if record.stage != stage {
+                return Err(Error::invalid_input("Cleanup record in wrong delete stage"));
+            }
+            let bytes = record.encode()?;
+            let fingerprint = actual.entry(record.partition).or_default();
+            fingerprint.add_bytes(&bytes)?;
+            if fingerprint.count > expected[&record.partition][stage as usize].count {
+                return Err(Error::invalid_input(
+                    "Unexpected or replayed cleanup deletion",
+                ));
+            }
+            spool.write_u32(bytes.len() as u32).await?;
+            spool.write_all(&bytes).await?;
+            counts[stage as usize] += 1;
+        }
+        for (partition, stages) in &expected {
+            if actual.remove(partition).unwrap_or_default() != stages[stage as usize] {
+                return Err(Error::invalid_input(format!(
+                    "Incomplete or replayed cleanup deletions for {stage:?} partition {partition}"
+                )));
+            }
+        }
+    }
+    spool.flush().await?;
+    let mut file = spool.into_inner();
+    file.rewind().await?;
+    Ok((BufReader::new(file), counts))
+}
+
+/// Validate every receipt and stage before issuing any deletion. The finalizer
+/// needs local temporary space for one copy of the encoded delete records.
 /// Revalidate the protection snapshot under the caller's fence, then delete
 /// payloads, descriptors and finally manifests. A fence error stops dispatch.
 /// Already issued requests may still complete. Replan after a failed attempt.
@@ -27,16 +86,19 @@ pub async fn execute_delete_plan(
     let _phase = telemetry::PhaseTimer::start("total");
     summary.validate(header)?;
     header.owners[0].validate(dataset)?;
+    let (mut spool, counts) = verify_outputs(header, streams).await?;
     let tags = Arc::new(RetentionTags::resolve(dataset).await?);
-    if plan::protection(dataset, tags.clone(), None).await? != header.protection {
+    let branches = dataset.branches().list().await?;
+    if plan::protection(dataset, tags.clone(), &branches, None).await? != header.options.protection
+    {
         return Err(Error::Cleanup {
             message: "Cleanup protection snapshot changed since planning".into(),
         });
     }
     let execution = Arc::new(DeleteExecution {
-        concurrency: header.concurrency,
-        permits: Semaphore::new(header.concurrency),
-        limiter: create_delete_limiter(header.rate),
+        concurrency: header.options.concurrency,
+        permits: Semaphore::new(header.options.concurrency),
+        limiter: create_delete_limiter(header.options.rate),
         fence: Some(fence),
     });
     let mut datasets = Vec::with_capacity(header.owners.len());
@@ -71,20 +133,27 @@ pub async fn execute_delete_plan(
             },
         );
     }
-    for (stage, stream) in [
-        (DeleteStage::Payloads, streams.payloads),
-        (DeleteStage::DescriptorsAndAux, streams.descriptors_and_aux),
-        (DeleteStage::Manifests, streams.manifests),
+    let mut bytes = Vec::new();
+    for stage in [
+        DeleteStage::Payloads,
+        DeleteStage::DescriptorsAndAux,
+        DeleteStage::Manifests,
     ] {
+        let _phase = telemetry::PhaseTimer::start(stage.name());
         execution.check().await?;
-        let mut chunks = stream.try_chunks(BULK_DELETE_BATCH_FILES);
-        while let Some(records) = chunks.try_next().await.map_err(|e| e.1)? {
+        let mut remaining = counts[stage as usize];
+        while remaining > 0 {
             let mut batches = BTreeMap::<Uuid, Vec<_>>::new();
-            for record in records {
-                record.validate(header)?;
-                if record.stage != stage {
-                    return Err(Error::invalid_input("Cleanup record in wrong delete stage"));
+            let batch_size = remaining.min(BULK_DELETE_BATCH_FILES as u64);
+            remaining -= batch_size;
+            for _ in 0..batch_size {
+                let len = spool.read_u32().await? as usize;
+                if len > wire::MAX_FRAME_BYTES {
+                    return Err(Error::invalid_input("Invalid cleanup spool frame size"));
                 }
+                bytes.resize(len, 0);
+                spool.read_exact(&mut bytes).await?;
+                let record = CleanupDeleteRecord::decode(header, &bytes)?;
                 let sweep = sweeps
                     .get_mut(&record.owner)
                     .ok_or_else(|| Error::invalid_input("Unknown cleanup sweep"))?;
@@ -109,14 +178,6 @@ pub async fn execute_delete_plan(
                             .inspection
                             .retired_records
                             .insert(manifest.version, identity);
-                    }
-                    if manifest.absent {
-                        if ds.table_state.object_store.exists(&path).await? {
-                            return Err(Error::Cleanup {
-                                message: format!("Previously absent manifest {path} is present"),
-                            });
-                        }
-                        continue;
                     }
                     sweep.inspection.old_manifests.insert(
                         path.clone(),

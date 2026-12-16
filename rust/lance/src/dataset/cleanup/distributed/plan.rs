@@ -4,8 +4,9 @@
 //! Freeze global retention decisions before handing out independent scans.
 use super::super::expiry::{ThinningSurvivors, Verdict};
 use super::super::inspection::read_listed_manifest;
+use super::super::locations::remove_prefix;
 use super::*;
-use crate::dataset::refs::MAIN_BRANCH;
+use crate::dataset::refs::{BranchContents, MAIN_BRANCH};
 
 fn owner_id(dataset: &Dataset) -> Result<Uuid> {
     let state = &dataset.table_state;
@@ -39,8 +40,7 @@ impl Owner {
         let dataset = if root.manifest.branch == self.branch {
             root.clone()
         } else {
-            root.checkout_branch(self.branch.as_deref().unwrap_or(MAIN_BRANCH))
-                .await?
+            branches::checkout(root, self.branch.as_deref().unwrap_or(MAIN_BRANCH)).await?
         };
         self.validate(&dataset)?;
         Ok(dataset)
@@ -52,6 +52,7 @@ impl Owner {
 pub(super) async fn protection(
     dataset: &Dataset,
     tags: Arc<RetentionTags>,
+    branches: &HashMap<String, BranchContents>,
     mut inventory: Option<&mut HashMap<Path, Vec<ManifestLocation>>>,
 ) -> Result<[u8; 32]> {
     let mut task = CleanupTask::new(
@@ -69,7 +70,6 @@ pub(super) async fn protection(
             }
         }
     }
-    let branches = dataset.branches().list().await?;
     let mut roots = vec![(
         dataset.manifest.branch.clone(),
         dataset.table_state.base.clone(),
@@ -78,20 +78,21 @@ pub(super) async fn protection(
         digests.push(Sha256::digest(serde_json::to_vec(&(
             "branch",
             &name,
-            branch.identifier,
-            branch.parent_branch,
+            &branch.identifier,
+            &branch.parent_branch,
             branch.parent_version,
             branch.create_at,
         ))?));
-        if dataset.manifest.branch.as_ref() != Some(&name) {
+        if dataset.manifest.branch.as_ref() != Some(name) {
             roots.push((
                 Some(name.clone()),
-                dataset.branch_location().find_branch(Some(&name))?.path,
+                dataset.branch_location().find_branch(Some(name))?.path,
             ));
         }
     }
     for (name, base) in roots {
         let mut captured = Vec::new();
+        let mut listed_staging = HashSet::new();
         let mut locations = task.manifest_locations(&base, name.as_deref());
         while let Some(loc) = locations.try_next().await? {
             digests.push(Sha256::digest(serde_json::to_vec(&(
@@ -104,22 +105,59 @@ pub(super) async fn protection(
                 &loc.e_tag,
                 loc.last_modified,
             ))?));
+            if loc.path.extension() != Some("manifest") {
+                listed_staging.insert(loc.path.clone());
+            }
             if inventory.is_some() {
                 captured.push(loc);
             }
         }
-        if let Some(map) = &mut inventory {
-            map.insert(base.clone(), captured);
-        }
+        drop(locations);
         let mut physical = dataset
             .table_state
             .object_store
             .read_dir_all(&base.clone().join("_versions"), None);
         while let Some(result) = physical.next().await {
-            let meta = match result {
-                Err(e) if e.is_not_found() => continue,
-                other => other?,
-            };
+            let meta = result?;
+            // External handlers without bulk enumeration list only canonical
+            // attached names. Bind staging authority to the snapshot too.
+            if let Some(version) = staging_manifest_version(&remove_prefix(&meta.location, &base))
+                && !is_detached_version(version)
+                && !listed_staging.contains(&meta.location)
+            {
+                let state = &dataset.table_state;
+                if state
+                    .commit_handler
+                    .is_manifest_path_authoritative(
+                        &base,
+                        version,
+                        &meta.location,
+                        state.object_store.inner.as_ref(),
+                    )
+                    .await?
+                {
+                    let mut loc =
+                        ManifestLocation::from_external_path(version, meta.location.as_ref())?;
+                    loc.size = Some(meta.size);
+                    loc.last_modified = Some(meta.last_modified);
+                    loc.e_tag = meta.e_tag.clone();
+                    loc.identity = state
+                        .commit_handler
+                        .resolve_identity(&base, &state.object_store, version)
+                        .await?
+                        .map(|id| id.identity);
+                    digests.push(Sha256::digest(serde_json::to_vec(&(
+                        "attached staging",
+                        &name,
+                        version,
+                        loc.path.as_ref(),
+                        &loc.identity,
+                    ))?));
+                    if inventory.is_some() {
+                        captured.push(loc);
+                    }
+                }
+            }
             digests.push(Sha256::digest(serde_json::to_vec(&(
                 "physical",
                 meta.location.as_ref(),
@@ -128,6 +166,9 @@ pub(super) async fn protection(
                 meta.e_tag,
                 meta.version,
             ))?));
+        }
+        if let Some(map) = &mut inventory {
+            map.insert(base, captured);
         }
     }
     digests.sort_unstable();
@@ -147,6 +188,7 @@ impl CleanupOperation<'_> {
         partitions: NonZeroU32,
         inventory: Option<InventoryLayout>,
     ) -> Result<DistributedCleanupPlan> {
+        wire::validate_layout(partitions, inventory)?;
         if self.inventory.is_some() {
             return Err(Error::invalid_input(
                 "Use InventoryLayout and supply inventory shards to scan_partition",
@@ -155,12 +197,7 @@ impl CleanupOperation<'_> {
         #[cfg(feature = "metrics")]
         telemetry::describe_metrics();
         let _phase = telemetry::PhaseTimer::start("discovery");
-        let mut root = CleanupTask::new(
-            self,
-            CleanupAction::Explain {
-                max_candidate_files: 0,
-            },
-        )?;
+        let mut root = CleanupTask::new(self, CleanupAction::DistributedScan)?;
         root.fast_path &= inventory.is_none();
         root.tags = Arc::new(RetentionTags::resolve(self.dataset).await?);
         let concurrency = self
@@ -169,32 +206,54 @@ impl CleanupOperation<'_> {
         validate_delete_concurrency(concurrency)?;
         // Build all work from the exact enumeration covered by the digest.
         let mut manifests = HashMap::new();
-        let protection = protection(self.dataset, root.tags.clone(), Some(&mut manifests)).await?;
+        let branches = self.dataset.branches().list().await?;
+        let protection = protection(
+            self.dataset,
+            root.tags.clone(),
+            &branches,
+            Some(&mut manifests),
+        )
+        .await?;
         let mut plan = DistributedCleanupPlan {
             header: CleanupPlanHeader {
                 id: Uuid::new_v4(),
-                partitions,
                 owners: Vec::new(),
-                protection,
-                discovery_start: root.discovery_start,
-                age: self.unverified_min_age,
-                merge: self.payload_merge,
-                concurrency,
-                rate: self.delete_rate_limit.or(self.policy.delete_rate_limit),
-                payload_limit: self.max_isolated_payload_delete_failures,
+                options: PlanOptions {
+                    work_count: 0,
+                    partitions,
+                    protection,
+                    discovery_start: root.discovery_start,
+                    age: self.unverified_min_age,
+                    merge: self.payload_merge,
+                    concurrency,
+                    rate: self.delete_rate_limit.or(self.policy.delete_rate_limit),
+                    payload_limit: self.max_isolated_payload_delete_failures,
+                },
             },
             tags: root.tags.clone(),
             work: Vec::new(),
             error_if_tagged: self.policy.error_if_tagged_old_versions,
         };
-        let discovery = root.discover_at(root.discovery_start).await?;
+        let discovery = root
+            .discover_at(root.discovery_start, Some(&branches))
+            .await?;
         if self.policy.clean_referenced_branches {
             for (name, version) in &discovery.referenced_branches {
                 if !discovery.expiring_sources.contains(version) {
                     continue;
                 }
-                let dataset = self.dataset.checkout_branch(name).await?;
-                let Some(op) = build_cleanup_operation(&dataset, &dataset.manifest, true).await?
+                let dataset = branches::checkout(self.dataset, name).await?;
+                let locations = manifests.get(&dataset.table_state.base).ok_or_else(|| {
+                    Error::invalid_input(format!("Missing cleanup branch: {name}"))
+                })?;
+                let Some(op) = policy::build_cleanup_operation_at(
+                    &dataset,
+                    &dataset.manifest,
+                    true,
+                    root.discovery_start,
+                    Some(locations),
+                )
+                .await?
                 else {
                     continue;
                 };
@@ -210,7 +269,9 @@ impl CleanupOperation<'_> {
                 child.discovery_start = root.discovery_start;
                 child.unverified_min_age = root.unverified_min_age;
                 child.payload_merge = root.payload_merge;
-                let child_discovery = child.discover_at(root.discovery_start).await?;
+                let child_discovery = child
+                    .discover_at(root.discovery_start, Some(&branches))
+                    .await?;
                 let expired = plan
                     .add_owner(&child, child_discovery, &manifests, inventory)
                     .await?;
@@ -222,6 +283,8 @@ impl CleanupOperation<'_> {
         // The root is planned last so it can exclude expiring child manifests.
         // Its broadcast binding is always the first owner.
         plan.header.owners.rotate_right(1);
+        plan.header.options.work_count = plan.work.len();
+        plan.header.validate()?;
         Ok(plan)
     }
 }
@@ -246,6 +309,15 @@ impl DistributedCleanupPlan {
             })
         };
         let dataset = task.dataset;
+        if !locations(&dataset.table_state.base)?
+            .iter()
+            .any(|loc| loc.version == task.read_version)
+        {
+            return Err(Error::invalid_input(format!(
+                "Missing cleanup read version {}",
+                task.read_version
+            )));
+        }
         let id = owner_id(dataset)?;
         let mode = match inventory {
             Some(layout) => Mode::Inventory(layout),
@@ -342,7 +414,6 @@ impl DistributedCleanupPlan {
                             expired.insert(location.path.clone());
                         }
                     }
-                    Err(e) if e.is_not_found() && !expiry.is_tagged(location.version) => {}
                     Err(e) => return Err(e),
                 }
             }

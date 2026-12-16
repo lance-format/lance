@@ -110,27 +110,19 @@ impl Output<'_> {
                 state = inspection
                     .into_inner()
                     .map_err(|e| Error::internal(e.to_string()))?;
-                let old = state.old_manifests.remove(&location.path);
-                let identity = state.retired_records.remove(&location.version);
-                if old.is_some() || identity.is_some() {
-                    let size = match &old {
-                        Some(manifest) if task.fast_path => manifest.size_bytes.unwrap_or_default(),
-                        Some(manifest) => {
-                            deletion::expired_manifest_size(
-                                store,
-                                &location.path,
-                                manifest.size_bytes,
-                            )
+                if let Some(manifest) = state.old_manifests.remove(&location.path) {
+                    let identity = state.retired_records.remove(&location.version);
+                    let size = if task.fast_path {
+                        manifest.size_bytes.unwrap_or_default()
+                    } else {
+                        deletion::expired_manifest_size(store, &location.path, manifest.size_bytes)
                             .await?
-                        }
-                        None => 0,
                     };
                     self.emit(Fact {
                         group: format!("m{}", location.path),
                         member: Member::Manifest(ManifestRecord {
                             version: location.version,
                             identity,
-                            absent: old.is_none(),
                         }),
                         flags: LISTED | VERIFIED,
                         path: location.path.to_string(),
@@ -355,6 +347,12 @@ fn data_group(store: &ObjectStore, path: &Path) -> String {
     format!("d{}", store.object_key(path))
 }
 
+// The producer is an object-store key even when its sidecar is a native path.
+fn producer_group(relative: &str, separator: char) -> Option<String> {
+    let (producer, _) = relative.split_once(separator)?;
+    Some(format!("ddata/{producer}.lance"))
+}
+
 enum Source {
     Listing {
         modified: Option<DateTime<Utc>>,
@@ -376,20 +374,24 @@ impl Admission {
     async fn payload_group(&self, task: &CleanupTask<'_>, key: &str) -> Result<String> {
         let store = &task.dataset.table_state.object_store;
         let data = task.dataset.data_dir();
-        let prefix = if is_local_scheme(store.scheme()) {
-            self.local_root
+        if is_local_scheme(store.scheme()) {
+            if let Some(root) = self
+                .local_root
                 .get_or_try_init(|| store.canonicalize_local_path(&task.dataset.table_state.base))
                 .await?
-                .as_ref()
-                .and_then(|root| root.join("data").to_str().map(str::to_owned))
-        } else {
-            Some(store.object_key(&data).into_owned())
-        };
-        if let Some(prefix) = prefix
-            && let Some(relative) = key.strip_prefix(&prefix).and_then(|k| k.strip_prefix('/'))
-            && let Some((producer, _)) = relative.split_once('/')
+                && let Ok(relative) = std::path::Path::new(key).strip_prefix(root.join("data"))
+                && let Some(group) = relative
+                    .to_str()
+                    .and_then(|path| producer_group(path, std::path::MAIN_SEPARATOR))
+            {
+                return Ok(group);
+            }
+        } else if let Some(relative) = key
+            .strip_prefix(store.object_key(&data).as_ref())
+            .and_then(|k| k.strip_prefix('/'))
+            && let Some(group) = producer_group(relative, '/')
         {
-            return Ok(format!("ddata/{producer}.lance"));
+            return Ok(group);
         }
         Ok(format!("p{key}"))
     }
@@ -466,5 +468,20 @@ impl Admission {
             size: file.size_bytes,
             modified,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_sidecars_join_the_object_store_producer() {
+        for (relative, separator) in [(r"abc\0001.blob", '\\'), ("abc/0001.blob", '/')] {
+            assert_eq!(
+                producer_group(relative, separator).as_deref(),
+                Some("ddata/abc.lance")
+            );
+        }
     }
 }

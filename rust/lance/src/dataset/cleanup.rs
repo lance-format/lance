@@ -323,6 +323,7 @@ impl CleanupRunResult {
 enum CleanupAction {
     Execute,
     CascadePreflight,
+    DistributedScan,
     Explain { max_candidate_files: usize },
 }
 
@@ -334,7 +335,7 @@ impl CleanupAction {
     fn candidate_file_limit(self) -> Option<usize> {
         match self {
             Self::Execute => None,
-            Self::CascadePreflight => Some(0),
+            Self::CascadePreflight | Self::DistributedScan => Some(0),
             Self::Explain {
                 max_candidate_files,
             } => Some(max_candidate_files),
@@ -858,7 +859,9 @@ impl<'a> CleanupTask<'a> {
                  check out an attached version of the dataset first"
             )));
         }
-        if action.deletes_files() && delete_execution.is_none() {
+        if !action.deletes_files() {
+            delete_execution = None;
+        } else if delete_execution.is_none() {
             let concurrency = operation
                 .delete_concurrency
                 .unwrap_or_else(|| operation.dataset.table_state.object_store.io_parallelism());
@@ -905,6 +908,14 @@ impl<'a> CleanupTask<'a> {
         })
     }
 
+    fn cascade_preflight(&self) -> Self {
+        Self {
+            action: CleanupAction::CascadePreflight,
+            delete_execution: None,
+            ..self.clone()
+        }
+    }
+
     async fn run(self) -> Result<CleanupRunResult> {
         // Read all tag authorities before a cascade can delete a descendant's files.
         let tags = RetentionTags::resolve(self.dataset).await?;
@@ -922,7 +933,7 @@ impl<'a> CleanupTask<'a> {
             verification_threshold,
             referenced_branches,
             expiring_sources,
-        } = self.discover_at(utc_now()).await?;
+        } = self.discover_at(utc_now(), None).await?;
         let mut final_result = CleanupRunResult::default();
         let candidate_file_limit = self.action.candidate_file_limit();
         if self.include_referenced_branches || self.policy.clean_referenced_branches {
@@ -946,15 +957,7 @@ impl<'a> CleanupTask<'a> {
                 let _phase = telemetry::PhaseTimer::start("cascade");
                 let mut datasets = Vec::new();
                 for (name, _) in cascade_candidates {
-                    let table = self
-                        .dataset
-                        .table_view()
-                        .checkout_branch_with_manifest_observer(
-                            &name,
-                            telemetry::record_manifest_open,
-                        )
-                        .await?;
-                    datasets.push(Dataset::from_table(table, self.dataset.session()));
+                    datasets.push(branches::checkout(self.dataset, &name).await?);
                 }
                 // Resolve descendants first. Each ancestor must ignore the manifests
                 // planned for removal even though they stay on disk until step 3.
@@ -981,18 +984,19 @@ impl<'a> CleanupTask<'a> {
                     child.discovery_start = self.discovery_start;
                     child.fast_path = self.fast_path && !child.policy.delete_unverified;
                     child.unverified_min_age = self.unverified_min_age;
-                    let mut preview = child.clone();
-                    if self.action.deletes_files() {
-                        preview.action = CleanupAction::CascadePreflight;
+                    let preview = if self.action.deletes_files() {
+                        let preview = child.cascade_preflight();
                         children.push(child);
-                    }
+                        preview
+                    } else {
+                        child
+                    };
                     let result = preview.run_child(self.tags.clone()).boxed().await?;
                     self.ignored_manifests.append(&result.removed_manifests);
                     planned.merge(result, candidate_file_limit);
                 }
                 if !children.is_empty() {
-                    let mut preview = self.clone();
-                    preview.action = CleanupAction::CascadePreflight;
+                    let preview = self.cascade_preflight();
 
                     preview
                         .finish_cleanup(
@@ -1039,7 +1043,11 @@ impl<'a> CleanupTask<'a> {
         .await
     }
 
-    async fn discover_at(&self, now: DateTime<Utc>) -> Result<Discovery> {
+    async fn discover_at(
+        &self,
+        now: DateTime<Utc>,
+        branches: Option<&HashMap<String, super::refs::BranchContents>>,
+    ) -> Result<Discovery> {
         // Measure unverified file age at the start of manifest discovery so
         // files cannot age into eligibility while this run inspects manifests.
         let verification_threshold =
@@ -1066,7 +1074,21 @@ impl<'a> CleanupTask<'a> {
         )?;
         let referenced_branches = {
             let _phase = telemetry::PhaseTimer::start("branch_discovery");
-            self.find_referenced_branches().await?
+            if let Some(branches) = branches {
+                let id = &self.dataset.table_state.branch_identifier;
+                if let Some(name) = &self.dataset.manifest.branch
+                    && branches
+                        .get(name)
+                        .is_none_or(|branch| &branch.identifier != id.as_ref())
+                {
+                    return Err(Error::invalid_input(format!(
+                        "Cleanup branch changed during planning: {name}"
+                    )));
+                }
+                id.collect_referenced_versions(branches)
+            } else {
+                self.find_referenced_branches().await?
+            }
         };
         let expiring_sources = {
             let _phase = telemetry::PhaseTimer::start("branch_sources");
@@ -1088,7 +1110,7 @@ impl<'a> CleanupTask<'a> {
             verification_threshold: threshold,
             referenced_branches: branches,
             expiring_sources: sources,
-        } = self.discover_at(utc_now()).await?;
+        } = self.discover_at(utc_now(), None).await?;
         self.finish_cleanup(
             CleanupRunResult::default(),
             &branches,

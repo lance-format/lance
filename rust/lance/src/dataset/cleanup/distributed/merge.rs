@@ -7,20 +7,21 @@ use super::*;
 
 /// Reduce one complete, unordered partition. Pass the scheduled partition even
 /// for empty input so a lost partition can be distinguished from an empty one.
-/// No output is returned before the input is verified.
+/// No output is returned before the input is verified. Drain through the final
+/// [`CleanupMergeOutput::Complete`] and discard partial output on error.
 pub fn merge_partition<'a>(
     header: &'a CleanupPlanHeader,
     summary: &'a CleanupScanSummary,
     partition: u32,
     merge_config: PayloadMergeConfig,
     mut records: BoxStream<'a, Result<CleanupRecord>>,
-) -> BoxStream<'a, Result<CleanupDeleteRecord>> {
+) -> BoxStream<'a, Result<CleanupMergeOutput>> {
     stream::once(async move {
         summary.validate(header)?;
         merge_config.validate()?;
         let mut merge = PayloadMerge::default();
         merge.config = merge_config;
-        if partition >= header.partitions.get() {
+        if partition >= header.partitions().get() {
             return Err(Error::invalid_input("Unknown cleanup partition"));
         }
         let mut fingerprint = Fingerprint::default();
@@ -79,13 +80,32 @@ pub fn merge_partition<'a>(
             ));
         }
         let (_, entries) = merge.entries().await?;
-        let mut group = Group::default();
+        let receipt = CleanupMergeSummary {
+            plan: header.id,
+            partition,
+            stages: Default::default(),
+        };
+        let state = (entries, Group::default(), Some(receipt));
         Ok::<_, Error>(
-            entries
-                .try_filter_map(move |entry| {
-                    std::future::ready(group.reduce(header, summary, entry))
-                })
-                .boxed(),
+            stream::try_unfold(state, move |(mut entries, mut group, receipt)| async move {
+                let Some(mut receipt) = receipt else {
+                    return Ok(None);
+                };
+                while let Some(entry) = entries.try_next().await? {
+                    if let Some(record) = group.reduce(header, summary, partition, entry)? {
+                        receipt.stages[record.stage as usize].add_bytes(&record.encode()?)?;
+                        return Ok(Some((
+                            CleanupMergeOutput::Delete(record),
+                            (entries, group, Some(receipt)),
+                        )));
+                    }
+                }
+                Ok(Some((
+                    CleanupMergeOutput::Complete(receipt),
+                    (entries, group, None),
+                )))
+            })
+            .boxed(),
         )
     })
     .try_flatten()
@@ -103,6 +123,7 @@ impl Group {
         &mut self,
         header: &CleanupPlanHeader,
         summary: &CleanupScanSummary,
+        partition: u32,
         mut entry: Entry,
     ) -> Result<Option<CleanupDeleteRecord>> {
         let invalid = || Error::invalid_input("Malformed cleanup merge key");
@@ -150,6 +171,7 @@ impl Group {
         };
         Ok(Some(CleanupDeleteRecord {
             plan: header.id,
+            partition,
             owner,
             stage,
             kind,

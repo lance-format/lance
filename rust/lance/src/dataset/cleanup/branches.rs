@@ -25,6 +25,14 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
+pub(super) async fn checkout(dataset: &Dataset, name: &str) -> Result<Dataset> {
+    let table = dataset
+        .table_view()
+        .checkout_branch_with_manifest_observer(name, super::telemetry::record_manifest_open)
+        .await?;
+    Ok(Dataset::from_table(table, dataset.session()))
+}
+
 pub(super) fn cascade_branch_task<'a>(
     mut operation: CleanupOperation<'a>,
     action: CleanupAction,
@@ -239,7 +247,10 @@ impl<'a> CleanupTask<'a> {
         .await;
         let (manifest, indexes) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
-            Err(error) if is_removed_detached_version(&location, branch_root, &error) => {
+            Err(error)
+                if !matches!(self.action, CleanupAction::DistributedScan)
+                    && is_removed_detached_version(&location, branch_root, &error) =>
+            {
                 debug!(target: "lance::dataset::cleanup",
                     manifest_version = location.version,
                     manifest_path = %location.path,

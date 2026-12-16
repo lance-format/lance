@@ -17,6 +17,7 @@ impl CleanupDeleteFence for Fence {
 
 #[derive(Default)]
 struct Deletes {
+    receipts: Vec<CleanupMergeSummary>,
     payloads: Vec<CleanupDeleteRecord>,
     aux: Vec<CleanupDeleteRecord>,
     manifests: Vec<CleanupDeleteRecord>,
@@ -40,6 +41,7 @@ impl Ready {
             &self.header,
             &self.summary,
             CleanupDeleteStreams {
+                receipts: input(self.deletes.receipts),
                 payloads: input(self.deletes.payloads),
                 descriptors_and_aux: input(self.deletes.aux),
                 manifests: input(self.deletes.manifests),
@@ -137,7 +139,16 @@ async fn prepare(op: &CleanupOperation<'_>, inventory: Option<Inventory>) -> Res
             op.payload_merge,
             input(group),
         );
-        while let Some(record) = merged.try_next().await? {
+        while let Some(output) = merged.try_next().await? {
+            let record = match output {
+                CleanupMergeOutput::Complete(receipt) => {
+                    let receipt = CleanupMergeSummary::decode(&header, &receipt.encode()?)?;
+                    assert_eq!(receipt.partition(), partition as u32);
+                    deletes.receipts.push(receipt);
+                    continue;
+                }
+                CleanupMergeOutput::Delete(record) => record,
+            };
             let record = CleanupDeleteRecord::decode(&header, &record.encode()?)?;
             match record.stage() {
                 DeleteStage::Payloads => deletes.payloads.push(record),
@@ -235,6 +246,53 @@ async fn multi_fragment_and_auxiliary_files() -> Result<()> {
             && report.stats.index_files_removed >= 2
             && report.stats.deletion_files_removed >= 1
             && report.stats.transaction_files_removed > 0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cascade_retention_uses_captured_versions_branches_and_time() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    f.append_some_data().await?;
+    let mut ds = f.load().await?;
+    let now = utc_now();
+    let branches = ds.branches().list().await?;
+    let mut captured = ds
+        .table_state
+        .commit_handler
+        .list_manifest_locations(&ds.table_state.base, &ds.table_state.object_store, false)
+        .try_collect::<Vec<_>>()
+        .await?;
+    captured.sort_by_key(|loc| std::cmp::Reverse(loc.version));
+    captured.push(captured[0].clone());
+    MockClock::advance_system_time(Duration::from_secs(86400));
+    f.create_branch_and_load(&mut ds, "later", 1).await?;
+    f.append_some_data().await?;
+    let mut config = ds.manifest.as_ref().clone();
+    config
+        .config
+        .insert("lance.auto_cleanup.interval".into(), "1".into());
+    config
+        .config
+        .insert("lance.auto_cleanup.older_than".into(), "1h".into());
+    config
+        .config
+        .insert("lance.auto_cleanup.retain_versions".into(), "2".into());
+    let operation = policy::build_cleanup_operation_at(&ds, &config, true, now, Some(&captured))
+        .await?
+        .unwrap();
+    assert_eq!(
+        operation.policy.before_timestamp,
+        Some(now - TimeDelta::hours(1))
+    );
+    assert_eq!(operation.policy.before_version, Some(1));
+    let task = CleanupTask::new(&operation, CleanupAction::DistributedScan)?;
+    let discovery = task.discover_at(now, Some(&branches)).await?;
+    assert!(discovery.referenced_branches.is_empty());
+    assert_eq!(
+        task.find_referenced_branches().await?,
+        [("later".to_string(), 1)]
     );
     Ok(())
 }
@@ -436,6 +494,8 @@ async fn unresolved_local_target_vetoes_every_partition() -> Result<()> {
         .await?;
     f.overwrite_data(managed(1, &["_blobs/missing/empty.blob"])?)
         .await?;
+    f.overwrite_data(managed(2, &["_blobs/missing/another.blob"])?)
+        .await?;
     let ds = f.load().await?;
     let blobs = std::path::Path::new(f.tmpdir.as_str())
         .join("my_db")
@@ -446,12 +506,21 @@ async fn unresolved_local_target_vetoes_every_partition() -> Result<()> {
         std::fs::write(blobs.join(format!("{n}.blob")), b"abc")?;
     }
     std::fs::write(blobs.join("expired.blob"), b"abc")?;
+    #[cfg(feature = "metrics")]
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
     assert!(ready.deletes.payloads.is_empty());
     let report = ready.execute(&ds, Arc::new(Fence)).await?;
     assert_eq!(report.warnings.len(), 1);
     assert!(report.warnings[0].contains("unresolved local reference"));
     assert_eq!(std::fs::read_dir(&blobs)?.count(), 34);
+    #[cfg(feature = "metrics")]
+    assert_eq!(
+        cleanup_counters(&recorder)(telemetry::METRIC_BLOB_SKIPS, ""),
+        1
+    );
     Ok(())
 }
 
@@ -649,6 +718,198 @@ async fn retirement_is_fenced_after_manifest_removal(
         store.rows.lock().unwrap().contains_key(&1),
         revoke_before_forget
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlisted_attached_staging_manifest_keeps_older_data() -> Result<()> {
+    let store = Arc::new(IdentifiedStore {
+        is_unlisted: true,
+        ..Default::default()
+    });
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: store.clone(),
+    });
+    let uri = TempStrDir::default();
+    let params = |mode| WriteParams {
+        mode,
+        commit_handler: Some(handler.clone()),
+        ..Default::default()
+    };
+    let mut ds =
+        Dataset::write(some_batch(), uri.as_str(), Some(params(WriteMode::Create))).await?;
+    let older_data = ds
+        .data_dir()
+        .join(ds.manifest.fragments[0].files[0].path.as_str());
+    ds.append(some_batch(), Some(params(WriteMode::Append)))
+        .await?;
+    let rows = ds.count_rows(None).await?;
+    let ds = Dataset::write(
+        some_batch(),
+        Arc::new(ds),
+        Some(params(WriteMode::Overwrite)),
+    )
+    .await?;
+    let objects = &ds.table_state.object_store;
+    let canonical = Path::parse(store.get("", 2).await?)?;
+    let staging = Path::parse(format!("{canonical}-{}", Uuid::new_v4()))?;
+    objects.copy(&canonical, &staging).await?;
+    objects.delete(&canonical).await?;
+    store
+        .put_if_exists("", 2, staging.as_ref(), objects.size(&staging).await?, None)
+        .await?;
+    let report = prepare(&ds.cleanup(expire_below(2, true)), None)
+        .await?
+        .execute(&ds, Arc::new(Fence))
+        .await?;
+    assert_eq!(report.stats.old_versions, 1);
+    assert!(objects.exists(&staging).await?);
+    assert!(objects.exists(&older_data).await?);
+    let retained = ds.checkout_version(2).await?;
+    assert_eq!(retained.scan().try_into_batch().await?.num_rows(), rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_retained_manifest_cannot_complete_a_scan() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    f.overwrite_some_data().await?;
+    f.overwrite_some_data().await?;
+    let ds = f.load().await?;
+    let retained = ds
+        .checkout_version(2)
+        .await?
+        .manifest_location()
+        .path
+        .clone();
+    let plan = ds
+        .cleanup(expire_below(2, true))
+        .plan_distributed(partitions(), None)
+        .await?;
+    let deletes = base_paths::count_deletes(&f);
+    let hidden = retained.clone();
+    f.mock_store.policy.lock().unwrap().set_before_policy(
+        "hide_manifest",
+        Arc::new(move |op, path| {
+            if op.starts_with("get") && path == &hidden {
+                return Err(Error::not_found(hidden.to_string()));
+            }
+            Ok(())
+        }),
+    );
+    let mut work = plan.work();
+    let mut controls = Vec::new();
+    let mut failed = 0;
+    while let Some(item) = work.try_next().await? {
+        let mut scan = scan_partition(&ds, plan.header(), item, None);
+        while let Some(result) = scan.next().await {
+            match result {
+                Ok(record) if record.partition_key().is_none() => controls.push(record),
+                Ok(_) => (),
+                Err(error) => {
+                    assert!(error.is_not_found(), "{error}");
+                    assert_contains!(error.to_string(), retained.as_ref());
+                    failed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(failed, 1);
+    let error = plan.finish_scan(input(controls)).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert_contains!(error.to_string(), "Incomplete cleanup scan");
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[rstest]
+#[case::missing_reducer(|d: &mut Deletes| { d.receipts.pop(); }, "Missing cleanup reducer")]
+#[case::duplicate_reducer(|d: &mut Deletes| d.receipts.push(d.receipts[0].clone()), "Duplicate cleanup reducer")]
+#[case::truncated_payloads(|d: &mut Deletes| d.payloads.clear(), "Payloads")]
+#[case::truncated_aux(|d: &mut Deletes| d.aux.clear(), "DescriptorsAndAux")]
+#[case::truncated_manifests(|d: &mut Deletes| d.manifests.clear(), "Manifests")]
+#[case::replayed(|d: &mut Deletes| d.manifests.push(d.manifests[0].clone()), "replayed")]
+#[case::wrong_stage(|d: &mut Deletes| d.aux.append(&mut d.manifests), "wrong delete stage")]
+#[case::same_count_replay(|d: &mut Deletes| {
+    let mut seen = HashMap::new();
+    for i in 0..d.payloads.len() {
+        if let Some(earlier) = seen.insert(d.payloads[i].partition(), i) {
+            d.payloads[i] = d.payloads[earlier].clone();
+            return;
+        }
+    }
+    panic!("more payloads than partitions must yield a shared partition");
+}, "replayed")]
+#[tokio::test]
+async fn invalid_reducer_output_precedes_every_delete(
+    #[case] corrupt: fn(&mut Deletes),
+    #[case] expected: &str,
+) -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    f.overwrite_some_data().await?;
+    let ds = f.load().await?;
+    let payload = ds.table_state.base.clone().join("_blobs").join("dead.blob");
+    ds.table_state.object_store.put(&payload, b"dead").await?;
+    for n in 0..PARTITIONS {
+        let extra = ds
+            .table_state
+            .base
+            .clone()
+            .join("_blobs")
+            .join(format!("{n}.blob"));
+        ds.table_state.object_store.put(&extra, b"dead").await?;
+    }
+    let mut ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
+    assert!(
+        !ready.deletes.payloads.is_empty()
+            && !ready.deletes.aux.is_empty()
+            && !ready.deletes.manifests.is_empty()
+    );
+    corrupt(&mut ready.deletes);
+    let deletes = base_paths::count_deletes(&f);
+    let error = ready.execute(&ds, Arc::new(Fence)).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert_contains!(error.to_string(), expected);
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    assert!(ds.table_state.object_store.exists(&payload).await?);
+    Ok(())
+}
+
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn delete_timing_counts_stages_including_empty_and_multi_batch() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    let ds = f.load().await?;
+    for i in 0..=BULK_DELETE_BATCH_FILES {
+        ds.table_state
+            .object_store
+            .put(&ds.data_dir().join(format!("{i}.lance")), b"dead")
+            .await?;
+    }
+    let ready = prepare(&ds.cleanup(expire_below(1, true)), None).await?;
+    assert!(ready.deletes.aux.len() > BULK_DELETE_BATCH_FILES);
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    ready.execute(&ds, Arc::new(Fence)).await?;
+    let mut phases = HashMap::new();
+    for (key, _, _, value) in recorder.snapshotter().snapshot().into_vec() {
+        if key.key().name() == telemetry::METRIC_PHASE_DURATION
+            && let metrics_util::debugging::DebugValue::Histogram(samples) = value
+            && let Some(label) = key.key().labels().find(|l| l.key() == "phase")
+        {
+            phases.insert(label.value().to_string(), samples.len());
+        }
+    }
+    for stage in [
+        "step1_payloads",
+        "step2_descriptors_and_aux",
+        "step3_manifests",
+    ] {
+        assert_eq!(phases.get(stage), Some(&1), "{phases:?}");
+    }
     Ok(())
 }
 

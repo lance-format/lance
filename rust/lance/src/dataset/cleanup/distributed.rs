@@ -6,7 +6,8 @@
 //! Broadcast the header, dispatch each work item once and drain every scan.
 //! Send controls to the coordinator and group facts by [`CleanupRecord::partition`].
 //! Broadcast the completed summary, drain each reducer, and materialize its output
-//! by stage **before** starting a single fenced finalizer. Discard the attempt on
+//! by stage, including one [`CleanupMergeSummary`] per partition, **before**
+//! starting a single fenced finalizer. Discard the attempt on
 //! any error. The scheduler must exclude concurrent writers during finalization
 //! and preserve the ordered barriers, including across retries. Frames detect
 //! corruption and mixed attempts, but do not authenticate untrusted workers.
@@ -81,14 +82,20 @@ struct Owner {
 
 /// Small, immutable broadcast state. Manifest locations and per-version
 /// retention decisions travel separately in [`CleanupWork`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct CleanupPlanHeader {
     id: Uuid,
+    owners: Vec<Owner>,
+    options: PlanOptions,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PlanOptions {
+    work_count: usize,
     protection: [u8; 32],
     discovery_start: DateTime<Utc>,
     age: Duration,
     partitions: NonZeroU32,
-    owners: Vec<Owner>,
     merge: PayloadMergeConfig,
     concurrency: usize,
     rate: Option<u64>,
@@ -102,7 +109,7 @@ impl CleanupPlanHeader {
     }
     /// Number of independent reduce partitions.
     pub fn partitions(&self) -> NonZeroU32 {
-        self.partitions
+        self.options.partitions
     }
 
     fn owner(&self, id: Uuid) -> Result<&Owner> {
@@ -126,20 +133,15 @@ impl CleanupPlanHeader {
                 delete_unverified: owner.delete_unverified,
                 ..Default::default()
             })
-            .with_unverified_min_age(self.age)
-            .with_payload_merge_config(self.merge)?
-            .with_max_isolated_payload_delete_failures(self.payload_limit)
+            .with_unverified_min_age(self.options.age)
+            .with_payload_merge_config(self.options.merge)?
+            .with_max_isolated_payload_delete_failures(self.options.payload_limit)
             .fast_path(matches!(owner.mode, Mode::FastPath));
-        let mut task = CleanupTask::new(
-            &operation,
-            CleanupAction::Explain {
-                max_candidate_files: 0,
-            },
-        )?;
+        let mut task = CleanupTask::new(&operation, CleanupAction::DistributedScan)?;
         if matches!(owner.mode, Mode::Inventory(_)) {
             task.inventory = Some(Arc::default());
         }
-        task.discovery_start = self.discovery_start;
+        task.discovery_start = self.options.discovery_start;
         Ok(task)
     }
 }
@@ -178,7 +180,7 @@ enum Scan {
 }
 
 /// An independent unit of inspection. Retrying a scan replaces all of its output.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct CleanupWork {
     plan: Uuid,
     owner: Uuid,
@@ -235,7 +237,6 @@ enum Member {
 struct ManifestRecord {
     version: u64,
     identity: Option<String>,
-    absent: bool,
 }
 
 impl CleanupRecord {
@@ -252,7 +253,7 @@ impl CleanupRecord {
         header.owner(self.owner)?;
         Ok(self.partition_key().map(|key| {
             let hash = Sha256::digest(key);
-            u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]) % header.partitions.get()
+            u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]) % header.partitions().get()
         }))
     }
 }
@@ -266,18 +267,28 @@ struct Fingerprint {
 }
 impl Fingerprint {
     fn add(&mut self, fact: &Fact) -> Result<()> {
-        let digest = Sha256::digest(fact.bytes()?);
-        self.count += 1;
+        self.add_bytes(&fact.bytes()?)
+    }
+    fn add_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let digest = Sha256::digest(bytes);
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid_input("Cleanup record count overflow"))?;
         for (word, bytes) in self.sum.iter_mut().zip(digest.as_chunks::<8>().0) {
             *word = word.wrapping_add(u64::from_le_bytes(*bytes));
         }
         Ok(())
     }
-    fn combine(&mut self, other: &Self) {
-        self.count += other.count;
+    fn combine(&mut self, other: &Self) -> Result<()> {
+        self.count = self
+            .count
+            .checked_add(other.count)
+            .ok_or_else(|| Error::invalid_input("Cleanup record count overflow"))?;
         for (word, value) in self.sum.iter_mut().zip(other.sum) {
             *word = word.wrapping_add(value);
         }
+        Ok(())
     }
 }
 
@@ -304,7 +315,7 @@ struct Safety {
 
 /// Global scan barriers and owner-specific vetoes, required by every reducer
 /// and by the finalizer.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct CleanupScanSummary {
     plan: Uuid,
     owners: BTreeMap<Uuid, Safety>,
@@ -322,7 +333,7 @@ impl CleanupScanSummary {
             || self
                 .partitions
                 .keys()
-                .any(|p| *p >= header.partitions.get())
+                .any(|p| *p >= header.partitions().get())
         {
             return Err(Error::invalid_input(
                 "Invalid cleanup summary owner or partition",
@@ -409,7 +420,11 @@ impl DistributedCleanupPlan {
             s.data_dirs.extend(c.safety.data_dirs);
             s.index_dirs.extend(c.safety.index_dirs);
             for (part, digest) in c.partitions {
-                summary.partitions.entry(part).or_default().combine(&digest);
+                summary
+                    .partitions
+                    .entry(part)
+                    .or_default()
+                    .combine(&digest)?;
             }
         }
         if seen.contains(&false) {
@@ -422,6 +437,11 @@ impl DistributedCleanupPlan {
             ));
         }
         summary.validate(&self.header)?;
+        for safety in summary.owners.values() {
+            if safety.unresolved {
+                telemetry::record_blob_skip();
+            }
+        }
         Ok(summary)
     }
 }
@@ -433,13 +453,14 @@ pub enum DeleteStage {
     Payloads,
     /// Data descriptors, transactions, indices, row maps and staging files.
     DescriptorsAndAux,
-    /// Expired manifests and retirement of absent manifest records.
+    /// Expired manifests and retirement of their commit records.
     Manifests,
 }
 
 /// A single typed deletion, including the commit handler's identity when present.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct CleanupDeleteRecord {
+    partition: u32,
     plan: Uuid,
     owner: Uuid,
     stage: DeleteStage,
@@ -450,6 +471,10 @@ pub struct CleanupDeleteRecord {
     manifest: Option<ManifestRecord>,
 }
 impl CleanupDeleteRecord {
+    /// Reducer whose receipt covers this deletion.
+    pub fn partition(&self) -> u32 {
+        self.partition
+    }
     /// Barrier at which the record must be consumed.
     pub fn stage(&self) -> DeleteStage {
         self.stage
@@ -460,8 +485,34 @@ impl CleanupDeleteRecord {
     }
 }
 
+/// A reducer emits its receipt only after all its deletions, even for an empty partition.
+#[derive(Debug, Clone)]
+pub enum CleanupMergeOutput {
+    /// Route this record to its delete stage.
+    Delete(CleanupDeleteRecord),
+    /// Forward the final receipt to the coordinator.
+    Complete(CleanupMergeSummary),
+}
+
+/// Counts and order-independent SHA-256 fingerprints for the three delete stages.
+#[derive(Debug, Clone)]
+pub struct CleanupMergeSummary {
+    plan: Uuid,
+    partition: u32,
+    stages: [Fingerprint; 3],
+}
+
+impl CleanupMergeSummary {
+    /// Partition whose complete output this receipt covers.
+    pub fn partition(&self) -> u32 {
+        self.partition
+    }
+}
+
 /// Complete outputs from all reducers, split by stage. Each stream may be unordered.
 pub struct CleanupDeleteStreams<'a> {
+    /// Exactly one completion per scheduled partition, including empty ones.
+    pub receipts: BoxStream<'a, Result<CleanupMergeSummary>>,
     /// All [`DeleteStage::Payloads`] records.
     pub payloads: BoxStream<'a, Result<CleanupDeleteRecord>>,
     /// All [`DeleteStage::DescriptorsAndAux`] records.

@@ -108,7 +108,7 @@ pub(super) fn validate_delete_rate_limit(rate: u64) -> Result<()> {
 
 use super::distributed::DeleteStage as DeleteStep;
 impl DeleteStep {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Payloads => "step1_payloads",
             Self::DescriptorsAndAux => "step2_descriptors_and_aux",
@@ -595,6 +595,10 @@ impl<'a> CleanupTask<'a> {
             (DeleteStep::DescriptorsAndAux, auxiliary),
             (DeleteStep::Manifests, manifest_files),
         ] {
+            let _phase = self
+                .action
+                .deletes_files()
+                .then(|| telemetry::PhaseTimer::start(step.name()));
             if !self
                 .delete_stage(&state, &inspection, step, all_files)
                 .await?
@@ -632,7 +636,6 @@ impl<'a> CleanupTask<'a> {
         if let Some(execution) = &self.delete_execution {
             execution.check().await?;
         }
-        let _phase = deletes_files.then(|| telemetry::PhaseTimer::start(step.name()));
         let started = std::time::Instant::now();
         let before = cleanup_result.lock().unwrap().deleted_files;
         let payload_limit = matches!(step, DeleteStep::Payloads)
@@ -810,7 +813,9 @@ impl<'a> CleanupTask<'a> {
         state: &DeleteState,
         inspection: &CleanupInspection,
     ) -> Result<()> {
-        if let Some(execution) = &self.delete_execution {
+        if self.action.deletes_files()
+            && let Some(execution) = &self.delete_execution
+        {
             let undeleted = state.undeleted_manifest_versions.lock().unwrap().clone();
             for (version, identity) in &inspection.retired_records {
                 if !undeleted.contains(version) {
@@ -844,7 +849,10 @@ impl<'a> CleanupTask<'a> {
         } = state;
         let deletes_files = self.action.deletes_files();
         let store = &self.dataset.table_state.object_store;
-        if removes_empty_dirs && let Some(execution) = &self.delete_execution {
+        if deletes_files
+            && removes_empty_dirs
+            && let Some(execution) = &self.delete_execution
+        {
             for (root, retained_dirs, dirs_to_remove) in [
                 (indices_dir, retained_index_dirs, index_dirs_to_remove),
                 (data_dir, retained_data_dirs, data_dirs_to_remove),
