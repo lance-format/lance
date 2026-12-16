@@ -248,7 +248,7 @@ mod tests {
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::scalar::btree::BTREE_INDEX_VERSION;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-    use lance_index::{IndexType, pb, pbold};
+    use lance_index::{IndexType, VECTOR_ROW_ADDR_DOMAIN_VERSION, pb, pbold};
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::{FLAG_FRAGMENT_REUSE_INDEX, FLAG_STABLE_ROW_IDS};
     use lance_table::format::DataStorageFormat;
@@ -266,7 +266,7 @@ mod tests {
     use crate::dataset::transaction::{Operation, TransactionBuilder};
     use crate::dataset::{CommitBuilder, WriteParams};
     use crate::index::frag_reuse::build_frag_reuse_index_metadata;
-    use crate::index::vector::VectorIndexParams;
+    use crate::index::vector::{IndexFileVersion, VectorIndexParams};
     use crate::index::{
         DatasetIndexExt,
         loading::{DatasetIndexInternalExt, load_all_indices},
@@ -352,7 +352,16 @@ mod tests {
     #[case::rtree_address_domain(details(&pb::RTreeIndexDetails::default()), 1, true)]
     #[case::inverted(details(&pbold::InvertedIndexDetails::default()), 0, false)]
     #[case::inverted_address_domain(details(&pbold::InvertedIndexDetails::default()), 4, true)]
-    #[case::vector(details(&pb::VectorIndexDetails::default()), 0, false)]
+    #[case::vector(
+        details(&pb::VectorIndexDetails::default()),
+        VECTOR_ROW_ADDR_DOMAIN_VERSION as i32,
+        true
+    )]
+    #[case::legacy_vector(
+        details(&pb::VectorIndexDetails::default()),
+        VECTOR_ROW_ADDR_DOMAIN_VERSION as i32 - 1,
+        false
+    )]
     #[case::fm(details(&pb::FmIndexDetails::default()), 0, false)]
     #[case::min_hash(details(&pb::MinHashLshIndexDetails::default()), 0, false)]
     #[case::min_hash_address_domain(details(&pb::MinHashLshIndexDetails::default()), 1, false)]
@@ -851,33 +860,21 @@ mod tests {
         }
     }
 
-    /// Only the refusal before training names the index kind. Vector is the
-    /// only kind still refused this way: every scalar index type, Inverted
-    /// included, now trains in row-address domain (see
-    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION`), so none of them can be known to
-    /// be incompatible before training runs.
-    #[rstest]
-    #[case::vector(
-        "vec",
-        IndexType::IvfFlat,
-        Box::new(VectorIndexParams::ivf_flat(1, MetricType::L2)),
-        "Cannot create a vector index on column `vec`"
-    )]
+    /// Only the refusal before training names the index kind. A vector build
+    /// is the only one known to store row IDs before it runs: the legacy
+    /// IVF_PQ writer is not part of the row-address migration.
     #[tokio::test]
-    async fn test_row_id_index_kinds_are_refused_before_training(
-        #[case] column: &str,
-        #[case] index_type: IndexType,
-        #[case] params: Box<dyn lance_index::IndexParams>,
-        #[case] expected: &str,
-    ) {
+    async fn test_row_id_vector_builds_are_refused_before_training() {
         let mut dataset = stable_row_id_dataset("memory://").await;
         let frag_reuse = empty_frag_reuse_index(&dataset, RoaringBitmap::new()).await;
         commit_new_indices(&mut dataset, vec![frag_reuse])
             .await
             .unwrap();
 
-        let result = create_index(&mut dataset, column, index_type, params.as_ref()).await;
-        assert_rejected(result, expected);
+        let mut params = VectorIndexParams::ivf_pq(1, 8, 2, MetricType::L2, 50);
+        params.version(IndexFileVersion::Legacy);
+        let result = create_index(&mut dataset, "vec", IndexType::IvfPq, &params).await;
+        assert_rejected(result, "Cannot create a vector index on column `vec`");
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1040,14 +1037,12 @@ mod tests {
             .commit_existing_index_segments(&name, "category", vec![legacy_segment])
             .await
             .unwrap();
-        create_index(
-            &mut dataset,
-            "vec",
-            IndexType::IvfFlat,
-            &VectorIndexParams::ivf_flat(1, MetricType::L2),
-        )
-        .await
-        .unwrap();
+        // The legacy IVF_PQ writer still stores row IDs.
+        let mut vector_params = VectorIndexParams::ivf_pq(1, 8, 2, MetricType::L2, 50);
+        vector_params.version(IndexFileVersion::Legacy);
+        create_index(&mut dataset, "vec", IndexType::IvfPq, &vector_params)
+            .await
+            .unwrap();
         dataset.delete("i < 5").await.unwrap();
         let expected = query_i(&dataset, "category = 'a'", false).await;
 
@@ -1188,6 +1183,85 @@ mod tests {
         );
     }
 
+    /// Rows of later fragments have stable row IDs that differ from their
+    /// addresses, so a vector index read in the wrong domain would lose them.
+    #[tokio::test]
+    async fn test_address_vector_index_applies_frag_reuse() {
+        let mut dataset = stable_row_id_dataset("memory://").await;
+        create_index(
+            &mut dataset,
+            "vec",
+            IndexType::IvfFlat,
+            &VectorIndexParams::ivf_flat(1, MetricType::L2),
+        )
+        .await
+        .unwrap();
+        let segment_uuids = |indices: &[IndexMetadata]| {
+            indices
+                .iter()
+                .filter(|index| index.name == "vec_idx")
+                .map(|index| index.uuid)
+                .collect::<Vec<_>>()
+        };
+        let before = dataset.load_indices().await.unwrap();
+        assert!(
+            before
+                .iter()
+                .filter(|index| index.name == "vec_idx")
+                .all(IndexMetadata::results_are_row_addrs)
+        );
+        dataset.delete("i % 7 = 0").await.unwrap();
+
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 1_000,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.manifest.fragments.len(), 1);
+        assert!(dataset.frag_reuse_index().await.unwrap().is_some());
+        let after = dataset.load_indices().await.unwrap();
+        assert_eq!(segment_uuids(&after), segment_uuids(&before));
+
+        let query = Float32Array::from(vec![0.5; 4]);
+        let nearest = |use_index: bool| {
+            let dataset = dataset.clone();
+            let query = query.clone();
+            async move {
+                let mut scanner = dataset.scan();
+                scanner
+                    .nearest("vec", &query, 60)
+                    .unwrap()
+                    .use_index(use_index)
+                    .with_row_id();
+                // Only the index answers, so a row it loses stays lost.
+                if use_index {
+                    scanner.fast_search();
+                }
+                let batch = scanner.try_into_batch().await.unwrap();
+                let i = batch["i"].as_any().downcast_ref::<Int32Array>().unwrap();
+                let row_id = batch[lance_core::ROW_ID]
+                    .as_any()
+                    .downcast_ref::<arrow_array::UInt64Array>()
+                    .unwrap();
+                i.values()
+                    .iter()
+                    .copied()
+                    .zip(row_id.values().iter().copied())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let flat = nearest(false).await;
+        assert_eq!(flat.len(), 51);
+        assert!(flat.iter().any(|(i, _)| *i >= 40), "{flat:?}");
+        assert_eq!(nearest(true).await, flat);
+    }
+
     #[tokio::test]
     async fn test_rewrite_skips_the_frag_reuse_index_bitmap() {
         let mut dataset = stable_row_id_dataset("memory://").await;
@@ -1227,19 +1301,14 @@ mod tests {
             addresses
         );
 
-        // Vector is the only kind still refused this way: every scalar index
-        // type, Inverted included, now trains in row-address domain (see
-        // `INVERTED_ROW_ADDR_DOMAIN_VERSION`).
-        assert_rejected(
-            create_index(
-                &mut dataset,
-                "vec",
-                IndexType::IvfFlat,
-                &VectorIndexParams::ivf_flat(1, MetricType::L2),
-            )
-            .await,
-            "Cannot create a vector index on column `vec`",
-        );
+        create_index(
+            &mut dataset,
+            "vec",
+            IndexType::IvfFlat,
+            &VectorIndexParams::ivf_flat(1, MetricType::L2),
+        )
+        .await
+        .unwrap();
         let bitmap = index_with(
             "category_idx",
             details(&pbold::BitmapIndexDetails::default()),

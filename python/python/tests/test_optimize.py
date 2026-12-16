@@ -1190,19 +1190,26 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
     )
-    # Every scalar index type now stores row addresses; vector indices still
-    # store stable row IDs.
-    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    # The legacy IVF_PQ writer is the one build that still stores stable row
+    # IDs.
+    legacy_ivf_pq = dict(
+        num_partitions=1, num_sub_vectors=2, index_file_version="legacy"
+    )
+    dataset.create_index("vector", "IVF_PQ", **legacy_ivf_pq)
     options = dict(target_rows_per_fragment=3_000, defer_index_remap=True)
     with pytest.raises(OSError, match=r"vector_idx.*stores stable row IDs"):
         dataset.optimize.compact_files(**options)
 
     dataset.drop_index("vector_idx")
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    with pytest.raises(ValueError, match="vector indices store stable row IDs"):
-        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
-    # A BTree stores row addresses, which the history translates.
+    with pytest.raises(ValueError, match="would store stable row IDs"):
+        dataset.create_index("vector", "IVF_PQ", name="legacy_idx", **legacy_ivf_pq)
+    # IVF_FLAT and BTree store row addresses, which the history translates.
+    query = vectors[2_500]
+    nearest = dataset.to_table(nearest={"column": "vector", "q": query, "k": 5})
+    assert nearest["i"].to_pylist()[0] == 2_500
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()
     assert dataset.to_table(filter="i = 7")["i"].to_pylist() == [7]
