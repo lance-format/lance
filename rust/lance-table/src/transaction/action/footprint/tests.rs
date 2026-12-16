@@ -287,7 +287,7 @@ fn merge_insert(hashes: &[u64]) -> Operation {
 fn key_filter(hashes: &[u64]) -> KeyExistenceFilter {
     KeyExistenceFilter {
         field_ids: vec![A],
-        filter: FilterType::ExactSet(hashes.iter().copied().collect()),
+        filter: FilterType::Xxh64Set(hashes.iter().copied().collect()),
     }
 }
 
@@ -1322,7 +1322,7 @@ fn test_the_check_follows_what_is_touched_not_the_table(#[case] pending: Operati
                 vec![FieldRef::Committed(C)],
                 KeyExistenceFilter {
                     field_ids: vec![C],
-                    filter: FilterType::ExactSet([2].into_iter().collect()),
+                    filter: FilterType::Xxh64Set([2].into_iter().collect()),
                 },
             )
             .unwrap(),
@@ -2036,7 +2036,7 @@ fn keyed_insert(keys: &[(FieldRef, &[u64])]) -> Vec<Action> {
                 vec![*field],
                 KeyExistenceFilter {
                     field_ids: vec![],
-                    filter: FilterType::ExactSet(hashes.iter().copied().collect()),
+                    filter: FilterType::Xxh64Set(hashes.iter().copied().collect()),
                 },
             )
             .unwrap(),

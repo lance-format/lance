@@ -418,7 +418,7 @@ fn key_filters_cover_inserts(
     second: &KeyExistenceFilter,
 ) -> bool {
     let records_keys = |filter: &KeyExistenceFilter| match &filter.filter {
-        FilterType::ExactSet(set) => !set.is_empty(),
+        FilterType::ExactSet(set) | FilterType::Xxh64Set(set) => !set.is_empty(),
         FilterType::Bloom { bitmap, .. } => bitmap.iter().any(|&byte| byte != 0),
     };
     !first.field_ids.is_empty()

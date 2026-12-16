@@ -6386,7 +6386,7 @@ mod composite {
                     vec![FieldRef::Committed(0)],
                     KeyExistenceFilter {
                         field_ids: Vec::new(),
-                        filter: FilterType::ExactSet(key_hashes.iter().copied().collect()),
+                        filter: FilterType::Xxh64Set(key_hashes.iter().copied().collect()),
                     },
                 )
                 .unwrap(),
@@ -6449,7 +6449,7 @@ mod composite {
                     vec![FieldRef::Committed(0)],
                     KeyExistenceFilter {
                         field_ids: vec![0],
-                        filter: FilterType::ExactSet([11u64].into_iter().collect()),
+                        filter: FilterType::Xxh64Set([11u64].into_iter().collect()),
                     },
                 )
                 .unwrap(),

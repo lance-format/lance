@@ -57,6 +57,10 @@ pub struct ExactKeySetFilter {
     /// 64-bit hashes of the inserted row keys.
     #[prost(uint64, repeated, tag = "1")]
     pub key_hashes: ::prost::alloc::vec::Vec<u64>,
+    /// How `key_hashes` were computed. Writers that predate this field leave it
+    /// unspecified, and such a set cannot be compared with any other filter.
+    #[prost(enumeration = "KeyHashAlgorithm", tag = "2")]
+    pub hash_algorithm: i32,
 }
 impl ::prost::Name for ExactKeySetFilter {
     const NAME: &'static str = "ExactKeySetFilter";
@@ -140,6 +144,38 @@ impl ::prost::Name for KeyExistenceFilter {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.transaction.KeyExistenceFilter".into()
+    }
+}
+///
+/// The hash of a key in an `ExactKeySetFilter`. A reader that does not know a
+/// set's algorithm treats the set as intersecting every other filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum KeyHashAlgorithm {
+    /// Not recorded: the hashes cannot be compared with another writer's.
+    Unspecified = 0,
+    /// XXH64 with seed 0 over the key's encoded bytes, the hash a `BloomFilter`
+    /// inserts, so a set can also be probed against a Bloom filter.
+    Xxh64 = 1,
+}
+impl KeyHashAlgorithm {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "KEY_HASH_ALGORITHM_UNSPECIFIED",
+            Self::Xxh64 => "KEY_HASH_ALGORITHM_XXH64",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "KEY_HASH_ALGORITHM_UNSPECIFIED" => Some(Self::Unspecified),
+            "KEY_HASH_ALGORITHM_XXH64" => Some(Self::Xxh64),
+            _ => None,
+        }
     }
 }
 ///

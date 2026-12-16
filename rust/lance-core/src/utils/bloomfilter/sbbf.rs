@@ -443,6 +443,12 @@ fn hash_as_bytes<A: AsBytes + ?Sized>(value: &A) -> u64 {
     XxHash64::oneshot(SEED, value.as_bytes().as_ref())
 }
 
+/// The hash [`Sbbf::insert`] derives from a value's bytes: XXH64 with seed 0.
+/// Pairs with [`Sbbf::check_hash`].
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
+    XxHash64::oneshot(SEED, bytes)
+}
+
 /// Builder for creating SBBF instances with a fluent API
 pub struct SbbfBuilder {
     ndv: Option<u64>,

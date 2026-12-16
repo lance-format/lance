@@ -7392,7 +7392,7 @@ def test_merge_insert_inserted_rows_filter(tmp_path):
     txn = dataset.read_transaction(dataset.version)
     inserted = txn.operation.inserted_rows_filter
     assert inserted is not None
-    assert inserted.kind == "exact"
+    assert inserted.kind == "exact-xxh64"
     assert len(inserted.field_ids) == 1
     assert len(inserted.payload) == 8
     assert inserted.number_of_items is None
@@ -7412,7 +7412,7 @@ def test_merge_insert_inserted_rows_filter(tmp_path):
     round_trip = recommitted.read_transaction(recommitted.version)
     restored = round_trip.operation.inserted_rows_filter
     assert restored is not None
-    assert restored.kind == "exact"
+    assert restored.kind == "exact-xxh64"
     assert restored.field_ids == inserted.field_ids
     assert restored.payload == inserted.payload
     assert restored.number_of_items == inserted.number_of_items
