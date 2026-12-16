@@ -14,6 +14,7 @@ use lance_core::utils::{
 };
 use lance_table::format::Fragment;
 use lance_table::rowids::FragmentRowOffset;
+use roaring::RoaringBitmap;
 
 use crate::fragment::FragmentReadContext;
 use crate::{FileFragment, Table, TableView};
@@ -138,9 +139,13 @@ impl TableView<'_> {
         .await
     }
 
-    pub(super) async fn fragment_row_offsets(&self) -> Result<HashMap<u32, FragmentRowOffset>> {
+    /// Load offsets for every fragment; when given, only `fragment_ids` need deletion vectors.
+    pub(super) async fn fragment_row_offsets(
+        &self,
+        fragment_ids: Option<&RoaringBitmap>,
+    ) -> Result<HashMap<u32, FragmentRowOffset>> {
         self.read_context()
-            .fragment_row_offsets(&self.manifest.fragments)
+            .fragment_row_offsets_for(&self.manifest.fragments, fragment_ids)
             .await
     }
 }
@@ -179,6 +184,6 @@ impl Table {
     /// Load the starting logical offsets and deletion vectors for this snapshot.
     #[doc(hidden)]
     pub async fn fragment_row_offsets(&self) -> Result<HashMap<u32, FragmentRowOffset>> {
-        self.view().fragment_row_offsets().await
+        self.view().fragment_row_offsets(None).await
     }
 }
