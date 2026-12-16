@@ -3740,6 +3740,18 @@ def test_to_pandas_blob_scan_parameters(dataset_for_pandas_blob_tests, source):
     assert df["blob"].tolist() == [b"world"]
 
 
+def test_to_pandas_blob_only_fragment_slices(tmp_path):
+    ds = lance.write_dataset(
+        _complete_blob_table(range(4), [b"a", b"b", b"c", b"d"]),
+        tmp_path,
+        max_rows_per_file=2,
+        data_storage_version="2.2",
+    )
+    split = ds.scanner().plan_splits(max_rows=2)[1]
+    frame = ds.to_pandas(columns=["blob"], fragment_slices=split)
+    assert [blob.readall() for blob in frame["blob"]] == [b"c", b"d"]
+
+
 def test_scanner_to_pandas_blob_empty_result(dataset_for_pandas_blob_tests):
     df = dataset_for_pandas_blob_tests.scanner(
         columns=["id", "blob"], filter="id > 10"

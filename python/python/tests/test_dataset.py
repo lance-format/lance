@@ -5855,6 +5855,8 @@ def test_scan_fragment_slices(tmp_path: Path, filter_options, expected_ids):
     assert sliced["id"].to_pylist() == expected_ids
     batches = dataset.to_batches(**options, fragment_slices=iter(slices))
     assert pa.Table.from_batches(batches, sliced.schema) == sliced
+    frame = dataset.to_pandas(**options, fragment_slices=iter(slices))
+    tm.assert_frame_equal(frame, sliced.to_pandas())
     scoped = dataset.scanner(**options, fragments=[first], fragment_slices=slices)
     assert scoped.to_table() == restrict(slices[:2])
     empty = [lance.FragmentSlice(first.fragment_id, 6, 0)]
