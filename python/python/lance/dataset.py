@@ -762,10 +762,27 @@ class LanceDataset(pa.dataset.Dataset):
         return len(self.describe_indices()) > 0
 
     def _apply_default_scan_options(
-        self, builder: ScannerBuilder, *, override_nearest: bool = False
+        self,
+        builder: ScannerBuilder,
+        *,
+        override_nearest: bool = False,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
     ):
         default_options = self._default_scan_options
         if default_options:
+            # The two scanner arguments share a single builder setter.
+            if (
+                "row_addr_allowlist" in default_options
+                or "row_addr_blocklist" in default_options
+            ):
+                default_options = default_options.copy()
+                allowlist = default_options.pop("row_addr_allowlist", None)
+                blocklist = default_options.pop("row_addr_blocklist", None)
+                if row_addr_allowlist is None:
+                    row_addr_allowlist = allowlist
+                if row_addr_blocklist is None:
+                    row_addr_blocklist = blocklist
             # Vector and MinHash queries use separate builder fields, so an
             # explicit nearest drops every default key that sets either one.
             if override_nearest:
@@ -775,6 +792,8 @@ class LanceDataset(pa.dataset.Dataset):
                     if key not in ("nearest", "minhash_search")
                 }
             builder.apply_defaults(default_options)
+        if row_addr_allowlist is not None or row_addr_blocklist is not None:
+            builder.row_addr_prefilter(row_addr_allowlist, row_addr_blocklist)
         return builder
 
     def scanner(
@@ -1162,7 +1181,10 @@ class LanceDataset(pa.dataset.Dataset):
         """
         builder = ScannerBuilder(self)
         builder = self._apply_default_scan_options(
-            builder, override_nearest=nearest is not None
+            builder,
+            override_nearest=nearest is not None,
+            row_addr_allowlist=row_addr_allowlist,
+            row_addr_blocklist=row_addr_blocklist,
         )
 
         # Calls the setter if the user provided a non-None value
@@ -1174,8 +1196,6 @@ class LanceDataset(pa.dataset.Dataset):
 
         setopt(builder.filter, filter)
         setopt(builder.prefilter, prefilter)
-        if row_addr_allowlist is not None or row_addr_blocklist is not None:
-            builder.row_addr_prefilter(row_addr_allowlist, row_addr_blocklist)
         setopt(builder.limit, limit)
         setopt(builder.offset, offset)
         setopt(builder.batch_size, batch_size)
