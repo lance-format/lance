@@ -917,9 +917,31 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
         let manifests = list_manifests_with_v2_probe(probe, move || {
             object_store.read_dir_all(&versions_dir, None)
         });
-        return latest_first(manifests, object_store.list_is_lexically_ordered)
-            .try_take_while(move |loc| future::ready(Ok(loc.version > since_version)))
-            .boxed();
+        let stream = latest_first(manifests, object_store.list_is_lexically_ordered);
+        // On a lexically-ordered store, V2 manifests arrive in strictly
+        // descending version order. Once `since_version + 1` has been yielded,
+        // stop without polling further so we do not trigger another listing page.
+        let stop_at_version = object_store
+            .list_is_lexically_ordered
+            .then(|| since_version.checked_add(1))
+            .flatten();
+        return futures::stream::try_unfold(
+            (stream, false),
+            move |(mut stream, done)| async move {
+                if done {
+                    return Ok(None);
+                }
+                match stream.try_next().await? {
+                    Some(loc) if loc.version > since_version => {
+                        let next_done = stop_at_version == Some(loc.version)
+                            && loc.naming_scheme == ManifestNamingScheme::V2;
+                        Ok(Some((loc, (stream, next_done))))
+                    }
+                    _ => Ok(None),
+                }
+            },
+        )
+        .boxed();
     }
 
     let base_path = base_path.clone();

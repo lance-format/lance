@@ -1932,3 +1932,92 @@ async fn test_commit_builder_rejects_staged_version_in_batch_and_create() {
     assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
     assert!(err.to_string().contains("staged"), "{err}");
 }
+
+#[rstest::rstest]
+#[case::hint_below_since_version(1)]
+#[case::hint_at_since_version(2)]
+#[tokio::test]
+async fn test_commit_after_cleanup_with_stale_hint(#[case] stale_hint: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut table = crate::test_util::test_commit_table_at_uri(uri, 2, 1).await;
+    for version in 1..3 {
+        table = CommitBuilder::new(Arc::new(table))
+            .execute(Transaction::new(
+                version,
+                Operation::ReserveFragments { num_fragments: 1 },
+                None,
+            ))
+            .await
+            .unwrap();
+    }
+    let stale = table;
+    let latest = CommitBuilder::new(Arc::new(stale.clone()))
+        .execute(Transaction::new(
+            3,
+            Operation::ReserveFragments { num_fragments: 1 },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // Prune the read version's manifest while v4 remains, and regress the
+    // version hint to simulate a lagging hint writer.
+    latest
+        .state
+        .object_store
+        .inner
+        .delete(&stale.manifest_location().path)
+        .await
+        .unwrap();
+    lance_table::io::commit::write_version_hint(
+        &latest.state.object_store,
+        &latest.state.base,
+        stale_hint,
+    )
+    .await;
+
+    let committed = CommitBuilder::new(Arc::new(stale))
+        .execute(Transaction::new(
+            3,
+            Operation::ReserveFragments { num_fragments: 1 },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(committed.version_id(), 5);
+}
+
+#[rstest::rstest]
+#[case::azure_quoted_vs_bare("az", "\"0x8DC123\"", "0x8DC123", true)]
+#[case::adls_quoted_vs_bare("abfss", "\"0x8DC123\"", "0x8DC123", true)]
+#[case::azure_bare_vs_quoted("az", "0x8DC123", "\"0x8DC123\"", true)]
+#[case::azure_replaced("az", "\"0x8DC123\"", "0x8DC456", false)]
+#[case::adls_replaced("abfss", "\"0x8DC123\"", "0x8DC456", false)]
+#[case::s3_quoted_vs_bare_rejected("s3", "\"0x8DC123\"", "0x8DC123", false)]
+#[tokio::test]
+async fn test_ensure_base_manifest_unchanged_azure_etag_quoting(
+    #[case] scheme: &str,
+    #[case] handle_etag: &str,
+    #[case] listed_etag: &str,
+    #[case] should_succeed: bool,
+) {
+    let mut table = test_commit_table(2, 1).await;
+    table.state.manifest_location.e_tag = Some(handle_etag.to_string());
+    let mut listed = table.state.manifest_location.clone();
+    listed.e_tag = Some(listed_etag.to_string());
+
+    let result = super::transaction::ensure_base_manifest_unchanged_for_scheme(
+        scheme,
+        &table,
+        Some(&listed),
+        Some(&listed),
+    )
+    .await;
+    if should_succeed {
+        result.unwrap();
+    } else {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::PrerequisiteFailed { .. }), "{error}");
+    }
+}
