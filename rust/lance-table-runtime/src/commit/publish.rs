@@ -485,7 +485,6 @@ async fn publish_manifest(
             use_stable_row_ids,
             config.disable_transaction_file(),
         )?;
-        apply_frag_reuse_with_stable_row_ids_flag(manifest, indices.as_deref().unwrap_or_default());
         // Here as well as in `build_manifest`: the clone and restore paths reach
         // this write with their index section but without a build, and a clone
         // starts from a masked writer word.
@@ -511,6 +510,9 @@ async fn publish_manifest(
     // After the flag reset, so it judges the flags being published. Here rather
     // than in `build_manifest`, which restore and clone bypass.
     let index_metadata = indices.as_deref().unwrap_or_default();
+    // The final index section determines this compatibility fence even when
+    // the caller supplies the other manifest feature flags.
+    apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata);
     if validate_stable_row_id_fri_shape(
         manifest,
         index_metadata,

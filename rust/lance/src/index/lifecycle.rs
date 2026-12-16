@@ -29,8 +29,11 @@ use lance_index::{
     frag_reuse::FRAG_REUSE_INDEX_NAME, is_system_index, mem_wal::MEM_WAL_INDEX_NAME,
     metrics::NoOpMetricsCollector, optimize::OptimizeOptions,
 };
-use lance_table::format::{IndexDetailsType, IndexMetadata, list_index_files_with_sizes};
+use lance_table::format::{
+    IndexDetailsType, IndexMetadata, is_detached_version, list_index_files_with_sizes,
+};
 use lance_table::io::commit::CommitConfig;
+use lance_table::system_index::frag_reuse::metadata::uses_tagged_fri;
 use prost::Message;
 use roaring::RoaringBitmap;
 use tracing::instrument;
@@ -52,10 +55,10 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    normalize_staged_coverage, normalize_staged_publication,
-    plain_fts_coverage_requires_verification, prune_stale_segment_coverage,
+    in_local_optimize_scope, normalize_staged_coverage_with_built, normalize_staged_publication,
+    plain_fts_coverage_requires_verification, prune_stale_segment_coverage, record_built_coverage,
     record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    restore_staged_v0_sources, with_local_optimize_coverage,
+    restore_staged_v0_sources, validate_srid_merge_sources, with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -106,6 +109,15 @@ pub(super) async fn build_index_metadata_from_segments(
                 "CreateIndex: segment {} was built at future dataset version {} (current version {})",
                 segment.uuid(),
                 segment.dataset_version(),
+                dataset.manifest.version
+            )));
+        }
+        if is_detached_version(segment.dataset_version())
+            && segment.dataset_version() != dataset.manifest.version
+        {
+            return Err(Error::invalid_input(format!(
+                "CreateIndex: cannot use index segment {} from a different detached snapshot. Rebuild it from version {}",
+                segment.uuid(),
                 dataset.manifest.version
             )));
         }
@@ -284,9 +296,32 @@ impl Dataset {
         source_segments: Vec<IndexMetadata>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<IndexMetadata> {
+        self.merge_existing_index_segments_inner(source_segments, &[], progress)
+            .await
+    }
+
+    pub(super) async fn merge_existing_index_segments_with_built(
+        &self,
+        source_segments: Vec<IndexMetadata>,
+        local_built_indices: &[IndexMetadata],
+    ) -> Result<IndexMetadata> {
+        self.merge_existing_index_segments_inner(
+            source_segments,
+            local_built_indices,
+            lance_index::progress::noop_progress(),
+        )
+        .await
+    }
+
+    async fn merge_existing_index_segments_inner(
+        &self,
+        source_segments: Vec<IndexMetadata>,
+        local_built_indices: &[IndexMetadata],
+        progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+    ) -> Result<IndexMetadata> {
         let copied = merged_minor_version(&source_segments);
         let (mut merged, built_from_rows) = self
-            .merge_segments_unstamped(source_segments, progress)
+            .merge_segments_unstamped(source_segments, local_built_indices, progress)
             .await?;
         // A copy holds its sources' layouts; a build from rows holds its own.
         let generation = if built_from_rows {
@@ -302,7 +337,8 @@ impl Dataset {
     /// rather than from its sources' contents.
     async fn merge_segments_unstamped(
         &self,
-        source_segments: Vec<IndexMetadata>,
+        mut source_segments: Vec<IndexMetadata>,
+        local_built_indices: &[IndexMetadata],
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<(IndexMetadata, bool)> {
         validate_segment_metadata("uncommitted", &source_segments)?;
@@ -315,6 +351,42 @@ impl Dataset {
                 segment.uuid, segment.dataset_version, self.manifest.version
             )));
         }
+        if let Some(segment) = source_segments.iter().find(|segment| {
+            is_detached_version(segment.dataset_version)
+                && segment.dataset_version != self.manifest.version
+        }) {
+            return Err(Error::invalid_input(format!(
+                "merge_existing_index_segments: cannot use index segment {} from a different detached snapshot. Rebuild it from version {}",
+                segment.uuid, self.manifest.version
+            )));
+        }
+        let all_btree = source_segments.iter().all(segment_has_btree_details);
+        let (has_srid_fri, unproven_btree_coverage) = if self.manifest.uses_stable_row_ids() {
+            let registered = self.table_view().to_table().load_index_metadata().await?;
+            let has_srid_fri = has_frag_reuse_with_stable_row_ids(&self.manifest, &registered);
+            let fri_entry = registered
+                .iter()
+                .find(|index| index.name == FRAG_REUSE_INDEX_NAME);
+            // The first v0 compaction can retire the output of a merge made
+            // before FRI exists. Validate its inputs before certifying it.
+            let prove_btree_coverage = all_btree && !uses_tagged_fri(&self.manifest, fri_entry);
+            let unproven = if has_srid_fri || prove_btree_coverage {
+                let unproven = validate_srid_merge_sources(
+                    self,
+                    &mut source_segments,
+                    &registered,
+                    local_built_indices,
+                    prove_btree_coverage,
+                )
+                .await?;
+                prove_btree_coverage.then_some(unproven)
+            } else {
+                None
+            };
+            (has_srid_fri, unproven)
+        } else {
+            (false, None)
+        };
         let source_ids: HashSet<_> = source_segments.iter().map(|segment| segment.uuid).collect();
         // On a tagged table the staged segments are validated against this
         // snapshot before anything reads their addresses or projects their
@@ -373,7 +445,6 @@ impl Dataset {
         let all_inverted = source_segments.iter().all(segment_has_inverted_details);
         let all_bitmap = source_segments.iter().all(segment_has_bitmap_details);
         let all_bloomfilter = source_segments.iter().all(segment_has_bloomfilter_details);
-        let all_btree = source_segments.iter().all(segment_has_btree_details);
         let all_fmindex = source_segments.iter().all(segment_has_fmindex_details);
         let all_zonemap = source_segments.iter().all(segment_has_zonemap_details);
         let all_label_list = source_segments.iter().all(segment_has_label_list_details);
@@ -429,7 +500,8 @@ impl Dataset {
         // they are planned here as one group and every open below uses that
         // plan (see `frag_reuse::plan_staged_segments`).
         if all_vector || frag_reuse::TaggedHistory::find(self).await?.is_some() {
-            normalize_staged_coverage(self, &mut source_segments).await?;
+            normalize_staged_coverage_with_built(self, &mut source_segments, local_built_indices)
+                .await?;
         }
         let staged = if all_vector {
             None
@@ -443,8 +515,14 @@ impl Dataset {
             .collect();
         let remapped_fragments = if !all_vector {
             let index_name = source_segments[0].name.clone();
-            remap_merged_segment_coverage(self, &index_name, &mut source_segments, staged.as_ref())
-                .await?
+            remap_merged_segment_coverage(
+                self,
+                &index_name,
+                &mut source_segments,
+                staged.as_ref(),
+                local_built_indices,
+            )
+            .await?
         } else {
             None
         };
@@ -499,6 +577,38 @@ impl Dataset {
                 .map(|segment| (segment, true));
         }
 
+        let v0_remapped = staged.is_none() && has_remapped_source_coverage;
+        // Keep physical admission for each source before it opens through v0.
+        // Its projected fragments can contain rows from other sources as well.
+        let staged = if has_srid_fri && v0_remapped {
+            let live = self.fragment_bitmap().as_ref();
+            Some(
+                source_segments
+                    .iter()
+                    .zip(staged_coverage)
+                    .map(|(segment, coverage)| {
+                        let physical = coverage.ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "Index segment {} lacks physical coverage",
+                                segment.uuid
+                            ))
+                        })?;
+                        let kept_live = segment
+                            .fragment_bitmap
+                            .as_ref()
+                            .map(|bitmap| bitmap & live)
+                            .unwrap_or_default();
+                        let physical = (&physical - live) | (&physical & kept_live);
+                        Ok((
+                            segment.uuid,
+                            frag_reuse::SegmentRemappingPlan::V0Merge(physical),
+                        ))
+                    })
+                    .collect::<Result<_>>()?,
+            )
+        } else {
+            staged
+        };
         let staged = staged.as_ref();
         let mut built_from_rows = false;
         let mut merged_segment = if all_json {
@@ -521,7 +631,6 @@ impl Dataset {
             // V0 remapping checks that every carried fragment's indexed values
             // are current. A tagged plan can be identity and says nothing about
             // newer overlays on those fragments.
-            let v0_remapped = staged.is_none() && has_remapped_source_coverage;
             let dataset_version = if v0_remapped {
                 merged_dataset_version
             } else {
@@ -570,7 +679,24 @@ impl Dataset {
         }
         if !source_ids.contains(&merged_segment.uuid) {
             super::fts_covering::record_population(&mut merged_segment, self);
-            record_written_coverage(self, &merged_segment).await?;
+            if let Some(unproven) = unproven_btree_coverage {
+                // A later v0 compaction may retire these sources. Certify a
+                // same-snapshot merge only if its output kept proven coverage.
+                if let Some(coverage) = &merged_segment.fragment_bitmap
+                    && coverage.is_disjoint(&unproven)
+                {
+                    if in_local_optimize_scope() {
+                        record_written_coverage(self, &merged_segment).await?;
+                    } else {
+                        record_built_coverage(self, &merged_segment).await?;
+                    }
+                }
+            } else if has_srid_fri && (all_zonemap || all_bloomfilter) {
+                // Merged zones can retain earlier boundaries.
+                record_built_coverage(self, &merged_segment).await?;
+            } else {
+                record_written_coverage(self, &merged_segment).await?;
+            }
         }
         Ok((merged_segment, built_from_rows))
     }
