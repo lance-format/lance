@@ -608,6 +608,48 @@ referenced branches, and <code>cascade</code> when it has referenced branches an
 <td>Manifests handled by the sweep, with <code>outcome</code> <code>read</code> or <code>skipped</code>. A manifest removed by a concurrent cleanup counts as skipped.</td>
 </tr>
 <tr>
+<td><code>lance_cleanup_blob_ref_summaries_total</code></td>
+<td>counter</td>
+<td><code>outcome</code></td>
+<td>LBRS lookups per file column, with <code>outcome</code> <code>hit</code> or <code>fallback</code> (descriptor scan).</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_inventory_total</code></td>
+<td>counter</td>
+<td><code>outcome</code></td>
+<td>Entries admitted to the snapshot (<code>admitted</code>) or excluded by timestamp (<code>excluded</code>), before path filtering. A snapshot load error counts once as <code>failed</code>. Replay does not repeat admission.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_spill_bytes_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Bytes spilled by completed merges, including descriptor queues and intermediate runs. Replaying an existing inventory adds no writes.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_spill_partitions_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Distinct hash partitions spilled per completed payload merge.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_fast_path_candidates_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Data and payload files selected for deletion from expired manifests after reference checks, excluding inventory scans.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_manifest_opens_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Manifest read attempts during cleanup inspection, including branch lineage reads, uncached cascade checkouts and retries of detached manifests. Cache hits are excluded.</td>
+</tr>
+<tr>
+<td><code>lance_cleanup_unresolved_local_reference_skips_total</code></td>
+<td>counter</td>
+<td>none</td>
+<td>Dataset passes skipping managed blob and payload deletion due to unresolved retained local references, including previews.</td>
+</tr>
+<tr>
 <td><code>lance_cleanup_indexes_total</code></td>
 <td>counter</td>
 <td>none</td>
