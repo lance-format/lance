@@ -24,7 +24,7 @@ use crate::{
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
             build_empty_vector_index, build_filtered_vector_index, build_vector_index,
-            vector_index_version_for,
+            vector_build_stores_row_addrs, vector_index_version_for,
         },
     },
 };
@@ -931,8 +931,12 @@ impl<'a> CreateIndexBuilder<'a> {
             // manifest carries: one this build cannot read still owns its name, and
             // handing that name out again commits two indices under it.
             let indices = load_all_indices(self.dataset).await?;
-            // Vector indices always store row ids, so refuse them before training.
-            if self.index_type.is_vector() {
+            // A vector build whose inputs are row ids is known to store them
+            // before it trains, so refuse it before the expensive part. The
+            // committed metadata is checked again once the build finishes.
+            if let Some(params) = self.params.as_any().downcast_ref::<VectorIndexParams>()
+                && !vector_build_stores_row_addrs(self.dataset, params)
+            {
                 ensure_index_kind_allowed_with_frag_reuse(
                     &self.dataset.manifest,
                     &indices,

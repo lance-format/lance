@@ -68,9 +68,13 @@ fn address_index_incompatibility(index: &IndexMetadata) -> Option<String> {
             "a {display_type} index, which stores stable row IDs"
         ));
     }
-    let applies_frag_reuse = IndexDetails(details.clone())
-        .get_plugin()
-        .is_ok_and(|plugin| plugin.supports_batch_row_id_remapping());
+    // Vector indices have no scalar plugin; the IVF loader applies the
+    // fragment reuse index to every vector subtype it opens.
+    let index_details = IndexDetails(details.clone());
+    let applies_frag_reuse = index_details.is_vector()
+        || index_details
+            .get_plugin()
+            .is_ok_and(|plugin| plugin.supports_batch_row_id_remapping());
     if !applies_frag_reuse {
         return Some(format!(
             "a {display_type} index, which does not apply the fragment reuse index"
@@ -196,9 +200,9 @@ pub fn ensure_index_kind_allowed_with_frag_reuse(
     Err(Error::invalid_input(format!(
         "Cannot create a {index_kind} index on column `{column}`: the dataset uses stable row \
          IDs and carries a fragment reuse index, which would be applied to the index as \
-         row-address moves, and {index_kind} indices store stable row IDs. On such a dataset \
-         only indices that store row addresses and apply the fragment reuse index can be \
-         created"
+         row-address moves, and this {index_kind} build would store stable row IDs. On such a \
+         dataset only indices that store row addresses and apply the fragment reuse index can \
+         be created"
     )))
 }
 
