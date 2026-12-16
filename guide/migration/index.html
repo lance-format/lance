@@ -168,6 +168,16 @@ increments the shared major version number.</p>
   and positions differ.</p>
 </li>
 <li>
+<p>If a code index uses <code>index_operators=True</code>, rebuild it after upgrading.
+  The analyzer now splits operators that start with an angle bracket, such as
+  <code>&gt;&gt;</code>, <code>&gt;=</code>, and <code>&lt;-</code>, and recognizes <code>?.</code>, <code>..</code>, <code>..=</code>, and <code>...</code>. Searches for
+  affected terms can miss older rows until the rebuild. For example, a
+  phrase query for <code>Vec&lt;i32&gt;</code> can miss older rows containing <code>Vec&lt;Vec&lt;i32&gt;&gt;</code>.
+  Update readers before rebuilding so they generate the same terms as the
+  index. Call <code>create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)</code>
+  with the original options. Incremental optimization keeps existing postings.</p>
+</li>
+<li>
 <p>Full-text dataset searches previously treated Python's <code>fuzziness=None</code> and
   Java's <code>Optional.empty()</code> as exact matching. These values now choose the
   edit distance for each analyzed term based on its length. To keep exact

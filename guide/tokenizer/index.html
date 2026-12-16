@@ -192,8 +192,8 @@ equivalent and infers the same profile:</p>
 </span></code></pre></div>
 <p>Indexes built with the code analyzer require FTS format v3.</p>
 <p>Identifiers are Unicode alphanumeric characters plus <code>_</code>. Everything else is a
-lexical boundary, and punctuation that is not an indexed operator (for example
-<code>.</code> <code>@</code> <code>#</code> <code>$</code>) is dropped.</p>
+lexical boundary. Punctuation such as <code>@</code>, <code>#</code>, <code>$</code>, and the single period in
+<code>object.field</code> is dropped.</p>
 <p>The code profile changes the defaults and adds four flags:</p>
 <table>
 <thead>
@@ -226,6 +226,15 @@ lexical boundary, and punctuation that is not an indexed operator (for example
 </tr>
 </tbody>
 </table>
+<p>With <code>index_operators=True</code>, a leading <code>&lt;</code> or <code>&gt;</code> forms its own token.
+In <code>Vec&lt;Vec&lt;i32&gt;&gt;</code>, the closing brackets occupy consecutive positions, so a
+phrase query for <code>Vec&lt;i32&gt;</code> finds the inner type. The same rule applies to
+shifts and comparisons. Both <code>a&lt;-1</code> and <code>a &lt; -1</code> produce the tokens <code>a</code>,
+<code>&lt;</code>, <code>-</code>, and <code>1</code>, even in languages that use <code>&lt;-</code> for assignment. The
+tokenizer also recognizes <code>?.</code>, <code>..</code>, <code>..=</code>, and <code>...</code> as distinct operators.</p>
+<p>To search for an operator sequence, use a phrase query with <code>with_position=True</code>
+on the index. A phrase query for <code>&gt;&gt;</code> matches two consecutive <code>&gt;</code> tokens,
+including <code>&gt; &gt;</code>. A match query for <code>&gt;&gt;</code> can also find a single <code>&gt;</code>.</p>
 <p><code>split_on_numerics</code> and <code>preserve_original</code> only take effect when
 <code>split_identifiers=True</code>. The code profile also disables stemming and stop-word
 removal, and keeps the default <code>max_token_length</code> of 40.</p>
