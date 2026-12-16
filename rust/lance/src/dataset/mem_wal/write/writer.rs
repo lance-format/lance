@@ -17,6 +17,7 @@ use arrow_schema::{DataType, Schema as ArrowSchema};
 use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
+use lance_core::utils::tokio::spawn;
 use lance_core::{Error, FenceReason, Result};
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStore;
@@ -1432,7 +1433,7 @@ impl ShardWriter {
             .with_base_dataset(base_dataset),
         );
         let warming = flusher.clone();
-        tokio::spawn(async move {
+        spawn(async move {
             if let Err(error) = warming.warm_generation_store().await {
                 debug!("could not warm the MemWAL generation store: {error}");
             }

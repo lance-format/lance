@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use lance_core::utils::tokio::{JoinHandle, spawn};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use log::{error, info, warn};
 use tokio::sync::{RwLock, Semaphore, watch};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
@@ -476,7 +476,7 @@ impl MessageHandler<TriggerMemTableFlush> for MemTableFlushHandler {
                     PredecessorCommit::new(self.previous_commit.replace(committed_rx));
                 let worker = self.worker.clone();
                 self.in_flight.retain(|flush| !flush.is_finished());
-                self.in_flight.push(tokio::spawn(async move {
+                self.in_flight.push(spawn(async move {
                     let result = worker
                         .flush_memtable(memtable, &index_specs, &predecessor)
                         .await;
