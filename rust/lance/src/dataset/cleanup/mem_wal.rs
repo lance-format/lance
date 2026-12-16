@@ -29,7 +29,6 @@
 //!   its generation-tagged blobs skipped for this run.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
@@ -51,21 +50,46 @@ use crate::dataset::mem_wal::util::{
 use crate::index::DatasetIndexExt;
 use crate::index::mem_wal::load_mem_wal_index_details;
 
-impl CleanupInspection {
+/// MemWAL generation-level protection state for `_blobs/` garbage collection.
+#[derive(Debug, Default)]
+pub(super) struct MemWalBlobProtection {
+    /// Per-`dir_id` protection state:
+    /// - `Some(floors)`: inspected before Phase 2; skip generations `>= floors[shard_id]`.
+    /// - `None`: discovered only during Phase 2 (`process_manifests`); skip all generations.
+    dirs: HashMap<String, Option<HashMap<Uuid, u64>>>,
+    /// Set on any unexpected error inspecting MemWAL metadata: skip `_blobs/`
+    /// and sidecar GC for the run rather than risking live MemWAL payloads.
+    pub(super) skip_gc: bool,
+}
+
+impl MemWalBlobProtection {
+    fn record_inspected_dir(&mut self, dir_id: String, shard_floors: HashMap<Uuid, u64>) {
+        self.dirs.insert(dir_id, Some(shard_floors));
+    }
+
+    /// Record a `dir_id` seen on a retained base manifest during Phase 2.
+    ///
+    /// Directories already inspected in Phase 1 keep their shard generation
+    /// floors; late-discovered directories (e.g. from a stale handle) default
+    /// to `None`, protecting all of their generation-tagged blobs for this run.
+    pub(super) fn record_retained_dir(&mut self, dir_id: String) {
+        self.dirs.entry(dir_id).or_insert(None);
+    }
+
     /// Returns `true` when `relative_path` is a MemWAL generation-tagged blob
-    /// owned by a live generation (`>= min_protected_generation`) or a MemWAL
-    /// directory discovered only during Phase 2 base-manifest scanning.
-    pub(super) fn is_mem_wal_blob_protected(&self, relative_path: &Path) -> bool {
+    /// owned by a live generation or a late-discovered MemWAL directory.
+    pub(super) fn is_protected(&self, relative_path: &Path) -> bool {
         let Some((dir_id, shard_id, generation)) = parse_mem_wal_managed_blob_path(relative_path)
         else {
             return false;
         };
-        if self.late_discovered_mem_wal_dir_ids.contains(&dir_id) {
-            return true;
+        match self.dirs.get(&dir_id) {
+            Some(None) => true,
+            Some(Some(floors)) => floors
+                .get(&shard_id)
+                .is_some_and(|&min_gen| generation >= min_gen),
+            None => false,
         }
-        self.mem_wal_protections
-            .get(&(dir_id, shard_id))
-            .is_some_and(|&min_gen| generation >= min_gen)
     }
 }
 
@@ -121,12 +145,44 @@ async fn read_shard_manifest_at_version(
 }
 
 impl<'a> CleanupTask<'a> {
-    /// Discover MemWAL `dir_id`s referenced by the initiating dataset snapshot
-    /// so MemWAL state can be inspected before base-table manifests.
-    pub(super) async fn initial_mem_wal_dir_ids(
-        &self,
-        inspection: &mut CleanupInspection,
-    ) -> HashSet<String> {
+    /// Inspect live MemWAL directories referenced by the initiating dataset
+    /// snapshot before Phase 2 `process_manifests`, populating
+    /// `inspection.mem_wal_blobs`.
+    ///
+    /// Fails closed: any unexpected error loading indexes, listing MemWAL
+    /// state, or reading a shard manifest sets `inspection.mem_wal_blobs.skip_gc`.
+    pub(super) async fn inspect_mem_wal_managed_blobs(&self, inspection: &mut CleanupInspection) {
+        let dir_ids = self.initial_mem_wal_dir_ids(inspection).await;
+        if dir_ids.is_empty() || inspection.mem_wal_blobs.skip_gc {
+            return;
+        }
+        if !self.should_inspect_mem_wal(inspection).await {
+            return;
+        }
+
+        for dir_id in dir_ids {
+            match self.inspect_mem_wal_dir(&dir_id).await {
+                Ok(floors) => {
+                    inspection
+                        .mem_wal_blobs
+                        .record_inspected_dir(dir_id, floors);
+                }
+                Err(error) => {
+                    warn!(
+                        target: "lance::dataset::cleanup",
+                        dir_id = %dir_id,
+                        error = %error,
+                        "Cannot inspect MemWAL managed blob state; \
+                         skipping managed blob garbage collection for this run"
+                    );
+                    inspection.mem_wal_blobs.skip_gc = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn initial_mem_wal_dir_ids(&self, inspection: &mut CleanupInspection) -> HashSet<String> {
         let mut dir_ids = HashSet::new();
         let indices = match self.dataset.load_indices().await {
             Ok(indices) => indices,
@@ -137,7 +193,7 @@ impl<'a> CleanupTask<'a> {
                     "Cannot load dataset indexes to check MemWAL references; \
                      skipping managed blob garbage collection for this run"
                 );
-                inspection.skip_managed_blob_gc = true;
+                inspection.mem_wal_blobs.skip_gc = true;
                 return dir_ids;
             }
         };
@@ -155,48 +211,13 @@ impl<'a> CleanupTask<'a> {
                             "Cannot decode MemWAL index details; \
                              skipping managed blob garbage collection for this run"
                         );
-                        inspection.skip_managed_blob_gc = true;
+                        inspection.mem_wal_blobs.skip_gc = true;
                         return HashSet::new();
                     }
                 }
             }
         }
         dir_ids
-    }
-
-    /// Inspect live MemWAL directories in `dir_ids` before Phase 2
-    /// `process_manifests`, recording each shard's generation protection floor
-    /// in `inspection.mem_wal_protections`.
-    ///
-    /// Fails closed: any unexpected error listing MemWAL state or reading a
-    /// shard manifest sets `inspection.skip_managed_blob_gc`.
-    pub(super) async fn inspect_mem_wal_managed_blobs(
-        &self,
-        dir_ids: &HashSet<String>,
-        mut inspection: CleanupInspection,
-    ) -> CleanupInspection {
-        if dir_ids.is_empty() || inspection.skip_managed_blob_gc {
-            return inspection;
-        }
-        if !self.should_inspect_mem_wal(&mut inspection).await {
-            return inspection;
-        }
-
-        let inspection = Mutex::new(inspection);
-        for dir_id in dir_ids {
-            if let Err(error) = self.inspect_mem_wal_dir(dir_id, &inspection).await {
-                warn!(
-                    target: "lance::dataset::cleanup",
-                    dir_id = %dir_id,
-                    error = %error,
-                    "Cannot inspect MemWAL managed blob state; \
-                     skipping managed blob garbage collection for this run"
-                );
-                inspection.lock().unwrap().skip_managed_blob_gc = true;
-                break;
-            }
-        }
-        inspection.into_inner().unwrap()
     }
 
     /// Skip MemWAL I/O on tables that have no blob columns and no existing
@@ -228,17 +249,13 @@ impl<'a> CleanupTask<'a> {
                     "Cannot check _blobs directory for MemWAL cleanup; \
                      skipping managed blob garbage collection for this run"
                 );
-                inspection.skip_managed_blob_gc = true;
+                inspection.mem_wal_blobs.skip_gc = true;
                 false
             }
         }
     }
 
-    async fn inspect_mem_wal_dir(
-        &self,
-        dir_id: &str,
-        inspection: &Mutex<CleanupInspection>,
-    ) -> Result<()> {
+    async fn inspect_mem_wal_dir(&self, dir_id: &str) -> Result<HashMap<Uuid, u64>> {
         let store = &self.dataset.table_state.object_store;
         let prefix = mem_wal_path(&self.dataset.table_state.base, dir_id);
 
@@ -250,7 +267,7 @@ impl<'a> CleanupTask<'a> {
         while let Some(item) = listing.next().await {
             let meta = match item {
                 Ok(meta) => meta,
-                Err(error) if error.is_not_found() => return Ok(()),
+                Err(error) if error.is_not_found() => return Ok(HashMap::new()),
                 Err(error) => {
                     return Err(Error::io(format!(
                         "failed to list MemWAL directory at {prefix}: {error}"
@@ -305,14 +322,17 @@ impl<'a> CleanupTask<'a> {
         shard_entries.sort_by_key(|(shard_id, _)| *shard_id);
 
         let concurrency = store.io_parallelism().max(1);
-        stream::iter(shard_entries)
-            .map(|(shard_id, shard_listing)| {
-                self.inspect_mem_wal_shard(dir_id, shard_id, shard_listing, inspection)
+        let floors: HashMap<Uuid, u64> = stream::iter(shard_entries)
+            .map(|(shard_id, shard_listing)| async move {
+                let floor = self
+                    .inspect_mem_wal_shard(dir_id, shard_id, shard_listing)
+                    .await?;
+                Ok::<_, Error>((shard_id, floor))
             })
             .buffer_unordered(concurrency)
-            .try_collect::<Vec<_>>()
+            .try_collect()
             .await?;
-        Ok(())
+        Ok(floors)
     }
 
     async fn inspect_mem_wal_shard(
@@ -320,20 +340,14 @@ impl<'a> CleanupTask<'a> {
         dir_id: &str,
         shard_id: Uuid,
         listing: ShardListing,
-        inspection: &Mutex<CleanupInspection>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let store = &self.dataset.table_state.object_store;
         let base = &self.dataset.table_state.base;
 
         let Some(max_version) = listing.max_manifest_version else {
             // A shard directory exists with no manifest yet; conservatively
             // protect all 1-based generations until a manifest lands.
-            inspection
-                .lock()
-                .unwrap()
-                .mem_wal_protections
-                .insert((dir_id.to_string(), shard_id), 1);
-            return Ok(());
+            return Ok(1);
         };
 
         let manifest =
@@ -347,14 +361,7 @@ impl<'a> CleanupTask<'a> {
                         ShardManifestStore::new(store.clone(), base, dir_id, shard_id, 2);
                     match manifest_store.refresh_latest().await? {
                         Some(manifest) => manifest,
-                        None => {
-                            inspection
-                                .lock()
-                                .unwrap()
-                                .mem_wal_protections
-                                .insert((dir_id.to_string(), shard_id), 1);
-                            return Ok(());
-                        }
+                        None => return Ok(1),
                     }
                 }
             };
@@ -369,17 +376,10 @@ impl<'a> CleanupTask<'a> {
         // Always protect `current_generation` and above (even if `Sealed`,
         // because `drop_mem_wal` rollback can reactivate a sealed shard and
         // resume writing at `current_generation`).
-        let min_protected_generation = match min_sstable_gen {
+        Ok(match min_sstable_gen {
             Some(sstable_gen) => sstable_gen.min(manifest.current_generation),
             None => manifest.current_generation,
-        };
-
-        inspection
-            .lock()
-            .unwrap()
-            .mem_wal_protections
-            .insert((dir_id.to_string(), shard_id), min_protected_generation);
-        Ok(())
+        })
     }
 }
 

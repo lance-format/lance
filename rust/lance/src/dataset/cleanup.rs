@@ -63,6 +63,7 @@ use deletion::{create_delete_limiter, validate_delete_concurrency, validate_dele
 use expiry::VersionExpiry;
 pub use external_merge::PayloadMergeConfig;
 use managed_blobs::ManagedScanKey;
+use mem_wal::MemWalBlobProtection;
 use policy::build_cleanup_operation;
 use retention::validate_retention_policy;
 pub use retention::{CleanupRule, RetentionPolicy, parse_cleanup_policy};
@@ -489,20 +490,8 @@ struct CleanupInspection {
     /// `_fri/` garbage collection is skipped for the run rather than risking
     /// row maps the branch references invisibly.
     skip_frag_reuse_gc: bool,
-    /// MemWAL `dir_id`s referenced by retained manifests.
-    retained_mem_wal_dir_ids: HashSet<String>,
-    /// Set when MemWAL metadata cannot be inspected: managed blob and sidecar
-    /// garbage collection is skipped for the run rather than risking live
-    /// MemWAL blob references.
-    skip_managed_blob_gc: bool,
-    /// MemWAL `dir_id`s discovered only while scanning base manifests (not on
-    /// the initiating snapshot before Phase 1). Every generation-scoped blob
-    /// under these directories is kept for this run.
-    late_discovered_mem_wal_dir_ids: HashSet<String>,
-    /// Per-shard minimum protected generation discovered from live MemWAL
-    /// directories before Phase 2 base-manifest scanning, keyed by
-    /// `(dir_id, shard_id)`. Generations `>= floor` are skipped during GC.
-    mem_wal_protections: HashMap<(String, uuid::Uuid), u64>,
+    /// Live MemWAL generation protection for `_blobs/` GC.
+    mem_wal_blobs: MemWalBlobProtection,
     /// The earliest timestamp of all retained manifests.
     earliest_retained_manifest_time: Option<DateTime<Utc>>,
     /// The latest timestamp of all manifests that will be removed.
@@ -1154,24 +1143,14 @@ impl<'a> CleanupTask<'a> {
         let expiry = expiry
             .with_tagged(tagged_versions)
             .with_branch_held(branch_held);
-        // Inspect live MemWAL generation floors before scanning base table
-        // manifests so any generation that finished before Phase 1 has its
-        // compacted blobs observed in Phase 2 (`process_manifests`). Any
-        // MemWAL directory discovered only during Phase 2 is protected in full
-        // for this run rather than inspected after base manifests were listed.
-        let initial_mem_wal_dir_ids = self.initial_mem_wal_dir_ids(&mut inspection).await;
-        let inspection = self
-            .inspect_mem_wal_managed_blobs(&initial_mem_wal_dir_ids, inspection)
-            .await;
-        let mut inspection = {
+        // Inspect live MemWAL generation floors before scanning base-table
+        // manifests so any generation already closed in Phase 1 has its
+        // compacted blobs observed in Phase 2 (`process_manifests`).
+        self.inspect_mem_wal_managed_blobs(&mut inspection).await;
+        let inspection = {
             let _phase = telemetry::PhaseTimer::start("manifest_sweep");
             self.process_manifests(&expiry, inspection).await?
         };
-        inspection.late_discovered_mem_wal_dir_ids = inspection
-            .retained_mem_wal_dir_ids
-            .difference(&initial_mem_wal_dir_ids)
-            .cloned()
-            .collect();
 
         if self.policy.error_if_tagged_old_versions && !inspection.tagged_old_versions.is_empty() {
             return Err(tagged_old_versions_cleanup_error(

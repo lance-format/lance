@@ -486,7 +486,7 @@ impl<'a> CleanupTask<'a> {
                 if index.name == lance_index::mem_wal::MEM_WAL_INDEX_NAME {
                     match crate::index::mem_wal::load_mem_wal_index_details(index.clone()) {
                         Ok(details) => {
-                            inspection.retained_mem_wal_dir_ids.insert(details.dir_id);
+                            inspection.mem_wal_blobs.record_retained_dir(details.dir_id);
                         }
                         Err(error) => {
                             warn!(
@@ -497,7 +497,7 @@ impl<'a> CleanupTask<'a> {
                                 "Cannot decode retained MemWAL index details; \
                                  skipping managed blob garbage collection for this run"
                             );
-                            inspection.skip_managed_blob_gc = true;
+                            inspection.mem_wal_blobs.skip_gc = true;
                         }
                     }
                 }
