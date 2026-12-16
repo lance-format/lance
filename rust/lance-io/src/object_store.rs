@@ -1927,6 +1927,10 @@ impl ObjectStore {
         self.io_parallelism.default
     }
 
+    pub(crate) fn has_explicit_io_parallelism(&self) -> bool {
+        self.io_parallelism.override_value().is_some()
+    }
+
     pub(crate) fn scheduler_error_mode(&self) -> SchedulerErrorMode {
         self.scheduler_error_mode
     }
