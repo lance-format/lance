@@ -18,6 +18,7 @@ use super::*;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::mem_wal::util::sstable_uri;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched};
 use crate::dataset::{NewColumnTransform, WriteParams};
 use crate::index::DatasetIndexExt;
 
@@ -646,24 +647,411 @@ async fn test_rewriting_adopted_fragments_removes_their_bases() {
 }
 
 #[tokio::test]
-async fn test_a_pass_with_few_keys_for_the_base_probes_the_index() {
-    // 2 keys against 200 base rows probe through `IN` lists; the passes above,
-    // whose keys are a large share of the base, read the key column instead.
-    let ids: Vec<i32> = (0..200).collect();
-    let fixture = Fixture::new(&ids).await;
+async fn test_a_backlog_compacts_in_bounded_batches() {
+    let fixture = Fixture::new(&[1, 2]).await;
     let gen1 = fixture
-        .sstable(1, &[(7, Some("gen1_7")), (1000, Some("gen1_1000"))])
+        .sstable(1, &[(1, Some("gen1_1")), (3, Some("gen1_3"))])
         .await;
+    let gen2 = fixture
+        .sstable(2, &[(2, Some("gen2_2")), (4, Some("gen2_4"))])
+        .await;
+    let gen3 = fixture.sstable(3, &[(3, None), (5, Some("gen3_5"))]).await;
+    let outcomes = CompactSsTablesByReference::new(
+        fixture.base().await,
+        &fixture.dir_id,
+        fixture.shard_id,
+        vec![gen1, gen2, gen3],
+    )
+    // Each generation holds 2 keys, so a batch takes one.
+    .max_batch_keys(3)
+    .execute_all()
+    .await
+    .unwrap();
+    let batches: Vec<_> = outcomes
+        .iter()
+        .map(|outcome| match outcome {
+            CompactByReferenceOutcome::Committed(stats) => (
+                stats.compacted_generation,
+                stats.batch_sstables,
+                stats.batch_keys,
+                stats.remaining_sstables,
+            ),
+            other => panic!("expected a commit, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(batches, vec![(1, 1, 2, 2), (2, 1, 2, 1), (3, 1, 2, 0)]);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "gen1_1"), (2, "gen2_2"), (4, "gen2_4"), (5, "gen3_5")])
+    );
+}
 
-    let outcome = fixture.compact(vec![gen1]).await.unwrap();
+#[tokio::test]
+async fn test_measured_key_bytes_bound_a_batch_of_unmeasured_sstables() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture
+        .sstable(1, &[(1, Some("gen1_1")), (2, Some("gen1_2"))])
+        .await;
+    let gen2 = fixture
+        .sstable(2, &[(3, Some("gen2_3")), (4, Some("gen2_4"))])
+        .await;
+    // A non-null Int32 key encodes to 5 bytes, so 2 rows take 10.
+    let outcome = CompactSsTablesByReference::new(
+        fixture.base().await,
+        &fixture.dir_id,
+        fixture.shard_id,
+        vec![gen1, gen2],
+    )
+    .max_batch_key_bytes(15)
+    .execute()
+    .await
+    .unwrap();
     let CompactByReferenceOutcome::Committed(stats) = outcome else {
         panic!("expected a commit, got {outcome:?}");
     };
-    assert_eq!(stats.deleted_base_rows, 1);
-    assert_eq!(stats.adopted_rows, 2);
-    let rows = fixture.rows().await;
-    assert_eq!(rows.len(), 201);
-    assert!(rows.contains(&(7, Some("gen1_7".to_string()))));
-    assert!(!rows.contains(&(7, Some("base_7".to_string()))));
-    assert!(rows.contains(&(1000, Some("gen1_1000".to_string()))));
+    assert_eq!(
+        (
+            stats.compacted_generation,
+            stats.batch_sstables,
+            stats.remaining_sstables
+        ),
+        (1, 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn test_distributed_plan_tasks_and_commit() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    for ids in [[3, 4], [5, 6], [7, 8]] {
+        base.append(
+            RecordBatchIterator::new(vec![Ok(base_batch(&ids, "base"))], base_schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let gen1 = fixture
+        .sstable(1, &[(2, Some("gen1_2")), (5, None), (8, Some("gen1_8"))])
+        .await;
+    let plan = CompactSsTablesByReference::new(
+        fixture.base().await,
+        &fixture.dir_id,
+        fixture.shard_id,
+        vec![gen1],
+    )
+    .split_rows(4)
+    .plan()
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.tasks().len(), 2);
+    assert_eq!(plan.batch_keys(), 3);
+    // Plans, tasks and results cross processes as JSON.
+    let plan: ByReferenceCompactionPlan =
+        serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+    let worker = Dataset::open(&fixture.base_uri).await.unwrap();
+    let mut results = Vec::new();
+    for task in plan.tasks() {
+        let task: ByReferenceCompactionTask =
+            serde_json::from_str(&serde_json::to_string(task).unwrap()).unwrap();
+        let result = task.execute(&worker).await.unwrap();
+        results.push(serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap());
+    }
+    let missing =
+        commit_compaction_by_reference(fixture.base().await, plan.clone(), results[..1].to_vec())
+            .await
+            .unwrap_err();
+    assert!(matches!(missing, Error::InvalidInput { .. }), "{missing}");
+
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, results)
+        .await
+        .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!((stats.join_tasks, stats.deleted_base_rows), (2, 3));
+    assert_eq!(stats.scanned_base_rows, 8);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[
+            (1, "base_1"),
+            (2, "gen1_2"),
+            (3, "base_3"),
+            (4, "base_4"),
+            (6, "base_6"),
+            (7, "base_7"),
+            (8, "gen1_8"),
+        ])
+    );
+    // The commit carries the batch's keys as an exact set.
+    let transaction = fixture
+        .base()
+        .await
+        .read_transaction_by_version(stats.version)
+        .await
+        .unwrap()
+        .unwrap();
+    let Operation::Update {
+        inserted_rows_filter: Some(filter),
+        ..
+    } = transaction.operation
+    else {
+        panic!("expected an update with a key filter");
+    };
+    assert!(matches!(&filter.filter, FilterType::ExactSet(hashes) if hashes.len() == 3));
+}
+
+fn plan_for(
+    fixture: &Fixture,
+    base: Arc<Dataset>,
+    sstables: Vec<SsTable>,
+) -> CompactSsTablesByReference {
+    CompactSsTablesByReference::new(base, &fixture.dir_id, fixture.shard_id, sstables)
+}
+
+#[tokio::test]
+async fn test_passes_of_two_shards_commit_without_conflict() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let gen1 = fixture
+        .sstable(1, &[(1, Some("a_1")), (3, Some("a_3"))])
+        .await;
+    let other = Uuid::new_v4();
+    let folder = "abcd0123_gen_1".to_string();
+    write(
+        &sstable_uri(&fixture.base_uri, &fixture.dir_id, &other, &folder),
+        sstable_batch(&[(2, Some("b_2")), (4, Some("b_4"))]),
+        None,
+    )
+    .await;
+    let first = plan_for(&fixture, fixture.base().await, vec![gen1])
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    let second = CompactSsTablesByReference::new(
+        fixture.base().await,
+        &fixture.dir_id,
+        other,
+        vec![SsTable::unmeasured(1, folder)],
+    )
+    .plan()
+    .await
+    .unwrap()
+    .unwrap();
+    for plan in [first, second] {
+        let results = run_tasks(&fixture, &plan).await;
+        let outcome = commit_compaction_by_reference(fixture.base().await, plan, results)
+            .await
+            .unwrap();
+        let CompactByReferenceOutcome::Committed(stats) = outcome else {
+            panic!("expected a commit, got {outcome:?}");
+        };
+        // Disjoint exact key sets: the second rebases over the first.
+        assert_eq!(stats.attempts, 1);
+    }
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "a_1"), (2, "b_2"), (3, "a_3"), (4, "b_4")])
+    );
+}
+
+async fn run_tasks(
+    fixture: &Fixture,
+    plan: &ByReferenceCompactionPlan,
+) -> Vec<ByReferenceTaskResult> {
+    let worker = fixture.base().await;
+    let mut results = Vec::new();
+    for task in plan.tasks() {
+        results.push(task.execute(&worker).await.unwrap());
+    }
+    results
+}
+
+/// Plan generation 1 holding `rows`, run its tasks, and return the plan and
+/// results to commit after a concurrent change.
+async fn planned(
+    fixture: &Fixture,
+    rows: &[(i32, Option<&str>)],
+) -> (ByReferenceCompactionPlan, Vec<ByReferenceTaskResult>) {
+    let gen1 = fixture.sstable(1, rows).await;
+    let plan = plan_for(fixture, fixture.base().await, vec![gen1])
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    let results = run_tasks(fixture, &plan).await;
+    (plan, results)
+}
+
+#[tokio::test]
+async fn test_a_concurrent_keyed_insert_of_a_batch_key_is_a_retryable_conflict() {
+    let fixture = Fixture::new(&[1]).await;
+    let (plan, results) = planned(&fixture, &[(2, Some("gen1_2"))]).await;
+    // A keyed upsert inserts key 2 after the plan.
+    let (merged, _) = MergeInsertBuilder::try_new(fixture.base().await, vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            vec![Ok(base_batch(&[2], "upsert"))],
+            base_schema(),
+        ))
+        .await
+        .unwrap();
+    assert!(merged.manifest().version > plan.read_version());
+
+    let error = commit_compaction_by_reference(fixture.base().await, plan, results)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "base_1"), (2, "upsert_2")])
+    );
+
+    // Planned again, the pass replaces the upserted row.
+    let gen1 = SsTable::unmeasured(1, "abcd0123_gen_1".to_string());
+    fixture.compact(vec![gen1]).await.unwrap();
+    assert_eq!(fixture.rows().await, named(&[(1, "base_1"), (2, "gen1_2")]));
+}
+
+#[tokio::test]
+async fn test_fragments_added_after_the_plan_are_joined_before_retrying() {
+    let fixture = Fixture::new(&[1]).await;
+    let (plan, results) = planned(&fixture, &[(1, Some("gen1_1")), (2, Some("gen1_2"))]).await;
+    // An unkeyed append adds a row holding key 2 after the plan.
+    let mut base = (*fixture.base().await).clone();
+    base.append(
+        RecordBatchIterator::new(vec![Ok(base_batch(&[2, 3], "late"))], base_schema()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, results)
+        .await
+        .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.attempts, 2);
+    // The plan's task scanned the one base row; the retry joined only the
+    // appended fragment.
+    assert_eq!(stats.scanned_base_rows, 3);
+    assert_eq!(stats.deleted_base_rows, 2);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "gen1_1"), (2, "gen1_2"), (3, "late_3")])
+    );
+}
+
+#[tokio::test]
+async fn test_fragments_rewritten_after_the_plan_are_joined_again() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.append(
+        RecordBatchIterator::new(vec![Ok(base_batch(&[3, 4], "base"))], base_schema()),
+        None,
+    )
+    .await
+    .unwrap();
+    let (plan, results) = planned(&fixture, &[(2, Some("gen1_2")), (3, None)]).await;
+    // Compaction of small fragments moves the rows the plan found.
+    let mut base = (*fixture.base().await).clone();
+    let metrics = compact_files(&mut base, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(metrics.fragments_removed, 2);
+
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, results)
+        .await
+        .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.attempts, 2);
+    assert_eq!(stats.deleted_base_rows, 2);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "base_1"), (2, "gen1_2"), (4, "base_4")])
+    );
+}
+
+#[tokio::test]
+async fn test_an_abandoned_plan_s_base_goes_when_another_batch_covers_it() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
+    let abandoned = plan_for(&fixture, fixture.base().await, vec![gen1.clone()])
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    let abandoned_results = run_tasks(&fixture, &abandoned).await;
+    assert!(generation_base(&fixture, &fixture.base().await, &gen1).is_some());
+
+    // Generation 2 supersedes every row of generation 1, so a batch of both
+    // adopts nothing from generation 1 and never references its base.
+    let gen2 = fixture.sstable(2, &[(2, Some("gen2_2"))]).await;
+    fixture.compact(vec![gen1.clone(), gen2]).await.unwrap();
+    let base = fixture.base().await;
+    assert_eq!(generation_base(&fixture, &base, &gen1), None);
+    assert_eq!(fixture.rows().await, named(&[(1, "base_1"), (2, "gen2_2")]));
+
+    let outcome = commit_compaction_by_reference(base, abandoned, abandoned_results)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            CompactByReferenceOutcome::Skipped {
+                compacted_generation: 2
+            }
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_plan_s_base_goes_when_merge_insert_compaction_covers_it() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
+    let plan = plan_for(&fixture, fixture.base().await, vec![gen1.clone()])
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    let results = run_tasks(&fixture, &plan).await;
+    assert!(generation_base(&fixture, &fixture.base().await, &gen1).is_some());
+
+    // The shard switches to merge-insert compaction, which advances the
+    // watermark without referencing the generation's base.
+    let base = fixture.base().await;
+    let transaction = Transaction::new(
+        base.manifest().version,
+        Operation::UpdateMemWalState {
+            dir_id: fixture.dir_id.clone(),
+            compacted_sstables: vec![CompactedSsTable::new(fixture.shard_id, 1)],
+        },
+        None,
+    );
+    let base = CommitBuilder::new(base).execute(transaction).await.unwrap();
+    assert_eq!(generation_base(&fixture, &base, &gen1), None);
+
+    let outcome = commit_compaction_by_reference(Arc::new(base), plan, results)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            CompactByReferenceOutcome::Skipped {
+                compacted_generation: 1
+            }
+        ),
+        "{outcome:?}"
+    );
 }

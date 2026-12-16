@@ -5,18 +5,25 @@
 //!
 //! A flagged base is removed by the commit whose manifest no longer references
 //! it through any data file, deletion file, or index segment, while the
-//! manifest the commit was built on did. The first removal activates the
+//! manifest the commit was built on did. A flagged base that was never
+//! referenced, registered for a MemWAL generation, is removed by any commit
+//! whose MemWAL watermark covers that generation, so a plan that never
+//! commits does not leave its bases behind. The first removal activates the
 //! non-reusable base-ID high-water mark, so a removed base's ID is never bound
 //! to another location: a transaction rebased past the removal can then only
 //! find its base missing, never rebound, and is rejected as a retryable
 //! conflict.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use lance_core::{Error, Result};
+use uuid::Uuid;
 
 use crate::feature_flags::FLAG_NON_REUSABLE_BASE_IDS;
-use crate::format::{IndexMetadata, Manifest};
+use crate::format::{BasePath, IndexMetadata, Manifest};
+use crate::system_index::mem_wal::{
+    MEM_WAL_INDEX_NAME, is_mem_wal_base, load_mem_wal_index_details, parse_mem_wal_base_name,
+};
 
 /// Base IDs `manifest` and `indices` reference.
 fn referenced_base_ids(manifest: &Manifest, indices: &[IndexMetadata]) -> HashSet<u32> {
@@ -36,6 +43,56 @@ fn referenced_base_ids(manifest: &Manifest, indices: &[IndexMetadata]) -> HashSe
     }
     ids.extend(indices.iter().filter_map(|index| index.base_id));
     ids
+}
+
+/// What the MemWAL index of a manifest says about pending generation bases.
+enum Watermarks {
+    /// The table has no MemWAL.
+    NoMemWal,
+    /// The MemWAL index could not be decoded: every pending base stays.
+    Unknown,
+    /// The MemWAL's `dir_id` and its shards' compaction watermarks.
+    Known(String, HashMap<Uuid, u64>),
+}
+
+fn watermarks(indices: &[IndexMetadata]) -> Watermarks {
+    let Some(index) = indices
+        .iter()
+        .find(|index| index.name == MEM_WAL_INDEX_NAME)
+    else {
+        return Watermarks::NoMemWal;
+    };
+    let Ok(details) = load_mem_wal_index_details(index.clone()) else {
+        return Watermarks::Unknown;
+    };
+    let watermarks = details
+        .compacted_sstables
+        .iter()
+        .map(|sstable| (sstable.shard_id, sstable.generation))
+        .collect();
+    Watermarks::Known(details.dir_id, watermarks)
+}
+
+/// Whether `base` was registered for a MemWAL generation that can no longer
+/// be adopted: the shard's watermark covers it, or its MemWAL was replaced or
+/// removed.
+fn generation_is_covered(base: &BasePath, watermarks: &Watermarks) -> bool {
+    if !base.remove_when_unreferenced || !is_mem_wal_base(base) {
+        return false;
+    }
+    let Some((dir_id, shard_id, generation)) =
+        base.name.as_deref().and_then(parse_mem_wal_base_name)
+    else {
+        return false;
+    };
+    match watermarks {
+        Watermarks::NoMemWal => true,
+        Watermarks::Unknown => false,
+        Watermarks::Known(current, _) if *current != dir_id => true,
+        Watermarks::Known(_, watermarks) => watermarks
+            .get(&shard_id)
+            .is_some_and(|watermark| *watermark >= generation),
+    }
 }
 
 /// Apply base removal to `manifest`, built from `current` and `current_indices`.
@@ -92,10 +149,17 @@ pub(super) fn finish_base_paths(
         let before = before.get_or_insert_with(|| referenced_base_ids(current, current_indices));
         let bound = manifest.base_paths.keys().copied().max();
         let mut removed = false;
+        let mut covered = None;
         for id in unreferenced {
             // A base no reference has reached yet, such as one registered
-            // ahead of the commit that adopts into it, stays.
-            if before.contains(&id) {
+            // ahead of the commit that adopts into it, stays until the
+            // shard's watermark covers its generation: nothing can adopt into
+            // it after that.
+            let remove = before.contains(&id) || {
+                let covered = covered.get_or_insert_with(|| watermarks(indices));
+                generation_is_covered(&manifest.base_paths[&id], covered)
+            };
+            if remove {
                 manifest.base_paths.remove(&id);
                 removed = true;
             }
@@ -134,6 +198,9 @@ mod tests {
         apply_feature_flags, ensure_can_write_manifest, validate_non_reusable_base_id_flags,
     };
     use crate::format::{BasePath, DataFile, Fragment};
+    use crate::system_index::mem_wal::{
+        CompactedSsTable, MemWalIndexDetails, mem_wal_base_name, new_mem_wal_index_meta,
+    };
     use crate::transaction::test_support::{default_build_config, sample_manifest};
     use crate::transaction::{Operation, Transaction};
 
@@ -233,6 +300,59 @@ mod tests {
         assert_eq!(next.base_paths.len(), 3);
         assert!(next.max_allocated_base_id.is_none());
         assert_eq!(next.writer_feature_flags & FLAG_NON_REUSABLE_BASE_IDS, 0);
+    }
+
+    #[test]
+    fn test_a_pending_generation_base_goes_once_the_watermark_covers_it() {
+        let shard = Uuid::new_v4();
+        let mut manifest = adopted_manifest();
+        let pending = BasePath::new(
+            4,
+            format!("memory://t/_d_mem_wal/{shard}/ab_gen_3/data"),
+            Some(mem_wal_base_name("d", &shard, "ab_gen_3")),
+            false,
+        )
+        .removed_when_unreferenced();
+        manifest.base_paths.insert(pending.id, pending);
+        let mem_wal = |dir_id: &str, watermark: u64| {
+            new_mem_wal_index_meta(
+                manifest.version,
+                MemWalIndexDetails {
+                    dir_id: dir_id.to_string(),
+                    compacted_sstables: vec![CompactedSsTable::new(shard, watermark)],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let delete_fragment_0 = |indices: Vec<IndexMetadata>| {
+            Transaction::new(
+                manifest.version,
+                Operation::Delete {
+                    updated_fragments: vec![],
+                    deleted_fragment_ids: vec![0],
+                    predicate: "true".into(),
+                },
+                None,
+            )
+            .build_manifest(Some(&manifest), indices, "tx.txn", &default_build_config())
+            .unwrap()
+            .0
+        };
+
+        // Generation 3 can still be adopted: the plan's base stays.
+        let next = delete_fragment_0(vec![mem_wal("d", 2)]);
+        assert!(next.base_paths.contains_key(&4));
+        assert!(next.base_paths.contains_key(&3));
+        // Compacted another way, by a merge-insert compaction or another
+        // compactor, or its MemWAL replaced or removed: it goes. Base 3, not a
+        // MemWAL generation's, stays.
+        for indices in [vec![mem_wal("d", 3)], vec![mem_wal("e", 0)], vec![]] {
+            let next = delete_fragment_0(indices);
+            assert!(!next.base_paths.contains_key(&4));
+            assert!(next.base_paths.contains_key(&3));
+            assert_eq!(next.max_allocated_base_id, Some(4));
+        }
     }
 
     #[test]

@@ -528,6 +528,7 @@ public class MemWalTest {
       assertEquals(1, result.adoptedFragments());
       assertEquals(2, result.adoptedRows());
       assertEquals(1, result.deletedBaseRows());
+      assertEquals(0, result.remainingSstables());
       assertEquals(4, dataset.countRows());
 
       CompactByReferenceResult again =

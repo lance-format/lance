@@ -3,6 +3,7 @@
 import asyncio
 import math
 import os
+import pickle
 import time
 import uuid
 import weakref
@@ -22,6 +23,7 @@ from lance.mem_wal import (
     ShardSnapshot,
     evaluate_sharding_spec,
 )
+from lance.optimize import SsTableCompactionByReference
 from lance.query import DocumentGranularity, MatchQuery
 from lance.schema import LanceSchema
 
@@ -1491,6 +1493,9 @@ def test_compact_sstables_by_reference(tmp_path):
     assert stats["index_version"] is None
     # No earlier generation lost its last row, so no base was removed.
     assert stats["removed_bases"] == 0
+    assert stats["batch_sstables"] == 2
+    assert stats["remaining_sstables"] == 0
+    assert stats["batch_keys"] == 3
 
     rows = dataset.to_table().sort_by("id").to_pylist()
     assert rows == [
@@ -1503,6 +1508,56 @@ def test_compact_sstables_by_reference(tmp_path):
         dir_id, shard_id, [(2, "abcd0123_gen_2")]
     )
     assert again == {"status": "skipped", "compacted_generation": 2}
+
+
+def test_compact_sstables_by_reference_across_workers(tmp_path):
+    ds_path = str(tmp_path / "base")
+    shard_id = str(uuid.uuid4())
+    dataset = lance.write_dataset(
+        _lookup_table([1, 2, 3, 4], "base"),
+        ds_path,
+        schema=_LOOKUP_SCHEMA,
+        max_rows_per_file=2,
+    )
+    dataset.initialize_mem_wal()
+    dir_id = dataset.mem_wal_index_details()["dir_id"]
+    _write_tombstoned_sstable(
+        dataset, shard_id, "abcd0123_gen_1", [(1, "gen1_1"), (4, None)]
+    )
+
+    plan = SsTableCompactionByReference.plan(
+        dataset, dir_id, shard_id, [(1, "abcd0123_gen_1")], split_rows=2
+    )
+    assert plan.batch_keys == 2
+    assert len(plan.tasks) == 2
+    # Tasks and results are pickled to and from workers.
+    results = [
+        pickle.loads(
+            pickle.dumps(
+                pickle.loads(pickle.dumps(task)).execute(lance.dataset(ds_path))
+            )
+        )
+        for task in plan.tasks
+    ]
+    assert sum(result.deleted_rows for result in results) == 2
+    plan = pickle.loads(pickle.dumps(plan))
+
+    stats = SsTableCompactionByReference.commit(dataset, plan, results)
+    assert stats["status"] == "committed"
+    assert stats["join_tasks"] == 2
+    assert stats["deleted_base_rows"] == 2
+    rows = dataset.to_table().sort_by("id").to_pylist()
+    assert rows == [
+        {"id": 1, "name": "gen1_1"},
+        {"id": 2, "name": "base_2"},
+        {"id": 3, "name": "base_3"},
+    ]
+    assert (
+        SsTableCompactionByReference.plan(
+            dataset, dir_id, shard_id, [(1, "abcd0123_gen_1")]
+        )
+        is None
+    )
 
 
 def test_compact_sstables_by_reference_rejects_stable_row_ids(tmp_path):

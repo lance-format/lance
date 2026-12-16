@@ -374,7 +374,9 @@ message BasePath {
    * When true, the commit whose manifest no longer references the base
    * through any data file, deletion file, or index segment, while the
    * manifest it was built on did, removes the base from base_paths. A base
-   * that has never been referenced is kept. Set only on the bases that
+   * that has never been referenced is kept, unless it was registered for a
+   * MemWAL generation that can no longer be adopted (see the MemWAL
+   * specification). Set only on the bases that
    * compaction by reference registers for adopted MemWAL generations.
    * When false, the base stays registered whether or not it is referenced.
    */

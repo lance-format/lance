@@ -3463,12 +3463,16 @@ public class Dataset implements Closeable {
   private native MemWalIndexDetails nativeMemWalIndexDetails();
 
   /**
-   * Compact a shard's SSTables into this table by reference.
+   * Compact the oldest batch of a shard's SSTables into this table by reference, in one commit.
    *
    * <p>Each SSTable's data file joins the table where it lies, as a new fragment, instead of being
    * rewritten. Rows whose primary key a newer generation holds, and tombstones, are hidden with
    * deletion vectors, and table rows holding an incoming key are deleted. The same commit records
-   * the shard as compacted through the newest generation.
+   * the shard as compacted through the batch's newest generation.
+   *
+   * <p>A batch takes the oldest requested SSTables while their primary keys fit the batch limits
+   * (32 SSTables, 2^22 keys, 256 MiB of keys). Call again while the result reports remaining
+   * SSTables.
    *
    * @param dirId the MemWAL's directory id, from {@link #memWalIndexDetails}
    * @param shardId UUID string of the shard

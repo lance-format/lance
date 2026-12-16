@@ -1206,7 +1206,7 @@ fn inner_compact_sstables_by_reference<'local>(
     };
     Ok(env.new_object(
         "org/lance/memwal/CompactByReferenceResult",
-        "(ZJJJJJJJJJI)V",
+        "(ZJJJJJJJJJIJ)V",
         &[
             JValueGen::Bool(u8::from(committed)),
             JValueGen::Long(stats.version as i64),
@@ -1219,6 +1219,7 @@ fn inner_compact_sstables_by_reference<'local>(
             JValueGen::Long(stats.adopted_index_segments as i64),
             JValueGen::Long(stats.removed_bases as i64),
             JValueGen::Int(stats.attempts as i32),
+            JValueGen::Long(stats.remaining_sstables as i64),
         ],
     )?)
 }

@@ -6651,15 +6651,25 @@ class LanceDataset(pa.dataset.Dataset):
         sstables: List[Tuple[int, str]],
         *,
         adopt_indexes: bool = True,
-        max_incoming_keys: Optional[int] = None,
+        max_batch_sstables: Optional[int] = None,
+        max_batch_keys: Optional[int] = None,
+        max_batch_key_bytes: Optional[int] = None,
+        split_rows: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Compact a shard's SSTables into this table by reference.
+        """Compact the oldest batch of a shard's SSTables into this table by
+        reference, in one commit.
 
         Each SSTable's data file joins the table where it lies, as a new
         fragment, instead of being rewritten. Rows whose primary key a newer
         generation holds, and tombstones, are hidden with deletion vectors, and
-        base rows holding an incoming key are deleted. The commit also records
-        the shard as compacted through the newest generation.
+        table rows holding an incoming key are deleted. The commit also records
+        the shard as compacted through the batch's newest generation.
+
+        A batch takes the oldest requested SSTables while their primary keys
+        fit the batch limits, so its keys always fit one worker's memory; call
+        again while ``remaining_sstables`` is positive. To split a batch's
+        join across workers, use
+        :py:class:`lance.optimize.SsTableCompactionByReference`.
 
         Parameters
         ----------
@@ -6676,8 +6686,15 @@ class LanceDataset(pa.dataset.Dataset):
             Add compatible scalar index segments of the SSTables to the
             table's indexes. Other indexes catch up through
             :meth:`optimize.optimize_indices`.
-        max_incoming_keys : int, optional
-            Refuse a pass holding more distinct primary keys than this.
+        max_batch_sstables : int, optional
+            Most SSTables a batch takes. Default 32.
+        max_batch_keys : int, optional
+            Most primary keys a batch takes, counted as the SSTables' rows. An
+            SSTable over the limit alone is a batch of its own. Default 2**22.
+        max_batch_key_bytes : int, optional
+            Most bytes of encoded primary keys a batch takes. Default 256 MiB.
+        split_rows : int, optional
+            Table rows per join task. Default 8,000,000.
 
         Returns
         -------
@@ -6685,9 +6702,11 @@ class LanceDataset(pa.dataset.Dataset):
             ``status`` is ``"committed"`` or ``"skipped"``. A committed pass
             also reports ``version``, ``index_version`` (the version of the
             separate commit that adopted SSTable index segments, or ``None``),
-            ``compacted_generation``,
+            ``compacted_generation``, ``batch_sstables``,
+            ``remaining_sstables``, ``batch_keys``,
             ``adopted_fragments``, ``adopted_rows``, ``deleted_base_rows``,
-            ``deleted_sstable_rows``, ``adopted_index_segments``,
+            ``deleted_sstable_rows``, ``join_tasks``, ``scanned_base_rows``,
+            ``adopted_index_segments``,
             ``removed_bases`` (base paths of earlier adopted generations the
             pass's commit removed because it dropped their last reference),
             ``attempts``, and ``timings_ms``, the milliseconds spent in
@@ -6713,7 +6732,10 @@ class LanceDataset(pa.dataset.Dataset):
             shard_id,
             sstables,
             adopt_indexes=adopt_indexes,
-            max_incoming_keys=max_incoming_keys,
+            max_batch_sstables=max_batch_sstables,
+            max_batch_keys=max_batch_keys,
+            max_batch_key_bytes=max_batch_key_bytes,
+            split_rows=split_rows,
         )
 
     def mem_wal_writer(

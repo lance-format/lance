@@ -28,6 +28,7 @@ public class CompactByReferenceResult {
   private final long adoptedIndexSegments;
   private final long removedBases;
   private final int attempts;
+  private final long remainingSstables;
 
   public CompactByReferenceResult(
       boolean committed,
@@ -40,7 +41,8 @@ public class CompactByReferenceResult {
       long deletedSstableRows,
       long adoptedIndexSegments,
       long removedBases,
-      int attempts) {
+      int attempts,
+      long remainingSstables) {
     this.committed = committed;
     this.version = version;
     this.indexVersion = indexVersion;
@@ -52,6 +54,7 @@ public class CompactByReferenceResult {
     this.adoptedIndexSegments = adoptedIndexSegments;
     this.removedBases = removedBases;
     this.attempts = attempts;
+    this.remainingSstables = remainingSstables;
   }
 
   /**
@@ -118,6 +121,11 @@ public class CompactByReferenceResult {
     return attempts;
   }
 
+  /** Requested SSTables left for later passes, each compacting the next batch. */
+  public long remainingSstables() {
+    return remainingSstables;
+  }
+
   @Override
   public String toString() {
     return MoreObjects.toStringHelper(this)
@@ -132,6 +140,7 @@ public class CompactByReferenceResult {
         .add("adoptedIndexSegments", adoptedIndexSegments)
         .add("removedBases", removedBases)
         .add("attempts", attempts)
+        .add("remainingSstables", remainingSstables)
         .toString();
   }
 }

@@ -84,6 +84,8 @@ A base path whose `remove_when_unreferenced` is true is removed from `base_paths
 More precisely, a commit removes such a base when the manifest the commit is built on references it, through the `base_id` of some data file, deletion file, or index segment, and the manifest the commit produces does not.
 The rule is evaluated against the manifest the commit is finally applied to, so a commit retried after a conflict evaluates it again.
 A base that has never been referenced is kept, so a base can be registered in one commit and first referenced in a later one.
+A never-referenced flagged base registered for a MemWAL generation -- one whose name has the form described in [compaction by reference](mem_wal.md#compaction-by-reference) -- is removed by any commit whose MemWAL index no longer lets that generation be adopted: the shard's `compacted_sstables` watermark covers the generation, the MemWAL index has a different `dir_id`, or the table has no MemWAL index.
+This removes the bases of a compaction that registered them and then never committed, or whose generations were compacted another way.
 Only [compaction by reference](mem_wal.md#compaction-by-reference) sets the flag, on the base it registers for each adopted MemWAL generation.
 A base registered any other way, including the bases of a shallow clone and of multi-base placement, is never removed.
 A flagged base belongs to the files it was registered for: writers must not place new data files, deletion files, index files, or blob payloads in it, and automatic multi-base placement skips it.

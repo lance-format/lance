@@ -317,6 +317,18 @@ For a primary-key table, the same commit adds the base rows holding any primary 
 This includes keys whose newest row is a tombstone.
 The commit also advances `compacted_sstables[shard_id]`.
 Tables without a primary key adopt every live row and delete no base row.
+For a primary-key table, the commit's `inserted_rows_filter` is an exact key set holding every primary key of the adopted generations, tombstoned keys included.
+Conflict resolution then checks the commit key by key against concurrent keyed writes and against compactions of other shards.
+
+A compaction by reference commits up to three transactions in order:
+
+1. `UpdateBases` registers the bases of the generations it adopts, unless they are already registered.
+2. `Update` adopts the SSTables, deletes the base rows their keys replace, and advances the watermark.
+3. `CreateIndex` adopts compatible SSTable index segments, as described below. It is optional.
+
+Index adoption is a separate commit so that a failed adoption never blocks the compaction; a later revision may fold it into the `Update`.
+A compactor may adopt a shard's backlog across several such compactions, each of a consecutive run of generations.
+Bounding each run, for example by the number of primary keys it holds, keeps the set of keys a compactor must hold to find replaced base rows within one worker's memory.
 
 An adopted fragment's rows are new rows.
 Stable row ids are not carried over from the rows they replace, so a table with stable row ids is compacted by rewriting.
