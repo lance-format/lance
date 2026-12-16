@@ -64,11 +64,7 @@ pub(super) fn classify_mem_wal_base(
     table_base: &Path,
     base: &BasePath,
 ) -> MemWalBase {
-    let looks_like_mem_wal = is_mem_wal_base(base)
-        || base
-            .path
-            .split('/')
-            .any(|component| is_mem_wal_dir_name(component));
+    let looks_like_mem_wal = is_mem_wal_base(base) || base.path.split('/').any(is_mem_wal_dir_name);
     let relative = (!base.is_dataset_root)
         .then(|| base.extract_path(registry).ok())
         .flatten()

@@ -3345,8 +3345,8 @@ public class Dataset implements Closeable {
    * @param adoptIndexes whether to add compatible scalar index segments of the SSTables to the
    *     table's indexes
    * @return what the pass did
-   * @throws UnsupportedOperationException when the pass cannot be done by reference, for example
-   *     on a table with stable row ids
+   * @throws UnsupportedOperationException when the pass cannot be done by reference, for example on
+   *     a table with stable row ids
    */
   public CompactByReferenceResult compactSsTablesByReference(
       String dirId, String shardId, List<SsTable> sstables, boolean adoptIndexes) {

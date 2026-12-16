@@ -870,14 +870,13 @@ async fn adopt_index_segments(
                 continue;
             };
             let field_path = sstable.dataset.schema().field_path(segment.fields[0])?;
-            let index = match sstable
+            // Not a scalar index, or one this build cannot open.
+            let Ok(index) = sstable
                 .dataset
                 .open_scalar_index(&field_path, &segment.uuid, &NoOpMetricsCollector)
                 .await
-            {
-                Ok(index) => index,
-                // Not a scalar index, or one this build cannot open.
-                Err(_) => continue,
+            else {
+                continue;
             };
             let mapping: HashMap<u64, Option<u64>> = (0..sstable.physical_rows as u32)
                 .map(|offset| {

@@ -139,18 +139,23 @@ async fn adopt_generation(
     let generation_dir = dataset
         .table_state
         .base
-        .child("_mem_wal")
-        .child(shard.to_string())
-        .child(folder.as_str());
-    let data_dir = generation_dir.child("data");
-    let data_file = data_dir.child(file.path.as_str());
+        .clone()
+        .join("_mem_wal")
+        .join(shard.to_string())
+        .join(folder.as_str());
+    let data_dir = generation_dir.clone().join("data");
+    let data_file = data_dir.clone().join(file.path.as_str());
     let sidecar = data_dir
-        .child(file.path.strip_suffix(".lance").unwrap())
-        .child(SIDECAR);
+        .clone()
+        .join(file.path.strip_suffix(".lance").unwrap())
+        .join(SIDECAR);
     let mem_wal_owned = vec![
-        generation_dir.child("_versions").child("1.manifest"),
-        generation_dir.child("_pk_index").child("page_data.lance"),
-        generation_dir.child("bloom_filter.bin"),
+        generation_dir.clone().join("_versions").join("1.manifest"),
+        generation_dir
+            .clone()
+            .join("_pk_index")
+            .join("page_data.lance"),
+        generation_dir.clone().join("bloom_filter.bin"),
     ];
     let store = &dataset.table_state.object_store;
     for path in mem_wal_owned.iter().chain([&sidecar]) {
@@ -248,8 +253,8 @@ async fn cleanup_keeps_generation_data_until_indices_catch_up() {
     // A file no manifest references, in a generation the index lags.
     let store = dataset.table_state.object_store.clone();
     let data_dir = generation.data_file.parent().unwrap();
-    let orphan = data_dir.child("orphan.lance");
-    let orphan_sidecar = data_dir.child("orphan").child(SIDECAR);
+    let orphan = data_dir.clone().join("orphan.lance");
+    let orphan_sidecar = data_dir.clone().join("orphan").join(SIDECAR);
     store.put(&orphan, b"orphan").await.unwrap();
     store.put(&orphan_sidecar, b"orphan").await.unwrap();
 
