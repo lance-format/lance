@@ -15,6 +15,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from lance import DatasetBasePath
+from lance.dataset import LANCE_COMMIT_MESSAGE_KEY
 from lance.fragment import write_fragments
 
 
@@ -1132,6 +1133,41 @@ class TestAddBases:
         result = dataset.to_table().to_pandas()
         assert len(result) == 30
         assert set(result["id"]) == set(range(30))
+
+    def test_add_bases_with_commit_message(self):
+        """Test that commit_message is stored on add_bases transactions."""
+        data = pd.DataFrame({"id": range(10), "value": range(10)})
+        lance.write_dataset(
+            data,
+            self.primary_uri,
+            mode="create",
+            initial_bases=[DatasetBasePath(self.initial_base, name="initial_base")],
+            target_bases=["initial_base"],
+        )
+
+        dataset = lance.dataset(self.primary_uri)
+        dataset.add_bases(
+            [DatasetBasePath(self.new_base1, name="new_base1")],
+            commit_message="Add new_base1",
+        )
+        reopened = lance.dataset(self.primary_uri)
+        assert reopened.read_transaction(reopened.version).transaction_properties == {
+            LANCE_COMMIT_MESSAGE_KEY: "Add new_base1"
+        }
+
+        reopened.add_bases(
+            [DatasetBasePath(self.new_base2, name="new_base2")],
+            transaction_properties={
+                "team": "data-platform",
+                LANCE_COMMIT_MESSAGE_KEY: "Ignored",
+            },
+            commit_message="Preferred message",
+        )
+        reopened2 = lance.dataset(self.primary_uri)
+        assert reopened2.read_transaction(reopened2.version).transaction_properties == {
+            "team": "data-platform",
+            LANCE_COMMIT_MESSAGE_KEY: "Preferred message",
+        }
 
 
 class TestWriteFragmentsWithTargetBases:

@@ -787,6 +787,29 @@ def test_truncate_table(tmp_path: Path):
     assert ds.schema == table.schema
 
 
+def test_truncate_table_commit_message(tmp_path: Path):
+    table = pa.table({"i": pa.array([1, 2, 3, 4], pa.int32())})
+    ds = lance.write_dataset(table, tmp_path / "ds_with_msg", max_rows_per_file=2)
+    assert len(ds.get_fragments()) == 2
+
+    ds.truncate_table(commit_message="Clear all rows")
+    assert ds.count_rows() == 0
+    assert ds.schema == table.schema
+
+    reopened = lance.dataset(tmp_path / "ds_with_msg")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Clear all rows"
+    }
+
+    ds_no_msg = lance.write_dataset(table, tmp_path / "ds_no_msg", max_rows_per_file=2)
+    ds_no_msg.truncate_table()
+    reopened_no_msg = lance.dataset(tmp_path / "ds_no_msg")
+    assert (
+        reopened_no_msg.read_transaction(reopened_no_msg.version).transaction_properties
+        == {}
+    )
+
+
 def test_dataset_append(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"
