@@ -622,6 +622,8 @@ fn bench_lance_memwal_write(c: &mut Criterion) {
                                         .manifest_scan_batch_size,
                                     max_unflushed_memtable_bytes: default_config
                                         .max_unflushed_memtable_bytes,
+                                    max_concurrent_memtable_flushes: default_config
+                                        .max_concurrent_memtable_flushes,
                                     backpressure_log_interval: default_config
                                         .backpressure_log_interval,
                                     stats_log_interval: default_config.stats_log_interval,

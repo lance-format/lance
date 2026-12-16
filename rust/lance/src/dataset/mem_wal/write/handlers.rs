@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use log::{info, warn};
-use tokio::sync::RwLock;
+use log::{error, info, warn};
+use tokio::sync::{RwLock, Semaphore, watch};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
@@ -21,7 +22,9 @@ use super::writer::{ResidentMemTables, WriterState, now_millis, publish_memory};
 use crate::dataset::mem_wal::index::MemIndexSpec;
 use crate::dataset::mem_wal::memtable::MemTable;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
-use crate::dataset::mem_wal::memtable::flush::{MemTableFlusher, TriggerMemTableFlush};
+use crate::dataset::mem_wal::memtable::flush::{
+    MemTableFlusher, PredecessorCommit, TriggerMemTableFlush,
+};
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::wal::{
     TriggerIndexApply, TriggerWalFlush, WalFlushFailure, WalFlushResult, WalFlushSource,
@@ -334,7 +337,21 @@ const FLUSH_RETRY_MAX_DELAY: Duration = Duration::from_secs(10 * 60);
 /// Freezing is done by the writer (via SharedWriterState::freeze_memtable) to ensure
 /// immediate memtable switching, so writes can continue on the new memtable while this
 /// handler flushes in the background.
+/// Flushes frozen memtables, up to `max_concurrent` at a time.
+///
+/// Concurrent flushes write their data, index, and filter files in parallel,
+/// but each commits the shard manifest only after the generation before it,
+/// so the manifest and its WAL replay position still advance in order.
 pub(super) struct MemTableFlushHandler {
+    worker: Arc<MemTableFlushWorker>,
+    max_concurrent: usize,
+    flush_slots: Arc<Semaphore>,
+    /// Commit outcome of the most recently started flush.
+    previous_commit: Option<watch::Receiver<Option<bool>>>,
+    in_flight: Vec<JoinHandle<()>>,
+}
+
+struct MemTableFlushWorker {
     state: Arc<RwLock<WriterState>>,
     /// Shared with `SharedWriterState`; this handler re-derives it once a
     /// flush commits and the memtable set changes.
@@ -369,16 +386,29 @@ impl MemTableFlushHandler {
         stop_retrying: CancellationToken,
     ) -> Self {
         Self {
-            state,
-            memory,
-            flusher,
-            wal_flusher,
-            epoch,
-            stats,
-            observer,
-            grace,
-            stop_retrying,
+            worker: Arc::new(MemTableFlushWorker {
+                state,
+                memory,
+                flusher,
+                wal_flusher,
+                epoch,
+                stats,
+                observer,
+                grace,
+                stop_retrying,
+            }),
+            max_concurrent: 1,
+            flush_slots: Arc::new(Semaphore::new(1)),
+            previous_commit: None,
+            in_flight: Vec::new(),
         }
+    }
+
+    /// Flush up to `max_concurrent` frozen memtables at a time.
+    pub(super) fn with_max_concurrent_flushes(mut self, max_concurrent: usize) -> Self {
+        self.max_concurrent = max_concurrent.max(1);
+        self.flush_slots = Arc::new(Semaphore::new(self.max_concurrent));
+        self
     }
 }
 
@@ -416,21 +446,67 @@ impl MessageHandler<TriggerMemTableFlush> for MemTableFlushHandler {
                 index_specs,
                 done,
             } => {
-                let result = self.flush_memtable(memtable, &index_specs).await;
-                if let Some(tx) = done {
-                    // Send result through the channel - caller is waiting for it
-                    let _ = tx.send(result);
-                } else {
-                    // No done channel, propagate errors
-                    result?;
+                if self.max_concurrent == 1 {
+                    let result = self
+                        .worker
+                        .flush_memtable(memtable, &index_specs, &PredecessorCommit::default())
+                        .await;
+                    if let Some(tx) = done {
+                        // Send result through the channel - caller is waiting for it
+                        let _ = tx.send(result);
+                    } else {
+                        // No done channel, propagate errors
+                        result?;
+                    }
+                    return Ok(());
                 }
+                // Waiting for a slot holds later flushes in the queue, which
+                // keeps at most `max_concurrent` generations in progress.
+                let slot = self
+                    .flush_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::internal("memtable flush slots closed"))?;
+                let (committed_tx, committed_rx) = watch::channel(None);
+                let predecessor =
+                    PredecessorCommit::new(self.previous_commit.replace(committed_rx));
+                let worker = self.worker.clone();
+                self.in_flight.retain(|flush| !flush.is_finished());
+                self.in_flight.push(tokio::spawn(async move {
+                    let result = worker
+                        .flush_memtable(memtable, &index_specs, &predecessor)
+                        .await;
+                    committed_tx.send_replace(Some(result.is_ok()));
+                    drop(slot);
+                    match (done, result) {
+                        (Some(tx), result) => {
+                            let _ = tx.send(result);
+                        }
+                        (None, Err(error)) => {
+                            error!("Task 'memtable_flusher' error handling message: {error}");
+                        }
+                        (None, Ok(_)) => {}
+                    }
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    async fn cleanup(&mut self, _shutdown_ok: bool) -> Result<()> {
+        for flush in self.in_flight.drain(..) {
+            if let Err(error) = flush.await {
+                return Err(Error::internal(format!(
+                    "memtable flush task panicked: {error}"
+                )));
             }
         }
         Ok(())
     }
 }
 
-impl MemTableFlushHandler {
+impl MemTableFlushWorker {
     /// Flush the given frozen memtable to Lance storage.
     ///
     /// This method waits for the WAL flush to complete (sent at freeze time),
@@ -449,9 +525,10 @@ impl MemTableFlushHandler {
     /// rebuilt on the generation, without which `fast_search` misses its rows.
     #[instrument(name = "mt_flush", level = "info", skip_all, fields(generation = memtable.generation(), row_count = memtable.row_count()))]
     async fn flush_memtable(
-        &mut self,
+        &self,
         memtable: Arc<MemTable>,
         index_specs: &[MemIndexSpec],
+        predecessor: &PredecessorCommit,
     ) -> Result<crate::dataset::mem_wal::memtable::flush::FlushResult> {
         let start = Instant::now();
         let generation = memtable.generation();
@@ -531,16 +608,22 @@ impl MemTableFlushHandler {
             let mut delay = FLUSH_RETRY_BASE_DELAY;
             loop {
                 let attempt = if index_specs.is_empty() {
-                    self.flusher
-                        .flush(&memtable, self.epoch, covered_wal_entry_position, durable)
-                        .await
+                    Box::pin(self.flusher.flush_after(
+                        &memtable,
+                        self.epoch,
+                        covered_wal_entry_position,
+                        durable,
+                        predecessor,
+                    ))
+                    .await
                 } else {
-                    Box::pin(self.flusher.flush_with_indexes(
+                    Box::pin(self.flusher.flush_with_indexes_after(
                         &memtable,
                         self.epoch,
                         index_specs,
                         covered_wal_entry_position,
                         durable,
+                        predecessor,
                     ))
                     .await
                 };

@@ -1562,7 +1562,8 @@ impl ShardWriter {
             config.observer.clone(),
             config.frozen_memtable_grace,
             stop_flush_retries.clone(),
-        );
+        )
+        .with_max_concurrent_flushes(config.max_concurrent_memtable_flushes);
         task_executor.add_handler(
             "memtable_flusher".to_string(),
             Box::new(memtable_handler),

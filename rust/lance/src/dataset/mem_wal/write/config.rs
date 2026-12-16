@@ -112,6 +112,16 @@ pub struct ShardWriterConfig {
     /// Default: 1GB
     pub max_unflushed_memtable_bytes: usize,
 
+    /// Maximum frozen memtables flushed at the same time.
+    ///
+    /// Concurrent flushes write their data, index, and filter files in
+    /// parallel, and each commits the shard manifest after the generation
+    /// before it, so generations still commit in order. Values below 1 count
+    /// as 1, which flushes one memtable at a time.
+    ///
+    /// Default: 4
+    pub max_concurrent_memtable_flushes: usize,
+
     /// Interval for logging warnings when writes are blocked by backpressure.
     ///
     /// When a write is blocked waiting for WAL flush, memtable flush, or index
@@ -252,6 +262,7 @@ impl Default for ShardWriterConfig {
             max_memtable_batches: 8_000,          // 8k batches
             manifest_scan_batch_size: 2,
             max_unflushed_memtable_bytes: 1024 * 1024 * 1024, // 1GB
+            max_concurrent_memtable_flushes: 4,
             backpressure_log_interval: Duration::from_secs(30),
             stats_log_interval: Some(Duration::from_secs(60)), // 1 minute
             frozen_memtable_grace: Duration::ZERO,
@@ -322,6 +333,12 @@ impl ShardWriterConfig {
     }
 
     /// Set maximum MemTable size.
+    /// Set the maximum number of frozen memtables flushed at the same time.
+    pub fn with_max_concurrent_memtable_flushes(mut self, max_concurrent: usize) -> Self {
+        self.max_concurrent_memtable_flushes = max_concurrent;
+        self
+    }
+
     pub fn with_max_memtable_size(mut self, size: usize) -> Self {
         self.max_memtable_size = size;
         self

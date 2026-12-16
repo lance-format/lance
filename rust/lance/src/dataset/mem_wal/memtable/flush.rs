@@ -26,6 +26,7 @@ use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::io::deletion::write_deletion_file;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
+use tokio::sync::watch;
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
@@ -141,6 +142,43 @@ impl FlushedSize {
             in_memory_bytes: self.in_memory_bytes,
             physical_rows: self.physical_rows,
             primary_key_bytes: self.primary_key_bytes,
+        }
+    }
+}
+
+/// The commit of the generation flushed just before this one.
+///
+/// A flush that has a predecessor writes its data, index, and filter files
+/// while the predecessor is still flushing, and waits for it only before
+/// committing the shard manifest, so generations still commit in order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PredecessorCommit(Option<watch::Receiver<Option<bool>>>);
+
+impl PredecessorCommit {
+    /// `committed` turns to `Some(true)` when the predecessor commits and to
+    /// `Some(false)` when it fails; a dropped sender also counts as a failure.
+    pub(crate) fn new(committed: Option<watch::Receiver<Option<bool>>>) -> Self {
+        Self(committed)
+    }
+
+    /// Whether a predecessor exists and has not failed. One that committed
+    /// after the cached manifest was read also counts.
+    fn may_commit_first(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|committed| *committed.borrow() != Some(false))
+    }
+
+    async fn wait(&self) -> Result<()> {
+        let Some(committed) = &self.0 else {
+            return Ok(());
+        };
+        let mut committed = committed.clone();
+        match committed.wait_for(Option::is_some).await {
+            Ok(outcome) if *outcome == Some(true) => Ok(()),
+            _ => Err(Error::internal(
+                "an earlier MemTable generation failed to flush",
+            )),
         }
     }
 }
@@ -325,11 +363,30 @@ impl MemTableFlusher {
         covered_wal_entry_position: u64,
         durable: usize,
     ) -> Result<FlushResult> {
+        self.flush_after(
+            memtable,
+            epoch,
+            covered_wal_entry_position,
+            durable,
+            &PredecessorCommit::default(),
+        )
+        .await
+    }
+
+    /// [`Self::flush`], committing only after `predecessor` commits.
+    pub(crate) async fn flush_after(
+        &self,
+        memtable: &MemTable,
+        epoch: u64,
+        covered_wal_entry_position: u64,
+        durable: usize,
+        predecessor: &PredecessorCommit,
+    ) -> Result<FlushResult> {
         let scope = OperationScope::start(ObservedOperation::MemWalFlush, || None)?;
         let stages = scope.stages();
         self.manifest_store.check_fenced(epoch).await?;
         if let Some(published) = self
-            .already_published(memtable, covered_wal_entry_position)
+            .already_published(memtable, covered_wal_entry_position, predecessor)
             .await?
         {
             scope.finish();
@@ -391,6 +448,10 @@ impl MemTableFlusher {
         // Warm before commit (zero cold window); no-op without a warmer.
         let warm_uri = self.path_to_uri(&gen_path);
         self.warm_generation(&warm_uri, &stages).await;
+
+        let wait_stage = stages.start("wait_predecessor");
+        predecessor.wait().await?;
+        wait_stage.complete();
 
         let commit_stage = stages.start("commit");
         let new_manifest = self
@@ -708,11 +769,32 @@ impl MemTableFlusher {
         covered_wal_entry_position: u64,
         durable: usize,
     ) -> Result<FlushResult> {
+        Box::pin(self.flush_with_indexes_after(
+            memtable,
+            epoch,
+            index_specs,
+            covered_wal_entry_position,
+            durable,
+            &PredecessorCommit::default(),
+        ))
+        .await
+    }
+
+    /// [`Self::flush_with_indexes`], committing only after `predecessor` commits.
+    pub(crate) async fn flush_with_indexes_after(
+        &self,
+        memtable: &MemTable,
+        epoch: u64,
+        index_specs: &[MemIndexSpec],
+        covered_wal_entry_position: u64,
+        durable: usize,
+        predecessor: &PredecessorCommit,
+    ) -> Result<FlushResult> {
         let scope = OperationScope::start(ObservedOperation::MemWalFlush, || None)?;
         let stages = scope.stages();
         self.manifest_store.check_fenced(epoch).await?;
         if let Some(published) = self
-            .already_published(memtable, covered_wal_entry_position)
+            .already_published(memtable, covered_wal_entry_position, predecessor)
             .await?
         {
             scope.finish();
@@ -808,6 +890,10 @@ impl MemTableFlusher {
         // Warm before commit (zero cold window); no-op without a warmer.
         let warm_uri = self.path_to_uri(&gen_path);
         self.warm_generation(&warm_uri, &stages).await;
+
+        let wait_stage = stages.start("wait_predecessor");
+        predecessor.wait().await?;
+        wait_stage.complete();
 
         let commit_stage = stages.start("commit");
         let new_manifest = self
@@ -966,13 +1052,15 @@ impl MemTableFlusher {
     /// The flush result if `memtable`'s generation is already published, `None`
     /// if it is next to publish.
     ///
-    /// Errors when an earlier generation is unpublished: publishing would move
-    /// the replay position past its WAL entries. Reads the cached manifest, so
+    /// Errors when an earlier generation is unpublished and no `predecessor`
+    /// will commit it first: publishing would move the replay position past its
+    /// WAL entries. Reads the cached manifest, so
     /// call after `check_fenced` refreshes it.
     async fn already_published(
         &self,
         memtable: &MemTable,
         covered_wal_entry_position: u64,
+        predecessor: &PredecessorCommit,
     ) -> Result<Option<FlushResult>> {
         let generation = memtable.generation();
         let manifest = self.manifest_store.latest().await?.ok_or_else(|| {
@@ -983,6 +1071,8 @@ impl MemTableFlusher {
         })?;
         match manifest.current_generation.cmp(&generation) {
             std::cmp::Ordering::Equal => Ok(None),
+            // An earlier generation still flushing commits first.
+            std::cmp::Ordering::Less if predecessor.may_commit_first() => Ok(None),
             std::cmp::Ordering::Less => Err(Error::internal(format!(
                 "MemTable generation {generation} cannot flush before generation {} of shard {}, \
                  which has not flushed",
