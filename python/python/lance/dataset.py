@@ -4838,6 +4838,12 @@ class LanceDataset(pa.dataset.Dataset):
                 )
                 if cuvs_batch_size <= 0:
                     raise ValueError("cuvs_batch_size must be greater than zero")
+                cuvs_direct_io = kwargs.pop("cuvs_direct_io", False)
+                if not isinstance(cuvs_direct_io, bool):
+                    raise TypeError(
+                        "cuvs_direct_io must be a bool, "
+                        f"got {type(cuvs_direct_io).__name__}"
+                    )
                 dataset_uri = native_dataset.uri
                 dataset_version = native_dataset.version()
                 if storage_options is None:
@@ -4858,6 +4864,7 @@ class LanceDataset(pa.dataset.Dataset):
                     batch_size=cuvs_batch_size,
                     filter_nan=filter_nan,
                     storage_options=storage_options,
+                    direct_io=cuvs_direct_io,
                 )
                 LOGGER.info("cuVS ivf+pq build time: %ss", time.time() - start)
                 kwargs["precomputed_partition_artifact_uri"] = artifact_uri
@@ -5087,6 +5094,12 @@ class LanceDataset(pa.dataset.Dataset):
                 Rows per encoding batch with ``accelerator="cuvs"``. The
                 default is 131072 rows. ``sample_rate``, ``max_iters``,
                 ``num_bits``, and ``filter_nan`` are passed to cuVS training.
+            - cuvs_direct_io
+                Read the dataset with O_DIRECT, bypassing the page cache, when
+                ``accelerator="cuvs"``. The default is ``False``. It applies to
+                local datasets only and needs a ``pylance-cuvs`` backend whose
+                ``train_ivf_pq`` and ``build_ivf_pq_artifact`` accept
+                ``direct_io``.
             - precomputed_partition_artifact_uri
                 URI of a partition artifact for a whole-dataset V3 IVF_PQ build.
                 Supply the IVF centroids and PQ codebook used to produce that
