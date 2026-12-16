@@ -18,6 +18,7 @@ mod stop_word_filter;
 mod tokenizer_api;
 mod whitespace_tokenizer;
 mod word_delimiter_filter;
+mod word_marks;
 
 #[cfg(feature = "tokenizer-lindera")]
 mod lindera;
@@ -41,3 +42,4 @@ pub use stop_word_filter::StopWordFilter;
 pub use tokenizer_api::{BoxTokenStream, Token, TokenFilter, TokenStream, Tokenizer};
 pub use whitespace_tokenizer::WhitespaceTokenizer;
 pub use word_delimiter_filter::WordDelimiterFilter;
+pub use word_marks::ComposeWordMarks;

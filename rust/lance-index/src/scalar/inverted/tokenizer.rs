@@ -30,9 +30,10 @@ use crate::scalar::inverted::{
 };
 pub use lance_tokenizer::Language;
 use lance_tokenizer::{
-    AsciiFoldingFilter, CodeLexTokenizer, IcuTokenizer, LowerCaser, NgramTokenizer, RawTokenizer,
-    RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter, TextAnalyzer, TextAnalyzerBuilder,
-    Token, TokenFilter, TokenStream, Tokenizer, WhitespaceTokenizer, WordDelimiterFilter,
+    AsciiFoldingFilter, CodeLexTokenizer, ComposeWordMarks, IcuTokenizer, LowerCaser,
+    NgramTokenizer, RawTokenizer, RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter,
+    TextAnalyzer, TextAnalyzerBuilder, Token, TokenFilter, TokenStream, Tokenizer,
+    WhitespaceTokenizer, WordDelimiterFilter,
 };
 
 /// Static optional token filter combinator that avoids per-layer `BoxTokenStream`
@@ -1216,8 +1217,20 @@ impl InvertedIndexParams {
 
     pub fn build(&self) -> Result<Box<dyn LanceTokenizer>> {
         self.validate(None)?;
-        let tokenizer = self.build_text_analyzer()?;
+        self.wrap_text_analyzer(self.build_text_analyzer()?)
+    }
 
+    pub(super) fn build_for_unpartitioned_index(&self) -> Result<Box<dyn LanceTokenizer>> {
+        if self.base_tokenizer != "simple" {
+            return self.build();
+        }
+        self.validate(None)?;
+        // These postings were written with alphanumeric-only word boundaries.
+        let limited = self.limit_token_length(SimpleTokenizer::alphanumeric_only());
+        self.wrap_text_analyzer(self.apply_term_filters(limited)?)
+    }
+
+    fn wrap_text_analyzer(&self, tokenizer: TextAnalyzer) -> Result<Box<dyn LanceTokenizer>> {
         match self.lance_tokenizer.as_deref() {
             Some("text") | None => {
                 let mut tokenizer = TextTokenizer::new(tokenizer);
@@ -1256,7 +1269,7 @@ impl InvertedIndexParams {
         // Current writers reject n-gram indices with positions. Existing ones
         // split explicit fuzzy queries into words, even though documents use n-grams.
         if self.has_ngram_positions() {
-            let analyzer = TextAnalyzer::from(SimpleTokenizer::default());
+            let analyzer = TextAnalyzer::from(SimpleTokenizer::alphanumeric_only());
             return Some(match tokenizer.doc_type() {
                 DocType::Text => Box::new(TextTokenizer::new(analyzer)),
                 DocType::Json => Box::new(JsonTokenizer::new(analyzer).with_legacy_query_syntax()),
@@ -1269,19 +1282,28 @@ impl InvertedIndexParams {
         self.with_position && self.base_tokenizer == "ngram"
     }
 
-    fn apply_standard_filters<T: lance_tokenizer::Tokenizer>(
-        &self,
-        base: T,
-    ) -> Result<TextAnalyzer> {
+    fn limit_token_length<T: Tokenizer>(&self, base: T) -> impl Tokenizer {
+        OptionalFilter(self.max_token_length.map(RemoveLongFilter::limit)).transform(base)
+    }
+
+    fn apply_standard_filters<T: Tokenizer>(&self, base: T) -> Result<TextAnalyzer> {
+        let limited = self.limit_token_length(base);
+        // Check the byte limit on the source spelling. Compose words before stemming
+        // and folding so both spellings of an accented word pass through the same filters.
+        if self.ascii_folding && matches!(self.base_tokenizer.as_str(), "simple" | "code") {
+            self.apply_term_filters(ComposeWordMarks.transform(limited))
+        } else {
+            self.apply_term_filters(limited)
+        }
+    }
+
+    fn apply_term_filters<T: Tokenizer>(&self, base: T) -> Result<TextAnalyzer> {
         let stop_words = if self.remove_stop_words {
             Some(self.stop_word_filter()?)
         } else {
             None
         };
         Ok(TextAnalyzer::builder(base)
-            .filter(OptionalFilter(
-                self.max_token_length.map(RemoveLongFilter::limit),
-            ))
             .filter(OptionalFilter(self.lower_case.then_some(LowerCaser)))
             .filter(OptionalFilter(
                 self.stem.then(|| Stemmer::new(self.language)),
@@ -1303,25 +1325,7 @@ impl InvertedIndexParams {
                 let delimiter = self.split_identifiers.then(|| {
                     WordDelimiterFilter::new(self.preserve_original, self.split_on_numerics)
                 });
-                let stop_words = if self.remove_stop_words {
-                    Some(self.stop_word_filter()?)
-                } else {
-                    None
-                };
-                Ok(TextAnalyzer::builder(base)
-                    .filter(OptionalFilter(delimiter))
-                    .filter(OptionalFilter(
-                        self.max_token_length.map(RemoveLongFilter::limit),
-                    ))
-                    .filter(OptionalFilter(self.lower_case.then_some(LowerCaser)))
-                    .filter(OptionalFilter(
-                        self.stem.then(|| Stemmer::new(self.language)),
-                    ))
-                    .filter(OptionalFilter(stop_words))
-                    .filter(OptionalFilter(
-                        self.ascii_folding.then_some(AsciiFoldingFilter),
-                    ))
-                    .build())
+                self.apply_standard_filters(OptionalFilter(delimiter).transform(base))
             }
             "icu" => self.apply_standard_filters(IcuTokenizer::default().into_streaming()),
             "icu/split" => self.apply_standard_filters(
