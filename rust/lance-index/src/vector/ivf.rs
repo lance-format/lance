@@ -30,7 +30,7 @@ use super::{PART_ID_COLUMN, PQ_CODE_COLUMN, SQ_CODE_COLUMN};
 use super::{quantizer::Quantizer, residual::compute_residual};
 
 pub mod builder;
-pub mod norm_stats;
+pub(crate) mod norm_stats;
 pub mod shuffler;
 pub mod storage;
 mod transform;
@@ -71,7 +71,7 @@ pub fn new_ivf_transformer_with_quantizer(
 }
 
 /// Same as [`new_ivf_transformer_with_quantizer`], attaching an optional
-/// [`norm_stats::NormStatsAccumulator`] right after partition assignment and
+/// [`storage::NormStatsAccumulator`] right after partition assignment and
 /// optional range filtering (before quantization) when `metric_type == Dot`.
 pub fn new_ivf_transformer_with_quantizer_and_observer(
     centroids: FixedSizeListArray,
@@ -79,7 +79,7 @@ pub fn new_ivf_transformer_with_quantizer_and_observer(
     vector_column: &str,
     quantizer: Quantizer,
     range: Option<Range<u32>>,
-    norm_observer: Option<Arc<norm_stats::NormStatsAccumulator>>,
+    norm_observer: Option<Arc<storage::NormStatsAccumulator>>,
 ) -> Result<IvfTransformer> {
     new_ivf_transformer_with_pre_transform_and_observer(
         centroids,
@@ -117,7 +117,7 @@ pub fn new_ivf_transformer_with_pre_transform(
     )
 }
 
-pub fn new_ivf_transformer_with_pre_transform_and_observer(
+fn new_ivf_transformer_with_pre_transform_and_observer(
     centroids: FixedSizeListArray,
     metric_type: MetricType,
     vector_column: &str,
@@ -155,7 +155,7 @@ pub fn new_ivf_transformer_with_pre_transform_and_observer(
             range,
             norm_observer,
         )),
-        Quantizer::Scalar(sq) => Ok(IvfTransformer::with_sq_and_observer(
+        Quantizer::Scalar(sq) => Ok(IvfTransformer::with_sq(
             centroids,
             metric_type,
             vector_column,
@@ -372,17 +372,7 @@ impl IvfTransformer {
         Self::new(centroids, distance_type, transforms)
     }
 
-    pub fn with_sq(
-        centroids: FixedSizeListArray,
-        metric_type: MetricType,
-        vector_column: &str,
-        sq: ScalarQuantizer,
-        range: Option<Range<u32>>,
-    ) -> Self {
-        Self::with_sq_and_observer(centroids, metric_type, vector_column, sq, range, None)
-    }
-
-    fn with_sq_and_observer(
+    fn with_sq(
         centroids: FixedSizeListArray,
         metric_type: MetricType,
         vector_column: &str,
@@ -439,7 +429,8 @@ impl IvfTransformer {
         Self::new(centroids, distance_type, transforms)
     }
 
-    pub fn with_rq(
+    #[cfg(test)]
+    fn with_rq(
         centroids: FixedSizeListArray,
         distance_type: DistanceType,
         vector_column: &str,

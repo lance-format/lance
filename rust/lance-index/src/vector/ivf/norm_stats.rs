@@ -425,7 +425,7 @@ pub fn certify_unit_norm_dot(
         && are_centroids_unit_norm(ivf.centroids.as_ref())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct AccumulatorInner {
     unknown: bool,
     count: u64,
@@ -439,9 +439,15 @@ struct AccumulatorInner {
 
 /// Thread-safe parallel Chan/Welford + min/max L2 norm (and optional `Dot`
 /// centroid similarity) accumulator for IVF builds.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct NormStatsAccumulator {
     inner: Mutex<AccumulatorInner>,
+}
+
+impl Default for NormStatsAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NormStatsAccumulator {
@@ -1081,5 +1087,43 @@ mod tests {
             FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.8, 1.6]), 2).unwrap();
         assert!(!are_centroids_unit_norm(Some(&non_unit)));
         assert!(!are_centroids_unit_norm(None));
+    }
+
+    #[test]
+    fn test_accumulator_default_matches_new() {
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0, 0.0, 0.0, 1.0]),
+            2,
+        )
+        .unwrap();
+        let vecs = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.8, 0.6, 0.6, 0.8]),
+            2,
+        )
+        .unwrap();
+        let part_ids = UInt32Array::from(vec![0, 1]);
+
+        let acc_new = NormStatsAccumulator::new();
+        acc_new.observe_fixed_size_list_with_part_ids_and_centroids(
+            &vecs,
+            Some(&part_ids),
+            Some(&centroids),
+        );
+        let acc_default = NormStatsAccumulator::default();
+        acc_default.observe_fixed_size_list_with_part_ids_and_centroids(
+            &vecs,
+            Some(&part_ids),
+            Some(&centroids),
+        );
+
+        let stats_new = acc_new.finish().expect("new() should produce stats");
+        let stats_default = acc_default
+            .finish()
+            .expect("default() should produce stats");
+        assert_eq!(stats_default, stats_new);
+        assert!(
+            (stats_default.mean_centroid_sim.expect("sim should be Some") - 0.8f32 as f64).abs()
+                < 1e-12
+        );
     }
 }
