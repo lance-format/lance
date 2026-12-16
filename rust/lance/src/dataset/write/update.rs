@@ -120,6 +120,10 @@ impl UpdateBuilder {
         }
     }
 
+    pub(crate) fn dataset(&self) -> &Arc<Dataset> {
+        &self.dataset
+    }
+
     fn filterable_schema(dataset_schema: &lance_core::datatypes::Schema) -> ArrowSchema {
         let extra_columns = ArrowSchema::new(vec![
             ROW_ID_FIELD.clone(),
@@ -301,6 +305,8 @@ impl UpdateBuilder {
             retry_timeout: self.retry_timeout,
             write_version,
             carry_created_at: false,
+            fragments: None,
+            preserve_row_lineage: true,
             deletion_options: DeletionWriteOptions::default(),
             transaction_properties: self.transaction_properties,
         })
@@ -423,6 +429,8 @@ pub struct UpdateJob {
     retry_timeout: Duration,
     write_version: ConcreteFileVersion,
     carry_created_at: bool,
+    fragments: Option<Vec<Fragment>>,
+    preserve_row_lineage: bool,
     deletion_options: DeletionWriteOptions,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
@@ -719,6 +727,16 @@ impl UpdateJob {
         self
     }
 
+    pub(in crate::dataset) fn with_fragments(mut self, fragments: Vec<Fragment>) -> Self {
+        self.fragments = Some(fragments);
+        self
+    }
+
+    pub(in crate::dataset) fn with_preserve_row_lineage(mut self, preserve: bool) -> Self {
+        self.preserve_row_lineage = preserve;
+        self
+    }
+
     /// Execute the update and commit it, retrying on concurrent conflicts.
     pub async fn execute(self) -> Result<UpdateResult> {
         let scope = OperationScope::start(ObservedOperation::Update, || None)?;
@@ -746,14 +764,21 @@ impl UpdateJob {
     /// `created_at_version_meta` even when row lineage stays inline, so
     /// action-based callers (such as staged transactions publishing via
     /// `AddFragment`) preserve original row creation versions.
-    pub async fn execute_uncommitted(mut self) -> Result<UncommittedUpdate> {
+    pub async fn execute_uncommitted(self) -> Result<UncommittedUpdate> {
+        let executed = self.execute_uncommitted_with_artifacts().await?;
+        Ok(executed.uncommitted)
+    }
+
+    pub(in crate::dataset) async fn execute_uncommitted_with_artifacts(
+        mut self,
+    ) -> Result<ExecutedUpdate> {
         let scope = OperationScope::start(ObservedOperation::Update, || None)?;
         let stage = scope.stages().start("execute");
         self.carry_created_at = true;
         let executed = self.execute_impl().await?;
         stage.complete();
         scope.finish();
-        Ok(executed.uncommitted)
+        Ok(executed)
     }
 
     pub(in crate::dataset) async fn execute_impl(self) -> Result<ExecutedUpdate> {
@@ -768,6 +793,9 @@ impl UpdateJob {
             None
         };
         let mut scanner = self.dataset.scan();
+        if let Some(fragments) = &self.fragments {
+            scanner.with_fragments(fragments.clone());
+        }
         let legacy_blob_ids = self
             .dataset
             .schema()
@@ -801,7 +829,8 @@ impl UpdateJob {
             // their row ids spill the commit can no longer look them up. Elsewhere
             // the commit looks them up from the inline row ids, and reading them
             // would only build a column for every scanned row.
-            if self.dataset.manifest.uses_stable_row_ids()
+            if self.preserve_row_lineage
+                && self.dataset.manifest.uses_stable_row_ids()
                 && (spill_budget.is_some() || self.carry_created_at)
             {
                 projection
@@ -994,7 +1023,7 @@ impl UpdateJob {
                 let stage_result = async {
                     let (row_addrs, touched_fragment_ids) =
                         staging::resolve_captured_row_addrs(&captured_addrs, num_updated_rows)?;
-                    if row_addrs.is_empty() {
+                    if !self.preserve_row_lineage || row_addrs.is_empty() {
                         return Ok(row_addrs);
                     }
                     let include_created_at = spill_budget.is_some() || self.carry_created_at;
@@ -1049,7 +1078,9 @@ impl UpdateJob {
                     }
                 };
 
-                if let Some(row_id_sequence) = removed_row_ids.row_id_sequence() {
+                if self.preserve_row_lineage
+                    && let Some(row_id_sequence) = removed_row_ids.row_id_sequence()
+                {
                     let placed = self
                         .place_rewritten_lineage(
                             &mut new_fragments,

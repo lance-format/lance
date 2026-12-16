@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Append-only staged transactions.
+//! Experimental staged transactions.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,29 +11,33 @@ use arrow_array::RecordBatch;
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
-use lance_table::transaction::StagedChanges;
+use lance_table::transaction::action::{RowSelection, SelectedRows};
+use lance_table::transaction::{StagedChanges, StagedStep};
+use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions};
 use uuid::Uuid;
 
-use super::write::{CommitArtifacts, WrittenFragments};
+use super::write::{CommitArtifacts, DeleteBuilder, WrittenFragments};
 use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
 
-pub use lance_table::format::STAGED_VERSION;
+mod update;
 
-/// An experimental append transaction committed as one dataset version.
+pub use lance_table::format::STAGED_VERSION;
+pub use update::StagedUpdateBuilder;
+
+/// An experimental staged transaction committed as one dataset version.
 ///
-/// Each append sees the base plus the appends before it. Appends that have not
+/// Supports appending, deleting, and updating rows against the staged table
+/// view built by preceding steps in the same transaction. Appends that have not
 /// been scanned can rebase over concurrent commits, though a concurrent legacy
 /// `Append` still conflicts until `CompositeOperation` rebases over it.
-/// [`Self::scan`] pins the
-/// base, and [`Self::commit`] then requires that version to still be the
-/// latest, so the row ids and addresses the scanner returned stay valid. That
-/// commit gets one attempt. A commit with no staged appends returns the base
-/// snapshot and does not check for a newer version. Retries reuse the files
-/// already written.
+/// [`Self::scan`], [`Self::delete`], and [`Self::update`] pin or assert against
+/// read state where needed so concurrent commits cannot invalidate staged reads.
+/// A commit with no staged steps returns the base dataset and does not check for
+/// a newer version.
 ///
-/// A failed append leaves the previous snapshot in place. Aborting or dropping
+/// A failed step leaves the previous staged view in place. Aborting or dropping
 /// the transaction deletes nothing, so an earlier scanner can finish. Nothing
 /// protects the uncommitted files from cleanup. `delete_unverified` removes
 /// them, and any cleanup removes a staged file older than seven days. A later
@@ -337,6 +341,120 @@ impl StagedTransaction {
         self.stage_append(written, artifacts).await
     }
 
+    /// Delete rows matching `predicate` from the current staged table view.
+    ///
+    /// Returns the number of rows deleted.
+    pub async fn delete(&mut self, predicate: impl Into<String>) -> Result<u64> {
+        let predicate = predicate.into();
+        let target = self.staged_dataset()?;
+        let mut filter_scanner = target.scan();
+        filter_scanner.with_row_id();
+        filter_scanner.filter(&predicate)?;
+        let filter_expr = filter_scanner.get_expr_filter()?;
+        let predicate_field_ids: Vec<i32> = filter_expr
+            .iter()
+            .flat_map(|expr| {
+                expr.column_refs()
+                    .into_iter()
+                    .filter_map(|col| {
+                        let name = match col.relation.as_ref() {
+                            None => col.name.as_str(),
+                            Some(datafusion::common::TableReference::Bare { table }) => {
+                                table.as_ref()
+                            }
+                            Some(datafusion::common::TableReference::Partial {
+                                schema, ..
+                            }) => schema.as_ref(),
+                            Some(datafusion::common::TableReference::Full { catalog, .. }) => {
+                                catalog.as_ref()
+                            }
+                        };
+                        resolve_top_level_field_id(target.schema(), name)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        let deletion_options = self.deletion_write_options();
+        let delete_builder = match filter_expr {
+            Some(expr) => DeleteBuilder::from_expr(target, expr),
+            None => DeleteBuilder::new(target, predicate),
+        };
+        let (deletions, num_deleted_rows) = delete_builder
+            .with_deletion_options(deletion_options)
+            .execute_uncommitted_artifacts()
+            .await?;
+        if deletions.is_empty() {
+            return Ok(num_deleted_rows);
+        }
+        let artifacts =
+            CommitArtifacts::new().with_deletion_files(deletions.external_relative_paths());
+        let staged = (|| {
+            let mut step = self.state.changes.step("delete");
+            let fence_selections = Self::committed_deletion_selections(&step, &deletions)?;
+            step.assert_cells_unchanged(predicate_field_ids, fence_selections)?;
+            Self::stage_deletions(&mut step, deletions)?;
+            step.commit()?;
+            Ok(num_deleted_rows)
+        })();
+        self.finalize_step(artifacts, staged).await
+    }
+
+    /// Configure an update operation over the current staged table view.
+    pub fn update(&mut self) -> Result<StagedUpdateBuilder<'_>> {
+        StagedUpdateBuilder::try_new(self)
+    }
+
+    pub(super) fn deletion_write_options(&self) -> DeletionWriteOptions {
+        DeletionWriteOptions::default()
+            .with_read_version(self.base_version())
+            .with_explicit_paths_for(self.state.changes.local_fragment_ids())
+    }
+
+    pub(super) fn committed_deletion_selections(
+        step: &StagedStep<'_>,
+        deletions: &DeletionArtifacts,
+    ) -> Result<Vec<RowSelection>> {
+        let mut frag_ids: Vec<u64> = deletions
+            .removed_fragment_ids
+            .iter()
+            .copied()
+            .chain(deletions.updated.iter().map(|entry| entry.fragment_id))
+            .filter(|&frag_id| step.fragment_ref(frag_id).committed().is_some())
+            .collect();
+        frag_ids.sort_unstable();
+        frag_ids.dedup();
+        frag_ids
+            .into_iter()
+            .map(|frag_id| {
+                let fragment_id = u32::try_from(frag_id).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "Committed fragment id {frag_id} exceeds u32 selection range"
+                    ))
+                })?;
+                Ok(RowSelection {
+                    fragment_id,
+                    rows: SelectedRows::Full,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn stage_deletions(
+        step: &mut StagedStep<'_>,
+        deletions: DeletionArtifacts,
+    ) -> Result<()> {
+        for frag_id in deletions.removed_fragment_ids {
+            step.remove_fragment(frag_id);
+        }
+        for entry in deletions.updated {
+            if let Some(deletion_file) = entry.deletion_file {
+                step.set_deletion_file(entry.fragment_id, deletion_file)?;
+            }
+        }
+        Ok(())
+    }
+
     fn validate_append_params(&self, params: &WriteParams) -> Result<()> {
         if !matches!(params.mode, WriteMode::Append) {
             return Err(Error::invalid_input(format!(
@@ -437,6 +555,30 @@ fn append_params() -> WriteParams {
         mode: WriteMode::Append,
         ..Default::default()
     }
+}
+
+pub(super) fn resolve_top_level_field_id(
+    schema: &lance_core::datatypes::Schema,
+    name: &str,
+) -> Option<i32> {
+    if let Some(field) = schema.fields.iter().find(|field| field.name == name) {
+        return Some(field.id);
+    }
+    if let Some(field) = schema
+        .fields
+        .iter()
+        .find(|field| field.name.eq_ignore_ascii_case(name))
+    {
+        return Some(field.id);
+    }
+    let mut field = schema.field_case_insensitive(name)?;
+    while field.parent_id >= 0 {
+        let Some(parent) = schema.field_by_id(field.parent_id) else {
+            break;
+        };
+        field = parent;
+    }
+    Some(field.id)
 }
 
 #[cfg(test)]

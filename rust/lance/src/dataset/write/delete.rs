@@ -78,6 +78,7 @@ pub struct DeleteBuilder {
     filter: ExprFilter,
     conflict_retries: u32,
     retry_timeout: Duration,
+    deletion_options: DeletionWriteOptions,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
@@ -89,6 +90,7 @@ impl DeleteBuilder {
             filter: ExprFilter::Sql(predicate.into()),
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
+            deletion_options: DeletionWriteOptions::default(),
             transaction_properties: None,
         }
     }
@@ -100,6 +102,7 @@ impl DeleteBuilder {
             filter: ExprFilter::Datafusion(expr),
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
+            deletion_options: DeletionWriteOptions::default(),
             transaction_properties: None,
         }
     }
@@ -124,12 +127,19 @@ impl DeleteBuilder {
         self
     }
 
+    /// Configure how deletion artifacts for target fragments are written.
+    pub(crate) fn with_deletion_options(mut self, deletion_options: DeletionWriteOptions) -> Self {
+        self.deletion_options = deletion_options;
+        self
+    }
+
     /// Execute the delete operation
     pub async fn execute(self) -> Result<DeleteResult> {
         let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
         let job = DeleteJob {
             dataset: self.dataset.clone(),
             filter: self.filter,
+            deletion_options: self.deletion_options,
             transaction_properties: self.transaction_properties,
         };
 
@@ -174,6 +184,7 @@ impl DeleteBuilder {
         let job = DeleteJob {
             dataset: self.dataset,
             filter: self.filter,
+            deletion_options: self.deletion_options,
             transaction_properties: self.transaction_properties,
         };
         let stage = scope.stages().start("execute");
@@ -200,6 +211,23 @@ impl DeleteBuilder {
             num_deleted_rows,
         })
     }
+
+    /// Execute the delete operation physically and return raw [`DeletionArtifacts`]
+    /// without wrapping them in a legacy [`Transaction`].
+    pub(crate) async fn execute_uncommitted_artifacts(self) -> Result<(DeletionArtifacts, u64)> {
+        let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
+        let job = DeleteJob {
+            dataset: self.dataset,
+            filter: self.filter,
+            deletion_options: self.deletion_options,
+            transaction_properties: self.transaction_properties,
+        };
+        let stage = scope.stages().start("execute");
+        let data = job.execute_impl().await?;
+        stage.complete();
+        scope.finish();
+        Ok((data.deletions, data.num_deleted_rows))
+    }
 }
 
 /// Job that executes the delete operation
@@ -207,6 +235,7 @@ impl DeleteBuilder {
 struct DeleteJob {
     dataset: Arc<Dataset>,
     filter: ExprFilter,
+    deletion_options: DeletionWriteOptions,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
@@ -332,7 +361,7 @@ impl RetryExecutor<Dataset> for DeleteJob {
                 let deletions = write_deletions(
                     self.dataset.table_view(),
                     &removed_row_addrs,
-                    &DeletionWriteOptions::default(),
+                    &self.deletion_options,
                 )
                 .await?;
                 let num_deleted_rows = removed_row_addrs.len();
@@ -1136,6 +1165,7 @@ mod tests {
         let delete_job = DeleteJob {
             dataset: dataset_arc.clone(),
             filter: ExprFilter::Sql("true".to_string()),
+            deletion_options: DeletionWriteOptions::default(),
             transaction_properties: None,
         };
         let delete_data = delete_job.execute_impl().await.unwrap();
@@ -1380,6 +1410,7 @@ mod tests {
         let delete_job = DeleteJob {
             dataset: dataset.clone(),
             filter: ExprFilter::Sql("id = 1".to_string()),
+            deletion_options: DeletionWriteOptions::default(),
             transaction_properties: None,
         };
         let delete_data = delete_job.execute_impl().await.unwrap();
