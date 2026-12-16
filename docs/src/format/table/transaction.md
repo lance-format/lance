@@ -442,8 +442,8 @@ Here are the operations that are retryable conflicts with Update:
     indices, file version and base; a cached file size or metadata size hint may differ), same overlays,
     deletion file, physical row count, and row id and version metadata.
 
-These are the conditions a rebase needs to be correct; a writer may treat further merges as conflicts and retry, which
-is always safe.
+  (notice: these are the necessary conditions for an update to rebase a merge; implementations may be stricter and
+  treat more merges as conflicts)
 
 The typical case is `add_columns` of all-null columns, which changes metadata only. An update that checks inserted keys
 for duplicates has no way to check the merge's new rows, so it always conflicts with a Merge.
