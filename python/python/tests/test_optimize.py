@@ -1370,9 +1370,7 @@ def test_raw_rewrite_without_recording_falls_back_to_scans_with_stable_row_ids(
         assert dataset.to_table(filter=f"i = {value}")["i"].to_pylist() == [value]
 
 
-def test_frag_reuse_index_cannot_be_dropped_with_stable_row_ids(
-    tmp_path: Path,
-):
+def test_frag_reuse_index_cannot_be_dropped_with_stable_row_ids(tmp_path: Path):
     base_dir = tmp_path / "dataset"
     before = start_recording(base_dir)
     dataset = lance.dataset(base_dir)

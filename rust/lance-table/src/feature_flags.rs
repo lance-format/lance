@@ -2018,7 +2018,7 @@ mod tests {
 
     #[test]
     fn test_frag_reuse_with_stable_row_ids_flag_is_supported() {
-        // v12.0.0's unknown boundary, so every released client refuses it.
+        // v12.0.0's unknown boundary, so clients released before this support refuse it.
         assert_eq!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, 512);
         // Support must not depend on enabling unrelated experimental formats.
         let supported = supported_flags_when(false);
