@@ -1680,7 +1680,11 @@ def test_create_index_cuvs_hands_artifact_to_native(
 ):
     dataset = cuvs_branch_snapshot
     version = dataset.version
-    backend_uri = f"file+direct://{dataset.uri}" if direct_io else dataset.uri
+    backend_uri = (
+        Path(dataset.uri).as_uri().replace("file:", "file+direct:", 1)
+        if direct_io
+        else dataset.uri
+    )
     training = _fake_cuvs_training(num_bits=4)
     storage_options = {"scheduler_error_mode": "best_effort", "region": "test"}
     train = Mock(return_value=training)
@@ -1919,14 +1923,42 @@ def test_create_index_cuvs_requires_version_aware_backend(
         )
 
 
-def test_cuvs_direct_io_uri():
+def test_cuvs_direct_io_uri(caplog):
     from lance.cuvs import _direct_io_uri
 
     assert _direct_io_uri("file:///data/ds") == "file+direct:///data/ds"
     assert _direct_io_uri("file+direct:///data/ds") == "file+direct:///data/ds"
     assert _direct_io_uri("/data/ds") == "file+direct:///data/ds"
-    with pytest.raises(ValueError, match="requires a local dataset"):
-        _direct_io_uri("s3://bucket/ds")
+    # Already escaped file URIs keep their escapes.
+    assert _direct_io_uri("file:///data/a%23b") == "file+direct:///data/a%23b"
+    # Characters with URI meaning are escaped in plain paths.
+    assert _direct_io_uri("/data/vectors#run") == "file+direct:///data/vectors%23run"
+    assert _direct_io_uri("/data/vectors?run") == "file+direct:///data/vectors%3Frun"
+    assert _direct_io_uri("/data/vectors%41") == "file+direct:///data/vectors%2541"
+
+    # O_DIRECT applies to local datasets only: other URIs pass through.
+    with caplog.at_level("WARNING", logger="lance.cuvs"):
+        assert _direct_io_uri("s3://bucket/ds") == "s3://bucket/ds"
+    assert "ignored for the non-local dataset s3://bucket/ds" in caplog.text
+
+
+@pytest.mark.parametrize("name", ["vectors#run", "vectors?run", "vectors%41"])
+def test_cuvs_direct_io_uri_keeps_dataset_identity(tmp_path, name):
+    from lance.cuvs import _direct_io_uri
+
+    # A sibling named like the URI-truncated path must not be read instead.
+    sibling = {
+        "vectors#run": "vectors",
+        "vectors?run": "vectors",
+        "vectors%41": "vectorsA",
+    }
+    lance.write_dataset(pa.table({"id": [99]}), tmp_path / sibling[name])
+    source = lance.write_dataset(pa.table({"id": [42]}), tmp_path / name)
+    uri = _direct_io_uri(source.uri)
+    # file+direct and file share the file provider; buffered reads avoid needing
+    # O_DIRECT support from the test filesystem.
+    buffered = uri.replace("file+direct:", "file:", 1)
+    assert lance.dataset(buffered).to_table()["id"].to_pylist() == [42]
 
 
 def test_create_index_cuvs_rejects_non_bool_direct_io(tmp_path, monkeypatch):

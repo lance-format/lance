@@ -5,10 +5,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from importlib import import_module
+from pathlib import Path
 
 import pyarrow as pa
+
+logger = logging.getLogger(__name__)
 
 
 def is_cuvs_accelerator(accelerator: object) -> bool:
@@ -37,18 +41,26 @@ def _require_lance_cuvs():
 
 
 def _direct_io_uri(dataset_uri: str) -> str:
-    """Return the ``file+direct://`` form of a local dataset URI."""
+    """Return the ``file+direct://`` form of a local dataset URI.
+
+    Plain paths are converted to escaped file URIs first, so characters such as
+    ``#``, ``?`` and ``%`` keep selecting the same dataset. ``file://`` URIs are
+    already escaped and are only re-schemed. Non-local datasets are returned
+    unchanged with a warning, because O_DIRECT reads apply to local files only.
+    """
     if dataset_uri.startswith("file+direct://"):
         return dataset_uri
     if dataset_uri.startswith("file://"):
-        path = dataset_uri[len("file://") :]
+        file_uri = dataset_uri
     elif "://" in dataset_uri:
-        raise ValueError(
-            f"cuvs_direct_io=True requires a local dataset, got {dataset_uri!r}"
+        logger.warning(
+            "cuvs_direct_io=True is ignored for the non-local dataset %s",
+            dataset_uri,
         )
+        return dataset_uri
     else:
-        path = os.path.abspath(dataset_uri)
-    return f"file+direct://{path}"
+        file_uri = Path(os.path.abspath(dataset_uri)).as_uri()
+    return "file+direct://" + file_uri[len("file://") :]
 
 
 def _call_with_dataset_version(backend, api, dataset_uri, column, version, **kwargs):
