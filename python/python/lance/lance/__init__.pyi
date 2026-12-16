@@ -442,6 +442,7 @@ class _Session:
         index_cache_backend: Optional[str | Dict[str, Any]] = None,
         metadata_cache_backend: Optional[str | Dict[str, Any]] = None,
         store_registry: Optional[_ObjectStoreRegistry] = None,
+        read_memory_limit: Optional[int] = None,
     ) -> None:
         """Create a Lance session.
 
@@ -455,9 +456,17 @@ class _Session:
         ``store_registry`` is a ``lance.ObjectStoreRegistry`` that resolves
         the URIs of datasets opened with this session. It defaults to a registry
         with only the built-in schemes.
+
+        ``read_memory_limit`` bounds the bytes of read memory shared across
+        datasets opened with this session. Index and metadata caches are bounded
+        by their own capacities and are not counted toward this limit. ``None``
+        leaves reads unbounded.
         """
         ...
     def size_bytes(self) -> int: ...
+    def read_memory_limit(self) -> Optional[int]:
+        """Return the session read memory limit in bytes, or ``None`` if unbounded."""
+        ...
     def index_cache_size_bytes(self) -> int: ...
     def cache_diagnostics(
         self, refresh: bool = False, by_type: bool = False
