@@ -165,6 +165,14 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
         if key == "_fragments":
             return tuple(value)
         try:
+            if key == "_nearest":
+                # Arrow's deepcopy copies the whole backing buffer of a slice.
+                # Give the snapshot its own copy of just the selected vectors.
+                memo = {}
+                for query in (value["q"], value["refine_q"]):
+                    if query is not None and id(query) not in memo:
+                        memo[id(query)] = pa.concat_arrays([query])
+                return copy.deepcopy(value, memo)
             return copy.deepcopy(value)
         except (TypeError, AttributeError):
             return value
