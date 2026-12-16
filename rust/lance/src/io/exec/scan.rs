@@ -894,8 +894,42 @@ impl DisplayAs for LanceScanExec {
 }
 
 impl LanceScanExec {
-    pub(crate) fn with_decoded_column_widths(mut self, widths: Arc<DecodedColumnWidths>) -> Self {
-        self.decoded_column_widths = Some(widths);
+    /// Returns the initial hints supplied to this node, excluding session measurements.
+    /// Carry them across a rebuild for the same dataset. Only matching field IDs
+    /// and layouts apply, and measured file widths take precedence.
+    ///
+    /// ```
+    /// # use lance::io::exec::LanceScanExec;
+    /// # fn example(source: &LanceScanExec, rebuilt: LanceScanExec) -> LanceScanExec {
+    /// match source.decoded_column_widths() {
+    ///     Some(widths) => rebuilt.with_decoded_column_widths(widths.clone()),
+    ///     None => rebuilt,
+    /// }
+    /// # }
+    /// ```
+    pub fn decoded_column_widths(&self) -> Option<&Arc<DecodedColumnWidths>> {
+        self.decoded_column_widths.as_ref()
+    }
+
+    /// Sets initial decoded bytes per row for the session read budget.
+    /// A matching measurement for a file takes precedence over these hints.
+    ///
+    /// ```
+    /// # use lance::io::exec::LanceScanExec;
+    /// # use lance::dataset::scanner::DecodedColumnWidths;
+    /// # fn example(scan: LanceScanExec) -> lance::Result<LanceScanExec> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// if let Some(field) = scan.projection().field("payload") {
+    ///     widths.insert(field, 1024.0)?;
+    /// }
+    /// Ok(scan.with_decoded_column_widths(widths))
+    /// # }
+    /// ```
+    pub fn with_decoded_column_widths(
+        mut self,
+        widths: impl Into<Arc<DecodedColumnWidths>>,
+    ) -> Self {
+        self.decoded_column_widths = Some(widths.into());
         self
     }
 

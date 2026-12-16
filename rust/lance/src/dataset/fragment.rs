@@ -38,7 +38,7 @@ use roaring::RoaringBitmap;
 use self::write::FragmentCreateBuilder;
 
 use super::hash_joiner::HashJoiner;
-use super::scanner::Scanner;
+use super::scanner::{DecodedColumnWidths, Scanner};
 use super::updater::Updater;
 use super::write::seeds::LanceWriteSeedHook;
 use super::{NewColumnTransform, WriteParams, schema_evolution, versions};
@@ -129,6 +129,27 @@ impl FileFragment {
     pub(crate) fn from_table(dataset: Arc<Dataset>, table: Arc<Table>, metadata: Fragment) -> Self {
         let core = lance_table_runtime::FileFragment::new(table, metadata);
         Self { dataset, core }
+    }
+
+    /// Returns full-file decoded bytes per row for matching fields in this fragment.
+    /// Only immediately available in-memory measurements are included. A partial
+    /// read, cache miss or async-only cache yields no entry for that field.
+    /// This never opens a file or performs I/O. Reuse the result as a hint only
+    /// for reads of the same fragment and projection.
+    ///
+    /// ```
+    /// # use lance::Dataset;
+    /// # fn example(dataset: &Dataset) {
+    /// if let Some(fragment) = dataset.get_fragment(0) {
+    ///     let widths = fragment.cached_decoded_column_widths(dataset.schema());
+    ///     if let Some(field) = dataset.schema().field("payload") {
+    ///         let bytes_per_row = widths.get(field);
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub fn cached_decoded_column_widths(&self, projection: &Schema) -> DecodedColumnWidths {
+        self.core.cached_decoded_column_widths(projection)
     }
 
     pub(super) fn as_runtime(&self) -> &lance_table_runtime::FileFragment {
