@@ -758,6 +758,19 @@ async fn test_distributed_plan_tasks_and_commit() {
         let result = task.execute(&worker).await.unwrap();
         results.push(serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap());
     }
+    // One process may run every task, sharing one read of the keys.
+    let mut shared = plan.execute_tasks(&worker, 2).await.unwrap();
+    shared.sort_by_key(|result| result.task_index);
+    assert_eq!(
+        shared
+            .iter()
+            .map(|result| (result.task_index, result.deleted_rows.clone()))
+            .collect::<Vec<_>>(),
+        results
+            .iter()
+            .map(|result: &ByReferenceTaskResult| (result.task_index, result.deleted_rows.clone()))
+            .collect::<Vec<_>>()
+    );
     let missing =
         commit_compaction_by_reference(fixture.base().await, plan.clone(), results[..1].to_vec())
             .await

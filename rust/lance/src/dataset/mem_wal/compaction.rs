@@ -412,6 +412,29 @@ impl ByReferenceCompactionPlan {
         self.batch_keys
     }
 
+    /// Run every join task in this process, `concurrency` at a time, reading
+    /// the batch's keys once for all of them. `dataset` is the table, at any
+    /// version.
+    pub async fn execute_tasks(
+        &self,
+        dataset: &Dataset,
+        concurrency: usize,
+    ) -> Result<Vec<ByReferenceTaskResult>> {
+        if self.tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dataset = dataset.checkout_version(self.read_version).await?;
+        let keys =
+            read_batch_keys(&dataset, &self.sstable_uris(), &self.key_field_ids, false).await?;
+        join_in_process(
+            Arc::new(dataset),
+            self.tasks.clone(),
+            Arc::new(keys),
+            concurrency,
+        )
+        .await
+    }
+
     fn sstable_uris(&self) -> Vec<String> {
         self.sstables
             .iter()
