@@ -238,6 +238,7 @@ fn writer_config_from_kwargs(
     durable_write: Option<bool>,
     max_wal_buffer_size: Option<usize>,
     max_wal_flush_interval_ms: Option<u64>,
+    wal_compression: Option<String>,
     max_memtable_size: Option<usize>,
     max_memtable_rows: Option<usize>,
     max_memtable_batches: Option<usize>,
@@ -261,6 +262,19 @@ fn writer_config_from_kwargs(
     }
     if let Some(v) = max_wal_flush_interval_ms {
         config = config.with_max_wal_flush_interval(Duration::from_millis(v));
+        any = true;
+    }
+    if let Some(name) = wal_compression {
+        let compression = match name.as_str() {
+            "zstd" => Some(lance::dataset::mem_wal::WalCompression::Zstd),
+            "none" => None,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "wal_compression must be 'zstd' or 'none', got '{other}'"
+                )));
+            }
+        };
+        config = config.with_wal_compression(compression);
         any = true;
     }
     if let Some(v) = max_memtable_size {
@@ -4493,6 +4507,7 @@ impl Dataset {
         durable_write=None,
         max_wal_buffer_size=None,
         max_wal_flush_interval_ms=None,
+        wal_compression=None,
         max_memtable_size=None,
         max_memtable_rows=None,
         max_memtable_batches=None,
@@ -4513,6 +4528,7 @@ impl Dataset {
         durable_write: Option<bool>,
         max_wal_buffer_size: Option<usize>,
         max_wal_flush_interval_ms: Option<u64>,
+        wal_compression: Option<String>,
         max_memtable_size: Option<usize>,
         max_memtable_rows: Option<usize>,
         max_memtable_batches: Option<usize>,
@@ -4547,6 +4563,7 @@ impl Dataset {
             durable_write,
             max_wal_buffer_size,
             max_wal_flush_interval_ms,
+            wal_compression,
             max_memtable_size,
             max_memtable_rows,
             max_memtable_batches,
@@ -4645,6 +4662,7 @@ impl Dataset {
         durable_write=None,
         max_wal_buffer_size=None,
         max_wal_flush_interval_ms=None,
+        wal_compression=None,
         max_memtable_size=None,
         max_memtable_rows=None,
         max_memtable_batches=None,
@@ -4661,6 +4679,7 @@ impl Dataset {
         durable_write: Option<bool>,
         max_wal_buffer_size: Option<usize>,
         max_wal_flush_interval_ms: Option<u64>,
+        wal_compression: Option<String>,
         max_memtable_size: Option<usize>,
         max_memtable_rows: Option<usize>,
         max_memtable_batches: Option<usize>,
@@ -4679,6 +4698,7 @@ impl Dataset {
             durable_write,
             max_wal_buffer_size,
             max_wal_flush_interval_ms,
+            wal_compression,
             max_memtable_size,
             max_memtable_rows,
             max_memtable_batches,
