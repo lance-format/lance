@@ -60,8 +60,12 @@ public final class BatchUdfBridge {
     }
   }
 
-  // Export retains buffers in this allocator, which fails for a UDF output built with an
-  // allocator from another root, so copy such output.
+  /**
+   * Export retains buffers in this allocator, which fails for a UDF output built with an allocator
+   * from another root, so such output is copied.
+   *
+   * @return {@code output} itself, or a copy that the caller must close
+   */
   private VectorSchemaRoot inAllocatorTree(VectorSchemaRoot output) {
     for (FieldVector vector : output.getFieldVectors()) {
       if (vector.getAllocator().getRoot() != allocator.getRoot()) {

@@ -5310,6 +5310,57 @@ public class DatasetTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testAddColumnsByBatchUdfRejectsDeclaredFieldMismatch(boolean blob, @TempDir Path tempDir)
+      throws Exception {
+    String path = tempDir.resolve("batch-udf-field-contract").toString();
+    try (RootAllocator allocator = new RootAllocator()) {
+      TestUtils.SimpleTestDataset fixture = new TestUtils.SimpleTestDataset(allocator, path);
+      fixture.createEmptyDataset().close();
+      try (Dataset dataset = fixture.write(1, 1)) {
+        ArrowType type = blob ? ArrowType.LargeBinary.INSTANCE : new ArrowType.Int(32, true);
+        // Required Int32, or a blob-encoded field; the UDF returns a plain nullable field.
+        Field declaredField =
+            new Field(
+                "added",
+                new FieldType(
+                    blob,
+                    type,
+                    null,
+                    blob
+                        ? Collections.singletonMap("lance-encoding:blob", "true")
+                        : Collections.emptyMap()),
+                Collections.emptyList());
+        Schema declared = new Schema(Collections.singletonList(declaredField));
+        Schema actual = new Schema(Collections.singletonList(Field.nullable("added", type)));
+        long before = dataset.version();
+        RuntimeException error =
+            assertThrows(
+                RuntimeException.class,
+                () ->
+                    dataset.addColumns(
+                        input -> {
+                          VectorSchemaRoot output = VectorSchemaRoot.create(actual, allocator);
+                          output.allocateNew();
+                          if (blob) {
+                            ((LargeVarBinaryVector) output.getVector("added"))
+                                .setSafe(0, new byte[] {1, 2, 3});
+                          } else {
+                            ((IntVector) output.getVector("added")).setNull(0);
+                          }
+                          output.setRowCount(input.getRowCount());
+                          return output;
+                        },
+                        declared,
+                        Optional.empty(),
+                        Optional.empty()));
+        assertTrue(error.getMessage().contains("declared output schema"), error.getMessage());
+        assertEquals(before, dataset.version());
+      }
+    }
+  }
+
   @Test
   @org.junit.jupiter.api.Timeout(60)
   void testAddColumnsByBatchUdfAllowsReentrantRead(@TempDir Path tempDir) throws Exception {

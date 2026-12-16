@@ -111,7 +111,7 @@ class BatchUdfBridgeTest {
     return output;
   }
 
-  // Runs the bridge over a batch exported through the C data interface, as native code does.
+  /** Runs the bridge over a batch exported through the C data interface, as native code does. */
   private static VectorSchemaRoot apply(
       RootAllocator bridgeAllocator,
       RootAllocator importAllocator,

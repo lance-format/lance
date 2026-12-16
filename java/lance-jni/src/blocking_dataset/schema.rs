@@ -288,6 +288,23 @@ pub extern "system" fn Java_org_lance_Dataset_nativeAddColumnsByBatchUdf(
     )
 }
 
+/// Whether a UDF result can be stored under the declared schema. Field IDs are inferred from
+/// the returned layout, so a mismatch would persist values under the wrong columns or write
+/// data the declared field cannot read back. Nullable data for a non-nullable field and any
+/// metadata difference (e.g. blob encoding) are mismatches.
+fn output_layout_matches(returned: &DataType, declared: &ArrowSchema) -> bool {
+    let DataType::Struct(fields) = returned else {
+        return false;
+    };
+    fields.len() == declared.fields().len()
+        && fields.iter().zip(declared.fields()).all(|(a, b)| {
+            a.name() == b.name()
+                && a.data_type() == b.data_type()
+                && (!a.is_nullable() || b.is_nullable())
+                && a.metadata() == b.metadata()
+        })
+}
+
 fn inner_add_columns_by_batch_udf(
     env: &mut JNIEnv,
     java_dataset: JObject,
@@ -347,19 +364,7 @@ fn inner_add_columns_by_batch_udf(
             .map_err(|e| lance_core::Error::internal(format!("BatchUdf import failed: {e}")))?;
         reject_java_narrow_decimals_in_type(&data_type)
             .map_err(|e| lance_core::Error::invalid_input(e.to_string()))?;
-        // Field IDs are inferred from the returned layout, so a mismatch would persist
-        // values under the wrong columns.
-        let layout_matches = match &data_type {
-            DataType::Struct(fields) => {
-                fields.len() == declared_schema.fields().len()
-                    && fields
-                        .iter()
-                        .zip(declared_schema.fields())
-                        .all(|(a, b)| a.name() == b.name() && a.data_type() == b.data_type())
-            }
-            _ => false,
-        };
-        if !layout_matches {
+        if !output_layout_matches(&data_type, &declared_schema) {
             return Err(lance_core::Error::invalid_input(format!(
                 "BatchUdf returned {data_type:?}, which does not match the declared output \
                  schema {:?}",
@@ -420,4 +425,79 @@ fn inner_add_columns_by_schema(
     block_on(dataset_guard.inner.add_columns(transform, None, None))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_layout_matches;
+    use arrow_schema::{DataType, Field, Fields, Schema};
+    use std::collections::HashMap;
+
+    fn returned(fields: Vec<Field>) -> DataType {
+        DataType::Struct(Fields::from(fields))
+    }
+
+    fn blob(field: Field) -> Field {
+        field.with_metadata(HashMap::from([(
+            "lance-encoding:blob".to_string(),
+            "true".to_string(),
+        )]))
+    }
+
+    #[test]
+    fn accepts_identical_and_stricter_nullability() {
+        let declared = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        assert!(output_layout_matches(
+            &returned(vec![Field::new("a", DataType::Int32, true)]),
+            &declared
+        ));
+        assert!(output_layout_matches(
+            &returned(vec![Field::new("a", DataType::Int32, false)]),
+            &declared
+        ));
+    }
+
+    #[test]
+    fn rejects_reordered_or_retyped_fields() {
+        let declared = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        assert!(!output_layout_matches(
+            &returned(vec![
+                Field::new("b", DataType::Int32, true),
+                Field::new("a", DataType::Int32, true),
+            ]),
+            &declared
+        ));
+        assert!(!output_layout_matches(
+            &returned(vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("b", DataType::Int32, true),
+            ]),
+            &declared
+        ));
+    }
+
+    #[test]
+    fn rejects_nullable_result_for_required_field() {
+        let declared = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        assert!(!output_layout_matches(
+            &returned(vec![Field::new("a", DataType::Int32, true)]),
+            &declared
+        ));
+    }
+
+    #[test]
+    fn rejects_metadata_mismatch() {
+        let declared = Schema::new(vec![blob(Field::new("a", DataType::LargeBinary, true))]);
+        assert!(!output_layout_matches(
+            &returned(vec![Field::new("a", DataType::LargeBinary, true)]),
+            &declared
+        ));
+        assert!(output_layout_matches(
+            &returned(vec![blob(Field::new("a", DataType::LargeBinary, true))]),
+            &declared
+        ));
+    }
 }
