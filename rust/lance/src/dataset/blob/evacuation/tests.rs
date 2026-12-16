@@ -860,7 +860,7 @@ async fn projected_siblings(
         assert_eq!(files.len(), 1);
         assert_eq!(
             files[0].covered_field_ids(ds.schema()),
-            ds.schema().field_ids().into_iter().collect()
+            ds.schema().field_ids().into_iter().collect::<HashSet<_>>()
         );
 
         // Routine evacuation of both leaves would also split the parent.
