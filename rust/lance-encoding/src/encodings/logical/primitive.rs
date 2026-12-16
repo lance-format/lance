@@ -123,6 +123,14 @@ fn simple_page_load_policy(memory_limit: Option<u64>) -> (u64, u64) {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PageSchedulingContext<'a> {
+    /// Enclosing structs in the physical field, excluding the synthetic root.
+    struct_depth: usize,
+    /// Shared by all pages of a single column read.
+    tile_fill_budget: Option<&'a Arc<AtomicU64>>,
+}
+
 struct PageLoadTask {
     decoder_fut: BoxFuture<'static, Result<Box<dyn StructuralPageDecoder>>>,
     num_rows: u64,
@@ -276,14 +284,12 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
         io: &Arc<dyn EncodingsIo>,
     ) -> Result<Vec<PageLoadTask>>;
 
-    /// Schedule ranges with an optional shared tile-fill budget across pages of
-    /// a single column read job. Schedulers that do not expand ranges into
-    /// cached value tiles delegate directly to [`Self::schedule_ranges`].
-    fn schedule_ranges_with_tile_budget(
+    /// Schedule ranges with the enclosing field's path and read budget.
+    fn schedule_ranges_with_context(
         &self,
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
-        _tile_fill_budget: Option<&Arc<AtomicU64>>,
+        _context: PageSchedulingContext<'_>,
     ) -> Result<Vec<PageLoadTask>> {
         self.schedule_ranges(ranges, io)
     }
