@@ -14,25 +14,273 @@ use crate::index_progress::JavaIndexBuildProgress;
 use crate::traits::{FromJObjectWithEnv, FromJString, export_vec, import_vec_to_rust};
 use crate::utils::{get_scalar_index_params, get_vector_index_params};
 use crate::{block_on, traits::IntoJava};
+use arrow::array::Float32Array;
+use arrow::datatypes::DataType;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use jni::JNIEnv;
-use jni::objects::{JObject, JString, JValue};
+use jni::objects::{JFloatArray, JIntArray, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use lance::dataset::Dataset;
+use lance::dataset::retrieval::{
+    MaskDomain, ScoreDomain, VectorTargetRequest, search_vector_segment,
+};
+use lance::index::vector::utils::get_vector_type;
 use lance::index::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
 use lance::table::format::IndexMetadata;
 use lance_index::IndexCriteria as RustIndexCriteria;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::FullTextSearchQuery;
+use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, Query};
 use lance_index::{IndexParams, IndexType};
+use lance_linalg::distance::DistanceType;
 use lance_table::io::manifest::read_manifest_indexes;
 use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;
 use uuid::Uuid;
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeSearchVectorIndexPartitions<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    query_vectors: JObjectArray,
+    version: jlong,
+    segment_id: JString,
+    partition_ids: JObjectArray,
+    centroid_distances: JObjectArray,
+    k: jint,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_search_vector_index_partitions(
+            &mut env,
+            java_dataset,
+            column,
+            query_vectors,
+            version,
+            segment_id,
+            partition_ids,
+            centroid_distances,
+            k,
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inner_search_vector_index_partitions<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    query_vectors: JObjectArray,
+    version: jlong,
+    segment_id: JString,
+    partition_ids: JObjectArray,
+    centroid_distances: JObjectArray,
+    k: jint,
+) -> Result<JObject<'local>> {
+    let column: String = env.get_string(&column)?.into();
+    let segment_id: String = env.get_string(&segment_id)?.into();
+    let segment_id = Uuid::parse_str(&segment_id)
+        .map_err(|err| Error::input_error(format!("Invalid index segment UUID: {err}")))?;
+    let dataset = clone_dataset(env, &java_dataset)?.inner;
+    let actual_version = dataset.version().version;
+    if u64::try_from(version).ok() != Some(actual_version) {
+        return Err(Error::input_error(format!(
+            "IVF assignments target snapshot {version}, but Dataset is at snapshot {actual_version}"
+        )));
+    }
+
+    let (vector_type, element_type) = get_vector_type(dataset.schema(), &column)?;
+    let dimension = match (vector_type, element_type) {
+        (DataType::FixedSizeList(_, dimension), DataType::Float32) if dimension > 0 => dimension,
+        _ => {
+            return Err(Error::input_error(format!(
+                "Column '{column}' must be a fixed-size Float32 vector with positive dimension"
+            )));
+        }
+    };
+    let query_count = env.get_array_length(&query_vectors)?;
+    if query_count == 0
+        || env.get_array_length(&partition_ids)? != query_count
+        || env.get_array_length(&centroid_distances)? != query_count
+        || k <= 0
+    {
+        return Err(Error::input_error(
+            "Provide at least one query, one partition and distance array per query, and positive k"
+                .to_string(),
+        ));
+    }
+
+    let mut key = Vec::new();
+    let mut assignments = Vec::with_capacity(query_count as usize);
+    let mut signed_ids = Vec::new();
+    for query_index in 0..query_count {
+        env.with_local_frame(3, |env| {
+            let vector = JFloatArray::from(env.get_object_array_element(&query_vectors, query_index)?);
+            if vector.is_null() || env.get_array_length(&vector)? != dimension {
+                return Err(Error::input_error(format!(
+                    "queryVectors[{query_index}] must contain {dimension} values"
+                )));
+            }
+            let start = key.len();
+            key.resize(start + dimension as usize, 0.0);
+            env.get_float_array_region(&vector, 0, &mut key[start..])?;
+            if key[start..].iter().any(|value| !value.is_finite()) {
+                return Err(Error::input_error(format!(
+                    "queryVectors[{query_index}] must contain finite values"
+                )));
+            }
+            let ids = JIntArray::from(env.get_object_array_element(&partition_ids, query_index)?);
+            let distances = JFloatArray::from(
+                env.get_object_array_element(&centroid_distances, query_index)?,
+            );
+            if ids.is_null() || distances.is_null() {
+                return Err(Error::input_error(format!(
+                    "Partition IDs and centroid distances for query {query_index} cannot be null"
+                )));
+            }
+            let count = env.get_array_length(&ids)?;
+            if env.get_array_length(&distances)? != count {
+                return Err(Error::input_error(format!(
+                    "Partition IDs and centroid distances must have equal lengths for query {query_index}"
+                )));
+            }
+            signed_ids.resize(count as usize, 0);
+            env.get_int_array_region(&ids, 0, &mut signed_ids)?;
+            let ids = signed_ids
+                .iter()
+                .map(|&id| {
+                    u32::try_from(id).map_err(|_| {
+                        Error::input_error(format!(
+                            "Partition ID {id} for query {query_index} must be nonnegative"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut centroid_values = vec![0.0; count as usize];
+            env.get_float_array_region(&distances, 0, &mut centroid_values)?;
+            if centroid_values.iter().any(|value| !value.is_finite()) {
+                return Err(Error::input_error(format!(
+                    "Centroid distances for query {query_index} must be finite"
+                )));
+            }
+            assignments.push((ids, centroid_values));
+            Ok::<(), Error>(())
+        })?;
+    }
+
+    let preselected = assignments
+        .iter()
+        .map(|(ids, distances)| (ids.as_slice(), distances.as_slice()))
+        .collect::<Vec<_>>();
+    let candidates = block_on(async {
+        let target = dataset
+            .resolve_vector_target(&VectorTargetRequest {
+                column: column.clone(),
+                index_segments: Some(vec![segment_id]),
+                ..Default::default()
+            })
+            .await?;
+        let segment = target.segments().first().ok_or_else(|| {
+            Error::input_error(format!(
+                "Index segment {segment_id} does not exist on snapshot {version}"
+            ))
+        })?;
+        let prefilter = target.query_prefilter(None, MaskDomain::RowId).await?;
+        let query = Query {
+            column,
+            key: Arc::new(Float32Array::from(key)),
+            k: k as usize,
+            lower_bound: None,
+            upper_bound: None,
+            minimum_nprobes: 1,
+            maximum_nprobes: None,
+            search_effort: 0.5,
+            ef: None,
+            refine_factor: None,
+            metric_type: Some(target.index_metric),
+            use_index: true,
+            query_parallelism: DEFAULT_QUERY_PARALLELISM,
+            dist_q_c: 0.0,
+            approx_mode: Default::default(),
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
+        };
+        Ok::<_, Error>(
+            search_vector_segment(
+                segment,
+                &query,
+                true,
+                query_count as usize,
+                Some(&preselected),
+                &prefilter,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await?,
+        )
+    })?;
+
+    let ScoreDomain::IndexScaledDistance { metric, scale } = candidates.score_domain else {
+        return Err(Error::runtime_error(
+            "IVF segment search returned an unexpected score domain".to_string(),
+        ));
+    };
+    let mut row_ids = vec![Vec::new(); query_count as usize];
+    let mut distances = vec![Vec::new(); query_count as usize];
+    let indices = candidates.query_indices.ok_or_else(|| {
+        Error::runtime_error("IVF batch search returned no query indices".to_string())
+    })?;
+    for ((row, distance), query_index) in candidates
+        .row_ids
+        .into_iter()
+        .zip(candidates.distances)
+        .zip(indices)
+    {
+        row_ids[query_index as usize].push(row as i64);
+        distances[query_index as usize].push(distance);
+    }
+    let java_rows = env.new_object_array(query_count, "[J", JObject::null())?;
+    let java_distances = env.new_object_array(query_count, "[F", JObject::null())?;
+    for (query_index, (ids, scores)) in (0..query_count).zip(row_ids.into_iter().zip(distances)) {
+        env.with_local_frame(2, |env| {
+            let java_ids = env.new_long_array(ids.len() as jint)?;
+            let java_scores = env.new_float_array(scores.len() as jint)?;
+            env.set_long_array_region(&java_ids, 0, &ids)?;
+            env.set_float_array_region(&java_scores, 0, &scores)?;
+            env.set_object_array_element(&java_rows, query_index, java_ids)?;
+            env.set_object_array_element(&java_distances, query_index, java_scores)?;
+            Ok::<(), Error>(())
+        })?;
+    }
+    let metric = match metric {
+        DistanceType::L2 => "L2",
+        DistanceType::Cosine => "Cosine",
+        DistanceType::Dot => "Dot",
+        DistanceType::Hamming => "Hamming",
+    };
+    let java_metric = env
+        .get_static_field(
+            "org/lance/index/DistanceType",
+            metric,
+            "Lorg/lance/index/DistanceType;",
+        )?
+        .l()?;
+    Ok(env.new_object(
+        "org/lance/index/vector/VectorIndexCandidates",
+        "(Lorg/lance/index/DistanceType;F[[J[[F)V",
+        &[
+            JValue::Object(&java_metric),
+            JValue::Float(scale),
+            JValue::Object(&java_rows),
+            JValue::Object(&java_distances),
+        ],
+    )?)
+}
 
 impl BlockingDataset {
     pub fn list_indexes(&self) -> Result<Arc<Vec<IndexMetadata>>> {
