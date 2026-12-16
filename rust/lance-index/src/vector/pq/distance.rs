@@ -4,6 +4,7 @@
 use core::panic;
 
 use super::utils::get_sub_vector_centroids;
+use crate::vector::canonical::{canonical_dot_f32_x8_no_fma, canonical_l2_f32_x8_no_fma};
 use lance_linalg::distance::{
     Dot, L2, dot::DotPrepared, dot_distance_batch_into, l2::L2Prepared, l2_distance_batch_into,
 };
@@ -47,6 +48,60 @@ pub fn build_distance_table_l2_impl<const NUM_BITS: u32, T: L2>(
         let subvec_centroids =
             get_sub_vector_centroids::<NUM_BITS, _>(codebook, dimension, num_sub_vectors, i);
         l2_distance_batch_into(sub_vec, subvec_centroids, sub_vector_length, distances);
+    }
+    result
+}
+
+/// Build a canonical cross-ISA (`CanonicalF32x8NoFma`) L2 distance table from an
+/// `f32` query to each PQ sub-vector centroid using portable non-FMA arithmetic.
+pub fn build_distance_table_l2_canonical(
+    codebook: &[f32],
+    num_bits: u32,
+    num_sub_vectors: usize,
+    query: &[f32],
+) -> Vec<f32> {
+    let dimension = query.len();
+    let sub_vector_length = dimension / num_sub_vectors;
+    let num_centroids = 2_usize.pow(num_bits);
+    let mut result = vec![0.0_f32; num_sub_vectors * num_centroids];
+    for (i, (sub_vec, distances)) in query
+        .chunks_exact(sub_vector_length)
+        .zip(result.chunks_exact_mut(num_centroids))
+        .enumerate()
+    {
+        let block_start = i * num_centroids * sub_vector_length;
+        for (c, dist_slot) in distances.iter_mut().enumerate() {
+            let c_start = block_start + c * sub_vector_length;
+            let centroid = &codebook[c_start..c_start + sub_vector_length];
+            *dist_slot = canonical_l2_f32_x8_no_fma(sub_vec, centroid);
+        }
+    }
+    result
+}
+
+/// Build a canonical cross-ISA (`CanonicalF32x8NoFma`) Dot distance table from an
+/// `f32` query to each PQ sub-vector centroid using portable non-FMA arithmetic.
+pub fn build_distance_table_dot_canonical(
+    codebook: &[f32],
+    num_bits: u32,
+    num_sub_vectors: usize,
+    query: &[f32],
+) -> Vec<f32> {
+    let dimension = query.len();
+    let sub_vector_length = dimension / num_sub_vectors;
+    let num_centroids = 2_usize.pow(num_bits);
+    let mut result = vec![0.0_f32; num_sub_vectors * num_centroids];
+    for (i, (sub_vec, distances)) in query
+        .chunks_exact(sub_vector_length)
+        .zip(result.chunks_exact_mut(num_centroids))
+        .enumerate()
+    {
+        let block_start = i * num_centroids * sub_vector_length;
+        for (c, dist_slot) in distances.iter_mut().enumerate() {
+            let c_start = block_start + c * sub_vector_length;
+            let centroid = &codebook[c_start..c_start + sub_vector_length];
+            *dist_slot = 1.0_f32 - canonical_dot_f32_x8_no_fma(sub_vec, centroid);
+        }
     }
     result
 }

@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Canonical deterministic Float32 compute profile (`CanonicalF32x8NoFma`) for
+//! cross-ISA reproducible vector search pagination (`CursorState::VectorFrontier`).
+//!
+//! Uses fixed 8-lane `[f32; 8]` non-FMA IEEE-754 `mul + add` with a fixed binary-tree
+//! reduction so distance scores and matrix rotations produce bit-for-bit identical
+//! `f32` outputs across x86-SSE/AVX2/AVX-512 and ARM64-NEON hosts.
+
+use arrow_array::{Array, FixedSizeListArray, Float16Array, Float32Array, Float64Array};
+use arrow_schema::DataType;
+use lance_core::{Error, Result};
+use lance_linalg::distance::MetricType;
+
+/// Map an IEEE-754 `f32` (with `-0.0` normalized to `+0.0`) onto a monotonically
+/// ascending `u32` total-order key.
+#[inline]
+pub fn f32_to_total_order_u32(value: f32) -> u32 {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    let bits = normalized.to_bits();
+    if (bits & 0x8000_0000) != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    }
+}
+
+/// Inverse of [`f32_to_total_order_u32`].
+#[inline]
+pub fn total_order_u32_to_f32(key: u32) -> f32 {
+    let bits = if (key & 0x8000_0000) != 0 {
+        key ^ 0x8000_0000
+    } else {
+        !key
+    };
+    f32::from_bits(bits)
+}
+
+#[inline(never)]
+fn reduce8(acc: [f32; 8]) -> f32 {
+    let s01 = acc[0] + acc[1];
+    let s23 = acc[2] + acc[3];
+    let s45 = acc[4] + acc[5];
+    let s67 = acc[6] + acc[7];
+    let s03 = s01 + s23;
+    let s47 = s45 + s67;
+    s03 + s47
+}
+
+/// Canonical squared L2 distance (`CanonicalF32x8NoFma`): 8-lane non-FMA `mul + add`
+/// with fixed binary-tree reduction.
+#[inline(never)]
+pub fn canonical_l2_f32_x8_no_fma(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = [0.0_f32; 8];
+    let mut i = 0usize;
+    let len = a.len();
+    while i + 8 <= len {
+        for lane in 0..8 {
+            let d = a[i + lane] - b[i + lane];
+            let sq = d * d;
+            acc[lane] += sq;
+        }
+        i += 8;
+    }
+    let mut lane = 0usize;
+    while i < len {
+        let d = a[i] - b[i];
+        let sq = d * d;
+        acc[lane] += sq;
+        i += 1;
+        lane += 1;
+    }
+    reduce8(acc)
+}
+
+/// Canonical inner product (`CanonicalF32x8NoFma`): 8-lane non-FMA `mul + add`
+/// with fixed binary-tree reduction.
+#[inline(never)]
+pub fn canonical_dot_f32_x8_no_fma(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = [0.0_f32; 8];
+    let mut i = 0usize;
+    let len = a.len();
+    while i + 8 <= len {
+        for lane in 0..8 {
+            let prod = a[i + lane] * b[i + lane];
+            acc[lane] += prod;
+        }
+        i += 8;
+    }
+    let mut lane = 0usize;
+    while i < len {
+        let prod = a[i] * b[i];
+        acc[lane] += prod;
+        i += 1;
+        lane += 1;
+    }
+    reduce8(acc)
+}
+
+/// Canonical squared L2 norm (`CanonicalF32x8NoFma`).
+#[inline(never)]
+pub fn canonical_norm_sq_f32_x8_no_fma(a: &[f32]) -> f32 {
+    let mut acc = [0.0_f32; 8];
+    let mut i = 0usize;
+    let len = a.len();
+    while i + 8 <= len {
+        for lane in 0..8 {
+            let v = a[i + lane];
+            let sq = v * v;
+            acc[lane] += sq;
+        }
+        i += 8;
+    }
+    let mut lane = 0usize;
+    while i < len {
+        let v = a[i];
+        let sq = v * v;
+        acc[lane] += sq;
+        i += 1;
+        lane += 1;
+    }
+    reduce8(acc)
+}
+
+/// Canonical distance for `L2`, `Cosine`, or `Dot` under `CanonicalF32x8NoFma`.
+pub fn canonical_distance_f32_x8_no_fma(metric: MetricType, a: &[f32], b: &[f32]) -> Result<f32> {
+    if a.len() != b.len() {
+        return Err(Error::invalid_input(format!(
+            "vector dimension mismatch: {} vs {}",
+            a.len(),
+            b.len()
+        )));
+    }
+    match metric {
+        MetricType::L2 => Ok(canonical_l2_f32_x8_no_fma(a, b)),
+        MetricType::Dot => Ok(1.0_f32 - canonical_dot_f32_x8_no_fma(a, b)),
+        MetricType::Cosine => {
+            let na = canonical_norm_sq_f32_x8_no_fma(a).sqrt();
+            let nb = canonical_norm_sq_f32_x8_no_fma(b).sqrt();
+            let denom = na * nb;
+            if denom == 0.0_f32 {
+                Ok(1.0_f32)
+            } else {
+                Ok(1.0_f32 - (canonical_dot_f32_x8_no_fma(a, b) / denom))
+            }
+        }
+        other => Err(Error::not_supported(format!(
+            "canonical vector pagination does not support metric {other:?}"
+        ))),
+    }
+}
+
+/// Convert a float Arrow array (`Float16`, `Float32`, `Float64`) into `Vec<f32>`.
+pub fn array_to_f32_vec(array: &dyn Array) -> Result<Vec<f32>> {
+    match array.data_type() {
+        DataType::Float32 => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| Error::internal("expected Float32Array".to_owned()))?;
+            Ok(arr.values().to_vec())
+        }
+        DataType::Float16 => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Float16Array>()
+                .ok_or_else(|| Error::internal("expected Float16Array".to_owned()))?;
+            Ok(arr.values().iter().map(|v| v.to_f32()).collect())
+        }
+        DataType::Float64 => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| Error::internal("expected Float64Array".to_owned()))?;
+            Ok(arr.values().iter().map(|&v| v as f32).collect())
+        }
+        other => Err(Error::not_supported(format!(
+            "canonical vector pagination requires Float16/Float32/Float64 vectors, got {other:?}"
+        ))),
+    }
+}
+
+/// Copy one row of a float `FixedSizeListArray` into `buf` as `f32`.
+pub fn fsl_row_to_f32_buf(fsl: &FixedSizeListArray, row: usize, buf: &mut Vec<f32>) -> Result<()> {
+    let dim = fsl.value_length() as usize;
+    let start = (fsl.offset() + row) * dim;
+    let end = start + dim;
+    buf.clear();
+    match fsl.value_type() {
+        DataType::Float32 => {
+            let arr = fsl
+                .values()
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| Error::internal("expected Float32Array values".to_owned()))?;
+            buf.extend_from_slice(&arr.values()[start..end]);
+            Ok(())
+        }
+        DataType::Float16 => {
+            let arr = fsl
+                .values()
+                .as_any()
+                .downcast_ref::<Float16Array>()
+                .ok_or_else(|| Error::internal("expected Float16Array values".to_owned()))?;
+            buf.extend(arr.values()[start..end].iter().map(|v| v.to_f32()));
+            Ok(())
+        }
+        DataType::Float64 => {
+            let arr = fsl
+                .values()
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| Error::internal("expected Float64Array values".to_owned()))?;
+            buf.extend(arr.values()[start..end].iter().map(|&v| v as f32));
+            Ok(())
+        }
+        other => Err(Error::not_supported(format!(
+            "canonical vector pagination requires Float16/Float32/Float64 vectors, got {other:?}"
+        ))),
+    }
+}
+
+/// Score a single row of `fsl` against `query` under `CanonicalF32x8NoFma`.
+/// Returns `Ok(None)` when the row is null or yields a non-finite distance.
+pub fn canonical_score_fsl_row(
+    metric: MetricType,
+    query: &[f32],
+    fsl: &FixedSizeListArray,
+    row: usize,
+    scratch: &mut Vec<f32>,
+) -> Result<Option<f32>> {
+    if fsl.is_null(row) {
+        return Ok(None);
+    }
+    let dim = fsl.value_length() as usize;
+    let dist = if fsl.value_type() == DataType::Float32 {
+        let arr = fsl
+            .values()
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .ok_or_else(|| Error::internal("expected Float32Array values".to_owned()))?;
+        let start = (fsl.offset() + row) * dim;
+        canonical_distance_f32_x8_no_fma(metric, query, &arr.values()[start..start + dim])?
+    } else {
+        fsl_row_to_f32_buf(fsl, row, scratch)?;
+        canonical_distance_f32_x8_no_fma(metric, query, scratch)?
+    };
+    if dist.is_finite() {
+        Ok(Some(dist))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_order_key_monotonic_and_signed_zero_normalized() {
+        assert_eq!(f32_to_total_order_u32(-0.0), f32_to_total_order_u32(0.0));
+        let samples = [
+            f32::NEG_INFINITY,
+            -1e10_f32,
+            -1.0,
+            -1e-10,
+            0.0,
+            1e-10,
+            1.0,
+            1e10,
+            f32::INFINITY,
+        ];
+        for win in samples.windows(2) {
+            assert!(f32_to_total_order_u32(win[0]) < f32_to_total_order_u32(win[1]));
+            assert_eq!(
+                total_order_u32_to_f32(f32_to_total_order_u32(win[0])),
+                win[0]
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_l2_dot_cosine_values() {
+        let a = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        let b = vec![9.0_f32, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+        assert_eq!(canonical_l2_f32_x8_no_fma(&a, &b), 240.0);
+        assert_eq!(canonical_dot_f32_x8_no_fma(&a, &b), 165.0);
+        assert_eq!(
+            canonical_distance_f32_x8_no_fma(MetricType::Dot, &a, &b).unwrap(),
+            -164.0
+        );
+        assert!(
+            canonical_distance_f32_x8_no_fma(MetricType::Cosine, &a, &a)
+                .unwrap()
+                .abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn canonical_l2_and_pq_table_use_exact_non_fma_rounding() {
+        // Differences `[0.1f32, 0.06f32]` diverge between fused FMA (`0.01360000111`)
+        // and separately rounded IEEE-754 `mul + add` (`0.01360000018`).
+        let q = [0.1_f32, 0.06_f32];
+        let z = [0.0_f32, 0.0_f32];
+        let expected_no_fma = (0.1_f32 * 0.1_f32) + (0.06_f32 * 0.06_f32);
+        let fused = 0.1_f32.mul_add(0.1_f32, 0.06_f32 * 0.06_f32);
+        assert_ne!(expected_no_fma.to_bits(), fused.to_bits());
+
+        let got = canonical_l2_f32_x8_no_fma(&q, &z);
+        assert_eq!(got.to_bits(), expected_no_fma.to_bits());
+
+        // PQ canonical L2 distance table must preserve the exact same non-FMA bits.
+        let mut codebook = vec![0.0_f32; 16 * 2];
+        codebook[2] = 0.0_f32;
+        codebook[3] = 0.0_f32;
+        let table =
+            crate::vector::pq::distance::build_distance_table_l2_canonical(&codebook, 4, 1, &q);
+        assert_eq!(table[0].to_bits(), expected_no_fma.to_bits());
+    }
+}

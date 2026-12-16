@@ -163,6 +163,10 @@ impl FlatFloatStorage {
 impl VectorStore for FlatFloatStorage {
     type DistanceCalculator<'a> = FlatFloatDistanceCalc<'a>;
 
+    fn canonical_flat_vectors(&self) -> Option<&FixedSizeListArray> {
+        Some(self.vectors.as_ref())
+    }
+
     fn to_batches(&self) -> Result<impl Iterator<Item = RecordBatch>> {
         Ok([self.batch.clone()].into_iter())
     }

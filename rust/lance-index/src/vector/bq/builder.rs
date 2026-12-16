@@ -922,6 +922,42 @@ impl RabitQuantizer {
         }
     }
 
+    /// Canonical cross-ISA (`CanonicalF32x8NoFma`) centroid rotation isolated from
+    /// native SIMD/FMA search caches.
+    pub fn canonical_rotate_single_fsl_to_f32_validated(
+        &self,
+        centroids: &FixedSizeListArray,
+        row_idx: usize,
+    ) -> Box<[f32]> {
+        debug_assert!(row_idx < centroids.len());
+        match self.rotation_type() {
+            RQRotationType::Fast => self.rotate_single_fsl_to_f32_validated(centroids, row_idx),
+            RQRotationType::Matrix => {
+                let dim = self.dim();
+                let code_dim = self.code_dim();
+                let mut row_f32 = Vec::with_capacity(dim);
+                crate::vector::canonical::fsl_row_to_f32_buf(centroids, row_idx, &mut row_f32)
+                    .expect("validated centroid float values");
+                let rotate_mat = self
+                    .metadata_ref()
+                    .rotate_mat
+                    .as_ref()
+                    .expect("RabitQ dense rotation metadata not loaded");
+                let mut mat_row = Vec::with_capacity(rotate_mat.value_length() as usize);
+                let mut out = vec![0.0_f32; code_dim];
+                for (r, dst) in out.iter_mut().enumerate() {
+                    crate::vector::canonical::fsl_row_to_f32_buf(rotate_mat, r, &mut mat_row)
+                        .expect("validated rotation matrix float values");
+                    *dst = crate::vector::canonical::canonical_dot_f32_x8_no_fma(
+                        &mat_row[..dim],
+                        &row_f32[..dim],
+                    );
+                }
+                out.into_boxed_slice()
+            }
+        }
+    }
+
     pub fn rotate_fsl_to_f32(&self, vectors: &FixedSizeListArray) -> Result<Vec<f32>> {
         match vectors.value_type() {
             DataType::Float16 => self.rotate_fsl_to_f32_typed::<Float16Type>(vectors),

@@ -53,6 +53,7 @@ use lance_datafusion::exec::{
 use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::inverted::query::FtsSearchAfter;
 use lance_index::scalar::inverted::{DOC_INDEX_COL, SCORE_COL, SCORE_FIELD};
+use lance_index::vector::DIST_COL;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
@@ -710,7 +711,7 @@ fn approx_array_value_bytes(col: &dyn Array, row: usize) -> usize {
 }
 
 /// Estimate the payload byte size of a single row `row` in `batch`.
-fn approx_row_bytes(batch: &RecordBatch, row: usize) -> usize {
+pub(super) fn approx_row_bytes(batch: &RecordBatch, row: usize) -> usize {
     batch
         .columns()
         .iter()
@@ -998,18 +999,23 @@ pub(super) fn encode_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn build_addr_source_batch(addrs: &[u64], scores: Option<&[f32]>) -> Result<RecordBatch> {
-    if let Some(scores) = scores {
-        debug_assert_eq!(addrs.len(), scores.len());
-        let schema = Arc::new(ArrowSchema::new(vec![
-            ROW_ADDR_FIELD.clone(),
-            SCORE_FIELD.clone(),
-        ]));
+fn build_addr_source_batch_with_column(
+    addrs: &[u64],
+    metric_col: Option<(&str, &[f32])>,
+) -> Result<RecordBatch> {
+    if let Some((col_name, values)) = metric_col {
+        debug_assert_eq!(addrs.len(), values.len());
+        let metric_field = if col_name == SCORE_COL {
+            SCORE_FIELD.clone()
+        } else {
+            arrow_schema::Field::new(col_name, DataType::Float32, true)
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![ROW_ADDR_FIELD.clone(), metric_field]));
         RecordBatch::try_new(
             schema,
             vec![
                 Arc::new(UInt64Array::from(addrs.to_vec())) as ArrayRef,
-                Arc::new(Float32Array::from(scores.to_vec())) as ArrayRef,
+                Arc::new(Float32Array::from(values.to_vec())) as ArrayRef,
             ],
         )
         .map_err(Error::from)
@@ -1318,6 +1324,7 @@ impl Scanner {
         expr_filter: Option<&Expr>,
         order_by: Option<&[ResolvedOrderColumn]>,
         fts_query_fp: Option<&[u8]>,
+        vector_query_fp: Option<&[u8]>,
     ) -> String {
         let mut owned: Vec<(&str, Vec<u8>)> = Vec::new();
         owned.push(("cursor_kind", cursor_kind.as_bytes().to_vec()));
@@ -1344,6 +1351,9 @@ impl Scanner {
             if let Some(index_name) = self.fts_index_name() {
                 owned.push(("fts_index_name", index_name.as_bytes().to_vec()));
             }
+        }
+        if let Some(vec_bytes) = vector_query_fp {
+            owned.push(("vector_query", vec_bytes.to_vec()));
         }
         if let Some(max_results) = page_req.max_results {
             owned.push(("max_results", (max_results as u64).to_le_bytes().to_vec()));
@@ -1416,11 +1426,33 @@ impl Scanner {
         }
         self.validate_options()?;
 
-        // 2. Closed-world scope allowlist (ScanKeyset, OrderKeyset, and FtsSearchAfter).
+        // 2. Closed-world scope allowlist (ScanKeyset, OrderKeyset, FtsSearchAfter, VectorFrontier).
         if self.nearest.is_some() {
-            return Err(unsupported(
-                "vector search cursor pagination is not supported in Phase 2",
-            ));
+            if self.full_text_query.is_some() {
+                return Err(unsupported(
+                    "hybrid vector + full-text search cursor pagination is not supported yet",
+                ));
+            }
+            if self.ordering.as_deref().is_some_and(|o| !o.is_empty()) {
+                return Err(unsupported(
+                    "combining nearest with order_by is not supported for cursor pagination",
+                ));
+            }
+            if self.is_batch_nearest || self.nearest_query_count > 1 {
+                return Err(unsupported(
+                    "batch vector search does not support cursor pagination",
+                ));
+            }
+            if self.nearest_refine.is_some() || self.quantized_refine_factor.is_some() {
+                return Err(unsupported(
+                    "cross-column or quantized_refine_factor vector search does not support cursor pagination",
+                ));
+            }
+            if meta_req.total_hits != TrackTotalHits::Off {
+                return Err(MetadataExecutionError::UnsupportedMetadata(
+                    "total_hits requires a visible row-level scalar or simple lexical scan".into(),
+                ));
+            }
         }
         if self.full_text_query.is_some() && self.ordering.as_deref().is_some_and(|o| !o.is_empty())
         {
@@ -1515,7 +1547,31 @@ impl Scanner {
             }
         }
 
-        // 5. Resolve FTS query (when present) or `order_by` schema.
+        // 5. Resolve vector query, FTS query, or `order_by` schema.
+        let (resolved_vector, vector_query_fp) = match &self.nearest {
+            Some(q) => {
+                if !self.prefilter && !self.filter.is_none() {
+                    return Err(unsupported(
+                        "vector search cursor pagination with a filter requires prefilter(true)",
+                    ));
+                }
+                if let Some(expr) = &expr_filter
+                    && expr
+                        .column_refs()
+                        .iter()
+                        .any(|column| column.name == DIST_COL)
+                {
+                    return Err(unsupported(
+                        "vector search cursor pagination cannot filter on _distance",
+                    ));
+                }
+                let resolved = self.resolve_vector_frontier_query(q, page_req).await?;
+                let fp = resolved.encode_canonical_fingerprint();
+                (Some(resolved), Some(fp))
+            }
+            None => (None, None),
+        };
+
         let (resolved_fts, fts_query_fp) = match &self.full_text_query {
             Some(fts) => {
                 if fts.limit.is_some() {
@@ -1620,7 +1676,9 @@ impl Scanner {
             }
             _ => None,
         };
-        let cursor_kind = if resolved_fts.is_some() {
+        let cursor_kind = if resolved_vector.is_some() {
+            "vector_frontier"
+        } else if resolved_fts.is_some() {
             "fts_search_after"
         } else if order_cols.is_some() {
             "order_keyset"
@@ -1633,6 +1691,7 @@ impl Scanner {
             expr_filter.as_ref(),
             order_cols.as_deref(),
             fts_query_fp.as_deref(),
+            vector_query_fp.as_deref(),
         );
 
         // 6. Decode and validate incoming page_token (if non-empty).
@@ -1727,6 +1786,36 @@ impl Scanner {
                 counter,
                 token_slot,
             ));
+        }
+
+        if let Some(resolved_vector) = resolved_vector {
+            let resume = match incoming_token.as_ref().map(|t| &t.cursor) {
+                None => None,
+                Some(CursorState::VectorFrontier(vf)) => Some((**vf).clone()),
+                Some(_) => {
+                    return Err(pagination_err(PaginationError::QueryMismatch {
+                        message: "page_token cursor kind does not match vector search query"
+                            .to_owned(),
+                    }));
+                }
+            };
+            return self
+                .execute_vector_frontier_page(
+                    &base_scanner,
+                    resolved_vector,
+                    page_req,
+                    page_limit,
+                    emitted_before,
+                    resume,
+                    snapshot_version,
+                    &snapshot_id,
+                    query_fp,
+                    counter,
+                    options,
+                    context,
+                )
+                .boxed()
+                .await;
         }
 
         if let Some(resolved_fts) = resolved_fts {
@@ -2450,11 +2539,40 @@ impl Scanner {
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
     ) -> Result<(Vec<u64>, Vec<usize>, bool, bool)> {
+        self.inspect_blob_page_plan_with_budget(
+            addrs,
+            scores.map(|s| (SCORE_COL, s)),
+            max_page_bytes,
+            false,
+            0,
+            options,
+            context,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn inspect_blob_page_plan_with_budget(
+        &self,
+        addrs: &[u64],
+        metric_col: Option<(&str, &[f32])>,
+        max_page_bytes: Option<usize>,
+        page_already_has_rows: bool,
+        initial_used_bytes: usize,
+        options: LanceExecutionOptions,
+        context: Arc<TaskContext>,
+    ) -> Result<(Vec<u64>, Vec<usize>, bool, bool)> {
         let Some(budget) = max_page_bytes else {
             return Ok((addrs.to_vec(), Vec::new(), false, false));
         };
-        if addrs.len() <= 1 || !self.has_materialized_blob_projection() {
+        if addrs.is_empty()
+            || (!page_already_has_rows && addrs.len() <= 1)
+            || !self.has_materialized_blob_projection()
+        {
             return Ok((addrs.to_vec(), Vec::new(), false, false));
+        }
+        if page_already_has_rows && initial_used_bytes >= budget {
+            return Ok((Vec::new(), Vec::new(), true, false));
         }
 
         let orig_proj = &self.projection_plan.physical_projection;
@@ -2463,7 +2581,7 @@ impl Scanner {
             .clone()
             .with_blob_handling(BlobHandling::AllDescriptions);
 
-        let addr_batch = build_addr_source_batch(addrs, scores)?;
+        let addr_batch = build_addr_source_batch_with_column(addrs, metric_col)?;
         let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
         let mut desc_plan = self.take(source.clone(), desc_proj)?;
         if self.projection_plan.must_add_row_offset {
@@ -2572,7 +2690,7 @@ impl Scanner {
         let desc_stream = execute_plan_with_context(desc_plan, options, context)?;
         let desc_batches: Vec<RecordBatch> = desc_stream.try_collect().await?;
 
-        let mut cumulative: usize = 0;
+        let mut cumulative: usize = initial_used_bytes;
         let mut keep_count: usize = 0;
         let mut row_known_bytes: Vec<usize> = Vec::with_capacity(addrs.len());
         let mut incremental_hydration = has_custom_output_exprs;
@@ -2624,7 +2742,7 @@ impl Scanner {
                         }
                     }
                 }
-                if keep_count > 0
+                if (page_already_has_rows || keep_count > 0)
                     && (row_cannot_establish_fit || cumulative.saturating_add(row_bytes) > budget)
                 {
                     return Ok((
@@ -2659,11 +2777,11 @@ impl Scanner {
     async fn hydrate_addr_slice(
         &self,
         addrs: &[u64],
-        scores: Option<&[f32]>,
+        metric_col: Option<(&str, &[f32])>,
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
     ) -> Result<(Vec<RecordBatch>, SchemaRef)> {
-        let addr_batch = build_addr_source_batch(addrs, scores)?;
+        let addr_batch = build_addr_source_batch_with_column(addrs, metric_col)?;
         let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
 
         let mut plan = self.take(source, self.projection_plan.physical_projection.clone())?;
@@ -2693,33 +2811,71 @@ impl Scanner {
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
     ) -> Result<(Vec<RecordBatch>, usize, bool, SchemaRef)> {
+        let (batches, delivered_rows, _bytes, truncated, schema) = self
+            .hydrate_ordered_addrs_with_budget(
+                base_scanner,
+                addrs,
+                scores.map(|s| (SCORE_COL, s)),
+                row_known_bytes,
+                max_page_bytes,
+                false,
+                0,
+                incremental_hydration,
+                options,
+                context,
+            )
+            .await?;
+        Ok((batches, delivered_rows, truncated, schema))
+    }
+
+    /// Hydrate projected user columns for an exact ordered slice of physical
+    /// `_rowaddr`s carrying an optional metric column (`_score` or `_distance`),
+    /// propagating outer page progress (`page_already_has_rows`, `initial_used_bytes`)
+    /// so cross-band hydration never breaches `max_page_bytes` once row 0 of the
+    /// overall page has been admitted.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn hydrate_ordered_addrs_with_budget(
+        &self,
+        base_scanner: &Self,
+        addrs: &[u64],
+        metric_col: Option<(&str, &[f32])>,
+        row_known_bytes: &[usize],
+        max_page_bytes: Option<usize>,
+        page_already_has_rows: bool,
+        initial_used_bytes: usize,
+        incremental_hydration: bool,
+        options: LanceExecutionOptions,
+        context: Arc<TaskContext>,
+    ) -> Result<(Vec<RecordBatch>, usize, usize, bool, SchemaRef)> {
         if addrs.is_empty() {
             let schema = self.paginated_output_schema(base_scanner).await?;
-            return Ok((Vec::new(), 0, false, schema));
+            return Ok((Vec::new(), 0, initial_used_bytes, false, schema));
         }
 
         let mut batches = Vec::new();
         let mut delivered_rows: usize = 0;
-        let mut cumulative_bytes: usize = 0;
+        let mut cumulative_bytes: usize = initial_used_bytes;
         let mut truncated_by_bytes = false;
         let out_schema: SchemaRef;
 
         if incremental_hydration
             && let Some(budget) = max_page_bytes
-            && addrs.len() > 1
+            && (page_already_has_rows || addrs.len() > 1)
         {
             let mut resolved_schema: Option<SchemaRef> = None;
             for (idx, &addr) in addrs.iter().enumerate() {
                 let next_min_bytes = row_known_bytes.get(idx).copied().unwrap_or(0);
-                if idx > 0
+                if (page_already_has_rows || idx > 0)
                     && (cumulative_bytes >= budget
                         || cumulative_bytes.saturating_add(next_min_bytes) > budget)
                 {
                     truncated_by_bytes = true;
                     break;
                 }
-                let addr_batch =
-                    build_addr_source_batch(&[addr], scores.map(|s| &s[idx..idx + 1]))?;
+                let addr_batch = build_addr_source_batch_with_column(
+                    &[addr],
+                    metric_col.map(|(n, s)| (n, &s[idx..idx + 1])),
+                )?;
                 let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
                 let mut take_plan =
                     self.take(source, self.projection_plan.physical_projection.clone())?;
@@ -2741,7 +2897,7 @@ impl Scanner {
                 while let Some(phys_batch) = take_stream.try_next().await? {
                     for r in 0..phys_batch.num_rows() {
                         let single_phys = phys_batch.slice(r, 1);
-                        let allow_truncate = delivered_rows > 0;
+                        let allow_truncate = page_already_has_rows || delivered_rows > 0;
                         let remaining_budget = budget.saturating_sub(cumulative_bytes);
                         match eval_single_row_with_budget(
                             &single_phys,
@@ -2794,11 +2950,12 @@ impl Scanner {
             let mut resolved_schema: Option<SchemaRef> = None;
 
             while offset < addrs.len() {
-                if delivered_rows > 0 && cumulative_bytes >= budget {
+                if (page_already_has_rows || delivered_rows > 0) && cumulative_bytes >= budget {
                     truncated_by_bytes = true;
                     break;
                 }
-                let est_remaining_rows = cumulative_bytes
+                let local_bytes = cumulative_bytes.saturating_sub(initial_used_bytes);
+                let est_remaining_rows = local_bytes
                     .checked_div(delivered_rows)
                     .map(|avg| (budget.saturating_sub(cumulative_bytes) / avg.max(1)).max(1))
                     .unwrap_or(chunk_cap);
@@ -2808,9 +2965,9 @@ impl Scanner {
                     .min(max_batch)
                     .max(1);
                 let chunk = &addrs[offset..offset + chunk_len];
-                let score_chunk = scores.map(|s| &s[offset..offset + chunk_len]);
+                let metric_chunk = metric_col.map(|(n, s)| (n, &s[offset..offset + chunk_len]));
 
-                let addr_batch = build_addr_source_batch(chunk, score_chunk)?;
+                let addr_batch = build_addr_source_batch_with_column(chunk, metric_chunk)?;
                 let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
                 let mut take_plan =
                     self.take(source, self.projection_plan.physical_projection.clone())?;
@@ -2834,7 +2991,7 @@ impl Scanner {
                     if phys_batch.num_rows() == 0 {
                         continue;
                     }
-                    if delivered_rows > 0 && cumulative_bytes >= budget {
+                    if (page_already_has_rows || delivered_rows > 0) && cumulative_bytes >= budget {
                         truncated_by_bytes = true;
                         chunk_truncated = true;
                         break;
@@ -2845,7 +3002,7 @@ impl Scanner {
                             let mut partial_bytes = 0usize;
                             for r in 0..proj_batch.num_rows() {
                                 let rb = approx_row_bytes(&proj_batch, r);
-                                if (delivered_rows > 0 || fit_rows > 0)
+                                if (page_already_has_rows || delivered_rows > 0 || fit_rows > 0)
                                     && cumulative_bytes
                                         .saturating_add(partial_bytes)
                                         .saturating_add(rb)
@@ -2880,13 +3037,15 @@ impl Scanner {
                         }
                         Err(_) => {
                             for r in 0..phys_batch.num_rows() {
-                                if delivered_rows > 0 && cumulative_bytes >= budget {
+                                if (page_already_has_rows || delivered_rows > 0)
+                                    && cumulative_bytes >= budget
+                                {
                                     truncated_by_bytes = true;
                                     chunk_truncated = true;
                                     break;
                                 }
                                 let single_phys = phys_batch.slice(r, 1);
-                                let allow_truncate = delivered_rows > 0;
+                                let allow_truncate = page_already_has_rows || delivered_rows > 0;
                                 let remaining_budget = budget.saturating_sub(cumulative_bytes);
                                 match eval_single_row_with_budget(
                                     &single_phys,
@@ -2935,7 +3094,7 @@ impl Scanner {
             };
         } else {
             let (raw_batches, schema) = self
-                .hydrate_addr_slice(addrs, scores, options, context)
+                .hydrate_addr_slice(addrs, metric_col, options, context)
                 .await?;
             out_schema = schema;
             for batch in raw_batches {
@@ -2946,7 +3105,13 @@ impl Scanner {
             }
         }
 
-        Ok((batches, delivered_rows, truncated_by_bytes, out_schema))
+        Ok((
+            batches,
+            delivered_rows,
+            cumulative_bytes,
+            truncated_by_bytes,
+            out_schema,
+        ))
     }
 }
 

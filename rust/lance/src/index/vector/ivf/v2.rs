@@ -1084,16 +1084,16 @@ impl PartitionRows {
     }
 
     /// The smallest `distance(offset)` over each row's vectors, in `row_ids` order.
-    fn min_per_row(&self, distance: impl Fn(u32) -> f32) -> Vec<f32> {
+    fn min_per_row(&self, mut distance: impl FnMut(u32) -> f32) -> Vec<f32> {
         let mut start = 0;
         self.group_ends
             .iter()
             .map(|&end| {
                 let end = end as usize;
-                let closest = self.offsets[start..end]
-                    .iter()
-                    .map(|&offset| distance(offset))
-                    .fold(f32::INFINITY, f32::min);
+                let mut closest = f32::INFINITY;
+                for &offset in &self.offsets[start..end] {
+                    closest = closest.min(distance(offset));
+                }
                 start = end;
                 closest
             })
@@ -3951,6 +3951,159 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                         );
                         rows.min_per_row(|offset| scratch.distances[offset as usize])
                     })
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(PartitionRowDistances {
+            row_ids: rows.row_ids,
+            distances,
+        })
+    }
+
+    fn score_prepared_partition_rows_canonical(
+        &self,
+        prepared: PreparedPartitionRows,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<PartitionRowDistances> {
+        let PartitionRowsScan {
+            partition_id,
+            part_entry,
+            pre_filter,
+            partition_centroid,
+            queries,
+            _in_flight,
+        } = *prepared
+            .handle
+            .downcast::<PartitionRowsScan<S, Q>>()
+            .map_err(|_| Error::internal("failed to downcast prepared partition rows"))?;
+        if queries.is_empty() || pre_filter.selects_nothing() {
+            return Ok(PartitionRowDistances {
+                row_ids: Arc::from([]),
+                distances: vec![Vec::new(); queries.len()],
+            });
+        }
+        let _search_timer = IndexTimer::new(metrics, IndexTiming::Search);
+        let storage = &part_entry.storage;
+        let mask = (!pre_filter.is_empty()).then(|| pre_filter.mask());
+        let rows = PartitionRows::new(storage.row_ids(), mask.as_deref());
+        metrics.record_comparisons(rows.num_vectors() * queries.len());
+
+        // Path 1: IVF_FLAT — score directly with CanonicalF32x8NoFma (cross-ISA bit-identical).
+        if let Some(vectors) = storage.canonical_flat_vectors() {
+            let metric = storage.distance_type();
+            let mut row_scratch = Vec::with_capacity(vectors.value_length() as usize);
+            let mut distances = Vec::with_capacity(queries.len());
+            for (_query, original_key) in queries {
+                let query_f32 =
+                    lance_index::vector::canonical::array_to_f32_vec(original_key.as_ref())?;
+                let per_row = rows.min_per_row(|offset| {
+                    lance_index::vector::canonical::canonical_score_fsl_row(
+                        metric,
+                        &query_f32,
+                        vectors,
+                        offset as usize,
+                        &mut row_scratch,
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(f32::NAN)
+                });
+                distances.push(per_row);
+            }
+            return Ok(PartitionRowDistances {
+                row_ids: rows.row_ids,
+                distances,
+            });
+        }
+
+        // Path 2: IVF_RQ — isolate canonical rotated centroid & query context from native
+        // `self.rq_search_cache` so native AVX-512/FMA rotations are never reused.
+        if Q::quantization_type() == QuantizationType::Rabit {
+            let rq_opt = match self.storage.quantizer()? {
+                Quantizer::Rabit(rq) => Some(rq),
+                _ => None,
+            };
+            let canonical_rotated_centroid: Option<Box<[f32]>> = if !self.use_query_residual
+                && S::name() != HNSW::name()
+                && let Some(rq) = rq_opt.as_ref()
+                && let Some(centroids) = self.ivf.centroids.as_ref()
+                && partition_id < centroids.len()
+                && rq.validate_centroid_rotation(centroids).is_ok()
+            {
+                Some(rq.canonical_rotate_single_fsl_to_f32_validated(centroids, partition_id))
+            } else {
+                None
+            };
+            let rotated_centroid_slice = canonical_rotated_centroid.as_deref();
+            let distances = self.scratch_pool.with_scratch(|scratch| {
+                queries
+                    .into_iter()
+                    .map(|(query, original_key)| {
+                        let raw_query_context = if !self.use_query_residual
+                            && S::name() != HNSW::name()
+                            && let Some(rq) = rq_opt.as_ref()
+                            && rq.metadata_ref().query_estimator == RabitQueryEstimator::RawQuery
+                        {
+                            Some(Arc::new(
+                                rq.metadata_ref()
+                                    .prepare_canonical_raw_query_context(original_key.as_ref())?,
+                            ))
+                        } else {
+                            None
+                        };
+                        let residual = Self::query_context_for_scratch(
+                            self.use_query_residual,
+                            self.use_residual_scratch,
+                            partition_id,
+                            partition_centroid.as_ref(),
+                            rotated_centroid_slice,
+                            raw_query_context.as_deref(),
+                        )?;
+                        let dist_calc = storage.dist_calculator_canonical_with_scratch(
+                            query.key,
+                            query.dist_q_c,
+                            residual,
+                            &mut scratch.query_f32,
+                            DistanceCalculatorOptions {
+                                approx_mode: query.approx_mode,
+                            },
+                        );
+                        // Always score via per-row `distance(offset)` on the canonical path so
+                        // SIMD/FastScan LUT batch paths are bypassed and scores stay bit-identical
+                        // across x86-SSE/AVX2/AVX-512 and ARM64-NEON.
+                        Ok(rows.min_per_row(|offset| dist_calc.distance(offset)))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            return Ok(PartitionRowDistances {
+                row_ids: rows.row_ids,
+                distances,
+            });
+        }
+
+        // Path 3: IVF_PQ / IVF_SQ — canonical non-FMA distance table + deterministic scalar sum.
+        let distances = self.scratch_pool.with_scratch(|scratch| {
+            queries
+                .into_iter()
+                .map(|(query, _original_key)| {
+                    let residual = Self::query_context_for_scratch(
+                        self.use_query_residual,
+                        self.use_residual_scratch,
+                        partition_id,
+                        partition_centroid.as_ref(),
+                        None,
+                        None,
+                    )?;
+                    let dist_calc = storage.dist_calculator_canonical_with_scratch(
+                        query.key,
+                        query.dist_q_c,
+                        residual,
+                        &mut scratch.query_f32,
+                        DistanceCalculatorOptions {
+                            approx_mode: query.approx_mode,
+                        },
+                    );
+                    Ok(rows.min_per_row(|offset| dist_calc.distance(offset)))
                 })
                 .collect::<Result<Vec<_>>>()
         })?;

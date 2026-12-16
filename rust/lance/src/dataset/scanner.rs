@@ -23,6 +23,7 @@ mod ordered;
 pub mod pagination;
 mod pagination_exec;
 mod pagination_fts;
+mod pagination_vector;
 mod plan;
 mod sort_view;
 mod source;
@@ -43,8 +44,10 @@ pub use metadata::{
 pub use ordered::{OrderedIndexDecline, OrderedIndexMode};
 pub use pagination::{
     CursorState, EncodedSortKey, MAX_PAGE_TOKEN_BYTES, PageRequest, PageTokenV1, PaginationError,
-    ScanResumePoint, compute_query_fingerprint, decode_page_token,
-    decode_page_token_snapshot_version, encode_page_token,
+    ScanResumePoint, VECTOR_COMPUTE_PROFILE_CANONICAL_F32_X8_NO_FMA,
+    VECTOR_FRONTIER_POLICY_VERSION, VectorFrontierCursor, VectorPaginationMode,
+    compute_query_fingerprint, decode_page_token, decode_page_token_snapshot_version,
+    encode_page_token,
 };
 pub use source::TakeOperation;
 pub use split::SplitOptions;

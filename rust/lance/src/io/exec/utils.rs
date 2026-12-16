@@ -428,7 +428,7 @@ fn shared_prefilter_future(
     .boxed()
 }
 
-type PreFilterMaskFuture = Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>;
+pub(crate) type PreFilterMaskFuture = Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>;
 
 /// Resolve a prefilter source into the future that yields its mask, ANDing in
 /// the external row-address mask when the scan carries one.
@@ -436,7 +436,7 @@ type PreFilterMaskFuture = Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>;
 /// The external mask restricts index-side scoring to the masked rows (mirroring
 /// the ANN path). It is independent of `overlay_block`, which the prefilter
 /// applies separately to drop index entries staled by a data overlay.
-fn prefilter_mask_future(
+pub(crate) fn prefilter_mask_future(
     context: Arc<datafusion::execution::TaskContext>,
     partition: usize,
     prefilter_source: &PreFilterSource,

@@ -28,6 +28,8 @@ use std::sync::LazyLock;
 use v3::subindex::SubIndexType;
 
 pub mod bq;
+#[doc(hidden)]
+pub mod canonical;
 pub mod distributed;
 pub(crate) mod exact_buffers;
 pub mod flat;
@@ -497,6 +499,18 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         Err(Error::not_supported(
             "scoring every row of a partition is not supported for this index",
         ))
+    }
+
+    /// Score a prepared partition using the canonical cross-ISA Float32 profile
+    /// (`CanonicalF32x8NoFma`) and isolated canonical RQ rotation, without
+    /// modifying or sharing native SIMD search caches.
+    #[doc(hidden)]
+    fn score_prepared_partition_rows_canonical(
+        &self,
+        prepared: PreparedPartitionRows,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<PartitionRowDistances> {
+        self.score_prepared_partition_rows(prepared, metrics)
     }
 
     /// Asynchronously prepare a single-partition search so the CPU-heavy portion
