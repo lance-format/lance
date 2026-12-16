@@ -37,17 +37,14 @@ pub async fn copy_blob_columns(
         None => Default::default(),
     };
     let hook = Arc::new(LanceWriteSeedHook::new(source.session.clone()));
-    let mut copy_parallelism = crate::dataset::deep_clone_copy_parallelism_for_stores(
-        &source.table_state.object_store,
-        &store,
-    )?;
-    // Payloads on a registered base stream from that base's store, which may be
-    // remote even when the primary store and the target are local.
-    let base_ids: HashSet<u32> = references.iter().filter_map(|(id, _)| *id).collect();
+    // Each payload streams from the store of its own base, which may be remote
+    // even when the primary store and the target are local.
+    let base_ids: HashSet<Option<u32>> = references.iter().map(|(id, _)| *id).collect();
+    let mut copy_parallelism = usize::MAX;
     for id in base_ids {
-        let base_store = source_table.object_store(Some(id)).await?;
+        let source_store = source_table.object_store(id).await?;
         copy_parallelism = copy_parallelism.min(
-            crate::dataset::deep_clone_copy_parallelism_for_stores(&base_store, &store)?,
+            crate::dataset::deep_clone_copy_parallelism_for_stores(&source_store, &store)?,
         );
     }
     Box::pin(
