@@ -179,6 +179,8 @@ const BULK_ALREADY_GONE: &str = "-gone-";
 const BULK_REJECTED: &str = "-rejected-";
 const BULK_OMITTED: &str = "-omitted-";
 
+type DeleteGate = tokio::sync::mpsc::UnboundedSender<(Vec<Path>, tokio::sync::oneshot::Sender<()>)>;
+
 #[derive(Debug)]
 struct BulkDeleteObservations {
     /// Paths carried by each delete request, in the order the requests are issued.
@@ -186,6 +188,8 @@ struct BulkDeleteObservations {
     batches: Mutex<Vec<usize>>,
     /// Reject whole requests with one pathless error, as a provider outage does.
     fail_whole_request: AtomicBool,
+    gate: Mutex<Option<DeleteGate>>,
+    request_store: Option<Arc<dyn object_store::ObjectStore>>,
     /// Inject the per-path rejection and omission classes, so a retry can finish.
     inject_outcomes: AtomicBool,
 }
@@ -195,6 +199,8 @@ impl BulkDeleteObservations {
         Self {
             batches: Mutex::new(Vec::new()),
             fail_whole_request: AtomicBool::new(false),
+            gate: Mutex::new(None),
+            request_store: None,
             inject_outcomes: AtomicBool::new(true),
         }
     }
@@ -266,6 +272,16 @@ impl object_store::ObjectStore for BulkDeleteStore {
                 }
             }
             observations.batches.lock().unwrap().push(paths.len());
+            if let Some(request_store) = &observations.request_store {
+                return request_store
+                    .delete_stream(stream::iter(paths.into_iter().map(Ok)).boxed());
+            }
+            let gate = observations.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                gate.send((paths.clone(), tx)).unwrap();
+                rx.await.unwrap();
+            }
             tokio::time::sleep(latency).await;
             if observations.fail_whole_request.load(Ordering::SeqCst) {
                 return stream::once(async move {
@@ -282,6 +298,13 @@ impl object_store::ObjectStore for BulkDeleteStore {
                     // A provider may remove a key and still leave it out of the
                     // response, so the caller sees no outcome for it.
                     let _ = inner.delete(&path).await;
+                    continue;
+                }
+                if inject && path.as_ref().contains("-denied-") {
+                    outcomes.push(Err(object_store::Error::PermissionDenied {
+                        path: path.to_string(),
+                        source: std::io::Error::from(std::io::ErrorKind::PermissionDenied).into(),
+                    }));
                     continue;
                 }
                 if inject && path.as_ref().contains(BULK_REJECTED) {
@@ -972,6 +995,9 @@ fn cleanup_records_phase_metrics() {
         "branch_sources",
         "manifest_sweep",
         "delete",
+        "step1_payloads",
+        "step2_descriptors_and_aux",
+        "step3_manifests",
     ] {
         assert!(
             phases.iter().any(|recorded| recorded == phase),

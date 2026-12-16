@@ -3045,3 +3045,49 @@ async fn test_merge_list_boolean_reproducer_flushes_bounded_encoder_pages(
         "expected List<Boolean> writer to flush multiple bounded pages (<= 8 MiB rep/def each), got {page_count}"
     );
 }
+
+#[tokio::test]
+async fn test_merge_with_transaction_properties() {
+    let lhs_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("a", DataType::Int32, false),
+    ]));
+    let lhs_batch = RecordBatch::try_new(
+        lhs_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
+        ],
+    )
+    .unwrap();
+    let test_dir = TempStrDir::default();
+    let mut ds = Dataset::write(make_reader(lhs_schema, vec![lhs_batch]), &test_dir, None)
+        .await
+        .unwrap();
+
+    let rhs_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]));
+    let rhs_batch = RecordBatch::try_new(
+        rhs_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(Int32Array::from(vec![100, 200, 300])),
+        ],
+    )
+    .unwrap();
+
+    let props = HashMap::from([("op".to_string(), "merge-cols".to_string())]);
+    ds.merge_with_transaction_properties(
+        make_reader(rhs_schema, vec![rhs_batch]),
+        "id",
+        "id",
+        Some(props.clone()),
+    )
+    .await
+    .unwrap();
+
+    let txn = ds.read_transaction().await.unwrap().unwrap();
+    assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
+}

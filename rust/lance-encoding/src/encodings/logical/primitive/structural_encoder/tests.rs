@@ -2677,6 +2677,49 @@ async fn test_per_value_zstd_round_trip_large_values_with_nulls() {
     }
 }
 
+/// A batch that selects only empty lists decodes no vectors from a compressed page.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_compressed_vector_list_reads_only_empty_lists(
+    #[values("zstd", "lz4")] compression: &str,
+    #[values(None, Some("fullzip"))] structure: Option<&str>,
+) {
+    const DIM: i32 = 128;
+    // Rows 1 to 3 are empty lists and rows 0 and 4 hold two vectors each.
+    let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0, 2, 2, 2, 2, 4]));
+    let vectors = Arc::new(FixedSizeListArray::new(
+        Arc::new(ArrowField::new("item", DataType::Int32, true)),
+        DIM,
+        Arc::new(arrow_array::Int32Array::from_iter_values(
+            (0..4 * DIM).map(|i| i % 50),
+        )),
+        None,
+    ));
+    let item =
+        ArrowField::new("item", vectors.data_type().clone(), true).with_metadata(HashMap::from([
+            (COMPRESSION_META_KEY.to_string(), compression.to_string()),
+        ]));
+    let array = Arc::new(ListArray::new(Arc::new(item), offsets, vectors, None)) as ArrayRef;
+
+    let test_cases = TestCases::default()
+        .with_encoding(TestEncoding::StructuralSparse)
+        .with_batch_size(1)
+        .with_range(1..4)
+        .with_indices(vec![2])
+        .with_indices(vec![0, 4])
+        .with_expected_encoding(compression);
+    let metadata = structure
+        .map(|structure| {
+            (
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                structure.to_string(),
+            )
+        })
+        .into_iter()
+        .collect();
+    check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
+}
+
 /// A full-zip page above the fan-out threshold exercises the async chunk path
 /// through the real page encoder and preserves the page-level frame layout.
 #[tokio::test]
