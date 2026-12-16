@@ -18,6 +18,7 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::ConcreteFileVersion;
+use lance_file::writer::FileWriterOptions;
 use lance_index::mem_wal::{ShardManifest, SsTable};
 use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
@@ -182,6 +183,9 @@ impl PredecessorCommit {
         }
     }
 }
+
+/// Memtable batches whose page encodes may run ahead of the data file writes.
+const ENCODE_AHEAD_BATCHES: usize = 1024;
 
 /// Rows per training batch handed to an index builder at flush.
 const TRAINING_BATCH_SIZE: usize = 8192;
@@ -662,6 +666,13 @@ impl MemTableFlusher {
         // that the dense HNSW graph List columns overflow at scale).
         let write_params = WriteParams {
             max_rows_per_file: u32::MAX as usize,
+            // The memtable is already in memory, so let page encodes run ahead
+            // of the in-order writes and encode the pages of different batches
+            // and columns in parallel.
+            file_writer_options: Some(FileWriterOptions {
+                encode_ahead_batches: Some(ENCODE_AHEAD_BATCHES),
+                ..Default::default()
+            }),
             data_storage_version: Some(storage_version.to_selector()),
             // Write the generation through the base's store params + session so it
             // uses the same store the base was opened with. Adapted for the
