@@ -42,7 +42,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use super::{CleanupInspection, CleanupTask};
-use crate::dataset::blob::field_contains_blob;
+use crate::dataset::blob::field_contains_blob_v2;
 use crate::dataset::mem_wal::ShardManifestStore;
 use crate::dataset::mem_wal::util::{
     manifest_filename, mem_wal_path, parse_bit_reversed_filename, parse_mem_wal_managed_blob_path,
@@ -202,7 +202,13 @@ impl<'a> CleanupTask<'a> {
     /// Skip MemWAL I/O on tables that have no blob columns and no existing
     /// files in `_blobs/`.
     async fn should_inspect_mem_wal(&self, inspection: &mut CleanupInspection) -> bool {
-        if self.dataset.schema().fields.iter().any(field_contains_blob) {
+        if self
+            .dataset
+            .schema()
+            .fields
+            .iter()
+            .any(field_contains_blob_v2)
+        {
             return true;
         }
         let blobs_dir = self.dataset.table_state.base.clone().join("_blobs");
