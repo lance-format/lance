@@ -261,3 +261,15 @@ class CompactionOptions(TypedDict, total=False):
     input versions and no overlays; TryBinaryCopy reencodes ineligible inputs,
     while ForceBinaryCopy reports an error.
     """
+    commit_message: Optional[str]
+    """
+    Message to store as ``__lance_commit_message`` in the transaction
+    properties of the compaction commit(s). If both ``commit_message`` and
+    ``transaction_properties`` contain ``__lance_commit_message``,
+    ``commit_message`` takes precedence.
+    """
+    transaction_properties: Optional[dict[str, str]]
+    """
+    Optional key-value pairs to store on the compaction transaction(s),
+    readable via :meth:`~lance.LanceDataset.read_transaction`.
+    """

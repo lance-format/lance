@@ -355,12 +355,18 @@ pub fn field_contains_blob_v2(field: &LanceField) -> bool {
     field.is_blob_v2() || field.children.iter().any(field_contains_blob_v2)
 }
 
+#[derive(Clone)]
+enum PayloadRewrite {
+    Sidecars(Arc<super::SidecarRewrite>),
+    Evacuate(Arc<super::evacuation::SlotRewrite>),
+}
+
 enum BlobV2FieldRewritePlan {
     Passthrough {
         output_field: Arc<ArrowField>,
     },
     Blob {
-        sidecars: Option<Arc<super::SidecarRewrite>>,
+        rewrite: Option<PayloadRewrite>,
         field_id: u32,
         field_name: String,
         output_field: Arc<ArrowField>,
@@ -443,7 +449,7 @@ impl BlobV2FieldRewritePlan {
                 }
             };
             return Ok(Self::Blob {
-                sidecars: None,
+                rewrite: None,
                 field_id,
                 field_name: field.name.clone(),
                 output_field,
@@ -552,7 +558,7 @@ impl BlobV2FieldRewritePlan {
             match self {
                 Self::Passthrough { .. } => Ok(array),
                 Self::Blob {
-                    sidecars,
+                    rewrite,
                     field_id,
                     field_name,
                     output_field,
@@ -562,7 +568,7 @@ impl BlobV2FieldRewritePlan {
                         Some(BlobV2Layout::Logical) => Ok(array),
                         Some(BlobV2Layout::Descriptor) => {
                             if matches!(output_field.data_type(), ArrowDataType::Struct(fields) if BlobV2Layout::classify(fields) == Some(BlobV2Layout::Prepared)) {
-                                if let Some(sidecars) = sidecars {
+                                if let Some(PayloadRewrite::Sidecars(sidecars)) = rewrite {
                                     return sidecars
                                         .prepare(
                                             dataset,
@@ -582,6 +588,7 @@ impl BlobV2FieldRewritePlan {
                                     output_field,
                                     None,
                                     batch_reservation,
+                                    match rewrite { Some(PayloadRewrite::Evacuate(slots)) => Some(slots.as_ref()), _ => None },
                                 )
                                 .await;
                             }
@@ -826,24 +833,32 @@ impl BlobV2BatchRewritePlan {
 
     /// Build the prepared rewrite used by ordinary sidecar compaction.
     #[doc(hidden)]
-    pub fn with_sidecar_rewrite(mut self, sidecars: Arc<super::SidecarRewrite>) -> Self {
-        fn configure(plan: &mut BlobV2FieldRewritePlan, sidecars: &Arc<super::SidecarRewrite>) {
+    pub fn with_sidecar_rewrite(self, sidecars: Arc<super::SidecarRewrite>) -> Self {
+        self.with_rewrite(PayloadRewrite::Sidecars(sidecars))
+    }
+
+    pub(super) fn with_evacuation(self, slots: super::evacuation::SlotRewrite) -> Self {
+        self.with_rewrite(PayloadRewrite::Evacuate(Arc::new(slots)))
+    }
+
+    fn with_rewrite(mut self, rewrite: PayloadRewrite) -> Self {
+        fn configure(plan: &mut BlobV2FieldRewritePlan, rewrite: &PayloadRewrite) {
             match plan {
                 BlobV2FieldRewritePlan::Blob {
-                    sidecars: context, ..
-                } => *context = Some(sidecars.clone()),
+                    rewrite: context, ..
+                } => *context = Some(rewrite.clone()),
                 BlobV2FieldRewritePlan::Struct { children, .. } => {
                     for child in children {
-                        configure(child, sidecars);
+                        configure(child, rewrite);
                     }
                 }
                 BlobV2FieldRewritePlan::List { child, .. }
-                | BlobV2FieldRewritePlan::LargeList { child, .. } => configure(child, sidecars),
+                | BlobV2FieldRewritePlan::LargeList { child, .. } => configure(child, rewrite),
                 BlobV2FieldRewritePlan::Passthrough { .. } => {}
             }
         }
         for (_, column) in &mut self.columns {
-            configure(column, &sidecars);
+            configure(column, &rewrite);
         }
         self
     }

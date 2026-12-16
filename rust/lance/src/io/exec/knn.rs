@@ -3649,7 +3649,9 @@ impl ANNIvfSubIndexExec {
                         top_k.push_batch(&result.0);
                     }
                 } else {
-                    with_search_memory(
+                    // Boxed for CI clippy `large_futures`: the chunked refinement
+                    // future grew past 16 KiB.
+                    Box::pin(with_search_memory(
                         memory,
                         rabit_index.search_and_refine_quantized_partitions_chunked(
                             partitions.as_ref(),
@@ -3667,7 +3669,7 @@ impl ANNIvfSubIndexExec {
                                 top_k.push_batch(&batch);
                             },
                         ),
-                    )
+                    ))
                     .await
                     .map_err(|e| {
                         DataFusionError::from(e)

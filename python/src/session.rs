@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
-use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyString};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
+use pyo3::types::{PyAnyMethods, PyBool, PyDict, PyDictMethods, PyString};
 use pyo3::{Bound, PyAny, PyResult, Python, pyclass, pymethods};
 
 use lance::session::{CacheSpec, Session as LanceSession};
@@ -39,10 +39,25 @@ use crate::rt;
 ///     Registry that resolves the URIs of datasets opened with this session.
 ///     Defaults to a registry with only the built-in schemes. Register a
 ///     provider on it to open URIs under a scheme Lance does not ship.
+/// read_memory_limit : int, optional
+///     Soft read memory budget in bytes shared across datasets opened with this
+///     session. Reads wait while read-ahead would exceed the budget, though a
+///     reader holding no memory may temporarily exceed it (one query at a time)
+///     so oversized units and ``read_memory_limit=0`` still make forward
+///     progress. ``Dataset.take`` charges the budget without waiting, and index
+///     caches, metadata caches, and already-emitted batches are not counted.
+///     ``None`` leaves reads unbounded.
 ///
 /// ``index_cache_backend`` is mutually exclusive with
 /// ``index_cache_size_bytes``. ``metadata_cache_backend`` is mutually
 /// exclusive with ``metadata_cache_size_bytes``.
+///
+/// Examples
+/// --------
+/// >>> import lance
+/// >>> session = lance.Session(read_memory_limit=64 * 1024 * 1024)
+/// >>> session.read_memory_limit()
+/// 67108864
 #[pyclass(name = "_Session", module = "_lib", from_py_object)]
 #[derive(Clone)]
 pub struct Session {
@@ -108,6 +123,34 @@ fn resolve_cache_spec(
         "{}: expected str (URI) or dict with 'kind'/'options' keys, got {}",
         backend_field, type_name,
     )))
+}
+
+fn resolve_read_memory_limit(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "read_memory_limit: expected non-negative int, got bool ({value})"
+        )));
+    }
+    value.extract::<u64>().map(Some).map_err(|err| {
+        if err.is_instance_of::<PyOverflowError>(value.py()) {
+            PyValueError::new_err(format!(
+                "read_memory_limit must be an integer between 0 and {}, got {value}",
+                u64::MAX
+            ))
+        } else {
+            let type_name = value
+                .get_type()
+                .getattr("__name__")
+                .and_then(|n| n.extract::<String>())
+                .unwrap_or_else(|_| "unknown".to_string());
+            PyTypeError::new_err(format!(
+                "read_memory_limit: expected non-negative int, got {type_name}"
+            ))
+        }
+    })
 }
 
 fn backend_config_from_dict(field: &str, dict: &Bound<'_, PyDict>) -> PyResult<BackendConfig> {
@@ -283,6 +326,7 @@ impl Session {
         index_cache_backend=None,
         metadata_cache_backend=None,
         store_registry=None,
+        read_memory_limit=None,
     ))]
     fn create(
         index_cache_size_bytes: Option<usize>,
@@ -290,7 +334,9 @@ impl Session {
         index_cache_backend: Option<Bound<'_, PyAny>>,
         metadata_cache_backend: Option<Bound<'_, PyAny>>,
         store_registry: Option<PyObjectStoreRegistry>,
+        read_memory_limit: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let read_memory_limit = resolve_read_memory_limit(read_memory_limit.as_ref())?;
         let index_cache = resolve_cache_spec(
             "index_cache_backend",
             index_cache_backend.as_ref(),
@@ -304,8 +350,11 @@ impl Session {
             metadata_cache_size_bytes,
         )?;
         let store_registry = store_registry.map(|r| r.inner).unwrap_or_default();
-        let session =
+        let mut session =
             LanceSession::with_cache_backends(index_cache, metadata_cache, store_registry);
+        if let Some(limit_bytes) = read_memory_limit {
+            session = session.with_read_memory_limit(limit_bytes);
+        }
         Ok(Self {
             inner: Arc::new(session),
         })
@@ -329,6 +378,19 @@ impl Session {
     /// Return the current size of the session in bytes
     pub fn size_bytes(&self) -> u64 {
         self.inner.size_bytes()
+    }
+
+    /// Return the configured session read memory budget in bytes, or ``None`` if unbounded.
+    ///
+    /// Examples
+    /// --------
+    /// >>> import lance
+    /// >>> lance.Session().read_memory_limit() is None
+    /// True
+    /// >>> lance.Session(read_memory_limit=1048576).read_memory_limit()
+    /// 1048576
+    pub fn read_memory_limit(&self) -> Option<u64> {
+        self.inner.read_budget().map(|budget| budget.limit())
     }
 
     /// Return the current size of the index cache in bytes.

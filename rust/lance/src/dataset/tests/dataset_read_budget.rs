@@ -50,6 +50,7 @@ use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
+use mock_instant::thread_local::MockClock;
 use rand::{Rng, RngCore, SeedableRng};
 use rstest::rstest;
 
@@ -183,24 +184,111 @@ async fn open_with(dir: &str, session: Session) -> Arc<Dataset> {
     Arc::new(dataset)
 }
 
-#[tokio::test]
-async fn decoded_width_requires_a_complete_file_and_survives_append() {
-    let dir = TempStrDir::default();
+fn compressed_strings() -> RecordBatch {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("value", DataType::Utf8, false).with_metadata(HashMap::from([(
             COMPRESSION_META_KEY.into(),
             "zstd".into(),
         )])),
     ]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
+    RecordBatch::try_new(
+        schema,
         vec![Arc::new(StringArray::from(vec![
             "small".to_owned(),
             "a".repeat(4096),
             "b".repeat(4096),
         ]))],
     )
+    .unwrap()
+}
+
+#[rstest]
+#[case::scan(false)]
+#[case::filtered_read(true)]
+#[tokio::test]
+async fn rebuilt_nodes_use_decoded_widths_in_a_cold_session(#[case] filtered: bool) {
+    // Reopened snapshots need a nonzero commit timestamp to establish identity.
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempStrDir::default();
+    let batch = compressed_strings();
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(params),
+    )
+    .await
     .unwrap();
+    let limit = Some(16 * 1024 * 1024);
+    let source = open(&dir, limit).await;
+    assert!(source.snapshot_identity().is_some());
+    source.scan().batch_size(1).try_into_batch().await.unwrap();
+    let widths = source
+        .get_fragment(0)
+        .unwrap()
+        .cached_decoded_column_widths(source.schema());
+    let value = source.schema().field("value").unwrap();
+    let mean = widths.get(value).unwrap();
+    let target = open(&dir, limit).await;
+    assert_eq!(
+        target
+            .get_fragment(0)
+            .unwrap()
+            .cached_decoded_column_widths(target.schema())
+            .get(value),
+        None
+    );
+    let batches = if filtered {
+        let build = |ds: &Arc<Dataset>| {
+            FilteredReadExec::try_new(ds.clone(), FilteredReadOptions::basic_full_read(ds), None)
+                .unwrap()
+        };
+        let read = build(&source).with_decoded_column_widths(widths);
+        let read = read
+            .with_projection(read.options().projection.clone())
+            .unwrap();
+        let rebuilt = build(&target);
+        assert!(rebuilt.decoded_column_widths().is_none());
+        let rebuilt = read.carry_read_estimates(rebuilt);
+        assert_eq!(
+            rebuilt.decoded_column_widths().unwrap().get(value),
+            Some(mean)
+        );
+        collect(&rebuilt).await
+    } else {
+        let build = |ds: &Arc<Dataset>| fragment_scan(ds, None, LanceScanConfig::default());
+        let scan = build(&source).with_decoded_column_widths(widths);
+        let rebuilt = build(&target);
+        assert!(rebuilt.decoded_column_widths().is_none());
+        let rebuilt = scan.carry_read_estimates(rebuilt);
+        assert_eq!(
+            rebuilt.decoded_column_widths().unwrap().get(value),
+            Some(mean)
+        );
+        collect(&rebuilt).await
+    };
+    let read = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(
+        read["value"].as_string::<i32>(),
+        batch["value"].as_string::<i32>()
+    );
+    let stats = target.session.read_budget().unwrap().stats();
+    assert!(
+        stats.peak_reserved_bytes >= (mean * batch.num_rows() as f64) as u64,
+        "{stats:?}"
+    );
+    assert_released(&target);
+}
+
+#[tokio::test]
+async fn decoded_width_requires_a_complete_file_and_survives_append() {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempStrDir::default();
+    let batch = compressed_strings();
+    let schema = batch.schema();
     let input = || RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone());
     let params = WriteParams {
         data_storage_version: Some(LanceFileVersion::V2_2),
@@ -221,6 +309,18 @@ async fn decoded_width_requires_a_complete_file_and_survives_append() {
             .await
             .unwrap()
     };
+    let cached = |id| {
+        let fragment = dataset.get_fragment(id).unwrap();
+        let store = &dataset.table_state.object_store;
+        store.io_stats_incremental();
+        let widths = fragment.cached_decoded_column_widths(dataset.schema());
+        let io = store.io_stats_incremental();
+        assert!(io.requests.is_empty(), "{io:?}");
+        assert_eq!((io.read_iops, io.read_bytes), (0, 0));
+        widths
+    };
+    let value = dataset.schema().field("value").unwrap();
+    assert_eq!(cached(0).get(value), None);
     let cold = estimate(&dataset, 0).await;
     assert!(cold.baseline.unknown_bytes > 0);
     assert!(cold.with_widths.is_none());
@@ -239,6 +339,7 @@ async fn decoded_width_requires_a_complete_file_and_survives_append() {
         .await
         .unwrap();
     assert_eq!(partial[0].num_rows(), 1);
+    assert_eq!(cached(0).get(value), None);
     assert_eq!(estimate(&dataset, 0).await, cold);
 
     // A complete fragment can be learned even when the scan covers only a
@@ -259,9 +360,25 @@ async fn decoded_width_requires_a_complete_file_and_survives_append() {
     let initial = warm.with_widths.unwrap();
     assert_eq!(initial.bytes, warm.baseline.bytes);
     assert!(initial.decoded_bytes >= 2 * 4096);
+    let learned = cached(0);
+    let mean = learned.get(value).unwrap();
+    assert!(mean >= 8192.0 / 3.0);
+    assert!(cached(1).is_empty());
+
     assert!(estimate(&dataset, 1).await.with_widths.is_none());
 
+    let scan =
+        |ds: &Dataset| fragment_scan(&Arc::new(ds.clone()), None, LanceScanConfig::default());
+    let previous = scan(&dataset).with_decoded_column_widths(learned);
     dataset.append(input(), None).await.unwrap();
+    let current = scan(&dataset);
+    assert_eq!(previous.schema(), current.schema());
+    assert!(
+        previous
+            .carry_read_estimates(current)
+            .decoded_column_widths()
+            .is_none()
+    );
     assert_eq!(estimate(&dataset, 0).await, warm);
     assert!(estimate(&dataset, 2).await.with_widths.is_none());
 
@@ -504,6 +621,12 @@ async fn decoded_width_follows_physical_children_across_a_rename() {
         .unwrap();
     let warm = estimate(&dataset).await;
     assert!(warm.with_widths.is_some());
+    let learned = dataset
+        .get_fragment(0)
+        .unwrap()
+        .cached_decoded_column_widths(&before_rename);
+    assert!(learned.get(&before_rename.fields[0]).is_some());
+    assert_eq!(learned.get(&dataset.schema().fields[0]), None);
 
     dataset
         .alter_columns(&[
@@ -524,6 +647,15 @@ async fn decoded_width_follows_physical_children_across_a_rename() {
         before_rename.fields[0].children[0].id
     );
     assert!(estimate(&dataset).await.with_widths.is_none());
+    assert_eq!(learned.get(&renamed.fields[0]), None);
+    assert_eq!(
+        dataset
+            .get_fragment(0)
+            .unwrap()
+            .cached_decoded_column_widths(&renamed)
+            .get(&renamed.fields[0]),
+        None
+    );
 
     let reopened = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
         .with_session(dataset.session.clone())

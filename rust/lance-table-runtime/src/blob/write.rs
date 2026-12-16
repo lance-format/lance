@@ -58,7 +58,7 @@ const BLOB_SOURCE_MAX_REQUEST_SIZE: usize = 8 * 1024 * 1024;
 pub struct BlobPayloadInventory(Arc<Mutex<Vec<(ObjectStore, Path)>>>);
 
 impl BlobPayloadInventory {
-    fn record(&self, object_store: &ObjectStore, path: &Path) {
+    pub(super) fn record(&self, object_store: &ObjectStore, path: &Path) {
         self.0
             .lock()
             .unwrap()

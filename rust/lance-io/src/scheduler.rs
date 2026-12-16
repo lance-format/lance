@@ -7,7 +7,7 @@ use futures::future::{BoxFuture, Either};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt, TryFutureExt};
 use object_store::path::Path;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
 use std::num::{NonZero, NonZeroU32};
@@ -154,6 +154,13 @@ struct IoQueueState {
     bytes_avail: i64,
     // Pending I/O requests
     pending_requests: BinaryHeap<IoTask>,
+    // Optional per-file concurrency cap when a shared cloud scheduler scales
+    // aggregate IOPs across multiple fragments above `store.io_parallelism()`.
+    per_file_io_capacity: Option<u32>,
+    // In-flight IOP count per file path (populated only when `per_file_io_capacity` is `Some`).
+    in_flight_per_file: HashMap<Path, u32>,
+    // Tasks parked because their file reached `per_file_io_capacity`, keyed by path.
+    blocked_per_file: HashMap<Path, BinaryHeap<IoTask>>,
     // Priorities of in-flight requests
     priorities_in_flight: PrioritiesInFlight,
     // Set when the scheduler is finished to notify the I/O loop to shut down
@@ -168,13 +175,25 @@ struct IoQueueState {
 }
 
 impl IoQueueState {
+    #[cfg(test)]
     fn new(io_capacity: u32, io_buffer_size: u64) -> Self {
+        Self::new_with_per_file_capacity(io_capacity, None, io_buffer_size)
+    }
+
+    fn new_with_per_file_capacity(
+        io_capacity: u32,
+        per_file_io_capacity: Option<u32>,
+        io_buffer_size: u64,
+    ) -> Self {
         Self {
             io_capacity,
             iops_avail: io_capacity,
             io_buffer_size,
             bytes_avail: io_buffer_size as i64,
             pending_requests: BinaryHeap::new(),
+            per_file_io_capacity,
+            in_flight_per_file: HashMap::new(),
+            blocked_per_file: HashMap::new(),
             priorities_in_flight: PrioritiesInFlight::new(io_capacity),
             done_scheduling: false,
             start: Instant::now(),
@@ -188,11 +207,19 @@ impl IoQueueState {
             return None;
         }
 
+        let blocked_iops: usize = self.blocked_per_file.values().map(BinaryHeap::len).sum();
+        let blocked_bytes: u64 = self
+            .blocked_per_file
+            .values()
+            .flat_map(|heap| heap.iter())
+            .map(IoTask::num_bytes)
+            .sum();
         let pending_bytes = self
             .pending_requests
             .iter()
             .map(IoTask::num_bytes)
-            .sum::<u64>();
+            .sum::<u64>()
+            + blocked_bytes;
         let head_task = self.pending_requests.peek();
         let min_in_flight_priority = if self.priorities_in_flight.is_empty() {
             None
@@ -223,7 +250,7 @@ impl IoQueueState {
             io_capacity: u64::from(self.io_capacity),
             iops_available: u64::from(self.iops_avail),
             active_iops: u64::from(self.io_capacity.saturating_sub(self.iops_avail)),
-            pending_iops: self.pending_requests.len() as u64,
+            pending_iops: (self.pending_requests.len() + blocked_iops) as u64,
             pending_bytes,
             bytes_available: self.bytes_avail,
             bytes_reserved: self.io_buffer_size as i64 - self.bytes_avail,
@@ -292,11 +319,51 @@ impl IoQueueState {
     }
 
     fn next_task(&mut self) -> Option<IoTask> {
-        let task = self.pending_requests.peek()?;
-        if self.can_deliver(task) {
+        let Some(per_file_cap) = self.per_file_io_capacity else {
+            let task = self.pending_requests.peek()?;
+            if self.can_deliver(task) {
+                let skip_bytes_accounting = self.no_backpressure || task.bypass_backpressure;
+                self.priorities_in_flight.push(task.priority);
+                self.iops_avail -= 1;
+                if !skip_bytes_accounting {
+                    self.bytes_avail -= task.num_bytes() as i64;
+                    if self.bytes_avail < 0 {
+                        // This can happen when we admit special priority requests
+                        log::debug!(
+                            "Backpressure throttle temporarily exceeded by {} bytes due to priority I/O",
+                            -self.bytes_avail
+                        );
+                    }
+                }
+                return Some(self.pending_requests.pop().unwrap());
+            }
+            return None;
+        };
+
+        loop {
+            let task = self.pending_requests.peek()?;
+            if !self.can_deliver(task) {
+                return None;
+            }
+            let in_flight = self
+                .in_flight_per_file
+                .get(task.reader.path())
+                .copied()
+                .unwrap_or(0);
+            if in_flight >= per_file_cap {
+                let parked = self.pending_requests.pop().unwrap();
+                let path = parked.reader.path().clone();
+                self.blocked_per_file.entry(path).or_default().push(parked);
+                continue;
+            }
+            let task = self.pending_requests.pop().unwrap();
             let skip_bytes_accounting = self.no_backpressure || task.bypass_backpressure;
             self.priorities_in_flight.push(task.priority);
             self.iops_avail -= 1;
+            *self
+                .in_flight_per_file
+                .entry(task.reader.path().clone())
+                .or_insert(0) += 1;
             if !skip_bytes_accounting {
                 self.bytes_avail -= task.num_bytes() as i64;
                 if self.bytes_avail < 0 {
@@ -307,9 +374,7 @@ impl IoQueueState {
                     );
                 }
             }
-            Some(self.pending_requests.pop().unwrap())
-        } else {
-            None
+            return Some(task);
         }
     }
 }
@@ -327,9 +392,23 @@ struct IoQueue {
 }
 
 impl IoQueue {
+    #[cfg(test)]
     fn new(io_capacity: u32, io_buffer_size: u64, stats: IoStats) -> Self {
+        Self::new_with_per_file_capacity(io_capacity, None, io_buffer_size, stats)
+    }
+
+    fn new_with_per_file_capacity(
+        io_capacity: u32,
+        per_file_io_capacity: Option<u32>,
+        io_buffer_size: u64,
+        stats: IoStats,
+    ) -> Self {
         Self {
-            state: Mutex::new(IoQueueState::new(io_capacity, io_buffer_size)),
+            state: Mutex::new(IoQueueState::new_with_per_file_capacity(
+                io_capacity,
+                per_file_io_capacity,
+                io_buffer_size,
+            )),
             notify: Notify::new(),
             stats,
         }
@@ -372,10 +451,30 @@ impl IoQueue {
         }
     }
 
-    fn on_iop_complete(&self) {
+    fn on_iop_complete(&self, file_path: &Path) {
         let (event, should_notify) = {
             let mut state = self.state.lock().unwrap();
             state.iops_avail += 1;
+            if state.per_file_io_capacity.is_some() {
+                if let Some(count) = state.in_flight_per_file.get_mut(file_path) {
+                    *count -= 1;
+                    if *count == 0 {
+                        state.in_flight_per_file.remove(file_path);
+                    }
+                }
+                let unblocked = if let Some(heap) = state.blocked_per_file.get_mut(file_path) {
+                    let task = heap.pop();
+                    if heap.is_empty() {
+                        state.blocked_per_file.remove(file_path);
+                    }
+                    task
+                } else {
+                    None
+                };
+                if let Some(unblocked) = unblocked {
+                    state.pending_requests.push(unblocked);
+                }
+            }
             let should_notify = !state.pending_requests.is_empty();
             (state.scheduler_state_event(), should_notify)
         };
@@ -416,6 +515,7 @@ impl IoQueue {
             };
             if state.no_backpressure
                 || !state.pending_requests.is_empty()
+                || !state.blocked_per_file.is_empty()
                 || state.bytes_avail < num_bytes as i64
             {
                 return false;
@@ -433,15 +533,19 @@ impl IoQueue {
     }
 
     fn close(&self) {
-        let (pending_requests, event) = {
+        let (pending_requests, blocked_requests, event) = {
             let mut state = self.state.lock().unwrap();
             state.done_scheduling = true;
             let pending_requests = std::mem::take(&mut state.pending_requests);
+            let blocked_requests = std::mem::take(&mut state.blocked_per_file);
             let event = state.scheduler_state_event();
-            (pending_requests, event)
+            (pending_requests, blocked_requests, event)
         };
         emit_scheduler_state_event(event, &self.stats);
-        for request in pending_requests {
+        for request in pending_requests
+            .into_iter()
+            .chain(blocked_requests.into_values().flatten())
+        {
             request.cancel(Error::internal(
                 "Scheduler closed before I/O was completed".to_string(),
             ));
@@ -466,6 +570,22 @@ impl IoQueue {
             }
 
             state.pending_requests = retained_requests;
+            if !state.blocked_per_file.is_empty() {
+                let blocked_per_file = std::mem::take(&mut state.blocked_per_file);
+                for (path, heap) in blocked_per_file {
+                    let mut retained_heap = BinaryHeap::with_capacity(heap.len());
+                    for request in heap {
+                        if request.belongs_to(request_cancellation) {
+                            cancelled_requests.push(request);
+                        } else {
+                            retained_heap.push(request);
+                        }
+                    }
+                    if !retained_heap.is_empty() {
+                        state.blocked_per_file.insert(path, retained_heap);
+                    }
+                }
+            }
             let event = state.scheduler_state_event();
             (cancelled_requests, event)
         };
@@ -1331,9 +1451,30 @@ impl ScanScheduler {
         tail_observer: Option<Arc<FileTailObserver>>,
     ) -> Arc<Self> {
         let error_mode = object_store.scheduler_error_mode();
-        let io_capacity = io_parallelism
+        let requested_capacity = io_parallelism
             .map(|io_parallelism| io_parallelism.get() as usize)
             .unwrap_or_else(|| object_store.io_parallelism());
+        let store_io = object_store.io_parallelism();
+        let (io_capacity, per_file_io_capacity) = if object_store.is_cloud()
+            && requested_capacity > object_store.default_io_parallelism()
+        {
+            if object_store.has_explicit_io_parallelism() {
+                // Explicit store concurrency (`LANCE_IO_THREADS`,
+                // `ObjectStoreParams::io_parallelism`, or
+                // `with_io_parallelism`) must not be amplified above the
+                // configured limit, while still honoring any lower
+                // caller-supplied `io_parallelism` cap.
+                (requested_capacity.min(store_io), None)
+            } else {
+                // Unmodified cloud defaults may scale aggregate IOPs
+                // across fragments while capping each individual file at
+                // `store_io` so one heavy fragment cannot monopolize all
+                // slots.
+                (requested_capacity, u32::try_from(store_io).ok())
+            }
+        } else {
+            (requested_capacity, None)
+        };
         let stats = IoStats::new();
         let use_lite = io_parallelism.is_none()
             && config
@@ -1347,8 +1488,9 @@ impl ScanScheduler {
             ));
             IoQueueType::Lite(io_queue)
         } else {
-            let io_queue = Arc::new(IoQueue::new(
+            let io_queue = Arc::new(IoQueue::new_with_per_file_capacity(
                 io_capacity as u32,
+                per_file_io_capacity,
                 config.io_buffer_size_bytes,
                 stats.clone(),
             ));
@@ -1523,11 +1665,13 @@ impl ScanScheduler {
             io_queue.clone(),
         ))));
 
+        let reader_path = Arc::new(reader.path().clone());
         for (task_idx, iop) in request.into_iter().enumerate() {
             let dest = dest.clone();
             let io_queue_clone = io_queue.clone();
             let task_cancellation = request_cancellation.clone();
             let callback_cancellation = request_cancellation.clone();
+            let callback_path = reader_path.clone();
             let num_bytes = iop.end - iop.start;
             let task = IoTask {
                 reader: reader.clone(),
@@ -1539,7 +1683,7 @@ impl ScanScheduler {
                     let has_error = data.is_err();
                     let is_fail_fast = callback_cancellation.is_some();
                     if was_admitted && !is_fail_fast {
-                        io_queue_clone.on_iop_complete();
+                        io_queue_clone.on_iop_complete(&callback_path);
                     }
                     {
                         let mut dest = dest.lock().unwrap();
@@ -1561,7 +1705,7 @@ impl ScanScheduler {
                     }
 
                     if was_admitted && is_fail_fast {
-                        io_queue_clone.on_iop_complete();
+                        io_queue_clone.on_iop_complete(&callback_path);
                     }
                 }),
                 request_cancellation: task_cancellation,
@@ -2129,31 +2273,76 @@ fn record_sync_read_lifecycle(
     }
 }
 
+/// Minimum dead gap bytes inside a single fetched buffer before
+/// [`slice_request_bytes`] compacts live slices into a tighter allocation so
+/// bridged gap bytes from coalescing are not retained until downstream decoding
+/// completes.
+const COMPACT_MIN_WASTE_BYTES: usize = 64 * 1024;
+
+fn flush_pending_slices(
+    bytes_slot: &mut Bytes,
+    pending_slices: &mut Vec<(usize, usize, usize)>,
+    final_bytes: &mut [Bytes],
+) {
+    if pending_slices.is_empty() {
+        *bytes_slot = Bytes::new();
+        return;
+    }
+    let raw = std::mem::take(bytes_slot);
+    let updated_len = raw.len();
+    let live_bytes: usize = pending_slices
+        .iter()
+        .map(|&(_, start, end)| end - start)
+        .sum();
+    if updated_len.saturating_sub(live_bytes) >= COMPACT_MIN_WASTE_BYTES
+        && live_bytes.saturating_mul(2) <= updated_len
+    {
+        let mut compacted = Vec::with_capacity(live_bytes);
+        for &(_, start, end) in pending_slices.iter() {
+            compacted.extend_from_slice(&raw[start..end]);
+        }
+        drop(raw);
+        let compacted = Bytes::from(compacted);
+        let mut offset = 0;
+        for &(slot, start, end) in pending_slices.iter() {
+            let len = end - start;
+            final_bytes[slot] = compacted.slice(offset..offset + len);
+            offset += len;
+        }
+    } else {
+        for &(slot, start, end) in pending_slices.iter() {
+            final_bytes[slot] = raw.slice(start..end);
+        }
+    }
+    pending_slices.clear();
+}
+
 fn slice_request_bytes(
     request: &[Range<u64>],
     updated_requests: &[Range<u64>],
-    bytes_vec: &[Bytes],
+    mut bytes_vec: Vec<Bytes>,
 ) -> Vec<Bytes> {
     let mut updated_index = 0;
     let mut orig_index = 0;
-    let mut final_bytes = Vec::with_capacity(request.len());
+    let mut final_bytes = vec![Bytes::new(); request.len()];
+    let mut pending_slices: Vec<(usize, usize, usize)> = Vec::new();
     while (updated_index < updated_requests.len()) && (orig_index < request.len()) {
         let updated_range = &updated_requests[updated_index];
         let orig_range = &request[orig_index];
 
         if orig_range.is_empty() {
-            final_bytes.push(Bytes::new());
+            final_bytes[orig_index] = Bytes::new();
             orig_index += 1;
         } else if is_overlapping(updated_range, orig_range) {
             // Undo coalescing and splitting performed before submission.
             let start = (orig_range.start - updated_range.start) as usize;
             if orig_range.end <= updated_range.end {
                 let end = (orig_range.end - updated_range.start) as usize;
-                final_bytes.push(bytes_vec[updated_index].slice(start..end));
+                pending_slices.push((orig_index, start, end));
             } else {
                 let orig_size = orig_range.end - orig_range.start;
                 let mut merged_bytes = Vec::with_capacity(orig_size as usize);
-                merged_bytes.extend_from_slice(&bytes_vec[updated_index].slice(start..));
+                merged_bytes.extend_from_slice(&bytes_vec[updated_index][start..]);
                 let mut copy_offset = merged_bytes.len() as u64;
                 // Later ranges may overlap this one, so keep their search
                 // cursor at this range's first chunk while copying its tail.
@@ -2164,16 +2353,29 @@ fn slice_request_bytes(
                     let bytes_to_take =
                         (orig_size - copy_offset).min(next_range.end - next_range.start);
                     merged_bytes
-                        .extend_from_slice(&bytes_vec[copy_index].slice(0..bytes_to_take as usize));
+                        .extend_from_slice(&bytes_vec[copy_index][0..bytes_to_take as usize]);
                     copy_offset += bytes_to_take;
                 }
-                final_bytes.push(Bytes::from(merged_bytes));
+                final_bytes[orig_index] = Bytes::from(merged_bytes);
             }
             orig_index += 1;
         } else {
+            flush_pending_slices(
+                &mut bytes_vec[updated_index],
+                &mut pending_slices,
+                &mut final_bytes,
+            );
             updated_index += 1;
         }
     }
+    if updated_index < bytes_vec.len() {
+        flush_pending_slices(
+            &mut bytes_vec[updated_index],
+            &mut pending_slices,
+            &mut final_bytes,
+        );
+    }
+    final_bytes.truncate(orig_index);
     final_bytes
 }
 
@@ -2199,7 +2401,11 @@ impl FileScheduler {
                     && !self.disable_prefetch
                     && self.block_size < CLOUD_BURST_COALESCE_MAX_GAP
                 {
-                    let min_requests = self.root.io_capacity.saturating_mul(CLOUD_BURST_MIN_WAVES);
+                    let per_file_capacity = self
+                        .root
+                        .io_capacity
+                        .min(self.root.object_store.io_parallelism());
+                    let min_requests = per_file_capacity.saturating_mul(CLOUD_BURST_MIN_WAVES);
                     coalesce_cloud_burst_requests(
                         merged,
                         CLOUD_BURST_COALESCE_MAX_GAP,
@@ -2258,7 +2464,7 @@ impl FileScheduler {
 
         async move {
             let bytes_vec = bytes_vec_fut.await?;
-            Ok(slice_request_bytes(&request, &updated_requests, &bytes_vec))
+            Ok(slice_request_bytes(&request, &updated_requests, bytes_vec))
         }
     }
 
@@ -2712,7 +2918,7 @@ impl FileScheduler {
                     async move {
                         let tail = tail_fut.await?;
                         bytes_vec.extend(tail);
-                        Ok(slice_request_bytes(&request, &updated_requests, &bytes_vec))
+                        Ok(slice_request_bytes(&request, &updated_requests, bytes_vec))
                     }
                     .boxed(),
                 );
@@ -2751,7 +2957,7 @@ impl FileScheduler {
             BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
         }
 
-        let final_bytes = slice_request_bytes(&request, &updated_requests, &bytes_vec);
+        let final_bytes = slice_request_bytes(&request, &updated_requests, bytes_vec);
         SubmittedRequest::Ready(Ok(final_bytes), reservation)
     }
 
@@ -6743,5 +6949,88 @@ mod tests {
             .with_cloud_burst_coalescing();
         local_file.submit_request(ranges, 0).await.unwrap();
         assert_eq!(local_sched.stats().iops, num_ranges as u64);
+    }
+
+    #[test]
+    fn test_slice_request_bytes_compacts_sparse_coalesced_buffers() {
+        let updated_len = 512 * 1024usize;
+        let payload: Vec<u8> = (0..updated_len).map(|i| (i % 251) as u8).collect();
+        let raw = Bytes::from(payload.clone());
+        let raw_start = raw.as_ptr() as usize;
+        let raw_end = raw_start + raw.len();
+
+        // Sparse slices totaling 12 KiB out of a 512 KiB coalesced read (>64 KiB waste, <=50% live).
+        let req = vec![
+            0..4096,
+            200_000..204_096,
+            202_048..206_144, // overlaps previous slice
+            500_000..500_000, // empty slice
+        ];
+        let updated = vec![0..updated_len as u64];
+        let out = slice_request_bytes(&req, &updated, vec![raw]);
+        assert_eq!(out.len(), req.len());
+        for (r, b) in req.iter().zip(&out) {
+            assert_eq!(b.as_ref(), &payload[r.start as usize..r.end as usize]);
+            if !r.is_empty() {
+                let ptr = b.as_ptr() as usize;
+                assert!(
+                    ptr < raw_start || ptr >= raw_end,
+                    "sparse slice should be compacted out of the 512 KiB coalesced buffer"
+                );
+            }
+        }
+        // All non-empty compacted slices share one contiguous 12 KiB allocation.
+        assert_eq!(
+            out[1].as_ptr() as usize,
+            out[0].as_ptr() as usize + out[0].len()
+        );
+        assert_eq!(
+            out[2].as_ptr() as usize,
+            out[1].as_ptr() as usize + out[1].len()
+        );
+    }
+
+    #[test]
+    fn test_slice_request_bytes_keeps_dense_reads_zero_copy_and_handles_splits() {
+        // Dense read: >50% live stays zero-copy against the original Bytes buffer.
+        let dense_len = 256 * 1024usize;
+        let dense_payload: Vec<u8> = (0..dense_len).map(|i| (i % 199) as u8).collect();
+        let raw_dense = Bytes::from(dense_payload.clone());
+        let raw_start = raw_dense.as_ptr() as usize;
+        let raw_end = raw_start + raw_dense.len();
+        let dense_req = vec![0..100_000, 120_000..256_000];
+        let out_dense = slice_request_bytes(&dense_req, &[0..dense_len as u64], vec![raw_dense]);
+        assert_eq!(out_dense.len(), 2);
+        for (r, b) in dense_req.iter().zip(&out_dense) {
+            assert_eq!(b.as_ref(), &dense_payload[r.start as usize..r.end as usize]);
+            let ptr = b.as_ptr() as usize;
+            assert!(
+                ptr >= raw_start && ptr < raw_end,
+                "dense slice should remain zero-copy"
+            );
+        }
+
+        // Split range spanning two updated chunks, followed by a sparse slice in the first
+        // chunk and another in the second chunk.
+        let chunk0_payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 173) as u8).collect();
+        let chunk1_payload: Vec<u8> = (0..256 * 1024).map(|i| ((i + 17) % 173) as u8).collect();
+        let mut combined = chunk0_payload.clone();
+        combined.extend_from_slice(&chunk1_payload);
+        let req = vec![
+            0..1024,                // sparse in chunk 0
+            250 * 1024..260 * 1024, // spans chunk 0 -> chunk 1
+            255 * 1024..256 * 1024, // overlapping slice inside chunk 0
+            500 * 1024..504 * 1024, // sparse in chunk 1
+        ];
+        let updated = vec![0..256 * 1024, 256 * 1024..512 * 1024];
+        let out = slice_request_bytes(
+            &req,
+            &updated,
+            vec![Bytes::from(chunk0_payload), Bytes::from(chunk1_payload)],
+        );
+        assert_eq!(out.len(), req.len());
+        for (r, b) in req.iter().zip(&out) {
+            assert_eq!(b.as_ref(), &combined[r.start as usize..r.end as usize]);
+        }
     }
 }

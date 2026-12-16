@@ -13,6 +13,7 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::ROW_ID;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
@@ -1121,13 +1122,20 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     )
     .await
     .unwrap();
+    // Random training can put all 64 partitions in the first wave, skipping late search.
+    // With +/- unit axes the negative query selects the 32 negative axes, including
+    // row 4's partition. This also leaves enough cold probes to favor bounded direct take.
+    let mut centers = vec![0.0f32; 2 * dim * dim];
+    for i in 0..dim {
+        centers[i * dim + i] = 1.0;
+        centers[(dim + i) * dim + i] = -1.0;
+    }
+    let centroids =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(centers), dim as i32).unwrap();
     let ivf_params = VectorIndexParams::with_ivf_rq_params(
         DistanceType::Cosine,
-        IvfBuildParams::new(64),
-        RQBuildParams {
-            num_bits: 5,
-            ..Default::default()
-        },
+        IvfBuildParams::try_with_centroids(2 * dim, Arc::new(centroids)).unwrap(),
+        RQBuildParams::new(5),
     );
     ds.create_index(
         &["vec"],
@@ -1149,7 +1157,7 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
             .await
             .unwrap(),
     );
-    let q_arr = Float32Array::from(vec![0.25f32; dim]);
+    let q_arr = Float32Array::from(vec![-0.25f32; dim]);
 
     // Unbounded k=2 on 2-row mask (1 NaN + 1 finite): O6A MUST decline so unseen-row shortcut runs!
     let mut unbounded = cold_ds.scan();
@@ -1170,16 +1178,21 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     )
     .await
     .unwrap();
-    let u_rows: usize = u_batches.iter().map(|b| b.num_rows()).sum();
+    let result = arrow::compute::concat_batches(&u_plan.schema(), &u_batches).unwrap();
     assert_eq!(
         sum_metric_by_name(&u_plan, DIRECT_TAKE_ROWS_METRIC),
         0,
         "unbounded M <= k mask must decline O6A in Tier 1 too"
     );
     assert_eq!(
-        u_rows, 2,
+        result.num_rows(),
+        2,
         "standard IVF unseen-row shortcut must preserve 2-row cardinality (1 finite + 1 +inf)"
     );
+    assert_eq!(result["id"].as_ref(), &Int32Array::from(vec![4, 2]));
+    let distances = result[DIST_COL].as_primitive::<Float32Type>();
+    assert!(distances.value(0).is_finite());
+    assert_eq!(distances.value(1), f32::INFINITY);
 
     // Adding an upper distance bound disables the unseen-row shortcut -> O6A fires on cold IVF_RQ!
     let cold_ds2 = Arc::new(
@@ -1211,13 +1224,24 @@ async fn test_direct_take_declines_unbounded_le_k_mask_and_early_exits_scattered
     )
     .await
     .unwrap();
-    let b_rows: usize = b_batches.iter().map(|b| b.num_rows()).sum();
+    let bounded_result = arrow::compute::concat_batches(&b_plan.schema(), &b_batches).unwrap();
     assert_eq!(
         sum_metric_by_name(&b_plan, DIRECT_TAKE_ROWS_METRIC),
         2,
         "bounded M <= k mask disables unseen-row shortcut and allows O6A"
     );
-    assert_eq!(b_rows, 1, "direct take filters out the NaN row");
+    assert_eq!(
+        bounded_result.num_rows(),
+        1,
+        "direct take filters out the NaN row"
+    );
+    assert_eq!(bounded_result["id"].as_ref(), &Int32Array::from(vec![4]));
+    assert!(
+        bounded_result[DIST_COL]
+            .as_primitive::<Float32Type>()
+            .value(0)
+            .is_finite()
+    );
 
     // Verify `mask_has_bounded_fragments` + `estimate_take_io` reject on the 5th fragment
     // (`> MAX_DIRECT_TAKE_FRAGMENTS`) and on `RowAddrSelection::Full` BEFORE cardinality scans.
@@ -1488,11 +1512,8 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
     let uri = dir.as_str();
     let dim = 32usize;
 
-    // 4 fragments × 512 rows = 2,048 rows.
-    // Put 24 clustered `tenant = 77` rows in fragment 0 pointing toward -e_0 while
-    // the query points toward +e_0, so Wave 1 (small k=10 -> min_probes < 14 -> Pre-Wave-1
-    // declined) finds < k rows and Post-Wave-1 Tier 2 MUST discard Wave 1 and return
-    // pure exact flat-matching distances!
+    // Only fragment 0 contains tenant 77. Its 24 vectors point away from the query,
+    // so the warmed first wave falls short of k and Tier 2 scores them exactly.
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("tenant", DataType::Int32, false),
@@ -1667,9 +1688,7 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
         );
     }
 
-    // Also exercise the Tier-2 DECLINE -> late_search fallback path on a 2-segment delta table
-    // (`has_cold_late_budget == true` with a larger clustered group where Tier 2 declines after
-    // Wave 1) to prove `ANNIvfEarlySearchResults::wait_for_minimum_to_finish` never deadlocks!
+    // Exercise late search across two segments after both direct-take tiers decline.
     let dir2 = TempStrDir::default();
     let uri2 = dir2.as_str();
     let mut ds2 = Dataset::write(
@@ -1691,9 +1710,22 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
     )
     .await
     .unwrap();
+    // Random training can put 15 of 16 centroids per segment in Wave 1, making
+    // Tier 1 choose direct take. An exact +e_0 centroid keeps automatic probing
+    // at its minimum (8 per segment). All tenant 77 rows route to -e_0, the
+    // last partition, so only late search can return them.
+    let mut centers = vec![0.0f32; 16 * dim];
+    centers[0] = 1.0;
+    centers[dim] = -1.0;
+    for (i, center) in centers.chunks_exact_mut(dim).enumerate().skip(2) {
+        center[0] = 0.8;
+        center[i] = 0.6;
+    }
+    let centroids =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(centers), dim as i32).unwrap();
     let ivf_small = VectorIndexParams::with_ivf_rq_params(
         DistanceType::Cosine,
-        IvfBuildParams::new(16),
+        IvfBuildParams::try_with_centroids(16, Arc::new(centroids)).unwrap(),
         RQBuildParams::new(5),
     );
     ds2.create_index(
@@ -1705,8 +1737,6 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
     )
     .await
     .unwrap();
-    // Second delta segment where `tenant = 77` also exists, so 2 deltas hit `late_search`
-    // after Tier 2 declines (`nlist = 16`, so `exp_cold_probes <= 12 < 2 * 14 = 28`).
     ds2 = Dataset::write(
         RecordBatchIterator::new(vec![Ok(make_batch(512, 0))], schema),
         uri2,
@@ -1740,12 +1770,16 @@ async fn test_direct_take_post_wave1_tier2_replaces_wave1_with_exact_results() {
         None,
     )
     .await;
-    assert_eq!(direct_rows2, 0, "Tier 2 must decline on tiny nlist=16");
+    assert_eq!(direct_rows2, 0, "both direct-take tiers must decline");
     assert!(
-        parts2 > 0,
-        "standard late search must complete without deadlock"
+        parts2 > 2 * 8,
+        "late search must probe beyond Wave 1 across both segments, got {parts2} probes"
     );
     assert_eq!(ann2.len(), 10);
+    for (row_id, distance) in ann2 {
+        assert!(RowAddress::from(row_id).row_offset() < 24);
+        assert!(distance.is_finite());
+    }
 }
 
 #[tokio::test]

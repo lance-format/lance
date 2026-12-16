@@ -33,16 +33,22 @@ fn parse_compaction_options(
     let mut opts = CompactionOptions::from_dataset_config(config)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let mut reclaim_dead_columns = false;
+    let mut transaction_properties: Option<std::collections::HashMap<String, String>> = None;
+    let mut commit_message: Option<String> = None;
 
     for (key, value) in options.into_iter() {
         let key: String = key.extract()?;
 
         match key.as_str() {
             "target_rows_per_fragment" => {
-                opts.target_rows_per_fragment = extract_in_range(&key, &value)?;
+                if let Some(value) = extract_in_range(&key, &value)? {
+                    opts.target_rows_per_fragment = value;
+                }
             }
             "max_rows_per_group" => {
-                opts.max_rows_per_group = extract_in_range(&key, &value)?;
+                if let Some(value) = extract_in_range(&key, &value)? {
+                    opts.max_rows_per_group = value;
+                }
             }
             "max_bytes_per_file" => {
                 opts.max_bytes_per_file = extract_in_range(&key, &value)?;
@@ -53,13 +59,19 @@ fn parse_compaction_options(
                 }
             }
             "materialize_deletions" => {
-                opts.materialize_deletions = extract_in_range(&key, &value)?;
+                if let Some(value) = extract_in_range(&key, &value)? {
+                    opts.materialize_deletions = value;
+                }
             }
             "materialize_deletions_threshold" => {
-                opts.materialize_deletions_threshold = extract_in_range(&key, &value)?;
+                if let Some(value) = extract_in_range(&key, &value)? {
+                    opts.materialize_deletions_threshold = value;
+                }
             }
             "defer_index_remap" => {
-                opts.defer_index_remap = extract_in_range(&key, &value)?;
+                if let Some(value) = extract_in_range(&key, &value)? {
+                    opts.defer_index_remap = value;
+                }
             }
             "num_threads" => {
                 opts.num_threads = extract_in_range(&key, &value)?;
@@ -124,6 +136,12 @@ fn parse_compaction_options(
                         .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 }
             }
+            "transaction_properties" => {
+                transaction_properties = extract_in_range(&key, &value)?;
+            }
+            "commit_message" => {
+                commit_message = extract_in_range(&key, &value)?;
+            }
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "Invalid compaction option: {}",
@@ -131,6 +149,14 @@ fn parse_compaction_options(
                 )));
             }
         }
+    }
+
+    if transaction_properties.is_some() || commit_message.is_some() {
+        let mut props = transaction_properties.unwrap_or_default();
+        if let Some(message) = commit_message {
+            props.insert(LANCE_COMMIT_MESSAGE_KEY.to_string(), message);
+        }
+        opts.transaction_properties = Some(Arc::new(props));
     }
 
     Ok((opts, reclaim_dead_columns))

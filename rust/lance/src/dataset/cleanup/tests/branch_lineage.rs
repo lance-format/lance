@@ -1327,7 +1327,7 @@ async fn lineage_retention_covers_inherited_overlay_files() {
         inspection
             .referenced_files
             .data_paths
-            .contains(&overlay_path),
+            .contains_key(&overlay_path),
         "the inherited overlay must be promoted into the parent's keep set"
     );
 }
@@ -1598,8 +1598,8 @@ async fn keep_set_covers_referenced_overlay_files() {
     let kept: HashSet<&Path> = inspection
         .referenced_files
         .data_paths
-        .iter()
-        .chain(inspection.verified_files.data_paths.iter())
+        .keys()
+        .chain(inspection.verified_files.data_paths.keys())
         .collect();
 
     let overlay_path = Path::from("data/overlay.lance");

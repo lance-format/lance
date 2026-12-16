@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+#[cfg(test)]
+use std::collections::HashSet;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -53,14 +55,15 @@ pub(super) async fn blob_descriptor_stream(
 /// Where a managed blob base sits relative to the dataset being cleaned.
 #[derive(Clone)]
 enum BaseResolution {
-    Resolved(Path),
+    Resolved(Arc<ObjectStore>, Path),
     /// Opened store is not the dataset being cleaned.
     Foreign,
     /// The base did not open.
     Unresolved,
 }
 
-/// Blob paths this cleanup owner may still reference.
+/// Physical payload keys this cleanup owner may still reference.
+/// A missing key means local identity could not be established.
 ///
 /// Retained snapshots can protect a path through lineage when a base is
 /// unavailable. Expired snapshots only verify paths on the owner's store
@@ -69,13 +72,36 @@ pub(in crate::dataset) async fn managed_paths(
     dataset: &Dataset,
     owner: &Dataset,
     owner_base_ids: &BTreeSet<Option<u32>>,
-    references: &HashSet<(Option<u32>, String)>,
+    references: &HashMap<(Option<u32>, String), u64>,
     retained: bool,
-) -> Result<HashSet<Path>> {
-    let mut paths = HashSet::with_capacity(references.len());
+) -> Result<Vec<(Option<String>, Path, u64)>> {
+    let local_root = tokio::sync::OnceCell::new();
+    let retained_key =
+        async |store: &ObjectStore, path: &Path| match store.resolve_local_reference(path).await {
+            Ok(key) => key.and_then(|p| p.into_os_string().into_string().ok()),
+            Err(error) => {
+                tracing::warn!(%path, %error, "Cannot resolve retained local blob reference");
+                None
+            }
+        };
+    let base = &owner.table_state.base;
+    let owner_store = &owner.table_state.object_store;
+    // OpenDAL trims whitespace at the end of a key, so append the directory
+    // before normalizing to preserve trailing spaces in the table name.
+    let directories = [base.clone().join("_blobs"), base.clone().join("data")];
+    let prefixes = directories
+        .each_ref()
+        .map(|dir| owner_store.object_key(dir));
+    let in_scope = |key: &str| {
+        prefixes.iter().any(|prefix| {
+            key.strip_prefix(prefix.as_ref())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    };
+    let mut paths = Vec::with_capacity(references.len());
     let mut resolution_by_base = HashMap::new();
     let primary = primary_root(dataset, owner, retained);
-    for &(base_id, ref uri) in references {
+    for (&(base_id, ref uri), &size) in references {
         let root = match base_id {
             Some(id) => {
                 registered_root(
@@ -91,10 +117,43 @@ pub(in crate::dataset) async fn managed_paths(
             None => primary.clone(),
         };
         match &root {
-            BaseResolution::Resolved(root) => {
+            BaseResolution::Resolved(store, root) => {
                 let path = join_base_and_relative_path(root, uri)?;
-                if crate::dataset::cleanup::in_blob_deletion_scope(&owner.table_state.base, &path) {
-                    paths.insert(path);
+                if !crate::dataset::cleanup::is_local_scheme(store.scheme()) {
+                    // Each adapter decodes its own base and relative path.
+                    let key = store.object_key(&path);
+                    if in_scope(&key) {
+                        paths.push((Some(key.into_owned()), path, size));
+                        continue;
+                    }
+                } else if retained {
+                    // A directory link below an unrelated local base can enter the
+                    // owner's payload tree. Resolve it before rejecting the prefix.
+                    let key = retained_key(store, &path).await;
+                    let physical_base = local_root
+                        .get_or_try_init(|| owner_store.canonicalize_local_path(base))
+                        .await?;
+                    match (physical_base, key) {
+                        (Some(root), Some(key)) => {
+                            let physical = std::path::Path::new(&key);
+                            if physical.starts_with(root.join("_blobs"))
+                                || physical.starts_with(root.join("data"))
+                            {
+                                paths.push((Some(key), path, size));
+                                continue;
+                            }
+                        }
+                        _ => {
+                            paths.push((None, path, size));
+                            continue;
+                        }
+                    }
+                } else if in_scope(path.as_ref()) {
+                    paths.push((
+                        crate::dataset::cleanup::payload_key(store, &path).await?,
+                        path,
+                        size,
+                    ));
                     continue;
                 }
             }
@@ -102,7 +161,15 @@ pub(in crate::dataset) async fn managed_paths(
             BaseResolution::Unresolved => {}
         }
         if retained && owner_base_ids.contains(&base_id) {
-            paths.insert(join_base_and_relative_path(&owner.table_state.base, uri)?);
+            let path = join_base_and_relative_path(base, uri)?;
+            if in_scope(&owner_store.object_key(&path)) {
+                let key = if crate::dataset::cleanup::is_local_scheme(owner_store.scheme()) {
+                    retained_key(owner_store, &path).await
+                } else {
+                    crate::dataset::cleanup::payload_key(owner_store, &path).await?
+                };
+                paths.push((key, path, size));
+            }
         }
     }
     Ok(paths)
@@ -128,7 +195,10 @@ fn primary_root(dataset: &Dataset, owner: &Dataset, retained: bool) -> BaseResol
         &dataset.table_state.object_store,
         retained,
     ) {
-        BaseResolution::Resolved(dataset.table_state.base.clone())
+        BaseResolution::Resolved(
+            dataset.table_state.object_store.clone(),
+            dataset.table_state.base.clone(),
+        )
     } else {
         BaseResolution::Foreign
     }
@@ -166,7 +236,7 @@ async fn registered_root(
                         ))
                     })?
                     .extract_path(registry)?;
-                BaseResolution::Resolved(root)
+                BaseResolution::Resolved(base_store, root)
             }
         }
         // An inherited base may be unavailable here. Fall back to lineage.

@@ -980,13 +980,19 @@ fn is_delete_request(request: &HttpRequest) -> bool {
                 .any(|(key, _)| key.eq_ignore_ascii_case("uploadId"))
         });
     }
-    request.method() == ::http::Method::POST
-        && query.is_some_and(|query| {
-            url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
-                key.eq_ignore_ascii_case("delete")
-                    || (key.eq_ignore_ascii_case("comp") && value.eq_ignore_ascii_case("batch"))
-            })
-        })
+    if request.method() != ::http::Method::POST {
+        return false;
+    }
+    // GCS and Azure support other batch operations, but object_store currently
+    // uses both batch endpoints only for deletes.
+    let Some(query) = query else {
+        // A custom GCS base URL may include a path prefix.
+        return request.uri().path().ends_with("/batch/storage/v1");
+    };
+    url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
+        key.eq_ignore_ascii_case("delete")
+            || (key.eq_ignore_ascii_case("comp") && value.eq_ignore_ascii_case("batch"))
+    })
 }
 
 /// The `Code` of an XML error document — a root `Error` element, optionally
@@ -2444,6 +2450,13 @@ mod tests {
     #[case::ordinary_delete(::http::Method::DELETE, "https://bucket/object", true)]
     #[case::s3_bulk(::http::Method::POST, "https://bucket/?delete", true)]
     #[case::azure_batch(::http::Method::POST, "https://account/?comp=batch", true)]
+    #[case::gcs_batch(::http::Method::POST, "https://gcs/batch/storage/v1", true)]
+    #[case::gcs_prefixed_batch(::http::Method::POST, "https://proxy/gcs/batch/storage/v1", true)]
+    #[case::multipart_complete(
+        ::http::Method::POST,
+        "https://gcs/batch/storage/v1?uploadId=id",
+        false
+    )]
     #[case::multipart_abort(::http::Method::DELETE, "https://bucket/object?uploadId=id", false)]
     #[case::unrelated_post(::http::Method::POST, "https://bucket/object?uploads", false)]
     fn test_is_delete_request(
@@ -2501,6 +2514,7 @@ mod tests {
             (::http::Method::DELETE, "https://bucket/object"),
             (::http::Method::POST, "https://bucket/?delete"),
             (::http::Method::POST, "https://account/?comp=batch"),
+            (::http::Method::POST, "https://gcs/batch/storage/v1"),
             (::http::Method::DELETE, "https://bucket/object"),
         ]
         .into_iter()
@@ -2528,7 +2542,7 @@ mod tests {
             service.call(abort).await.unwrap().status(),
             ::http::StatusCode::NO_CONTENT
         );
-        assert_eq!(requests.load(Ordering::SeqCst), 5);
+        assert_eq!(requests.load(Ordering::SeqCst), 6);
     }
 
     #[cfg(feature = "aws")]

@@ -353,3 +353,95 @@ def test_fts_covering_analyze_plan_metrics(tmp_path: Path):
     assert demand["covering_output_peak_bytes"] != "0"
     assert demand["covering_demand_rows"] == "1"
     assert demand["covering_take_rows"] == "1"
+
+
+def test_session_read_memory_limit_config(tmp_path: Path):
+    default_session = lance.Session()
+    assert default_session.read_memory_limit() is None
+
+    limit = 16 * 1024 * 1024
+    limited_session = lance.Session(read_memory_limit=limit)
+    assert limited_session.read_memory_limit() == limit
+
+    zero_session = lance.Session(read_memory_limit=0)
+    assert zero_session.read_memory_limit() == 0
+
+    data = pa.table({"id": range(16)})
+    first_path = tmp_path / "first.lance"
+    second_path = tmp_path / "second.lance"
+    lance.write_dataset(data, first_path)
+    lance.write_dataset(data, second_path)
+
+    ds1 = lance.dataset(first_path, session=limited_session)
+    ds2 = lance.dataset(second_path, session=limited_session)
+    assert ds1.session().is_same_as(limited_session)
+    assert ds2.session().is_same_as(limited_session)
+    assert ds1.session().read_memory_limit() == limit
+    assert ds2.session().read_memory_limit() == limit
+
+
+@pytest.mark.parametrize(
+    ("invalid_limit", "exc_type", "match"),
+    [
+        (-1, ValueError, "read_memory_limit must be an integer between 0 and"),
+        (1 << 64, ValueError, "read_memory_limit must be an integer between 0 and"),
+        (True, TypeError, "read_memory_limit: expected non-negative int, got bool"),
+        (False, TypeError, "read_memory_limit: expected non-negative int, got bool"),
+        ("1048576", TypeError, "read_memory_limit: expected non-negative int, got str"),
+        (1.5, TypeError, "read_memory_limit: expected non-negative int, got float"),
+    ],
+)
+def test_session_read_memory_limit_rejects_invalid_values(
+    invalid_limit: object,
+    exc_type: type[Exception],
+    match: str,
+):
+    with pytest.raises(exc_type, match=match):
+        lance.Session(read_memory_limit=invalid_limit)  # type: ignore[arg-type]
+
+
+def test_session_read_memory_limit_splits_wide_scan_requests(tmp_path: Path):
+    import random
+
+    rng = random.Random(42)
+    row_count = 256
+    payload = rng.randbytes(64 * 1024)
+    table = pa.table(
+        {
+            "id": pa.array(range(row_count), type=pa.int64()),
+            "aux": pa.array(range(row_count), type=pa.int64()),
+            "payload": pa.array(
+                [payload if i % 2 == 0 else payload[::-1] for i in range(row_count)],
+                type=pa.binary(),
+            ),
+        }
+    )
+    lance.write_dataset(table, tmp_path)
+    uri = f"file-object-store://{tmp_path}"
+
+    implicit_ds = lance.dataset(uri)
+    assert implicit_ds.session().read_memory_limit() is None
+    implicit_ds.io_stats_incremental()
+    implicit_out = implicit_ds.scanner().to_table()
+    implicit_stats = implicit_ds.io_stats_incremental()
+
+    default_ds = lance.dataset(uri, session=lance.Session())
+    assert default_ds.session().read_memory_limit() is None
+    default_ds.io_stats_incremental()
+    default_out = default_ds.scanner().to_table()
+    default_stats = default_ds.io_stats_incremental()
+
+    # 16 MiB payload under a 2 MiB session read limit (1 MiB read units)
+    # forces ReadMemoryBudget to split the fragment scan across read units.
+    limited_session = lance.Session(read_memory_limit=2 * 1024 * 1024)
+    limited_ds = lance.dataset(uri, session=limited_session)
+    assert limited_ds.session().read_memory_limit() == 2 * 1024 * 1024
+    limited_ds.io_stats_incremental()
+    limited_out = limited_ds.scanner().to_table()
+    limited_stats = limited_ds.io_stats_incremental()
+
+    assert implicit_out == table
+    assert default_out == table
+    assert limited_out == table
+    assert default_stats.read_iops == implicit_stats.read_iops
+    assert limited_stats.read_iops > default_stats.read_iops * 4

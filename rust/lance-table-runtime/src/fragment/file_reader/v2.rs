@@ -481,6 +481,10 @@ impl GenericFileReader for Reader {
         self.reader.num_rows() as u32
     }
 
+    fn footer_rows(&self) -> u64 {
+        self.reader.num_rows()
+    }
+
     fn clone_box(&self) -> Box<dyn GenericFileReader> {
         Box::new(self.clone())
     }

@@ -1154,7 +1154,7 @@ fn single_segment_keeps_row_addresses(
     }
     match staged.and_then(|plans| plans.get(uuid)) {
         None | Some(SegmentRemappingPlan::Identity) => true,
-        Some(SegmentRemappingPlan::Translate { .. })
+        Some(SegmentRemappingPlan::V0Merge(_) | SegmentRemappingPlan::Translate { .. })
         | Some(SegmentRemappingPlan::MissingCoverage(_)) => false,
     }
 }

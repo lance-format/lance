@@ -181,18 +181,6 @@ impl IndexSegment {
         self,
         index_name: impl Into<String>,
     ) -> Result<AddIndexSegment> {
-        if self.clustering_id.is_some() {
-            return Err(Error::not_supported(format!(
-                "Index segment {} has a clustering_id, which AddIndexSegment cannot represent",
-                self.uuid
-            )));
-        }
-        if !self.metadata.is_empty() {
-            return Err(Error::not_supported(format!(
-                "Index segment {} carries segment metadata, which AddIndexSegment cannot represent",
-                self.uuid
-            )));
-        }
         let keyed_len = IndexMetadata::keyed_fields_of(&self.fields, &self.covering_fields).len();
         AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             uuid: self.uuid,
@@ -220,6 +208,8 @@ impl IndexSegment {
             base: None,
             created_at: self.created_at,
             dataset_version: Some(self.dataset_version),
+            clustering_id: self.clustering_id.map(|id| Ref::Committed(u64::from(id))),
+            metadata: Arc::new(self.metadata),
             data_change: false,
             minor_version: self.minor_version,
         })
@@ -863,6 +853,13 @@ mod tests {
         let committed = segment.clone().into_metadata("idx");
         assert_eq!(committed.clustering_id, Some(4));
         assert_eq!(committed.metadata, metadata);
+        let action = segment.to_add_index_segment_unchecked("idx").unwrap();
+        assert_eq!(action.parts().clustering_id, Some(Ref::Committed(4)));
+        assert_eq!(action.parts().metadata.as_ref(), &metadata);
+        assert_eq!(
+            action,
+            AddIndexSegment::from_metadata_unchecked(&committed).unwrap()
+        );
         let restored = committed.into_index_segment().unwrap();
         assert_eq!(restored.clustering_id(), Some(4));
         assert_eq!(restored.metadata(), &metadata);

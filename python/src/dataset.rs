@@ -2167,7 +2167,12 @@ impl Dataset {
         Ok(PyArrowType(Box::new(LanceReader::from_stream(stream))))
     }
 
-    fn alter_columns(&mut self, alterations: &Bound<'_, PyList>) -> PyResult<()> {
+    #[pyo3(signature = (alterations, *, commit_message = None))]
+    fn alter_columns(
+        &mut self,
+        alterations: &Bound<'_, PyList>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let alterations = alterations
             .iter()
             .map(|obj| {
@@ -2216,26 +2221,35 @@ impl Dataset {
             .collect::<PyResult<Vec<_>>>()?;
 
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         new_self = rt()
             .spawn(None, async move {
-                new_self.alter_columns(&alterations).await.map(|_| new_self)
+                new_self
+                    .alter_columns_with_transaction_properties(&alterations, props)
+                    .await
+                    .map(|_| new_self)
             })?
             .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
+    #[pyo3(signature = (reader, left_on, right_on, *, commit_message = None))]
     fn merge(
         &mut self,
         reader: PyArrowType<ArrowArrayStreamReader>,
         left_on: String,
         right_on: String,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         let new_self = rt()
             .spawn(None, async move {
                 new_self
-                    .merge(reader.0, &left_on, &right_on)
+                    .merge_with_transaction_properties(reader.0, &left_on, &right_on, props)
                     .await
                     .map(|_| new_self)
             })?
@@ -2577,18 +2591,31 @@ impl Dataset {
         })
     }
 
-    fn restore(&mut self) -> PyResult<()> {
+    #[pyo3(signature = (*, commit_message = None))]
+    fn restore(&mut self, commit_message: Option<String>) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
-        rt().block_on(None, new_self.restore())?
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
+        rt().block_on(None, new_self.restore_with_transaction_properties(props))?
             .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
-    fn restore_from(&mut self, expected_latest_version: u64) -> PyResult<()> {
+    #[pyo3(signature = (expected_latest_version, *, commit_message = None))]
+    fn restore_from(
+        &mut self,
+        expected_latest_version: u64,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
-        rt().block_on(None, new_self.restore_from(expected_latest_version))?
-            .infer_error()?;
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
+        rt().block_on(
+            None,
+            new_self.restore_from_with_transaction_properties(expected_latest_version, props),
+        )?
+        .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -3879,34 +3906,47 @@ impl Dataset {
         Ok(())
     }
 
-    fn drop_columns(&mut self, columns: Vec<String>) -> PyResult<()> {
+    #[pyo3(signature = (columns, *, commit_message = None))]
+    fn drop_columns(
+        &mut self,
+        columns: Vec<String>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let columns: Vec<_> = columns.iter().map(|s| s.as_str()).collect();
-        rt().block_on(None, new_self.drop_columns(&columns))?
-            .map_err(|err| match err {
-                lance::Error::InvalidInput { source, .. } => {
-                    PyValueError::new_err(source.to_string())
-                }
-                _ => PyIOError::new_err(err.to_string()),
-            })?;
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
+        rt().block_on(
+            None,
+            new_self.drop_columns_with_transaction_properties(&columns, props),
+        )?
+        .map_err(|err| match err {
+            lance::Error::InvalidInput { source, .. } => PyValueError::new_err(source.to_string()),
+            _ => PyIOError::new_err(err.to_string()),
+        })?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
-    #[pyo3(signature = (reader, batch_size = None))]
+    #[pyo3(signature = (reader, batch_size = None, *, commit_message = None))]
     fn add_columns_from_reader(
         &mut self,
         reader: &Bound<'_, PyAny>,
         batch_size: Option<u32>,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let batches = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
 
         let transforms = NewColumnTransform::Reader(Box::new(batches));
 
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         let new_self = rt()
             .spawn(None, async move {
-                new_self.add_columns(transforms, None, batch_size).await?;
+                new_self
+                    .add_columns_with_transaction_properties(transforms, None, batch_size, props)
+                    .await?;
                 Ok(new_self)
             })?
             .io_or_commit_conflict_error()?;
@@ -3915,21 +3955,29 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (transforms, read_columns = None, batch_size = None))]
+    #[pyo3(signature = (transforms, read_columns = None, batch_size = None, *, commit_message = None))]
     fn add_columns(
         &mut self,
         py: Python<'_>,
         transforms: &Bound<'_, PyAny>,
         read_columns: Option<Vec<String>>,
         batch_size: Option<u32>,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let transforms = transforms_from_python(py, transforms)?;
 
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         let new_self = rt()
             .spawn(None, async move {
                 new_self
-                    .add_columns(transforms, read_columns, batch_size)
+                    .add_columns_with_transaction_properties(
+                        transforms,
+                        read_columns,
+                        batch_size,
+                        props,
+                    )
                     .await?;
                 Ok(new_self)
             })?
@@ -3940,15 +3988,23 @@ impl Dataset {
     }
 
     /// Add NULL columns with only ArrowSchema.
-    #[pyo3(signature = (schema))]
-    fn add_columns_with_schema(&mut self, schema: PyArrowType<ArrowSchema>) -> PyResult<()> {
+    #[pyo3(signature = (schema, *, commit_message = None))]
+    fn add_columns_with_schema(
+        &mut self,
+        schema: PyArrowType<ArrowSchema>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let arrow_schema: &ArrowSchema = &schema.0;
         let transform = NewColumnTransform::AllNulls(Arc::new(arrow_schema.clone()));
 
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         let new_self = rt()
             .spawn(None, async move {
-                new_self.add_columns(transform, None, None).await?;
+                new_self
+                    .add_columns_with_transaction_properties(transform, None, None, props)
+                    .await?;
                 Ok(new_self)
             })?
             .io_or_commit_conflict_error()?;
@@ -4098,13 +4154,26 @@ impl Dataset {
         Ok(PyArrowType(reader))
     }
 
-    #[pyo3(signature = (keys))]
-    fn delete_config_keys(&mut self, keys: Vec<String>) -> PyResult<()> {
+    #[pyo3(signature = (keys, *, commit_message = None))]
+    fn delete_config_keys(
+        &mut self,
+        keys: Vec<String>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let delete_updates: HashMap<String, Option<String>> =
             keys.into_iter().map(|k| (k, None)).collect();
-        rt().block_on(None, async { new_self.update_config(delete_updates).await })?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+        rt().block_on(None, async {
+            let mut builder = new_self.update_config(delete_updates);
+            if let Some(message) = commit_message {
+                builder = builder.with_transaction_properties(HashMap::from([(
+                    LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                    message,
+                )]));
+            }
+            builder.await
+        })?
+        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
@@ -4136,21 +4205,29 @@ impl Dataset {
         self.ds.metadata().clone()
     }
 
-    #[pyo3(signature = (values, *, replace = false))]
+    #[pyo3(signature = (values, *, replace = false, commit_message = None))]
     fn update_metadata(
         &mut self,
         values: HashMap<String, Option<String>>,
         replace: bool,
+        commit_message: Option<String>,
     ) -> PyResult<HashMap<String, String>> {
         let mut new_self = self.ds.as_ref().clone();
-        let result = if replace {
-            rt().block_on(None, async {
-                new_self.update_metadata(values).replace().await
+        let result = rt()
+            .block_on(None, async {
+                let mut builder = new_self.update_metadata(values);
+                if replace {
+                    builder = builder.replace();
+                }
+                if let Some(message) = commit_message {
+                    builder = builder.with_transaction_properties(HashMap::from([(
+                        LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                        message,
+                    )]));
+                }
+                builder.await
             })?
-        } else {
-            rt().block_on(None, async { new_self.update_metadata(values).await })?
-        }
-        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(result)
     }
@@ -4172,42 +4249,56 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (values, *, replace = false))]
+    #[pyo3(signature = (values, *, replace = false, commit_message = None))]
     fn update_config(
         &mut self,
         values: HashMap<String, Option<String>>,
         replace: bool,
+        commit_message: Option<String>,
     ) -> PyResult<HashMap<String, String>> {
         let mut new_self = self.ds.as_ref().clone();
-        let new_config = if replace {
-            rt().block_on(None, async {
-                new_self.update_config(values).replace().await
+        let new_config = rt()
+            .block_on(None, async {
+                let mut builder = new_self.update_config(values);
+                if replace {
+                    builder = builder.replace();
+                }
+                if let Some(message) = commit_message {
+                    builder = builder.with_transaction_properties(HashMap::from([(
+                        LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                        message,
+                    )]));
+                }
+                builder.await
             })?
-        } else {
-            rt().block_on(None, async { new_self.update_config(values).await })?
-        }
-        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(new_config)
     }
 
-    #[pyo3(signature = (values, *, replace = false))]
+    #[pyo3(signature = (values, *, replace = false, commit_message = None))]
     fn update_schema_metadata(
         &mut self,
         values: HashMap<String, Option<String>>,
         replace: bool,
+        commit_message: Option<String>,
     ) -> PyResult<HashMap<String, String>> {
         let mut new_self = self.ds.as_ref().clone();
-        let result = if replace {
-            rt().block_on(None, async {
-                new_self.update_schema_metadata(values).replace().await
+        let result = rt()
+            .block_on(None, async {
+                let mut builder = new_self.update_schema_metadata(values);
+                if replace {
+                    builder = builder.replace();
+                }
+                if let Some(message) = commit_message {
+                    builder = builder.with_transaction_properties(HashMap::from([(
+                        LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                        message,
+                    )]));
+                }
+                builder.await
             })?
-        } else {
-            rt().block_on(None, async {
-                new_self.update_schema_metadata(values).await
-            })?
-        }
-        .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
         self.ds = Arc::new(new_self);
         Ok(result)
     }
@@ -4216,11 +4307,12 @@ impl Dataset {
         Ok(self.ds.schema().metadata.clone())
     }
 
-    #[pyo3(signature = (field_updates, *, replace = false))]
+    #[pyo3(signature = (field_updates, *, replace = false, commit_message = None))]
     fn update_field_metadata(
         &mut self,
         field_updates: HashMap<u32, HashMap<String, Option<String>>>,
         replace: bool,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let ds_clone = self.ds.as_ref().clone();
         let new_self = rt()
@@ -4236,6 +4328,12 @@ impl Dataset {
                         builder = builder.update(field_id as i32, converted_updates)?;
                     }
                 }
+                if let Some(message) = commit_message {
+                    builder = builder.with_transaction_properties(HashMap::from([(
+                        LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                        message,
+                    )]));
+                }
                 builder.await?;
                 Ok(new_self)
             })?
@@ -4244,11 +4342,12 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (field_updates, *, replace = false))]
+    #[pyo3(signature = (field_updates, *, replace = false, commit_message = None))]
     fn update_field_metadata_by_path(
         &mut self,
         field_updates: HashMap<String, HashMap<String, Option<String>>>,
         replace: bool,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let ds_clone = self.ds.as_ref().clone();
         let new_self = rt()
@@ -4263,6 +4362,12 @@ impl Dataset {
                     } else {
                         builder = builder.update(field_path.as_str(), converted_updates)?;
                     }
+                }
+                if let Some(message) = commit_message {
+                    builder = builder.with_transaction_properties(HashMap::from([(
+                        LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                        message,
+                    )]));
                 }
                 builder.await?;
                 Ok(new_self)

@@ -4,6 +4,8 @@
 //! Lazy handles and planned reads for blob payloads stored by a table.
 
 mod clone;
+#[doc(hidden)]
+pub mod evacuation;
 mod external;
 mod file;
 #[doc(hidden)]
@@ -30,8 +32,9 @@ pub use external::{
 pub use managed::preserve_managed_descriptors;
 #[doc(hidden)]
 pub use managed::{
-    blob_leaf_paths, field_contains_blob, managed_clone_references, managed_column_references,
-    managed_references, stored_blob_rows,
+    blob_leaf_paths, field_contains_blob, managed_clone_references, managed_column_extents,
+    managed_column_reference_batches, managed_column_references, managed_references,
+    stored_blob_rows,
 };
 pub use materialize::{
     BlobMaterializationAdmission, BlobMaterializationContext, MaterializedBlobBatch,

@@ -319,7 +319,8 @@ pub struct PostingIterator {
     // identifier and its first subword, each iterated with its own block
     // skipping and bounds. `list` holds the first member's payload only so that
     // `is_compressed` reports the members' format; `has_grouped_terms` keeps
-    // groups off the bulk AND and score-first paths, which read `list` directly.
+    // groups off the score-first path, which reads `list` directly, and the
+    // bulk AND path reads a group of two through its members.
     // `None` for an ordinary posting list, an eagerly merged union included.
     members: Option<Box<[Self]>>,
     // A group's member split for the current conjunction window; `None` for a
@@ -1148,6 +1149,17 @@ impl PostingIterator {
     #[inline]
     pub(in crate::scalar::inverted) fn has_grouped_terms(&self) -> bool {
         self.grouped_terms.is_some() || self.members.is_some()
+    }
+
+    /// A same-position group's members, which the bulk AND path reads
+    /// directly; empty for any other posting.
+    pub(super) fn group_members(&self) -> &[Self] {
+        self.members.as_deref().unwrap_or_default()
+    }
+
+    /// See `group_members`.
+    pub(super) fn group_members_mut(&mut self) -> &mut [Self] {
+        self.members.as_deref_mut().unwrap_or_default()
     }
 
     #[inline]

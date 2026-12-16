@@ -1095,7 +1095,7 @@ impl FileReader {
     }
 
     // TODO: Once we have coalesced I/O we should only read the column metadatas that we need
-    fn read_all_column_metadata(
+    pub(crate) fn read_all_column_metadata(
         column_metadata_bytes: Bytes,
         footer: &Footer,
     ) -> Result<Vec<pbfile::ColumnMetadata>> {
@@ -1527,6 +1527,13 @@ impl FileReader {
     pub async fn read_schema_and_global_buffers(
         scheduler: &FileScheduler,
     ) -> Result<(Schema, Vec<BufferDescriptor>)> {
+        let (schema, buffers, _, _) = Self::read_schema_layout(scheduler).await?;
+        Ok((schema, buffers))
+    }
+
+    pub(crate) async fn read_schema_layout(
+        scheduler: &FileScheduler,
+    ) -> Result<(Schema, Vec<BufferDescriptor>, ConcreteFileVersion, Footer)> {
         let (tail, file_len) = Self::read_tail(scheduler).await?;
         // A short legacy file may not even have room for a current-format footer.
         if tail.len() < FOOTER_LEN
@@ -1539,10 +1546,11 @@ impl FileReader {
                 minor,
             ));
         }
-        let (_, version, buffers) = Self::read_current_footer(scheduler, &tail, file_len).await?;
+        let (footer, version, buffers) =
+            Self::read_current_footer(scheduler, &tail, file_len).await?;
         let (_, schema) =
             Self::read_schema_buffer(scheduler, &tail, file_len, &buffers[0], version).await?;
-        Ok((schema, buffers))
+        Ok((schema, buffers, version, footer))
     }
 
     async fn read_raw_metadata_index_with_known_schema(

@@ -30,6 +30,15 @@ increments the shared major version number.
   queries can miss older rows until the rebuild because their stored subwords
   and positions differ.
 
+* If a code index uses `index_operators=True`, rebuild it after upgrading.
+  The analyzer now splits operators that start with an angle bracket, such as
+  `>>`, `>=`, and `<-`, and recognizes `?.`, `..`, `..=`, and `...`. Searches for
+  affected terms can miss older rows until the rebuild. For example, a
+  phrase query for `Vec<i32>` can miss older rows containing `Vec<Vec<i32>>`.
+  Update readers before rebuilding so they generate the same terms as the
+  index. Call `create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)`
+  with the original options. Incremental optimization keeps existing postings.
+
 * Full-text dataset searches previously treated Python's `fuzziness=None` and
   Java's `Optional.empty()` as exact matching. These values now choose the
   edit distance for each analyzed term based on its length. To keep exact

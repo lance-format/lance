@@ -912,6 +912,7 @@ impl TableBuilder {
                 &table_uri,
                 session.as_ref(),
                 prefetched_tail,
+                || {},
             )
             .await?;
             (manifest, manifest_location, prefetched_indices)
