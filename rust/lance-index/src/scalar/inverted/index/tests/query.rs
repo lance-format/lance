@@ -964,30 +964,51 @@ async fn test_posting_admission_preserves_ranked_hits(#[case] slop: Option<u32>)
         object_store::path::Path::from("index"),
         Arc::new(LanceCache::no_cache()),
     ));
-    // The position stream dominates the leaf. Only half the rows contain the
-    // phrase and document lengths vary, so both filtering and ranking matter.
+    let phrase = slop.is_some();
+    let terms = if phrase {
+        vec!["alpha".to_owned(), "beta".to_owned()]
+    } else {
+        (0..16).map(|i| format!("word{i:02}")).collect()
+    };
     for id in 0..2 {
-        let mut builder = InnerBuilder::new(id, true, TokenSetFormat::default());
-        for term in ["alpha", "beta"] {
+        let mut builder = InnerBuilder::new(id, phrase, TokenSetFormat::default());
+        for term in &terms {
             builder.tokens.get_or_add(term);
-            builder.posting_lists.push(PostingListBuilder::new(true));
+            builder.posting_lists.push(PostingListBuilder::new(phrase));
         }
-        for row in 0..1024u32 {
-            let doc = builder
-                .docs
-                .append(id * 1024 + u64::from(row), 192 * 128 + row);
-            builder.posting_lists[0].add(
-                doc,
-                PositionRecorder::Position((0..192).map(|i| i * 128).collect()),
-            );
-            builder.posting_lists[1].add(doc, PositionRecorder::Position(vec![1 + row % 2].into()));
+        if phrase {
+            // A large position stream with a phrase in every other row.
+            for row in 0..1024u32 {
+                let doc = builder
+                    .docs
+                    .append(id * 1024 + u64::from(row), 192 * 128 + row);
+                builder.posting_lists[0].add(
+                    doc,
+                    PositionRecorder::Position((0..192).map(|i| i * 128).collect()),
+                );
+                builder.posting_lists[1]
+                    .add(doc, PositionRecorder::Position(vec![1 + row % 2].into()));
+            }
+        } else {
+            // Match skips positions. Vary frequencies across dense lists so
+            // their joint backing dominates lengths and scoring scratch.
+            for row in 0..8192u32 {
+                let frequency = if row % 2 == 0 { 1 } else { 16384 };
+                let doc = builder.docs.append(
+                    id * 8192 + u64::from(row),
+                    frequency * terms.len() as u32 + row,
+                );
+                for posting in &mut builder.posting_lists {
+                    posting.add(doc, PositionRecorder::Count(frequency));
+                }
+            }
         }
         builder.write(store.as_ref()).await.unwrap();
     }
     let (index, _cache) = load_prewarmed_index(
         store,
         vec![0, 1],
-        InvertedIndexParams::default().with_position(true),
+        InvertedIndexParams::default().with_position(phrase),
     )
     .await;
     let params = Arc::new(
@@ -998,7 +1019,7 @@ async fn test_posting_admission_preserves_ranked_hits(#[case] slop: Option<u32>)
     let prepared = Arc::new(
         crate::scalar::inverted::prepare_bm25_query(
             std::slice::from_ref(&index),
-            Tokens::new(vec!["alpha".into(), "beta".into()], DocType::Text),
+            Tokens::new(terms, DocType::Text),
             &params,
             None,
             None,
@@ -1030,30 +1051,35 @@ async fn test_posting_admission_preserves_ranked_hits(#[case] slop: Option<u32>)
         assert!(expected.iter().all(|(row, _, _)| row % 2 == 0));
     }
 
-    // One shared budget covers the large stream, lengths, scoring, address
-    // projections and top-k. Two of the large streams alone cannot fit.
-    let budget = if slop.is_some() {
-        let mut sizes = Vec::with_capacity(index.partitions.len());
-        for part in &index.partitions {
-            let PostingList::Compressed(list) = part
-                .inverted_list
-                .posting_list(0, true, &NoOpMetricsCollector)
-                .await
-                .unwrap()
-            else {
-                panic!("expected a compressed posting");
-            };
-            sizes.push(list.allocations().bytes());
-        }
-        let limit = sizes.iter().max().unwrap() + (128 << 10);
-        assert!(
-            sizes.iter().sum::<usize>() > limit,
-            "posting sizes: {sizes:?}"
-        );
-        limit
-    } else {
-        128 << 10
-    };
+    // Measure the exact joined inputs, including deduplication of shared
+    // backing. Neither query may fit two partitions in the scoring budget.
+    let probe: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 24));
+    let accounting = FtsSearchMemory::for_pool(&probe).unwrap();
+    let mut sizes = Vec::with_capacity(index.partitions.len());
+    for part in &index.partitions {
+        let _permit = accounting.admit_partition().await;
+        let postings = part
+            .fetch_posting_lists(
+                prepared.tokens(),
+                &params,
+                Operator::And,
+                &NoOpMetricsCollector,
+                PostingLoadOptions::cache_aware_exact(),
+                None,
+                Some(&accounting),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        sizes.push(probe.reserved());
+        drop(postings);
+        assert_eq!(probe.reserved(), 0);
+    }
+    let budget = sizes.iter().max().unwrap() + (160 << 10);
+    assert!(
+        sizes.iter().sum::<usize>() > budget,
+        "posting sizes: {sizes:?}"
+    );
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget));
     let memory = FtsSearchMemory::for_pool(&pool).unwrap();
     let actual = tokio::time::timeout(
