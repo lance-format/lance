@@ -100,6 +100,24 @@ impl OverlayReadSelection {
         }
     }
 
+    pub(super) fn num_rows(&self) -> usize {
+        self.num_rows
+    }
+
+    /// Whether `coverage` contains every selected row.
+    pub(super) fn is_subset_of(&self, coverage: &RoaringBitmap) -> bool {
+        let covers = |start: u64, end: u64| {
+            start == end || coverage.range_cardinality(start as u32..end as u32) == end - start
+        };
+        match &self.selection {
+            Selection::Range(range) => covers(u64::from(range.start), u64::from(range.end)),
+            Selection::Ranges { ranges, .. } => {
+                ranges.iter().all(|range| covers(range.start, range.end))
+            }
+            Selection::Indices(_, indices) => indices.is_subset(coverage),
+        }
+    }
+
     /// Slice this batch's physical rows, preserving order and repeats.
     /// Contiguous reads stay a range through routing; only disjoint ranges need
     /// an offsets buffer, and only for the batch being consumed.
@@ -185,6 +203,18 @@ mod tests {
                 expected.iter().any(|offset| offsets.contains(offset))
             );
         }
+        for offsets in [
+            vec![],
+            vec![1, 2, 3],
+            vec![0, 1, 2, 3, 5, 6, 7],
+            (0..8).collect(),
+        ] {
+            let coverage = offsets.iter().copied().collect();
+            assert_eq!(
+                selection.is_subset_of(&coverage),
+                expected.iter().all(|offset| offsets.contains(offset))
+            );
+        }
         let error = selection.batch(expected.len(), 1).err().unwrap();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("selected rows"));
@@ -204,6 +234,11 @@ mod tests {
         let coverage = [u32::MAX - 1].into_iter().collect();
         assert!(selection.intersects(&coverage));
         assert!(!selection.intersects(&[u32::MAX].into_iter().collect()));
+        let mut full = RoaringBitmap::new();
+        full.insert_range(0..u32::MAX);
+        assert!(selection.is_subset_of(&full));
+        full.remove(u32::MAX - 1);
+        assert!(!selection.is_subset_of(&full));
         assert_eq!(
             offsets(selection.batch(u32::MAX as usize - 2, 2).unwrap()).as_slice(),
             &[u32::MAX - 2, u32::MAX - 1]

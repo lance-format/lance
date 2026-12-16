@@ -36,7 +36,8 @@ use super::{
 use crate::caches::DSMetadataCache;
 use crate::overlay::{
     OverlayReadPlanner, OverlayReadSelection, estimate_overlay_reads_with_context,
-    merge_overlay_batch, plan_overlays_for_schema, resolve_overlays_with_context,
+    fields_served_by_overlays, mark_base_skipped, merge_overlay_batch, plan_overlays_for_schema,
+    resolve_overlays_with_context,
 };
 use crate::read_budget::DecodedColumnWidths;
 use crate::rowids::{
@@ -476,6 +477,13 @@ struct OverlayReadState {
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
 }
 
+/// One read's overlay selection and the top-level fields its overlays fully
+/// serve, which the base read leaves out.
+struct OverlayRead {
+    selection: Arc<OverlayReadSelection>,
+    served: Arc<[i32]>,
+}
+
 // Custom clone impl needed because it is not easy to clone Box<dyn GenericFileReader>
 //
 // We currently need FragmentReader to be Clone because the pushdown scan clones it
@@ -560,12 +568,18 @@ impl FragmentReader {
         ranges: Arc<[Range<u64>]>,
         widths: Option<&DecodedColumnWidths>,
     ) -> Result<ReadEstimates> {
-        let base = futures::future::try_join_all(self.readers.iter().map(|reader| {
-            reader.estimate_read_with_decoded_widths(
-                ranges.clone(),
-                reader.projection().clone(),
-                widths,
+        // Columns that overlays fully serve are not read from the base. Invalid
+        // ranges skip nothing here; the overlay estimate below rejects them.
+        let overlay_read = self
+            .plan_overlay_read(
+                &ReadBatchParams::Ranges(ranges.clone()),
+                self.num_physical_rows as u32,
             )
+            .ok()
+            .flatten();
+        let base = futures::future::try_join_all(self.readers.iter().filter_map(|reader| {
+            let projection = Self::base_projection(reader.as_ref(), overlay_read.as_ref())?;
+            Some(reader.estimate_read_with_decoded_widths(ranges.clone(), projection, widths))
         }));
         let overlays = async {
             let Some(overlay) = &self.overlay else {
@@ -714,6 +728,74 @@ impl FragmentReader {
         self
     }
 
+    /// Prepare a read's overlay selection and find the projected fields its
+    /// overlays fully serve, before any base read is scheduled.
+    fn plan_overlay_read(
+        &self,
+        params: &ReadBatchParams,
+        total_num_rows: u32,
+    ) -> Result<Option<OverlayRead>> {
+        let Some(overlay) = &self.overlay else {
+            return Ok(None);
+        };
+        let selection = Arc::new(OverlayReadSelection::new(params, total_num_rows)?);
+        let served = fields_served_by_overlays(&overlay.planner, &selection).into();
+        Ok(Some(OverlayRead { selection, served }))
+    }
+
+    /// The projection to read from `reader`: its own, minus the top-level fields
+    /// overlays fully serve. `None` when nothing is left to read from the file.
+    fn base_projection(
+        reader: &dyn GenericFileReader,
+        overlay_read: Option<&OverlayRead>,
+    ) -> Option<Arc<Schema>> {
+        let projection = reader.projection();
+        let served = overlay_read.map_or(&[][..], |read| &read.served);
+        let projection = if projection.fields.iter().any(|f| served.contains(&f.id)) {
+            Arc::new(Schema {
+                fields: projection
+                    .fields
+                    .iter()
+                    .filter(|f| !served.contains(&f.id))
+                    .cloned()
+                    .collect(),
+                metadata: projection.metadata.clone(),
+            })
+        } else {
+            projection.clone()
+        };
+        (!projection.fields.is_empty()).then_some(projection)
+    }
+
+    /// Batches with no columns that carry only row counts, split by `batch_size`.
+    fn row_count_tasks(num_rows: u64, batch_size: u32) -> ReadBatchTaskStream {
+        let empty_schema = Arc::new(ArrowSchema::empty());
+        let empty_batch = move |num_rows: u64| {
+            RecordBatch::try_new_with_options(
+                empty_schema.clone(),
+                Vec::new(),
+                &RecordBatchOptions::new().with_row_count(Some(num_rows as usize)),
+            )
+            .expect("an empty schema accepts an explicit row count")
+        };
+        let full_batch = empty_batch(batch_size as u64);
+        let tasks = (0..num_rows)
+            .step_by(batch_size as usize)
+            .map(move |offset| {
+                let num_rows = (batch_size as u64).min(num_rows - offset);
+                let batch = if num_rows == batch_size as u64 {
+                    full_batch.clone()
+                } else {
+                    empty_batch(num_rows)
+                };
+                ReadBatchTask {
+                    task: std::future::ready(Ok(batch)).boxed(),
+                    num_rows: num_rows as u32,
+                }
+            });
+        stream::iter(tasks).boxed()
+    }
+
     /// Merge data overlay values onto a stream of base batches.
     ///
     /// Runs on physical rows in read order, *before* deletion filtering, so each
@@ -730,16 +812,16 @@ impl FragmentReader {
     async fn merge_overlays(
         &self,
         merged: ReadBatchTaskStream,
-        params: &ReadBatchParams,
-        total_num_rows: u32,
+        overlay_read: Option<OverlayRead>,
     ) -> Result<ReadBatchTaskStream> {
-        let Some(overlay) = &self.overlay else {
+        let (Some(overlay), Some(OverlayRead { selection, served })) =
+            (&self.overlay, overlay_read)
+        else {
             return Ok(merged);
         };
-        let selection = Arc::new(OverlayReadSelection::new(params, total_num_rows)?);
 
         // Open only the overlay readers this read touches (pruned by row selection).
-        let plans = resolve_overlays_with_context(
+        let mut plans = resolve_overlays_with_context(
             &overlay.planner,
             &selection,
             &overlay.ctx,
@@ -748,6 +830,7 @@ impl FragmentReader {
             overlay.io_stats.clone(),
         )
         .await?;
+        mark_base_skipped(&mut plans, &served)?;
         if plans.is_empty() {
             return Ok(merged);
         }
@@ -785,7 +868,7 @@ impl FragmentReader {
         read_fn: F,
     ) -> Result<ReadBatchFutStream>
     where
-        F: Fn(&'a dyn GenericFileReader) -> BoxFuture<'a, Result<ReadBatchTaskStream>>,
+        F: Fn(&'a dyn GenericFileReader, Arc<Schema>) -> BoxFuture<'a, Result<ReadBatchTaskStream>>,
     {
         Ok(self
             .new_read_tasks_impl(params, batch_size, read_fn)
@@ -801,7 +884,7 @@ impl FragmentReader {
         read_fn: F,
     ) -> Result<ReadBatchTaskStream>
     where
-        F: Fn(&'a dyn GenericFileReader) -> BoxFuture<'a, Result<ReadBatchTaskStream>>,
+        F: Fn(&'a dyn GenericFileReader, Arc<Schema>) -> BoxFuture<'a, Result<ReadBatchTaskStream>>,
     {
         if batch_size == 0 {
             return Err(Error::invalid_input(
@@ -829,34 +912,23 @@ impl FragmentReader {
         // We could potentially delete the support for no-columns in the wrap function or
         // we can delete this path once we migrate away from any support of v1.
         let system_columns_only = self.num_system_cols() == self.output_schema.fields.len();
-        let merged = if system_columns_only {
+        let overlay_read = if system_columns_only {
+            None
+        } else {
+            self.plan_overlay_read(&params, total_num_rows)?
+        };
+        // Columns that overlays fully serve are dropped from each file's projection.
+        let base_reads = self
+            .readers
+            .iter()
+            .filter_map(|reader| {
+                Self::base_projection(reader.as_ref(), overlay_read.as_ref())
+                    .map(|projection| (reader, projection))
+            })
+            .collect::<Vec<_>>();
+        let merged = if system_columns_only || base_reads.is_empty() {
             let selected_rows = params.to_offsets_total(total_num_rows).len();
-            let empty_schema = Arc::new(ArrowSchema::empty());
-            let full_batch = RecordBatch::try_new_with_options(
-                empty_schema.clone(),
-                Vec::new(),
-                &RecordBatchOptions::new().with_row_count(Some(batch_size as usize)),
-            )?;
-            let tasks = (0..selected_rows)
-                .step_by(batch_size as usize)
-                .map(move |offset| {
-                    let num_rows = (batch_size as usize).min(selected_rows - offset);
-                    let batch = if num_rows == batch_size as usize {
-                        full_batch.clone()
-                    } else {
-                        RecordBatch::try_new_with_options(
-                            empty_schema.clone(),
-                            Vec::new(),
-                            &RecordBatchOptions::new().with_row_count(Some(num_rows)),
-                        )
-                        .expect("an empty schema accepts an explicit row count")
-                    };
-                    ReadBatchTask {
-                        task: std::future::ready(Ok(batch)).boxed(),
-                        num_rows: num_rows as u32,
-                    }
-                });
-            stream::iter(tasks).boxed()
+            Self::row_count_tasks(selected_rows as u64, batch_size)
         } else {
             // Read each data file, these reads should produce streams of equal sized
             // tasks.  In other words, if we get 3 tasks of 20 rows and then a task
@@ -866,23 +938,18 @@ impl FragmentReader {
             // this is where the decode scheduler's `initialize` I/O happens, so
             // running them in parallel keeps the per-file scheduling I/Os from
             // serializing.
-            let read_futs = self.readers.iter().filter_map(|reader| {
-                // Normally we filter out empty readers in the open_readers method
-                // However, we will keep the first empty reader to use for row id
-                // purposes on some legacy paths and so we need to filter that out
-                // here.
-                if reader.projection().fields.is_empty() {
-                    None
-                } else {
-                    Some(read_fn(reader.as_ref()))
-                }
-            });
+            //
+            // Readers with an empty projection were filtered out above, including
+            // the first empty reader that some legacy paths keep for row ids.
+            let read_futs = base_reads
+                .into_iter()
+                .map(|(reader, projection)| read_fn(reader.as_ref(), projection));
             let read_streams = futures::future::try_join_all(read_futs).await?;
             // Merge the streams, this merges the generated batches
             lance_table::utils::stream::merge_streams(read_streams)
         };
 
-        let merged = self.merge_overlays(merged, &params, total_num_rows).await?;
+        let merged = self.merge_overlays(merged, overlay_read).await?;
 
         // Add the row id column (if needed) and delete rows (if a deletion
         // vector is present).
@@ -953,11 +1020,11 @@ impl FragmentReader {
         self.new_read_impl(
             ReadBatchParams::Range(range.start as usize..range.end as usize),
             batch_size,
-            move |reader| {
+            move |reader, projection| {
                 reader.read_range_tasks(
                     range.start as u64..range.end as u64,
                     batch_size,
-                    reader.projection().clone(),
+                    projection,
                 )
             },
         )
@@ -1005,18 +1072,22 @@ impl FragmentReader {
     ///
     /// This is async for the same reason as [`Self::read_range`].
     pub async fn read_all(&self, batch_size: u32) -> Result<ReadBatchFutStream> {
-        self.new_read_impl(ReadBatchParams::RangeFull, batch_size, move |reader| {
-            reader.read_all_tasks(batch_size, reader.projection().clone())
-        })
+        self.new_read_impl(
+            ReadBatchParams::RangeFull,
+            batch_size,
+            move |reader, projection| reader.read_all_tasks(batch_size, projection),
+        )
         .await
     }
 
     /// Reads all rows from the fragment, preserving each task's pre-deletion
     /// physical row count (`ReadBatchTask.num_rows`).
     pub(crate) async fn read_all_tasks(&self, batch_size: u32) -> Result<ReadBatchTaskStream> {
-        self.new_read_tasks_impl(ReadBatchParams::RangeFull, batch_size, move |reader| {
-            reader.read_all_tasks(batch_size, reader.projection().clone())
-        })
+        self.new_read_tasks_impl(
+            ReadBatchParams::RangeFull,
+            batch_size,
+            move |reader, projection| reader.read_all_tasks(batch_size, projection),
+        )
         .await
     }
 
@@ -1050,33 +1121,21 @@ impl FragmentReader {
         }
 
         let system_columns_only = self.num_system_cols() == self.output_schema.fields.len();
-        let merged_stream = if system_columns_only {
-            let empty_schema = Arc::new(ArrowSchema::empty());
-            let full_batch = RecordBatch::try_new_with_options(
-                empty_schema.clone(),
-                Vec::new(),
-                &RecordBatchOptions::new().with_row_count(Some(batch_size as usize)),
-            )?;
-            let tasks = (0..num_requested_rows)
-                .step_by(batch_size as usize)
-                .map(move |offset| {
-                    let num_rows = (batch_size as u64).min(num_requested_rows - offset);
-                    let batch = if num_rows == batch_size as u64 {
-                        full_batch.clone()
-                    } else {
-                        RecordBatch::try_new_with_options(
-                            empty_schema.clone(),
-                            Vec::new(),
-                            &RecordBatchOptions::new().with_row_count(Some(num_rows as usize)),
-                        )
-                        .expect("an empty schema accepts an explicit row count")
-                    };
-                    ReadBatchTask {
-                        task: std::future::ready(Ok(batch)).boxed(),
-                        num_rows: num_rows as u32,
-                    }
-                });
-            stream::iter(tasks).boxed()
+        let overlay_read = if system_columns_only {
+            None
+        } else {
+            self.plan_overlay_read(&params, total_num_rows)?
+        };
+        let base_reads = self
+            .readers
+            .iter()
+            .filter_map(|reader| {
+                Self::base_projection(reader.as_ref(), overlay_read.as_ref())
+                    .map(|projection| (reader, projection))
+            })
+            .collect::<Vec<_>>();
+        let merged_stream = if system_columns_only || base_reads.is_empty() {
+            Self::row_count_tasks(num_requested_rows, batch_size)
         } else {
             // Read each data file, these reads should produce streams of equal sized
             // tasks.  In other words, if we get 3 tasks of 20 rows and then a task
@@ -1084,17 +1143,15 @@ impl FragmentReader {
             //
             // Run all readers' scheduling concurrently so the per-file
             // `initialize` I/Os overlap.
-            let read_futs = self.readers.iter().map(|reader| {
-                reader.read_ranges_tasks(ranges.clone(), batch_size, reader.projection().clone())
+            let read_futs = base_reads.into_iter().map(|(reader, projection)| {
+                reader.read_ranges_tasks(ranges.clone(), batch_size, projection)
             });
             let read_streams = futures::future::try_join_all(read_futs).await?;
             // Merge the streams, this merges the generated batches
             lance_table::utils::stream::merge_streams(read_streams)
         };
 
-        let merged_stream = self
-            .merge_overlays(merged_stream, &params, total_num_rows)
-            .await?;
+        let merged_stream = self.merge_overlays(merged_stream, overlay_read).await?;
 
         // Add the row id column (if needed) and delete rows (if a deletion
         // vector is present).
@@ -1159,13 +1216,8 @@ impl FragmentReader {
         self.new_read_impl(
             ReadBatchParams::Indices(indices_arr),
             batch_size,
-            move |reader| {
-                reader.take_all_tasks(
-                    indices,
-                    batch_size,
-                    reader.projection().clone(),
-                    take_priority,
-                )
+            move |reader, projection| {
+                reader.take_all_tasks(indices, batch_size, projection, take_priority)
             },
         )
         .await
