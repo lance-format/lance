@@ -1184,10 +1184,11 @@ public class Dataset implements Closeable {
    * Refine a batch of vector queries against their supplied candidate row IDs on this snapshot.
    *
    * <p>The queries must match the dimension of the fixed-size Float32 vector column. Candidate rows
-   * shared between queries are fetched once per call. Unresolved stable row IDs, deleted rows, and
-   * null stored vectors are omitted. Invalid physical row addresses can cause a read error. Each
-   * query's results are sorted by distance, with ties broken by unsigned row ID. Duplicate
-   * candidate IDs within a query appear at most once.
+   * shared between queries are fetched once per call. Unresolved stable row IDs, deleted rows, null
+   * stored vectors, and candidates with non-finite computed distances are omitted. A non-finite
+   * distance can occur even when the stored vector contains only finite values. Invalid physical
+   * row addresses can cause a read error. Each query's results are sorted by distance, with ties
+   * broken by unsigned row ID. Duplicate candidate IDs within a query appear at most once.
    *
    * <pre>{@code
    * RefinedVectorCandidate[][] results = dataset.refineVectorCandidates(
@@ -1201,7 +1202,8 @@ public class Dataset implements Closeable {
    * @param queryVectors the nonempty batch of query vectors
    * @param rowIds one array of logical row IDs per query, which may be empty
    * @param k the positive maximum number of results per query
-   * @return one result array per input query in the original query order
+   * @return one result array per input query in the original query order, each containing between
+   *     zero and {@code k} results
    * @throws IllegalArgumentException if the metric, query shape, or result limit is invalid
    * @throws IOException if reading the candidate vectors fails
    */
