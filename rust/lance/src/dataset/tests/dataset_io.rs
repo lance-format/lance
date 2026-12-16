@@ -12,6 +12,7 @@ use std::time::Duration;
 use std::vec;
 
 use super::dataset_common::{create_file, require_send};
+use super::dataset_take_deletions::DelayedDeletionReads;
 use super::dataset_versioning::FixedMemoryStoreProvider;
 
 use crate::dataset::WriteDestination;
@@ -63,7 +64,6 @@ use lance_file::{
 use lance_io::assert_io_eq;
 use lance_table::feature_flags;
 use lance_table::format::{BasePath, DataFile, DeletionFile, DeletionFileType, Fragment, pb};
-use lance_table::io::deletion::DELETIONS_DIR;
 use prost::Message;
 
 use crate::index::DatasetIndexExt;
@@ -82,13 +82,13 @@ use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, Error as OSError, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
 };
 use rand::{SeedableRng, rngs::StdRng};
 use roaring::RoaringBitmap;
 use rstest::rstest;
 
-fn file_object_store_uri(path: &std::path::Path) -> String {
+pub(super) fn file_object_store_uri(path: &std::path::Path) -> String {
     let path = path.to_str().unwrap().replace('\\', "/");
     let path_prefix = if path.starts_with('/') { "" } else { "/" };
     format!("file-object-store://{path_prefix}{path}")
@@ -1012,125 +1012,6 @@ async fn test_shallow_clone_base_artifacts_use_base_object_store() {
     assert!(tracker.incremental_stats().read_iops > 0);
 }
 
-/// Counts and delays reads of deletion files. The delay keeps concurrent
-/// cold-cache loads of the same file open long enough that they overlap.
-/// `ThrottledStore` cannot be used instead: it does not support the local file
-/// store's `GetResultPayload::File`.
-#[derive(Debug, Default)]
-struct DelayedDeletionReads {
-    reads: Arc<AtomicUsize>,
-}
-
-impl DelayedDeletionReads {
-    fn reads(&self) -> usize {
-        self.reads.load(Ordering::SeqCst)
-    }
-}
-
-impl WrappingObjectStore for DelayedDeletionReads {
-    fn wrap(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(DelayedDeletionReadStore {
-            target: original,
-            reads: self.reads.clone(),
-        })
-    }
-
-    // Deletion-file loads never list, so the pushed-down listing path can stay.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
-}
-
-#[derive(Debug)]
-struct DelayedDeletionReadStore {
-    target: Arc<dyn object_store::ObjectStore>,
-    reads: Arc<AtomicUsize>,
-}
-
-impl DelayedDeletionReadStore {
-    async fn count_and_delay(&self, location: &Path) {
-        if location.as_ref().contains(DELETIONS_DIR) {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-}
-
-impl std::fmt::Display for DelayedDeletionReadStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "DelayedDeletionReadStore")
-    }
-}
-
-#[lance_derive::async_trait]
-impl object_store::ObjectStore for DelayedDeletionReadStore {
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
-        self.target.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
-        self.target.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-        self.count_and_delay(location).await;
-        self.target.get_opts(location, options).await
-    }
-
-    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
-        self.count_and_delay(location).await;
-        self.target.get_ranges(location, ranges).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        self.target.delete_stream(locations)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.target.list(prefix)
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.target.list_with_offset(prefix, offset)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        self.target.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
-        self.target.copy_opts(from, to, opts).await
-    }
-
-    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        self.target.rename_opts(from, to, opts).await
-    }
-}
-
 /// A prefiltered vector search builds the deletion mask and runs the filter
 /// scan concurrently, and both load the deletion vector of every fragment. On a
 /// cold metadata cache the two loads of the same file must share one read.
@@ -1172,7 +1053,7 @@ async fn test_cold_prefiltered_vector_search_reads_each_deletion_file_once() {
 
     // Re-open with a fresh session (cold metadata cache) on a store that counts
     // and delays deletion-file reads.
-    let deletion_reads = Arc::new(DelayedDeletionReads::default());
+    let deletion_reads = Arc::new(DelayedDeletionReads::new(Duration::from_millis(25)));
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_store_params(ObjectStoreParams {
             object_store_wrapper: Some(deletion_reads.clone()),

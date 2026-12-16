@@ -1711,16 +1711,15 @@ impl Dataset {
             .await
     }
 
-    /// Take rows with a maximum number of active fragment-reader data reads in the primary base.
+    /// Take rows with a concurrency limit for primary-base data reads and
+    /// deletion-vector loads used to resolve row offsets.
     ///
     /// Current-format primary-base data and overlay files opened through the
     /// fragment reader share one scheduler with this request ceiling, and
-    /// fragment-reader fanout is capped at `min(store_parallelism, io_parallelism)`.
-    /// This does not increase fragment-reader fanout above the store default, so
-    /// actual concurrency may be lower. Legacy v1 files, additional-base
-    /// schedulers, and auxiliary metadata or lineage reads (such as deletion
-    /// vectors and spilled row-ID or row-version sequences) keep their existing
-    /// schedulers. It must be greater than zero.
+    /// fragment-reader fanout and row-offset deletion-vector loads are each
+    /// capped at `min(store_parallelism, io_parallelism)`. Legacy v1 files,
+    /// additional-base data reads, and other auxiliary metadata or lineage
+    /// reads use their own schedulers. The limit must be greater than zero.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
