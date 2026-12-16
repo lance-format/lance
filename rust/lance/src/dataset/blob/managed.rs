@@ -253,9 +253,8 @@ pub async fn preserve_managed_descriptors(
     .await
 }
 
-/// Convert a single scanned descriptor `RecordBatch` from `source` (which must
-/// include `_rowaddr`) into a writer-prepared `RecordBatch` targeting `target`
-/// without downloading out-of-line managed payloads.
+/// Convert a scanned descriptor batch (with `_rowaddr`) from `source` into a
+/// writer-prepared batch for `target` without downloading out-of-line managed payloads.
 pub async fn prepare_blob_descriptors_for_target(
     source: &Arc<Dataset>,
     target: &Dataset,

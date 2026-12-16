@@ -69,8 +69,7 @@ pub enum CommitHandlerType {
     Unsafe,
 }
 
-/// Provenance tag identifying the built-in physical backend behind an
-/// [`ObjectStore`].
+/// Built-in physical backend provenance tag for [`ObjectStore`].
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinPhysicalStoreKind {

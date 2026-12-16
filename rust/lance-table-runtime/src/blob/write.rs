@@ -187,9 +187,7 @@ pub struct BlobPreprocessor {
     data_file_key: String,
     blob_id_allocator: BlobIdAllocator,
     is_part: bool,
-    /// Whether the caller fixed this data file's name (a preassigned name, or a
-    /// part's target), so it can have written the sidecars a prepared Packed or
-    /// Dedicated row names.
+    /// True when the caller preassigned the data file name (allowing prepared Packed/Dedicated sidecars).
     preassigned_data_file: bool,
     current_pack: Option<BlobPack>,
     /// Write-param override for the pack-file roll size. When set, it takes
@@ -452,8 +450,7 @@ impl BlobPreprocessor {
         Ok(self)
     }
 
-    /// Override the unregistered external blob policy when no external base
-    /// resolver is attached (such as MemWAL preprocessing).
+    /// Override unregistered external blob policy when no base resolver is attached (e.g. MemWAL).
     #[doc(hidden)]
     pub fn with_unregistered_external_blob_policy(
         mut self,

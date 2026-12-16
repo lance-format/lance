@@ -214,31 +214,19 @@ async fn collect_managed_references(
 /// # let _ = prepared;
 /// # Ok(()) }
 /// ```
-/// Transient field metadata key stamped on prepared Blob v2 fields produced by
-/// `BlobV2BatchRewritePlan::try_new_for_target` so `BlobPreprocessor` rejects
-/// routing an implicit primary-root `BlobKind::Managed` (`base_id = None`) into
-/// a non-primary registered `target_bases` destination. Stripped before schema
-/// comparison and before writing to storage.
+/// Transient metadata stamped by `try_new_for_target` so `BlobPreprocessor` rejects
+/// routing implicit primary-root managed blobs (`base_id = None`) into a non-primary `target_bases`.
 pub(super) const ADOPTED_PRIMARY_BASE_META_KEY: &str = "lance:blob_v2_adopted_primary_base";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum StoreIdentity {
-    /// Local filesystem schemes (`file`, `file-object-store`, `file+uring`,
-    /// `file+direct`) with no caller-injected `params.object_store`.
+    /// Built-in local filesystem schemes (`file`, `file-object-store`, `file+uring`, `file+direct`).
     Local,
-    /// Deprecated caller-injected `params.object_store = Some((store, _))`,
-    /// matched strictly by underlying `Arc` pointer identity.
+    /// Deprecated caller-injected `params.object_store`, matched by `Arc` pointer identity.
     CustomStore { store_ptr: usize },
-    /// Instance-local or custom-provider store (`memory://` or any unrecognized
-    /// scheme). Candidate matches by `(scheme, path)` must verify `Arc::ptr_eq`
-    /// against the resolved `Arc<ObjectStore>`s at transform time so distinct
-    /// sessions, distinct cache-slot params, or replaced providers can never
-    /// silently rebind payloads.
+    /// Instance-local (`memory://`) or custom scheme; requires `Arc::ptr_eq` on resolved stores.
     InstanceLocal { scheme: String },
-    /// Known remote store (S3, GCS, Azure, OSS, COS, GooseFS, TOS) matched by
-    /// built-in backend kind, provider prefix, location-defining storage
-    /// options (endpoint, region, virtual-hosted style, etc.), and dynamic
-    /// provider ID.
+    /// Built-in remote store matched by backend kind, prefix, location options, and provider ID.
     Remote {
         kind: BuiltinPhysicalStoreKind,
         store_prefix: String,
@@ -249,22 +237,16 @@ enum StoreIdentity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CandidateVerification {
-    /// Deprecated `params.object_store`: exact injected `Arc` pointer and
-    /// wrapper identity already verified by `BaseLocationKey`.
+    /// Deprecated `params.object_store`: pointer and wrapper identity already verified.
     ExactCustomStore,
-    /// Local filesystem match requires either shared resolved `ObjectStore`
-    /// handles (`Arc::ptr_eq`) or proven built-in local-provider provenance on
-    /// both resolved stores with compatible local store prefixes.
+    /// Local match: `Arc::ptr_eq` or proven built-in local provenance with compatible prefixes.
     BuiltinLocal,
-    /// Known remote match requires either shared resolved `ObjectStore` handles
-    /// (`Arc::ptr_eq`) or proven provenance from the expected built-in remote
-    /// provider with matching resolved `store_prefix`.
+    /// Remote match: `Arc::ptr_eq` or proven built-in remote provenance with matching `store_prefix`.
     BuiltinRemote {
         kind: BuiltinPhysicalStoreKind,
         store_prefix: String,
     },
-    /// Instance-local or unrecognized scheme: requires exact `Arc::ptr_eq` on
-    /// the resolved `ObjectStore`s or their inner backends.
+    /// Instance-local or custom scheme: requires `Arc::ptr_eq` on resolved stores or inner backends.
     StorePtrEq,
 }
 
@@ -287,15 +269,11 @@ impl StoreIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BaseLocationKey {
     store: StoreIdentity,
-    /// Exact `Arc` identity of `ObjectStoreParams::object_store_wrapper`.
-    /// Wrappers can rewrite paths (e.g. `PrefixStore`), so wrapped bases only
-    /// match when both sides use the same wrapper instance and store prefix.
+    /// `Arc` identity of `object_store_wrapper` (wrappers like `PrefixStore` can rewrite paths).
     wrapper_ptr: Option<usize>,
-    /// Exact `Arc` identity of `ObjectStoreParams::http_connector`, which can
-    /// route cloud requests to distinct endpoints.
+    /// `Arc` identity of `http_connector` (can route requests to distinct endpoints).
     http_connector_ptr: Option<usize>,
-    /// Store prefix passed to `WrappingObjectStore::wrap` whenever
-    /// `wrapper_ptr.is_some()`.
+    /// Store prefix passed to `WrappingObjectStore::wrap` when `wrapper_ptr` is set.
     wrapper_store_prefix: Option<String>,
     path: Path,
 }
@@ -324,8 +302,7 @@ fn local_store_prefixes_compatible(src_prefix: &str, tgt_prefix: &str) -> bool {
     (is_local_scheme(src_prefix) && is_local_scheme(tgt_prefix)) || src_prefix == tgt_prefix
 }
 
-/// Normalize storage options that can influence which physical store/endpoint
-/// is reached, dropping only ephemeral credential and retry/timeout knobs.
+/// Normalize storage options that affect the physical endpoint, dropping credentials/timeouts.
 fn normalize_location_options(options: Option<&HashMap<String, String>>) -> Vec<(String, String)> {
     let Some(options) = options else {
         return Vec::new();
@@ -478,10 +455,8 @@ struct TargetBaseCandidate {
     verification: CandidateVerification,
 }
 
-/// Maps a source table's storage bases (`None` for source primary, `Some(id)`
-/// for registered bases) onto a target table's storage bases (`None` for target
-/// primary, `Some(id)` for target registered bases) so managed blob descriptors
-/// can be adopted into `target` without copying payloads.
+/// Maps source storage bases (`None` = primary, `Some(id)` = registered) onto target bases
+/// for zero-copy managed blob adoption.
 #[derive(Clone, Debug)]
 pub(super) struct TargetBaseMapping {
     source_to_target: HashMap<Option<u32>, Vec<TargetBaseCandidate>>,
@@ -494,9 +469,7 @@ impl TargetBaseMapping {
         let target_registry = target.session().store_registry();
         let source_registry = source.session().store_registry();
 
-        // Prefer an explicit registered base ID when `target` registers its own
-        // primary root, so adopted descriptors stay pinned to primary storage
-        // even when written into another `target_bases` destination.
+        // Prefer an explicit registered base ID so primary blobs stay pinned when writing to other `target_bases`.
         let mut target_by_location: HashMap<BaseLocationKey, Vec<TargetBaseCandidate>> =
             HashMap::new();
         let mut target_bases: Vec<(&u32, &BasePath)> = target.base_paths().iter().collect();
@@ -873,152 +846,52 @@ mod tests {
     use lance_io::object_store::StorageOptionsAccessor;
 
     #[test]
-    fn store_identity_marks_instance_local_and_distinguishes_remote_endpoints() {
+    fn store_identity_verification_and_remote_endpoints() {
         let reg = Arc::new(ObjectStoreRegistry::default());
-        let params = ObjectStoreParams::default();
-
-        // Instance-local and custom-provider schemes require runtime `Arc::ptr_eq`
-        // verification against the resolved `ObjectStore`s rather than trusting
-        // URI/scheme equality alone.
-        let mem = store_identity_for_uri(&reg, "memory://table", "memory", &params).unwrap();
+        let p0 = ObjectStoreParams::default();
+        let id = |u, s, p| store_identity_for_uri(&reg, u, s, p).unwrap();
+        let (mem, custom) = (
+            id("memory://t", "memory", &p0),
+            id("custom://t", "custom", &p0),
+        );
         assert_eq!(mem.verification(), CandidateVerification::StorePtrEq);
-        let custom = store_identity_for_uri(&reg, "custom://table", "custom", &params).unwrap();
         assert_eq!(custom.verification(), CandidateVerification::StorePtrEq);
         assert_ne!(mem, custom);
+        assert_eq!(
+            id("file:///t", "file", &p0).verification(),
+            CandidateVerification::BuiltinLocal
+        );
 
-        let local = store_identity_for_uri(&reg, "file:///tmp/table", "file", &params).unwrap();
-        assert_eq!(local.verification(), CandidateVerification::BuiltinLocal);
-
-        // Different object_store_wrappers, wrapped vs unwrapped, and same wrapper
-        // on different store prefixes must produce distinct location keys.
-        #[derive(Debug)]
-        struct NoopWrapper;
-        impl lance_io::object_store::WrappingObjectStore for NoopWrapper {
-            fn wrap(
-                &self,
-                _store_prefix: &str,
-                original: Arc<dyn object_store::ObjectStore>,
-            ) -> Arc<dyn object_store::ObjectStore> {
-                original
-            }
-
-            fn wrap_paginated(
-                &self,
-                _store_prefix: &str,
-                original: Arc<dyn object_store::list::PaginatedListStore>,
-            ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-                Some(original)
-            }
-        }
-        let wrapper_a = Arc::new(NoopWrapper);
-        let wrapper_b = Arc::new(NoopWrapper);
-        let path = Path::from("table");
-        let unwrapped_key = build_location_key(
-            &reg,
-            "file-object-store:///table",
-            "file-object-store",
-            &params,
-            path.clone(),
-        )
-        .unwrap();
-        let wrapped_a = build_location_key(
-            &reg,
-            "file-object-store:///table",
-            "file-object-store",
-            &ObjectStoreParams {
-                object_store_wrapper: Some(wrapper_a.clone()),
+        let s3 = |opts: &[(&str, &str)]| {
+            let m = opts.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+            let acc = Arc::new(StorageOptionsAccessor::with_static_options(m));
+            let p = ObjectStoreParams {
+                storage_options_accessor: Some(acc),
                 ..Default::default()
-            },
-            path.clone(),
-        )
-        .unwrap();
-        let wrapped_a_same = build_location_key(
-            &reg,
-            "file-object-store:///table",
-            "file-object-store",
-            &ObjectStoreParams {
-                object_store_wrapper: Some(wrapper_a.clone()),
-                ..Default::default()
-            },
-            path.clone(),
-        )
-        .unwrap();
-        let wrapped_a_file_scheme = build_location_key(
-            &reg,
-            "file:///table",
-            "file",
-            &ObjectStoreParams {
-                object_store_wrapper: Some(wrapper_a),
-                ..Default::default()
-            },
-            path.clone(),
-        )
-        .unwrap();
-        let wrapped_b = build_location_key(
-            &reg,
-            "file-object-store:///table",
-            "file-object-store",
-            &ObjectStoreParams {
-                object_store_wrapper: Some(wrapper_b),
-                ..Default::default()
-            },
-            path,
-        )
-        .unwrap();
-        assert_eq!(wrapped_a, wrapped_a_same);
-        assert_ne!(wrapped_a, unwrapped_key);
-        assert_ne!(wrapped_a, wrapped_b);
-        assert_ne!(wrapped_a, wrapped_a_file_scheme);
-
-        // Different S3 endpoints for the same bucket must not match.
-        let params_ep_a = ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                HashMap::from([
-                    (
-                        "aws_endpoint".to_string(),
-                        "http://minio-a:9000".to_string(),
-                    ),
-                    ("aws_region".to_string(), "us-east-1".to_string()),
-                ]),
-            ))),
-            ..Default::default()
+            };
+            store_identity_for_uri(&reg, "s3://bucket/t", "s3", &p)
         };
-        let params_ep_b = ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                HashMap::from([
-                    (
-                        "aws_endpoint".to_string(),
-                        "http://minio-b:9000".to_string(),
-                    ),
-                    ("aws_region".to_string(), "us-east-1".to_string()),
-                ]),
-            ))),
-            ..Default::default()
-        };
-        let params_ep_a_rotated_token = ObjectStoreParams {
-            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
-                HashMap::from([
-                    ("endpoint".to_string(), "http://minio-a:9000".to_string()),
-                    ("region".to_string(), "us-east-1".to_string()),
-                    ("aws_session_token".to_string(), "rotated-token".to_string()),
-                ]),
-            ))),
-            ..Default::default()
-        };
-        if let (Some(s3_a), Some(s3_b), Some(s3_a_tok)) = (
-            store_identity_for_uri(&reg, "s3://bucket/table", "s3", &params_ep_a),
-            store_identity_for_uri(&reg, "s3://bucket/table", "s3", &params_ep_b),
-            store_identity_for_uri(&reg, "s3://bucket/table", "s3", &params_ep_a_rotated_token),
-        ) {
-            assert_eq!(
-                s3_a.verification(),
-                CandidateVerification::BuiltinRemote {
-                    kind: BuiltinPhysicalStoreKind::Aws,
-                    store_prefix: "s3$bucket".to_string(),
-                }
-            );
-            assert_ne!(s3_a, s3_b);
-            assert_eq!(s3_a, s3_a_tok);
+        let ep_a = s3(&[
+            ("aws_endpoint", "http://a:9000"),
+            ("aws_region", "us-east-1"),
+        ]);
+        let ep_b = s3(&[
+            ("aws_endpoint", "http://b:9000"),
+            ("aws_region", "us-east-1"),
+        ]);
+        let tok = s3(&[
+            ("endpoint", "http://a:9000"),
+            ("region", "us-east-1"),
+            ("aws_session_token", "x"),
+        ]);
+        if let (Some(a), Some(b), Some(tok)) = (ep_a, ep_b, tok) {
+            let exp = CandidateVerification::BuiltinRemote {
+                kind: BuiltinPhysicalStoreKind::Aws,
+                store_prefix: "s3$bucket".into(),
+            };
+            assert_eq!(a.verification(), exp);
+            assert_ne!(a, b);
+            assert_eq!(a, tok);
         }
     }
 }

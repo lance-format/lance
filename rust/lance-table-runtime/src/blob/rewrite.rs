@@ -421,8 +421,7 @@ impl BlobV2FieldRewritePlan {
                 )));
             };
             let output_field = match BlobV2Layout::classify(input_children) {
-                // Prepared inputs carry source-specific base IDs that cannot be
-                // passed through un-remapped to another target dataset.
+                // Reject prepared inputs: source-specific base IDs cannot pass through un-remapped.
                 Some(BlobV2Layout::Prepared) if reject_prepared => {
                     return Err(Error::invalid_input(format!(
                         "Blob v2 field '{}' has prepared input layout; cross-dataset adoption \
@@ -808,11 +807,7 @@ async fn transform_blob_v2_list_array<O: OffsetSizeTrait>(
     Ok(Arc::new(list_array))
 }
 
-/// Reusable Blob v2 rewrite plan for new fragments of the same dataset or a
-/// target dataset adopting managed blob references.
-///
-/// Used by compaction and cross-dataset merges (such as MemWAL SSTable
-/// compaction) to preserve payload references or materialize payload bytes.
+/// Reusable Blob v2 rewrite plan for compaction and cross-dataset managed blob adoption.
 pub struct BlobV2BatchRewritePlan {
     row_addr_idx: usize,
     columns: Vec<(usize, BlobV2FieldRewritePlan)>,
@@ -893,16 +888,8 @@ impl BlobV2BatchRewritePlan {
         })
     }
 
-    /// Build a reusable rewrite plan that converts scanned Blob v2 descriptor
-    /// batches from `source` (which must include `_rowaddr`) into
-    /// writer-prepared batches targeting `target`.
-    ///
-    /// Managed references whose resolved storage root matches `target`'s
-    /// primary root are rebound to `target`'s registered primary base ID (if
-    /// registered) or `BlobKind::Managed` (`base_id = None`), and references
-    /// matching a registered base of `target` are rebound to that `base_id`,
-    /// without reading out-of-line payloads. Only inline payloads are read
-    /// from `source`.
+    /// Build a plan converting scanned descriptor batches (with `_rowaddr`) from `source`
+    /// into writer-prepared batches for `target`, rebinding matching managed bases zero-copy.
     pub fn try_new_for_target(
         source: &Table,
         target: &Table,

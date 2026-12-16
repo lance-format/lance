@@ -401,10 +401,7 @@ pub struct ObjectStore {
     // Preserve provenance through known store layers. A custom provider can
     // replace `inner` directly without clearing the native S3 lister.
     native_s3_lister_backend: Option<std::sync::Weak<dyn OSObjectStore>>,
-    // Bound to `inner` when constructed by a built-in non-instance-local
-    // provider (local filesystem or built-in cloud provider). Custom providers,
-    // `MemoryStoreProvider`, `SharedMemoryStoreProvider`, deprecated injected
-    // stores, or callers replacing `inner` leave this unset or invalidated.
+    // Set when constructed by a built-in physical provider; cleared if `inner` is replaced.
     builtin_physical_store: Option<(
         providers::BuiltinPhysicalStoreKind,
         std::sync::Weak<dyn OSObjectStore>,
@@ -2057,10 +2054,7 @@ impl ObjectStore {
             native_s3_lister_backend.then(|| Arc::downgrade(&self.inner));
     }
 
-    /// Returns the built-in physical backend kind when this store's current
-    /// `inner` backend has proven provenance from a built-in physical provider
-    /// (local filesystem or built-in cloud store), rather than an
-    /// instance-local, custom, or overridden provider.
+    /// Built-in physical backend kind when `inner` still comes from a built-in local or cloud provider.
     #[doc(hidden)]
     pub fn builtin_physical_store_kind(&self) -> Option<providers::BuiltinPhysicalStoreKind> {
         self.builtin_physical_store
