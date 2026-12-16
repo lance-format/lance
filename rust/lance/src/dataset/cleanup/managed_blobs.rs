@@ -3,8 +3,7 @@
 
 //! Shared scans of managed blob references.
 
-use super::locations::remove_prefix;
-use super::{CleanupInspection, CleanupTask, in_blob_deletion_scope};
+use super::{CleanupInspection, CleanupTask};
 use crate::Dataset;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
@@ -115,6 +114,20 @@ impl std::error::Error for DetachedBlobScanError {
     }
 }
 
+/// Compare physical keys using the adapter that reads or lists this path.
+pub(in crate::dataset) async fn payload_key(
+    store: &ObjectStore,
+    path: &Path,
+) -> Result<Option<String>> {
+    if super::locations::is_local_scheme(store.scheme()) {
+        return Ok(store
+            .canonicalize_local_path(path)
+            .await?
+            .and_then(|p| p.into_os_string().into_string().ok()));
+    }
+    Ok(Some(store.object_key(path).into_owned()))
+}
+
 /// Overlap column reads even for a single manifest without queuing all its scans.
 /// The operation's shared permits bound active scans across manifests and branches.
 const MANAGED_COLUMN_SCAN_CONCURRENCY: usize = 8;
@@ -214,67 +227,128 @@ impl<'a> CleanupTask<'a> {
                     base_id: file.base_id,
                     column,
                 };
-                let cell = inspection
-                    .lock()
-                    .unwrap()
-                    .managed_scans
-                    .entry(key)
-                    .or_default()
-                    .clone();
+                let cell = {
+                    let mut state = inspection.lock().unwrap();
+                    let index_budget = self.payload_merge.memory_budget_bytes / 8;
+                    let charge = size_of::<ManagedScanKey>()
+                        + key.file.as_ref().len()
+                        + key.data_dir.as_ref().len()
+                        + key
+                            .bases
+                            .iter()
+                            .map(|(_, path, _)| path.len() + size_of::<(u32, String, bool)>())
+                            .sum::<usize>();
+                    if let Some(cell) = state.managed_scans.get(&key) {
+                        Some(cell.clone())
+                    } else if state.managed_scans.len() < 4096
+                        && state.cached_index_bytes + charge <= index_budget
+                    {
+                        state.cached_index_bytes += charge;
+                        Some(state.managed_scans.entry(key).or_default().clone())
+                    } else {
+                        None
+                    }
+                };
                 let version = dataset.manifest.version;
                 let fragment_id = fragment.id();
-                let scanned = cell
-                    .get_or_try_init(|| async {
-                        // Duplicate waiters must not consume the scan budget.
-                        let _permit = self.managed_scan_permits.acquire().await.map_err(|e| {
-                            Error::internal(format!("cleanup managed scan semaphore closed: {e}"))
-                        })?;
-                        lance_table_runtime::blob::managed_column_references(&fragment, &file, id)
-                            .await
-                    })
-                    .await;
-                match scanned {
-                    Ok(references) => {
-                        // Resolve against the opened stores of this snapshot, never a
-                        // previous caller's interpretation of the same base IDs.
-                        let paths = crate::dataset::blob::managed_paths(
-                            dataset,
-                            self.dataset,
-                            owner_base_ids,
-                            references,
-                            retained,
-                        )
-                        .await?;
-                        let mut found = false;
-                        let mut inspection = inspection.lock().unwrap();
-                        for path in paths {
-                            if !in_blob_deletion_scope(&self.dataset.table_state.base, &path) {
-                                continue;
-                            }
-                            found = true;
-                            let relative = remove_prefix(&path, &self.dataset.table_state.base);
-                            if retained {
-                                inspection
-                                    .verified_files
-                                    .managed_blob_paths
-                                    .remove(&relative);
-                                inspection
-                                    .referenced_files
-                                    .managed_blob_paths
-                                    .insert(relative);
-                            } else if !inspection
-                                .referenced_files
-                                .managed_blob_paths
-                                .contains(&relative)
+                // Snapshot bindings can differ even for the same physical column.
+                // Only reuse unresolved references, never another snapshot's verdict.
+                let resolve = async |references: &ManagedReferences| -> Result<bool> {
+                    let paths = crate::dataset::blob::managed_paths(
+                        dataset,
+                        self.dataset,
+                        owner_base_ids,
+                        references,
+                        retained,
+                    )
+                    .await?;
+                    let mut found = false;
+                    let payloads = inspection.lock().unwrap().payloads.clone();
+                    let mut payloads = payloads.lock().await;
+                    for key in paths {
+                        found = true;
+                        if let Some(key) = key {
+                            payloads.reference(key, retained).await?;
+                        } else if retained && !payloads.unresolved_local_reference {
+                            warn!(target: "lance::dataset::cleanup", version, fragment_id,
+                                "Skipping .blob and .payload deletions because a retained local reference has no resolvable physical path");
+                            payloads.unresolved_local_reference = true;
+                        }
+                    }
+                    Ok(found)
+                };
+                let scan = async |cache: bool| -> Result<(Option<Vec<ManagedReferences>>, bool)> {
+                    let _permit = self.managed_scan_permits.acquire().await.map_err(|e| {
+                        Error::internal(format!("cleanup managed scan semaphore closed: {e}"))
+                    })?;
+                    let mut found = false;
+                    let mut cached = cache.then(Vec::new);
+                    let mut bytes = 0;
+                    let mut batches = lance_table_runtime::blob::managed_column_reference_batches(
+                        &fragment, &file, id,
+                    )
+                    .await?;
+                    while let Some(batch) = batches.try_next().await? {
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        found |= resolve(&batch).await?;
+                        if let Some(refs) = &mut cached {
+                            // Reserve against a shared ceiling while reads overlap,
+                            // not once per active column.
+                            let charge = size_of::<ManagedReferences>()
+                                + batch.capacity() * size_of::<(Option<u32>, String)>()
+                                + batch.iter().map(|(_, uri)| uri.capacity()).sum::<usize>();
+                            let mut state = inspection.lock().unwrap();
+                            if state.cached_reference_bytes + charge
+                                <= self.payload_merge.memory_budget_bytes / 4
                             {
-                                inspection
-                                    .verified_files
-                                    .managed_blob_paths
-                                    .insert(relative);
+                                state.cached_reference_bytes += charge;
+                                bytes += charge;
+                                drop(state);
+                                refs.push(batch);
+                            } else {
+                                state.cached_reference_bytes -= bytes;
+                                cached = None;
                             }
                         }
-                        Ok(found)
                     }
+                    Ok((cached, found))
+                };
+                let scanned = if let Some(cell) = cell {
+                    let mut initialized = None;
+                    let scanned = cell
+                        .get_or_try_init(|| async {
+                            let (cached, found) = scan(true).await?;
+                            initialized = Some(found);
+                            Ok::<_, Error>(cached)
+                        })
+                        .await;
+                    if let Some(found) = initialized {
+                        return Ok(found);
+                    }
+                    match scanned {
+                        Ok(Some(batches)) => {
+                            let _permit =
+                                self.managed_scan_permits.acquire().await.map_err(|e| {
+                                    Error::internal(format!(
+                                        "cleanup managed scan semaphore closed: {e}"
+                                    ))
+                                })?;
+                            let mut found = false;
+                            for batch in batches {
+                                found |= resolve(batch).await?;
+                            }
+                            return Ok(found);
+                        }
+                        Ok(None) => scan(false).await.map(|(_, found)| found),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    scan(false).await.map(|(_, found)| found)
+                };
+                match scanned {
+                    Ok(found) => Ok(found),
                     // An expired descriptor can disappear during concurrent cleanup.
                     // Leave failed cells uninitialized so subsequent scans can retry.
                     Err(error) if !retained && error.is_not_found() => Ok(false),

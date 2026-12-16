@@ -412,6 +412,7 @@ mod tests {
             ),
             ("aws_disable_bulk_delete".to_owned(), "true".to_owned()),
             ("google_base_url".to_owned(), server.uri()),
+            ("google_disable_bulk_delete".to_owned(), "true".to_owned()),
             ("google_storage_token".to_owned(), "test-token".to_owned()),
             ("allow_http".to_owned(), "true".to_owned()),
             ("client_max_retries".to_owned(), "0".to_owned()),

@@ -10,7 +10,7 @@
 //! fragment and offset it came from, which is what most of this module does.
 
 use crate::format::{Fragment, RowDatasetVersionMeta, RowDatasetVersionSequence, RowIdMeta};
-use crate::rowids::version::{SpilledRowLineage, build_version_meta};
+use crate::rowids::version::{DEFAULT_ROW_VERSION, SpilledRowLineage, build_version_meta};
 use crate::rowids::{RowIdSequence, read_row_ids, write_row_ids};
 use crate::transaction::Transaction;
 use lance_core::{Error, Result};
@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Fallback version for rows whose original creation version cannot be determined.
 /// Version 1 is the initial dataset version in the Lance format.
-const UNKNOWN_CREATED_AT_VERSION: u64 = 1;
+const UNKNOWN_CREATED_AT_VERSION: u64 = DEFAULT_ROW_VERSION;
 
 /// Look up the `created_at` version for a single UPDATE-branch row ID.
 ///

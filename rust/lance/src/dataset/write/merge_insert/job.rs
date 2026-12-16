@@ -29,7 +29,7 @@ use crate::{
     Dataset,
     datafusion::dataframe::{LanceTableProvider, SessionContextExt},
     dataset::{
-        transaction::{Operation, Transaction},
+        transaction::{Operation, Transaction, TransactionBuilder},
         versions,
         write::merge_insert::logical_plan::{MergeInsertPlanner, WriteSink},
     },
@@ -170,6 +170,7 @@ impl MergeInsertJob {
             dataset: self.dataset.clone(),
             params: self.params.clone(),
             write_params: self.write_params.clone(),
+            transaction_properties: self.transaction_properties.clone(),
             spill_session_context: self.spill_session_context.clone(),
             spill_execution_options: self.spill_execution_options.clone(),
             uses_caller_runtime: self.uses_caller_runtime,
@@ -1849,9 +1850,11 @@ impl MergeInsertJob {
         let can_use_fast_path = self.can_use_create_plan(provider.schema().as_ref()).await?;
 
         if can_use_fast_path {
-            let (transaction, stats, affected_rows, inserted_rows_filter) = self
+            let transaction_properties = self.transaction_properties.clone();
+            let (mut transaction, stats, affected_rows, inserted_rows_filter) = self
                 .execute_uncommitted_v2(provider, source_mode, prepared_source)
                 .await?;
+            transaction.transaction_properties = transaction_properties;
             return Ok(UncommittedMergeInsert {
                 transaction,
                 affected_rows,
@@ -2195,7 +2198,9 @@ impl MergeInsertJob {
             .into_inner()
             .unwrap();
 
-        let transaction = Transaction::new(self.dataset.manifest.version, operation, None);
+        let transaction = TransactionBuilder::new(self.dataset.manifest.version, operation)
+            .transaction_properties(self.transaction_properties.clone())
+            .build();
 
         Ok(UncommittedMergeInsert {
             transaction,

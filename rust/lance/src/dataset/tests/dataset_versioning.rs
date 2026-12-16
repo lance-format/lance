@@ -4839,7 +4839,19 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
         dataset.branch_location(),
     );
 
+    let first = dataset.branches().fetch_page(None, Some(1)).await;
     if is_not_found {
+        let (page, next) = first.unwrap();
+        assert!(page.is_empty());
+        assert_eq!(next.as_deref(), Some("deleted"));
+        let (page, next) = dataset
+            .branches()
+            .fetch_page(next.as_deref(), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].0, "retained");
+        assert!(next.is_none());
         let branches = dataset.list_branches().await.unwrap();
         assert_eq!(branches.len(), 1);
         assert!(branches.contains_key("retained"));
@@ -4866,6 +4878,7 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
                 .is_empty()
         );
     } else {
+        assert!(matches!(first, Err(Error::IO { .. })));
         let error = dataset.list_branches().await.unwrap_err();
         assert!(matches!(error, Error::IO { .. }), "{error}");
         assert!(error.to_string().contains("ref cannot be read"), "{error}");

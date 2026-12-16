@@ -667,6 +667,7 @@ impl ArrayStrategy {
 
     fn default_binary_encoder(
         arrays: &[ArrayRef],
+        data_type: &DataType,
         field_meta: Option<&HashMap<String, String>>,
         data_size: u64,
     ) -> Result<Box<dyn ArrayEncoder>> {
@@ -675,6 +676,11 @@ impl ArrayStrategy {
 
         if let Some(compression) = field_meta.and_then(Self::get_field_compression) {
             if compression.scheme() == CompressionScheme::Fsst {
+                // The 2.0 FSST encoding only stores 32-bit offsets, so large
+                // strings and binaries keep the plain binary encoding.
+                if matches!(data_type, DataType::LargeUtf8 | DataType::LargeBinary) {
+                    return Ok(Box::new(BinaryEncoder::try_new(bin_indices_encoder, None)?));
+                }
                 // User requested FSST
                 let raw_encoder = Box::new(BinaryEncoder::try_new(bin_indices_encoder, None)?);
                 Ok(Box::new(FsstArrayEncoder::new(raw_encoder)))
@@ -747,7 +753,7 @@ impl ArrayStrategy {
                         dict_items_encoder,
                     )))
                 } else {
-                    Self::default_binary_encoder(arrays, field_meta, data_size)
+                    Self::default_binary_encoder(arrays, data_type, field_meta, data_size)
                 }
             }
             DataType::Struct(fields) => {
@@ -930,7 +936,8 @@ mod tests {
     };
     use crate::constants::{COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY};
     use crate::encoder::{BatchEncoder, EncodingOptions};
-    use arrow_array::{ArrayRef, StringArray};
+    use crate::testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data};
+    use arrow_array::{ArrayRef, LargeBinaryArray, LargeStringArray, StringArray};
     use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
     use lance_core::{Error, datatypes::Schema};
     use std::collections::HashMap;
@@ -1119,5 +1126,16 @@ mod tests {
             ])),
             "BinaryEncoder { indices_encoder: BasicEncoder { values_encoder: ValueEncoder }, compression_config: Some(CompressionConfig { scheme: Zstd, level: Some(22) }), buffer_compressor: Some(ZstdBufferCompressor { compression_level: 22 }) }",
         );
+    }
+
+    #[rstest::rstest]
+    #[case::utf8(Arc::new(StringArray::from_iter_values((0..4096).map(|i| format!("value-{}", i % 50)))) as ArrayRef)]
+    #[case::large_utf8(Arc::new(LargeStringArray::from_iter_values((0..4096).map(|i| format!("value-{}", i % 50)))) as ArrayRef)]
+    #[case::large_binary(Arc::new(LargeBinaryArray::from_iter_values((0..4096).map(|i| format!("value-{}", i % 50)))) as ArrayRef)]
+    #[tokio::test]
+    async fn test_explicit_fsst_round_trips(#[case] array: ArrayRef) {
+        let test_cases = TestCases::default().with_encoding(TestEncoding::Array);
+        let metadata = HashMap::from([(COMPRESSION_META_KEY.to_string(), "fsst".to_string())]);
+        check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
     }
 }

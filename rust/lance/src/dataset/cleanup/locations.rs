@@ -29,7 +29,7 @@ pub(super) fn remove_prefix(path: &Path, prefix: &Path) -> Path {
     Path::from_iter(relative_parts.unwrap())
 }
 
-pub(super) fn is_local_scheme(scheme: &str) -> bool {
+pub(in crate::dataset) fn is_local_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
         "file" | "file-object-store" | "file+uring" | "file+direct"

@@ -146,6 +146,7 @@ pub use append_frag_reuse_transition::{AppendFragReuseTransition, FragReuseMappi
 pub use apply::{ApplyError, StepOutcome, WorkingManifest};
 pub use assert_cells_unchanged::AssertCellsUnchanged;
 pub use assert_unique_keys::AssertUniqueKeys;
+pub(super) use config_update::refresh_reserved_key_positions;
 pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;

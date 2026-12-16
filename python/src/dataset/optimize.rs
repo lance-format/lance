@@ -33,6 +33,8 @@ fn parse_compaction_options(
     let mut opts = CompactionOptions::from_dataset_config(config)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let mut reclaim_dead_columns = false;
+    let mut transaction_properties: Option<std::collections::HashMap<String, String>> = None;
+    let mut commit_message: Option<String> = None;
 
     for (key, value) in options.into_iter() {
         let key: String = key.extract()?;
@@ -124,6 +126,12 @@ fn parse_compaction_options(
                         .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 }
             }
+            "transaction_properties" => {
+                transaction_properties = extract_in_range(&key, &value)?;
+            }
+            "commit_message" => {
+                commit_message = extract_in_range(&key, &value)?;
+            }
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "Invalid compaction option: {}",
@@ -131,6 +139,14 @@ fn parse_compaction_options(
                 )));
             }
         }
+    }
+
+    if transaction_properties.is_some() || commit_message.is_some() {
+        let mut props = transaction_properties.unwrap_or_default();
+        if let Some(message) = commit_message {
+            props.insert(LANCE_COMMIT_MESSAGE_KEY.to_string(), message);
+        }
+        opts.transaction_properties = Some(Arc::new(props));
     }
 
     Ok((opts, reclaim_dead_columns))
