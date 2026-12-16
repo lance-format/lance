@@ -1220,6 +1220,42 @@ public class Dataset implements Closeable {
   private native long[] nativeGetRowAddresses(List<Long> rowIds);
 
   /**
+   * Rank IVF partitions for a batch of queries on one index segment in this dataset snapshot.
+   *
+   * <p>The assignments carry Lance's query-to-centroid distances along with the partition IDs. A
+   * distributed caller can assign a subset of each query's partitions to each worker, retaining the
+   * matching distances and using the same numbered snapshot to search them.
+   *
+   * <pre>{@code
+   * IvfPartitionAssignments assignments =
+   *     dataset.planVectorIndexPartitions("embedding", segmentId, queryVectors, 8);
+   * }</pre>
+   *
+   * @param column the fixed-size Float32 vector column
+   * @param segmentId the UUID of the committed index segment
+   * @param queryVectors a nonempty batch of vectors matching the column dimension
+   * @param nprobes the positive maximum number of partitions to select per query
+   * @return ranked assignments in query order, bound to the dataset's current numbered snapshot
+   * @throws IllegalArgumentException if the segment, query shape, or probe count is invalid
+   * @throws IOException if reading the index fails
+   */
+  public IvfPartitionAssignments planVectorIndexPartitions(
+      String column, UUID segmentId, float[][] queryVectors, int nprobes) throws IOException {
+    Preconditions.checkArgument(column != null && !column.isEmpty(), "column cannot be empty");
+    Preconditions.checkNotNull(segmentId, "segmentId cannot be null");
+    Preconditions.checkArgument(
+        queryVectors != null && queryVectors.length > 0, "queryVectors cannot be empty");
+    Preconditions.checkArgument(nprobes > 0, "nprobes must be positive");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativePlanVectorIndexPartitions(column, segmentId.toString(), queryVectors, nprobes);
+    }
+  }
+
+  private native IvfPartitionAssignments nativePlanVectorIndexPartitions(
+      String column, String segmentId, float[][] queryVectors, int nprobes) throws IOException;
+
+  /**
    * Search preselected IVF partitions in one index segment on this dataset snapshot.
    *
    * <p>This is a candidate search for callers that assign partitions to separate workers. Each

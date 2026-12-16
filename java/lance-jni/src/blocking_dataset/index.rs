@@ -23,7 +23,8 @@ use jni::objects::{JFloatArray, JIntArray, JObject, JObjectArray, JString, JValu
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use lance::dataset::Dataset;
 use lance::dataset::retrieval::{
-    MaskDomain, ScoreDomain, VectorTargetRequest, search_vector_segment,
+    MaskDomain, ResolvedVectorTarget, ScoreDomain, VectorTargetRequest, find_partitions_on_cpu,
+    normalize_batch_query_for_index, search_vector_segment,
 };
 use lance::index::vector::utils::get_vector_type;
 use lance::index::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
@@ -42,6 +43,203 @@ use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;
 use uuid::Uuid;
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativePlanVectorIndexPartitions<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    segment_id: JString,
+    query_vectors: JObjectArray,
+    nprobes: jint,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_plan_vector_index_partitions(
+            &mut env,
+            java_dataset,
+            column,
+            segment_id,
+            query_vectors,
+            nprobes,
+        )
+    )
+}
+
+fn inner_plan_vector_index_partitions<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    segment_id: JString,
+    query_vectors: JObjectArray,
+    nprobes: jint,
+) -> Result<JObject<'local>> {
+    let column: String = env.get_string(&column)?.into();
+    let segment_id = read_index_segment_id(env, segment_id)?;
+    let dataset = clone_dataset(env, &java_dataset)?.inner;
+    let query_count = env.get_array_length(&query_vectors)?;
+    if query_count == 0 || nprobes <= 0 {
+        return Err(Error::input_error(
+            "Provide at least one query and positive nprobes".to_string(),
+        ));
+    }
+    let version = jlong::try_from(dataset.version().version)
+        .map_err(|_| Error::runtime_error("Dataset version exceeds Java long range".to_string()))?;
+    let (key, dimension) =
+        read_partition_queries(env, &dataset, &column, &query_vectors, query_count)?;
+    let assignments = block_on(async {
+        let target = resolve_partition_target(&dataset, &column, segment_id).await?;
+        let segment = target.segments().first().ok_or_else(|| {
+            Error::input_error(format!(
+                "Index segment {segment_id} is unavailable on snapshot {version}"
+            ))
+        })?;
+        let index = segment.index();
+        let nprobes = (nprobes as usize).min(index.total_partitions());
+        let mut query = partition_query(column, key, 1, target.index_metric);
+        query.minimum_nprobes = nprobes;
+        query.maximum_nprobes = Some(nprobes);
+        let query =
+            normalize_batch_query_for_index(index.as_ref(), query, query_count as usize, dimension)
+                .map_err(lance::Error::from)?;
+        let mut assignments = Vec::with_capacity(query_count as usize);
+        for query_index in 0..query_count as usize {
+            let mut single = query.clone();
+            single.key = query.key.slice(query_index * dimension, dimension);
+            assignments.push(
+                find_partitions_on_cpu(index.clone(), single)
+                    .await
+                    .map_err(lance::Error::from)?,
+            );
+        }
+        Ok::<_, Error>(assignments)
+    })?;
+
+    let java_partitions = env.new_object_array(query_count, "[I", JObject::null())?;
+    let java_distances = env.new_object_array(query_count, "[F", JObject::null())?;
+    for (query_index, (partitions, distances)) in (0..query_count).zip(assignments) {
+        if distances
+            .values()
+            .iter()
+            .any(|distance| !distance.is_finite())
+        {
+            return Err(Error::input_error(format!(
+                "Query {query_index} produced a non-finite centroid distance"
+            )));
+        }
+        let ids = partitions
+            .values()
+            .iter()
+            .map(|&id| {
+                jint::try_from(id).map_err(|_| {
+                    Error::runtime_error(format!("IVF partition ID {id} exceeds Java int range"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        env.with_local_frame(2, |env| {
+            let java_ids = env.new_int_array(ids.len() as jint)?;
+            let java_scores = env.new_float_array(distances.values().len() as jint)?;
+            env.set_int_array_region(&java_ids, 0, &ids)?;
+            env.set_float_array_region(&java_scores, 0, distances.values())?;
+            env.set_object_array_element(&java_partitions, query_index, java_ids)?;
+            env.set_object_array_element(&java_distances, query_index, java_scores)?;
+            Ok::<(), Error>(())
+        })?;
+    }
+    let java_segment = segment_id.into_java(env)?;
+    Ok(env.new_object(
+        "org/lance/index/vector/IvfPartitionAssignments",
+        "(JLjava/util/UUID;[[I[[F)V",
+        &[
+            JValue::Long(version),
+            JValue::Object(&java_segment),
+            JValue::Object(&java_partitions),
+            JValue::Object(&java_distances),
+        ],
+    )?)
+}
+
+fn read_index_segment_id(env: &mut JNIEnv, segment_id: JString) -> Result<Uuid> {
+    let segment_id: String = env.get_string(&segment_id)?.into();
+    Uuid::parse_str(&segment_id)
+        .map_err(|err| Error::input_error(format!("Invalid index segment UUID: {err}")))
+}
+
+fn read_partition_queries(
+    env: &mut JNIEnv,
+    dataset: &Dataset,
+    column: &str,
+    query_vectors: &JObjectArray,
+    query_count: jint,
+) -> Result<(Float32Array, usize)> {
+    let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
+    let dimension = match (vector_type, element_type) {
+        (DataType::FixedSizeList(_, dimension), DataType::Float32) if dimension > 0 => dimension,
+        _ => {
+            return Err(Error::input_error(format!(
+                "Column '{column}' must be a fixed-size Float32 vector with positive dimension"
+            )));
+        }
+    };
+    let mut key = Vec::new();
+    for query_index in 0..query_count {
+        env.with_local_frame(1, |env| {
+            let vector =
+                JFloatArray::from(env.get_object_array_element(query_vectors, query_index)?);
+            if vector.is_null() || env.get_array_length(&vector)? != dimension {
+                return Err(Error::input_error(format!(
+                    "queryVectors[{query_index}] must contain {dimension} values"
+                )));
+            }
+            let start = key.len();
+            key.resize(start + dimension as usize, 0.0);
+            env.get_float_array_region(&vector, 0, &mut key[start..])?;
+            if key[start..].iter().any(|value| !value.is_finite()) {
+                return Err(Error::input_error(format!(
+                    "queryVectors[{query_index}] must contain finite values"
+                )));
+            }
+            Ok::<(), Error>(())
+        })?;
+    }
+    Ok((Float32Array::from(key), dimension as usize))
+}
+
+async fn resolve_partition_target(
+    dataset: &Dataset,
+    column: &str,
+    segment_id: Uuid,
+) -> Result<ResolvedVectorTarget> {
+    Ok(dataset
+        .resolve_vector_target(&VectorTargetRequest {
+            column: column.to_owned(),
+            index_segments: Some(vec![segment_id]),
+            ..Default::default()
+        })
+        .await?)
+}
+
+fn partition_query(column: String, key: Float32Array, k: usize, metric: DistanceType) -> Query {
+    Query {
+        column,
+        key: Arc::new(key),
+        k,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: None,
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(metric),
+        use_index: true,
+        query_parallelism: DEFAULT_QUERY_PARALLELISM,
+        dist_q_c: 0.0,
+        approx_mode: Default::default(),
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    }
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeSearchVectorIndexPartitions<'local>(
@@ -84,9 +282,7 @@ fn inner_search_vector_index_partitions<'local>(
     k: jint,
 ) -> Result<JObject<'local>> {
     let column: String = env.get_string(&column)?.into();
-    let segment_id: String = env.get_string(&segment_id)?.into();
-    let segment_id = Uuid::parse_str(&segment_id)
-        .map_err(|err| Error::input_error(format!("Invalid index segment UUID: {err}")))?;
+    let segment_id = read_index_segment_id(env, segment_id)?;
     let dataset = clone_dataset(env, &java_dataset)?.inner;
     let actual_version = dataset.version().version;
     if u64::try_from(version).ok() != Some(actual_version) {
@@ -95,15 +291,6 @@ fn inner_search_vector_index_partitions<'local>(
         )));
     }
 
-    let (vector_type, element_type) = get_vector_type(dataset.schema(), &column)?;
-    let dimension = match (vector_type, element_type) {
-        (DataType::FixedSizeList(_, dimension), DataType::Float32) if dimension > 0 => dimension,
-        _ => {
-            return Err(Error::input_error(format!(
-                "Column '{column}' must be a fixed-size Float32 vector with positive dimension"
-            )));
-        }
-    };
     let query_count = env.get_array_length(&query_vectors)?;
     if query_count == 0
         || env.get_array_length(&partition_ids)? != query_count
@@ -116,25 +303,11 @@ fn inner_search_vector_index_partitions<'local>(
         ));
     }
 
-    let mut key = Vec::new();
+    let (key, _) = read_partition_queries(env, &dataset, &column, &query_vectors, query_count)?;
     let mut assignments = Vec::with_capacity(query_count as usize);
     let mut signed_ids = Vec::new();
     for query_index in 0..query_count {
-        env.with_local_frame(3, |env| {
-            let vector = JFloatArray::from(env.get_object_array_element(&query_vectors, query_index)?);
-            if vector.is_null() || env.get_array_length(&vector)? != dimension {
-                return Err(Error::input_error(format!(
-                    "queryVectors[{query_index}] must contain {dimension} values"
-                )));
-            }
-            let start = key.len();
-            key.resize(start + dimension as usize, 0.0);
-            env.get_float_array_region(&vector, 0, &mut key[start..])?;
-            if key[start..].iter().any(|value| !value.is_finite()) {
-                return Err(Error::input_error(format!(
-                    "queryVectors[{query_index}] must contain finite values"
-                )));
-            }
+        env.with_local_frame(2, |env| {
             let ids = JIntArray::from(env.get_object_array_element(&partition_ids, query_index)?);
             let distances = JFloatArray::from(
                 env.get_object_array_element(&centroid_distances, query_index)?,
@@ -179,38 +352,14 @@ fn inner_search_vector_index_partitions<'local>(
         .map(|(ids, distances)| (ids.as_slice(), distances.as_slice()))
         .collect::<Vec<_>>();
     let candidates = block_on(async {
-        let target = dataset
-            .resolve_vector_target(&VectorTargetRequest {
-                column: column.clone(),
-                index_segments: Some(vec![segment_id]),
-                ..Default::default()
-            })
-            .await?;
+        let target = resolve_partition_target(&dataset, &column, segment_id).await?;
         let segment = target.segments().first().ok_or_else(|| {
             Error::input_error(format!(
                 "Index segment {segment_id} does not exist on snapshot {version}"
             ))
         })?;
         let prefilter = target.query_prefilter(None, MaskDomain::RowId).await?;
-        let query = Query {
-            column,
-            key: Arc::new(Float32Array::from(key)),
-            k: k as usize,
-            lower_bound: None,
-            upper_bound: None,
-            minimum_nprobes: 1,
-            maximum_nprobes: None,
-            search_effort: 0.5,
-            ef: None,
-            refine_factor: None,
-            metric_type: Some(target.index_metric),
-            use_index: true,
-            query_parallelism: DEFAULT_QUERY_PARALLELISM,
-            dist_q_c: 0.0,
-            approx_mode: Default::default(),
-            segment_ef: Default::default(),
-            rq_graph_scoring: Default::default(),
-        };
+        let query = partition_query(column, key, k as usize, target.index_metric);
         Ok::<_, Error>(
             search_vector_segment(
                 segment,

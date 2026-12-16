@@ -87,8 +87,28 @@ public class VectorIndexTest {
               IndexOptions.builder(List.of(column), IndexType.IVF_FLAT, params).build());
       long version = dataset.version();
       float[][] queries = {{0, 1}, {2, 3}, {4, 5}};
-      int[][] partitions = {{0, 1}, {}, {1, 0}};
-      float[][] distances = {{1.0f, 2.0f}, {}, {3.0f, 4.0f}};
+      IvfPartitionAssignments plan =
+          dataset.planVectorIndexPartitions(column, index.uuid(), queries, 2);
+      assertEquals(version, plan.getVersion());
+      assertEquals(index.uuid(), plan.getSegmentId());
+      assertEquals(queries.length, plan.getPartitionIds().length);
+      assertEquals(queries.length, plan.getCentroidDistances().length);
+      for (int query = 0; query < queries.length; query++) {
+        assertEquals(2, plan.getPartitionIds()[query].length);
+        assertEquals(2, plan.getCentroidDistances()[query].length);
+      }
+      assertEquals(
+          1,
+          dataset.planVectorIndexPartitions(column, index.uuid(), queries, 1)
+              .getPartitionIds()[0]
+              .length);
+
+      VectorIndexCandidates all = dataset.searchVectorIndexPartitions(column, queries, plan, 1);
+      assertArrayEquals(new long[] {1}, all.getRowIds()[1]);
+      assertArrayEquals(new float[] {0.0f}, all.getDistances()[1]);
+
+      int[][] partitions = {plan.getPartitionIds()[0], {}, plan.getPartitionIds()[2]};
+      float[][] distances = {plan.getCentroidDistances()[0], {}, plan.getCentroidDistances()[2]};
       IvfPartitionAssignments assignments =
           new IvfPartitionAssignments(version, index.uuid(), partitions, distances);
 
