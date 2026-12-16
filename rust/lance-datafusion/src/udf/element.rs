@@ -292,6 +292,27 @@ fn evaluate_elements(
     Ok(matched.as_boolean().clone())
 }
 
+/// Exclude NULL lists' backing values before evaluating fallible expressions.
+fn visible_list_values<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> DFResult<ArrayRef> {
+    let offsets = list.value_offsets();
+    let start = offsets[0].as_usize();
+    let end = offsets[list.len()].as_usize();
+    let values = list.values().slice(start, end - start);
+    if list.null_count() == 0
+        || !(0..list.len()).any(|row| list.is_null(row) && offsets[row] != offsets[row + 1])
+    {
+        return Ok(values);
+    }
+    let mut visible = BooleanBuilder::with_capacity(end - start);
+    for row in 0..list.len() {
+        visible.append_n(
+            offsets[row + 1].as_usize() - offsets[row].as_usize(),
+            list.is_valid(row),
+        );
+    }
+    Ok(filter(&values, &visible.finish())?)
+}
+
 /// Evaluate `predicate` on every element of `list` and fold the element
 /// results into one value per list, in SQL three-valued logic.
 fn any_element<O: OffsetSizeTrait>(
@@ -300,20 +321,18 @@ fn any_element<O: OffsetSizeTrait>(
     predicate: &Arc<dyn PhysicalExpr>,
 ) -> DFResult<BooleanArray> {
     let offsets = list.value_offsets();
-    let start = offsets[0].as_usize();
-    let end = offsets[list.len()].as_usize();
-    let elements = list.values().slice(start, end - start);
+    let elements = visible_list_values(list)?;
     let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
     let mut out = BooleanBuilder::with_capacity(list.len());
+    let mut position = 0;
     for row in 0..list.len() {
         if list.is_null(row) {
             out.append_null();
             continue;
         }
-        let (first, last) = (
-            offsets[row].as_usize() - start,
-            offsets[row + 1].as_usize() - start,
-        );
+        let first = position;
+        position += offsets[row + 1].as_usize() - offsets[row].as_usize();
+        let last = position;
         let mut is_unknown = false;
         let mut is_match = false;
         for element in first..last {
@@ -429,20 +448,18 @@ fn all_elements<O: OffsetSizeTrait>(
     predicate: &Arc<dyn PhysicalExpr>,
 ) -> DFResult<BooleanArray> {
     let offsets = list.value_offsets();
-    let start = offsets[0].as_usize();
-    let end = offsets[list.len()].as_usize();
-    let elements = list.values().slice(start, end - start);
+    let elements = visible_list_values(list)?;
     let matched = evaluate_elements(elements.as_struct(), schema, predicate)?;
     let mut out = BooleanBuilder::with_capacity(list.len());
+    let mut position = 0;
     for row in 0..list.len() {
         if list.is_null(row) {
             out.append_null();
             continue;
         }
-        let (first, last) = (
-            offsets[row].as_usize() - start,
-            offsets[row + 1].as_usize() - start,
-        );
+        let first = position;
+        position += offsets[row + 1].as_usize() - offsets[row].as_usize();
+        let last = position;
         let mut is_unknown = false;
         let mut is_false = false;
         for element in first..last {
@@ -1489,6 +1506,54 @@ mod tests {
         assert_eq!(result.as_ref(), expected.as_ref());
         let filtered = evaluate_projection(&input, baseline).unwrap();
         assert_eq!(result.as_ref(), filtered.as_ref());
+    }
+
+    #[rstest]
+    #[case::any("any_element", false)]
+    #[case::all("all_elements", true)]
+    fn test_quantifiers_ignore_hidden_list_values(
+        #[case] function: &str,
+        #[case] empty_result: bool,
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] sliced: bool,
+    ) {
+        let values = StructArray::from(vec![(
+            Arc::new(Field::new("value", DataType::Utf8, false)),
+            Arc::new(StringArray::from(vec!["1", "invalid", "-1", "2"])) as ArrayRef,
+        )]);
+        let list = ListArray::new(
+            Arc::new(Field::new("item", values.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([1, 1, 0, 2]),
+            Arc::new(values),
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let list: ArrayRef = Arc::new(list);
+        let list = if is_large {
+            let DataType::List(item) = list.data_type() else {
+                unreachable!()
+            };
+            cast(&list, &DataType::LargeList(item.clone())).unwrap()
+        } else {
+            list
+        };
+        let input = RecordBatch::try_from_iter(vec![("items", list)]).unwrap();
+        let expected = BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(empty_result),
+            Some(!empty_result),
+        ]);
+        let (input, expected) = if sliced {
+            (input.slice(1, 3), expected.slice(1, 3))
+        } else {
+            (input, expected)
+        };
+        let result = evaluate_projection(
+            &input,
+            &format!("{function}(items, 'CAST(value AS INT) > 0')"),
+        )
+        .unwrap();
+        assert_eq!(result.as_ref(), &expected);
     }
 
     const Q_FIND: &str = "find_element(detections, 'label = ''car'' AND confidence > 0.9')";
