@@ -292,7 +292,7 @@ mod tests {
     use super::*;
     use crate::format::{DataFile, IndexMetadata, Manifest};
     use crate::transaction::action::test_support::frag_reuse::{
-        btree_details, history, recorded, table, vector_details,
+        btree_details, history, table, tagged_history, vector_details,
     };
     use crate::transaction::action::test_support::{apply_with_indices, backed_manifest};
     use crate::transaction::action::{
@@ -624,10 +624,6 @@ mod tests {
         assert!(message.contains("does not match"), "{message}");
     }
 
-    fn tagged_history() -> IndexMetadata {
-        history(1, Vec::new(), vec![recorded(&[7], &[8])])
-    }
-
     /// The tagged history translates row addresses, so on a table with stable
     /// row ids a segment storing stable row ids cannot widen beside it.
     #[rstest]
@@ -665,12 +661,12 @@ mod tests {
         assert!(message.contains(&uuid.to_string()), "{message}");
     }
 
-    /// A trim in the same operation settles the history at finish, where the
-    /// widening is judged against it, tagged or not.
+    /// A trim in the same operation does not exempt a widening: it is judged
+    /// against the history before the trim.
     #[rstest]
     #[case::tagged_history(tagged_history(), false)]
     #[case::legacy_history(history(0, Vec::new(), Vec::new()), true)]
-    fn test_a_widening_beside_a_trim_is_judged_by_the_history(
+    fn test_a_trim_does_not_exempt_a_widening_beside_a_tagged_history(
         #[case] history: IndexMetadata,
         #[case] is_allowed: bool,
     ) {

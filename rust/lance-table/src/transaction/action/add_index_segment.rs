@@ -614,7 +614,7 @@ mod tests {
     use crate::feature_flags::FLAG_OBJECT_METADATA;
     use crate::format::{BasePath, ClusteringDefinition, DataFile};
     use crate::transaction::action::test_support::frag_reuse::{
-        btree_details, history, recorded, table, vector_details,
+        btree_details, history, table, tagged_history, vector_details,
     };
     use crate::transaction::action::test_support::{
         added_field, apply_with_indices, backed_manifest,
@@ -1685,7 +1685,7 @@ mod tests {
         let result = apply_with_indices(
             &table(3, true),
             vec![Action::AddIndexSegment(action)],
-            vec![history(1, Vec::new(), vec![recorded(&[7], &[8])])],
+            vec![tagged_history()],
         );
 
         if is_allowed {
@@ -1706,8 +1706,8 @@ mod tests {
     #[rstest]
     #[case::no_history(true, None)]
     #[case::legacy_history(true, Some(history(0, Vec::new(), Vec::new())))]
-    #[case::row_addresses(false, Some(history(1, Vec::new(), vec![recorded(&[7], &[8])])))]
-    fn test_a_row_id_segment_is_admitted_without_a_tagged_history_on_stable_row_ids(
+    #[case::row_addresses(false, Some(tagged_history()))]
+    fn test_a_row_id_segment_is_admitted_unless_beside_a_tagged_history_on_stable_row_ids(
         #[case] stable_row_ids: bool,
         #[case] history: Option<IndexMetadata>,
     ) {
