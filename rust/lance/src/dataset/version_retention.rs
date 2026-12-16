@@ -168,6 +168,10 @@ impl RetentionTags {
             .boxed()
     }
 
+    pub(super) fn versions(&self) -> &VersionTags {
+        &self.by_branch
+    }
+
     pub(super) fn is_tagged(&self, branch: Option<&str>, version: u64) -> bool {
         self.by_branch
             .get(branch.unwrap_or(MAIN_BRANCH))

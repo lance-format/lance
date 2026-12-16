@@ -222,7 +222,7 @@ impl<'a> CleanupTask<'a> {
             .collect())
     }
 
-    async fn process_branch_referenced_manifests(
+    pub(super) async fn process_branch_referenced_manifests(
         &self,
         branch_root: &Path,
         location: ManifestLocation,

@@ -5,7 +5,7 @@
 //! the size, an expired descriptor verifies a young object, and retention wins
 //! regardless of the order in which manifests and listings arrive.
 
-use super::{CleanupFile, CleanupFileKind};
+use super::{CleanupFile, CleanupFileKind, file_verdict::Verdict};
 use futures::{
     StreamExt, TryStreamExt,
     stream::{self, BoxStream},
@@ -26,7 +26,7 @@ use tempfile::TempDir;
 /// use lance::dataset::cleanup::PayloadMergeConfig;
 /// let limits = PayloadMergeConfig { max_open_fds: 8, ..Default::default() };
 /// ```
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PayloadMergeConfig {
     /// Buffered key bytes before sorting a run (default 256 MiB).
     pub memory_budget_bytes: usize,
@@ -60,20 +60,24 @@ impl PayloadMergeConfig {
     }
 }
 
-const LIVE: u8 = 1;
-const VERIFIED: u8 = 2;
-const LISTED: u8 = 4;
-const OLD: u8 = 8;
+pub(super) const LIVE: u8 = 1;
+pub(super) const VERIFIED: u8 = 2;
+pub(super) const LISTED: u8 = 4;
+pub(super) const OLD: u8 = 8;
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct Entry {
-    key: String,
-    path: Path,
-    flags: u8,
-    size: u64,
+pub(super) struct Entry {
+    pub key: String,
+    pub path: Path,
+    pub flags: u8,
+    pub size: u64,
 }
 
 impl Entry {
+    pub(super) fn listed_flags(unverified: bool, maybe_in_progress: bool) -> u8 {
+        LISTED | if unverified { 0 } else { VERIFIED } | if maybe_in_progress { 0 } else { OLD }
+    }
+
     fn combine(&mut self, other: &Self) {
         if other.flags & LISTED != 0 {
             self.path = other.path.clone();
@@ -82,15 +86,22 @@ impl Entry {
         self.size = self.size.max(other.size);
     }
 
-    fn candidate(self) -> Option<CleanupFile> {
-        if self.flags & (LIVE | LISTED) != LISTED || self.flags & (VERIFIED | OLD) == 0 {
+    pub(super) fn candidate(self) -> Option<CleanupFile> {
+        if self.flags & LISTED == 0 {
             return None;
         }
+        let Verdict::Delete { unverified } = Verdict::decide(
+            self.flags & LIVE != 0,
+            self.flags & VERIFIED != 0,
+            self.flags & OLD == 0,
+        ) else {
+            return None;
+        };
         Some(CleanupFile {
             path: self.path,
             size_bytes: self.size,
             kind: CleanupFileKind::Data,
-            unverified: self.flags & VERIFIED == 0,
+            unverified,
         })
     }
 
@@ -307,9 +318,7 @@ impl PayloadMerge {
         file: CleanupFile,
         maybe_in_progress: bool,
     ) -> Result<()> {
-        let flags = LISTED
-            | if file.unverified { 0 } else { VERIFIED }
-            | if maybe_in_progress { 0 } else { OLD };
+        let flags = Entry::listed_flags(file.unverified, maybe_in_progress);
         self.push(Entry {
             key,
             path: file.path,
@@ -320,6 +329,11 @@ impl PayloadMerge {
     }
 
     async fn push(&mut self, entry: Entry) -> Result<()> {
+        self.push_grouped(entry, None).await
+    }
+
+    // Prefix-related records must be sorted in the same spill partition.
+    pub(super) async fn push_grouped(&mut self, entry: Entry, group: Option<&str>) -> Result<()> {
         let bytes = size_of::<(usize, Entry)>() + entry.path.as_ref().len() + entry.key.len();
         if self.buffered + bytes > self.config.memory_budget_bytes && !self.buffer.is_empty() {
             let mut runs = std::mem::take(self);
@@ -332,7 +346,7 @@ impl PayloadMerge {
             .await??;
         }
         let mut hash = DefaultHasher::new();
-        entry.key.hash(&mut hash);
+        group.unwrap_or(&entry.key).hash(&mut hash);
         self.buffer
             .push((hash.finish() as usize % self.config.partition_count, entry));
         self.buffered += bytes;
@@ -480,8 +494,20 @@ impl PayloadMerge {
     pub(super) async fn candidates(
         self,
     ) -> Result<(MergeStats, BoxStream<'static, Result<CleanupFile>>)> {
+        self.merged(Entry::candidate).await
+    }
+
+    pub(super) async fn entries(self) -> Result<(MergeStats, BoxStream<'static, Result<Entry>>)> {
+        self.merged(Some).await
+    }
+
+    async fn merged<T: Send + 'static>(
+        self,
+        select: fn(Entry) -> Option<T>,
+    ) -> Result<(MergeStats, BoxStream<'static, Result<T>>)> {
         let replay_bytes = self.replay_bytes;
-        let (stats, files) = tokio::task::spawn_blocking(move || self.finish()).await??;
+        let (stats, entries) = tokio::task::spawn_blocking(move || self.finish()).await??;
+        let files = entries.filter_map(move |entry| entry.map(select).transpose());
         super::telemetry::record_spill(
             stats.spill_bytes_written - replay_bytes,
             stats.partitions_spilled,
@@ -502,7 +528,7 @@ impl PayloadMerge {
     }
 
     /// Complete every pass that can spend disk budget before yielding a key.
-    fn finish(mut self) -> Result<(MergeStats, impl Iterator<Item = Result<CleanupFile>> + Send)> {
+    fn finish(mut self) -> Result<(MergeStats, impl Iterator<Item = Result<Entry>> + Send)> {
         if self.scratch.is_none() {
             self.sort();
         } else {
@@ -546,12 +572,7 @@ impl PayloadMerge {
                 either::Either::Right,
             )
         });
-        Ok((
-            self.stats,
-            memory
-                .chain(disk)
-                .filter_map(|entry| entry.map(Entry::candidate).transpose()),
-        ))
+        Ok((self.stats, memory.chain(disk)))
     }
 }
 
@@ -895,12 +916,12 @@ mod tests {
                 merge.reference(path.to_string(), true).await?;
             }
         }
-        let (stats, mut files) = merge.finish()?;
+        let (stats, mut files) = merge.candidates().await?;
         assert_eq!((stats.spill_bytes_written, stats.peak_open_fds), (0, 0));
-        let file = files.next().unwrap()?;
+        let file = files.try_next().await?.unwrap();
         assert_eq!(file.path, Path::from("_blobs/expired.blob"));
         assert!(!file.unverified);
-        assert!(files.next().is_none());
+        assert!(files.try_next().await?.is_none());
         Ok(())
     }
 }

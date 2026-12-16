@@ -50,7 +50,7 @@ pub(super) struct ThinningAnchor {
     pub version: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 enum Expiration {
     Never,
     /// Every version matching the version filters.
@@ -59,7 +59,7 @@ enum Expiration {
 }
 
 /// A `KeepOne` rule resolved against the anchor.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 struct ThinningRule {
     per_interval: Duration,
     /// Versions committed before this are thinned by this rule, unless a later
@@ -155,7 +155,7 @@ impl<Handle> ThinningSurvivors<Handle> {
 /// [`Self::with_tagged`] and [`Self::with_branch_held`], because cleanup only
 /// learns them after it must already know which versions are old: [`Self::is_old`]
 /// ignores them so it can pick the branches to clean first.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct VersionExpiry {
     legacy_policy: CleanupPolicy,
     expiration: Expiration,
@@ -233,6 +233,42 @@ impl VersionExpiry {
             tagged: HashSet::new(),
             branch_held: HashSet::new(),
         })
+    }
+
+    pub(super) fn is_tagged(&self, version: u64) -> bool {
+        self.tagged.contains(&version)
+    }
+
+    pub(super) fn needs_thinning(&self) -> bool {
+        !self.thinning.is_empty()
+    }
+
+    // Keep version sets on the coordinator, even for policies selecting an entire history.
+    pub(super) fn for_version(&self, version: u64) -> Self {
+        let p = &self.legacy_policy;
+        let mut scoped = Self {
+            expiration: self.expiration,
+            thinning: self.thinning.clone(),
+            first_unthinned_version: self.first_unthinned_version,
+            read_version: self.read_version,
+            tagged: HashSet::new(),
+            branch_held: HashSet::new(),
+            legacy_policy: CleanupPolicy {
+                before_version: p.before_version,
+                versions: p
+                    .versions
+                    .as_ref()
+                    .map(|versions| versions.get(&version).copied().into_iter().collect()),
+                ..Default::default()
+            },
+        };
+        if self.is_tagged(version) {
+            scoped.tagged.insert(version);
+        }
+        if self.branch_held.contains(&version) {
+            scoped.branch_held.insert(version);
+        }
+        scoped
     }
 
     pub(super) fn with_tagged(mut self, tagged: HashSet<u64>) -> Self {

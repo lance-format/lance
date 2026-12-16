@@ -42,6 +42,7 @@
 
 mod branches;
 mod deletion;
+pub mod distributed;
 mod expiry;
 mod external_merge;
 mod file_verdict;
@@ -185,7 +186,7 @@ pub struct CleanupReferencedBranch {
     pub cleanup_candidate: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CleanupFileKind {
     Manifest,
     Data,
@@ -370,8 +371,8 @@ fn staging_manifest_version(relative_path: &Path) -> Option<u64> {
     })
 }
 
-#[derive(Debug)]
 struct DeleteExecution {
+    fence: Option<Arc<dyn distributed::CleanupDeleteFence>>,
     concurrency: usize,
     permits: tokio::sync::Semaphore,
     limiter: Option<tokio::sync::Mutex<tokio::time::Interval>>,
@@ -520,11 +521,11 @@ impl CleanupInspection {
     /// threshold, since files no manifest references can be newer than the floor.
     /// Only meaningful when `delete_unverified` is off: the fast path in
     /// `process_manifest_file` does not record commit times.
-    fn listing_unmodified_since(&self) -> Option<DateTime<Utc>> {
-        match (
-            self.earliest_retained_manifest_time,
-            self.latest_deleted_manifest_time,
-        ) {
+    fn listing_unmodified_since(
+        earliest_retained: Option<DateTime<Utc>>,
+        latest_deleted: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        match (earliest_retained, latest_deleted) {
             (Some(retained), Some(deleted)) if deleted > retained => None,
             (retained, _) => retained,
         }
@@ -814,6 +815,13 @@ impl<'a> CleanupOperation<'a> {
     }
 }
 
+struct Discovery {
+    expiry: VersionExpiry,
+    verification_threshold: DateTime<Utc>,
+    referenced_branches: Vec<(String, u64)>,
+    expiring_sources: HashSet<u64>,
+}
+
 impl<'a> CleanupTask<'a> {
     fn new(operation: &CleanupOperation<'a>, action: CleanupAction) -> Result<Self> {
         let track_removed_manifests = operation.policy.clean_referenced_branches;
@@ -857,6 +865,7 @@ impl<'a> CleanupTask<'a> {
             validate_delete_concurrency(concurrency)?;
             delete_execution = Some(Arc::new(DeleteExecution {
                 concurrency,
+                fence: None,
                 permits: tokio::sync::Semaphore::new(concurrency),
                 limiter: create_delete_limiter(
                     operation
@@ -908,8 +917,12 @@ impl<'a> CleanupTask<'a> {
         telemetry::describe_metrics();
         let _total = telemetry::PhaseTimer::start("total");
         self.tags = tags;
-        let (expiry, verification_threshold, referenced_branches, expiring_sources) =
-            self.discover().await?;
+        let Discovery {
+            expiry,
+            verification_threshold,
+            referenced_branches,
+            expiring_sources,
+        } = self.discover_at(utc_now()).await?;
         let mut final_result = CleanupRunResult::default();
         let candidate_file_limit = self.action.candidate_file_limit();
         if self.include_referenced_branches || self.policy.clean_referenced_branches {
@@ -1026,15 +1039,7 @@ impl<'a> CleanupTask<'a> {
         .await
     }
 
-    async fn discover(
-        &self,
-    ) -> Result<(
-        VersionExpiry,
-        DateTime<Utc>,
-        Vec<(String, u64)>,
-        HashSet<u64>,
-    )> {
-        let now = utc_now();
+    async fn discover_at(&self, now: DateTime<Utc>) -> Result<Discovery> {
         // Measure unverified file age at the start of manifest discovery so
         // files cannot age into eligibility while this run inspects manifests.
         let verification_threshold =
@@ -1068,17 +1073,22 @@ impl<'a> CleanupTask<'a> {
             self.expiring_branch_sources(&referenced_branches, &expiry)
                 .await?
         };
-        Ok((
+        Ok(Discovery {
             expiry,
             verification_threshold,
             referenced_branches,
             expiring_sources,
-        ))
+        })
     }
 
     async fn run_child(mut self, tags: Arc<RetentionTags>) -> Result<CleanupRunResult> {
         self.tags = tags;
-        let (expiry, threshold, branches, sources) = self.discover().await?;
+        let Discovery {
+            expiry,
+            verification_threshold: threshold,
+            referenced_branches: branches,
+            expiring_sources: sources,
+        } = self.discover_at(utc_now()).await?;
         self.finish_cleanup(
             CleanupRunResult::default(),
             &branches,
@@ -1167,7 +1177,7 @@ impl<'a> CleanupTask<'a> {
 /// This selects which manifests cleanup may consider and controls how files are
 /// removed. It is distinct from [`RetentionPolicy`], which describes ordered
 /// version expiry and thinning rules.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CleanupPolicy {
     /// If not none, cleanup all versions before the specified timestamp.
     pub before_timestamp: Option<DateTime<Utc>>,

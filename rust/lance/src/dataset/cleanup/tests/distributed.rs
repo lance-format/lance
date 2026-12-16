@@ -1,0 +1,901 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Exercise public frames, independent scans, a reordered shuffle and one finalizer.
+use super::super::distributed::*;
+use super::*;
+use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
+use std::num::NonZeroU32;
+
+struct Fence;
+#[async_trait::async_trait]
+impl CleanupDeleteFence for Fence {
+    async fn check(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Deletes {
+    payloads: Vec<CleanupDeleteRecord>,
+    aux: Vec<CleanupDeleteRecord>,
+    manifests: Vec<CleanupDeleteRecord>,
+}
+struct Ready {
+    header: CleanupPlanHeader,
+    summary: CleanupScanSummary,
+    deletes: Deletes,
+}
+fn input<T: Send + 'static>(items: Vec<T>) -> BoxStream<'static, Result<T>> {
+    stream::iter(items.into_iter().rev().map(Ok)).boxed()
+}
+impl Ready {
+    async fn execute(
+        self,
+        ds: &Dataset,
+        fence: Arc<dyn CleanupDeleteFence>,
+    ) -> Result<CleanupReport> {
+        execute_delete_plan(
+            ds,
+            &self.header,
+            &self.summary,
+            CleanupDeleteStreams {
+                payloads: input(self.deletes.payloads),
+                descriptors_and_aux: input(self.deletes.aux),
+                manifests: input(self.deletes.manifests),
+            },
+            fence,
+        )
+        .await
+    }
+}
+const PARTITIONS: u32 = 7;
+fn partitions() -> NonZeroU32 {
+    NonZeroU32::new(PARTITIONS).unwrap()
+}
+
+#[derive(Clone)]
+struct Inventory {
+    watermark: DateTime<Utc>,
+    entries: Vec<InventoryEntry>,
+    fail: bool,
+}
+impl InventoryStream for Inventory {
+    fn completion_watermark(&self) -> DateTime<Utc> {
+        self.watermark
+    }
+    fn into_stream(self: Box<Self>) -> BoxStream<'static, Result<InventoryEntry>> {
+        stream::iter(
+            self.entries
+                .into_iter()
+                .map(Ok)
+                .chain(self.fail.then(|| Err(Error::io("late inventory failure")))),
+        )
+        .boxed()
+    }
+}
+async fn prepare(op: &CleanupOperation<'_>, inventory: Option<Inventory>) -> Result<Ready> {
+    let layout = inventory.as_ref().map(|i| InventoryLayout {
+        shards: NonZeroU32::new(3).unwrap(),
+        completion_watermark: i.watermark,
+    });
+    let plan = op.plan_distributed(partitions(), layout).await?;
+    let header = CleanupPlanHeader::decode(&plan.header().encode()?)?;
+    assert_eq!(header.read_version(), op.dataset.version_id());
+    let mut controls = Vec::new();
+    let mut groups: Vec<Vec<CleanupRecord>> = vec![vec![]; PARTITIONS as usize];
+    let workers = [op.dataset.clone(), op.dataset.clone(), op.dataset.clone()];
+    let mut tasks = plan
+        .work()
+        .enumerate()
+        .map(|(i, work)| {
+            let worker = &workers[i % 3];
+            let header = &header;
+            let inventory = &inventory;
+            async move {
+                let work = CleanupWork::decode(header, &work?.encode()?)?;
+                let shard = work.inventory_shard().map(|n| {
+                    let source = inventory.as_ref().unwrap();
+                    Box::new(Inventory {
+                        watermark: source.watermark,
+                        entries: source
+                            .entries
+                            .iter()
+                            .skip(n as usize)
+                            .step_by(3)
+                            .cloned()
+                            .collect(),
+                        fail: source.fail && n == 2,
+                    }) as Box<dyn InventoryStream>
+                });
+                scan_partition(worker, header, work, shard)
+                    .try_collect::<Vec<_>>()
+                    .await
+            }
+        })
+        .buffer_unordered(3);
+    while let Some(records) = tasks.try_next().await? {
+        for record in records {
+            let part = record.partition(&header)?;
+            assert_eq!(part.is_some(), record.partition_key().is_some());
+            let decoded = CleanupRecord::decode(&header, part, &record.encode()?)?;
+            match part {
+                None => controls.push(decoded),
+                Some(p) => groups[p as usize].push(decoded),
+            }
+        }
+    }
+    drop(tasks);
+    let summary = plan.finish_scan(input(controls)).await?;
+    let summary = CleanupScanSummary::decode(&header, &summary.encode()?)?;
+    let mut deletes = Deletes::default();
+    for (partition, group) in groups.into_iter().enumerate() {
+        let mut merged = merge_partition(
+            &header,
+            &summary,
+            partition as u32,
+            op.payload_merge,
+            input(group),
+        );
+        while let Some(record) = merged.try_next().await? {
+            let record = CleanupDeleteRecord::decode(&header, &record.encode()?)?;
+            match record.stage() {
+                DeleteStage::Payloads => deletes.payloads.push(record),
+                DeleteStage::DescriptorsAndAux => deletes.aux.push(record),
+                DeleteStage::Manifests => deletes.manifests.push(record),
+            }
+        }
+    }
+    Ok(Ready {
+        header,
+        summary,
+        deletes,
+    })
+}
+
+// Replay exactly the same history, including random filenames and manifest sizes.
+async fn parity(
+    op: CleanupOperation<'_>,
+    inventory: Option<Inventory>,
+    no_lists: Option<&MockDatasetFixture>,
+) -> Result<CleanupReport> {
+    let dataset = op.dataset;
+    let store = &dataset.table_state.object_store;
+    let files = || {
+        store
+            .read_dir_all(&dataset.table_state.base, None)
+            .map_ok(|m| m.location)
+            .try_collect::<BTreeSet<_>>()
+    };
+    let before = files().await?;
+    let mut saved = Vec::new();
+    for path in &before {
+        saved.push((path.clone(), store.read_one_all(path).await?));
+    }
+    store.io_stats_incremental();
+    let actual = prepare(&op, inventory.clone())
+        .await?
+        .execute(dataset, Arc::new(Fence))
+        .await?;
+    if let Some(fixture) = no_lists {
+        fixture.assert_no_data_lists(dataset);
+    }
+    let after = files().await?;
+    for (path, bytes) in saved {
+        if !after.contains(&path) {
+            store.put(&path, &bytes).await?;
+        }
+    }
+    let op = match inventory {
+        Some(i) => op.with_inventory(Box::new(i)),
+        None => op,
+    };
+    let expected = op.execute_with_report().await?;
+    assert_eq!(actual, expected);
+    assert_eq!(after, files().await?);
+    Ok(actual)
+}
+
+#[tokio::test]
+async fn multi_fragment_and_auxiliary_files() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    f.append_some_data().await?;
+    f.delete_data("_rowid < 20").await?;
+    f.overwrite_some_data().await?;
+    let ds = f.load().await?;
+    let store = &ds.table_state.object_store;
+    for path in [
+        ds.data_dir().join("orphan.lance"),
+        ds.indices_dir().join("expired").join("index.idx"),
+        ds.deletions_dir().join("old.bin"),
+        ds.table_state
+            .base
+            .clone()
+            .join("_fri")
+            .join("map")
+            .join("part.lance"),
+    ] {
+        store.put(&path, b"orphan").await?;
+    }
+    let report = parity(
+        ds.cleanup(
+            CleanupPolicyBuilder::default()
+                .before_timestamp(utc_now() + TimeDelta::seconds(1))
+                .delete_unverified(true)
+                .build(),
+        ),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(report.stats.old_versions, 3);
+    assert!(
+        report.stats.data_files_removed >= 3
+            && report.stats.index_files_removed >= 2
+            && report.stats.deletion_files_removed >= 1
+            && report.stats.transaction_files_removed > 0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_and_lineage() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    for hour in [0, 1, 2, 3, 4, 96] {
+        MockClock::set_system_time(Duration::from_secs(hour * 3600));
+        if hour == 0 {
+            f.create_some_data().await?;
+        } else {
+            f.overwrite_some_data().await?;
+        }
+    }
+    let mut ds = f.load().await?;
+    ds.tags().create("pin", 1).await?;
+    let child = f.create_branch_and_load(&mut ds, "fork", 2).await?;
+    let report = parity(
+        ds.cleanup(expire_below(6, false))
+            .with_keep_one(Duration::from_secs(86400), Duration::from_secs(2 * 86400))?,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(report.stats.old_versions, 2);
+    assert!(child.count_rows(None).await? > 0);
+    Ok(())
+}
+
+fn tight() -> PayloadMergeConfig {
+    PayloadMergeConfig {
+        memory_budget_bytes: 1,
+        max_open_fds: 3,
+        partition_count: 1,
+        ..Default::default()
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn managed_summary_and_fallback(#[values(false, true)] corrupt: bool) -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    let batch = managed_blob_batch();
+    let data = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    f.create_with_data(data()).await?;
+    let ds = f.load().await?;
+    let path = ds
+        .data_dir()
+        .join(ds.manifest.fragments[0].files[0].path.as_str());
+    let store = &ds.table_state.object_store;
+    if corrupt {
+        let mut bytes = store.read_one_all(&path).await?.to_vec();
+        invalidate_summary(&mut bytes);
+        store.put(&path, &bytes).await?;
+    }
+    f.overwrite_data(data()).await?;
+    let ds = f.load().await?;
+    let op = ds
+        .cleanup(expire_below(ds.version_id(), false))
+        .fast_path(true);
+    let pages = page_ranges(&ds.table_state.object_store, &path).await;
+    ds.table_state.object_store.io_stats_incremental();
+    prepare(&op, None).await?;
+    let reads = ds.table_state.object_store.io_stats_incremental();
+    let ranges = reads
+        .requests
+        .iter()
+        .filter(|r| r.path == path && r.method.starts_with("get"))
+        .collect::<Vec<_>>();
+    assert!(!ranges.is_empty());
+    assert_eq!(
+        ranges
+            .iter()
+            .any(|r| r.range.as_ref().is_none_or(|range| pages
+                .iter()
+                .any(|page| range.start < page.end && page.start < range.end))),
+        corrupt
+    );
+    let report = parity(op, None, Some(&f)).await?;
+    assert_eq!(report.stats.data_files_removed, 3);
+    assert_eq!(f.count_blob_files().await?, 2);
+    Ok(())
+}
+
+fn managed(id: i32, uris: &[&str]) -> Result<impl RecordBatchReader + Send + 'static> {
+    let mut data = BlobDescriptorArrayBuilder::new("blob");
+    for uri in uris {
+        data.push(BlobDescriptor::Managed {
+            base_id: None,
+            uri: uri.to_string(),
+            offset: id as u64,
+            size: 2,
+        })?;
+    }
+    let (field, array) = data.finish()?.into_parts();
+    let schema = Arc::new(managed_blob_schema(vec![
+        Field::new("id", DataType::Int32, false),
+        field,
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![id; uris.len()])), array],
+    )?;
+    Ok(RecordBatchIterator::new([Ok(batch)], schema))
+}
+
+#[rstest]
+#[tokio::test]
+async fn producer_and_managed_references_cross_workers(
+    #[values(false, true)] fast: bool,
+) -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    let shared = "_blobs/pack.blob";
+    let exclusive = "_blobs/functions/attempt/object.payload";
+    f.create_with_data(managed(0, &[shared])?).await?;
+    let mut ds = f.load().await?;
+    let producer = &ds.manifest.fragments[0].files[0].path;
+    let sidecar = format!(
+        "data/{}/{:032b}.blob",
+        producer.strip_suffix(".lance").unwrap(),
+        1
+    );
+    let base = ds.table_state.base.clone();
+    let path = |uri: &str| Path::parse(format!("{base}/{uri}")).unwrap();
+    for uri in [shared, exclusive, &sidecar] {
+        ds.table_state.object_store.put(&path(uri), b"abc").await?;
+    }
+    ds.append(managed(1, &[shared, exclusive, &sidecar])?, None)
+        .await?;
+    ds.delete("id = 1").await?;
+    let op = ds
+        .cleanup(expire_below(ds.version_id(), false))
+        .fast_path(fast)
+        .with_payload_merge_config(tight())?;
+    let report = parity(op, None, fast.then_some(&f)).await?;
+    assert_eq!(report.stats.data_files_removed, 2);
+    let store = &ds.table_state.object_store;
+    assert!(store.exists(&path(shared)).await? && store.exists(&path(&sidecar)).await?);
+    assert!(!store.exists(&path(exclusive)).await?);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn sharded_inventory(#[values(false, true)] fail: bool) -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    f.overwrite_some_data().await?;
+    let ds = f.load().await?;
+    let watermark = utc_now() - TimeDelta::days(10);
+    let mut entries = Vec::new();
+    for (name, age) in [
+        ("old", Some(25)),
+        ("boundary", Some(24)),
+        ("unknown", None),
+        ("future", Some(-1)),
+    ] {
+        let path = ds.data_dir().join(format!("{name}.lance"));
+        ds.table_state.object_store.put(&path, b"old").await?;
+        entries.push(InventoryEntry {
+            path,
+            size: 3,
+            last_modified: age.map(|hours| watermark - TimeDelta::hours(hours)),
+        });
+    }
+    let inventory = Inventory {
+        watermark,
+        entries,
+        fail,
+    };
+    let op = ds
+        .cleanup(expire_below(2, false))
+        .fast_path(true)
+        .with_unverified_min_age(Duration::from_secs(86400));
+    if fail {
+        let deletes = base_paths::count_deletes(&f);
+        let error = prepare(&op, Some(inventory)).await.err().unwrap();
+        assert_contains!(error.to_string(), "late inventory failure");
+        assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    } else {
+        let report = parity(op, Some(inventory), Some(&f)).await?;
+        assert_eq!(report.stats.data_files_removed, 1);
+        assert!(
+            !ds.table_state
+                .object_store
+                .exists(&ds.data_dir().join("old.lance"))
+                .await?
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unresolved_local_target_vetoes_every_partition() -> Result<()> {
+    let f = MockDatasetFixture::try_new()?;
+    f.create_with_data(managed(0, &["_blobs/expired.blob"])?)
+        .await?;
+    f.overwrite_data(managed(1, &["_blobs/missing/empty.blob"])?)
+        .await?;
+    let ds = f.load().await?;
+    let blobs = std::path::Path::new(f.tmpdir.as_str())
+        .join("my_db")
+        .join("_blobs");
+    std::fs::create_dir_all(&blobs)?;
+    std::os::unix::fs::symlink("absent", blobs.join("missing"))?;
+    for n in 0..32 {
+        std::fs::write(blobs.join(format!("{n}.blob")), b"abc")?;
+    }
+    std::fs::write(blobs.join("expired.blob"), b"abc")?;
+    let ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
+    assert!(ready.deletes.payloads.is_empty());
+    let report = ready.execute(&ds, Arc::new(Fence)).await?;
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("unresolved local reference"));
+    assert_eq!(std::fs::read_dir(&blobs)?.count(), 34);
+    Ok(())
+}
+
+#[rstest]
+#[case::tag(0)]
+#[case::branch(1)]
+#[case::head(2)]
+#[case::staging(3)]
+#[case::detached(4)]
+#[tokio::test]
+async fn changed_protection_aborts_before_dispatch(#[case] change: u8) -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    f.overwrite_some_data().await?;
+    let mut ds = f.load().await?;
+    let ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
+    assert!(!ready.deletes.manifests.is_empty());
+    match change {
+        0 => ds.tags().create("pin", 1).await?,
+        1 => {
+            f.create_branch_and_load(&mut ds, "fork", 1).await?;
+        }
+        2 => f.append_some_data().await?,
+        4 => {
+            commit_detached_delete(&Arc::new(ds.clone()), "true").await;
+        }
+        _ => {
+            ds.table_state
+                .object_store
+                .put(
+                    &ds.versions_dir()
+                        .join(format!("1.manifest-{}", Uuid::new_v4())),
+                    b"pending",
+                )
+                .await?;
+        }
+    }
+    let deletes = base_paths::count_deletes(&f);
+    let error = ready.execute(&ds, Arc::new(Fence)).await.unwrap_err();
+    assert!(matches!(error, Error::Cleanup { .. }));
+    assert_contains!(error.to_string(), "protection snapshot changed");
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+struct Revoke {
+    checks: AtomicUsize,
+    fail_at: usize,
+}
+#[async_trait::async_trait]
+impl CleanupDeleteFence for Revoke {
+    async fn check(&self) -> Result<()> {
+        if self.checks.fetch_add(1, Ordering::Relaxed) + 1 >= self.fail_at {
+            return Err(Error::invalid_input("authority revoked"));
+        }
+        Ok(())
+    }
+}
+fn revoke(fail_at: usize) -> Arc<dyn CleanupDeleteFence> {
+    Arc::new(Revoke {
+        checks: AtomicUsize::new(0),
+        fail_at,
+    })
+}
+
+#[rstest]
+#[case::immediate(1, 0)]
+#[case::payload_dispatch(4, 0)]
+#[case::stage_transition(5, 1)]
+#[tokio::test]
+async fn fence_error_is_never_a_payload_outcome(
+    #[case] check: usize,
+    #[case] removed: usize,
+) -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    f.overwrite_some_data().await?;
+    let ds = f.load().await?;
+    let payload = ds
+        .table_state
+        .base
+        .clone()
+        .join("_blobs")
+        .join("unused.blob");
+    ds.table_state.object_store.put(&payload, b"abc").await?;
+    let ready = prepare(&ds.cleanup(expire_below(2, true)), None).await?;
+    assert_eq!(ready.deletes.payloads.len(), 1);
+    let deletes = base_paths::count_deletes(&f);
+    let error = ready.execute(&ds, revoke(check)).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert_contains!(error.to_string(), "authority revoked");
+    assert_eq!(deletes.load(Ordering::Relaxed), removed);
+    assert_eq!(
+        ds.table_state.object_store.exists(&payload).await?,
+        removed == 0
+    );
+    assert_eq!(ds.count_versions().await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fatal_payload_error_preserves_every_owner() -> Result<()> {
+    let (f, ds) = managed_blobs::cascade_fixture().await;
+    let mut protected = Vec::new();
+    let mut payloads = Vec::new();
+    for owner in [
+        &ds,
+        &ds.checkout_branch("first").await?,
+        &ds.checkout_branch("second").await?,
+    ] {
+        let store = &owner.table_state.object_store;
+        let descriptor = owner.data_dir().join("dead.lance");
+        let payload = owner.data_dir().join("dead").join("x.blob");
+        store.put(&descriptor, b"data").await?;
+        store.put(&payload, b"payload").await?;
+        protected.push(descriptor);
+        payloads.push(payload);
+    }
+    // This fixture normally advances object timestamps even on GET. Freeze the
+    // recorded write times so reading a manifest cannot simulate a rewrite.
+    f.mock_store
+        .policy
+        .lock()
+        .unwrap()
+        .clear_before_policy("record_file_time");
+    MockClock::advance_system_time(Duration::from_secs(10 * 86400));
+    let ready = prepare(
+        &ds.cleanup(CleanupPolicy {
+            clean_referenced_branches: true,
+            ..expire_below(ds.version_id(), false)
+        }),
+        None,
+    )
+    .await?;
+    assert_eq!(ready.deletes.payloads.len(), 3);
+    assert!(!ready.deletes.manifests.is_empty());
+    let target = payloads[2].clone();
+    f.mock_store.policy.lock().unwrap().set_before_policy(
+        "fail_payload",
+        Arc::new(move |op, path| {
+            if op == "delete" {
+                assert!(payloads.contains(path));
+                if path == &target {
+                    return Err(Error::io("payload request failed"));
+                }
+            }
+            Ok(())
+        }),
+    );
+    let error = ready.execute(&ds, Arc::new(Fence)).await.unwrap_err();
+    assert!(matches!(error, Error::Cleanup { .. }));
+    assert_contains!(error.to_string(), "payload request failed");
+    for path in protected {
+        assert!(ds.table_state.object_store.exists(&path).await?);
+    }
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn retirement_is_fenced_after_manifest_removal(
+    #[values(false, true)] revoke_before_forget: bool,
+) -> Result<()> {
+    let store = Arc::new(IdentifiedStore::default());
+    let uri = TempStrDir::default();
+    let mut ds = Dataset::write(
+        some_batch(),
+        uri.as_str(),
+        Some(WriteParams {
+            commit_handler: Some(Arc::new(ExternalManifestCommitHandler {
+                external_manifest_store: store.clone(),
+            })),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    ds.update_config([("key", "value")]).await?;
+    let ready = prepare(&ds.cleanup(expire_below(2, false)), None).await?;
+    assert_eq!(ready.deletes.manifests.len(), 1);
+    let path = Path::parse(ready.deletes.manifests[0].path())?;
+    let dispatches = ready.deletes.aux.len();
+    let fence = if revoke_before_forget {
+        revoke(8 + dispatches + usize::from(dispatches != 0))
+    } else {
+        Arc::new(Fence)
+    };
+    let result = ready.execute(&ds, fence).await;
+    if revoke_before_forget {
+        assert_contains!(result.unwrap_err().to_string(), "authority revoked");
+    } else {
+        assert_eq!(result?.stats.old_versions, 1);
+    }
+    assert!(!ds.table_state.object_store.exists(&path).await?);
+    assert_eq!(
+        store.rows.lock().unwrap().contains_key(&1),
+        revoke_before_forget
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn frame_and_completion_validation() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    let ds = f.load().await?;
+    let op = ds.cleanup(
+        CleanupPolicyBuilder::default()
+            .versions((1..=100_000).collect())?
+            .build(),
+    );
+    let plan = op.plan_distributed(partitions(), None).await?;
+    let header = plan.header();
+    let mut bytes = header.encode()?;
+    assert!(bytes.len() < 4096);
+    bytes[0] = 255;
+    assert_contains!(
+        CleanupPlanHeader::decode(&bytes).unwrap_err().to_string(),
+        "wire version"
+    );
+    let work = plan.work().try_next().await?.unwrap();
+    let mut bytes = work.encode()?;
+    let other = op.plan_distributed(partitions(), None).await?;
+    assert_contains!(
+        CleanupWork::decode(other.header(), &bytes)
+            .unwrap_err()
+            .to_string(),
+        "plan ID"
+    );
+    bytes.pop();
+    assert_contains!(
+        CleanupWork::decode(header, &bytes).unwrap_err().to_string(),
+        "frame"
+    );
+    let records = scan_partition(&ds, header, work, None)
+        .try_collect::<Vec<_>>()
+        .await?;
+    let fact = &records[0];
+    let wrong = (fact.partition(header)?.unwrap() + 1) % PARTITIONS;
+    assert_contains!(
+        CleanupRecord::decode(header, Some(wrong), &fact.encode()?)
+            .unwrap_err()
+            .to_string(),
+        "partition"
+    );
+    let control = records.last().unwrap().clone();
+    assert_contains!(
+        plan.finish_scan(input(vec![control.clone()]))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Incomplete"
+    );
+    assert_contains!(
+        plan.finish_scan(input(vec![control.clone(), control]))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "Duplicate"
+    );
+    Ok(())
+}
+
+struct Deadline(tokio::time::Instant);
+#[async_trait::async_trait]
+impl CleanupDeleteFence for Deadline {
+    async fn check(&self) -> Result<()> {
+        if tokio::time::Instant::now() >= self.0 {
+            return Err(Error::invalid_input("lease expired during rate limit"));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn recheck_after_waiting_for_rate_limit() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    let ds = f.load().await?;
+    for name in ["one.blob", "two.blob"] {
+        ds.table_state
+            .object_store
+            .put(
+                &ds.table_state.base.clone().join("_blobs").join(name),
+                b"abc",
+            )
+            .await?;
+    }
+    let op = ds
+        .cleanup(expire_below(1, true))
+        .with_delete_concurrency(1)?
+        .with_delete_rate_limit(1)?;
+    let ready = prepare(&op, None).await?;
+    assert_eq!(ready.deletes.payloads.len(), 2);
+    let deletes = base_paths::count_deletes(&f);
+    tokio::time::pause();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let error = ready
+        .execute(&ds, Arc::new(Deadline(deadline)))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert_contains!(error.to_string(), "lease expired during rate limit");
+    assert_eq!(deletes.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn projection_preserves_the_remaining_physical_column() -> Result<()> {
+    let fixture = MockDatasetFixture::try_new_in_memory()?;
+    let batch = managed_blob_batch();
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        vec![
+            batch.schema().field(1).clone(),
+            batch.schema().field(1).clone().with_name("keep"),
+        ],
+        batch.schema().metadata().clone(),
+    ));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![batch.column(1).clone(), batch.column(1).clone()],
+    )?;
+    fixture
+        .create_with_data(RecordBatchIterator::new([Ok(batch)], schema))
+        .await?;
+    let mut ds = fixture.load().await?;
+    ds.drop_columns(&["blob"]).await?;
+    assert_eq!(fixture.count_blob_files().await?, 4);
+    let report = parity(
+        ds.cleanup(expire_below(2, false)).fast_path(true),
+        None,
+        Some(&fixture),
+    )
+    .await?;
+    assert_eq!(report.stats.data_files_removed, 2);
+    let blobs = Arc::new(ds).take_blobs_by_indices(&[0, 1], "keep").await?;
+    assert_eq!(blobs[1].as_ref().unwrap().read().await?.as_ref(), b"second");
+    Ok(())
+}
+
+#[tokio::test]
+async fn shuffle_loss_and_spill_limit_fail_before_output() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    f.overwrite_some_data().await?;
+    let ds = f.load().await?;
+    let plan = ds
+        .cleanup(expire_below(2, false))
+        .plan_distributed(NonZeroU32::MIN, None)
+        .await?;
+    let mut controls = vec![];
+    let mut facts = vec![];
+    let mut tasks = plan.work();
+    while let Some(work) = tasks.try_next().await? {
+        let mut stream = scan_partition(&ds, plan.header(), work, None);
+        while let Some(record) = stream.try_next().await? {
+            if record.partition_key().is_some() {
+                facts.push(record);
+            } else {
+                controls.push(record);
+            }
+        }
+    }
+    let summary = plan.finish_scan(input(controls)).await?;
+    let mut capped = tight();
+    capped.max_spill_bytes = 0;
+    let error = merge_partition(plan.header(), &summary, 0, capped, input(facts.clone()))
+        .try_next()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Cleanup { .. }));
+    assert_contains!(error.to_string(), "max_spill_bytes");
+    let mut replay = facts.clone();
+    replay.push(facts.pop().unwrap());
+    for invalid in [vec![], facts, replay] {
+        let error = merge_partition(
+            plan.header(),
+            &summary,
+            0,
+            Default::default(),
+            input(invalid),
+        )
+        .try_next()
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert_contains!(error.to_string(), "Incomplete or replayed");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn row_map_and_scalar_index_survive_cross_worker_join() -> Result<()> {
+    let fixture = MockDatasetFixture::try_new()?;
+    let (ds, map) = frag_reuse_map_gc::make_tagged(&fixture).await;
+    let root = ds.table_state.base.clone().join("_fri");
+    let orphan = root.clone().join("unused").join("part.lance");
+    let store = &ds.table_state.object_store;
+    store.put(&orphan, b"old").await?;
+    let report = parity(ds.cleanup(expire_below(ds.version_id(), true)), None, None).await?;
+    assert!(report.stats.index_files_removed > 0);
+    assert!(!store.exists(&orphan).await?);
+    assert!(
+        store
+            .read_dir_all(&root.join(map), None)
+            .try_next()
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_namespace_allows_only_an_empty_sweep() -> Result<()> {
+    let uri = TempStrDir::default();
+    let catalog = Arc::new(IdentifiedStore {
+        catalog_root: Some(Path::from(uri.as_str())),
+        ..Default::default()
+    });
+    let ds = Dataset::write(
+        some_batch(),
+        uri.as_str(),
+        Some(WriteParams {
+            commit_handler: Some(Arc::new(ExternalManifestCommitHandler {
+                external_manifest_store: catalog,
+            })),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let op = ds.cleanup(expire_below(1, true));
+    let report = prepare(&op, None)
+        .await?
+        .execute(&ds, Arc::new(Fence))
+        .await?;
+    assert_eq!(report.stats, RemovalStats::default());
+    let orphan = ds.data_dir().join("unused.lance");
+    ds.table_state.object_store.put(&orphan, b"old").await?;
+    let error = prepare(&op, None)
+        .await?
+        .execute(&ds, Arc::new(Fence))
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "namespace-managed maintenance");
+    assert!(ds.table_state.object_store.exists(&orphan).await?);
+    Ok(())
+}

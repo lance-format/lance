@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Convert the ordinary inspection's references and admitted objects into join facts.
+use super::super::{
+    external_merge::{Entry, LISTED, LIVE, OLD, VERIFIED},
+    file_verdict::FileReference,
+    locations::relative_local_data_path,
+};
+use super::*;
+use std::sync::Mutex;
+
+/// Inspect one work item on a handle opened at the planned root version. Drain
+/// to EOF and commit the entire output atomically, including the last control.
+pub fn scan_partition<'a>(
+    dataset: &'a Dataset,
+    header: &'a CleanupPlanHeader,
+    work: CleanupWork,
+    inventory_shard: Option<Box<dyn InventoryStream>>,
+) -> BoxStream<'a, Result<CleanupRecord>> {
+    let (tx, rx) = async_channel::bounded(64);
+    let producer = stream::once(async move {
+        let mut output = Output {
+            header,
+            owner: work.owner,
+            tx,
+            completion: Completion {
+                index: work.index,
+                ..Default::default()
+            },
+        };
+        output.scan(dataset, work, inventory_shard).await?;
+        output
+            .tx
+            .send(CleanupRecord {
+                plan: header.id,
+                owner: output.owner,
+                body: Body::Complete(Box::new(output.completion)),
+            })
+            .await
+            .map_err(|_| Error::internal("Cleanup scan cancelled"))
+    })
+    .filter_map(|result| std::future::ready(result.err().map(Err)));
+    stream::select(rx.map(Ok), producer).boxed()
+}
+
+struct Output<'a> {
+    header: &'a CleanupPlanHeader,
+    owner: Uuid,
+    tx: async_channel::Sender<CleanupRecord>,
+    completion: Completion,
+}
+
+impl Output<'_> {
+    async fn emit(&mut self, mut fact: Fact) -> Result<()> {
+        fact.group = format!("{}{}", self.owner.simple(), fact.group);
+        let record = CleanupRecord {
+            plan: self.header.id,
+            owner: self.owner,
+            body: Body::Fact(fact),
+        };
+        if let Some(part) = record.partition(self.header)?
+            && let Body::Fact(fact) = &record.body
+        {
+            self.completion
+                .partitions
+                .entry(part)
+                .or_default()
+                .add(fact)?;
+        }
+        self.tx
+            .send(record)
+            .await
+            .map_err(|_| Error::internal("Cleanup scan cancelled"))
+    }
+
+    async fn scan(
+        &mut self,
+        root: &Dataset,
+        work: CleanupWork,
+        shard: Option<Box<dyn InventoryStream>>,
+    ) -> Result<()> {
+        self.header.validate_id(work.plan)?;
+        self.header.owners[0].validate(root)?;
+        let owner = self.header.owner(work.owner)?;
+        let dataset = owner.open(root).await?;
+        let task = self.header.task(&dataset, owner)?;
+        if shard.is_some() != work.inventory_shard().is_some() {
+            return Err(Error::invalid_input(
+                "Expected one inventory stream per inventory task only",
+            ));
+        }
+        let store = &dataset.table_state.object_store;
+        let mut state = CleanupInspection::default();
+        state.payloads.lock().await.config = task.payload_merge;
+        let admission = Admission::default();
+        match work.scan {
+            Scan::Manifest {
+                location,
+                expiry,
+                survivor,
+            } => {
+                let _phase = telemetry::PhaseTimer::start("manifest_sweep");
+                let inspection = Mutex::new(state);
+                task.process_manifest_file(location.clone(), &inspection, &expiry, survivor)
+                    .await?;
+                if task.fast_path {
+                    task.scan_partition_columns(&inspection).await?;
+                }
+                state = inspection
+                    .into_inner()
+                    .map_err(|e| Error::internal(e.to_string()))?;
+                let old = state.old_manifests.remove(&location.path);
+                let identity = state.retired_records.remove(&location.version);
+                if old.is_some() || identity.is_some() {
+                    let size = match &old {
+                        Some(manifest) if task.fast_path => manifest.size_bytes.unwrap_or_default(),
+                        Some(manifest) => {
+                            deletion::expired_manifest_size(
+                                store,
+                                &location.path,
+                                manifest.size_bytes,
+                            )
+                            .await?
+                        }
+                        None => 0,
+                    };
+                    self.emit(Fact {
+                        group: format!("m{}", location.path),
+                        member: Member::Manifest(ManifestRecord {
+                            version: location.version,
+                            identity,
+                            absent: old.is_none(),
+                        }),
+                        flags: LISTED | VERIFIED,
+                        path: location.path.to_string(),
+                        size,
+                        modified: None,
+                    })
+                    .await?;
+                }
+                self.completion.tagged = state.tagged_old_versions.iter().next().copied();
+            }
+            Scan::Lineage {
+                root,
+                location,
+                version,
+                inspect,
+            } => {
+                let inspection = Mutex::new(state);
+                task.process_branch_referenced_manifests(
+                    &root,
+                    location,
+                    version,
+                    inspect,
+                    &inspection,
+                )
+                .await?;
+                if task.fast_path {
+                    task.scan_branch_lineage(&inspection).await?;
+                    task.scan_partition_columns(&inspection).await?;
+                }
+                state = inspection
+                    .into_inner()
+                    .map_err(|e| Error::internal(e.to_string()))?;
+            }
+            Scan::Inventory(index) => {
+                let (Mode::Inventory(layout), Some(source)) = (owner.mode, shard) else {
+                    return Err(Error::invalid_input("Missing cleanup inventory shard"));
+                };
+                if index >= layout.shards.get()
+                    || source.completion_watermark() != layout.completion_watermark
+                {
+                    return Err(Error::invalid_input("Invalid inventory shard or watermark"));
+                }
+                let mut payloads = state.payloads.lock().await;
+                let mut stream = inventory::Inventory::new(source)
+                    .entries(task.unverified_min_age, task.discovery_start, &mut payloads)
+                    .await?;
+                while let Some(file) = stream.try_next().await? {
+                    if let Some(fact) = admission
+                        .admit(&task, file.path, file.size_bytes, Source::Snapshot)
+                        .await?
+                    {
+                        self.emit(fact).await?;
+                    }
+                }
+                telemetry::record_spill(payloads.spill_bytes(), 0);
+                return Ok(());
+            }
+            Scan::List(dir) => {
+                let mut listing = store.read_dir_all(&dir, None);
+                let limited = dir == dataset.transactions_dir()
+                    || dir == dataset.deletions_dir()
+                    || dir == dataset.data_dir()
+                    || dir == dataset.table_state.base.clone().join("_blobs");
+                while let Some(item) = listing.next().await {
+                    let meta = match item {
+                        Err(e) if e.is_not_found() => continue,
+                        other => other?,
+                    };
+                    telemetry::record_listed_object();
+                    let young =
+                        task.maybe_in_progress(meta.last_modified, owner.verification_threshold);
+                    if let Some(fact) = admission
+                        .admit(
+                            &task,
+                            meta.location,
+                            meta.size,
+                            Source::Listing {
+                                modified: limited.then_some(meta.last_modified),
+                                young,
+                            },
+                        )
+                        .await?
+                    {
+                        self.emit(fact).await?;
+                    }
+                }
+                return Ok(());
+            }
+            Scan::Staging => {
+                let mut files = task
+                    .local_staging_files(owner.verification_threshold)
+                    .await?;
+                while let Some(file) = files.try_next().await? {
+                    self.emit(Fact {
+                        group: format!("t{}", file.path),
+                        member: Member::File(file.kind),
+                        flags: LISTED | OLD,
+                        path: file.path.to_string(),
+                        size: file.size_bytes,
+                        modified: None,
+                    })
+                    .await?;
+                }
+                return Ok(());
+            }
+        }
+        let fri = !state.skip_frag_reuse_gc && task.resolve_frag_reuse_map_ids(&mut state).await;
+        let mut payloads = std::mem::take(&mut *state.payloads.lock().await);
+        let safety = &mut self.completion.safety;
+        safety.skip_fri = !fri;
+        safety.unresolved = payloads.unresolved_local_reference;
+        safety.skip_local = state.skip_local_data_gc;
+        safety.earliest_retained = state.earliest_retained_manifest_time;
+        safety.latest_deleted = state.latest_deleted_manifest_time;
+        if is_local_scheme(store.scheme()) {
+            if let Some(dir) = store.canonicalize_local_path(&dataset.data_dir()).await? {
+                let paths = task.load_local_data_references(&state, &dir).await?;
+                safety.skip_descriptors = paths.is_none();
+                for path in paths.into_iter().flatten() {
+                    if let Some(path) = relative_local_data_path(&dir, &path)? {
+                        state.referenced_files.data_paths.entry(path).or_default();
+                    }
+                }
+                for path in task.load_local_sidecar_references(&state, &dir).await? {
+                    if let Some(path) = relative_local_data_path(&dir, &path)? {
+                        state
+                            .referenced_files
+                            .sidecar_owners
+                            .insert(Path::parse(format!("{path}.lance"))?);
+                    }
+                }
+            }
+            safety.data_dirs.extend(
+                state
+                    .referenced_files
+                    .data_paths
+                    .keys()
+                    .chain(&state.referenced_files.sidecar_owners)
+                    .map(ToString::to_string),
+            );
+            safety
+                .index_dirs
+                .extend(state.referenced_files.index_uuids.iter().cloned());
+        }
+        for (refs, flags) in [
+            (state.referenced_files, LIVE),
+            (state.verified_files, VERIFIED),
+        ] {
+            for (path, size) in refs.data_paths {
+                self.emit(Fact::reference(
+                    data_group(store, &path),
+                    Member::Group,
+                    flags,
+                ))
+                .await?;
+                if task.fast_path && flags == VERIFIED {
+                    let mut full = dataset.table_state.base.clone();
+                    full.extend(path.parts());
+                    if let Some(fact) = admission.admit(&task, full, size, Source::Snapshot).await?
+                    {
+                        self.emit(fact).await?;
+                    }
+                }
+            }
+            for path in refs.sidecar_owners {
+                self.emit(Fact::reference(
+                    data_group(store, &path),
+                    Member::Sidecars,
+                    flags,
+                ))
+                .await?;
+            }
+            for path in refs.delete_paths.into_iter().chain(refs.tx_paths) {
+                self.emit(Fact::reference(format!("f{path}"), Member::Group, flags))
+                    .await?;
+            }
+            for uuid in refs.index_uuids {
+                self.emit(Fact::reference(format!("i{uuid}"), Member::Group, flags))
+                    .await?;
+            }
+            for map in refs.frag_reuse_map_ids {
+                self.emit(Fact::reference(format!("r{map}"), Member::Group, flags))
+                    .await?;
+            }
+        }
+        let mut expired = std::mem::take(&mut payloads.expired).stream();
+        while let Some(file) = expired.try_next().await? {
+            if let Some(fact) = admission
+                .admit(&task, file.path, file.size_bytes, Source::Snapshot)
+                .await?
+            {
+                self.emit(fact).await?;
+            }
+        }
+        let (_, mut entries) = payloads.entries().await?;
+        while let Some(entry) = entries.try_next().await? {
+            self.emit(Fact::reference(
+                admission.payload_group(&task, &entry.key).await?,
+                Member::Payload(entry.key),
+                entry.flags,
+            ))
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+impl Fact {
+    fn reference(group: String, member: Member, flags: u8) -> Self {
+        Self {
+            group,
+            member,
+            flags,
+            path: String::new(),
+            size: 0,
+            modified: None,
+        }
+    }
+}
+
+fn data_group(store: &ObjectStore, path: &Path) -> String {
+    format!("d{}", store.object_key(path))
+}
+
+enum Source {
+    Listing {
+        modified: Option<DateTime<Utc>>,
+        young: bool,
+    },
+    // Inventory entries have passed the watermark check. Fast-path objects
+    // come from expired manifests. Both require an additional scope check.
+    Snapshot,
+}
+
+#[derive(Default)]
+struct Admission {
+    empty: CleanupInspection,
+    local_root: OnceCell<Option<PathBuf>>,
+    local_data: OnceCell<Option<HashSet<PathBuf>>>,
+    local_sidecars: OnceCell<HashSet<PathBuf>>,
+}
+impl Admission {
+    async fn payload_group(&self, task: &CleanupTask<'_>, key: &str) -> Result<String> {
+        let store = &task.dataset.table_state.object_store;
+        let data = task.dataset.data_dir();
+        let prefix = if is_local_scheme(store.scheme()) {
+            self.local_root
+                .get_or_try_init(|| store.canonicalize_local_path(&task.dataset.table_state.base))
+                .await?
+                .as_ref()
+                .and_then(|root| root.join("data").to_str().map(str::to_owned))
+        } else {
+            Some(store.object_key(&data).into_owned())
+        };
+        if let Some(prefix) = prefix
+            && let Some(relative) = key.strip_prefix(&prefix).and_then(|k| k.strip_prefix('/'))
+            && let Some((producer, _)) = relative.split_once('/')
+        {
+            return Ok(format!("ddata/{producer}.lance"));
+        }
+        Ok(format!("p{key}"))
+    }
+    async fn admit(
+        &self,
+        task: &CleanupTask<'_>,
+        path: Path,
+        size: u64,
+        source: Source,
+    ) -> Result<Option<Fact>> {
+        let dataset = task.dataset;
+        let store = &dataset.table_state.object_store;
+        let (modified, young, verified) = match source {
+            Source::Listing { modified, young } => (modified, young, false),
+            Source::Snapshot => {
+                if !task
+                    .in_data_scope(
+                        &path,
+                        &dataset.data_dir(),
+                        &dataset.table_state.base.clone().join("_blobs"),
+                    )
+                    .await?
+                {
+                    return Ok(None);
+                }
+                (None, false, task.fast_path)
+            }
+        };
+        // Apply authority, path-encoding and local alias checks here. References
+        // and the in-progress verdict are joined only after the shuffle.
+        let Some(listed) = task.classify_path(&path) else {
+            return Ok(None);
+        };
+        if matches!(listed.reference, FileReference::StagingManifest { .. }) && young {
+            return Ok(None);
+        }
+        let Some(file) = task
+            .cleanup_file_if_not_referenced(
+                path,
+                size,
+                false,
+                &self.empty,
+                &self.local_data,
+                &self.local_sidecars,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut member = Member::File(file.kind);
+        let group = match listed.reference {
+            FileReference::DataFile(path) => data_group(store, &path),
+            FileReference::BlobSidecar { .. } | FileReference::ManagedBlob(_) => {
+                let Some(key) = task.listed_payload_key(&file, &self.local_root).await? else {
+                    return Ok(None);
+                };
+                let group = self.payload_group(task, &key).await?;
+                member = Member::Payload(key);
+                group
+            }
+            FileReference::IndexUuid(uuid) => format!("i{uuid}"),
+            FileReference::RowMapId(map) => format!("r{map}"),
+            FileReference::DeletionFile(path) | FileReference::TransactionFile(path) => {
+                format!("f{path}")
+            }
+            _ => format!("t{}", file.path),
+        };
+        let flags = Entry::listed_flags(!verified, young);
+        Ok(Some(Fact {
+            group,
+            member,
+            flags,
+            path: file.path.to_string(),
+            size: file.size_bytes,
+            modified,
+        }))
+    }
+}

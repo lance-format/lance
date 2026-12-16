@@ -87,6 +87,7 @@ mod concurrency;
 mod deletion;
 
 mod detached;
+mod distributed;
 
 mod frag_reuse_map_gc;
 

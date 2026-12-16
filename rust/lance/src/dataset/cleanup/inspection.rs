@@ -283,9 +283,7 @@ impl<'a> CleanupTask<'a> {
         // ignore it then we might delete valid data files thinking they are not
         // referenced.
 
-        let tagged = self
-            .tags
-            .is_tagged(self.dataset.manifest.branch.as_deref(), location.version);
+        let tagged = expiry.is_tagged(location.version);
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
