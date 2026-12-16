@@ -1300,14 +1300,18 @@ class LanceDataset(pa.dataset.Dataset):
         >>> ds.get_row_addresses([0, 1, 2, 100]).to_pylist()
         [0, None, 2, None]
         """
+        dataset = self._ds
+        stable = dataset.has_stable_row_ids
         if isinstance(row_ids, pa.ChunkedArray):
             row_ids = row_ids.combine_chunks()
+            if not stable and row_ids.type == pa.uint64():
+                # Combining the chunks already copied the physical addresses.
+                return row_ids
         if isinstance(row_ids, pa.Array):
             row_ids = row_ids.cast(pa.uint64())
         else:
             row_ids = pa.array(row_ids, type=pa.uint64())
-        dataset = self._ds
-        if dataset.has_stable_row_ids:
+        if stable:
             return pa.array(dataset.row_ids_to_row_addrs(row_ids))
         # Physical IDs are addresses. Keep the result independent of the input.
         return pa.concat_arrays([row_ids])
