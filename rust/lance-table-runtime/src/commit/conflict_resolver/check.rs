@@ -443,6 +443,8 @@ impl<'a> TransactionRebase<'a> {
                             "result": format!("{intersects:?}"),
                             "self_fill": crate::commit::conflict_log::bloom_fill(self_keys),
                             "other_fill": crate::commit::conflict_log::bloom_fill(other_keys),
+                            "self_exact_keys": crate::commit::conflict_log::exact_keys(self_keys),
+                            "other_exact_keys": crate::commit::conflict_log::exact_keys(other_keys),
                         }));
                         let Ok((has_intersection, _maybe_false_positive)) = intersects else {
                             // Bloom filter configs don't match - treat as conflict
