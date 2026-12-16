@@ -10,15 +10,16 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{Schema as ArrowSchema, SchemaRef};
+use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::DFSchema;
-use datafusion::functions_aggregate;
+use datafusion::functions_aggregate::{self, average::Avg, count::Count};
 use datafusion::logical_expr::{Expr, col, lit};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
-use datafusion_expr::ExprSchemable;
 use datafusion_expr::execution_props::ExecutionProps;
+use datafusion_expr::expr::AggregateFunction;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::{AggregateUDF, ExprSchemable};
 use datafusion_physical_expr::aggregate::{AggregateFunctionExpr, LoweredAggregateBuilder};
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::FutureExt;
@@ -46,14 +47,15 @@ impl AggregateExpr {
     /// Create a new builder for aggregate expressions.
     ///
     /// # Example
-    /// ```ignore
+    /// ```
+    /// # use lance::dataset::scanner::AggregateExpr;
     /// let agg = AggregateExpr::builder()
     ///     .group_by("category")
     ///     .count_star().alias("total_count")
+    ///     .count_distinct("customer").alias("customers")
     ///     .sum("amount").alias("total_amount")
     ///     .avg("price")
     ///     .build();
-    /// scanner.aggregate(agg);
     /// ```
     pub fn builder() -> AggregateExprBuilder<false> {
         AggregateExprBuilder::new()
@@ -229,6 +231,52 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
             aggregates: self.aggregates,
         }
     }
+
+    /// Count distinct non-null values per group. See [`AggregateExpr::builder`].
+    pub fn count_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
+        self.distinct(functions_aggregate::count::count_udaf(), column)
+    }
+
+    /// Sum each distinct non-null value once per group.
+    pub fn sum_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
+        self.distinct(functions_aggregate::sum::sum_udaf(), column)
+    }
+
+    /// Average the distinct non-null values per group. As in a single scan,
+    /// integer inputs are converted to `Float64` before deduplication.
+    pub fn avg_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
+        self.distinct(functions_aggregate::average::avg_udaf(), column)
+    }
+
+    /// Add `MIN(DISTINCT column)`. Duplicates do not affect the minimum.
+    pub fn min_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
+        self.distinct(functions_aggregate::min_max::min_udaf(), column)
+    }
+
+    /// Add `MAX(DISTINCT column)`. Duplicates do not affect the maximum.
+    pub fn max_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
+        self.distinct(functions_aggregate::min_max::max_udaf(), column)
+    }
+
+    fn distinct(
+        mut self,
+        function: Arc<AggregateUDF>,
+        column: impl Into<String>,
+    ) -> AggregateExprBuilder<true> {
+        self.aggregates
+            .push(Expr::AggregateFunction(AggregateFunction::new_udf(
+                function,
+                vec![col(column.into())],
+                true,
+                None,
+                vec![],
+                None,
+            )));
+        AggregateExprBuilder {
+            group_by: self.group_by,
+            aggregates: self.aggregates,
+        }
+    }
 }
 
 impl AggregateExprBuilder<true> {
@@ -248,6 +296,19 @@ impl AggregateExprBuilder<true> {
             group_by: self.group_by,
             aggregates: self.aggregates,
         }
+    }
+}
+
+// COUNT(DISTINCT) collects each group's bytes in a single Arrow array. The
+// union can exceed the 32-bit offset limit even when every split fits.
+fn wide_count_type(input: &DataType) -> Option<DataType> {
+    match input {
+        DataType::Utf8 => Some(DataType::LargeUtf8),
+        DataType::Binary => Some(DataType::LargeBinary),
+        DataType::Dictionary(keys, values) => {
+            wide_count_type(values).map(|wide| DataType::Dictionary(keys.clone(), Box::new(wide)))
+        }
+        _ => None,
     }
 }
 
@@ -352,6 +413,22 @@ impl Scanner {
 
         // Note: order_by is already embedded in the AggregateFunctionExpr for ordered aggregates
         let lowered = builder.build()?;
+        // Grouped aggregation downcasts its filter directly to a BooleanArray.
+        if let Some(filter) = &lowered.filter {
+            let ty = filter.data_type(input_schema)?;
+            if ty != DataType::Boolean {
+                return Err(Error::invalid_input(format!(
+                    "aggregate {expr} requires a Boolean FILTER, got {ty}"
+                )));
+            }
+        }
+        // A valid return type does not guarantee a DISTINCT accumulator (e.g.
+        // AVG over durations). Reject unsupported states even for a pruned scan.
+        if mode == AggregateMode::Partial && lowered.aggregate.is_distinct() {
+            lowered.aggregate.create_accumulator().map_err(|err| {
+                Error::not_supported(format!("cannot split aggregate {expr}: {err}"))
+            })?;
+        }
         Ok((lowered.aggregate, lowered.filter))
     }
 
@@ -369,7 +446,6 @@ impl Scanner {
         mode: AggregateMode,
     ) -> Result<Expr> {
         use datafusion::logical_expr::Expr;
-        use datafusion::logical_expr::expr::AggregateFunction;
         use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 
         match expr {
@@ -378,6 +454,11 @@ impl Scanner {
                 let args = &agg_func.params.args;
 
                 if args.is_empty() {
+                    if agg_func.params.distinct {
+                        return Err(Error::invalid_input(format!(
+                            "DISTINCT aggregate {expr} requires an argument"
+                        )));
+                    }
                     return Ok(expr.clone());
                 }
 
@@ -402,7 +483,7 @@ impl Scanner {
                             err.into()
                         }
                     })?;
-                let coerced_args: Vec<Expr> = args
+                let mut coerced_args: Vec<Expr> = args
                     .iter()
                     .zip(coerced_fields.iter())
                     .map(|(arg, target_field)| {
@@ -417,15 +498,37 @@ impl Scanner {
                     .collect::<std::result::Result<_, _>>()?;
 
                 let mut function = func.clone();
-                if !agg_func.params.distinct
-                    && agg_func.params.order_by.is_empty()
+                if agg_func.params.order_by.is_empty()
                     && let [input] = coerced_fields.as_slice()
                 {
+                    let ty = input.data_type();
+                    // DataFusion 55 computes a decimal average by dividing by
+                    // 10^scale. A negative scale makes that divisor zero.
+                    if func.inner().is::<Avg>()
+                        && matches!(
+                            ty,
+                            DataType::Decimal32(_, ..0)
+                                | DataType::Decimal64(_, ..0)
+                                | DataType::Decimal128(_, ..0)
+                                | DataType::Decimal256(_, ..0)
+                        )
+                    {
+                        return Err(Error::not_supported(format!(
+                            "cannot compute {expr} over {ty} with a negative scale"
+                        )));
+                    }
+                    if mode == AggregateMode::Partial
+                        && agg_func.params.distinct
+                        && func.inner().is::<Count>()
+                        && let Some(wide) = wide_count_type(ty)
+                    {
+                        coerced_args[0] = coerced_args[0].clone().cast_to(&wide, schema)?;
+                    }
                     let grouped = self
                         .aggregate
                         .as_ref()
                         .is_some_and(|agg| !agg.group_by.is_empty());
-                    accumulators::specialize(&mut function, input.data_type(), grouped);
+                    accumulators::specialize(&mut function, ty, grouped, agg_func.params.distinct);
                 }
                 Ok(Expr::AggregateFunction(AggregateFunction::new_udf(
                     function,

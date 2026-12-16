@@ -96,9 +96,14 @@ impl AggregateSplitPlan {
 
 impl Scanner {
     /// Plan a distributed [`Self::aggregate`] using the caps and pruning of
-    /// [`Self::plan_splits`]. Supports non-distinct COUNT, SUM, MIN, MAX and AVG
-    /// with optional grouping. Ordered aggregates are unsupported. Floating-point
-    /// sums and means can round differently when their inputs are partitioned.
+    /// [`Self::plan_splits`]. Supports COUNT, SUM, MIN, MAX and AVG with optional
+    /// grouping and single-argument `DISTINCT`. Ordered aggregates are unsupported.
+    /// Floating-point sums and means can round differently across splits.
+    ///
+    /// Exact `DISTINCT` counts, sums and means exchange sets of values per group
+    /// and measure. Split caps do not bound state size or merge memory. Values
+    /// are deduplicated after type coercion, as in a single scan. In particular,
+    /// `AVG` converts integers to `Float64` first.
     ///
     /// Give each worker the same dataset snapshot, scan options and aggregate.
     /// Send its [`Self::execute_aggregate_split`] batches to [`AggregateSplitPlan::merge`].
@@ -111,7 +116,8 @@ impl Scanner {
     /// # async fn example(dataset: &Dataset) -> Result<()> {
     /// let mut scan = dataset.scan();
     /// scan.filter("price > 0")?.aggregate(
-    ///     AggregateExpr::builder().group_by("category").sum("price").avg("price").build()
+    ///     AggregateExpr::builder().group_by("category")
+    ///         .sum("price").avg("price").count_distinct("customer").build()
     /// )?;
     /// let plan = scan.plan_aggregate_splits(&SplitOptions::default()).await?;
     /// let partials = stream::iter(plan.splits().to_vec())
@@ -194,8 +200,7 @@ impl Scanner {
             // A user-defined function can share a built-in's name without sharing
             // its merge semantics.
             let implementation = function.func.inner();
-            if function.params.distinct
-                || !function.params.order_by.is_empty()
+            if !function.params.order_by.is_empty()
                 || !(implementation.is::<Count>()
                     || implementation.is::<Sum>()
                     || implementation.is::<Min>()
@@ -203,8 +208,19 @@ impl Scanner {
                     || implementation.is::<Avg>())
             {
                 return Err(Error::not_supported(format!(
-                    "cannot split aggregate {expr}: expected non-distinct COUNT, SUM, MIN, MAX or AVG without ORDER BY"
+                    "cannot split aggregate {expr}: expected COUNT, SUM, MIN, MAX or AVG without ORDER BY"
                 )));
+            }
+            let arity = function.params.args.len();
+            if function.params.distinct && arity > 1 {
+                let message = format!(
+                    "cannot split aggregate {expr}: DISTINCT requires one argument, got {arity}"
+                );
+                return Err(if implementation.is::<Count>() {
+                    Error::not_supported(message)
+                } else {
+                    Error::invalid_input(message)
+                });
             }
         }
         Ok(aggregate)
