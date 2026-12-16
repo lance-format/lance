@@ -446,6 +446,7 @@ async fn abandoned_target_cleanup_includes_failed_writes_and_preserves_other_tar
                     name: Some("output".to_string()),
                     path: format!("{}/output", dir.path_str()),
                     is_dataset_root: false,
+                    remove_when_unreferenced: false,
                 }]
             }),
             ..Default::default()
@@ -608,6 +609,7 @@ async fn restores_target_and_completed_parts_from_checkpoint(
                         name: Some("output".to_string()),
                         path: format!("{}/output", dir.path_str()),
                         is_dataset_root: false,
+                        remove_when_unreferenced: false,
                     }]
                 }),
                 ..Default::default()
@@ -797,6 +799,7 @@ async fn complete_logical_blob_schema_and_external_range_survive_assembly() {
                 name: Some("external".to_string()),
                 path: external_base_uri,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         }),
@@ -1077,6 +1080,7 @@ async fn completed_blob_uploads_round_trip_through_nested_columns(
                     name: Some("output".into()),
                     path: format!("{}/output", directory.path_str()),
                     is_dataset_root: false,
+                    remove_when_unreferenced: false,
                 }]
             }),
             ..Default::default()

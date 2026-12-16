@@ -228,7 +228,13 @@ impl<'a> CleanupTask<'a> {
         };
         let coverage = Coverage::new(details.as_ref(), &indices);
         let mut dirs = coverage.current_dir.iter().cloned().collect::<Vec<_>>();
-        for dir in self.registered_mem_wal_dirs() {
+        // A retired directory whose bases were all removed from the current
+        // manifest is still named by the versions that referenced them.
+        for dir in self
+            .registered_mem_wal_dirs()
+            .into_iter()
+            .chain(inspection.mem_wal_dir_names.iter().cloned())
+        {
             if !dirs.iter().any(|known| known.eq_ignore_ascii_case(&dir)) {
                 dirs.push(dir);
             }
@@ -276,35 +282,41 @@ impl<'a> CleanupTask<'a> {
 
     /// Retired MemWAL directories that a registered MemWAL base still names.
     fn registered_mem_wal_dirs(&self) -> Vec<String> {
-        let registry = self.dataset.session.store_registry();
-        let store = &self.dataset.table_state.object_store;
         self.dataset
             .manifest
             .base_paths
             .values()
-            .filter(|base| is_mem_wal_base(base))
-            .filter(|base| {
-                let Ok(url) = uri_to_url(&base.path) else {
-                    return false;
-                };
-                if is_local_scheme(store.scheme()) {
-                    return is_local_scheme(url.scheme());
-                }
-                let params = self.dataset.store_params_for_base(Some(*base));
-                registry
-                    .calculate_object_store_prefix(&base.path, params.storage_options())
-                    .is_ok_and(|prefix| prefix == store.store_prefix)
-            })
-            .filter_map(|base| {
-                match classify_mem_wal_base(registry.clone(), &self.dataset.table_state.base, base)
-                {
-                    MemWalBase::Dir(relative) => {
-                        relative.parts().next().map(|dir| dir.as_ref().to_string())
-                    }
-                    _ => None,
-                }
-            })
+            .filter_map(|base| self.mem_wal_dir_of(base))
             .collect()
+    }
+
+    /// The MemWAL directory under this table's root, in this table's store,
+    /// that `base` names. A base of another table, such as a shallow clone's
+    /// source, names none, so cleanup never lists or deletes its files.
+    pub(super) fn mem_wal_dir_of(&self, base: &BasePath) -> Option<String> {
+        if !is_mem_wal_base(base) {
+            return None;
+        }
+        let registry = self.dataset.session.store_registry();
+        let store = &self.dataset.table_state.object_store;
+        let url = uri_to_url(&base.path).ok()?;
+        let same_store = if is_local_scheme(store.scheme()) {
+            is_local_scheme(url.scheme())
+        } else {
+            let params = self.dataset.store_params_for_base(Some(base));
+            registry
+                .calculate_object_store_prefix(&base.path, params.storage_options())
+                .is_ok_and(|prefix| prefix == store.store_prefix)
+        };
+        if !same_store {
+            return None;
+        }
+        match classify_mem_wal_base(registry, &self.dataset.table_state.base, base) {
+            MemWalBase::Dir(relative) => {
+                relative.parts().next().map(|dir| dir.as_ref().to_string())
+            }
+            _ => None,
+        }
     }
 
     /// Whether `dir` is a physical child of the table root, so a local alias

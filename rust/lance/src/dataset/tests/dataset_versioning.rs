@@ -1006,6 +1006,106 @@ async fn test_restore_preserves_row_id_high_water_mark() {
     );
 }
 
+/// A restore to before a base was removed must keep the removed base's id
+/// reserved: retained versions still map it to the removed location.
+#[tokio::test]
+async fn test_restore_keeps_removed_base_ids_reserved() {
+    let test_uri = TempStrDir::default();
+    let uri = test_uri.as_str().to_string();
+    let batch = u32_batch(0..10);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &uri,
+        None,
+    )
+    .await
+    .unwrap();
+    // Append rows through a base flagged like an adopted MemWAL generation's.
+    let adopt = |dataset: Dataset, name: &'static str, values: std::ops::Range<u32>| {
+        let uri = uri.clone();
+        async move {
+            let dataset = Arc::new(dataset)
+                .add_bases(
+                    vec![
+                        lance_table::format::BasePath::new(
+                            0,
+                            format!("{uri}/{name}/data"),
+                            Some(name.to_string()),
+                            false,
+                        )
+                        .removed_when_unreferenced(),
+                    ],
+                    None,
+                )
+                .await
+                .unwrap();
+            let id = dataset
+                .manifest
+                .base_paths
+                .values()
+                .find(|base| base.name.as_deref() == Some(name))
+                .unwrap()
+                .id;
+            let batch = u32_batch(values);
+            let dataset = Dataset::write(
+                RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                &uri,
+                Some(WriteParams {
+                    mode: WriteMode::Append,
+                    target_bases: Some(vec![id]),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            (dataset, id)
+        }
+    };
+    let (adopted, first) = adopt(dataset.clone(), "first", 10..20).await;
+    let restore_point = adopted.manifest.version;
+    let (adopted, second) = adopt(adopted, "second", 20..30).await;
+    assert!(second > first);
+
+    // Deleting the second base's rows drops its last reference.
+    dataset = adopted;
+    dataset.delete("i >= 20").await.unwrap();
+    assert!(!dataset.manifest.base_paths.contains_key(&second));
+    assert_eq!(dataset.manifest.max_allocated_base_id, Some(second));
+
+    let mut restored = dataset.checkout_version(restore_point).await.unwrap();
+    restored.restore().await.unwrap();
+    assert!(restored.manifest.base_paths.contains_key(&first));
+    assert_eq!(restored.manifest.max_allocated_base_id, Some(second));
+    assert_ne!(
+        restored.manifest.writer_feature_flags
+            & lance_table::feature_flags::FLAG_NON_REUSABLE_BASE_IDS,
+        0
+    );
+    assert_eq!(restored.count_rows(None).await.unwrap(), 20);
+
+    // Smallest-free and highest-bound-plus-one would both hand out `second`.
+    let registered = Arc::new(restored)
+        .add_bases(
+            vec![lance_table::format::BasePath::new(
+                0,
+                format!("{uri}/third/data"),
+                Some("third".to_string()),
+                false,
+            )],
+            None,
+        )
+        .await
+        .unwrap();
+    let third = registered
+        .manifest
+        .base_paths
+        .values()
+        .find(|base| base.name.as_deref() == Some("third"))
+        .unwrap()
+        .id;
+    assert!(third > second, "{third} reuses an id at or below {second}");
+}
+
 #[derive(Debug, Clone, Copy)]
 enum CopyKind {
     ShallowClone,

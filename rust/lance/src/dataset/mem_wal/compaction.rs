@@ -25,6 +25,10 @@
 //! Index segments the SSTables carry are adopted afterwards, best effort,
 //! when they are compatible with the base index, as one merged segment per
 //! index and pass; every other index catches up through `optimize_indices`.
+//!
+//! Each generation's base is flagged `remove_when_unreferenced`: the commit
+//! that drops its last reference removes it, whether that is a later pass
+//! superseding the generation's rows, `compact_files`, or a delete.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -126,6 +130,9 @@ pub struct CompactByReferenceStats {
     /// SSTable index segments adopted into base indexes. The segments a pass
     /// adopts for one index are merged, so each index gains one segment.
     pub adopted_index_segments: usize,
+    /// Base paths of earlier adopted generations removed by the pass's commit,
+    /// because its deletions dropped their last reference.
+    pub removed_bases: usize,
     /// Commit attempts, counting the one that succeeded.
     pub attempts: u32,
 }
@@ -343,6 +350,15 @@ impl CompactSsTablesByReference {
                 .await;
             match committed {
                 Ok(committed) => {
+                    let removed_bases = dataset
+                        .manifest()
+                        .base_paths
+                        .values()
+                        .filter(|base| {
+                            base.remove_when_unreferenced
+                                && !committed.manifest().base_paths.contains_key(&base.id)
+                        })
+                        .count();
                     let mut stats = CompactByReferenceStats {
                         version: committed.manifest().version,
                         index_version: None,
@@ -352,6 +368,7 @@ impl CompactSsTablesByReference {
                         deleted_base_rows: replaced.len(),
                         deleted_sstable_rows: loaded.iter().map(|s| s.hidden.len()).sum(),
                         adopted_index_segments: 0,
+                        removed_bases,
                         attempts,
                     };
                     info!(
@@ -463,7 +480,13 @@ impl CompactSsTablesByReference {
             let mut missing = Vec::new();
             for (name, path) in wanted.iter().flatten() {
                 if find_base(dataset, name, path)?.is_none() {
-                    missing.push(BasePath::new(0, path.clone(), Some(name.clone()), false));
+                    // Removed by the commit that drops its last reference,
+                    // once a later pass, rewrite or delete supersedes the
+                    // generation's rows.
+                    missing.push(
+                        BasePath::new(0, path.clone(), Some(name.clone()), false)
+                            .removed_when_unreferenced(),
+                    );
                 }
             }
             Ok(missing)
@@ -917,6 +940,10 @@ async fn adopt_index_segments(
                     (from, to)
                 })
                 .collect();
+            // Written under the base table's own `_indices/` with no base_id,
+            // like the segment merged from these below, so no index segment
+            // ever references a generation's base: its data file is the base's
+            // only reference.
             let uuid = Uuid::new_v4();
             let store = LanceIndexStore::from_dataset_for_new(&dataset, &uuid)?;
             let created = index

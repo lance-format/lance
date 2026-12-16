@@ -1525,6 +1525,7 @@ async fn test_append_routes_files_to_a_committed_base() {
                 name: Some("registered".to_string()),
                 is_dataset_root: true,
                 path: registered_uri.clone(),
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         })

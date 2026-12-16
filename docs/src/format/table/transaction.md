@@ -634,6 +634,10 @@ An UpdateBases operation only modifies the base paths. As a result, it only conf
 UpdateBases operations and even then only conflicts if the two operations have base paths with the
 same id, name, or path.
 
+A new base with id 0 takes the smallest unused id, or, once `max_allocated_base_id` is set, the
+next id above it (see [Base Removal and ID Allocation](layout.md#base-removal-and-id-allocation)).
+Removing a base is not an operation: any commit that drops a flagged base's last reference removes it.
+
 ## Action-Based Transactions (Transaction V2)
 
 !!! note "Readers before v14.0.0 fail on a `CompositeOperation`"

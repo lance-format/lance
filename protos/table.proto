@@ -198,6 +198,11 @@ message Manifest {
    *   A writer must preserve the word on every segment it carries forward, and
    *   must leave alone every segment whose declared flags it does not
    *   recognize.
+   * * 1 << 26: the manifest also sets max_allocated_base_id. A writer must
+   *   assign new base IDs above that value, advance it in the same commit, and
+   *   remove a base flagged remove_when_unreferenced in the commit that drops
+   *   its last reference. The field and flag must either both be set or both
+   *   be absent.
    */
   uint64 writer_feature_flags = 10;
 
@@ -335,6 +340,19 @@ message Manifest {
    */
   uint32 max_clustering_id = 26;
 
+  /* The non-reusable base-ID allocator high-water mark.
+   *
+   * Absent until a commit first removes a base path; base IDs are then
+   * allocated as the smallest ID no base path uses. Once set, it is at least
+   * every base ID this lineage has bound, writers assign new IDs above it and
+   * advance it in the same commit, and it never decreases, including on
+   * restore. A removed base's ID is never bound to another location.
+   *
+   * This field and FLAG_NON_REUSABLE_BASE_IDS in writer_feature_flags must either
+   * both be set or both be absent. A mismatch is invalid.
+   */
+  optional uint32 max_allocated_base_id = 27;
+
 } // Manifest
 
 // external dataset base path
@@ -351,6 +369,16 @@ message BasePath {
   bool is_dataset_root = 3;
   // Note: This absolute path will be directly used by Path:parse(),
   string path = 4;
+  /* Whether the base is removed once nothing references it.
+   *
+   * When true, the commit whose manifest no longer references the base
+   * through any data file, deletion file, or index segment, while the
+   * manifest it was built on did, removes the base from base_paths. A base
+   * that has never been referenced is kept. Set only on the bases that
+   * compaction by reference registers for adopted MemWAL generations.
+   * When false, the base stays registered whether or not it is referenced.
+   */
+  bool remove_when_unreferenced = 5;
 }
 
 /* Auxiliary Data attached to a version.

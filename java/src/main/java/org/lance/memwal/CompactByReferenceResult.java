@@ -26,6 +26,7 @@ public class CompactByReferenceResult {
   private final long deletedBaseRows;
   private final long deletedSstableRows;
   private final long adoptedIndexSegments;
+  private final long removedBases;
   private final int attempts;
 
   public CompactByReferenceResult(
@@ -38,6 +39,7 @@ public class CompactByReferenceResult {
       long deletedBaseRows,
       long deletedSstableRows,
       long adoptedIndexSegments,
+      long removedBases,
       int attempts) {
     this.committed = committed;
     this.version = version;
@@ -48,6 +50,7 @@ public class CompactByReferenceResult {
     this.deletedBaseRows = deletedBaseRows;
     this.deletedSstableRows = deletedSstableRows;
     this.adoptedIndexSegments = adoptedIndexSegments;
+    this.removedBases = removedBases;
     this.attempts = attempts;
   }
 
@@ -102,6 +105,14 @@ public class CompactByReferenceResult {
     return adoptedIndexSegments;
   }
 
+  /**
+   * Base paths of earlier adopted generations that the pass's commit removed because it dropped
+   * their last reference.
+   */
+  public long removedBases() {
+    return removedBases;
+  }
+
   /** Commit attempts, counting the one that succeeded. */
   public int attempts() {
     return attempts;
@@ -119,6 +130,7 @@ public class CompactByReferenceResult {
         .add("deletedBaseRows", deletedBaseRows)
         .add("deletedSstableRows", deletedSstableRows)
         .add("adoptedIndexSegments", adoptedIndexSegments)
+        .add("removedBases", removedBases)
         .add("attempts", attempts)
         .toString();
   }

@@ -8,7 +8,7 @@ use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::mem_wal::compaction::mem_wal_base_name;
 use lance_index::optimize::OptimizeOptions;
 use lance_table::system_index::mem_wal::{
-    CompactedSsTable, MemWalIndexDetails, new_mem_wal_index_meta,
+    CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, new_mem_wal_index_meta,
 };
 
 const SIDECAR: &str = "10000000000000000000000000000000.blob";
@@ -99,20 +99,29 @@ async fn adopt_generation(
     generation: u64,
     rows: std::ops::Range<i32>,
 ) -> (Dataset, Generation) {
+    adopt_generation_with(fixture, dataset, shard, generation, rows, false).await
+}
+
+/// [`adopt_generation`], with the base flagged `remove_when_unreferenced` as
+/// compaction by reference registers it when `removable`.
+async fn adopt_generation_with(
+    fixture: &MockDatasetFixture,
+    dataset: Dataset,
+    shard: Uuid,
+    generation: u64,
+    rows: std::ops::Range<i32>,
+    removable: bool,
+) -> (Dataset, Generation) {
     let folder = format!("a1b2c3d4_gen_{generation}");
     let name = mem_wal_base_name("", &shard, &folder);
-    let dataset = Arc::new(dataset)
-        .add_bases(
-            vec![BasePath::new(
-                0,
-                format!("{}/_mem_wal/{shard}/{folder}/data", fixture.dataset_path),
-                Some(name.clone()),
-                false,
-            )],
-            None,
-        )
-        .await
-        .unwrap();
+    let mut base = BasePath::new(
+        0,
+        format!("{}/_mem_wal/{shard}/{folder}/data", fixture.dataset_path),
+        Some(name.clone()),
+        false,
+    );
+    base.remove_when_unreferenced = removable;
+    let dataset = Arc::new(dataset).add_bases(vec![base], None).await.unwrap();
     let base_id = dataset
         .manifest
         .base_paths
@@ -333,4 +342,108 @@ async fn explain_reports_mem_wal_generation_data() {
     assert!(candidates.contains(&generation.data_file.to_string()));
     assert!(candidates.contains(&generation.sidecar.to_string()));
     assert!(exists(&fixture, &generation.data_file).await);
+}
+
+#[tokio::test]
+async fn cleanup_collects_a_retired_directory_whose_bases_were_removed() {
+    MockClock::set_system_time(Duration::ZERO);
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let dataset = table_with_mem_wal(&fixture).await;
+    let shard = Uuid::new_v4();
+    let (dataset, generation) =
+        adopt_generation_with(&fixture, dataset, shard, 1, 100..110, true).await;
+    compact(dataset, shard, 1).await;
+
+    // The delete drops the generation's fragment, and with it the base.
+    fixture.delete_data("id >= 100").await.unwrap();
+    let dataset = fixture.open().await.unwrap();
+    assert!(dataset.manifest.base_paths.is_empty());
+    // Without a MemWAL, the directory is retired, and only versions that
+    // expire now still name it.
+    let mem_wal = dataset
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .find(|index| index.name == MEM_WAL_INDEX_NAME)
+        .unwrap()
+        .clone();
+    commit(
+        *dataset,
+        Operation::CreateIndex {
+            new_indices: vec![],
+            removed_indices: vec![mem_wal],
+        },
+    )
+    .await;
+
+    MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+    clean(&fixture).await;
+    assert!(!exists(&fixture, &generation.data_file).await);
+    assert!(!exists(&fixture, &generation.sidecar).await);
+    for path in &generation.mem_wal_owned {
+        assert!(exists(&fixture, path).await, "{path} must stay");
+    }
+    assert_eq!(fixture.count_rows().await.unwrap(), 10);
+}
+
+#[tokio::test]
+async fn cleanup_of_a_shallow_clone_keeps_the_source_generation_data() {
+    MockClock::set_system_time(Duration::ZERO);
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    let dataset = table_with_mem_wal(&fixture).await;
+    let shard = Uuid::new_v4();
+    let (dataset, generation) =
+        adopt_generation_with(&fixture, dataset, shard, 1, 100..110, true).await;
+    let mut source = compact(dataset, shard, 1).await;
+
+    let clone_uri = format!("{}/clone", fixture.tmpdir.as_str());
+    let version = source.manifest.version;
+    let mut clone = source
+        .shallow_clone(&clone_uri, version, Some(fixture.os_params()))
+        .await
+        .unwrap();
+    assert!(
+        clone
+            .manifest
+            .base_paths
+            .values()
+            .any(|base| base.remove_when_unreferenced)
+    );
+    // Rewriting the clone's fragments into its own root drops its references
+    // to the generation, which removes the base from the clone only.
+    compact_files(&mut clone, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert!(
+        !clone
+            .manifest
+            .base_paths
+            .values()
+            .any(|base| base.remove_when_unreferenced)
+    );
+
+    MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
+    cleanup_old_versions(
+        &clone,
+        CleanupPolicyBuilder::default()
+            .before_timestamp(utc_now())
+            .delete_unverified(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    assert!(exists(&fixture, &generation.data_file).await);
+    assert!(exists(&fixture, &generation.sidecar).await);
+    let source = fixture.open().await.unwrap();
+    assert!(
+        source
+            .manifest
+            .base_paths
+            .values()
+            .any(|base| base.remove_when_unreferenced)
+    );
+    assert_eq!(fixture.count_rows().await.unwrap(), 20);
+    assert_eq!(clone.count_rows(None).await.unwrap(), 20);
 }

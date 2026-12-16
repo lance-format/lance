@@ -720,6 +720,7 @@ async fn test_add_bases_non_conflicting() {
                 path: "s3://bucket1/path1".to_string(),
                 name: Some("base1".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -732,6 +733,7 @@ async fn test_add_bases_non_conflicting() {
                 path: "s3://bucket2/path2".to_string(),
                 name: Some("base2".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -801,6 +803,7 @@ fn tombstone_txn(fragment: u64, field: i32) -> Transaction {
             path: "s3://bucket/base".to_string(),
             name: Some("base".to_string()),
             is_dataset_root: false,
+            remove_when_unreferenced: false,
         }],
     },
     false
@@ -1207,6 +1210,7 @@ async fn test_add_bases_name_conflict() {
                 path: "s3://bucket1/path1".to_string(),
                 name: Some("duplicate_name".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1219,6 +1223,7 @@ async fn test_add_bases_name_conflict() {
                 path: "s3://bucket2/path2".to_string(),
                 name: Some("duplicate_name".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1248,6 +1253,7 @@ async fn test_add_bases_path_conflict() {
                 path: "s3://bucket/duplicate_path".to_string(),
                 name: Some("base1".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1260,6 +1266,7 @@ async fn test_add_bases_path_conflict() {
                 path: "s3://bucket/duplicate_path".to_string(),
                 name: Some("base2".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1289,6 +1296,7 @@ async fn test_add_bases_id_conflict() {
                 path: "s3://bucket1/path1".to_string(),
                 name: Some("base1".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1301,6 +1309,7 @@ async fn test_add_bases_id_conflict() {
                 path: "s3://bucket2/path2".to_string(),
                 name: Some("base2".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1329,6 +1338,7 @@ async fn test_add_bases_no_conflict_with_data_operations() {
                 path: "s3://bucket/path".to_string(),
                 name: Some("base1".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1382,12 +1392,14 @@ async fn test_add_bases_multiple_bases() {
                     path: "s3://bucket1/path1".to_string(),
                     name: Some("base1".to_string()),
                     is_dataset_root: false,
+                    remove_when_unreferenced: false,
                 },
                 lance_table::format::BasePath {
                     id: 2,
                     path: "s3://bucket2/path2".to_string(),
                     name: Some("base2".to_string()),
                     is_dataset_root: false,
+                    remove_when_unreferenced: false,
                 },
             ],
         },
@@ -1402,6 +1414,7 @@ async fn test_add_bases_multiple_bases() {
                 path: "s3://bucket1/path1".to_string(), // Same path as txn1's first base
                 name: Some("base3".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1431,6 +1444,7 @@ async fn test_add_bases_with_none_name() {
                 path: "s3://bucket1/path1".to_string(),
                 name: None,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1443,6 +1457,7 @@ async fn test_add_bases_with_none_name() {
                 path: "s3://bucket2/path2".to_string(),
                 name: None,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1467,6 +1482,7 @@ async fn test_add_bases_with_zero_id() {
                 path: "s3://bucket1/path1".to_string(),
                 name: Some("base1".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );
@@ -1479,6 +1495,7 @@ async fn test_add_bases_with_zero_id() {
                 path: "s3://bucket2/path2".to_string(),
                 name: Some("base2".to_string()),
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }],
         },
     );

@@ -82,6 +82,11 @@ pub struct Manifest {
     /// `None` means the dataset still uses the legacy live-reference allocator.
     pub max_allocated_field_id: Option<i32>,
 
+    /// The highest base ID this lineage has bound, set by the first removal of
+    /// a base path. `None` means no base was ever removed, so the smallest free
+    /// ID is still safe to allocate.
+    pub max_allocated_base_id: Option<u32>,
+
     /// The path to the transaction file, relative to the root of the dataset
     pub transaction_file: Option<String>,
 
@@ -233,6 +238,7 @@ impl Manifest {
             writer_feature_flags: 0, // These will be set on commit
             max_fragment_id: None,
             max_allocated_field_id: None,
+            max_allocated_base_id: None,
             transaction_file: None,
             transaction_section: None,
             fragment_offsets,
@@ -268,6 +274,7 @@ impl Manifest {
             writer_feature_flags: previous.writer_feature_flags & STICKY_WRITER_FLAGS,
             max_fragment_id: previous.max_fragment_id,
             max_allocated_field_id: previous.max_allocated_field_id,
+            max_allocated_base_id: previous.max_allocated_base_id,
             transaction_file: None,
             transaction_section: None,
             fragment_offsets,
@@ -345,6 +352,9 @@ impl Manifest {
                 & (COVERING_FLAGS | STICKY_WRITER_FLAGS | FLAG_STABLE_ROW_IDS),
             max_fragment_id: self.max_fragment_id,
             max_allocated_field_id: self.max_allocated_field_id,
+            // The clone's own root base is bound above the source's mark, so
+            // the mark covers it too.
+            max_allocated_base_id: self.max_allocated_base_id.map(|mark| mark.max(ref_base_id)),
             transaction_file: Some(transaction_file),
             transaction_section: None,
             fragment_offsets: self.fragment_offsets.clone(),
@@ -787,6 +797,9 @@ pub struct BasePath {
     pub is_dataset_root: bool,
     /// The full URI string (e.g., "s3://bucket/path")
     pub path: String,
+    /// Removed from `base_paths` by the commit that drops its last reference.
+    /// Set only on the bases compaction by reference registers.
+    pub remove_when_unreferenced: bool,
 }
 
 impl BasePath {
@@ -809,6 +822,23 @@ impl BasePath {
         Ok(candidate)
     }
 
+    /// Choose the ID for a new base: above `max_allocated_base_id` once it is
+    /// set, so a removed base's ID is never bound again, and otherwise the
+    /// smallest free ID, as [`Self::unused_id`].
+    pub fn next_id(
+        max_allocated_base_id: Option<u32>,
+        bases: impl IntoIterator<Item = u32>,
+    ) -> Result<u32> {
+        let Some(mark) = max_allocated_base_id else {
+            return Self::unused_id(bases);
+        };
+        bases
+            .into_iter()
+            .fold(mark, u32::max)
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid_input("All u32 base IDs have been allocated"))
+    }
+
     /// Create a new BasePath
     ///
     /// # Arguments
@@ -823,7 +853,14 @@ impl BasePath {
             name,
             is_dataset_root,
             path,
+            remove_when_unreferenced: false,
         }
+    }
+
+    /// Mark this base to be removed once nothing references it.
+    pub fn removed_when_unreferenced(mut self) -> Self {
+        self.remove_when_unreferenced = true;
+        self
     }
 
     /// Extract the object store path from this BasePath's URI.
@@ -838,7 +875,7 @@ impl DeepSizeOf for BasePath {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         self.name.deep_size_of_children(context)
             + self.path.deep_size_of_children(context) * 2
-            + size_of::<bool>()
+            + size_of::<bool>() * 2
     }
 }
 
@@ -1306,7 +1343,10 @@ impl ProtoStruct for Manifest {
 
 impl From<pb::BasePath> for BasePath {
     fn from(p: pb::BasePath) -> Self {
-        Self::new(p.id, p.path, p.name, p.is_dataset_root)
+        Self {
+            remove_when_unreferenced: p.remove_when_unreferenced,
+            ..Self::new(p.id, p.path, p.name, p.is_dataset_root)
+        }
     }
 }
 
@@ -1317,6 +1357,7 @@ impl From<BasePath> for pb::BasePath {
             name: p.name,
             is_dataset_root: p.is_dataset_root,
             path: p.path,
+            remove_when_unreferenced: p.remove_when_unreferenced,
         }
     }
 }
@@ -1396,6 +1437,7 @@ impl TryFrom<pb::Manifest> for Manifest {
             writer_feature_flags: p.writer_feature_flags,
             max_fragment_id: p.max_fragment_id,
             max_allocated_field_id: p.max_allocated_field_id,
+            max_allocated_base_id: p.max_allocated_base_id,
             fragments,
             transaction_file: if p.transaction_file.is_empty() {
                 None
@@ -1482,6 +1524,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
         writer_feature_flags: m.writer_feature_flags,
         max_fragment_id: m.max_fragment_id,
         max_allocated_field_id: m.max_allocated_field_id,
+        max_allocated_base_id: m.max_allocated_base_id,
         transaction_file: m.transaction_file.clone().unwrap_or_default(),
         next_row_id: m.next_row_id,
         data_format: Some(pb::manifest::DataStorageFormat {
@@ -1501,6 +1544,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
                 name: base_path.name.clone(),
                 is_dataset_root: base_path.is_dataset_root,
                 path: base_path.path.clone(),
+                remove_when_unreferenced: base_path.remove_when_unreferenced,
             })
             .collect(),
         transaction_section: m.transaction_section.map(|i| i as u64),

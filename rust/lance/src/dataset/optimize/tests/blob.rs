@@ -169,6 +169,7 @@ async fn test_compact_blob_v2_preserves_external_references() {
                 name: Some("external".to_string()),
                 path: base_uri,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         }),
@@ -545,6 +546,7 @@ async fn test_compact_blob_v2_external_and_data_blob_mixed() {
                 name: Some("external".to_string()),
                 path: base_uri,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         }),
@@ -698,6 +700,7 @@ async fn test_compact_blob_v2_external_and_null_mixed() {
                 name: Some("external".to_string()),
                 path: base_uri,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         }),
@@ -785,6 +788,7 @@ async fn test_compact_blob_v2_all_null_and_all_external_fragments() {
                 name: Some("external".to_string()),
                 path: base_uri,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         }),

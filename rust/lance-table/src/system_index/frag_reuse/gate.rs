@@ -594,6 +594,7 @@ mod tests {
                     name: None,
                     is_dataset_root: false,
                     path: "memory://base".into(),
+                    remove_when_unreferenced: false,
                 }],
             },
             "composite" => Operation::CompositeOperation(

@@ -296,9 +296,13 @@ Before adopting an SSTable, the table registers a base path for its `data/` dire
 - `name` is `__mem_wal_{dir_id}/{shard_id}/{random8}_gen_{i}`, or `__mem_wal/{shard_id}/{random8}_gen_{i}` for the legacy `_mem_wal/` directory.
 - `path` is `{table_path}/_{dir_id}_mem_wal/{shard_id}/{random8}_gen_{i}/data`.
 - `is_dataset_root` is false.
+- `remove_when_unreferenced` is true.
 
 A data file path names a single object in its base's data directory, so each adopted generation has its own base, and `base_paths` gains one entry per adopted generation.
 Its binding never changes while any version references it.
+The commit that drops the base's last reference removes it from `base_paths` (see [Base Removal and ID Allocation](layout.md#base-removal-and-id-allocation)).
+That can be a later compaction whose keys supersede every live row of the adopted fragment, a rewrite such as compaction of small fragments, or a delete.
+The adopted data file is the base's only reference: the deletion file lives under the base table's `_deletions/`, and adopted index segments are written under the base table's `_indices/` with no `base_id`.
 
 Each adopted SSTable becomes one new base fragment:
 
@@ -322,7 +326,8 @@ The adopted files stay in the storage location of the MemWAL directory.
 For example, when MemWAL files live in a single-zone storage class, the adopted base data stays there until a separate step moves it.
 
 Index segments inside an adopted SSTable may be added to the base index of the same name when they have the same index type, details, and version.
-Their row addresses are rewritten from fragment 0 of the SSTable to the adopted fragment.
+Their row addresses are rewritten from fragment 0 of the SSTable to the adopted fragment, and the rewritten segment is written under the base table's `_indices/` with no `base_id`.
+The segments one compaction adopts for an index may be merged into a single segment, written the same way.
 SSTable vector segments hold a one-partition IVF model rather than the base index's centroids, so vector indexes catch up through the base table's index maintenance instead.
 
 ## Shard Manifest
@@ -583,6 +588,7 @@ When SSTables may be compacted by reference, the garbage collector of SSTables m
 Compaction by reference may have made those files base-table files.
 Once the generation is covered by `compacted_sstables` and by `index_catchup` for every index, base-table cleanup owns the subtree.
 It deletes the data file and its sidecars when no retained base-table version references them.
+This holds after the generation's base has been removed from the current manifest: cleanup still finds the generation through the retained or expiring versions that registered its base.
 The rest of the generation directory stays with the SSTable garbage collector.
 
 !!! warning

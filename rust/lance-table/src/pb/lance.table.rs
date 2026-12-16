@@ -933,6 +933,11 @@ pub struct Manifest {
     ///    A writer must preserve the word on every segment it carries forward, and
     ///    must leave alone every segment whose declared flags it does not
     ///    recognize.
+    /// * 1 << 26: the manifest also sets max_allocated_base_id. A writer must
+    ///    assign new base IDs above that value, advance it in the same commit, and
+    ///    remove a base flagged remove_when_unreferenced in the commit that drops
+    ///    its last reference. The field and flag must either both be set or both
+    ///    be absent.
     #[prost(uint64, tag = "10")]
     pub writer_feature_flags: u64,
     /// Highest fragment id ever allocated or reserved in this lineage.
@@ -1039,6 +1044,18 @@ pub struct Manifest {
     /// FLAG_NON_REUSABLE_FIELD_IDS, even after all definitions have been removed.
     #[prost(uint32, tag = "26")]
     pub max_clustering_id: u32,
+    /// The non-reusable base-ID allocator high-water mark.
+    ///
+    /// Absent until a commit first removes a base path; base IDs are then
+    /// allocated as the smallest ID no base path uses. Once set, it is at least
+    /// every base ID this lineage has bound, writers assign new IDs above it and
+    /// advance it in the same commit, and it never decreases, including on
+    /// restore. A removed base's ID is never bound to another location.
+    ///
+    /// This field and FLAG_NON_REUSABLE_BASE_IDS in writer_feature_flags must either
+    /// both be set or both be absent. A mismatch is invalid.
+    #[prost(uint32, optional, tag = "27")]
+    pub max_allocated_base_id: ::core::option::Option<u32>,
 }
 /// Nested message and enum types in `Manifest`.
 pub mod manifest {
@@ -1147,6 +1164,16 @@ pub struct BasePath {
     /// Note: This absolute path will be directly used by Path:parse(),
     #[prost(string, tag = "4")]
     pub path: ::prost::alloc::string::String,
+    /// Whether the base is removed once nothing references it.
+    ///
+    /// When true, the commit whose manifest no longer references the base
+    /// through any data file, deletion file, or index segment, while the
+    /// manifest it was built on did, removes the base from base_paths. A base
+    /// that has never been referenced is kept. Set only on the bases that
+    /// compaction by reference registers for adopted MemWAL generations.
+    /// When false, the base stays registered whether or not it is referenced.
+    #[prost(bool, tag = "5")]
+    pub remove_when_unreferenced: bool,
 }
 impl ::prost::Name for BasePath {
     const NAME: &'static str = "BasePath";

@@ -4692,6 +4692,7 @@ impl Dataset {
                 dict.set_item("deleted_base_rows", stats.deleted_base_rows)?;
                 dict.set_item("deleted_sstable_rows", stats.deleted_sstable_rows)?;
                 dict.set_item("adopted_index_segments", stats.adopted_index_segments)?;
+                dict.set_item("removed_bases", stats.removed_bases)?;
                 dict.set_item("attempts", stats.attempts)?;
             }
             CompactByReferenceOutcome::Skipped {

@@ -6645,8 +6645,10 @@ class LanceDataset(pa.dataset.Dataset):
             separate commit that adopted SSTable index segments, or ``None``),
             ``compacted_generation``,
             ``adopted_fragments``, ``adopted_rows``, ``deleted_base_rows``,
-            ``deleted_sstable_rows``, ``adopted_index_segments``, and
-            ``attempts``.
+            ``deleted_sstable_rows``, ``adopted_index_segments``,
+            ``removed_bases`` (base paths of earlier adopted generations the
+            pass's commit removed because it dropped their last reference),
+            and ``attempts``.
 
         Raises
         ------

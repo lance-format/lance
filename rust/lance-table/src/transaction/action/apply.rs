@@ -167,8 +167,16 @@ impl ReadMarks {
     }
 }
 
+/// The highest base ID bound so far: a removed base's ID stays covered by
+/// `max_allocated_base_id`, so it is never minted again.
 fn max_base_id(manifest: &Manifest) -> u32 {
-    manifest.base_paths.keys().max().copied().unwrap_or(0)
+    manifest
+        .base_paths
+        .keys()
+        .copied()
+        .chain(manifest.max_allocated_base_id)
+        .max()
+        .unwrap_or(0)
 }
 
 fn reject_unsupported_build_config(

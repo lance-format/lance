@@ -12,10 +12,10 @@
 
 use crate::feature_flags::{
     AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
-    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_FIELD_IDS,
-    FLAG_STABLE_ROW_IDS, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
-    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_minor_versions,
-    apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
+    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_BASE_IDS,
+    FLAG_NON_REUSABLE_FIELD_IDS, FLAG_STABLE_ROW_IDS, INDEX_MINOR_VERSIONS_KEY,
+    ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags,
+    apply_index_minor_versions, apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
     apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
     enable_managed_blobs_for_new_table, ensure_can_read_manifest, ensure_can_write_manifest,
     inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
@@ -370,6 +370,23 @@ impl Transaction {
             manifest.max_allocated_field_id =
                 Some(restored_max_field_id.max(current_manifest.max_field_id()));
             manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+        }
+        if current_manifest.max_allocated_base_id.is_some() {
+            // Base IDs freed after the target version stay reserved: a restore
+            // to before a removal must not lower the mark, or an ID could be
+            // bound again while retained versions still map it elsewhere.
+            // Before the first removal no ID was ever freed, so the target's
+            // bases cannot collide with anything allocated since.
+            manifest.max_allocated_base_id = [
+                manifest.max_allocated_base_id,
+                current_manifest.max_allocated_base_id,
+                manifest.base_paths.keys().copied().max(),
+                current_manifest.base_paths.keys().copied().max(),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            manifest.writer_feature_flags |= FLAG_NON_REUSABLE_BASE_IDS;
         }
         // Row ids are a high-water mark like fragment ids: rewinding hands old ids to new rows.
         manifest.next_row_id = manifest.next_row_id.max(current_manifest.next_row_id);
@@ -898,6 +915,51 @@ impl Transaction {
     /// The inner `Err` is an [`ApplyError`] from applying a
     /// [`Operation::CompositeOperation`]; any other failure is the outer `Err`.
     pub fn build_manifest_prepared_or_apply_error(
+        &self,
+        current_manifest: Option<&Manifest>,
+        prepared: PreparedIndices,
+        transaction_file_path: &str,
+        config: &ManifestBuildConfig,
+        read_version_state: Option<ReadVersionState<'_>>,
+    ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
+        // Base removal compares against the list the commit was built on.
+        let current_indices = current_manifest
+            .filter(|manifest| {
+                manifest.max_allocated_base_id.is_some()
+                    || manifest
+                        .base_paths
+                        .values()
+                        .any(|base| base.remove_when_unreferenced)
+            })
+            .map(|_| prepared.original().to_vec());
+        let built = self.build_manifest_prepared_unfinished(
+            current_manifest,
+            prepared,
+            transaction_file_path,
+            config,
+            read_version_state,
+        )?;
+        let (Some(current), Some(current_indices)) = (current_manifest, current_indices) else {
+            return Ok(built);
+        };
+        let (mut manifest, indices) = match built {
+            Ok(built) => built,
+            Err(error) => return Ok(Err(error)),
+        };
+        // Restore installs an older manifest through its own path and keeps
+        // that snapshot's bases.
+        if !matches!(self.operation, Operation::Restore { .. }) {
+            super::base_removal::finish_base_paths(
+                current,
+                &current_indices,
+                &mut manifest,
+                &indices,
+            )?;
+        }
+        Ok(Ok((manifest, indices)))
+    }
+
+    fn build_manifest_prepared_unfinished(
         &self,
         current_manifest: Option<&Manifest>,
         prepared: PreparedIndices,
@@ -2176,7 +2238,8 @@ impl Transaction {
                 // Assign a new ID if not already assigned
                 let mut base_to_add = new_base.clone();
                 if base_to_add.id == 0 {
-                    base_to_add.id = crate::format::BasePath::unused_id(
+                    base_to_add.id = crate::format::BasePath::next_id(
+                        manifest.max_allocated_base_id,
                         manifest
                             .base_paths
                             .keys()

@@ -419,6 +419,9 @@ impl<'a> CleanupTask<'a> {
         // file as verified.
         inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
         inspection.skip_mem_wal_gc |= base_data.skip_mem_wal_gc;
+        inspection
+            .mem_wal_dir_names
+            .extend(std::mem::take(&mut base_data.mem_wal_dir_names));
         inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
         let referenced_files = if in_working_set {
             &mut inspection.referenced_files

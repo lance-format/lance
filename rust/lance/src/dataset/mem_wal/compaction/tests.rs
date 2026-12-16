@@ -17,6 +17,7 @@ use uuid::Uuid;
 use super::*;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::mem_wal::util::sstable_uri;
+use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::{NewColumnTransform, WriteParams};
 use crate::index::DatasetIndexExt;
 
@@ -523,4 +524,123 @@ async fn test_table_without_primary_key_adopts_every_row() {
     assert_eq!(stats.deleted_base_rows, 0);
     let base = Dataset::open(&base_uri).await.unwrap();
     assert_eq!(base.count_rows(None).await.unwrap(), 2);
+}
+
+/// The id of the base registered for generation `sstable`, if it is still
+/// registered.
+fn generation_base(fixture: &Fixture, base: &Dataset, sstable: &SsTable) -> Option<u32> {
+    let name = mem_wal_base_name(&fixture.dir_id, &fixture.shard_id, &sstable.path);
+    base.manifest()
+        .base_paths
+        .values()
+        .find(|base| base.name.as_deref() == Some(name.as_str()))
+        .map(|base| base.id)
+}
+
+#[tokio::test]
+async fn test_superseding_a_generation_removes_its_base() {
+    let fixture = Fixture::new(&[1]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["name"],
+        IndexType::BTree,
+        Some("name_idx".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let gen1 = fixture
+        .sstable(1, &[(2, Some("gen1_2")), (3, Some("gen1_3"))])
+        .await;
+    Dataset::open(&sstable_uri(
+        &fixture.base_uri,
+        &fixture.dir_id,
+        &fixture.shard_id,
+        &gen1.path,
+    ))
+    .await
+    .unwrap()
+    .create_index(
+        &["name"],
+        IndexType::BTree,
+        Some("name_idx".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) =
+        fixture.compact(vec![gen1.clone()]).await.unwrap()
+    else {
+        panic!("expected a commit");
+    };
+    assert_eq!(stats.adopted_index_segments, 1);
+    let base = fixture.base().await;
+    let gen1_base = generation_base(&fixture, &base, &gen1).unwrap();
+    assert!(base.manifest().base_paths[&gen1_base].remove_when_unreferenced);
+    // Adopted and merged segments live under the table's own `_indices/`, so
+    // the data file is the generation base's only reference.
+    for segment in base.load_indices_by_name("name_idx").await.unwrap() {
+        assert_eq!(segment.base_id, None);
+    }
+    let adopted_version = base.manifest().version;
+
+    // Generation 2 replaces key 2 and deletes key 3, superseding every row
+    // generation 1 contributed, so its fragment and base go.
+    let gen2 = fixture.sstable(2, &[(2, Some("gen2_2")), (3, None)]).await;
+    let CompactByReferenceOutcome::Committed(stats) =
+        fixture.compact(vec![gen2.clone()]).await.unwrap()
+    else {
+        panic!("expected a commit");
+    };
+    assert_eq!(stats.removed_bases, 1);
+    let base = fixture.base().await;
+    assert_eq!(generation_base(&fixture, &base, &gen1), None);
+    let gen2_base = generation_base(&fixture, &base, &gen2).unwrap();
+    assert!(base.manifest().max_allocated_base_id >= Some(gen2_base));
+    assert_ne!(
+        base.manifest().writer_feature_flags
+            & lance_table::feature_flags::FLAG_NON_REUSABLE_BASE_IDS,
+        0
+    );
+    assert_eq!(fixture.rows().await, named(&[(1, "base_1"), (2, "gen2_2")]));
+
+    // The version that adopted generation 1 still reads it through its own base.
+    let old = base.checkout_version(adopted_version).await.unwrap();
+    assert_eq!(old.count_rows(None).await.unwrap(), 3);
+
+    // A later generation never takes the removed generation's id.
+    let gen3 = fixture.sstable(3, &[(4, Some("gen3_4"))]).await;
+    fixture.compact(vec![gen3.clone()]).await.unwrap();
+    let base = fixture.base().await;
+    let gen3_base = generation_base(&fixture, &base, &gen3).unwrap();
+    assert!(gen3_base > gen1_base.max(gen2_base), "{gen3_base}");
+}
+
+#[tokio::test]
+async fn test_rewriting_adopted_fragments_removes_their_bases() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
+    fixture.compact(vec![gen1.clone()]).await.unwrap();
+    let gen2 = fixture.sstable(2, &[(3, Some("gen2_3"))]).await;
+    fixture.compact(vec![gen2.clone()]).await.unwrap();
+    let mut base = (*fixture.base().await).clone();
+    assert_eq!(base.manifest().base_paths.len(), 2);
+    let adopted_version = base.manifest().version;
+
+    let metrics = compact_files(&mut base, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(metrics.fragments_removed, 3);
+    assert!(base.manifest().base_paths.is_empty());
+    assert!(base.manifest().max_allocated_base_id.is_some());
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "base_1"), (2, "gen1_2"), (3, "gen2_3")])
+    );
+    // Earlier versions keep their bases and read the adopted files.
+    let old = base.checkout_version(adopted_version).await.unwrap();
+    assert_eq!(old.count_rows(None).await.unwrap(), 3);
+    assert!(generation_base(&fixture, &old, &gen1).is_some());
 }

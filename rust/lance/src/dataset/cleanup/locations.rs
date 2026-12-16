@@ -211,6 +211,9 @@ impl<'a> CleanupTask<'a> {
             match classify_mem_wal_base(registry.clone(), &self.dataset.table_state.base, base) {
                 MemWalBase::Dir(dir) => {
                     references.mem_wal_dirs.insert(id, dir);
+                    references
+                        .mem_wal_dir_names
+                        .extend(self.mem_wal_dir_of(base));
                 }
                 MemWalBase::Unresolved => references.skip_mem_wal_gc |= retained,
                 MemWalBase::Unrelated => {}

@@ -118,6 +118,8 @@ struct BaseDataReferences {
     skip_local_data_gc: bool,
     /// MemWAL generation data directories, relative to the table root, by base ID.
     mem_wal_dirs: HashMap<u32, Path>,
+    /// MemWAL directories under the table root that this manifest's bases name.
+    mem_wal_dir_names: HashSet<String>,
     /// A retained MemWAL base could not be mapped under the table root.
     skip_mem_wal_gc: bool,
 }
@@ -451,6 +453,9 @@ struct CleanupInspection {
     /// A retained MemWAL base could not be mapped under the table root, so
     /// files under MemWAL directories cannot be proven unreferenced.
     skip_mem_wal_gc: bool,
+    /// MemWAL directories under the table root named by a base of any
+    /// inspected manifest, including bases the current manifest removed.
+    mem_wal_dir_names: HashSet<String>,
     /// Retained files in external local directories may be symlink aliases.
     local_external_data: HashMap<(String, u32), LocalExternalData>,
     /// Track tagged old versions in case we want to raise a `CleanupError`.
