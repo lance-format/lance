@@ -9,6 +9,26 @@ use lance_table::transaction::action::{Footprint, Verdict, Window};
 
 impl<'a> TransactionRebase<'a> {
     pub fn check_txn(&mut self, other_transaction: &Transaction, other_version: u64) -> Result<()> {
+        let result = self.check_txn_inner(other_transaction, other_version);
+        if let Err(error) = &result {
+            crate::commit::conflict_log::record(serde_json::json!({
+                "event": "conflict",
+                "self_op": self.transaction.operation.to_string(),
+                "self_read_version": self.transaction.read_version,
+                "other_op": other_transaction.operation.to_string(),
+                "other_version": other_version,
+                "other_read_version": other_transaction.read_version,
+                "error": error.to_string(),
+            }));
+        }
+        result
+    }
+
+    fn check_txn_inner(
+        &mut self,
+        other_transaction: &Transaction,
+        other_version: u64,
+    ) -> Result<()> {
         // Either order: the claim was checked without the write's data.
         let ours = &self.transaction.operation;
         let theirs = &other_transaction.operation;
@@ -416,9 +436,15 @@ impl<'a> TransactionRebase<'a> {
                         // Check for intersection. If the bloom filter configs don't match
                         // (e.g., different number_of_items or probability), intersects() returns
                         // an error and we treat it as a conflict to be safe.
-                        let Ok((has_intersection, _maybe_false_positive)) =
-                            self_keys.intersects(other_keys)
-                        else {
+                        let intersects = self_keys.intersects(other_keys);
+                        crate::commit::conflict_log::record(serde_json::json!({
+                            "event": "inserted_rows_filter",
+                            "other_version": other_version,
+                            "result": format!("{intersects:?}"),
+                            "self_fill": crate::commit::conflict_log::bloom_fill(self_keys),
+                            "other_fill": crate::commit::conflict_log::bloom_fill(other_keys),
+                        }));
+                        let Ok((has_intersection, _maybe_false_positive)) = intersects else {
                             // Bloom filter configs don't match - treat as conflict
                             return Err(
                                 self.retryable_conflict_err(other_transaction, other_version)
