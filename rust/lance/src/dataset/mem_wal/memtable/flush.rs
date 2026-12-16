@@ -28,7 +28,7 @@ use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::io::deletion::write_deletion_file;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
@@ -41,7 +41,9 @@ use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
 use crate::dataset::mem_wal::scanner::exec::{compute_pk_hash, validate_pk_types};
-use crate::dataset::mem_wal::util::{derived_store_params, generate_random_hash, sstable_path};
+use crate::dataset::mem_wal::util::{
+    derived_store_params, generate_random_hash, shard_base_path, sstable_path,
+};
 use crate::dataset::write::InsertBuilder;
 use crate::index::CreateIndexBuilder;
 use crate::index::memory_progress::observing_progress;
@@ -98,6 +100,9 @@ pub struct MemTableFlusher {
     /// Session for those opens, sharing the base's store registry. `None` opens
     /// with a fresh session.
     session: Option<Arc<Session>>,
+    /// The store generations are written through, held so the session's
+    /// registry, which keeps stores only weakly, reuses it across flushes.
+    generation_store: Arc<OnceCell<Arc<ObjectStore>>>,
 }
 
 /// What a flushed generation holds, for the manifest entry recording it.
@@ -212,7 +217,41 @@ impl MemTableFlusher {
             warmer: None,
             store_params: None,
             session: None,
+            generation_store: Arc::default(),
         }
+    }
+
+    /// Resolve and hold the store generations are written through.
+    ///
+    /// Without a held reference every flush builds a new client and fetches
+    /// credentials again. The first call also makes one request, so the
+    /// credentials and a connection are ready before the first flush needs
+    /// them. A no-op without a session, whose writes use a fresh registry.
+    pub(crate) async fn warm_generation_store(&self) -> Result<()> {
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        self.generation_store
+            .get_or_try_init(|| async {
+                let shard_path = shard_base_path(&self.base_path, &self.dir_id, &self.shard_id);
+                let params = self
+                    .store_params
+                    .as_ref()
+                    .map(derived_store_params)
+                    .unwrap_or_default();
+                let (store, path) = ObjectStore::from_uri_and_params(
+                    session.store_registry(),
+                    &self.path_to_uri(&shard_path),
+                    &params,
+                )
+                .await?;
+                if let Err(error) = store.exists(&path).await {
+                    debug!("warming the MemWAL generation store failed: {error}");
+                }
+                Ok::<_, Error>(store)
+            })
+            .await?;
+        Ok(())
     }
 
     /// Attach the warmer fired pre-commit for each new generation.
@@ -695,6 +734,7 @@ impl MemTableFlusher {
             session: self.session.clone(),
             ..Default::default()
         };
+        self.warm_generation_store().await?;
         // The batches carry the base table's field ids and the new table keeps
         // them, however large: reads and the merge into base find columns by id.
         let mut builder = InsertBuilder::new(uri)

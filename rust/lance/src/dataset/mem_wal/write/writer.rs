@@ -1431,6 +1431,12 @@ impl ShardWriter {
             .with_storage_context(config.store_params.clone(), config.session.clone())
             .with_base_dataset(base_dataset),
         );
+        let warming = flusher.clone();
+        tokio::spawn(async move {
+            if let Err(error) = warming.warm_generation_store().await {
+                debug!("could not warm the MemWAL generation store: {error}");
+            }
+        });
 
         // Replay any WAL entries written after the last successfully-flushed
         // SSTable, flushing frozen memtables to Lance SSTables as the batch
