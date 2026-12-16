@@ -323,7 +323,7 @@ impl BatchKeys {
     fn filter(&self, pk_ids: &[i32]) -> KeyExistenceFilter {
         KeyExistenceFilter {
             field_ids: pk_ids.to_vec(),
-            filter: FilterType::ExactSet(self.hashes.clone()),
+            filter: FilterType::Xxh64Set(self.hashes.clone()),
         }
     }
 }
@@ -1581,7 +1581,7 @@ fn insert_key_hash(
     let key = extract_key_value_from_batch(batch, row, key_names).ok_or_else(|| {
         Error::invalid_input("a primary key of the batch is null or of an unsupported type")
     })?;
-    hashes.insert(key.hash_value());
+    hashes.insert(key.xxh64());
     Ok(())
 }
 

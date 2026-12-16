@@ -812,7 +812,7 @@ async fn test_distributed_plan_tasks_and_commit() {
     else {
         panic!("expected an update with a key filter");
     };
-    assert!(matches!(&filter.filter, FilterType::ExactSet(hashes) if hashes.len() == 3));
+    assert!(matches!(&filter.filter, FilterType::Xxh64Set(hashes) if hashes.len() == 3));
 }
 
 fn plan_for(
