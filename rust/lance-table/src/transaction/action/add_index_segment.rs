@@ -612,6 +612,9 @@ mod tests {
     use super::*;
     use crate::feature_flags::FLAG_OBJECT_METADATA;
     use crate::format::{BasePath, ClusteringDefinition, DataFile};
+    use crate::transaction::action::test_support::frag_reuse::{
+        btree_details, history, recorded, table, vector_details,
+    };
     use crate::transaction::action::test_support::{
         added_field, apply_with_indices, backed_manifest,
     };
@@ -1656,5 +1659,69 @@ mod tests {
         )
         .unwrap();
         assert!(indices.is_empty(), "{indices:?}");
+    }
+
+    /// The tagged history translates row addresses, so on a table with stable
+    /// row ids a segment storing stable row ids cannot join it.
+    #[rstest]
+    #[case::without_details(None, 1, false)]
+    #[case::legacy_vector(vector_details(), 3, false)]
+    #[case::legacy_btree(btree_details(), 0, false)]
+    #[case::btree(btree_details(), 1, true)]
+    fn test_a_segment_beside_a_tagged_history_must_store_row_addresses(
+        #[case] index_details: Option<Arc<prost_types::Any>>,
+        #[case] index_version: i32,
+        #[case] is_allowed: bool,
+    ) {
+        let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            index_details,
+            index_version,
+            ..segment("idx", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+        let uuid = action.parts().uuid;
+
+        let result = apply_with_indices(
+            &table(3, true),
+            vec![Action::AddIndexSegment(action)],
+            vec![history(1, Vec::new(), vec![recorded(&[7], &[8])])],
+        );
+
+        if is_allowed {
+            result.unwrap();
+            return;
+        }
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("stores stable row ids"), "{message}");
+        assert!(message.contains("'idx'"), "{message}");
+        assert!(message.contains(&uuid.to_string()), "{message}");
+    }
+
+    /// Only a tagged history on a table with stable row ids refuses a segment
+    /// of stable row ids: a legacy history is not bound by the rule, and
+    /// without stable row ids a row id is a row address.
+    #[rstest]
+    #[case::no_history(true, None)]
+    #[case::legacy_history(true, Some(history(0, Vec::new(), Vec::new())))]
+    #[case::row_addresses(false, Some(history(1, Vec::new(), vec![recorded(&[7], &[8])])))]
+    fn test_a_row_id_segment_is_admitted_without_a_tagged_history_on_stable_row_ids(
+        #[case] stable_row_ids: bool,
+        #[case] history: Option<IndexMetadata>,
+    ) {
+        let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            index_details: vector_details(),
+            index_version: 3,
+            ..segment("idx", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+
+        apply_with_indices(
+            &table(3, stable_row_ids),
+            vec![Action::AddIndexSegment(action)],
+            history.into_iter().collect(),
+        )
+        .unwrap();
     }
 }
