@@ -101,7 +101,7 @@ fn list_incompatible(incompatible: &[(&IndexMetadata, String)]) -> String {
         .join("; ")
 }
 
-/// The publication check, composed as the commit index hook runs it.
+/// The publication check as `publish_manifest` composes it: table shape, then user indices.
 #[cfg(test)]
 fn validate_frag_reuse_with_stable_row_ids(
     manifest: &Manifest,
@@ -131,7 +131,7 @@ pub fn validate_stable_row_id_user_indices(
     )))
 }
 
-/// The recording check, composed as compaction planning runs it.
+/// The recording check as compaction planning composes it: table format, then indices.
 #[cfg(test)]
 fn ensure_frag_reuse_recording_allowed(
     manifest: &Manifest,
