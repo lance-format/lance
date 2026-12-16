@@ -728,9 +728,7 @@ Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
 counts files needed by the group keys, aggregate inputs and filters.
 The other restrictions on scan splits still apply. Aggregates with
 `DISTINCT` or `ORDER BY` are unsupported. Floating-point sums and means
-can round differently across splits. Grouped floating-point extrema use
-Arrow's total order, including NaNs, infinities and signed zeros.
-Duration averages retain the input unit and truncate toward zero.
+can round differently across splits.
 
 Each worker opens the same dataset version and configures the same
 scanner. It sends every batch from `execute_aggregate_split` to the
@@ -772,6 +770,22 @@ on all processes because the intermediate Arrow schema is internal.
 If pruning leaves no splits, merge an empty stream. A global `COUNT`
 returns zero, other global aggregates return NULL, and a grouped query
 returns no rows.
+
+### Aggregate results across languages
+
+Single-stage scans in Python, Java and Rust share the following rules
+with distributed scans in Rust. Existing queries and result schemas are
+unchanged. When upgrading, check expected results for two cases where
+the aggregate uses neither `DISTINCT` nor `ORDER BY`.
+
+- Grouped floating-point `MIN` and `MAX` use Arrow's total order for NaNs,
+  infinities and signed zeros. For example, `MIN` over a group of positive
+  infinities now returns positive infinity. Earlier versions could return
+  the largest finite value.
+- With or without `GROUP BY`, `AVG` of durations now uses a 128-bit sum.
+  Averaging two copies of the largest signed 64-bit duration returns that
+  same duration without overflowing. The result keeps the input unit and
+  truncates fractional units toward zero.
 
 ### Count matches while reading a page in Rust
 
