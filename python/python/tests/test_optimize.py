@@ -1208,7 +1208,11 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
         dataset.create_index("vector", "IVF_PQ", name="legacy_idx", **legacy_ivf_pq)
     # IVF_FLAT and BTree store row addresses, which the history translates.
     query = vectors[2_500]
-    nearest = dataset.to_table(nearest={"column": "vector", "q": query, "k": 5})
+    # Compaction left no fragment the index was built on, so only an index
+    # that applies the history can find the row without a flat fallback.
+    nearest = dataset.to_table(
+        nearest={"column": "vector", "q": query, "k": 5}, fast_search=True
+    )
     assert nearest["i"].to_pylist()[0] == 2_500
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()
