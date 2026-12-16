@@ -179,6 +179,7 @@ const MAINTENANCE_STAGES: &[(&str, &str, usize, usize)] = &[
     ("mem_wal_flush", "write_fragments", 8, 7),
     ("mem_wal_flush", "build_indices", 2, 2),
     ("mem_wal_flush", "finalize", 7, 7),
+    ("mem_wal_flush", "wait_predecessor", 7, 7),
     ("mem_wal_flush", "warm", 2, 1),
     ("mem_wal_flush", "commit", 7, 7),
 ];
