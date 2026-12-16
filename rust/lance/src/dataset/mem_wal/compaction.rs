@@ -25,8 +25,9 @@
 //! ```
 //!
 //! A backlog is compacted in bounded batches, one commit each: a batch takes
-//! the oldest generations while their keys stay within
-//! [`CompactSsTablesByReference::max_batch_keys`] and
+//! the oldest generations, at most
+//! [`CompactSsTablesByReference::max_batch_sstables`], while their keys stay
+//! within [`CompactSsTablesByReference::max_batch_keys`] and
 //! [`CompactSsTablesByReference::max_batch_key_bytes`], so the batch's key set
 //! always fits one worker's memory as the broadcast side of the join.
 //!
@@ -155,8 +156,9 @@ pub struct CompactByReferenceStats {
     /// SSTable index segments adopted into base indexes. The segments a pass
     /// adopts for one index are merged, so each index gains one segment.
     pub adopted_index_segments: usize,
-    /// Base paths of earlier adopted generations removed by the pass's commit,
-    /// because its deletions dropped their last reference.
+    /// Base paths removed by the pass's commit: those of earlier adopted
+    /// generations whose last reference its deletions dropped, and those an
+    /// abandoned plan registered for generations now compacted.
     pub removed_bases: usize,
     /// Commit attempts, counting the one that succeeded.
     pub attempts: u32,
@@ -188,7 +190,11 @@ pub struct CompactByReferenceTimings {
 pub enum CompactByReferenceOutcome {
     /// The pass committed.
     Committed(CompactByReferenceStats),
-    /// Another compactor already compacted every requested generation.
+    /// Another compactor already compacted the generations. From
+    /// [`CompactSsTablesByReference::execute`] and
+    /// [`CompactSsTablesByReference::plan`]: every requested generation. From
+    /// [`commit_compaction_by_reference`]: the plan's batch, so plan again
+    /// while [`ByReferenceCompactionPlan::remaining_sstables`] is nonzero.
     Skipped {
         /// The shard's compaction watermark at the version that was read.
         compacted_generation: u64,
@@ -635,29 +641,37 @@ impl CompactSsTablesByReference {
     /// Compact the oldest batch of the requested SSTables, running its join
     /// tasks in this process.
     pub async fn execute(self) -> Result<CompactByReferenceOutcome> {
-        let (plan, keys) = match self.plan_batch(true).await? {
-            Planned::Plan(plan, keys) => (*plan, keys),
-            Planned::Skipped(compacted_generation) => {
-                return Ok(CompactByReferenceOutcome::Skipped {
-                    compacted_generation,
-                });
+        loop {
+            let (plan, keys) = match self.plan_batch(true).await? {
+                Planned::Plan(plan, keys) => (*plan, keys),
+                Planned::Skipped(compacted_generation) => {
+                    return Ok(CompactByReferenceOutcome::Skipped {
+                        compacted_generation,
+                    });
+                }
+            };
+            let remaining_sstables = plan.remaining_sstables;
+            let step = Instant::now();
+            let results = match &keys {
+                Some(keys) if !plan.tasks.is_empty() => {
+                    let dataset = Arc::new(self.dataset.checkout_version(plan.read_version).await?);
+                    join_in_process(
+                        dataset,
+                        plan.tasks.clone(),
+                        keys.clone(),
+                        self.split_concurrency,
+                    )
+                    .await?
+                }
+                _ => Vec::new(),
+            };
+            match commit_plan(self.dataset.clone(), plan, results, keys, elapsed_ms(step)).await? {
+                // Another compactor covered this batch first; the next batch
+                // is still pending.
+                CompactByReferenceOutcome::Skipped { .. } if remaining_sstables > 0 => continue,
+                outcome => return Ok(outcome),
             }
-        };
-        let step = Instant::now();
-        let results = match &keys {
-            Some(keys) if !plan.tasks.is_empty() => {
-                let dataset = Arc::new(self.dataset.checkout_version(plan.read_version).await?);
-                join_in_process(
-                    dataset,
-                    plan.tasks.clone(),
-                    keys.clone(),
-                    self.split_concurrency,
-                )
-                .await?
-            }
-            _ => Vec::new(),
-        };
-        commit_plan(self.dataset, plan, results, keys, elapsed_ms(step)).await
+        }
     }
 
     /// Compact every requested SSTable, one batch and one commit at a time.
@@ -695,8 +709,18 @@ impl CompactSsTablesByReference {
         })
     }
 
+    /// Plan the oldest uncompacted batch, planning again whenever another
+    /// compactor covers part of the batch while its bases are registered.
     async fn plan_batch(&self, keep_keys: bool) -> Result<Planned> {
         let started = Instant::now();
+        loop {
+            if let Some(planned) = self.plan_batch_once(keep_keys, started).await? {
+                return Ok(planned);
+            }
+        }
+    }
+
+    async fn plan_batch_once(&self, keep_keys: bool, started: Instant) -> Result<Option<Planned>> {
         let mut dataset = (*self.dataset).clone();
         dataset.checkout_latest().await?;
 
@@ -713,7 +737,7 @@ impl CompactSsTablesByReference {
         sstables.dedup_by_key(|sstable| sstable.generation);
         sstables.retain(|sstable| watermark.is_none_or(|w| sstable.generation > w));
         if sstables.is_empty() {
-            return Ok(Planned::Skipped(watermark.unwrap_or(0)));
+            return Ok(Some(Planned::Skipped(watermark.unwrap_or(0))));
         }
         check_consecutive(&sstables, watermark)?;
 
@@ -726,7 +750,6 @@ impl CompactSsTablesByReference {
         let mut timings = CompactByReferenceTimings::default();
         let (loaded, keys) = self.choose_batch(&dataset, &sstables, &pk_ids).await?;
         let remaining_sstables = sstables.len() - loaded.len();
-        let last = loaded.last().map(|s| s.sstable.generation).unwrap_or(0);
         timings.read_keys_ms = elapsed_ms(started);
 
         // After every SSTable is known to be adoptable, so a pass that falls
@@ -745,10 +768,9 @@ impl CompactSsTablesByReference {
                 // Bases registered for generations another compactor has
                 // just covered are removed again by the same commit.
                 dataset.checkout_latest().await?;
-                let watermark =
-                    compacted_generation(&self.details(&dataset).await?, &self.shard_id);
-                if watermark.is_some_and(|w| w >= last) {
-                    return Ok(Planned::Skipped(watermark.unwrap_or(0)));
+                let moved = compacted_generation(&self.details(&dataset).await?, &self.shard_id);
+                if moved > watermark && started.elapsed() < self.retry_timeout {
+                    return Ok(None);
                 }
                 return Err(in_step("registering base paths", error));
             }
@@ -815,10 +837,10 @@ impl CompactSsTablesByReference {
                 .as_millis() as u64,
             timings,
         };
-        Ok(Planned::Plan(
+        Ok(Some(Planned::Plan(
             Box::new(plan),
             keys.filter(|_| keep_keys).map(Arc::new),
-        ))
+        )))
     }
 
     /// The oldest SSTables whose keys fit the batch limits, loaded and
@@ -833,13 +855,24 @@ impl CompactSsTablesByReference {
         let mut loaded = Vec::new();
         let (mut rows, mut recorded_key_bytes) = (0u64, 0u64);
         for sstable in sstables.iter().take(self.max_batch_sstables) {
-            let next = self.load(base, sstable.clone(), pk_ids).await?;
             let key_bytes = sstable.primary_key_bytes.unwrap_or(0);
-            if !loaded.is_empty()
-                && !pk_ids.is_empty()
-                && (rows + next.physical_rows > self.max_batch_keys
-                    || recorded_key_bytes + key_bytes > self.max_batch_key_bytes)
-            {
+            let over = |rows_after: u64| {
+                !loaded.is_empty()
+                    && !pk_ids.is_empty()
+                    && (rows_after > self.max_batch_keys
+                        || recorded_key_bytes + key_bytes > self.max_batch_key_bytes)
+            };
+            if over(rows + sstable.physical_rows.unwrap_or(0)) {
+                break;
+            }
+            let next = match self.load(base, sstable.clone(), pk_ids).await {
+                Ok(next) => next,
+                // The batch ends before an SSTable it cannot adopt; the pass
+                // that reaches it first reports why.
+                Err(_) if !loaded.is_empty() => break,
+                Err(error) => return Err(error),
+            };
+            if over(rows + next.physical_rows) {
                 break;
             }
             rows += next.physical_rows;
@@ -1169,8 +1202,9 @@ fn in_step(step: &str, error: Error) -> Error {
 /// since the plan's read version are joined again, in this process. It
 /// returns [`Error::RetryableCommitConflict`], for the caller to plan the
 /// batch again, when the shard's watermark moved, a base of the plan was
-/// removed, a concurrent writer inserted a key of the batch, or the versions
-/// since the plan can no longer be read.
+/// removed, a concurrent writer may have inserted a key of the batch, or a
+/// transaction since the plan is missing. An error reading the plan's version
+/// or those transactions is returned as it is.
 pub async fn commit_compaction_by_reference(
     dataset: Arc<Dataset>,
     plan: ByReferenceCompactionPlan,

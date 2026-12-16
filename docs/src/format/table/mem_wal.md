@@ -318,7 +318,7 @@ This includes keys whose newest row is a tombstone.
 The commit also advances `compacted_sstables[shard_id]`.
 Tables without a primary key adopt every live row and delete no base row.
 For a primary-key table, the commit's `inserted_rows_filter` is an exact key set holding every primary key of the adopted generations, tombstoned keys included.
-Conflict resolution then checks the commit key by key against concurrent keyed writes and against compactions of other shards.
+Conflict resolution then checks the commit key by key against concurrent writes that also carry an exact key set, such as the compactions of other shards. Against a Bloom filter it cannot, so the two commits are treated as overlapping and the compaction plans again.
 
 A compaction by reference commits up to three transactions in order:
 
