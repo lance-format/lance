@@ -993,8 +993,11 @@ async fn test_terminal_sstable_failure_is_sticky_and_replay_recovers_later_gener
     .await
     .unwrap();
     let schema = create_test_schema();
+    // Flush one generation at a time so the injected failure hits generation
+    // 2 and generation 3 makes no attempt of its own.
     let config = ShardWriterConfig {
         store_params: Some(params),
+        max_concurrent_memtable_flushes: 1,
         ..freeze_fence_test_config(Uuid::new_v4())
     };
     let writer = ShardWriter::open(
