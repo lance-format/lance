@@ -18,7 +18,7 @@
 //! documents, DOCUMENT corpus counts, and one root `Match` query leaf with
 //! explicit `fuzziness = Some(0)` (exact matching), AND or OR combination and
 //! boost 1, WAND factor 1 and prefix length 0. Fuzzy expansion (`None` selects AUTO),
-//! Phrase, compound, cross-column and hybrid queries, list-element documents
+//! Phrase, JSON-path, compound, cross-column and hybrid queries, list-element documents
 //! and count units other than DOCUMENT are rejected before execution.
 //!
 //! # What the consumer checks
@@ -129,7 +129,8 @@ impl CheckedIndexedBm25 {
     /// `dataset`; mismatches are rejected rather than repaired.
     ///
     /// `max_import_bytes` is a caller-selected resource budget: both the encoded
-    /// input and the total term text copied for reconstruction must fit it.
+    /// input and the sum of term-text lengths referenced by corpus entries and
+    /// query leaves must fit it.
     /// This is not a bound on total heap use: protobuf/container overhead and
     /// a constant number of runtime copies also consume memory. Protobuf decoding
     /// retains its normal recursion limit, length checks and unknown-field behavior.
@@ -156,6 +157,9 @@ impl CheckedIndexedBm25 {
         max_import_bytes: usize,
     ) -> Result<Self> {
         let match_query = supported_match_query(expected_query)?;
+        expected_query
+            .query
+            .validate_json_path_targets(dataset.schema())?;
         let column = match_query.column.as_ref().ok_or_else(|| {
             Error::invalid_input(
                 "checked BM25 statistics import requires the Match query to name its column",
@@ -286,6 +290,8 @@ impl CheckedIndexedBm25 {
     /// the frozen scoring corpus or preparation parameters.
     /// The source request's limit is not retained; each call supplies its own
     /// local limit. This method does not perform distributed top-k completion.
+    /// Ordering and cutoff ties follow [`search_prepared_fts_segments`] for the
+    /// pinned dataset's row-ID mode.
     ///
     /// ```
     /// # use std::sync::Arc;

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, UInt64Type};
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, LargeStringArray, RecordBatch,
     RecordBatchIterator, StringArray, UInt64Array, record_batch,
@@ -17,13 +18,14 @@ use datafusion::physical_plan::empty::EmptyExec;
 use futures::FutureExt;
 use lance::dataset::WriteParams;
 use lance::dataset::retrieval::{
-    CheckedIndexedBm25, FtsCandidates, MaskDomain, ScoreDomain, resolve_fts_target,
+    CheckedIndexedBm25, FtsCandidates, MaskDomain, RowIdMode, ScoreDomain, resolve_fts_target,
     search_prepared_fts_segments,
 };
 use lance::dataset::scanner::QueryFilter;
 use lance::index::DatasetIndexExt;
 use lance::io::exec::PreFilterSource;
 use lance::io::exec::fts::{FlatCombinedFieldsExec, FlatStatsScope};
+use lance::pb::FtsGlobalStatisticsProto;
 use lance::{Dataset, Error, Result};
 use lance_arrow::json::{ARROW_JSON_EXT_NAME, JSON_EXT_NAME, JsonArray, JsonEncoding, json_field};
 use lance_arrow::{ARROW_EXT_NAME_KEY, FixedSizeListArrayExt, RecordBatchExt};
@@ -403,7 +405,7 @@ fn batch_reader(
 /// Two-fragment fixture with deliberately different term frequencies between
 /// segments: "apple" is common in fragment 0 and rare in fragment 1, so
 /// recipient-local corpus statistics observably differ from the shared ones.
-async fn checked_bm25_dataset() -> Arc<Dataset> {
+async fn checked_bm25_dataset(row_id_mode: RowIdMode) -> Arc<Dataset> {
     let batch1 = arrow_array::record_batch!(
         ("id", Int32, [0, 1, 2, 3]),
         (
@@ -431,7 +433,7 @@ async fn checked_bm25_dataset() -> Arc<Dataset> {
         batch_reader(batch1),
         "memory://",
         Some(WriteParams {
-            enable_stable_row_ids: true,
+            enable_stable_row_ids: row_id_mode == RowIdMode::StableRowId,
             ..Default::default()
         }),
     )
@@ -467,7 +469,7 @@ async fn export_global_statistics(dataset: &Dataset, query: &FullTextSearchQuery
     scanner.fts_global_statistics().await.unwrap()
 }
 
-fn decode_statistics(encoded: &[u8]) -> lance::pb::FtsGlobalStatisticsProto {
+fn decode_statistics(encoded: &[u8]) -> FtsGlobalStatisticsProto {
     prost::Message::decode(encoded).unwrap()
 }
 
@@ -530,7 +532,7 @@ async fn import_checked_bm25(
 
 #[tokio::test]
 async fn bm25_import_debug_omits_query_terms_and_scorer() {
-    let ds = checked_bm25_dataset().await;
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let sentinel = "privacysentinelxyqz";
     let query = checked_bm25_query(sentinel, Operator::Or);
     let encoded = export_global_statistics(&ds, &query).await;
@@ -552,6 +554,86 @@ async fn bm25_import_debug_omits_query_terms_and_scorer() {
     }
 }
 
+#[tokio::test]
+async fn bm25_import_rejects_json_path_on_text_column() {
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
+    let query = checked_bm25_query("apple", Operator::Or);
+    let encoded = export_global_statistics(&ds, &query).await;
+    let FtsQuery::Match(leaf) = query.query else {
+        unreachable!()
+    };
+    let query =
+        FullTextSearchQuery::new_query(leaf.with_json_path("privatepathsentinel").unwrap().into());
+    let err = import_checked_bm25(&ds, &query, &encoded)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert!(err.to_string().contains("json_path requires a JSON column"));
+    assert!(!err.to_string().contains("privatepathsentinel"));
+}
+
+#[rstest]
+#[case::vocabulary_order("vocabulary_order", "shared terms")]
+#[case::index_name("index_name", "does not match the expected index")]
+#[case::column("column", "does not match the expected column")]
+#[case::foreign_segment("foreign_segment", "segment set does not match")]
+#[case::duplicate_assignment("duplicate_assignment", "more than once")]
+#[case::foreign_assignment("foreign_assignment", "not part of the validated corpus")]
+#[tokio::test]
+async fn bm25_import_errors_omit_sensitive_payload(#[case] invalid: &str, #[case] message: &str) {
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
+    let sentinel = "privacysentinelxyqz";
+    let query = checked_bm25_query(sentinel, Operator::Or);
+    let encoded = export_global_statistics(&ds, &query).await;
+    let mut statistics = decode_statistics(&encoded);
+    let foreign = Uuid::nil();
+    let err = match invalid {
+        "duplicate_assignment" | "foreign_assignment" => {
+            let checked = import_checked_bm25(&ds, &query, &encoded).await.unwrap();
+            let segment = checked.corpus_segment_uuids()[0];
+            let assignment = if invalid == "duplicate_assignment" {
+                vec![segment, segment]
+            } else {
+                vec![foreign]
+            };
+            checked
+                .search_indexed_segments(
+                    &assignment,
+                    None,
+                    None,
+                    MaskDomain::RowId,
+                    Arc::new(NoOpMetricsCollector),
+                )
+                .await
+                .unwrap_err()
+        }
+        _ => {
+            match invalid {
+                "vocabulary_order" => statistics.terms.push(sentinel.to_string()),
+                "index_name" => statistics.corpora[0].index_name = sentinel.to_string(),
+                "column" => statistics.corpora[0].column = sentinel.to_string(),
+                "foreign_segment" => {
+                    statistics.corpora[0].segment_uuids = vec![foreign.as_bytes().to_vec()];
+                }
+                _ => unreachable!(),
+            }
+            import_checked_bm25(&ds, &query, &statistics.encode_to_vec())
+                .await
+                .unwrap_err()
+        }
+    };
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert!(err.to_string().contains(message), "{err}");
+    for output in [err.to_string(), format!("{err:?}"), format!("{err:#?}")] {
+        assert!(!output.contains(sentinel), "{output}");
+        assert!(!output.contains(&foreign.to_string()), "{output}");
+        for bytes in &statistics.corpora[0].segment_uuids {
+            let segment = Uuid::from_slice(bytes).unwrap();
+            assert!(!output.contains(&segment.to_string()), "{output}");
+        }
+    }
+}
+
 #[rstest]
 #[case::or(Operator::Or, "apple banana")]
 #[case::and(Operator::And, "apple banana")]
@@ -561,8 +643,9 @@ async fn bm25_import_debug_omits_query_terms_and_scorer() {
 async fn bm25_import_shared_statistics_match_full_index_reference(
     #[case] operator: Operator,
     #[case] query_text: &str,
+    #[values(RowIdMode::StableRowId, RowIdMode::PhysicalRowAddr)] row_id_mode: RowIdMode,
 ) {
-    let ds = checked_bm25_dataset().await;
+    let ds = checked_bm25_dataset(row_id_mode).await;
     let query = checked_bm25_query(query_text, operator);
     let encoded = export_global_statistics(&ds, &query).await;
     let imported = import_checked_bm25(&ds, &query, &encoded).await.unwrap();
@@ -666,7 +749,7 @@ async fn bm25_import_shared_statistics_match_full_index_reference(
 
 #[tokio::test]
 async fn bm25_import_shared_statistics_differ_from_recipient_local_statistics() {
-    let ds = checked_bm25_dataset().await;
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let query = checked_bm25_query("apple", Operator::Or);
     let encoded = export_global_statistics(&ds, &query).await;
     let imported = import_checked_bm25(&ds, &query, &encoded).await.unwrap();
@@ -735,9 +818,40 @@ async fn bm25_import_shared_statistics_differ_from_recipient_local_statistics() 
     );
 }
 
+#[rstest]
+#[case::one(1)]
+#[case::cutoff_tie(2)]
+#[case::underfilled(100)]
+#[tokio::test]
+async fn bm25_import_applies_per_call_limit(#[case] limit: usize) {
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
+    let query = checked_bm25_query("banana", Operator::Or).limit(Some(0));
+    let encoded = export_global_statistics(&ds, &query).await;
+    let checked = import_checked_bm25(&ds, &query, &encoded).await.unwrap();
+    let reference = full_index_reference(&ds, "banana", Operator::Or).await;
+    assert_eq!(reference.len(), 3);
+    assert_eq!(reference.scores[1], reference.scores[2]);
+
+    for local_limit in [Some(limit), None] {
+        let hits = checked
+            .search_indexed_segments(
+                checked.corpus_segment_uuids(),
+                local_limit,
+                None,
+                MaskDomain::RowId,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap();
+        let count = local_limit.unwrap_or(reference.len()).min(reference.len());
+        assert_eq!(hits.row_ids, reference.row_ids[..count]);
+        assert_eq!(hits.scores, reference.scores[..count]);
+    }
+}
+
 #[tokio::test]
 async fn bm25_import_absent_term_preserves_and_semantics() {
-    let ds = checked_bm25_dataset().await;
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     // "absentterm" is not in the corpus at all; the producer exports it with
     // document frequency zero rather than dropping it.
     for operator in [Operator::Or, Operator::And] {
@@ -784,7 +898,7 @@ async fn bm25_import_absent_term_preserves_and_semantics() {
 
 #[tokio::test]
 async fn bm25_import_empty_assignment_and_zero_limit_are_empty() {
-    let ds = checked_bm25_dataset().await;
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let query = checked_bm25_query("apple", Operator::Or);
     let encoded = export_global_statistics(&ds, &query).await;
     let imported = import_checked_bm25(&ds, &query, &encoded).await.unwrap();
@@ -836,10 +950,13 @@ async fn bm25_import_empty_assignment_and_zero_limit_are_empty() {
     assert_eq!(filtered.scores[0], score_map(&reference)[&4]);
 }
 
+#[rstest]
+#[case::and(Operator::And)]
+#[case::or(Operator::Or)]
 #[tokio::test]
-async fn bm25_import_preserves_incomplete_groups() {
-    let ds = checked_bm25_dataset().await;
-    let query = checked_bm25_query("apple banana", Operator::And);
+async fn bm25_import_preserves_incomplete_groups(#[case] operator: Operator) {
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
+    let query = checked_bm25_query("apple banana", operator);
     let encoded = export_global_statistics(&ds, &query).await;
     // The producer emits has_all_query_positions=true for exact Match leaves.
     // Flip the real exported leaf to false to exercise the wire-state
@@ -863,10 +980,16 @@ async fn bm25_import_preserves_incomplete_groups() {
         )
         .await
         .unwrap();
-    assert!(
-        hits.is_empty(),
-        "incomplete groups must keep AND leaves empty"
-    );
+    if operator == Operator::And {
+        assert!(
+            hits.is_empty(),
+            "incomplete groups must keep AND leaves empty"
+        );
+    } else {
+        let reference = full_index_reference(&ds, "apple banana", operator).await;
+        assert_eq!(hits.row_ids, reference.row_ids);
+        assert_eq!(hits.scores, reference.scores);
+    }
 }
 
 /// Re-encode the real producer payload after `mutate` and return the import
@@ -874,7 +997,7 @@ async fn bm25_import_preserves_incomplete_groups() {
 async fn import_mutated_payload(
     ds: &Arc<Dataset>,
     encoded: &[u8],
-    mutate: impl FnOnce(&mut lance::pb::FtsGlobalStatisticsProto),
+    mutate: impl FnOnce(&mut FtsGlobalStatisticsProto),
 ) -> Error {
     let query = checked_bm25_query("apple banana", Operator::Or);
     let mut statistics = decode_statistics(encoded);
@@ -883,88 +1006,91 @@ async fn import_mutated_payload(
     import_checked_bm25(ds, &query, &encoded).await.unwrap_err()
 }
 
+#[rstest]
+#[case::unspecified_version(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.schema_version = 0;
+    },
+    "schema version",
+)]
+#[case::future_version(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.schema_version = 2;
+    },
+    "schema version",
+)]
+#[case::list_documents(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.corpora[0].document_granularity = lance::pb::FtsDocumentGranularity::ListElement as i32;
+    },
+    "document granularity",
+)]
+#[case::unspecified_count_unit(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.corpora[0].count_unit = 0;
+    },
+    "count unit",
+)]
+#[case::future_count_unit(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.corpora[0].count_unit = 2;
+    },
+    "count unit",
+)]
+#[case::phrase_leaf(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.query_leaves[0].kind = lance::pb::FtsQueryLeafKind::Phrase as i32;
+    },
+    "Match query leaves only",
+)]
+#[case::future_leaf_kind(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.query_leaves[0].kind = 999;
+    },
+    "unknown",
+)]
+#[case::multiple_leaves(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.query_leaves.push(statistics.query_leaves[0].clone());
+    },
+    "exactly one prepared query leaf",
+)]
+#[case::unspecified_granularity(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.corpora[0].document_granularity = 0;
+    },
+    "document granularity",
+)]
+#[case::future_granularity(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.corpora[0].document_granularity = 999;
+    },
+    "unknown",
+)]
+#[case::unspecified_leaf_kind(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.query_leaves[0].kind = 0;
+    },
+    "Match query leaves only",
+)]
 #[tokio::test]
-async fn bm25_import_rejects_unsupported_versions_enums_and_query_forms() {
-    let ds = checked_bm25_dataset().await;
+async fn bm25_import_rejects_unsupported_payload(
+    #[case] mutate: fn(&mut FtsGlobalStatisticsProto),
+    #[case] message: &str,
+) {
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let query = checked_bm25_query("apple banana", Operator::Or);
     let encoded = export_global_statistics(&ds, &query).await;
+    let err = import_mutated_payload(&ds, &encoded, mutate).await;
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(err.to_string().contains(message), "{err}");
+}
 
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        statistics.schema_version = 0;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::NotSupported { .. }) && err.to_string().contains("schema version"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        statistics.schema_version = 2;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::NotSupported { .. }) && err.to_string().contains("schema version"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        statistics.corpora[0].document_granularity =
-            lance::pb::FtsDocumentGranularity::ListElement as i32;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::NotSupported { .. })
-            && err.to_string().contains("document granularity"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        statistics.corpora[0].count_unit = 0;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::NotSupported { .. }) && err.to_string().contains("count unit"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        statistics.corpora[0].count_unit = 2;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::NotSupported { .. }) && err.to_string().contains("count unit"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        statistics.query_leaves[0].kind = lance::pb::FtsQueryLeafKind::Phrase as i32;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::NotSupported { .. })
-            && err.to_string().contains("Match query leaves only"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        statistics.query_leaves[0].kind = 99;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::NotSupported { .. }) && err.to_string().contains("unknown"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        let leaf = statistics.query_leaves[0].clone();
-        statistics.query_leaves.push(leaf);
-    })
-    .await;
-    assert!(
-        matches!(err, Error::NotSupported { .. })
-            && err.to_string().contains("exactly one prepared query leaf"),
-        "unexpected error: {err}"
-    );
+#[tokio::test]
+async fn bm25_import_rejects_unsupported_query_forms() {
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
+    let query = checked_bm25_query("apple banana", Operator::Or);
+    let encoded = export_global_statistics(&ds, &query).await;
 
     // A trusted request outside the admitted profile is rejected before the
     // payload is even decoded.
@@ -1050,8 +1176,8 @@ async fn bm25_import_rejects_unsupported_versions_enums_and_query_forms() {
 }
 
 #[tokio::test]
-async fn bm25_import_rejects_malformed_payload_structure() {
-    let ds = checked_bm25_dataset().await;
+async fn bm25_import_rejects_truncated_protobuf() {
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let query = checked_bm25_query("apple banana", Operator::Or);
     let encoded = export_global_statistics(&ds, &query).await;
 
@@ -1063,236 +1189,200 @@ async fn bm25_import_rejects_malformed_payload_structure() {
         matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("failed to decode"),
         "unexpected error: {err}"
     );
+}
 
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+#[rstest]
+#[case::dataset_version(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.dataset_version += 1;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("dataset version"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "dataset version",
+)]
+#[case::vocabulary_order(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.terms.swap(0, 1);
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("shared terms"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "shared terms",
+)]
+#[case::duplicate_vocabulary(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.terms.push(statistics.terms[0].clone());
         statistics.terms.sort();
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("shared terms"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "shared terms",
+)]
+#[case::missing_num_docs(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].num_docs = None;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("num_docs"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "num_docs",
+)]
+#[case::missing_total_tokens(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].total_tokens = None;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("total_tokens"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "total_tokens",
+)]
+#[case::zero_documents_with_tokens(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].num_docs = Some(0);
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("zero documents"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "zero documents",
+)]
+#[case::zero_tokens_with_frequency(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].total_tokens = Some(0);
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("zero tokens"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "zero tokens",
+)]
+#[case::missing_corpus_term_index(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].terms[0].term_index = None;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("term_index"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "term_index",
+)]
+#[case::missing_document_frequency(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].terms[0].document_frequency = None;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("document_frequency"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "document_frequency",
+)]
+#[case::corpus_term_out_of_range(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].terms[0].term_index = Some(statistics.terms.len() as u32);
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("shared vocabulary"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "shared vocabulary",
+)]
+#[case::frequency_exceeds_corpus(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].terms[0].document_frequency = Some(u64::MAX);
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. })
-            && err
-                .to_string()
-                .contains("exceeds the corpus document count"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        // Shared terms are ["apple", "banana"] with corpus term indices
-        // (0, 1); rewriting index 0 as 1 breaks strict ordering and
-        // duplicates index 1.
+    },
+    "exceeds the corpus document count",
+)]
+#[case::duplicate_corpus_term(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].terms[0].term_index = Some(1);
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. })
-            && err.to_string().contains("strictly sorted by term_index"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "strictly sorted by term_index",
+)]
+#[case::malformed_uuid(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].segment_uuids[0].pop();
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("16-byte UUID"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "16-byte UUID",
+)]
+#[case::uuid_order(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].segment_uuids.swap(0, 1);
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("strictly sorted"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "strictly sorted",
+)]
+#[case::duplicate_uuid(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.corpora[0].segment_uuids[1] = statistics.corpora[0].segment_uuids[0].clone();
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("strictly sorted"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "strictly sorted",
+)]
+#[case::missing_leaf_ordinal(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.query_leaves[0].leaf_ordinal = None;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("leaf_ordinal"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "leaf_ordinal",
+)]
+#[case::missing_corpus_reference(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.query_leaves[0].corpus_indices.clear();
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("single corpus"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "single corpus",
+)]
+#[case::missing_completeness(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.query_leaves[0].has_all_query_positions = None;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. })
-            && err.to_string().contains("has_all_query_positions"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "has_all_query_positions",
+)]
+#[case::missing_leaf_term_index(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.query_leaves[0].tokens[0].term_index = None;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("term_index"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "term_index",
+)]
+#[case::missing_query_position(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.query_leaves[0].tokens[0].query_position = None;
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("query_position"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
+    },
+    "query_position",
+)]
+#[case::leaf_term_out_of_range(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.query_leaves[0].tokens[0].term_index = Some(99);
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("shared vocabulary"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        // Duplicate the complete (group, term) key, not just its group.
+    },
+    "shared vocabulary",
+)]
+#[case::duplicate_leaf_token(
+    |statistics: &mut FtsGlobalStatisticsProto| {
         statistics.query_leaves[0].tokens[1] = statistics.query_leaves[0].tokens[0];
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. })
-            && err.to_string().contains("(query_position, term_index)"),
-        "unexpected error: {err}"
-    );
-
-    let err = import_mutated_payload(&ds, &encoded, |statistics| {
-        // Drop the corpus document frequencies for "banana", which the leaf
-        // still references.
-        statistics.corpora[0]
-            .terms
-            .retain(|term| term.term_index != Some(1));
-    })
-    .await;
-    assert!(
-        matches!(err, Error::InvalidInput { .. })
-            && err
-                .to_string()
-                .contains("without corpus document frequencies"),
-        "unexpected error: {err}"
-    );
+    },
+    "(query_position, term_index)",
+)]
+#[case::missing_term_frequency(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.corpora[0].terms.retain(|term| term.term_index != Some(1));
+    },
+    "without corpus document frequencies",
+)]
+#[case::missing_corpus(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.corpora.clear();
+    },
+    "exactly one corpus",
+)]
+#[case::multiple_corpora(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.corpora.push(statistics.corpora[0].clone());
+    },
+    "exactly one corpus",
+)]
+#[case::missing_leaf(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.query_leaves.clear();
+    },
+    "no prepared query leaves",
+)]
+#[case::non_root_leaf(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.query_leaves[0].leaf_ordinal = Some(1);
+    },
+    "ordinal must be 0",
+)]
+#[case::foreign_corpus_reference(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.query_leaves[0].corpus_indices = vec![1];
+    },
+    "single corpus",
+)]
+#[case::leaf_token_order(
+    |statistics: &mut FtsGlobalStatisticsProto| {
+        statistics.query_leaves[0].tokens.swap(0, 1);
+    },
+    "(query_position, term_index)",
+)]
+#[tokio::test]
+async fn bm25_import_rejects_malformed_payload_structure(
+    #[case] mutate: fn(&mut FtsGlobalStatisticsProto),
+    #[case] message: &str,
+) {
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
+    let query = checked_bm25_query("apple banana", Operator::Or);
+    let encoded = export_global_statistics(&ds, &query).await;
+    let err = import_mutated_payload(&ds, &encoded, mutate).await;
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains(message), "{err}");
 }
 
 #[tokio::test]
 async fn bm25_import_rejects_metadata_and_assignment_mismatches() {
-    let ds = checked_bm25_dataset().await;
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let query = checked_bm25_query("apple banana", Operator::Or);
     let encoded = export_global_statistics(&ds, &query).await;
     let imported = import_checked_bm25(&ds, &query, &encoded).await.unwrap();
@@ -1369,13 +1459,80 @@ async fn bm25_import_rejects_metadata_and_assignment_mismatches() {
 }
 
 #[tokio::test]
+async fn bm25_import_selects_named_index() {
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
+    let mut ds = ds.as_ref().clone();
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        Some("raw_idx".to_owned()),
+        &InvertedIndexParams::default()
+            .base_tokenizer("raw".to_owned())
+            .lower_case(false)
+            .stem(false),
+        true,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let query = checked_bm25_query("apple", Operator::Or);
+    let mut scanner = ds.scan();
+    scanner.full_text_search(query.clone()).unwrap();
+    scanner.with_fts_index_name("raw_idx".to_owned()).unwrap();
+    let encoded = scanner.fts_global_statistics().await.unwrap();
+    let checked =
+        CheckedIndexedBm25::try_from_bytes(ds.clone(), "raw_idx", &query, &encoded, 1024 * 1024)
+            .await
+            .unwrap();
+    let hits = checked
+        .search_indexed_segments(
+            checked.corpus_segment_uuids(),
+            None,
+            None,
+            MaskDomain::RowId,
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await
+        .unwrap();
+    scanner.with_row_id();
+    let batch = scanner.try_into_batch().await.unwrap();
+    assert_eq!(hits.row_ids, vec![2]);
+    assert_eq!(
+        hits.row_ids.as_slice(),
+        batch[ROW_ID].as_primitive::<UInt64Type>().values().as_ref()
+    );
+    assert_eq!(
+        hits.scores.as_slice(),
+        batch["_score"]
+            .as_primitive::<Float32Type>()
+            .values()
+            .as_ref()
+    );
+
+    let mut text_scanner = ds.scan();
+    text_scanner.full_text_search(query.clone()).unwrap();
+    text_scanner
+        .with_fts_index_name("text_idx".to_owned())
+        .unwrap();
+    assert_eq!(text_scanner.try_into_batch().await.unwrap().num_rows(), 4);
+    let err = import_checked_bm25(&ds, &query, &encoded)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert!(
+        err.to_string()
+            .contains("does not match the expected index")
+    );
+}
+
+#[tokio::test]
 async fn bm25_import_cannot_prove_source_query_identity() {
     // Documents the V1 trust boundary: a structurally valid payload produced
     // for one supported request imports cleanly while attached to a different
     // same-shape request. The consumer validates structure and metadata
     // association, not source-query provenance; the trusted planner must pair
     // the payload with the exact request that produced it.
-    let ds = checked_bm25_dataset().await;
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let producer_query = checked_bm25_query("apple", Operator::Or);
     let encoded = export_global_statistics(&ds, &producer_query).await;
 
@@ -1459,7 +1616,7 @@ async fn bm25_import_rejects_incompatible_settings(
     #[case] granularity: Option<DocumentGranularity>,
     #[case] limit: Option<i64>,
 ) {
-    let ds = checked_bm25_dataset().await;
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let mut query = checked_bm25_query("apple", Operator::Or);
     let bytes = export_global_statistics(&ds, &query).await;
     if let lance_index::scalar::inverted::query::FtsQuery::Match(leaf) = &mut query.query {
@@ -1490,7 +1647,7 @@ async fn bm25_import_rejects_incompatible_settings(
 
 #[tokio::test]
 async fn bm25_import_resource_budget_and_unknown_fields() {
-    let ds = checked_bm25_dataset().await;
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let query = checked_bm25_query("apple", Operator::Or);
     let bytes = export_global_statistics(&ds, &query).await;
     let err =
@@ -1546,7 +1703,7 @@ async fn bm25_import_resource_budget_and_unknown_fields() {
 
 #[tokio::test]
 async fn bm25_import_partial_coverage_and_pinned_snapshot() {
-    let old = checked_bm25_dataset().await;
+    let old = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let query = checked_bm25_query("apple", Operator::Or);
     let old_bytes = export_global_statistics(&old, &query).await;
     let old_checked = import_checked_bm25(&old, &query, &old_bytes).await.unwrap();
@@ -1591,7 +1748,7 @@ async fn bm25_import_partial_coverage_and_pinned_snapshot() {
 
 #[tokio::test]
 async fn bm25_import_preserves_sparse_groups_and_alternatives() {
-    let ds = checked_bm25_dataset().await;
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
     let query = checked_bm25_query("apple banana", Operator::And);
     let bytes = export_global_statistics(&ds, &query).await;
     let mut statistics = decode_statistics(&bytes);
