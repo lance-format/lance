@@ -1179,26 +1179,67 @@ def test_code_analyzer_explicit_fuzziness(tmp_path, fully_indexed):
     assert matching_ids(compound) == [4]
 
 
-def test_code_analyzer_operator_search_matches_rust_turbofish(tmp_path):
-    table = pa.table(
-        {
-            "path": ["turbofish.rs", "comparison.rs"],
-            "code": ["value.parse::<usize>()", "value.parse<usize>()"],
-        }
-    )
-    ds = lance.write_dataset(table, tmp_path)
+@pytest.mark.parametrize(
+    "query, code, expected",
+    [
+        pytest.param(
+            MatchQuery("::", "code"),
+            ["value.parse::<usize>()", "value.parse<usize>()"],
+            [0],
+            id="turbofish",
+        ),
+        pytest.param(
+            PhraseQuery("Vec<i32>", "code"),
+            ["Vec<i32>", "HashMap<String, Vec<i32>>", "Vec<Vec<i32>>=v", "Vec<i64>"],
+            [0, 1, 2],
+            id="nested-type",
+        ),
+        pytest.param(
+            MatchQuery(">", "code"),
+            ["Vec<u8>", "Vec<Vec<u8>>", "a -> b"],
+            [0, 1],
+            id="closing-bracket",
+        ),
+        pytest.param(
+            PhraseQuery(">>", "code"),
+            ["x >> y", "x > > y", "x > y", "x > y > z"],
+            [0, 1],
+            id="consecutive-brackets",
+        ),
+        pytest.param(
+            PhraseQuery("a < -1", "code"),
+            ["a<-1", "a < -1", "a - 1 < b"],
+            [0, 1],
+            id="negative-comparison",
+        ),
+        pytest.param(
+            MatchQuery("?.", "code"),
+            ["opt?.value", "opt ? value", "opt.value"],
+            [0],
+            id="optional-chaining",
+        ),
+        pytest.param(
+            MatchQuery("..", "code"),
+            ["a..b", "a..=b", "a...b", "a.b"],
+            [0],
+            id="range",
+        ),
+    ],
+)
+def test_code_analyzer_operator_search(tmp_path, query, code, expected):
+    code = [*code, None, ""]
+    table = pa.table({"id": range(len(code)), "code": code})
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
     ds.create_scalar_index(
         "code",
         index_type="INVERTED",
         analyzer="code",
         index_operators=True,
+        with_position=isinstance(query, PhraseQuery),
     )
 
-    results = ds.to_table(
-        columns=["path"],
-        full_text_query=MatchQuery("::", "code", operator=FullTextOperator.OR),
-    )
-    assert results["path"].to_pylist() == ["turbofish.rs"]
+    results = ds.to_table(columns=["id", "_score"], full_text_query=query)
+    assert sorted(results["id"].to_pylist()) == expected
 
 
 def test_code_analyzer_exact_identifier_survives_grouped_top_k(tmp_path):

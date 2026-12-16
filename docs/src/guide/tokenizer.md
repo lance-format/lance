@@ -82,8 +82,8 @@ ds.create_scalar_index("source", "INVERTED", analyzer="code")
 Indexes built with the code analyzer require FTS format v3.
 
 Identifiers are Unicode alphanumeric characters plus `_`. Everything else is a
-lexical boundary, and punctuation that is not an indexed operator (for example
-`.` `@` `#` `$`) is dropped.
+lexical boundary. Punctuation such as `@`, `#`, `$`, and the single period in
+`object.field` is dropped.
 
 The code profile changes the defaults and adds four flags:
 
@@ -93,6 +93,17 @@ The code profile changes the defaults and adds four flags:
 | `split_on_numerics` | `True` | Split subwords at letter/number boundaries (for example `value42` into `value` and `42`). |
 | `preserve_original` | `True` | Index the complete identifier in addition to its subwords. |
 | `index_operators` | `False` | Index operators such as `::`, `->`, and `!=`. |
+
+With `index_operators=True`, a leading `<` or `>` forms its own token.
+In `Vec<Vec<i32>>`, the closing brackets occupy consecutive positions, so a
+phrase query for `Vec<i32>` finds the inner type. The same rule applies to
+shifts and comparisons. Both `a<-1` and `a < -1` produce the tokens `a`,
+`<`, `-`, and `1`, even in languages that use `<-` for assignment. The
+tokenizer also recognizes `?.`, `..`, `..=`, and `...` as distinct operators.
+
+To search for an operator sequence, use a phrase query with `with_position=True`
+on the index. A phrase query for `>>` matches two consecutive `>` tokens,
+including `> >`. A match query for `>>` can also find a single `>`.
 
 `split_on_numerics` and `preserve_original` only take effect when
 `split_identifiers=True`. The code profile also disables stemming and stop-word
