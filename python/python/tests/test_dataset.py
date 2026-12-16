@@ -11111,6 +11111,40 @@ def test_default_scan_options(tmp_path: Path):
     assert dataset.schema.names == ["a", "b", "_rowaddr"]
 
 
+@pytest.mark.parametrize(
+    "default_columns, explicit_columns, expected_default, expected_explicit",
+    [
+        (
+            {"doubled": "id * 2"},
+            ["name"],
+            {"doubled": [2, 4]},
+            {"name": ["a", "b"]},
+        ),
+        (
+            ["name"],
+            {"doubled": "id * 2"},
+            {"name": ["a", "b"]},
+            {"doubled": [2, 4]},
+        ),
+    ],
+    ids=["expression-default", "list-default"],
+)
+def test_default_scan_options_projection(
+    tmp_path: Path,
+    default_columns,
+    explicit_columns,
+    expected_default,
+    expected_explicit,
+):
+    data = pa.table({"id": [1, 2], "name": ["a", "b"]})
+    lance.write_dataset(data, tmp_path, max_rows_per_file=1)
+    dataset = lance.dataset(tmp_path, default_scan_options={"columns": default_columns})
+
+    assert dataset.to_table().to_pydict() == expected_default
+    assert dataset.to_table(columns=explicit_columns).to_pydict() == expected_explicit
+    assert dataset.to_table(columns=None).to_pydict() == expected_default
+
+
 @pytest.mark.parametrize("selection_form", ["list", "iterator", "mapping"])
 def test_default_scan_options_fragments(tmp_path: Path, selection_form: str):
     data = pa.table({"id": [0, 1, 2, 3]})

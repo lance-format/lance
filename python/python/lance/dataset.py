@@ -791,6 +791,10 @@ class LanceDataset(pa.dataset.Dataset):
                     for key, value in default_options.items()
                     if key not in ("nearest", "minhash_search")
                 }
+            # Resolve projections once in scanner(), not as generic defaults.
+            if "columns" in default_options:
+                default_options = default_options.copy()
+                del default_options["columns"]
             builder.apply_defaults(default_options)
         if row_addr_allowlist is not None or row_addr_blocklist is not None:
             builder.row_addr_prefilter(row_addr_allowlist, row_addr_blocklist)
@@ -1222,23 +1226,9 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.order_by, order_by)
         setopt(builder.ordered_results, ordered_results)
         setopt(builder.disable_scoring_autoprojection, disable_scoring_autoprojection)
-        # columns=None has a special meaning. we can't treat it as "user didn't specify"
-        if self._default_scan_options is None:
-            # No defaults, use user-provided, if any
-            builder = builder.columns(columns)
-        else:
-            default_columns = self._default_scan_options.get("columns", None)
-            if default_columns is None:
-                # No default_columns, use user-provided, if any
-                builder = builder.columns(columns)
-            else:
-                if columns is not None:
-                    # User supplied None, fallback to default (no way to override
-                    # default to None)
-                    builder = builder.columns(columns)
-                else:
-                    # User supplied non-None, use that
-                    builder = builder.columns(default_columns)
+        if columns is None and self._default_scan_options is not None:
+            columns = self._default_scan_options.get("columns")
+        builder = builder.columns(columns)
 
         if full_text_query is not None:
             if isinstance(full_text_query, (str, FullTextQuery)):
