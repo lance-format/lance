@@ -505,6 +505,11 @@ impl CompactSsTablesByReference {
                 self.shard_id
             ))
         };
+        // Managed blob descriptors address payloads under the SSTable's own
+        // `_blobs/`, which the base cannot resolve.
+        if dataset.manifest().has_managed_blobs() {
+            return Err(unsupported("it stores managed blobs".to_string()));
+        }
         let fragments = dataset.manifest().fragments.as_slice();
         let [fragment] = fragments else {
             return Err(unsupported(format!("it has {} fragments", fragments.len())));

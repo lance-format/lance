@@ -316,6 +316,7 @@ Tables without a primary key adopt every live row and delete no base row.
 
 An adopted fragment's rows are new rows.
 Stable row ids are not carried over from the rows they replace, so a table with stable row ids is compacted by rewriting.
+An SSTable whose manifest enables managed blobs is also compacted by rewriting, because its descriptors address payloads in the SSTable's own `_blobs/`.
 
 The adopted files stay in the storage location of the MemWAL directory.
 For example, when MemWAL files live in a single-zone storage class, the adopted base data stays there until a separate step moves it.

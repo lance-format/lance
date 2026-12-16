@@ -283,6 +283,28 @@ async fn test_rejects_stable_row_ids() {
 }
 
 #[tokio::test]
+async fn test_rejects_managed_blobs() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
+    let uri = sstable_uri(
+        &fixture.base_uri,
+        &fixture.dir_id,
+        &fixture.shard_id,
+        "abcd0123_gen_1",
+    );
+    let mut sstable = Dataset::open(&uri).await.unwrap();
+    sstable
+        .update_schema_metadata([("lance.blob.managed", "true")])
+        .await
+        .unwrap();
+    assert!(sstable.manifest().has_managed_blobs());
+
+    let error = fixture.compact(vec![gen1]).await.unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert_eq!(fixture.base_data_files().await, 1);
+}
+
+#[tokio::test]
 async fn test_column_added_after_flush_reads_null() {
     let fixture = Fixture::new(&[1]).await;
     let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
