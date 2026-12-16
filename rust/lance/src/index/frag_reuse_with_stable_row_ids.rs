@@ -101,18 +101,13 @@ fn list_incompatible(incompatible: &[(&IndexMetadata, String)]) -> String {
         .join("; ")
 }
 
-/// Split out so the release-build refusal is testable from a debug build.
+/// The publication check, composed as the commit index hook runs it.
 #[cfg(test)]
-fn validate_frag_reuse_with_stable_row_ids_when(
+fn validate_frag_reuse_with_stable_row_ids(
     manifest: &Manifest,
     indices: &[IndexMetadata],
-    is_supported: bool,
 ) -> Result<()> {
-    if !lance_table_runtime::frag_reuse::validate_stable_row_id_fri_shape(
-        manifest,
-        indices,
-        is_supported,
-    )? {
+    if !lance_table_runtime::frag_reuse::validate_stable_row_id_fri_shape(manifest, indices)? {
         return Ok(());
     }
     validate_stable_row_id_user_indices(manifest, indices)
@@ -136,17 +131,13 @@ pub fn validate_stable_row_id_user_indices(
     )))
 }
 
+/// The recording check, composed as compaction planning runs it.
 #[cfg(test)]
-fn ensure_frag_reuse_recording_allowed_when(
+fn ensure_frag_reuse_recording_allowed(
     manifest: &Manifest,
     indices: &[IndexMetadata],
-    is_supported: bool,
 ) -> Result<()> {
-    lance_table_runtime::frag_reuse::validate_stable_row_id_recording_format(
-        manifest,
-        indices,
-        is_supported,
-    )?;
+    lance_table_runtime::frag_reuse::validate_stable_row_id_recording_format(manifest, indices)?;
     validate_compaction_index_recording(indices)
 }
 
@@ -461,36 +452,23 @@ mod tests {
             0,
         );
         let valid = vec![frag_reuse_entry(0), zone_map.clone()];
-        validate_frag_reuse_with_stable_row_ids_when(&manifest, &valid, true).unwrap();
-
-        // As a release build.
-        let error =
-            validate_frag_reuse_with_stable_row_ids_when(&manifest, &valid, false).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-        assert!(error.to_string().contains("does not support"), "{error}");
+        validate_frag_reuse_with_stable_row_ids(&manifest, &valid).unwrap();
 
         let mut without_stable_row_ids = manifest.clone();
         without_stable_row_ids.reader_feature_flags = 0;
         without_stable_row_ids.writer_feature_flags = 0;
         let bitmap = index_with("bitmap", details(&pbold::BitmapIndexDetails::default()), 0);
-        validate_frag_reuse_with_stable_row_ids_when(
+        validate_frag_reuse_with_stable_row_ids(
             &without_stable_row_ids,
             &[frag_reuse_entry(0), bitmap.clone()],
-            false,
         )
         .unwrap();
-        validate_frag_reuse_with_stable_row_ids_when(
-            &manifest,
-            std::slice::from_ref(&bitmap),
-            false,
-        )
-        .unwrap();
+        validate_frag_reuse_with_stable_row_ids(&manifest, std::slice::from_ref(&bitmap)).unwrap();
 
         // A tagged history is allowed beside indices storing row addresses.
-        validate_frag_reuse_with_stable_row_ids_when(
+        validate_frag_reuse_with_stable_row_ids(
             &manifest,
             &[frag_reuse_entry(1), zone_map.clone()],
-            true,
         )
         .unwrap();
 
@@ -502,8 +480,7 @@ mod tests {
             (vec![frag_reuse_entry(2)], "index_version 2"),
             (vec![frag_reuse_entry(0), zone_map, bitmap], "`bitmap`"),
         ] {
-            let error = validate_frag_reuse_with_stable_row_ids_when(&manifest, &indices, true)
-                .unwrap_err();
+            let error = validate_frag_reuse_with_stable_row_ids(&manifest, &indices).unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
             let message = error.to_string();
             assert!(message.contains(expected), "{message}");
@@ -522,28 +499,19 @@ mod tests {
         );
         let bitmap = index_with("bitmap", details(&pbold::BitmapIndexDetails::default()), 0);
         let manifest = stable_row_id_manifest();
-        ensure_frag_reuse_recording_allowed_when(
-            &manifest,
-            &[frag_reuse_entry(0), zone_map.clone()],
-            true,
-        )
-        .unwrap();
-
-        // As a release build.
-        let error = ensure_frag_reuse_recording_allowed_when(&manifest, &[], false).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        ensure_frag_reuse_recording_allowed(&manifest, &[frag_reuse_entry(0), zone_map.clone()])
+            .unwrap();
 
         let mut flagged = manifest.clone();
         flagged.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
         flagged.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
         for (manifest, indices) in [(&flagged, vec![]), (&manifest, vec![frag_reuse_entry(1)])] {
-            let error =
-                ensure_frag_reuse_recording_allowed_when(manifest, &indices, true).unwrap_err();
+            let error = ensure_frag_reuse_recording_allowed(manifest, &indices).unwrap_err();
             assert!(matches!(error, Error::NotSupported { .. }), "{error}");
             assert!(error.to_string().contains("tagged"), "{error}");
         }
 
-        let result = ensure_frag_reuse_recording_allowed_when(&manifest, &[zone_map, bitmap], true);
+        let result = ensure_frag_reuse_recording_allowed(&manifest, &[zone_map, bitmap]);
         assert!(
             !result
                 .as_ref()
@@ -558,12 +526,7 @@ mod tests {
         let mut list_index = index_with("detections_idx", list_element_details(), 0);
         list_index.fields.extend([2, 3]);
         assert!(address_index_incompatibility(&list_index).is_none());
-        ensure_frag_reuse_recording_allowed_when(
-            &manifest,
-            std::slice::from_ref(&list_index),
-            true,
-        )
-        .unwrap();
+        ensure_frag_reuse_recording_allowed(&manifest, std::slice::from_ref(&list_index)).unwrap();
     }
 
     async fn stable_row_id_dataset(uri: &str) -> Dataset {
