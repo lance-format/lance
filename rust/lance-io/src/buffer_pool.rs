@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! EXPERIMENT (H2 prototype): pluggable allocator for the large aligned buffers
+//! Pluggable allocator for the large aligned buffers
 //! used by `O_DIRECT` reads (see `direct.rs`). A host (e.g. lance-cuvs) can
 //! register a fixed pool (for instance of pinned memory) so these ~32 MiB page
 //! buffers do not go through the global allocator.

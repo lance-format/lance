@@ -89,7 +89,8 @@ struct AlignedBuf {
     layout: Layout,
     /// Bytes written so far; only this prefix is exposed through `AsRef`.
     filled: usize,
-    /// Set when the memory came from a registered pool (EXPERIMENT H2).
+    /// Set when the memory came from the pool installed through
+    /// [`crate::buffer_pool`]; called instead of freeing with `layout`.
     release: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
