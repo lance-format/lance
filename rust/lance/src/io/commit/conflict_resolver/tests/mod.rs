@@ -23,6 +23,7 @@ use crate::dataset::write::WriteMode;
 use crate::dataset::{CommitBuilder, InsertBuilder, WriteParams};
 use crate::session::caches::DeletionFileKey;
 
+mod catchup;
 mod index_and_config;
 mod rebase;
 
