@@ -5,11 +5,14 @@ use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance_core::{Error, Result};
 
+/// Sum the full physical length of each base file and overlay referenced by
+/// the snapshot's fragments, including file metadata and any bytes retained
+/// for dropped columns.
 pub(super) async fn total(dataset: &Dataset) -> Result<i64> {
     let mut total_bytes = 0u128;
     let mut size_lookups = Vec::new();
     for fragment in dataset.iter_fragments() {
-        for file in &fragment.files {
+        for file in fragment.referenced_lance_files() {
             if let Some(size) = file.file_size_bytes.get() {
                 total_bytes += u128::from(size.get());
             } else {
