@@ -198,9 +198,10 @@ pub fn ensure_vector_build_allowed_with_frag_reuse(
     Err(Error::invalid_input(format!(
         "Cannot create a vector index on column `{column}`: the dataset uses stable row IDs \
          and carries a fragment reuse index, which would be applied to the index as \
-         row-address moves, and this vector build would store stable row IDs. On such a \
-         dataset only indices that store row addresses and apply the fragment reuse index can \
-         be created"
+         row-address moves, and this vector build would store stable row IDs (the legacy \
+         index file version and precomputed IVF partitions, shuffle buffers or partition \
+         artifacts all do). On such a dataset only indices that store row addresses and apply \
+         the fragment reuse index can be created"
     )))
 }
 
