@@ -119,6 +119,71 @@ pub fn condition_reads_target(condition: &Expr, dataset_schema: &Schema) -> bool
     })
 }
 
+/// Top-level dataset columns referenced by a parsed merge condition expression
+/// (`enable_relations(true)` form), ignoring `source`-qualified columns.
+pub(super) fn condition_target_columns(condition: &Expr, dataset_schema: &Schema) -> Vec<String> {
+    let mut columns = Vec::new();
+    let resolve_field_name = |candidate: &str| {
+        dataset_schema
+            .fields
+            .iter()
+            .find(|f| f.name == candidate)
+            .or_else(|| {
+                dataset_schema
+                    .fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(candidate))
+            })
+            .map(|f| &f.name)
+    };
+    for col in condition.column_refs() {
+        let candidate = match col.relation.as_ref() {
+            None => Some(col.name.as_str()),
+            Some(TableReference::Bare { table }) => {
+                if table.as_ref().eq_ignore_ascii_case("target") {
+                    Some(col.name.as_str())
+                } else if !table.as_ref().eq_ignore_ascii_case("source")
+                    && resolve_field_name(table.as_ref()).is_some()
+                {
+                    Some(table.as_ref())
+                } else {
+                    None
+                }
+            }
+            Some(TableReference::Partial { schema, table }) => {
+                if schema.as_ref().eq_ignore_ascii_case("target") {
+                    Some(table.as_ref())
+                } else if !schema.as_ref().eq_ignore_ascii_case("source")
+                    && resolve_field_name(schema.as_ref()).is_some()
+                {
+                    Some(schema.as_ref())
+                } else {
+                    None
+                }
+            }
+            Some(TableReference::Full {
+                catalog, schema, ..
+            }) => {
+                if catalog.as_ref().eq_ignore_ascii_case("target") {
+                    Some(schema.as_ref())
+                } else if !catalog.as_ref().eq_ignore_ascii_case("source")
+                    && resolve_field_name(catalog.as_ref()).is_some()
+                {
+                    Some(catalog.as_ref())
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(name) = candidate.and_then(resolve_field_name)
+            && !columns.iter().any(|existing| existing == name)
+        {
+            columns.push(name.clone());
+        }
+    }
+    columns
+}
+
 /// Rewrites the column references of a condition planned over a `source` and a
 /// `target` struct column (the merger's form) to fields of those structs,
 /// following the rule of [`condition_reads_target`]: an unqualified dataset

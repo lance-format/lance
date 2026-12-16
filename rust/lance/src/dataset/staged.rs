@@ -24,21 +24,23 @@ use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMod
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
 
+mod merge_insert;
 mod update;
 
 pub use lance_table::format::STAGED_VERSION;
+pub use merge_insert::StagedMergeInsertBuilder;
 pub use update::StagedUpdateBuilder;
 
 /// An experimental staged transaction committed as one dataset version.
 ///
-/// Supports appending, deleting, and updating rows against the staged table
-/// view built by preceding steps in the same transaction. Appends that have not
-/// been scanned can rebase over concurrent commits, though a concurrent legacy
-/// `Append` still conflicts until `CompositeOperation` rebases over it.
-/// [`Self::scan`], [`Self::delete`], and [`Self::update`] pin or assert against
-/// read state where needed so concurrent commits cannot invalidate staged reads.
-/// A commit with no staged steps returns the base dataset and does not check for
-/// a newer version.
+/// Supports appending, deleting, updating, and merge-inserting rows against the
+/// staged table view built by preceding steps in the same transaction. Appends
+/// that have not been scanned can rebase over concurrent commits, though a
+/// concurrent legacy `Append` still conflicts until `CompositeOperation` rebases
+/// over it. [`Self::scan`], [`Self::delete`], [`Self::update`], and
+/// [`Self::merge_insert`] pin or assert against read state where needed so
+/// concurrent commits cannot invalidate staged reads. A commit with no staged
+/// steps returns the base dataset and does not check for a newer version.
 ///
 /// A failed step leaves the previous staged view in place. Aborting or dropping
 /// the transaction deletes nothing, so an earlier scanner can finish. Nothing
@@ -391,6 +393,20 @@ impl StagedTransaction {
     /// Configure an update operation over the current staged table view.
     pub fn update(&mut self) -> Result<StagedUpdateBuilder<'_>> {
         StagedUpdateBuilder::try_new(self)
+    }
+
+    /// Configure a merge-insert operation over the current staged table view.
+    ///
+    /// When `on` is empty, falls back to the table schema's unenforced primary key.
+    /// Rebases over concurrent appends when all fenced columns are assertable and
+    /// carried row lineage stays inline; non-assertable columns or spilled
+    /// lineage pin the base version on commit.
+    pub fn merge_insert<I, S>(&mut self, on: I) -> Result<StagedMergeInsertBuilder<'_>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        StagedMergeInsertBuilder::try_new(self, on)
     }
 
     pub(super) fn deletion_write_options(&self) -> DeletionWriteOptions {

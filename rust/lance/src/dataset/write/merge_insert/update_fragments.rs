@@ -144,6 +144,7 @@ impl MergeInsertJob {
         write_params: Arc<WriteParams>,
         may_move_rows: bool,
         created_blob_payloads: BlobPayloadInventory,
+        deletion_write_options: Option<&lance_table_runtime::write::DeletionWriteOptions>,
     ) -> Result<MergeInsertWriteResult> {
         // Fully stage the joined updates before starting the fragment sort. An
         // indexed join can keep the merge stream of its target sort live while
@@ -235,10 +236,13 @@ impl MergeInsertJob {
                 &source_schema,
                 on,
                 group_stream,
-                write_version,
-                &write_params,
-                &target_bases_info,
-                Some(created_blob_payloads),
+                adaptive::MoveRowsTarget {
+                    write_version,
+                    write_params: &write_params,
+                    target_bases_info: &target_bases_info,
+                    deletion_write_options,
+                    created_blob_payloads: Some(created_blob_payloads),
+                },
             )
             .await;
         }
@@ -866,6 +870,7 @@ mod tests {
             Arc::new(WriteParams::default()),
             false,
             BlobPayloadInventory::default(),
+            None,
         )
         .await
         .unwrap_err();
