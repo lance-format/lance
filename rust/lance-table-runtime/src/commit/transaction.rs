@@ -701,12 +701,7 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, transaction)| (*version, transaction.as_ref()))
         .collect();
-    if let Some(tracer) = tracer
-        && !committed.is_empty()
-        && rebase.needs_committed_history(&committed)
-    {
-        rebase.record_history(tracer.finish());
-    }
+    rebase.record_traced_history(tracer, &committed);
     // check_missing_versions ensured no commit up to `dataset` is missing,
     // which an action set's window check relies on.
     rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;

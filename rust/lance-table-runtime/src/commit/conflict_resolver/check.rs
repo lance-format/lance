@@ -178,6 +178,22 @@ impl<'a> TransactionRebase<'a> {
         self.coverage_repair.history = Some(history);
     }
 
+    /// Record the history `tracer` traced over the catch-up that found
+    /// `committed`, if the coverage repair needs it. A caller traces only a
+    /// transaction that [adds index coverage](adds_index_coverage).
+    pub fn record_traced_history(
+        &mut self,
+        tracer: Option<Tracer>,
+        committed: &[(u64, &Transaction)],
+    ) {
+        if let Some(tracer) = tracer
+            && !committed.is_empty()
+            && self.needs_committed_history(committed)
+        {
+            self.record_history(tracer.finish());
+        }
+    }
+
     /// This transaction's footprint, as read from `since`. Without affected
     /// rows its deletions cannot merge with concurrent ones, so they count as
     /// replaced and the window check reports the conflict.
