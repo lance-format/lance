@@ -1094,8 +1094,6 @@ impl Fragment {
         // compares `fields` as written.
         let replacement_ids = new_file.covered_field_ids(schema);
 
-        // TODO(rmeng): check new file and fragment are the same length
-
         let mut columns_covered = HashSet::new();
         // Set when an existing file covers exactly the replaced
         // fields, so the whole file swaps rather than part of it.
@@ -1151,18 +1149,12 @@ impl Fragment {
                 if file.file_version()? == ConcreteFileVersion::V1 {
                     continue;
                 }
-                file.fields = file
-                    .fields
-                    .iter()
-                    .map(|field| {
-                        if replacement_ids.contains(field) {
-                            TOMBSTONE_FIELD_ID
-                        } else {
-                            *field
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
+                // Keep physical column boundaries for storage statistics.
+                for field in Arc::make_mut(&mut file.fields).iter_mut() {
+                    if replacement_ids.contains(field) {
+                        *field = TOMBSTONE_FIELD_ID;
+                    }
+                }
             }
             // Every data file must share at least one field with
             // the dataset schema: a file kept alive only by

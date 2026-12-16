@@ -1710,6 +1710,27 @@ impl Transaction {
                 // Several groups may name the same fragment (one new file
                 // each); they apply to it in order.
                 let mut new_files_by_fragment: BTreeMap<u64, Vec<DataFile>> = BTreeMap::new();
+                if let Some(rows) = &config.replacement_rows {
+                    if rows.len() != replacements.len() {
+                        return Err(Error::invalid_input("Missing replacement file row counts"));
+                    }
+                    for (DataReplacementGroup(id, file), actual) in
+                        replacements.iter().zip(rows.iter())
+                    {
+                        let expected = existing_fragments
+                            .iter()
+                            .find(|f| f.id == *id)
+                            .and_then(|f| f.physical_rows);
+                        if *actual > u64::from(u32::MAX)
+                            || expected.map(|rows| rows as u64) != Some(*actual)
+                        {
+                            return Err(Error::invalid_input(format!(
+                                "Replacement file {} has {actual} physical_rows, fragment {id} has {expected:?}",
+                                file.path
+                            )));
+                        }
+                    }
+                }
                 for DataReplacementGroup(fragment_id, new_file) in replacements {
                     new_files_by_fragment
                         .entry(*fragment_id)
@@ -6658,7 +6679,7 @@ mod tests {
             let indices = (0..fields.len() as i32).collect();
             DataFile::new(path, fields, indices, ConcreteFileVersion::V2_0, None, None)
         };
-        let mut fragment = Fragment::new(0);
+        let mut fragment = Fragment::new(0).with_physical_rows(10);
         fragment.files = ids
             .iter()
             .map(|id| file(&format!("f{id}.lance"), vec![*id]))
@@ -6685,6 +6706,28 @@ mod tests {
             .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
             .unwrap();
 
+        let err = txn
+            .build_manifest(
+                Some(&manifest),
+                vec![],
+                "txn",
+                &default_build_config().with_replacement_rows(vec![10, 9]),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("9 physical_rows"));
+        let overflow = (1_u64 << 32) + 10;
+        let err = txn
+            .build_manifest(
+                Some(&manifest),
+                vec![],
+                "txn",
+                &default_build_config().with_replacement_rows(vec![10, overflow]),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("{overflow} physical_rows"))
+        );
         assert_eq!(result.fragments.len(), 2, "the untouched fragment stays");
         let layout: Vec<(&str, Vec<i32>)> = result.fragments[0]
             .files

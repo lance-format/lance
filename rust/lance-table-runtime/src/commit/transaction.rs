@@ -63,6 +63,35 @@ pub(super) async fn build_config_for_attempt(
     let mut config = build_config
         .clone()
         .with_timestamp_nanos(hooks.timestamp_nanos());
+    if let Operation::DataReplacement { replacements, .. } = &transaction.operation {
+        let context = dataset.read_context().without_metadata_cache();
+        use futures::{StreamExt, TryStreamExt, stream};
+        // Read each replacement independently of the old fragment's cached row count.
+        // Preserve transaction order even when file opens finish out of order.
+        let mut reads = Vec::with_capacity(replacements.len());
+        for group in replacements {
+            let context = &context;
+            reads.push(async move {
+                let mut file = lance_table::format::Fragment::new(group.0);
+                file.files.push(group.1.clone());
+                let reader = context
+                    .open_reader(&file, &group.1, None, &Default::default(), None)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Replacement file {} has no matching fields",
+                            group.1.path
+                        ))
+                    })?;
+                Ok::<_, Error>(reader.footer_rows())
+            });
+        }
+        let rows = stream::iter(reads)
+            .buffered(dataset.state.object_store.io_parallelism())
+            .try_collect()
+            .await?;
+        config = config.with_replacement_rows(rows);
+    }
     if let Some(lineage) = load_attempt_lineage(dataset, &transaction.operation).await? {
         config = config.with_spilled_row_lineage(lineage);
     }

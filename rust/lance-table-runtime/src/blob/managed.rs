@@ -141,7 +141,7 @@ fn stored_blob_slots<'a, I: Iterator<Item = u64> + Send + 'a>(
 }
 
 // Resolve links in existing ancestors even before the writer creates the leaf.
-async fn physical_directory(
+pub(super) async fn physical_directory(
     store: &ObjectStore,
     path: &Path,
 ) -> Result<Option<std::path::PathBuf>> {
@@ -338,7 +338,7 @@ fn reference_error(
     ))
 }
 
-async fn validate_payload_path(
+pub(super) async fn validate_payload_path(
     checked: &mut HashSet<u32>,
     storage: &TableStorage,
     bases: &HashMap<u32, BasePath>,
@@ -618,10 +618,12 @@ pub async fn preserve_managed_descriptors(
         field,
         target_base_id,
         None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn preserve_managed_descriptors_with_reservation(
     dataset: &Table,
     field_id: u32,
@@ -630,6 +632,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
     field: &ArrowField,
     target_base_id: Option<u32>,
     batch_reservation: Option<&ActiveBatchReservation>,
+    slots: Option<&super::evacuation::SlotRewrite>,
 ) -> Result<ArrayRef> {
     if values.len() != row_addrs.len() {
         return Err(Error::invalid_input(format!(
@@ -682,6 +685,9 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
     let mut inline_files = Vec::new();
     let mut inline_total_bytes: u64 = 0;
     for (row, row_addr) in row_addrs.iter().copied().enumerate() {
+        if slots.is_some_and(|s| s.deleted(row_addr)) {
+            continue;
+        }
         if let Some(blob @ (StoredBlob::Empty | StoredBlob::Inline { .. })) =
             StoredBlob::parse(values, row)?
         {
@@ -697,10 +703,24 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
         .try_into_stream()
         .await?;
     for (row, row_addr) in row_addrs.iter().copied().enumerate() {
+        if slots.is_some_and(|s| s.deleted(row_addr)) {
+            if field.is_nullable() {
+                builder.push_null()?;
+            } else {
+                builder.push_inline(bytes::Bytes::new())?;
+            }
+            continue;
+        }
         let Some(blob) = StoredBlob::parse(values, row)? else {
             builder.push_null()?;
             continue;
         };
+        if let Some(slots) = slots
+            && let Some(replacement) = slots.replacement(&mut locator, row_addr, blob)?
+        {
+            builder.push(replacement)?;
+            continue;
+        }
         match blob {
             StoredBlob::Managed {
                 base_id,
