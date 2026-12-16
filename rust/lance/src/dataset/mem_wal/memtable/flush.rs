@@ -15,6 +15,7 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_core::cache::LanceCache;
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::deletion::DeletionVector;
+use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::ConcreteFileVersion;
@@ -559,9 +560,9 @@ impl MemTableFlusher {
         }
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
 
-        // Build the deletion vector before `batches` is moved into the writer.
+        // Build the deletion vector on a CPU thread while the data file is written.
         let deleted = if pk_columns.is_empty() {
-            RoaringBitmap::new()
+            None
         } else {
             let schema = batches[0].schema();
             // Match the read-path contract (create_dedup_plan): unsupported PK
@@ -579,7 +580,16 @@ impl MemTableFlusher {
                     })
                 })
                 .collect::<Result<Vec<usize>>>()?;
-            compute_dedup_deletions(&batches, &pk_indices)
+            let batches = batches.clone();
+            Some(spawn_cpu(move || {
+                Ok::<_, Error>(compute_dedup_deletions(&batches, &pk_indices))
+            }))
+        };
+        let deleted = async move {
+            match deleted {
+                Some(task) => task.await,
+                None => Ok(RoaringBitmap::new()),
+            }
         };
 
         let uri = self.path_to_uri(path);
@@ -605,7 +615,7 @@ impl MemTableFlusher {
                             )
                             .await?;
                         }
-                        return Ok((total_rows, deleted, dataset));
+                        return Ok((total_rows, deleted.await?, dataset));
                     }
                     let physical_rows = dataset
                         .manifest()
@@ -647,7 +657,7 @@ impl MemTableFlusher {
                 .await?
             }
         };
-        Ok((total_rows, deleted, dataset))
+        Ok((total_rows, deleted.await?, dataset))
     }
 
     async fn write_generation(
@@ -669,8 +679,11 @@ impl MemTableFlusher {
             // The memtable is already in memory, so let page encodes run ahead
             // of the in-order writes and encode the pages of different batches
             // and columns in parallel.
+            // The memtable holds its batches until the flush completes, so the
+            // writer can keep them instead of copying.
             file_writer_options: Some(FileWriterOptions {
                 encode_ahead_batches: Some(ENCODE_AHEAD_BATCHES),
+                keep_original_array: Some(true),
                 ..Default::default()
             }),
             data_storage_version: Some(storage_version.to_selector()),
