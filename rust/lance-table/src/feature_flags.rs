@@ -63,8 +63,8 @@ pub const FLAG_COVERED_INDEX_METADATA: u64 = 1 << 7;
 pub const FLAG_MIXED_DATA_FILE_VERSIONS: u64 = 1 << 8;
 /// The table uses stable row ids and carries a fragment reuse index.
 ///
-/// Older release builds refuse this bit, even when they support stable row IDs
-/// and fragment reuse independently.
+/// Understood only by debug builds until support is released (see
+/// [`frag_reuse_with_stable_row_ids_enabled`]).
 pub const FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS: u64 = 1 << 9;
 /// Tagged FRI requires a reader that interprets its mappings and a writer that
 /// preserves them during maintenance. Legacy-only FRI does not set this bit.
@@ -965,10 +965,11 @@ fn validate_data_overlay_files_when(manifest: &Manifest, enabled: bool) -> Resul
     )))
 }
 
-/// Whether this build supports fragment reuse with stable row IDs.
+/// Debug builds only, with no environment override, until continuous recording
+/// and retention land. Hidden because it is removed then.
 #[doc(hidden)]
 pub fn frag_reuse_with_stable_row_ids_enabled() -> bool {
-    true
+    cfg!(debug_assertions)
 }
 
 /// Clear `flag` from `flags` when its gating feature is not enabled in this
@@ -2037,13 +2038,29 @@ mod tests {
     }
 
     #[test]
-    fn test_frag_reuse_with_stable_row_ids_flag_is_supported() {
-        // v12.0.0's unknown boundary. Subsequent builds originally required
-        // debug assertions for this flag.
+    fn test_frag_reuse_with_stable_row_ids_flag_release_gating() {
+        // v12.0.0's unknown boundary, so every released client refuses it.
         assert_eq!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, 512);
-        let flags = FLAG_STABLE_ROW_IDS | FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
-        assert!(can_read_dataset(flags));
-        assert!(can_write_dataset(flags));
+        let without_support = supported_flags_when(true, false);
+        assert_ne!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS & !without_support, 0);
+        assert_eq!(FLAG_STABLE_ROW_IDS & !without_support, 0);
+        let enabled = supported_flags_when(false, true);
+        assert_eq!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS & !enabled, 0);
+        for unrelated in [
+            FLAG_UNSTABLE_DATA_OVERLAY_FILES,
+            FLAG_FRAGMENT_TREE,
+            FLAG_UNKNOWN,
+        ] {
+            assert_ne!(unrelated & !enabled, 0);
+        }
+        assert_eq!(
+            can_read_dataset(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
+            frag_reuse_with_stable_row_ids_enabled()
+        );
+        assert_eq!(
+            can_write_dataset(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
+            frag_reuse_with_stable_row_ids_enabled()
+        );
     }
 
     #[test]

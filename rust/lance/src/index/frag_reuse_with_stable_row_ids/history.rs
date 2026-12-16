@@ -2470,6 +2470,7 @@ pub mod tests {
             .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap)
     }
 
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn test_empty_srid_fri_stamps_manual_manifest_flags() {
         use lance_table::format::ManifestBuildConfig;
@@ -2509,6 +2510,7 @@ pub mod tests {
         assert!(history(&reopened).await.is_empty());
     }
 
+    #[cfg(debug_assertions)]
     #[rstest]
     #[case::address_domain(true)]
     #[case::legacy_row_id_domain(false)]
@@ -2631,6 +2633,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[rstest]
     #[case::attached(false)]
     #[case::detached(true)]
