@@ -678,11 +678,9 @@ impl MemTableFlusher {
         // that the dense HNSW graph List columns overflow at scale).
         let write_params = WriteParams {
             max_rows_per_file: u32::MAX as usize,
-            // The memtable is already in memory, so let page encodes run ahead
-            // of the in-order writes and encode the pages of different batches
-            // and columns in parallel.
-            // The memtable holds its batches until the flush completes, so the
-            // writer can keep them instead of copying.
+            // The memtable holds its batches in memory until the flush
+            // completes, so the writer keeps them instead of copying and
+            // encodes the pages of different batches and columns in parallel.
             file_writer_options: Some(FileWriterOptions {
                 encode_ahead_batches: Some(ENCODE_AHEAD_BATCHES),
                 keep_original_array: Some(true),
