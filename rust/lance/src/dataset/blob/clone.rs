@@ -36,6 +36,10 @@ pub async fn copy_blob_columns(
         None => Default::default(),
     };
     let hook = Arc::new(LanceWriteSeedHook::new(source.session.clone()));
+    let copy_parallelism = crate::dataset::deep_clone_copy_parallelism_for_stores(
+        &source.table_state.object_store,
+        &store,
+    )?;
     Box::pin(
         lance_table_runtime::blob::copy_blob_columns_with_initial_lock(
             &source_table,
@@ -46,6 +50,7 @@ pub async fn copy_blob_columns(
             references,
             Some(hook),
             initial_lock,
+            copy_parallelism,
         ),
     )
     .await?;
