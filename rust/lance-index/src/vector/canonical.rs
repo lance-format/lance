@@ -144,7 +144,7 @@ pub fn canonical_distance_f32_x8_no_fma(metric: MetricType, a: &[f32], b: &[f32]
             if denom == 0.0_f32 {
                 Ok(1.0_f32)
             } else {
-                Ok(1.0_f32 - (canonical_dot_f32_x8_no_fma(a, b) / denom))
+                Ok((1.0_f32 - (canonical_dot_f32_x8_no_fma(a, b) / denom)).clamp(0.0_f32, 2.0_f32))
             }
         }
         other => Err(Error::not_supported(format!(
@@ -512,6 +512,16 @@ mod tests {
         assert_eq!(
             canonical_distance_f64_x8_no_fma(MetricType::L2, &q, &r).unwrap(),
             1.0_f32
+        );
+
+        // Self-match Cosine on [1.0_f32, 1.0_f32] where sqrt(2)^2 rounds below 2 in f32 must
+        // clamp to 0.0 rather than producing -1.1920929e-7 (which fails distance_range(0.0, ..)).
+        let c32 = [1.0_f32, 1.0_f32];
+        let raw_unclamped_f32 = 1.0_f32 - (2.0_f32 / (2.0_f32.sqrt() * 2.0_f32.sqrt()));
+        assert!(raw_unclamped_f32 < 0.0_f32);
+        assert_eq!(
+            canonical_distance_f32_x8_no_fma(MetricType::Cosine, &c32, &c32).unwrap(),
+            0.0_f32
         );
 
         // Self-match Cosine on [1.0, 5.0] where sqrt(26)^2 rounds below 26 must clamp to 0.0
