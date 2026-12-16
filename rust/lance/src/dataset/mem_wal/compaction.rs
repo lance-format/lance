@@ -77,6 +77,11 @@ pub const MEM_WAL_BASE_NAME_PREFIX: &str = "__mem_wal";
 /// with one `IN` list of this many values.
 const LOOKUP_CHUNK: usize = 8192;
 
+/// A pass whose distinct keys number at least the base's rows divided by this
+/// reads the base's key columns once instead of probing the index. Planning an
+/// `IN` list costs about as much per key as scanning ten to twenty base rows.
+const SCAN_LOOKUP_ROWS_PER_KEY: u64 = 16;
+
 /// A fragment id that never appears in a manifest, used only to name the
 /// deletion file of a fragment whose id is assigned at commit. The name is
 /// then pinned through [`DeletionFile::path`](lance_table::format::DeletionFile).
@@ -135,6 +140,24 @@ pub struct CompactByReferenceStats {
     pub removed_bases: usize,
     /// Commit attempts, counting the one that succeeded.
     pub attempts: u32,
+    /// Wall-clock time of each step of the pass.
+    pub timings: CompactByReferenceTimings,
+}
+
+/// Milliseconds a pass spent in each step. Steps that repeat on a commit
+/// conflict sum over the attempts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactByReferenceTimings {
+    /// Reading the SSTables' keys and resolving them newest-first.
+    pub read_keys_ms: u64,
+    /// Registering the generations' base paths (`UpdateBases`).
+    pub register_bases_ms: u64,
+    /// Looking up the incoming keys in the base.
+    pub lookup_ms: u64,
+    /// Writing deletion vectors and committing the `Update`.
+    pub commit_ms: u64,
+    /// Merging and committing the adopted index segments.
+    pub adopt_indexes_ms: u64,
 }
 
 /// Result of [`CompactSsTablesByReference::execute`].
@@ -288,6 +311,8 @@ impl CompactSsTablesByReference {
             .iter()
             .map(|field| field.id)
             .collect();
+        let mut timings = CompactByReferenceTimings::default();
+        let step = Instant::now();
         let mut loaded = Vec::with_capacity(sstables.len());
         for sstable in sstables {
             loaded.push(self.load(&dataset, sstable, &pk_ids).await?);
@@ -301,23 +326,31 @@ impl CompactSsTablesByReference {
             )
         };
 
+        timings.read_keys_ms = elapsed_ms(step);
+
         // After every SSTable is known to be adoptable, so a pass that falls
         // back to rewriting leaves no base path behind.
+        let step = Instant::now();
         let base_ids = self
             .ensure_bases(
                 &mut dataset,
                 &loaded,
                 self.retry_timeout.saturating_sub(started.elapsed()),
             )
-            .await?;
+            .await
+            .map_err(|error| in_step("registering base paths", error))?;
+        timings.register_bases_ms = elapsed_ms(step);
 
         let mut attempts = 0u32;
         loop {
             attempts += 1;
+            let step = Instant::now();
             let replaced = match &incoming {
                 Some(incoming) => lookup_base(&dataset, &pk_ids, incoming).await?,
                 None => RoaringTreemap::new(),
             };
+            timings.lookup_ms += elapsed_ms(step);
+            let step = Instant::now();
             let (new_fragments, adopted_rows) =
                 self.adopted_fragments(&dataset, &loaded, &base_ids).await?;
             let AppliedDeletions {
@@ -348,6 +381,7 @@ impl CompactSsTablesByReference {
                 .with_skip_auto_cleanup(true)
                 .execute(transaction)
                 .await;
+            timings.commit_ms += elapsed_ms(step);
             match committed {
                 Ok(committed) => {
                     let removed_bases = dataset
@@ -370,6 +404,7 @@ impl CompactSsTablesByReference {
                         adopted_index_segments: 0,
                         removed_bases,
                         attempts,
+                        timings: timings.clone(),
                     };
                     info!(
                         "compacted shard {} through generation {} by reference at version {} \
@@ -386,6 +421,7 @@ impl CompactSsTablesByReference {
                             .map(|(index, _)| (&loaded[*index], base_ids[*index]))
                             .collect::<Vec<_>>();
                         let remaining = self.retry_timeout.saturating_sub(started.elapsed());
+                        let step = Instant::now();
                         match adopt_index_segments(committed, &adopted, remaining).await {
                             Ok(Some((count, version))) => {
                                 stats.adopted_index_segments = count;
@@ -394,9 +430,11 @@ impl CompactSsTablesByReference {
                             Ok(None) => {}
                             Err(error) => warn!(
                                 "adopting SSTable index segments failed; indexes will catch \
-                                 up by append: {error}"
+                                 up by append: {}",
+                                in_step("adopting index segments", error)
                             ),
                         }
+                        stats.timings.adopt_indexes_ms = elapsed_ms(step);
                     }
                     return Ok(CompactByReferenceOutcome::Committed(stats));
                 }
@@ -433,7 +471,7 @@ impl CompactSsTablesByReference {
                         dataset.manifest().version
                     );
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(in_step("committing the update", error)),
             }
         }
     }
@@ -855,8 +893,24 @@ fn row_offsets(batch: &RecordBatch) -> Result<Vec<u32>> {
         .collect())
 }
 
-/// Live base rows holding an incoming key. Fragments the key's index covers
-/// are probed through it; the scan reads the key columns of the rest.
+fn elapsed_ms(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+
+/// Name the commit a pass gave up on in a contention error, keeping its kind.
+fn in_step(step: &str, error: Error) -> Error {
+    match error {
+        Error::TooMuchWriteContention { message, .. } => {
+            Error::too_much_write_contention(format!("{step}: {message}"))
+        }
+        error => error,
+    }
+}
+
+/// Live base rows holding an incoming key. A pass with few keys for the base's
+/// size probes the key's index with chunked `IN` lists, which scan the key
+/// columns of the fragments the index does not cover; a pass with many keys
+/// reads the base's key columns once.
 async fn lookup_base(
     dataset: &Dataset,
     pk_ids: &[i32],
@@ -866,14 +920,35 @@ async fn lookup_base(
         .iter()
         .map(|id| dataset.schema().field_path(*id))
         .collect::<Result<Vec<_>>>()?;
+    let base_rows: u64 = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
+        .sum();
+    let filters: Vec<Option<Expr>> =
+        if incoming.probe_values.len() as u64 * SCAN_LOOKUP_ROWS_PER_KEY >= base_rows {
+            vec![None]
+        } else {
+            incoming
+                .probe_values
+                .chunks(LOOKUP_CHUNK)
+                .map(|chunk| {
+                    Some(
+                        Expr::Column(Column::new_unqualified(columns[0].clone()))
+                            .in_list(chunk.iter().cloned().map(lit).collect(), false),
+                    )
+                })
+                .collect()
+        };
     let mut replaced = RoaringTreemap::new();
-    for chunk in incoming.probe_values.chunks(LOOKUP_CHUNK) {
-        let filter = Expr::Column(Column::new_unqualified(columns[0].clone()))
-            .in_list(chunk.iter().cloned().map(lit).collect(), false);
+    for filter in filters {
         let mut scanner = dataset.scan();
         scanner.project(&columns)?;
         scanner.with_row_address();
-        scanner.filter_expr(filter);
+        if let Some(filter) = filter {
+            scanner.filter_expr(filter);
+        }
         let mut stream = scanner.try_into_stream().await?;
         while let Some(batch) = stream.try_next().await? {
             let key_columns: Vec<ArrayRef> =

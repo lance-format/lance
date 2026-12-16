@@ -291,7 +291,8 @@ pub use api::{
     validate_maintained_indexes_with,
 };
 pub use compaction::{
-    CompactByReferenceOutcome, CompactByReferenceStats, CompactSsTablesByReference,
+    CompactByReferenceOutcome, CompactByReferenceStats, CompactByReferenceTimings,
+    CompactSsTablesByReference,
 };
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};
 pub use manifest::ShardManifestStore;

@@ -6648,7 +6648,9 @@ class LanceDataset(pa.dataset.Dataset):
             ``deleted_sstable_rows``, ``adopted_index_segments``,
             ``removed_bases`` (base paths of earlier adopted generations the
             pass's commit removed because it dropped their last reference),
-            and ``attempts``.
+            ``attempts``, and ``timings_ms``, the milliseconds spent in
+            ``read_keys``, ``register_bases``, ``lookup``, ``commit`` and
+            ``adopt_indexes``.
 
         Raises
         ------

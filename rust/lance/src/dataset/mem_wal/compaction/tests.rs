@@ -644,3 +644,26 @@ async fn test_rewriting_adopted_fragments_removes_their_bases() {
     assert_eq!(old.count_rows(None).await.unwrap(), 3);
     assert!(generation_base(&fixture, &old, &gen1).is_some());
 }
+
+#[tokio::test]
+async fn test_a_pass_with_few_keys_for_the_base_probes_the_index() {
+    // 2 keys against 200 base rows probe through `IN` lists; the passes above,
+    // whose keys are a large share of the base, read the key column instead.
+    let ids: Vec<i32> = (0..200).collect();
+    let fixture = Fixture::new(&ids).await;
+    let gen1 = fixture
+        .sstable(1, &[(7, Some("gen1_7")), (1000, Some("gen1_1000"))])
+        .await;
+
+    let outcome = fixture.compact(vec![gen1]).await.unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.deleted_base_rows, 1);
+    assert_eq!(stats.adopted_rows, 2);
+    let rows = fixture.rows().await;
+    assert_eq!(rows.len(), 201);
+    assert!(rows.contains(&(7, Some("gen1_7".to_string()))));
+    assert!(!rows.contains(&(7, Some("base_7".to_string()))));
+    assert!(rows.contains(&(1000, Some("gen1_1000".to_string()))));
+}
