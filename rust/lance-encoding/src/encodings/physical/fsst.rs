@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use arrow_array::OffsetSizeTrait;
+use arrow_buffer::BooleanBuffer;
 use fsst::fsst::{FSST_SYMBOL_TABLE_SIZE, FsstDecompressor, TrainedCompressor};
 use futures::{FutureExt, future::BoxFuture, future::join_all};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
@@ -320,7 +321,7 @@ impl FsstMiniBlockEncoder {
     }
 }
 
-/// A miniblock page at least this large compresses its values in parallel ranges
+/// A page at least this large compresses its values in parallel ranges
 /// under one symbol table. FSST costs several times more CPU per byte than block
 /// compression, so it splits pages well below the block compressors' threshold,
 /// and its stitching copies only the compressed output.
@@ -482,10 +483,11 @@ impl FsstPerValueEncoder {
     }
 }
 
-impl PerValueCompressor for FsstPerValueEncoder {
-    fn compress(&self, data: DataBlock) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
-        let compressed = FsstCompressed::fsst_compress(data)?;
-
+impl FsstPerValueEncoder {
+    fn compress_fsst_output(
+        &self,
+        compressed: FsstCompressed,
+    ) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
         let data_block = DataBlock::VariableWidth(compressed.data);
 
         let (binary_compressed, binary_array_encoding) = self.inner.compress(data_block)?;
@@ -494,6 +496,34 @@ impl PerValueCompressor for FsstPerValueEncoder {
             binary_compressed,
             EncodingUtils::fsst(binary_array_encoding, compressed.symbol_table),
         ))
+    }
+}
+
+impl PerValueCompressor for FsstPerValueEncoder {
+    fn compress(&self, data: DataBlock) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
+        let compressed = FsstCompressed::fsst_compress(data)?;
+        self.compress_fsst_output(compressed)
+    }
+
+    fn compress_with_validity_async(
+        self: Arc<Self>,
+        data: DataBlock,
+        _validity: Option<BooleanBuffer>,
+    ) -> BoxFuture<'static, Result<(PerValueDataBlock, CompressiveEncoding)>> {
+        async move {
+            let ranges = parallel_ranges(&data);
+            let compressed = match data {
+                DataBlock::VariableWidth(data) if ranges > 1 && data.bits_per_offset == 32 => {
+                    FsstCompressed::fsst_compress_parallel::<i32>(data, ranges).await?
+                }
+                DataBlock::VariableWidth(data) if ranges > 1 && data.bits_per_offset == 64 => {
+                    FsstCompressed::fsst_compress_parallel::<i64>(data, ranges).await?
+                }
+                data => return spawn_cpu(move || self.compress(data)).await,
+            };
+            spawn_cpu(move || self.compress_fsst_output(compressed)).await
+        }
+        .boxed()
     }
 }
 
@@ -942,7 +972,7 @@ mod tests {
 
     use super::{
         FsstBlockEncoder, FsstCompressed, FsstMiniBlockDecompressor, FsstMiniBlockEncoder,
-        PARALLEL_MIN_BYTES, map_fsst_error,
+        FsstPerValueEncoder, PARALLEL_MIN_BYTES, map_fsst_error,
     };
     use crate::{
         buffer::LanceBuffer,
@@ -951,10 +981,14 @@ mod tests {
             MiniBlockDecompressor, PlanarDecompressionStrategy,
         },
         data::DataBlock,
-        encodings::logical::primitive::miniblock::{
-            MiniBlockCompressionContext, MiniBlockCompressor,
+        encodings::logical::primitive::{
+            fullzip::{PerValueCompressor, PerValueDataBlock},
+            miniblock::{MiniBlockCompressionContext, MiniBlockCompressor},
         },
-        encodings::physical::{binary::BinaryMiniBlockDecompressor, value::ValueDecompressor},
+        encodings::physical::{
+            binary::{BinaryMiniBlockDecompressor, VariableEncoder},
+            value::ValueDecompressor,
+        },
         format::{EncodingUtils, metadata},
         testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data},
     };
@@ -991,6 +1025,37 @@ mod tests {
             format!("{:?}", parallel.chunks),
             format!("{:?}", serial.chunks)
         );
+    }
+
+    #[tokio::test]
+    async fn a_large_per_value_page_compresses_in_parallel_to_the_serial_bytes() {
+        let values = (0..16_000)
+            .map(|i| format!("passage {i} on topic {} ", i % 101).repeat(6))
+            .collect::<Vec<_>>();
+        let page = DataBlock::from_array(StringArray::from(values));
+        let DataBlock::VariableWidth(block) = &page else {
+            unreachable!()
+        };
+        assert!(block.data.len() >= PARALLEL_MIN_BYTES);
+
+        let encoder = Arc::new(FsstPerValueEncoder::new(Box::new(
+            VariableEncoder::default(),
+        )));
+        let (serial, serial_encoding) = encoder.compress(page.clone()).unwrap();
+        let (parallel, parallel_encoding) = encoder
+            .clone()
+            .compress_with_validity_async(page, None)
+            .await
+            .unwrap();
+
+        assert_eq!(parallel_encoding, serial_encoding);
+        let (PerValueDataBlock::Variable(parallel), PerValueDataBlock::Variable(serial)) =
+            (parallel, serial)
+        else {
+            panic!("FSST per-value compression returns variable-width blocks");
+        };
+        assert_eq!(parallel.data, serial.data);
+        assert_eq!(parallel.offsets, serial.offsets);
     }
 
     #[test]
