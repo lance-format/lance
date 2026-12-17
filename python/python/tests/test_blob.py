@@ -294,10 +294,12 @@ def test_blob_read_from_binary():
 def test_blob_read_from_binary_with_nulls():
     for blob_type in [pa.binary(), pa.large_binary()]:
         values = pa.array([b"foo", None, b""], type=blob_type)
-        files = list(BlobColumn(values))
-        assert files[1] is None
-        assert files[0].read() == b"foo"
-        assert files[2].read() == b""
+        files = iter(BlobColumn(values))
+        assert next(files).read() == b"foo"
+        missing, empty = files
+        assert missing is None
+        assert empty.read() == b""
+        assert list(files) == []
 
 
 def test_blob_reject_invalid_col():
