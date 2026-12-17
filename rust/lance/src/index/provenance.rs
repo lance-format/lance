@@ -1282,11 +1282,9 @@ pub(super) async fn validate_srid_merge_sources(
             continue;
         }
         let registered = historical.as_ref().or_else(|| {
-            registered.iter().find(|stored| {
-                same_physical_segment(stored, source)
-                    && stored.local_fragment_aliases == source.local_fragment_aliases
-                    && stored.minor_version == source.minor_version
-            })
+            registered
+                .iter()
+                .find(|stored| matches_merge_source(stored, source))
         });
         if let Some(physical) = registered.and_then(|stored| stored.fragment_bitmap.as_ref()) {
             unproven -= physical;
@@ -1536,6 +1534,12 @@ async fn unverified_coverage(
             super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
     }
     Ok(coverage)
+}
+
+fn matches_merge_source(stored: &IndexMetadata, source: &IndexMetadata) -> bool {
+    same_physical_segment(stored, source)
+        && stored.local_fragment_aliases == source.local_fragment_aliases
+        && stored.minor_version == source.minor_version
 }
 
 fn same_physical_segment(stored: &IndexMetadata, segment: &IndexMetadata) -> bool {

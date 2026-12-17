@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::{
     Freshness, History, Snapshot, StagedCoverageRecord, fragments_with_freshness,
-    fresh_fragments_in_history, has_overlay_newer_than, local_built_coverage,
+    fresh_fragments_in_history, has_overlay_newer_than, local_built_coverage, matches_merge_source,
     read_staged_coverage_record, same_physical_segment, validate_staged_coverage_record,
 };
 use crate::index::frag_reuse::{self, SegmentRemappingPlan};
@@ -482,12 +482,6 @@ impl HistoricalSource {
     }
 }
 
-fn matches_source(stored: &IndexMetadata, source: &IndexMetadata) -> bool {
-    same_physical_segment(stored, source)
-        && stored.local_fragment_aliases == source.local_fragment_aliases
-        && stored.minor_version == source.minor_version
-}
-
 /// Recover physical coverage for saved listings before admitting addresses from their files.
 pub(super) async fn restore_v0_merge_coverage(
     dataset: &Dataset,
@@ -496,6 +490,27 @@ pub(super) async fn restore_v0_merge_coverage(
     reuse: &CompactFragReuseIndex,
     entries: &mut [Option<IndexMetadata>],
 ) -> Result<()> {
+    let pending = prepare_merge_sources(dataset, sources, registered, reuse, entries).await?;
+    if !pending.is_empty() {
+        restore_historical_sources(
+            &mut History::new(dataset).await?,
+            reuse,
+            pending,
+            sources,
+            entries,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn prepare_merge_sources(
+    dataset: &Dataset,
+    sources: &mut [IndexMetadata],
+    registered: &[IndexMetadata],
+    reuse: &CompactFragReuseIndex,
+    entries: &mut [Option<IndexMetadata>],
+) -> Result<Vec<HistoricalSource>> {
     let mut pending = Vec::new();
     for (position, source) in sources.iter_mut().enumerate() {
         if let Some(lookup) = prepare_merge_source(
@@ -511,17 +526,7 @@ pub(super) async fn restore_v0_merge_coverage(
             pending.push(lookup);
         }
     }
-    if !pending.is_empty() {
-        restore_historical_sources(
-            &mut History::new(dataset).await?,
-            reuse,
-            pending,
-            sources,
-            entries,
-        )
-        .await?;
-    }
-    Ok(())
+    Ok(pending)
 }
 
 async fn prepare_merge_source(
@@ -546,7 +551,7 @@ async fn prepare_merge_source(
     }
     let stored = registered
         .iter()
-        .find(|stored| matches_source(stored, source));
+        .find(|stored| matches_merge_source(stored, source));
     if was_physical && stored.is_some() {
         return Ok(None);
     }
@@ -667,10 +672,9 @@ async fn restore_historical_sources(
             let Some(claimed) = &source.fragment_bitmap else {
                 continue;
             };
-            let Some(original) = indices
-                .iter()
-                .find(|original| original.base_id.is_none() && matches_source(original, source))
-            else {
+            let Some(original) = indices.iter().find(|original| {
+                original.base_id.is_none() && matches_merge_source(original, source)
+            }) else {
                 continue;
             };
             let mut projected: RoaringBitmap =
@@ -889,8 +893,9 @@ fn sources_with_fresh_destinations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::DatasetIndexExt;
     use crate::index::tests::support::write_two_int_column_dataset;
-    use crate::index::{CreateIndexBuilder, DatasetIndexExt};
+    use crate::utils::test::stage_index_segments;
     use lance_index::IndexType;
     use lance_index::frag_reuse::{FragDigest, FragReuseGroup, FragReuseIndexDetails};
     use lance_index::scalar::ScalarIndexParams;
@@ -914,82 +919,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_v0_merge_history_shares_each_listing_and_releases_snapshots() {
+    async fn test_v0_merge_history_shares_snapshots() -> Result<()> {
         let mut dataset = write_two_int_column_dataset("memory://", 4).await;
         let params = ScalarIndexParams::default();
-        let mut staged = Vec::new();
-        for id in [0, 1] {
-            staged.push(
-                CreateIndexBuilder::new(&mut dataset, &["id"], IndexType::BTree, &params)
-                    .name("idx".into())
-                    .fragments(vec![id])
-                    .execute_uncommitted()
-                    .await
-                    .unwrap(),
-            );
-        }
-        // Neither of the first two snapshots contains the staged files.
-        dataset
-            .create_index(&["carried"], IndexType::BTree, None, &params, false)
-            .await
-            .unwrap();
+        let staged = stage_index_segments(
+            &mut dataset,
+            "id",
+            IndexType::BTree,
+            &params,
+            "idx",
+            vec![0, 1],
+        )
+        .await;
+        let build = dataset.version_id();
         dataset
             .commit_existing_index_segments("idx", "id", staged)
-            .await
-            .unwrap();
+            .await?;
         let registered = dataset.version_id();
-        let mut saved = dataset.load_indices_by_name("idx").await.unwrap();
-        dataset.drop_index("idx").await.unwrap();
+        let originals = dataset.load_indices_by_name("idx").await?;
+        assert_eq!(originals.len(), 2);
+        dataset.drop_index("idx").await?;
 
-        // Model two saved projections whose originals occur in the same historical listing.
-        let versions = (1..=registered)
-            .map(|dataset_version| FragReuseVersion {
-                dataset_version,
-                groups: if dataset_version == registered {
-                    vec![group(&[0], &[10]), group(&[1], &[11])]
-                } else {
-                    vec![]
-                },
-            })
-            .collect();
+        // Both saved projections need the second listing to recover their original fragments.
+        let versions = vec![
+            FragReuseVersion {
+                dataset_version: build,
+                groups: vec![group(&[2], &[3])],
+            },
+            FragReuseVersion {
+                dataset_version: registered,
+                groups: vec![group(&[0], &[10]), group(&[1], &[11])],
+            },
+        ];
         let reuse = CompactFragReuseIndex::from_row_id_maps(
             Uuid::new_v4(),
             vec![],
             FragReuseIndexDetails { versions },
         );
-        let mut entries = vec![None; saved.len()];
-        let mut pending = Vec::new();
-        for (position, source) in saved.iter_mut().enumerate() {
-            reuse
-                .remap_fragment_bitmap(source.fragment_bitmap.as_mut().unwrap())
-                .unwrap();
-            pending.push(
-                prepare_merge_source(
-                    &dataset,
-                    source,
-                    &[],
-                    &reuse,
-                    position,
-                    &mut entries[position],
-                )
-                .await
-                .unwrap()
-                .unwrap(),
-            );
+        let mut saved = originals.clone();
+        for source in &mut saved {
+            reuse.remap_fragment_bitmap(source.fragment_bitmap.as_mut().unwrap())?;
         }
-        assert_eq!(pending.len(), 2);
-        let mut history = History::new(&dataset).await.unwrap();
-        restore_historical_sources(&mut history, &reuse, pending, &mut saved, &mut entries)
-            .await
-            .unwrap();
-        assert_eq!(history.checkout_count, registered as usize);
+        let mut entries = vec![None; saved.len()];
+        let pending =
+            prepare_merge_sources(&dataset, &mut saved, &[], &reuse, &mut entries).await?;
+        let mut history = History::new(&dataset).await?;
+        restore_historical_sources(&mut history, &reuse, pending, &mut saved, &mut entries).await?;
+        assert_eq!(saved, originals);
+        assert!(entries.into_iter().eq(originals.into_iter().map(Some)));
+        assert_eq!(history.checkout_count, 2);
         assert_eq!(history.peak_snapshots, 2);
         assert_eq!(history.snapshots.len(), 1);
-        for (source, entry) in saved.iter().zip(entries) {
-            let original = entry.unwrap();
-            assert_eq!(source.uuid, original.uuid);
-            assert_eq!(source.fragment_bitmap, original.fragment_bitmap);
-        }
+        Ok(())
     }
 
     #[rstest]
