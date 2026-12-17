@@ -633,6 +633,16 @@ async fn legacy_vector_index_is_extended_in_its_own_domain() {
     }
     assert_all_segments_are_row_id_domain(&dataset, "after create").await;
 
+    // Opting in afterwards changes only fresh builds: the delta and the
+    // compaction remap below take the existing segment's domain, not the key's.
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            "true",
+        )])
+        .await
+        .unwrap();
+
     // New rows join the legacy index as a delta rather than forcing a retrain.
     let (more, _) = make_seeded_vector_batch(64);
     dataset

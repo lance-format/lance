@@ -1215,23 +1215,7 @@ async fn commit_transaction_inner(
                     transaction_file,
                     &attempt_build_config,
                     read_version_state,
-                );
-                // Refusals raised while building the manifest (a set of index
-                // segments that cannot coexist, say) are final, like the
-                // validations below, so this attempt's transaction file is
-                // orphaned and cleaned up rather than left behind.
-                let built = match built {
-                    Ok(built) => built,
-                    Err(error) => {
-                        cleanup_transaction_file(
-                            object_store,
-                            &dataset.state.base,
-                            &current_transaction_file,
-                        )
-                        .await;
-                        return Err(error);
-                    }
-                };
+                )?;
                 // Only a rejection can come from a concurrent commit; Unsupported
                 // and Internal would recur on retry. At the read version the
                 // replay would repeat this apply.
@@ -1267,18 +1251,7 @@ async fn commit_transaction_inner(
                     }
                     built => built.map_err(Error::from),
                 };
-                let (manifest, mut indices) = match built {
-                    Ok(built) => built,
-                    Err(error) => {
-                        cleanup_transaction_file(
-                            object_store,
-                            &dataset.state.base,
-                            &current_transaction_file,
-                        )
-                        .await;
-                        return Err(error);
-                    }
-                };
+                let (manifest, mut indices) = built?;
                 finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
                 (manifest, indices)
             }

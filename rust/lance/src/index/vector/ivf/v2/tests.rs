@@ -10953,8 +10953,7 @@ async fn multi_fragment_stable_row_id_dataset(uri: &str, rows: usize) -> (Datase
 }
 
 /// Stable row ids alone keep a new vector index in the row-id domain: only
-/// the dataset's opt-in moves a build to row addresses. A segment built
-/// before the opt-in is withdrawn keeps the domain it was built in.
+/// the dataset's opt-in moves a build to row addresses.
 #[tokio::test]
 async fn test_vector_index_stays_in_row_id_domain_without_opt_in() {
     const ROWS: usize = 64;
@@ -10986,6 +10985,77 @@ async fn test_vector_index_stays_in_row_id_domain_without_opt_in() {
             && !columns.contains(&lance_core::ROW_ADDR.to_string()),
         "a row-id-domain auxiliary file names its identity column {ROW_ID}: {columns:?}"
     );
+}
+
+/// An address-domain index keeps its domain after the opt-in is withdrawn:
+/// the delta an append adds and the segments compaction remaps take the
+/// existing segments' domain, not the key's. Otherwise one index would mix
+/// row ids and row addresses.
+#[tokio::test]
+async fn test_vector_index_keeps_row_addr_domain_after_opt_in_withdrawn() {
+    const ROWS: usize = 64;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".to_owned()),
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            None,
+        )])
+        .await
+        .unwrap();
+
+    async fn assert_all_segments_are_row_addr_domain(dataset: &Dataset, stage: &str) {
+        let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+        assert!(!segments.is_empty());
+        for segment in &segments {
+            assert_eq!(
+                segment.index_version,
+                lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION as i32,
+                "{stage}: segment {}",
+                segment.uuid
+            );
+            assert!(segment.results_are_row_addrs(), "{stage}: {}", segment.uuid);
+            let columns = aux_file_columns(dataset, &segment.uuid.to_string()).await;
+            assert!(
+                columns.contains(&lance_core::ROW_ADDR.to_string()),
+                "{stage}: segment {} names its identity {columns:?}",
+                segment.uuid
+            );
+        }
+    }
+
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset.load_indices_by_name("vec_idx").await.unwrap().len(),
+        2,
+        "the append should add a delta segment"
+    );
+    assert_all_segments_are_row_addr_domain(&dataset, "after optimize").await;
+
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_all_segments_are_row_addr_domain(&dataset, "after compact").await;
 }
 
 /// A segment whose auxiliary file names its identity column for one domain

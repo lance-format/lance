@@ -146,10 +146,7 @@ class VectorIndexReader:
 
         On a dataset with stable row IDs, new vector indices are currently
         built in the row-id domain. Without stable row IDs the two domains
-        coincide. (An experimental, test-only dataset config key,
-        ``lance.vector_index.row_addr_domain``, switches new builds to the
-        row-address domain. It is not a supported option and will be removed
-        without deprecation once the row-address domain becomes the default.)
+        coincide.
 
         Returns
         -------
