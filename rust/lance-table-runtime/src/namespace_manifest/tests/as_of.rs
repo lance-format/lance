@@ -3,6 +3,8 @@
 
 use super::*;
 
+type ExpectedPage = (Option<&'static str>, ListTableVersionsResponse);
+
 #[derive(Debug)]
 struct AsOfHistory {
     uri: String,
@@ -10,7 +12,7 @@ struct AsOfHistory {
     exact: TableVersion,
     storage: bool,
     options: Option<HashMap<String, String>>,
-    pages: std::sync::Mutex<std::collections::VecDeque<ListTableVersionsResponse>>,
+    pages: std::sync::Mutex<std::collections::VecDeque<ExpectedPage>>,
 }
 
 #[async_trait]
@@ -53,28 +55,49 @@ impl LanceNamespace for AsOfHistory {
         assert_eq!(request.branch, self.branch);
         assert_eq!(request.descending, Some(true));
         assert!(matches!(request.limit, Some(1..=16)));
-        let mut pages = self.pages.lock().unwrap();
-        let second_page = pages.len() == 1 && pages[0].page_token.is_some();
-        assert_eq!(
-            request.page_token.as_deref(),
-            second_page.then_some("older")
-        );
-        Ok(pages.pop_front().unwrap())
+        let (token, page) = self
+            .pages
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected page request");
+        assert_eq!(request.page_token.as_deref(), token);
+        Ok(page)
     }
 }
 
 #[rstest::rstest]
-#[case::managed("managed", false, false)]
-#[case::explicit("explicit", true, false)]
-#[case::relocated("changed", true, true)]
+#[case::managed(false, ("user_agent", "asof-review"), None, false)]
+#[case::explicit(true, ("user_agent", "asof-review"), None, false)]
+#[case::scheduler(true, ("scheduler_error_mode", "fail_fast"), None, false)]
+#[case::timeout(true, ("connect_timeout", "5s"), None, false)]
+#[case::content_type(true, ("default_content_type", "application/octet-stream"), None, false)]
+#[case::pool(true, ("pool_idle_timeout", "30s"), None, false)]
+#[case::block_size(true, ("block_size", "2048"), None, false)]
+#[case::refresh(true, ("refresh_offset_millis", "60000"), None, false)]
+#[case::http2(true, ("http2_only", "true"), None, false)]
+#[case::fsync(true, ("local_fsync", "true"), None, false)]
+#[case::coordination(true, ("local_tag_external_coordination", "true"), None, false)]
+#[case::relocated(true, ("user_agent", "asof-review"), Some("changed"), true)]
+#[case::withdrawn(true, ("endpoint", "original"), None, true)]
+#[case::caller_endpoint(false, ("endpoint", "original"), None, false)]
+#[case::proxy(true, ("proxy_url", "original"), None, true)]
 #[tokio::test]
 async fn managed_as_of_keeps_caller_storage_options(
-    #[case] authority: &str,
     #[case] explicit: bool,
+    #[case] option: (&str, &str),
+    #[case] catalog_endpoint: Option<&str>,
     #[case] relocated: bool,
 ) {
     use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
-    let uri = format!("shared-memory://asof-{authority}/t.lance");
+    let local = option
+        .0
+        .starts_with("local_")
+        .then(|| tempfile::tempdir().unwrap());
+    let uri = match &local {
+        Some(dir) => dir.path().join("t.lance").to_str().unwrap().to_owned(),
+        None => format!("shared-memory://asof-{}/t.lance", uuid::Uuid::new_v4()),
+    };
     let source = crate::test_util::test_commit_table_at_uri(&uri, 2, 2).await;
     let exact = TableVersion::new(1, source.manifest_location().path.to_string());
     let catalog = Arc::new(AsOfHistory {
@@ -82,8 +105,8 @@ async fn managed_as_of_keeps_caller_storage_options(
         branch: None,
         exact: exact.clone(),
         storage: false,
-        options: relocated.then(|| HashMap::from([("endpoint".into(), "changed".into())])),
-        pages: std::sync::Mutex::new([ListTableVersionsResponse::new(vec![exact])].into()),
+        options: catalog_endpoint.map(|value| HashMap::from([("endpoint".into(), value.into())])),
+        pages: std::sync::Mutex::new([(None, ListTableVersionsResponse::new(vec![exact]))].into()),
     });
     let id = vec!["t".into()];
     let builder = if explicit {
@@ -101,7 +124,7 @@ async fn managed_as_of_keeps_caller_storage_options(
             .unwrap()
     };
     let table = builder
-        .with_storage_option("scheduler_error_mode", "fail_fast")
+        .with_storage_option(option.0, option.1)
         .with_version(1)
         .load()
         .await
@@ -128,7 +151,16 @@ enum HistoryCase {
     Predicate,
     Storage,
     Token,
+    DetachedPages,
+    DetachedCycle,
     Pruned,
+    Unboarded,
+    Sparse,
+    Empty,
+    Shadowed,
+    Archive,
+    StaleArchive,
+    Duplicate,
     Staged,
     Missing,
     WrongBranch,
@@ -145,6 +177,13 @@ use ManifestNamingScheme::{V1, V2};
 #[case::sibling(HistoryCase::Sibling, Some("dev"), V2, Ok(2))]
 #[case::migrated(HistoryCase::Migrated, None, V2, Ok(2))]
 #[case::pruned(HistoryCase::Pruned, None, V2, Ok(1))]
+#[case::unboarded(HistoryCase::Unboarded, None, V1, Ok(2))]
+#[case::sparse(HistoryCase::Sparse, Some("dev"), V2, Ok(2))]
+#[case::empty(HistoryCase::Empty, None, V2, Ok(2))]
+#[case::shadowed(HistoryCase::Shadowed, None, V2, Ok(1))]
+#[case::archive(HistoryCase::Archive, None, V1, Ok(1))]
+#[case::stale_archive(HistoryCase::StaleArchive, None, V2, Ok(1))]
+#[case::duplicate(HistoryCase::Duplicate, None, V2, Ok(1))]
 #[case::staged(HistoryCase::Staged, None, V2, Err("committed manifest"))]
 #[case::missing(HistoryCase::Missing, None, V2, Err("2.manifest"))]
 #[case::branch(HistoryCase::WrongBranch, Some("dev"), V2, Err("branch"))]
@@ -152,6 +191,8 @@ use ManifestNamingScheme::{V1, V2};
 #[case::repeated(HistoryCase::Repeated, None, V2, Err("descending"))]
 #[case::relocated(HistoryCase::Relocated, None, V2, Err("opened location"))]
 #[case::token(HistoryCase::Token, None, V2, Err("did not advance"))]
+#[case::detached_pages(HistoryCase::DetachedPages, None, V2, Ok(2))]
+#[case::detached_cycle(HistoryCase::DetachedCycle, None, V2, Err("did not advance"))]
 #[case::storage(HistoryCase::Storage, None, V2, Ok(1))]
 #[case::predicate(HistoryCase::Predicate, None, V2, Err("predicate"))]
 #[case::mismatch(HistoryCase::Mismatch, None, V2, Err("does not match"))]
@@ -190,10 +231,44 @@ async fn managed_as_of(
             path = root.path.clone().join("registered").join("2.manifest");
             match case {
                 HistoryCase::Pruned => continue,
+                HistoryCase::Archive | HistoryCase::StaleArchive | HistoryCase::Duplicate => {
+                    // Numbered lookup ignores recursive listings and prefers V2 to V1.
+                    let extra = if matches!(case, HistoryCase::Duplicate) {
+                        V1.manifest_path(&state.base, version)
+                    } else {
+                        state
+                            .base
+                            .clone()
+                            .join("_versions")
+                            .join("archive")
+                            .join("2.manifest")
+                    };
+                    write_manifest_file_to_path(store, &mut manifest, None, &extra, None)
+                        .await
+                        .unwrap();
+                    if !matches!(case, HistoryCase::Archive) {
+                        let canonical = V2.manifest_path(&state.base, version);
+                        manifest.set_timestamp(4);
+                        write_manifest_file_to_path(store, &mut manifest, None, &canonical, None)
+                            .await
+                            .unwrap();
+                    }
+                    continue;
+                }
                 HistoryCase::Sibling | HistoryCase::Mismatch => {
                     path = Path::from("sibling/2.manifest")
                 }
-                HistoryCase::Migrated => path = scheme.manifest_path(&state.base, version),
+                HistoryCase::Migrated
+                | HistoryCase::Unboarded
+                | HistoryCase::Sparse
+                | HistoryCase::Empty => path = scheme.manifest_path(&state.base, version),
+                HistoryCase::Shadowed => {
+                    let canonical = scheme.manifest_path(&state.base, version);
+                    write_manifest_file_to_path(store, &mut manifest, None, &canonical, None)
+                        .await
+                        .unwrap();
+                    manifest.set_timestamp(4);
+                }
                 HistoryCase::Staged => path = Path::from(format!("{path}-stage")),
                 HistoryCase::WrongBranch => manifest.branch = None,
                 HistoryCase::WrongVersion => manifest.version = 1,
@@ -204,6 +279,9 @@ async fn managed_as_of(
             write_manifest_file_to_path(store, &mut manifest, None, &path, None)
                 .await
                 .unwrap();
+        }
+        if version == 2 && matches!(case, HistoryCase::Sparse) {
+            continue;
         }
         if version == 2 && matches!(case, HistoryCase::Migrated) {
             path = V1.manifest_path(&state.base, version);
@@ -216,6 +294,10 @@ async fn managed_as_of(
         .insert(0, TableVersion::new(-2, "detached.manifest".into()));
     first.page_token = Some("older".into());
     let mut second = ListTableVersionsResponse::new(vec![records.remove(0)]);
+    if matches!(case, HistoryCase::Sparse) {
+        // An unreadable older registration must not hide v2 in the gap.
+        second.versions[0].manifest_path = root.path.clone().join("missing/1.manifest").to_string();
+    }
     if matches!(case, HistoryCase::Repeated) {
         second.versions[0].version = 3;
     }
@@ -239,6 +321,50 @@ async fn managed_as_of(
     } else {
         scheme.manifest_path(&state.base, 3)
     };
+    let mut pages = std::collections::VecDeque::from([(None, first)]);
+    if matches!(case, HistoryCase::Unboarded | HistoryCase::Empty) {
+        let page = &mut pages[0].1;
+        page.page_token = None;
+        if matches!(case, HistoryCase::Empty) {
+            page.versions.clear();
+        }
+    } else if matches!(case, HistoryCase::Shadowed) {
+        second.versions.extend(records);
+        second.page_token = None;
+        pages.push_back((Some("older"), second));
+    } else if matches!(
+        case,
+        HistoryCase::DetachedPages | HistoryCase::DetachedCycle
+    ) {
+        let detached = |next: &str| {
+            let mut page = ListTableVersionsResponse::new(vec![TableVersion::new(
+                -2,
+                "detached.manifest".into(),
+            )]);
+            page.page_token = Some(next.into());
+            page
+        };
+        pages.push_back((Some("older"), detached("middle")));
+        if matches!(case, HistoryCase::DetachedCycle) {
+            // A fourth request would revisit the first detached page.
+            pages.push_back((Some("middle"), detached("older")));
+        } else {
+            pages.push_back((Some("middle"), detached("attached")));
+            pages.push_back((Some("attached"), second));
+        }
+    } else {
+        pages.push_back((Some("older"), second));
+    }
+    if matches!(case, HistoryCase::Unboarded) {
+        // An unpublished physical version above the catalog head is ineligible.
+        let mut future = table.manifest.as_ref().clone();
+        future.version = 4;
+        future.set_timestamp(1);
+        let path = scheme.manifest_path(&state.base, 4);
+        write_manifest_file_to_path(store, &mut future, None, &path, None)
+            .await
+            .unwrap();
+    }
     let before = store.read_one_all(&preserved).await.unwrap();
     let catalog = Arc::new(AsOfHistory {
         uri: if matches!(case, HistoryCase::Relocated) {
@@ -250,7 +376,7 @@ async fn managed_as_of(
         exact,
         options: None,
         storage: matches!(case, HistoryCase::Storage),
-        pages: std::sync::Mutex::new([first, second].into()),
+        pages: std::sync::Mutex::new(pages),
     });
     state.commit_handler = Arc::new(ExternalManifestCommitHandler {
         external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
@@ -259,7 +385,20 @@ async fn managed_as_of(
             root.path,
         )),
     });
-    let physical = if matches!(case, HistoryCase::Migrated | HistoryCase::Staged) {
+    let physical = if matches!(
+        case,
+        HistoryCase::Unboarded | HistoryCase::StaleArchive | HistoryCase::Duplicate
+    ) {
+        4
+    } else if matches!(
+        case,
+        HistoryCase::Migrated
+            | HistoryCase::Staged
+            | HistoryCase::Sparse
+            | HistoryCase::Empty
+            | HistoryCase::Shadowed
+            | HistoryCase::Archive
+    ) {
         3
     } else {
         2
@@ -273,9 +412,10 @@ async fn managed_as_of(
         assert_eq!(actual, Err(expected.unwrap_err()));
         return;
     }
-    let actual = state
-        .version_as_of_matching(|time| Ok::<_, ()>(time.timestamp_subsec_nanos() < 3))
-        .await;
+    // The Python executor requires a Send future for the embedded predicate.
+    let lookup =
+        state.version_as_of_matching(|time| Ok::<_, ()>(time.timestamp_subsec_nanos() < 3));
+    let actual = futures::FutureExt::boxed(lookup).await;
     assert_eq!(store.read_one_all(&preserved).await.unwrap(), before);
     match expected {
         Ok(version) => assert_eq!(actual.unwrap(), Ok(Some(version))),

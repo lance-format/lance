@@ -962,8 +962,10 @@ pub enum InitialManifestPublication {
 }
 
 /// Registered versions and their manifest timestamps, newest version first.
+/// A listing error stops traversal immediately. A manifest read error only
+/// applies once lookup reaches that version, after any newer storage-only gap.
 #[doc(hidden)]
-pub type VersionTimestamps<'a> = BoxStream<'a, Result<(u64, DateTime<Utc>)>>;
+pub type VersionTimestamps<'a> = BoxStream<'a, Result<(u64, Result<DateTime<Utc>>)>>;
 
 /// Catalog responsible for protecting a table's tagged snapshots.
 #[lance_derive::async_trait]

@@ -21,7 +21,9 @@ use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
 use lance_table::io::{
-    commit::{CommitHandler, ManifestLocation, VERSIONS_DIR, VersionTagResolver},
+    commit::{
+        CommitHandler, ManifestLocation, ManifestNamingScheme, VERSIONS_DIR, VersionTagResolver,
+    },
     manifest::read_manifest,
 };
 use lance_table::transaction::Transaction;
@@ -961,48 +963,64 @@ impl TableState {
         &self,
         mut matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
     ) -> Result<std::result::Result<Option<u64>, E>> {
-        if let Some(mut timestamps) =
-            self.commit_handler
-                .version_tag_resolver()
-                .and_then(|catalog| {
-                    catalog.registered_timestamps(
+        let registered = self
+            .commit_handler
+            .version_tag_resolver()
+            .and_then(|catalog| {
+                catalog
+                    .registered_timestamps(
                         &self.base,
                         &self.uri,
                         &self.object_store,
                         self.session.store_registry(),
                         self.store_params.as_deref(),
                     )
-                })
-        {
-            while let Some((version, timestamp)) = timestamps.try_next().await? {
-                match matches_timestamp(timestamp) {
-                    Ok(true) => return Ok(Ok(Some(version))),
-                    Ok(false) => (),
-                    Err(error) => return Ok(Err(error)),
-                }
-            }
-            return Ok(Ok(None));
-        }
-
-        // Keep the cost of recent lookups within the existing 16-version fast path.
-        const RECENT_VERSIONS: usize = 16;
-        // External stores can list detached versions alongside branch history.
+                    .map(|timestamps| (catalog, timestamps))
+            });
+        let branch = registered
+            .as_ref()
+            .map(|(catalog, _)| {
+                BranchLocation::branch_of(catalog.table_identity().2.as_ref(), self.base.as_ref())
+            })
+            .transpose()?;
+        let branch = branch.as_ref();
+        let managed = registered.is_some();
+        // An unregistered numbered checkout only probes canonical manifest keys.
+        // A recursive listing can also contain archives with matching filenames.
         let mut locations = self
             .commit_handler
             .list_manifest_locations(&self.base, &self.object_store, true)
             .try_filter(|location| {
-                std::future::ready(!lance_table::format::is_detached_version(location.version))
+                std::future::ready(
+                    !lance_table::format::is_detached_version(location.version)
+                        && (!managed
+                            || location.path
+                                == location
+                                    .naming_scheme
+                                    .manifest_path(&self.base, location.version)),
+                )
             })
-            .fuse();
-        let recent: Vec<ManifestLocation> = locations
-            .by_ref()
-            .take(RECENT_VERSIONS)
-            .try_collect()
-            .await?;
-
+            .peekable();
         let read = |location: Result<ManifestLocation>| async move {
             let location = location?;
+            // Match numbered checkout during a V1 to V2 naming migration. A
+            // stale V1 copy must never supply the timestamp of a V2 snapshot.
+            if managed
+                && location.naming_scheme == ManifestNamingScheme::V1
+                && self
+                    .object_store
+                    .exists(&ManifestNamingScheme::V2.manifest_path(&self.base, location.version))
+                    .await?
+            {
+                return Ok(None);
+            }
             match read_manifest(&self.object_store, &location.path, location.size).await {
+                Ok(manifest) if branch.is_some_and(|expected| *expected != manifest.branch) => {
+                    Err(Error::corrupt_file(
+                        location.path,
+                        format!("expected branch {branch:?}, found {:?}", manifest.branch),
+                    ))
+                }
                 Ok(manifest) if manifest.version == location.version => {
                     Ok(Some((location.version, manifest.timestamp())))
                 }
@@ -1018,24 +1036,63 @@ impl TableState {
                 Err(error) => Err(error),
             }
         };
-        let window = self.object_store.io_parallelism();
-        // Keep the original listing cursor even if cleanup removes versions from the recent page.
-        let mut candidates = stream::iter(recent.into_iter().map(Ok))
-            .map(read)
-            .buffered(window.min(RECENT_VERSIONS))
-            .chain(locations.map(read).buffered(window));
-
-        while let Some(candidate) = candidates.try_next().await? {
-            let Some((version, timestamp)) = candidate else {
-                continue;
+        // Numbered checkout can register individual older versions, leaving gaps.
+        // Keep one descending storage cursor for all gaps and unregistered history.
+        // The first registration caps the search. Never read its physical duplicate.
+        let mut before = None;
+        let mut registered = registered.map(|(_, timestamps)| timestamps);
+        loop {
+            let next = match &mut registered {
+                Some(timestamps) => timestamps.try_next().await?,
+                None => None,
             };
-            match matches_timestamp(timestamp) {
+            let lower = next.as_ref().map_or(0, |(version, _)| *version);
+            if before.map_or(next.is_none(), |upper| lower + 1 < upper) {
+                // Leave the first entry at or below the boundary for the next gap.
+                let mut locations = stream::poll_fn(|cx| {
+                    let cursor = std::pin::Pin::new(&mut locations);
+                    if matches!(std::task::ready!(cursor.poll_peek(cx)), Some(Ok(m)) if m.version <= lower) {
+                        return std::task::Poll::Ready(None);
+                    }
+                    locations.poll_next_unpin(cx)
+                })
+                .try_filter(|m| std::future::ready(before.is_none_or(|upper| m.version < upper)))
+                .fuse();
+
+                const RECENT_VERSIONS: usize = 16;
+                let recent: Vec<ManifestLocation> = locations
+                    .by_ref()
+                    .take(RECENT_VERSIONS)
+                    .try_collect()
+                    .await?;
+                let window = self.object_store.io_parallelism();
+                // Keep the original listing cursor even if cleanup removes versions from the recent page.
+                let mut candidates = stream::iter(recent.into_iter().map(Ok))
+                    .map(read)
+                    .buffered(window.min(RECENT_VERSIONS))
+                    .chain(locations.map(read).buffered(window));
+
+                while let Some(candidate) = candidates.try_next().await? {
+                    let Some((version, timestamp)) = candidate else {
+                        continue;
+                    };
+                    match matches_timestamp(timestamp) {
+                        Ok(true) => return Ok(Ok(Some(version))),
+                        Ok(false) => (),
+                        Err(error) => return Ok(Err(error)),
+                    }
+                }
+            }
+            let Some((version, timestamp)) = next else {
+                return Ok(Ok(None));
+            };
+            match matches_timestamp(timestamp?) {
                 Ok(true) => return Ok(Ok(Some(version))),
-                Ok(false) => (),
+                Ok(false) if version == 1 => return Ok(Ok(None)),
+                Ok(false) => before = Some(version),
                 Err(error) => return Ok(Err(error)),
             }
         }
-        Ok(Ok(None))
     }
 
     /// Get one page of versions in the current version history.

@@ -2860,9 +2860,10 @@ impl Dataset {
     /// timestamp is strictly earlier than `cutoff`.
     ///
     /// Detached versions are skipped. Storage listings skip manifests removed
-    /// during lookup. Independently managed tables use the catalog's history
-    /// and fail if a registered manifest is missing or still staged. Keep the
-    /// table registration stable through lookup and checkout.
+    /// during lookup. Independently managed tables prefer registered versions
+    /// and use storage for gaps and history predating registration. A missing
+    /// or staged registered manifest is an error. Keep the table registration
+    /// stable through lookup and checkout.
     /// Returns `None` if no retained version qualifies. Concurrent cleanup can
     /// also remove the returned version before it is checked out.
     /// Returns [`Error::RefNotFound`] if the handle's branch has been deleted or

@@ -9,8 +9,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_io::object_store::{
-    EXPIRES_AT_MILLIS_KEY, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
-    parse_base_scoped_key, uri_to_url,
+    EXPIRES_AT_MILLIS_KEY, OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION, ObjectStore,
+    ObjectStoreParams, ObjectStoreRegistry, REFRESH_OFFSET_MILLIS_KEY, parse_base_scoped_key,
+    uri_to_url,
 };
 use lance_namespace::LanceNamespace;
 use lance_namespace::models::{
@@ -196,21 +197,7 @@ impl LanceNamespaceExternalManifestStore {
         let mut storage_options = table.storage_options;
         if let (Some(keys), Some(opened)) = (caller_keys, opened_options) {
             for (key, value) in opened {
-                // Explicit handlers can receive an already merged map. Only
-                // restore known client tuning when the origin is unavailable.
-                if keys.contains(key)
-                    || matches!(
-                        key.to_ascii_lowercase().as_str(),
-                        "scheduler_error_mode"
-                            | "download_retry_count"
-                            | "client_max_retries"
-                            | "client_retry_timeout"
-                            | "client_backoff_init_ms"
-                            | "client_backoff_max_ms"
-                            | "client_backoff_base"
-                            | "object_store_cache_prune_threshold"
-                    )
-                {
+                if keys.contains(key) || is_client_tuning(key, object_store) {
                     storage_options
                         .get_or_insert_with(HashMap::new)
                         .entry(key.clone())
@@ -243,7 +230,7 @@ impl LanceNamespaceExternalManifestStore {
         branch: Option<&str>,
         store: &ObjectStore,
         record: TableVersion,
-    ) -> Result<(u64, DateTime<Utc>)> {
+    ) -> Result<DateTime<Utc>> {
         let version = record.version as u64;
         let mut location = Self::manifest_location(version, record)?;
         // Outside the table root the path alone cannot tie this object to the
@@ -291,7 +278,7 @@ impl LanceNamespaceExternalManifestStore {
                 location.size, location.path, manifest.version, manifest.branch
             )));
         }
-        Ok((version, manifest.timestamp()))
+        Ok(manifest.timestamp())
     }
 
     async fn tagged_manifest(
@@ -366,6 +353,45 @@ fn retention_location(url: &Url) -> (&str, &str, &str) {
     )
 }
 
+// Explicit handlers can receive an already merged map from a binding. Without
+// provenance, only restore tuning that cannot select a different store. In
+// particular, a missing endpoint, proxy or provider option may be a withdrawal.
+fn is_client_tuning(key: &str, store: &ObjectStore) -> bool {
+    let key = key.to_ascii_lowercase();
+    if matches!(
+        key.as_str(),
+        "local_fsync" | "local_tag_external_coordination"
+    ) {
+        return store.is_local();
+    }
+    matches!(
+        key.as_str(),
+        "scheduler_error_mode"
+            | "download_retry_count"
+            | "client_max_retries"
+            | "client_retry_timeout"
+            | "client_backoff_init_ms"
+            | "client_backoff_max_ms"
+            | "client_backoff_base"
+            | OBJECT_STORE_CACHE_PRUNE_THRESHOLD_OPTION
+            | REFRESH_OFFSET_MILLIS_KEY
+            | "block_size"
+            | "default_content_type"
+            | "user_agent"
+            | "connect_timeout"
+            | "read_timeout"
+            | "timeout"
+            | "pool_idle_timeout"
+            | "pool_max_idle_per_host"
+            | "http1_only"
+            | "http2_only"
+            | "http2_keep_alive_interval"
+            | "http2_keep_alive_timeout"
+            | "http2_keep_alive_while_idle"
+            | "http2_max_frame_size"
+    )
+}
+
 // The URI and store prefix omit provider-specific routing options. Before
 // deletion, require an exact match for the primary store except for credentials
 // that the namespace can rotate. Merging options would hide withdrawals.
@@ -434,10 +460,11 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
             return None;
         }
         const PAGE_SIZE: usize = 16;
-        let pages = stream::try_unfold(Some((None::<String>, None)), move |cursor| {
+        let start = (None::<String>, None, HashSet::<String>::new());
+        let pages = stream::try_unfold(Some(start), move |cursor| {
             let registry = registry.clone();
             async move {
-                let Some((token, mut previous)) = cursor else {
+                let Some((token, mut previous, mut skipped)) = cursor else {
                     return Ok::<_, Error>(None);
                 };
                 let branch = self.branch_for_base(base.as_ref())?;
@@ -462,7 +489,9 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
                 )
                 .await?;
                 let next = page.page_token.filter(|t| !t.is_empty());
-                if next.is_some() && (next == token || page.versions.is_empty()) {
+                if next.as_ref().is_some_and(|t| {
+                    Some(t) == token.as_ref() || skipped.contains(t) || page.versions.is_empty()
+                }) {
                     return Err(Error::invalid_input(format!(
                         "Version page did not advance for {base}"
                     )));
@@ -479,13 +508,22 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
                     }
                     previous = Some(record.version);
                 }
-                let continuation = next.map(|token| (Some(token), previous));
+                // Pages with no attached records cannot rely on version order for progress.
+                if page.versions.is_empty() {
+                    skipped.extend(token);
+                } else {
+                    skipped.clear();
+                }
+                let continuation = next.map(|token| (Some(token), previous, skipped));
                 let reads = stream::iter(page.versions)
                     .map(move |record| {
                         let branch = branch.clone();
                         async move {
-                            self.registered_timestamp(base, branch.as_deref(), store, record)
-                                .await
+                            let version = record.version as u64;
+                            let timestamp = self
+                                .registered_timestamp(base, branch.as_deref(), store, record)
+                                .await;
+                            Ok::<_, Error>((version, timestamp))
                         }
                     })
                     .buffered(store.io_parallelism().min(PAGE_SIZE));
