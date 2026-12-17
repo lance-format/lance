@@ -1302,6 +1302,111 @@ async fn take_physical_projection_boundary_and_backfill() {
     assert!(!can_take_physical(&struct_ds, &cross_file_proj));
 }
 
+/// The rows returned by `take_physical` follow the selection order, but the
+/// schema must not: reordering an unsorted selection must not add `_rowaddr`
+/// when the projection did not ask for it.
+#[rstest]
+#[case::addresses_without_row_addr(false, false)]
+#[case::addresses_with_row_addr(false, true)]
+#[case::stable_row_ids_without_row_addr(true, false)]
+#[case::stable_row_ids_with_row_addr(true, true)]
+#[tokio::test]
+async fn take_physical_schema_does_not_depend_on_selection_order(
+    #[case] by_row_id: bool,
+    #[case] with_row_addr: bool,
+) {
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
+        vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3]))],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: by_row_id,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if by_row_id {
+        // Move row id 0 into a new fragment so ascending row ids resolve to
+        // descending addresses.
+        ds = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+            .update_where("id = 0")
+            .unwrap()
+            .set("id", "10")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+    }
+    let mut projection = Arc::new(ds.clone())
+        .empty_projection()
+        .union_column("id", OnMissing::Error)
+        .unwrap();
+    if with_row_addr {
+        projection = projection.with_row_addr();
+    }
+    let second_fragment = u64::from(RowAddress::new_from_parts(1, 0));
+    let (ordered, reversed) = if by_row_id {
+        (vec![0, 2], vec![2, 0])
+    } else {
+        (vec![0, second_fragment], vec![second_fragment, 0])
+    };
+
+    let mut schemas = Vec::new();
+    for ids in [&ordered, &reversed] {
+        let selection = if by_row_id {
+            TakeSelection::RowIds(ids)
+        } else {
+            TakeSelection::RowAddresses(ids)
+        };
+        let batch = take_physical(
+            &ds,
+            selection,
+            &projection,
+            false,
+            TakeOptions::default(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        schemas.push(batch.schema());
+        if with_row_addr {
+            let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+            let addrs = batch[ROW_ADDR]
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            for (id, addr) in ids.values().iter().zip(addrs.values()) {
+                let expected = match id {
+                    10 => u64::from(RowAddress::new_from_parts(2, 0)),
+                    2 => second_fragment,
+                    0 => 0,
+                    other => panic!("unexpected id {other}"),
+                };
+                assert_eq!(*addr, expected, "row {id} has the wrong _rowaddr");
+            }
+        }
+    }
+    assert_eq!(schemas[0], schemas[1]);
+    assert_eq!(
+        schemas[1].column_with_name(ROW_ADDR).is_some(),
+        with_row_addr,
+        "{:?}",
+        schemas[1].fields()
+    );
+}
+
 #[tokio::test]
 async fn vector_explicit_segment_only_preselected_and_target_mismatch() {
     let mut ds = write_vector_dataset(40, 4, 20, true).await;
