@@ -189,6 +189,17 @@ pub(in crate::index) fn effective_coverage(
         .collect()
 }
 
+pub(in crate::index) fn segment_open_error(
+    segment: &IndexMetadata,
+    field_path: &str,
+    err: Error,
+) -> Error {
+    Error::index(format!(
+        "Cannot open index '{}' (segment {}) on column '{}': {}",
+        segment.name, segment.uuid, field_path, err
+    ))
+}
+
 /// Open one source segment of a merge, without assuming a concrete type.
 pub(in crate::index) async fn open_dyn_source(
     dataset: &Dataset,

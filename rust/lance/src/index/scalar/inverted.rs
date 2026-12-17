@@ -60,7 +60,7 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use super::merge::RowMergePlan;
-use super::segment_merge::open_source;
+use super::segment_merge::{open_source, segment_open_error};
 use crate::{
     Dataset, Error, Result,
     dataset::index::LanceIndexStoreExt,
@@ -1821,11 +1821,10 @@ struct ActiveSegmentPartitions<'a> {
     remaining_partitions: VecDeque<u64>,
 }
 
-struct FtsPartitionStreamState<'a, F> {
+struct FtsPartitionStreamState<'a> {
     dataset: &'a Dataset,
     field_path: &'a str,
     staged: Option<&'a StagedRemappingPlans>,
-    map_error: F,
     pending_segments: VecDeque<(&'a IndexMetadata, Option<OldIndexDataFilter>)>,
     active: Option<ActiveSegmentPartitions<'a>>,
 }
@@ -1838,21 +1837,16 @@ struct FtsPartitionStreamState<'a, F> {
 /// metadata stay resident at once. Empty modern segments, legacy unpartitioned
 /// segments, and non-inverted wrapper indices (e.g. JSON) yield one whole
 /// segment item.
-pub(crate) fn stream_fts_source_partitions<'a, F>(
+fn stream_fts_source_partitions<'a>(
     dataset: &'a Dataset,
     field_path: &'a str,
     sources: Vec<(&'a IndexMetadata, Option<OldIndexDataFilter>)>,
     staged: Option<&'a StagedRemappingPlans>,
-    map_error: F,
-) -> futures::stream::BoxStream<'a, Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>>
-where
-    F: Fn(&IndexMetadata, Error) -> Error + Send + Sync + 'a,
-{
+) -> futures::stream::BoxStream<'a, Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>> {
     let initial = FtsPartitionStreamState {
         dataset,
         field_path,
         staged,
-        map_error,
         pending_segments: VecDeque::from(sources),
         active: None,
     };
@@ -1880,7 +1874,7 @@ where
                     &no_cache,
                 )
                 .await
-                .map_err(|err| (state.map_error)(active.segment, err))?;
+                .map_err(|err| segment_open_error(active.segment, state.field_path, err))?;
             let filter = active.filter.clone();
             if !active.remaining_partitions.is_empty() {
                 state.active = Some(active);
@@ -1892,9 +1886,10 @@ where
             return Ok(None);
         };
 
+        let open_error = |err| segment_open_error(segment, state.field_path, err);
         let index_details = fetch_index_details(state.dataset, state.field_path, segment)
             .await
-            .map_err(|err| (state.map_error)(segment, err))?;
+            .map_err(open_error)?;
         if !is_inverted_details_type(&index_details.type_url) {
             let opened = open_source::<InvertedIndex>(
                 state.dataset,
@@ -1904,7 +1899,7 @@ where
                 "Inverted",
             )
             .await
-            .map_err(|err| (state.map_error)(segment, err))?;
+            .map_err(open_error)?;
             return Ok(Some(((opened, filter), state)));
         }
 
@@ -1916,10 +1911,10 @@ where
             &NoOpMetricsCollector,
         )
         .await
-        .map_err(|err| (state.map_error)(segment, err))?;
+        .map_err(open_error)?;
         let index_store = uncached_index_store_for_existing(state.dataset, segment)
             .await
-            .map_err(|err| (state.map_error)(segment, err))?;
+            .map_err(open_error)?;
         let super::PreparedScalarOpen {
             frag_reuse_index,
             batch_remapping,
@@ -1930,12 +1925,12 @@ where
             &resolved,
             &InvertedIndexPlugin,
         )
-        .map_err(|err| (state.map_error)(segment, err))?;
+        .map_err(open_error)?;
         let index_version = u32::try_from(segment.index_version).unwrap_or(0);
 
         match read_fts_segment_metadata(index_store.as_ref())
             .await
-            .map_err(|err| (state.map_error)(segment, err))?
+            .map_err(open_error)?
         {
             Some(meta) if !meta.partition_ids.is_empty() => {
                 let mut remaining_partitions = VecDeque::from(meta.partition_ids.clone());
@@ -1957,7 +1952,7 @@ where
                         &no_cache,
                     )
                     .await
-                    .map_err(|err| (state.map_error)(segment, err))?;
+                    .map_err(open_error)?;
                 let filter_out = filter.clone();
                 if !remaining_partitions.is_empty() {
                     state.active = Some(ActiveSegmentPartitions {
@@ -1984,7 +1979,7 @@ where
                     batch_remapping,
                 )
                 .await
-                .map_err(|err| (state.map_error)(segment, err))?;
+                .map_err(open_error)?;
                 Ok(Some(((whole, filter), state)))
             }
             None => {
@@ -1996,7 +1991,7 @@ where
                     batch_remapping,
                 )
                 .await
-                .map_err(|err| (state.map_error)(segment, err))?;
+                .map_err(open_error)?;
                 Ok(Some(((whole, filter), state)))
             }
         }
@@ -2008,11 +2003,17 @@ where
 /// Read its physical settings here, including stop words absent from the manifest.
 async fn load_segment_training_params(
     dataset: &Dataset,
+    column: &str,
     segment: &IndexMetadata,
     granularity: DocumentGranularity,
 ) -> Result<InvertedIndexParams> {
-    let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
-    InvertedIndex::load_inverted_training_params(&store, granularity).await
+    let open_error = |err| segment_open_error(segment, column, err);
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, segment)
+        .await
+        .map_err(open_error)?;
+    InvertedIndex::load_inverted_training_params(&store, granularity)
+        .await
+        .map_err(open_error)
 }
 
 /// Train an FTS delta or rebuild directly from rows without loading any postings.
@@ -2024,8 +2025,13 @@ pub(in crate::index) async fn build_from_rows(
     rows: Option<super::TrainingRows>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<super::BuiltScalarIndex> {
-    let params =
-        load_segment_training_params(dataset, reference, resolved.document_granularity).await?;
+    let params = load_segment_training_params(
+        dataset,
+        &resolved.canonical_path,
+        reference,
+        resolved.document_granularity,
+    )
+    .await?;
     let training_params = covering_training_params(
         dataset,
         crate::index::create::scalar_params_from_inverted(&params)?,
@@ -2058,9 +2064,9 @@ pub(in crate::index) async fn covering_rebuild_params(
     let inputs = std::iter::once(reference).chain(others.clone());
     let details = common_segment_details(dataset, column, inputs).await?;
     let granularity = details.document_granularity.try_into()?;
-    let params = load_segment_training_params(dataset, reference, granularity).await?;
+    let params = load_segment_training_params(dataset, column, reference, granularity).await?;
     for source in others {
-        let other = load_segment_training_params(dataset, source, granularity).await?;
+        let other = load_segment_training_params(dataset, column, source, granularity).await?;
         validate_tokenization(&reference.name, &params, &other)?;
     }
     let params = crate::index::create::scalar_params_from_inverted(&params)?;
@@ -2155,8 +2161,13 @@ pub(in crate::index) async fn merge_postings(
         if keep {
             retained.push((segment, filter));
         } else {
-            let params =
-                load_segment_training_params(dataset, segment, document_granularity).await?;
+            let params = load_segment_training_params(
+                dataset,
+                &resolved.canonical_path,
+                segment,
+                document_granularity,
+            )
+            .await?;
             if let Some(reference) = &skipped_params {
                 validate_tokenization(&segment.name, reference, &params)?;
             } else {
@@ -2170,13 +2181,8 @@ pub(in crate::index) async fn merge_postings(
     progress.stage_complete("prepare_fts_segments").await?;
     // Use the first retained partition for the scan settings. The merge
     // stream checks subsequent partitions against the same parameters.
-    let mut sources = stream_fts_source_partitions(
-        dataset,
-        &resolved.canonical_path,
-        retained,
-        staged,
-        |_, err| err,
-    );
+    let mut sources =
+        stream_fts_source_partitions(dataset, &resolved.canonical_path, retained, staged);
     let first = sources.next().await.transpose()?;
     let retained_params = first.as_ref().map(|(index, _)| index.params());
     if let (Some(retained), Some(skipped)) = (retained_params, &skipped_params) {
