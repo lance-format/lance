@@ -32,6 +32,7 @@
 //!   If not set, uses a temporary directory.
 //! - `NUM_ENTRIES`: Number of WAL entries to write before the replay run (default: 1000)
 //! - `BATCH_SIZE`: Rows per WAL entry (default: 20)
+//! - `ROW_TEXT_BYTES`: Minimum text payload bytes per row (default: 0)
 //! - `SAMPLE_SIZE`: Number of benchmark iterations (default: 10, minimum: 10)
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -42,9 +43,15 @@ use std::time::{Duration, Instant};
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig, WalTailer};
+use futures::{TryStreamExt, stream};
+use lance::dataset::mem_wal::util::{shard_base_path, shard_wal_path, wal_entry_filename};
+use lance::dataset::mem_wal::{
+    DatasetMemWalExt, ShardManifestStore, ShardWriterConfig, WalAppender, WalTailer,
+};
 use lance::dataset::{Dataset, WriteParams};
 use lance_io::object_store::ObjectStore;
+use object_store::path::Path;
+use tracing_subscriber::fmt::format::FmtSpan;
 use uuid::Uuid;
 
 use arrow_array::RecordBatchIterator;
@@ -111,10 +118,22 @@ fn create_test_schema() -> Arc<ArrowSchema> {
     ]))
 }
 
-fn create_test_batch(schema: &Arc<ArrowSchema>, start_id: i64, num_rows: usize) -> RecordBatch {
+fn create_test_batch(
+    schema: &Arc<ArrowSchema>,
+    start_id: i64,
+    num_rows: usize,
+    row_text_bytes: usize,
+) -> RecordBatch {
     let ids: Vec<i64> = (start_id..start_id + num_rows as i64).collect();
     let texts: Vec<String> = (0..num_rows)
-        .map(|i| format!("row_{}", start_id as usize + i))
+        .map(|i| {
+            let mut text = format!("row_{}", start_id + i as i64);
+            text.extend(std::iter::repeat_n(
+                'x',
+                row_text_bytes.saturating_sub(text.len()),
+            ));
+            text
+        })
         .collect();
     RecordBatch::try_new(
         schema.clone(),
@@ -135,14 +154,9 @@ async fn setup_dataset(schema: &Arc<ArrowSchema>, name: &str, dataset_prefix: &s
         format!("{}/{}", dataset_prefix.trim_end_matches('/'), name)
     };
 
-    // Best-effort delete in case a prior run left state behind.
-    if let Ok((object_store, base)) = ObjectStore::from_uri(&dataset_uri).await {
-        let _ = object_store.remove_dir_all(base).await;
-    }
-
     // Seed an empty Lance dataset (one tiny batch). Keeps `Dataset::open`
     // happy and lets us call `initialize_mem_wal`.
-    let initial = create_test_batch(schema, -1, 1);
+    let initial = create_test_batch(schema, -1, 1, 0);
     let reader = RecordBatchIterator::new(vec![Ok(initial)].into_iter(), schema.clone());
     let mut dataset = Dataset::write(
         reader,
@@ -165,43 +179,146 @@ async fn setup_dataset(schema: &Arc<ArrowSchema>, name: &str, dataset_prefix: &s
     dataset_uri
 }
 
-/// Pre-populate a shard with `num_entries` durable WAL entries, then
-/// drop the writer **without** calling `close` so the active MemTable
-/// is not flushed. The WAL files persist on storage and become input
-/// to the replay benchmark.
-async fn populate_shard_wal(
-    dataset_uri: &str,
-    schema: &Arc<ArrowSchema>,
-    shard_id: Uuid,
+struct ReplayFixture {
+    dataset: Dataset,
+    store: Arc<ObjectStore>,
+    base: Path,
+    dir_id: String,
+    shard_spec_id: u32,
+    source_shard: Uuid,
     num_entries: usize,
-    batch_size: usize,
-) {
-    let dataset = Dataset::open(dataset_uri).await.unwrap();
-    let mut config = ShardWriterConfig::new(shard_id);
-    config.durable_write = true;
-    let writer = dataset.mem_wal_writer(shard_id, config).await.unwrap();
+    total_rows: usize,
+}
 
-    for i in 0..num_entries {
-        let batch = create_test_batch(schema, (i * batch_size) as i64, batch_size);
-        writer.put(vec![batch]).await.unwrap();
+impl ReplayFixture {
+    async fn new(
+        dataset_uri: &str,
+        schema: &Arc<ArrowSchema>,
+        num_entries: usize,
+        batch_size: usize,
+        row_text_bytes: usize,
+    ) -> Self {
+        let dataset = Dataset::open(dataset_uri).await.unwrap();
+        let store = dataset.object_store(None).await.unwrap();
+        let base = dataset.branch_location().path;
+        let setup_shard = Uuid::new_v4();
+        let writer = dataset
+            .mem_wal_writer(setup_shard, ShardWriterConfig::new(setup_shard))
+            .await
+            .unwrap();
+        let dir_id = writer.config().dir_id.clone();
+        let shard_spec_id = writer.config().shard_spec_id;
+        writer.close().await.unwrap();
+
+        // Append the fixture directly so a live writer cannot flush it before
+        // the replay starts. Both the raw reader and writer open see these bytes.
+        let source_shard = Uuid::new_v4();
+        let appender = WalAppender::open(
+            store.clone(),
+            base.clone(),
+            &dir_id,
+            source_shard,
+            shard_spec_id,
+        )
+        .await
+        .unwrap();
+        let mut wal_bytes = 0;
+        for i in 0..num_entries {
+            let batch =
+                create_test_batch(schema, (i * batch_size) as i64, batch_size, row_text_bytes);
+            let appended = appender.append(vec![batch]).await.unwrap();
+            assert_eq!(appended.entry_position, i as u64 + 1);
+            wal_bytes += appended.wal_bytes;
+        }
+        println!("WAL fixture payload: {wal_bytes} bytes");
+
+        Self {
+            dataset,
+            store,
+            base,
+            dir_id,
+            shard_spec_id,
+            source_shard,
+            num_entries,
+            total_rows: num_entries * batch_size,
+        }
     }
 
-    // Intentionally drop without close() — leaves the WAL entries on
-    // disk for replay.
-    drop(writer);
+    async fn open_sample(&self) -> Duration {
+        let shard_id = Uuid::new_v4();
+        let manifest =
+            ShardManifestStore::new(self.store.clone(), &self.base, &self.dir_id, shard_id, 2);
+        manifest.claim_epoch(self.shard_spec_id).await.unwrap();
+        let source = shard_wal_path(&self.base, &self.dir_id, &self.source_shard);
+        let target = shard_wal_path(&self.base, &self.dir_id, &shard_id);
+        stream::iter((1..=self.num_entries as u64).map(Ok))
+            .try_for_each_concurrent(8, |position| {
+                let name = wal_entry_filename(position);
+                let src = source.clone().join(name.as_str());
+                let dst = target.clone().join(name.as_str());
+                async move { self.store.copy(&src, &dst).await }
+            })
+            .await
+            .unwrap();
+
+        self.store.io_stats_incremental();
+        let start = Instant::now();
+        let writer = self
+            .dataset
+            .mem_wal_writer(shard_id, ShardWriterConfig::new(shard_id))
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        let reads = self.store.io_stats_incremental();
+        let wal_reads = reads
+            .requests
+            .iter()
+            .filter(|request| request.path.prefix_matches(&target));
+        let head_count = wal_reads
+            .clone()
+            .filter(|request| request.method == "head")
+            .count();
+        let get_count = wal_reads
+            .filter(|request| request.method == "get_opts")
+            .count();
+        println!(
+            "Open sample: {:?}, {head_count} successful WAL HEAD, {get_count} successful WAL GET",
+            elapsed
+        );
+        assert_eq!(
+            writer.wal_stats().next_wal_entry_position,
+            self.num_entries as u64 + 2
+        );
+        let finished = manifest.refresh_latest().await.unwrap().unwrap();
+        let flushed_rows: u64 = finished
+            .sstables
+            .iter()
+            .map(|table| table.physical_rows.unwrap())
+            .sum();
+        assert_eq!(
+            writer.memtable_stats().await.unwrap().row_count as u64 + flushed_rows,
+            self.total_rows as u64
+        );
+        writer.close().await.unwrap();
+        self.store
+            .remove_dir_all(shard_base_path(&self.base, &self.dir_id, &shard_id))
+            .await
+            .unwrap();
+        elapsed
+    }
 }
 
 /// Bench: raw `WalTailer::read_entry` throughput. Measures how long it
-/// takes to walk N entries from position 0 to the tip, end-to-end.
-async fn run_tailer_replay(
-    object_store: Arc<ObjectStore>,
-    base_path: object_store::path::Path,
-    shard_id: Uuid,
-    expected_entries: usize,
-) -> usize {
-    let tailer = WalTailer::new(object_store, base_path, "", shard_id);
+/// takes to walk N entries from position 1 to the tip, end-to-end.
+async fn run_tailer_replay(fixture: &ReplayFixture, expected_entries: usize) -> usize {
+    let tailer = WalTailer::new(
+        fixture.store.clone(),
+        fixture.base.clone(),
+        &fixture.dir_id,
+        fixture.source_shard,
+    );
     let mut count = 0usize;
-    let mut pos = 0u64;
+    let mut pos = 1u64;
     loop {
         match tailer.read_entry(pos).await.unwrap() {
             None => break,
@@ -218,30 +335,21 @@ async fn run_tailer_replay(
     count
 }
 
-/// Bench: full `ShardWriter::open` + replay path. Open the shard with the
-/// pre-populated WAL, time how long until `open` returns. The returned
-/// writer is closed afterwards so the next iteration is independent.
-async fn run_open_replay(dataset_uri: &str, shard_id: Uuid) -> Duration {
-    let dataset = Dataset::open(dataset_uri).await.unwrap();
-    let config = ShardWriterConfig::new(shard_id);
-    let start = Instant::now();
-    let writer = dataset.mem_wal_writer(shard_id, config).await.unwrap();
-    let elapsed = start.elapsed();
-    // Drop without close() so the next iteration sees the same WAL state.
-    drop(writer);
-    elapsed
-}
-
 fn bench_replay(c: &mut Criterion) {
     let _ = env_logger::try_init();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_span_events(FmtSpan::CLOSE)
         .try_init();
 
     let dataset_prefix = get_dataset_prefix();
     let storage_label = get_storage_label(&dataset_prefix);
     let num_entries = get_num_entries();
     let batch_size = get_batch_size();
+    let row_text_bytes = std::env::var("ROW_TEXT_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
     let sample_size = get_sample_size();
     let total_rows = num_entries * batch_size;
 
@@ -253,36 +361,23 @@ fn bench_replay(c: &mut Criterion) {
     println!("Schema: id (Int64, primary key), text (Utf8)");
     println!("Num WAL entries: {}", num_entries);
     println!("Batch size: {} rows/entry", batch_size);
+    println!("Minimum row text payload: {row_text_bytes} bytes");
     println!("Total rows replayed: {}", total_rows);
     println!("Iterations: {}", sample_size);
     println!();
 
-    // Setup: one dataset for all replay variants. Each variant uses a fresh
-    // shard so they don't interfere.
-    let dataset_uri = rt.block_on(setup_dataset(&schema, "replay_dataset", &dataset_prefix));
-
-    // Pre-populate two shards: one for the raw-tailer bench, one for the
-    // open-replay bench. Each iteration of the open-replay bench drops the
-    // writer without close(), so the WAL state is unchanged across
-    // iterations and the bench is repeatable.
-    let tailer_shard_id = Uuid::new_v4();
-    rt.block_on(populate_shard_wal(
+    let dataset_uri = rt.block_on(setup_dataset(
+        &schema,
+        &format!("replay-{}", Uuid::new_v4()),
+        &dataset_prefix,
+    ));
+    let fixture = rt.block_on(ReplayFixture::new(
         &dataset_uri,
         &schema,
-        tailer_shard_id,
         num_entries,
         batch_size,
+        row_text_bytes,
     ));
-    let open_shard_id = Uuid::new_v4();
-    rt.block_on(populate_shard_wal(
-        &dataset_uri,
-        &schema,
-        open_shard_id,
-        num_entries,
-        batch_size,
-    ));
-
-    let (object_store, base_path) = rt.block_on(ObjectStore::from_uri(&dataset_uri)).unwrap();
 
     let mut group = c.benchmark_group("MemWAL Replay");
     group.throughput(Throughput::Elements(num_entries as u64));
@@ -296,26 +391,15 @@ fn bench_replay(c: &mut Criterion) {
         BenchmarkId::new("WalTailer::read_entry", &label_tailer),
         &num_entries,
         |b, &expected| {
-            let object_store = object_store.clone();
-            let base_path = base_path.clone();
-            b.to_async(&rt).iter_custom(|iters| {
-                let object_store = object_store.clone();
-                let base_path = base_path.clone();
-                async move {
-                    let mut total = Duration::ZERO;
-                    for _ in 0..iters {
-                        let start = Instant::now();
-                        let _count = run_tailer_replay(
-                            object_store.clone(),
-                            base_path.clone(),
-                            tailer_shard_id,
-                            expected,
-                        )
-                        .await;
-                        total += start.elapsed();
-                    }
-                    total
+            let fixture = &fixture;
+            b.to_async(&rt).iter_custom(|iters| async move {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    let start = Instant::now();
+                    run_tailer_replay(fixture, expected).await;
+                    total += start.elapsed();
                 }
+                total
             })
         },
     );
@@ -327,22 +411,20 @@ fn bench_replay(c: &mut Criterion) {
         BenchmarkId::new("ShardWriter::open replay", &label_open),
         &num_entries,
         |b, _| {
-            let dataset_uri = dataset_uri.clone();
-            b.to_async(&rt).iter_custom(|iters| {
-                let dataset_uri = dataset_uri.clone();
-                async move {
-                    let mut total = Duration::ZERO;
-                    for _ in 0..iters {
-                        let elapsed = run_open_replay(&dataset_uri, open_shard_id).await;
-                        total += elapsed;
-                    }
-                    total
+            let fixture = &fixture;
+            b.to_async(&rt).iter_custom(|iters| async move {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    total += fixture.open_sample().await;
                 }
+                total
             })
         },
     );
 
     group.finish();
+    rt.block_on(fixture.store.remove_dir_all(fixture.base.clone()))
+        .unwrap();
 }
 
 criterion_group!(

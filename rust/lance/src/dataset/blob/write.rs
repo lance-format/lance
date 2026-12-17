@@ -85,7 +85,7 @@ mod tests {
                 .unwrap()
                 .as_primitive::<UInt8Type>()
                 .value(1),
-            BlobKind::Packed as u8
+            BlobKind::Managed as u8
         );
 
         let blobs = dataset
@@ -181,7 +181,7 @@ mod tests {
                 .unwrap()
                 .as_primitive::<UInt8Type>()
                 .value(1),
-            BlobKind::Packed as u8
+            BlobKind::Managed as u8
         );
 
         let blobs = dataset
@@ -215,6 +215,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(filtered.num_rows(), 2);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_locate_list_blob_v2_items(
+        #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    ) {
+        let test_dir = TempStrDir::default();
+        let packed_payload = vec![0x4B; INLINE_MAX + 1024];
+
+        let mut blob_builder = BlobArrayBuilder::new(4);
+        blob_builder.push_bytes(b"hello").unwrap();
+        blob_builder.push_null().unwrap();
+        blob_builder.push_bytes(&packed_payload).unwrap();
+        blob_builder.push_bytes(b"tail").unwrap();
+        let item_field = Arc::new(blob_field("item", true));
+        let lists: ArrayRef = Arc::new(
+            arrow_array::ListArray::try_new(
+                item_field.clone(),
+                arrow_buffer::OffsetBuffer::new(arrow_buffer::ScalarBuffer::from(vec![
+                    0i32, 3, 3, 4,
+                ])),
+                blob_builder.finish().unwrap(),
+                Some(NullBuffer::from(vec![true, false, true])),
+            )
+            .unwrap(),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("blobs", DataType::List(item_field), true),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![lists, Arc::new(Int32Array::from(vec![0, 1, 2]))],
+        )
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                &test_dir,
+                Some(WriteParams {
+                    data_storage_version: Some(version),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let scanned = dataset
+            .scan()
+            .project(&["blobs"])
+            .unwrap()
+            .with_row_address()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let lists = scanned["blobs"].as_list::<i32>();
+        let rows = scanned[ROW_ADDR].as_primitive::<arrow::datatypes::UInt64Type>();
+        // Each item is located with the address of its row.
+        let row_addrs = (0..lists.len())
+            .flat_map(|row| std::iter::repeat_n(rows.value(row), lists.value_length(row) as usize))
+            .collect::<Vec<_>>();
+        let items = lists.values().as_struct();
+
+        let located = dataset
+            .locate_blobs("blobs.item", items, &row_addrs)
+            .await
+            .unwrap();
+        assert_eq!(located.len(), 4);
+        assert!(located[1].is_none());
+        for (index, expected) in [(0, &b"hello"[..]), (2, &packed_payload), (3, b"tail")] {
+            let blob = located[index].as_ref().unwrap();
+            assert_eq!(blob.read().await.unwrap().as_ref(), expected);
+        }
+
+        let mismatched = dataset.locate_blobs("blobs.item", items, &row_addrs[..1]);
+        assert!(matches!(mismatched.await, Err(Error::InvalidInput { .. })));
+        let not_a_blob = dataset.locate_blobs("id", items, &row_addrs);
+        assert!(matches!(not_a_blob.await, Err(Error::InvalidInput { .. })));
     }
 
     #[rstest]
@@ -303,7 +383,7 @@ mod tests {
             .unwrap()
             .as_primitive::<UInt8Type>();
         assert_eq!(kinds.value(0), BlobKind::Inline as u8);
-        assert_eq!(kinds.value(2), BlobKind::Packed as u8);
+        assert_eq!(kinds.value(2), BlobKind::Managed as u8);
         assert_eq!(kinds.value(3), BlobKind::Inline as u8);
 
         let filtered = dataset
@@ -432,7 +512,9 @@ mod tests {
         let mut blob_builder = BlobArrayBuilder::new(1);
         blob_builder.push_uri(external_uri).unwrap();
         let blob_array: arrow_array::ArrayRef = blob_builder.finish().unwrap();
-        let schema = Arc::new(Schema::new(vec![blob_field("blob", true)]));
+        let schema = Arc::new(super::super::test_util::unmanaged_blob_schema(vec![
+            blob_field("blob", true),
+        ]));
         let batch = RecordBatch::try_new(schema.clone(), vec![blob_array]).unwrap();
         let reader = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema);
 
@@ -487,7 +569,9 @@ mod tests {
         let mut blob_builder = BlobArrayBuilder::new(1);
         blob_builder.push_uri(external_uri).unwrap();
         let blob_array: arrow_array::ArrayRef = blob_builder.finish().unwrap();
-        let schema = Arc::new(Schema::new(vec![blob_field("blob", true)]));
+        let schema = Arc::new(super::super::test_util::unmanaged_blob_schema(vec![
+            blob_field("blob", true),
+        ]));
         let batch = RecordBatch::try_new(schema.clone(), vec![blob_array]).unwrap();
         let reader = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema);
 

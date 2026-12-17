@@ -84,7 +84,7 @@ pub struct AnalysisScope {
     target_reads: Mutex<(Option<usize>, Option<usize>)>,
     pub materializations: Mutex<Vec<ExecutionPlanMetricsSet>>,
     pub blobs: crate::dataset::blob::BlobPayloadInventory,
-    pub patches: Mutex<Vec<lance_table::format::Fragment>>,
+    pub patches: Mutex<Vec<lance_table::format::DataFile>>,
     pub replay: Arc<ReplaySpillMetrics>,
     pub segments: Arc<Mutex<BTreeSet<String>>>,
     next_plan: AtomicUsize,
@@ -217,7 +217,7 @@ pub(super) fn execute(
     }
     let id = scope
         .next_plan
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| Error::internal("merge diagnostic subplan id overflow"))?
         + 1;
     let captured = plan.clone();

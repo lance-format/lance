@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod concurrent_read_write;
 mod data_file_part;
 #[cfg(feature = "substrait")]
 mod dataset_aggregate;
@@ -8,6 +9,7 @@ mod dataset_blob;
 mod dataset_clustering_metadata;
 mod dataset_common;
 mod dataset_concurrency_store;
+mod dataset_extension_types;
 mod dataset_fts_combined_fields;
 mod dataset_fts_plan_state;
 #[cfg(feature = "geo")]
@@ -31,6 +33,7 @@ mod dataset_scanner_rows;
 mod dataset_scanner_scalar_index;
 mod dataset_scanner_segments;
 mod dataset_schema_evolution;
+mod dataset_take_deletions;
 mod dataset_transactions;
 mod dataset_versioning;
 mod dataset_wide_table;
@@ -44,3 +47,6 @@ mod merge_coverage;
 mod seed_commit_io;
 mod seed_versions;
 mod stable_row_ids_compat;
+
+#[cfg(target_os = "linux")]
+pub(super) use dataset_versioning::pause_initial_deep_clone;

@@ -8,10 +8,10 @@ use std::time::Duration;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_select::RowAddrTreeMap;
-use lance_table::format::ClusteringDefinition;
-use lance_table::io::commit::CommitHandler;
+use lance_table::format::{ClusteringDefinition, IndexMetadata};
+use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
-use lance_table_runtime::CommitBuilder as RuntimeCommitBuilder;
+use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
 
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
@@ -27,9 +27,12 @@ pub struct CommitBuilder<'a> {
     inner: RuntimeCommitBuilder<'a>,
     dataset: Option<Arc<Dataset>>,
     session: Option<Arc<Session>>,
+    local_built_indices: Vec<IndexMetadata>,
 }
 
-pub use lance_table_runtime::commit::DEFAULT_COMMIT_TIMEOUT;
+pub use lance_table_runtime::commit::{
+    CommitArtifacts, CommitDecision, DEFAULT_COMMIT_TIMEOUT, PreparedCommit,
+};
 
 impl<'a> CommitBuilder<'a> {
     pub fn new(dest: impl Into<WriteDestination<'a>>) -> Self {
@@ -38,11 +41,13 @@ impl<'a> CommitBuilder<'a> {
                 inner: RuntimeCommitBuilder::new(Arc::new(dataset.table_view().to_table())),
                 dataset: Some(dataset),
                 session: None,
+                local_built_indices: Vec::new(),
             },
             WriteDestination::Uri(uri) => Self {
                 inner: RuntimeCommitBuilder::new(uri),
                 dataset: None,
                 session: None,
+                local_built_indices: Vec::new(),
             },
         }
     }
@@ -117,8 +122,10 @@ impl<'a> CommitBuilder<'a> {
     /// Only used by `Operation::Clone`: the source manifest is read through this store
     /// while the new dataset is written through the destination store. This lets a clone
     /// cross object stores/accounts (e.g. between two Azure accounts), where the source
-    /// is not reachable with the destination's credentials. Defaults to the destination
-    /// store when not set, preserving same-store behavior.
+    /// is not reachable with the destination's credentials. Without a source
+    /// store, the source URI is opened with its own provider defaults. Supply
+    /// the source store whenever it needs custom configuration, even when both
+    /// URIs share an authority.
     pub fn with_source_store(mut self, source_store: Arc<ObjectStore>) -> Self {
         self.inner = self.inner.with_source_store(source_store);
         self
@@ -183,6 +190,16 @@ impl<'a> CommitBuilder<'a> {
     /// If an object store is passed, these parameters will be ignored.
     pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
         self.inner = self.inner.with_store_params(store_params);
+        self
+    }
+
+    /// Supply explicit per-base store parameters when opening a URI destination
+    /// and retain them on the committed handle.
+    pub fn with_base_store_params(
+        mut self,
+        base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+    ) -> Self {
+        self.inner = self.inner.with_base_store_params(base_store_params);
         self
     }
 
@@ -356,8 +373,9 @@ impl<'a> CommitBuilder<'a> {
     ///
     /// A committed append is matched by its stored property, including appends
     /// written before this option was introduced. Every writer submitting the
-    /// logical append concurrently must use the option. This is for individual,
-    /// non-detached appends to an existing dataset.
+    /// logical append concurrently must use the option. This applies to individual
+    /// and batched non-detached appends to an existing dataset. Every transaction
+    /// in a batch must carry the same nonempty property value identifying the batch.
     ///
     /// ```
     /// # use lance::dataset::CommitBuilder;
@@ -436,22 +454,122 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_expected_latest_version(mut self, version: u64) -> Self {
+        self.inner = self.inner.with_expected_latest_version(version);
+        self
+    }
+
+    /// Attach uncommitted storage artifacts to reclaim best-effort if the commit
+    /// is confirmed not to have published.
+    ///
+    /// Artifacts are not reclaimed when [`Self::with_append_idempotency_property`]
+    /// is set, because a replay may reference files already published by an
+    /// earlier attempt.
+    #[doc(hidden)]
+    pub fn with_artifacts(mut self, artifacts: CommitArtifacts) -> Self {
+        self.inner = self.inner.with_artifacts(artifacts);
+        self
+    }
+
+    pub(crate) fn with_local_built_indices(mut self, indices: Vec<IndexMetadata>) -> Self {
+        self.local_built_indices = indices;
+        self
+    }
+
+    /// Publish a transaction decided against the current table, re-running the
+    /// callback on the advanced version when a pinned decision hits a
+    /// concurrent commit within the attempt budget.
+    #[doc(hidden)]
+    pub async fn execute_with_decision<F, Fut>(self, decide: F) -> Result<Dataset>
+    where
+        F: FnMut(Dataset) -> Fut,
+        Fut: std::future::Future<Output = Result<CommitDecision>>,
+    {
+        let Some(dataset) = self.dataset.as_ref() else {
+            return Err(crate::Error::invalid_input(
+                "execute_with_decision requires a Dataset destination",
+            ));
+        };
+        dataset.ensure_published()?;
+        let table = self.inner.decision_table().await?;
+        let mut current = dataset.as_ref().clone();
+        (current.table_state, current.manifest, current.refs) = table.into_parts();
+        let budget = self.inner.attempt_budget();
+        Box::pin(lance_table_runtime::commit::run_decision_loop(
+            budget,
+            current,
+            |table| table.manifest.version,
+            decide,
+            move |table, prepared, max_retries, expected_latest_version| {
+                let mut builder = self.for_dataset(Arc::new(table));
+                if let Some(max_retries) = max_retries {
+                    builder = builder.with_max_retries(max_retries);
+                }
+                if !prepared.artifacts.is_empty() {
+                    builder = builder.with_artifacts(prepared.artifacts);
+                }
+                if let Some(expected) = expected_latest_version {
+                    builder = builder.with_expected_latest_version(expected);
+                }
+                builder.execute(prepared.transaction)
+            },
+            |table, tx| async move {
+                crate::io::commit::check_versions_since_read(&table, &tx, &Default::default()).await
+            },
+        ))
+        .await
+    }
+
+    fn for_dataset(&self, dataset: Arc<Dataset>) -> Self {
+        Self {
+            inner: self
+                .inner
+                .for_table(Arc::new(dataset.table_view().to_table())),
+            dataset: Some(dataset),
+            session: self.session.clone(),
+            local_built_indices: self.local_built_indices.clone(),
+        }
+    }
+
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
-        let (inner, hook, session) = self.into_runtime();
-        let table =
-            Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?;
+        self.execute_with_initial_history_lock(transaction, None, None)
+            .await
+    }
+
+    pub(crate) async fn execute_with_initial_history_lock(
+        self,
+        transaction: Transaction,
+        lock: Option<InitialHistoryLock>,
+        source_snapshot: Option<&Table>,
+    ) -> Result<Dataset> {
+        if let Some(dataset) = &self.dataset {
+            dataset.ensure_published()?;
+        }
+        let (inner, hook, session) = self.into_runtime(Some(transaction.read_version), lock);
+        let table = if let Some(source) = source_snapshot {
+            Box::pin(inner.execute_with_clone_source(transaction, hook.as_ref(), source)).await?
+        } else {
+            Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?
+        };
         Ok(Dataset::from_committed_table(table, session))
     }
 
-    fn into_runtime(self) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
-        let destination_session = self.dataset.map(|dataset| dataset.session.clone());
+    fn into_runtime(
+        self,
+        read_version: Option<u64>,
+        lock: Option<InitialHistoryLock>,
+    ) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
+        let destination_session = self.dataset.as_ref().map(|dataset| dataset.session.clone());
         let session = self
             .session
             .or_else(|| destination_session.clone())
             .unwrap_or_default();
-        let hook = Arc::new(LanceCommitHook::new(
-            destination_session.unwrap_or_else(|| session.clone()),
-        ));
+        let hook = Arc::new(
+            LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
+                .with_read_dataset(self.dataset, read_version)
+                .with_initial_history_lock(lock)
+                .with_local_built_indices(self.local_built_indices),
+        );
         let inner = self
             .inner
             .with_session(session.table_session.clone())
@@ -465,8 +583,16 @@ impl<'a> CommitBuilder<'a> {
     ///   Only works for append transactions right now. Other kinds of transactions
     ///   will be supported in the future.
     /// </div>
+    ///
+    /// Set [`Self::with_append_idempotency_property`] and keep the original
+    /// transactions on retry to avoid adding their fragments a second time.
+    /// A replay with the same key reports the existing version through
+    /// [`crate::Error::append_already_committed_version`].
     pub async fn execute_batch(self, transactions: Vec<Transaction>) -> Result<BatchCommitResult> {
-        let (inner, hook, session) = self.into_runtime();
+        if let Some(dataset) = &self.dataset {
+            dataset.ensure_published()?;
+        }
+        let (inner, hook, session) = self.into_runtime(None, None);
         let result =
             Box::pin(inner.execute_batch_with_lifecycle(transactions, Some(hook.as_ref()))).await?;
         let dataset = Dataset::from_committed_table(result.table, session);
@@ -498,13 +624,12 @@ mod tests {
     use lance_io::{assert_io_eq, assert_io_gt};
     use lance_table::format::is_detached_version;
     use lance_table::format::{
-        DataFile, Fragment, IndexMetadata, Manifest, Transaction as TableTransaction,
+        BasePath, DataFile, Fragment, IndexMetadata, Manifest, Transaction as TableTransaction,
     };
     use lance_table::io::commit::{
         CommitError, ManifestLocation, ManifestNamingScheme, ManifestWriter,
     };
-    use lance_table::transaction::Operation;
-    use lance_table::transaction::resolve_arrow_field_ids;
+    use lance_table::transaction::{Operation, UpdateMap, resolve_arrow_field_ids};
     use std::time::Duration;
 
     use object_store::throttle::ThrottleConfig;
@@ -548,6 +673,90 @@ mod tests {
         };
         assert_eq!(schema.field("a").unwrap().id, 42);
         assert_eq!(schema.metadata, metadata);
+    }
+
+    #[rstest::rstest]
+    #[case::append(false, 2)]
+    #[case::raw_commit(true, 1)]
+    #[tokio::test]
+    async fn test_uri_write_reopens_with_independent_base_params(
+        #[case] is_raw_commit: bool,
+        #[case] expected_rows: usize,
+    ) {
+        let uri = TempStrDir::default();
+        let base_uri = "memory:///independent-base";
+        let session = Arc::new(Session::default());
+        let base_store_params = HashMap::from([(
+            base_uri.to_owned(),
+            ObjectStoreParams {
+                block_size: Some(8192),
+                ..Default::default()
+            },
+        )]);
+        // The registry holds weak references, so keep the in-memory base alive
+        // across the write and reopen.
+        let (_base_store, _) = ObjectStore::from_uri_and_params(
+            session.store_registry(),
+            base_uri,
+            &base_store_params[base_uri],
+        )
+        .await
+        .unwrap();
+        let batch = record_batch!(("id", Int32, [1])).unwrap();
+        let dataset = InsertBuilder::new(uri.as_str())
+            .with_params(&WriteParams {
+                session: Some(session.clone()),
+                initial_bases: Some(vec![BasePath::new(1, base_uri.to_owned(), None, false)]),
+                target_bases: Some(vec![1]),
+                base_store_params: Some(base_store_params.clone()),
+                ..Default::default()
+            })
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+        let version = dataset.version().version;
+
+        let committed = if is_raw_commit {
+            let transaction = Transaction::new(
+                version,
+                Operation::UpdateConfig {
+                    config_updates: Some(UpdateMap {
+                        update_entries: vec![("test.config", "updated").into()],
+                        replace: false,
+                    }),
+                    table_metadata_updates: None,
+                    schema_metadata_updates: None,
+                    field_metadata_updates: HashMap::new(),
+                },
+                None,
+            );
+            CommitBuilder::new(uri.as_str())
+                .with_session(session)
+                .with_base_store_params(Some(base_store_params))
+                .execute(transaction)
+                .await
+                .unwrap()
+        } else {
+            InsertBuilder::new(uri.as_str())
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    session: Some(session),
+                    base_store_params: Some(base_store_params),
+                    ..Default::default()
+                })
+                .execute(vec![batch])
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(committed.version().version, version + 1);
+        let base = &committed.manifest.base_paths[&1];
+        let store_params = committed.store_params_for_base(Some(base));
+        assert_eq!(store_params.block_size, Some(8192));
+        assert_eq!(
+            committed.scan().try_into_batch().await.unwrap().num_rows(),
+            expected_rows
+        );
     }
 
     #[rstest::rstest]
@@ -637,7 +846,7 @@ mod tests {
     #[derive(Debug)]
     struct SlowConflictingCommitHandler;
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitHandler for SlowConflictingCommitHandler {
         fn is_version_not_found_definitive(&self) -> bool {
             true
@@ -873,25 +1082,16 @@ mod tests {
             .as_ref()
             .io_stats_incremental();
 
-        // If there is a conflict with two transaction, the retry should require io requests:
-        // * 1 list version
-        // * num_other_txns read manifests (cache-able)
-        // * num_other_txns read txn files (cache-able)
-        // * 1 write txn file
-        // * 1 write manifest
-        // For total of 3 + 2 * num_other_txns io requests. If we have caching enabled, we can skip 2 * num_other_txns
-        // of those. We should be able to read in 5 hops.
+        // List the intervening versions and write the new transaction and
+        // manifest. Cache hits avoid reading the intervening manifests.
         if use_cache {
             assert_io_eq!(io_stats, read_iops, 1); // Just list versions
             assert_io_eq!(io_stats, num_stages, 3);
         } else {
-            // We need to read the other manifests and transactions.
-
+            // These manifests contain inline transactions, so each version
+            // needs one read for both records.
             use lance_io::assert_io_lt;
-            assert_io_eq!(io_stats, read_iops, 1 + num_other_txns * 2);
-            // It's possible to read the txns for some versions before we
-            // finish reading later versions and so the entire "read versions
-            // and txs" may appear as 1 hop instead of 2.
+            assert_io_eq!(io_stats, read_iops, 1 + num_other_txns);
             assert_io_lt!(io_stats, num_stages, 6);
         }
         assert_io_eq!(io_stats, write_iops, 2); // txn + manifest
@@ -1142,7 +1342,7 @@ mod tests {
         conflicted: std::sync::atomic::AtomicBool,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitHandler for ConflictOnceCommitHandler {
         fn is_version_not_found_definitive(&self) -> bool {
             self.inner.is_version_not_found_definitive()

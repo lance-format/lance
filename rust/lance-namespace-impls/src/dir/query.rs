@@ -7,15 +7,78 @@ use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array};
 use arrow::datatypes::{DataType, Field as ArrowField};
 use lance::dataset::scanner::Scanner;
 use lance_core::{Error, Result};
+use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
     BooleanQuery, BoostQuery, FtsQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
 };
+use lance_linalg::distance::MetricType;
 use lance_namespace::error::NamespaceError;
-use lance_namespace::models::{QueryTableRequestColumns, QueryTableRequestVector};
+use lance_namespace::models::{
+    AnalyzeTableQueryPlanRequest, QueryTableRequest, QueryTableRequestVector,
+};
 
 use super::DirectoryNamespace;
 
-pub(super) fn apply_probe_bounds(
+pub(super) fn query_request_for_analysis(
+    request: AnalyzeTableQueryPlanRequest,
+) -> QueryTableRequest {
+    // List every field so model changes require an explicit mapping.
+    let AnalyzeTableQueryPlanRequest {
+        identity,
+        context,
+        id,
+        branch,
+        bypass_vector_index,
+        columns,
+        distance_type,
+        ef,
+        fast_search,
+        filter,
+        full_text_query,
+        k,
+        lower_bound,
+        maximum_nprobes,
+        minimum_nprobes,
+        nprobes,
+        offset,
+        prefilter,
+        refine_factor,
+        upper_bound,
+        vector,
+        vector_column,
+        version,
+        with_row_id,
+    } = request;
+
+    QueryTableRequest {
+        identity,
+        context,
+        id,
+        branch,
+        bypass_vector_index,
+        columns,
+        distance_type,
+        ef,
+        fast_search,
+        filter,
+        full_text_query,
+        k,
+        lower_bound,
+        maximum_nprobes,
+        minimum_nprobes,
+        nprobes,
+        offset,
+        prefilter,
+        refine_factor,
+        upper_bound,
+        vector,
+        vector_column,
+        version,
+        with_row_id,
+    }
+}
+
+fn apply_probe_bounds(
     scanner: &mut Scanner,
     nprobes: Option<i32>,
     minimum_nprobes: Option<i32>,
@@ -56,7 +119,7 @@ impl DirectoryNamespace {
     /// the rows form one multivector query while retaining the same encoding.
     /// Positive offsets are rejected because the scanner applies an offset to the
     /// combined batch result rather than once per query.
-    pub(super) fn query_vector_array(
+    fn query_vector_array(
         vector: &QueryTableRequestVector,
         offset: Option<i32>,
     ) -> std::result::Result<Option<ArrayRef>, String> {
@@ -110,126 +173,170 @@ impl DirectoryNamespace {
         Ok(Some(Arc::new(list)))
     }
 
-    /// Apply all query parameters from a `QueryTableRequest`-like source onto a `Scanner`.
-    ///
-    /// This covers vector search, filters, column projection, limits, and ANN tuning knobs so
-    /// that `explain_table_query_plan` / `analyze_table_query_plan` produce an accurate plan.
-    #[allow(clippy::too_many_arguments)]
+    /// Configure the scanner used to execute, explain, or analyze a namespace query.
     pub(super) fn apply_query_params_to_scanner(
         scanner: &mut Scanner,
-        filter: Option<&str>,
-        columns: Option<&QueryTableRequestColumns>,
-        vector_column: Option<&str>,
-        vector: &QueryTableRequestVector,
-        k: i32,
-        offset: Option<i32>,
-        prefilter: Option<bool>,
-        bypass_vector_index: Option<bool>,
-        nprobes: Option<i32>,
-        minimum_nprobes: Option<i32>,
-        maximum_nprobes: Option<i32>,
-        ef: Option<i32>,
-        refine_factor: Option<i32>,
-        distance_type: Option<&str>,
-        fast_search_flag: Option<bool>,
-        with_row_id: Option<bool>,
-        lower_bound: Option<f32>,
-        upper_bound: Option<f32>,
-        operation: &str,
+        request: &QueryTableRequest,
     ) -> Result<()> {
-        if let Some(pf) = prefilter {
-            scanner.prefilter(pf);
-        }
-
-        if let Some(filter) = filter {
-            scanner.filter(filter).map_err(|e| {
-                Error::invalid_input_source(
-                    format!("Invalid filter expression for {}: {}", operation, e).into(),
-                )
+        let query_array =
+            Self::query_vector_array(&request.vector, request.offset).map_err(|e| {
+                NamespaceError::InvalidInput {
+                    message: format!("Invalid vector search: {}", e),
+                }
             })?;
+        let has_vector_query = query_array.is_some();
+
+        // Set prefilter before initializing the vector query.
+        if let Some(prefilter) = request.prefilter {
+            scanner.prefilter(prefilter);
         }
 
-        if let Some(cols) = columns {
-            if let Some(ref names) = cols.column_names {
-                scanner.project(names.as_slice()).map_err(|e| {
-                    Error::invalid_input_source(
-                        format!("Invalid column projection for {}: {}", operation, e).into(),
-                    )
-                })?;
-            } else if let Some(ref aliases) = cols.column_aliases {
-                // aliases maps output_alias -> source_column
-                let pairs: Vec<(&str, &str)> = aliases
-                    .iter()
-                    .map(|(alias, src)| (alias.as_str(), src.as_str()))
-                    .collect();
-                scanner.project_with_transform(&pairs).map_err(|e| {
-                    Error::invalid_input_source(
-                        format!("Invalid column aliases for {}: {}", operation, e).into(),
-                    )
-                })?;
-            }
-        }
+        if let Some(query_array) = query_array {
+            let vector_column = request.vector_column.as_deref().unwrap_or("vector");
 
-        let query = Self::query_vector_array(vector, offset).map_err(|e| {
-            Error::invalid_input_source(
-                format!("Invalid vector query for {}: {}", operation, e).into(),
-            )
-        })?;
-
-        if let Some(q) = query {
-            let col = vector_column.unwrap_or("vector");
+            let k = if request.k > 0 {
+                request.k as usize
+            } else {
+                10
+            };
             scanner
-                .nearest(col, q.as_ref(), k.max(1) as usize)
-                .map_err(|e| {
-                    Error::invalid_input_source(
-                        format!("Invalid vector query for {}: {}", operation, e).into(),
-                    )
+                .nearest(vector_column, query_array.as_ref(), k)
+                .map_err(|e| NamespaceError::InvalidInput {
+                    message: format!("Invalid vector search: {:?}", e),
                 })?;
 
-            // ANN parameters — must be applied after nearest().
-            apply_probe_bounds(scanner, nprobes, minimum_nprobes, maximum_nprobes)?;
-            if let Some(e) = ef {
-                scanner.ef(e.max(1) as usize);
-            }
-            if let Some(rf) = refine_factor {
-                scanner.refine(rf.max(0) as u32);
-            }
-            // bypass_vector_index and fast_search are mutually exclusive; apply in order.
-            if let Some(true) = bypass_vector_index {
-                scanner.use_index(false);
-            }
-            if let Some(true) = fast_search_flag {
-                scanner.fast_search();
-            }
-            if lower_bound.is_some() || upper_bound.is_some() {
-                scanner.distance_range(lower_bound, upper_bound);
-            }
-            if let Some(dt) = distance_type {
-                let metric = Self::parse_metric_type(Some(dt))?;
+            if let Some(ref distance_type) = request.distance_type {
+                let metric = if distance_type.eq_ignore_ascii_case("inner_product") {
+                    MetricType::Dot
+                } else {
+                    MetricType::try_from(distance_type.as_str()).map_err(|_| {
+                        NamespaceError::InvalidInput {
+                            message: format!("Unknown distance type: {}", distance_type),
+                        }
+                    })?
+                };
                 scanner.distance_metric(metric);
             }
-            // Apply offset on top of the k nearest results.
-            if let Some(off) = offset.filter(|&o| o > 0) {
-                scanner.limit(None, Some(off as i64)).map_err(|e| {
-                    Error::invalid_input_source(
-                        format!("Invalid offset for {}: {}", operation, e).into(),
-                    )
-                })?;
+
+            apply_probe_bounds(
+                scanner,
+                request.nprobes,
+                request.minimum_nprobes,
+                request.maximum_nprobes,
+            )?;
+
+            if let Some(ef) = request.ef {
+                scanner.ef(
+                    usize::try_from(ef).map_err(|_| NamespaceError::InvalidInput {
+                        message: format!("ef must be non-negative, got {ef}"),
+                    })?,
+                );
             }
-        } else {
-            // Scalar (non-vector) query: treat k as a row LIMIT.
-            let limit = if k > 0 { Some(k as i64) } else { None };
+
+            if let Some(refine_factor) = request.refine_factor {
+                scanner.refine(u32::try_from(refine_factor).map_err(|_| {
+                    NamespaceError::InvalidInput {
+                        message: format!("refine_factor must be non-negative, got {refine_factor}"),
+                    }
+                })?);
+            }
+
+            if request.lower_bound.is_some() || request.upper_bound.is_some() {
+                scanner.distance_range(request.lower_bound, request.upper_bound);
+            }
+
+            if let Some(bypass) = request.bypass_vector_index {
+                scanner.use_index(!bypass);
+            }
+        }
+
+        if request.fast_search == Some(true) {
+            scanner.fast_search();
+        }
+
+        if let Some(fts_query) = request.full_text_query.as_deref() {
+            let fts = if let Some(string_query) = fts_query.string_query.as_deref() {
+                let mut fts = FullTextSearchQuery::new(string_query.query.clone());
+                if let Some(columns) = &string_query.columns
+                    && !columns.is_empty()
+                {
+                    fts = fts
+                        .with_columns(columns)
+                        .map_err(|e| NamespaceError::InvalidInput {
+                            message: format!("Invalid FTS columns: {:?}", e),
+                        })?;
+                }
+                Some(fts)
+            } else {
+                fts_query
+                    .structured_query
+                    .as_deref()
+                    .map(|structured| build_engine_fts_query(&structured.query))
+                    .transpose()?
+                    .map(FullTextSearchQuery::new_query)
+            };
+
+            if let Some(fts) = fts {
+                scanner
+                    .full_text_search(fts)
+                    .map_err(|e| NamespaceError::InvalidInput {
+                        message: format!("Invalid full text search: {:?}", e),
+                    })?;
+            }
+        }
+
+        if let Some(ref columns) = request.columns {
+            if let Some(ref column_names) = columns.column_names
+                && !column_names.is_empty()
+            {
+                scanner
+                    .project(column_names)
+                    .map_err(|e| NamespaceError::InvalidInput {
+                        message: format!("Invalid column projection: {:?}", e),
+                    })?;
+            } else if let Some(ref column_aliases) = columns.column_aliases
+                && !column_aliases.is_empty()
+            {
+                let transform_pairs: Vec<_> = column_aliases
+                    .iter()
+                    .map(|(alias, sql)| (alias.as_str(), sql.as_str()))
+                    .collect();
+                scanner
+                    .project_with_transform(&transform_pairs)
+                    .map_err(|e| NamespaceError::InvalidInput {
+                        message: format!("Invalid column alias expression: {:?}", e),
+                    })?;
+            }
+        }
+
+        if let Some(ref filter) = request.filter
+            && !filter.is_empty()
+        {
             scanner
-                .limit(limit, offset.map(|o| o as i64))
-                .map_err(|e| {
-                    Error::invalid_input_source(
-                        format!("Invalid limit/offset for {}: {}", operation, e).into(),
-                    )
+                .filter(filter)
+                .map_err(|e| NamespaceError::InvalidInput {
+                    message: format!("Invalid filter expression: {:?}", e),
                 })?;
         }
 
-        if let Some(true) = with_row_id {
+        if request.with_row_id == Some(true) {
             scanner.with_row_id();
+        }
+
+        // Vector search applies k in nearest(). A scalar query uses a scan limit
+        // only when k is positive. Both can apply an offset independently.
+        let limit = (!has_vector_query && request.k > 0).then_some(i64::from(request.k));
+        let offset = request.offset.map(i64::from);
+        if limit.is_some() || offset.is_some() {
+            scanner
+                .limit(limit, offset)
+                .map_err(|e| NamespaceError::InvalidInput {
+                    message: if has_vector_query {
+                        format!("Invalid offset: {:?}", e)
+                    } else {
+                        format!("Invalid limit/offset: {:?}", e)
+                    },
+                })?;
         }
 
         Ok(())
@@ -237,8 +344,7 @@ impl DirectoryNamespace {
 }
 
 /// Maps a namespace structured `FtsQuery` model into the engine `FtsQuery`. Mirrors the mapping the
-/// JNI scanner performs, so the local `queryTable` path honors `structured_query` the same way a
-/// `fragment.newScan(fullTextQuery)` does.
+/// JNI scanner performs for `fragment.newScan(fullTextQuery)`.
 pub(super) fn build_engine_fts_query(
     query: &lance_namespace::models::FtsQuery,
 ) -> std::result::Result<FtsQuery, NamespaceError> {

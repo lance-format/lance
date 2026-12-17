@@ -270,6 +270,8 @@ mod x86 {
                     query_error,
                 )
             };
+            // SAFETY: each array contains 16 floats, so its second eight-float
+            // half is readable. This function enables AVX2 for the AVX helper.
             let lower_bounds_hi = unsafe {
                 lower_bounds_avx(
                     _mm256_loadu_ps(dists.as_ptr().add(8)),
@@ -355,6 +357,8 @@ mod x86 {
             let vs = _mm512_set1_ps(sum_min);
             let mut i = 0;
             while i + 16 <= n {
+                // SAFETY: n is bounded by both slice lengths and the loop leaves
+                // 16 elements for these unaligned loads and exclusive stores.
                 unsafe {
                     let raw = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
                     let f = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(raw));
@@ -380,6 +384,8 @@ mod x86 {
             let vs = _mm256_set1_ps(sum_min);
             let mut i = 0;
             while i + 8 <= n {
+                // SAFETY: n is bounded by both slice lengths and the loop leaves
+                // 8 elements for these unaligned loads and exclusive stores.
                 unsafe {
                     let raw = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
                     let f = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(raw));
@@ -405,6 +411,8 @@ mod x86 {
             let vs = _mm512_set1_ps(sum_min);
             let mut i = 0;
             while i + 16 <= n {
+                // SAFETY: n is bounded by both slice lengths and the loop leaves
+                // 16 elements for these unaligned loads and exclusive stores.
                 unsafe {
                     let raw = _mm512_loadu_si512(src.as_ptr().add(i) as *const __m512i);
                     let f = _mm512_cvtepu32_ps(raw);

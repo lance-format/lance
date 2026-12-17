@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Cleanup tests for manifests.
+
+use super::*;
+use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
+
+#[tokio::test]
+async fn duplicate_live_column_needs_room_for_temporary_bindings() -> Result<()> {
+    let fixture = MockDatasetFixture::try_new_in_memory()?;
+    let batch = managed_blob_batch();
+    fixture
+        .create_with_data(RecordBatchIterator::new(
+            [Ok(batch.clone())],
+            batch.schema(),
+        ))
+        .await?;
+    let dataset = fixture.load().await?;
+    let deletes = super::base_paths::count_deletes(&fixture);
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.base_paths.insert(
+        1,
+        BasePath {
+            id: 1,
+            name: None,
+            path: "x".repeat(8192),
+            is_dataset_root: false,
+        },
+    );
+    let mut state = CleanupInspection::default();
+    state.column_plan.budget = Some(12 * 1024);
+    let mut register = || {
+        state.column_plan.add(
+            &dataset.table_state.base,
+            &manifest,
+            dataset.manifest_location(),
+            true,
+            None,
+        )
+    };
+    register()?;
+    assert_contains!(
+        register().unwrap_err().to_string(),
+        "Blob column plan exceeds 12288 bytes"
+    );
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn vanished_blob_representative(#[values(true, false)] retained: bool) -> Result<()> {
+    let fixture = MockDatasetFixture::try_new_in_memory()?;
+    let batch = managed_blob_batch();
+    fixture
+        .create_with_data(RecordBatchIterator::new(
+            [Ok(batch.clone())],
+            batch.schema(),
+        ))
+        .await?;
+    let dataset = fixture.load().await?;
+    let task = CleanupTask::new(
+        &dataset.cleanup(Default::default()).fast_path(true),
+        CleanupAction::Execute,
+    )?;
+    let mut state = CleanupInspection::default();
+    let location = dataset.manifest_location();
+    state.column_plan.add(
+        &dataset.table_state.base,
+        &dataset.manifest,
+        location,
+        retained,
+        None,
+    )?;
+    dataset
+        .table_state
+        .object_store
+        .delete(&location.path)
+        .await?;
+    let result = task.scan_column_plan(&Mutex::new(state)).await;
+    if retained {
+        assert!(result.unwrap_err().is_not_found());
+    } else {
+        result?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_parent_preflight_preserves_child_records_and_empty_directories() -> Result<()> {
+    let uri = TempStrDir::default();
+    let mut parent = Dataset::write(some_batch(), uri.as_str(), None).await?;
+    let mut child = parent.create_branch("child", 1, None).await?;
+    child
+        .update_config([
+            ("lance.auto_cleanup.interval", "1"),
+            ("lance.auto_cleanup.retain_versions", "1"),
+        ])
+        .await?;
+    child
+        .append(
+            some_batch(),
+            Some(WriteParams {
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    parent.append(some_batch(), None).await?;
+    parent.tags().create("pin", 1).await?;
+
+    // The external store tracks only the child branch.
+    let state = &child.table_state;
+    let store = Arc::new(IdentifiedStore {
+        branch_base: Some(state.base.clone()),
+        ..Default::default()
+    });
+    let mut locations =
+        state
+            .commit_handler
+            .list_manifest_locations(&state.base, &state.object_store, false);
+    while let Some(loc) = locations.try_next().await? {
+        store
+            .put_if_not_exists(
+                state.base.as_ref(),
+                loc.version,
+                loc.path.as_ref(),
+                state.object_store.size(&loc.path).await?,
+                None,
+            )
+            .await?;
+    }
+    let before = store.rows.lock().unwrap().clone();
+    assert!(before.len() > 1);
+    parent.table_state.commit_handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: store.clone(),
+    });
+    let empty = PathBuf::from(lance_io::local::to_local_path(&child.data_dir())).join("empty");
+    std::fs::create_dir_all(&empty)?;
+    MockClock::set_system_time(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            + Duration::from_secs(60),
+    );
+    let operation = parent
+        .cleanup(CleanupPolicy {
+            clean_referenced_branches: true,
+            ..Default::default()
+        })
+        .with_unverified_min_age(Duration::ZERO);
+    let error = operation.execute().await.unwrap_err();
+    assert!(matches!(error, Error::Cleanup { .. }));
+    assert_contains!(error.to_string(), "tagged version");
+    assert_eq!(*store.rows.lock().unwrap(), before);
+    assert!(empty.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_ignores_old_manifest_removed_after_listing() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    fixture.overwrite_some_data().await.unwrap();
+    let dataset = fixture.open().await.unwrap();
+
+    let old_manifest = dataset
+        .table_state
+        .commit_handler
+        .list_manifest_locations(
+            &dataset.table_state.base,
+            &dataset.table_state.object_store,
+            false,
+        )
+        .try_filter(|location| future::ready(location.version == 1))
+        .try_next()
+        .await
+        .unwrap()
+        .unwrap();
+    dataset
+        .table_state
+        .object_store
+        .delete(&old_manifest.path)
+        .await
+        .unwrap();
+
+    let cleanup = CleanupTask::new(
+        &dataset.cleanup(CleanupPolicyBuilder::default().build()),
+        CleanupAction::Execute,
+    )
+    .unwrap();
+    cleanup
+        .process_manifest_file(
+            old_manifest,
+            &Mutex::new(CleanupInspection::default()),
+            &legacy_expiry(&cleanup),
+            false,
+        )
+        .await
+        .unwrap();
+}
+
+/// Large manifests decode and collect their references on the CPU pool. Every
+/// file they reference must still reach the inspection.
+#[tokio::test]
+async fn large_manifests_record_every_reference() {
+    use super::super::inspection::{MIN_FRAGMENTS_ON_CPU, MIN_MANIFEST_BYTES_ON_CPU};
+    use lance_table::io::manifest::read_encoded_manifest;
+
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let mut dataset = fixture.open().await.unwrap();
+    let template = dataset.get_fragments()[0].metadata().clone();
+    let data_paths = |fragments: &[Fragment]| -> Vec<Path> {
+        fragments
+            .iter()
+            .flat_map(|fragment| &fragment.files)
+            .map(|file| Path::from(format!("data/{}", file.path)))
+            .collect()
+    };
+    // Two versions referencing disjoint files: the older one expires, so its
+    // files are recorded as verified and the latest one's as referenced.
+    let mut expected: Vec<HashSet<Path>> = Vec::new();
+    for version in 0..2 {
+        let fragments: Vec<Fragment> = (0..1000_u64)
+            .map(|id| {
+                let mut fragment = template.clone();
+                fragment.id = id;
+                for (i, file) in fragment.files.iter_mut().enumerate() {
+                    file.path = format!("synthetic-{version}-{id:04}-{i}-{}.lance", "x".repeat(40));
+                }
+                fragment
+            })
+            .collect();
+        expected.push(data_paths(&fragments).into_iter().collect());
+        let transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::Overwrite {
+                fragments,
+                schema: dataset.schema().clone(),
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        );
+        dataset
+            .apply_commit(transaction, &Default::default(), &Default::default())
+            .await
+            .unwrap();
+    }
+    let location = &dataset.table_state.manifest_location;
+    let encoded = read_encoded_manifest(
+        &dataset.table_state.object_store,
+        &location.path,
+        location.size,
+    )
+    .await
+    .unwrap();
+    assert!(encoded.message_len() >= MIN_MANIFEST_BYTES_ON_CPU);
+    assert!(dataset.manifest.fragments.len() >= MIN_FRAGMENTS_ON_CPU);
+
+    let task = CleanupTask::new(
+        &dataset.cleanup(CleanupPolicyBuilder::default().build()),
+        CleanupAction::Execute,
+    )
+    .unwrap();
+    let inspection = task
+        .process_manifests(&legacy_expiry(&task), CleanupInspection::default())
+        .await
+        .unwrap();
+    let referenced: HashSet<Path> = inspection
+        .referenced_files
+        .data_paths
+        .keys()
+        .cloned()
+        .collect();
+    let verified: HashSet<Path> = inspection
+        .verified_files
+        .data_paths
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(referenced, expected[1]);
+    assert!(
+        expected[0].is_subset(&verified),
+        "unrecorded references of the expired version"
+    );
+}
+
+#[rstest]
+#[case::plain(false)]
+#[case::wrapped(true)]
+#[tokio::test]
+async fn expired_manifest_size_tolerates_a_vanished_manifest(#[case] is_wrapped: bool) {
+    let wrapper = Arc::new(MockObjectStore::new());
+    let (store, _) = ObjectStore::from_uri_and_params(
+        Arc::new(ObjectStoreRegistry::default()),
+        "memory://",
+        &ObjectStoreParams {
+            object_store_wrapper: Some(wrapper.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let path = Path::from("_versions/1.manifest");
+    if is_wrapped {
+        wrapper.policy.lock().unwrap().set_before_policy(
+            "missing_manifest",
+            Arc::new(|_, path| Err(Error::not_found(path.to_string()))),
+        );
+    }
+
+    // A size the listing already reported costs no request at all.
+    assert_eq!(
+        expired_manifest_size(&store, &path, Some(42))
+            .await
+            .unwrap(),
+        42
+    );
+
+    // Unknown size and the object is gone: zero, not an error. A concurrent cleanup
+    // can remove a manifest between listing and here, and propagating NotFound would
+    // abandon the whole sweep over one file already in the state we wanted.
+    assert_eq!(expired_manifest_size(&store, &path, None).await.unwrap(), 0);
+
+    // A present object still reports its real size through the fallback.
+    wrapper
+        .policy
+        .lock()
+        .unwrap()
+        .clear_before_policy("missing_manifest");
+    store.put(&path, b"1234".as_slice()).await.unwrap();
+    assert_eq!(expired_manifest_size(&store, &path, None).await.unwrap(), 4);
+}
+
+/// Record the version of every manifest read, so a test can assert *which* manifests
+/// were opened rather than how many times.
+fn record_manifest_reads(fixture: &MockDatasetFixture) -> Arc<Mutex<HashSet<u64>>> {
+    let seen = Arc::new(Mutex::new(HashSet::new()));
+    let recorder = seen.clone();
+    let mut policy = fixture.mock_store.policy.lock().unwrap();
+    policy.set_before_policy(
+        "record_manifest_reads",
+        Arc::new(move |op, path| {
+            if op == "get_opts"
+                && let Some(name) = path.filename()
+                && let Some(version) = ManifestNamingScheme::detect_scheme(name)
+                    .and_then(|scheme| scheme.parse_version(name))
+            {
+                recorder.lock().unwrap().insert(version);
+            }
+            Ok(())
+        }),
+    );
+    seen
+}
+
+/// Build a dataset of `versions` versions and return the fixture.
+async fn fixture_with_versions(versions: usize) -> MockDatasetFixture {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    for _ in 1..versions {
+        fixture.overwrite_some_data().await.unwrap();
+    }
+    fixture
+}
+
+#[tokio::test]
+async fn delete_unverified_never_opens_an_expired_manifest() {
+    // Reading an expired manifest only ever built `verified_files`, the evidence that
+    // a file came from a version being deleted. `delete_unverified` says that evidence
+    // is not required, so the read has nothing left to contribute: path, version, size
+    // and store identity all come from the listing.
+    //
+    // On a table that accumulated versions faster than it cleaned them, those reads
+    // are the whole cost, and skipping them is the difference between a cleanup that
+    // finishes and one that does not.
+    let fixture = fixture_with_versions(6).await;
+    let latest = fixture.open().await.unwrap().manifest.version;
+    let cutoff = latest - 2;
+
+    let read = record_manifest_reads(&fixture);
+    let removed = fixture
+        .run_cleanup_with_policy(expire_below(cutoff, true))
+        .await
+        .unwrap();
+
+    assert_gt!(removed.old_versions, 0, "the run must expire something");
+    let read = read.lock().unwrap();
+    let opened_expired: Vec<u64> = read.iter().copied().filter(|v| *v < cutoff).collect();
+    assert!(
+        opened_expired.is_empty(),
+        "expired manifests must be classified from the listing, but these were \
+             opened: {:?}",
+        opened_expired
+    );
+}
+
+#[tokio::test]
+async fn the_verifying_path_does_open_every_expired_manifest() {
+    // The counterpart to the test above: without the flag, every expired manifest is
+    // opened, which is the cost being avoided. Asserting this keeps the test above
+    // honest - otherwise it could pass because nothing was expired at all.
+    let fixture = fixture_with_versions(6).await;
+    let latest = fixture.open().await.unwrap().manifest.version;
+    let cutoff = latest - 2;
+
+    let read = record_manifest_reads(&fixture);
+    fixture
+        .run_cleanup_with_policy(expire_below(cutoff, false))
+        .await
+        .unwrap();
+
+    let read = read.lock().unwrap();
+    let opened_expired: Vec<u64> = read.iter().copied().filter(|v| *v < cutoff).collect();
+    assert!(
+        !opened_expired.is_empty(),
+        "the verifying path must open expired manifests; if it does not, the \
+             comparison with the skipping path proves nothing"
+    );
+}
+
+#[tokio::test]
+async fn delete_unverified_removes_the_same_versions_as_the_verifying_path() {
+    // The fast path is an optimisation, not a behaviour change: both must expire the
+    // same versions. Separate fixtures, because the mock clock is thread-local and
+    // shared within a test.
+    let verifying = fixture_with_versions(6).await;
+    let reading = verifying
+        .run_cleanup_with_policy(expire_below(6, false))
+        .await
+        .unwrap();
+
+    let skipping_fixture = fixture_with_versions(6).await;
+    let skipping = skipping_fixture
+        .run_cleanup_with_policy(expire_below(6, true))
+        .await
+        .unwrap();
+
+    assert_eq!(skipping.old_versions, reading.old_versions);
+    assert_eq!(skipping.data_files_removed, reading.data_files_removed);
+    assert_eq!(
+        skipping.transaction_files_removed,
+        reading.transaction_files_removed
+    );
+    assert_gt!(
+        reading.old_versions,
+        0,
+        "the comparison must not be vacuous"
+    );
+}
+
+#[tokio::test]
+async fn delete_unverified_still_reads_a_tagged_manifest() {
+    // The fast path must never skip a manifest it cannot prove expired. A tagged
+    // version is retained regardless of age and its files are live, so it has to be
+    // read even with the flag set.
+    let fixture = fixture_with_versions(4).await;
+    let dataset = *(fixture.open().await.unwrap());
+    dataset.tags().create("keepme", 2).await.unwrap();
+
+    let read = record_manifest_reads(&fixture);
+    fixture
+        .run_cleanup_with_policy(expire_below(4, true))
+        .await
+        .unwrap();
+
+    assert!(
+        read.lock().unwrap().contains(&2),
+        "a tagged version must still be read, since its files are live"
+    );
+}
+
+/// Cleanup retires the store record of every manifest it removes, one
+/// whose object was already gone included, so store-backed history
+/// matches what is on disk.
+#[tokio::test]
+async fn test_cleanup_forgets_removed_versions_in_the_external_store() {
+    use crate::dataset::{InsertBuilder, WriteDestination};
+    use lance_table::io::commit::CommitHandler;
+    use lance_table::io::commit::external_manifest::{
+        ExternalManifestCommitHandler, ExternalManifestStore,
+    };
+
+    let store = Arc::new(IdentifiedStore::default());
+    let handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: store.clone(),
+    });
+    let uri = TempStrDir::default();
+    let batch = || arrow_array::record_batch!(("i", Int32, [1, 2, 3])).unwrap();
+    let mut dataset = InsertBuilder::new(uri.as_str())
+        .with_params(&WriteParams {
+            commit_handler: Some(handler.clone()),
+            ..Default::default()
+        })
+        .execute(vec![batch()])
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        dataset = InsertBuilder::new(WriteDestination::Dataset(Arc::new(dataset)))
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                commit_handler: Some(handler.clone()),
+                ..Default::default()
+            })
+            .execute(vec![batch()])
+            .await
+            .unwrap();
+    }
+    assert_eq!(dataset.count_versions().await.unwrap(), 3);
+
+    // Model an identity-aware store whose final record points at a
+    // staging-shaped path. An unrecorded path with the same shape is an
+    // orphan.
+    let canonical_current_manifest = Path::parse(store.get("", 3).await.unwrap()).unwrap();
+    let current_manifest =
+        Path::parse(format!("{}-{}", canonical_current_manifest, Uuid::new_v4())).unwrap();
+    dataset
+        .table_state
+        .object_store
+        .copy(&canonical_current_manifest, &current_manifest)
+        .await
+        .unwrap();
+    dataset
+        .table_state
+        .object_store
+        .delete(&canonical_current_manifest)
+        .await
+        .unwrap();
+    let current_manifest_size = dataset
+        .table_state
+        .object_store
+        .size(&current_manifest)
+        .await
+        .unwrap();
+    store
+        .put_if_exists(
+            "",
+            3,
+            current_manifest.as_ref(),
+            current_manifest_size,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        staging_manifest_version(&remove_prefix(&current_manifest, &dataset.table_state.base))
+            .is_some()
+    );
+    let orphan_manifest = dataset
+        .versions_dir()
+        .join(format!("999.manifest-{}", Uuid::new_v4()));
+    dataset
+        .table_state
+        .object_store
+        .put(&orphan_manifest, b"orphan")
+        .await
+        .unwrap();
+
+    // Version 1's object is already gone, as after a cleanup that stopped
+    // before retiring records.
+    let v1 = Path::parse(store.get("", 1).await.unwrap()).unwrap();
+    dataset.table_state.object_store.delete(&v1).await.unwrap();
+
+    cleanup_old_versions(
+        &dataset,
+        CleanupPolicyBuilder::default()
+            .before_timestamp(chrono::Utc::now())
+            .delete_unverified(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        dataset
+            .table_state
+            .object_store
+            .exists(&current_manifest)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .exists(&orphan_manifest)
+            .await
+            .unwrap()
+    );
+
+    let mut remaining: Vec<u64> = store.rows.lock().unwrap().keys().copied().collect();
+    remaining.sort();
+    assert_eq!(remaining, vec![3]);
+    assert_eq!(dataset.count_versions().await.unwrap(), 1);
+    assert_eq!(dataset.versions().await.unwrap().len(), 1);
+}
+
+/// A manifest whose delete fails keeps its store record. A record outliving its
+/// manifest is retired by the next cleanup; a manifest outliving its record is a
+/// version nothing can find again.
+#[tokio::test]
+async fn test_a_manifest_that_fails_to_delete_keeps_its_record() {
+    use crate::dataset::{InsertBuilder, WriteDestination};
+    use lance_table::io::commit::CommitHandler;
+    use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
+
+    let store = Arc::new(IdentifiedStore::default());
+    let handler: Arc<dyn CommitHandler> = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: store.clone(),
+    });
+    let mock_store = Arc::new(MockObjectStore::new());
+    let os_params = ObjectStoreParams {
+        object_store_wrapper: Some(mock_store.clone()),
+        ..Default::default()
+    };
+    let uri = TempStrDir::default();
+    let batch = || arrow_array::record_batch!(("i", Int32, [1, 2, 3])).unwrap();
+    let params = |mode| WriteParams {
+        mode,
+        commit_handler: Some(handler.clone()),
+        store_params: Some(os_params.clone()),
+        ..Default::default()
+    };
+    let mut dataset = InsertBuilder::new(uri.as_str())
+        .with_params(&params(WriteMode::Create))
+        .execute(vec![batch()])
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        dataset = InsertBuilder::new(WriteDestination::Dataset(Arc::new(dataset)))
+            .with_params(&params(WriteMode::Append))
+            .execute(vec![batch()])
+            .await
+            .unwrap();
+    }
+    assert_eq!(dataset.count_versions().await.unwrap(), 3);
+
+    mock_store.policy.lock().unwrap().set_before_policy(
+        "block_delete_manifest",
+        Arc::new(|op: &str, path: &Path| -> Result<()> {
+            if op.contains("delete") && path.extension() == Some("manifest") {
+                Err(Error::internal("Delete manifest blocked".to_string()))
+            } else {
+                Ok(())
+            }
+        }),
+    );
+
+    let stats = cleanup_old_versions(
+        &dataset,
+        CleanupPolicyBuilder::default()
+            .before_timestamp(chrono::Utc::now())
+            .build(),
+    )
+    .await
+    .expect("a blocked manifest delete must not fail the sweep");
+
+    assert!(
+        stats.failed_deletes > 0,
+        "the blocked manifests are counted"
+    );
+    assert_eq!(
+        stats.old_versions, 0,
+        "a manifest still on disk is not a removed version"
+    );
+    // Every record survives, because every manifest survives.
+    let mut remaining: Vec<u64> = store.rows.lock().unwrap().keys().copied().collect();
+    remaining.sort();
+    assert_eq!(remaining, vec![1, 2, 3]);
+}

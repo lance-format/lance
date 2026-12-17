@@ -58,7 +58,8 @@ pub trait SIMD<T: Num + Copy, const N: usize>:
     ///
     /// # Safety
     ///
-    /// It crashes if the ptr is not aligned.
+    /// `ptr` must satisfy the implementation's vector alignment (32 bytes for
+    /// the x86_64 AVX implementations) and be valid for reads of `N` elements.
     unsafe fn load(ptr: *const T) -> Self;
 
     /// Load unaligned data from memory.
@@ -66,10 +67,6 @@ pub trait SIMD<T: Num + Copy, const N: usize>:
     /// # Safety
     ///
     /// `ptr` must be valid for reads of `N` elements of `T`.
-    ///
-    /// On loongarch64, `f32x8`, `f32x16`, `f64x4`, `f64x8`, and `i32x8`
-    /// additionally require LASX. These implementations do not check for it at
-    /// runtime, and calling one without LASX is undefined behavior.
     ///
     /// `u8x16` has no target-feature requirements beyond the architecture
     /// baseline.
@@ -79,17 +76,22 @@ pub trait SIMD<T: Num + Copy, const N: usize>:
     ///
     /// # Safety
     ///
-    /// It crashes if the ptr is not aligned
+    /// `ptr` must satisfy the implementation's vector alignment (32 bytes for
+    /// the x86_64 AVX implementations) and be valid for writes of `N` elements.
     unsafe fn store(&self, ptr: *mut T);
 
     /// Store the values to unaligned memory.
     ///
     /// # Safety
+    ///
+    /// `ptr` must be valid for writes of `N` elements of `T`.
     unsafe fn store_unaligned(&self, ptr: *mut T);
 
     /// Return the values as an array.
     fn as_array(&self) -> [T; N] {
         let mut arr = [T::zero(); N];
+        // SAFETY: `arr` has `N` elements, matching the number of lanes written by
+        // `store_unaligned`.
         unsafe {
             self.store_unaligned(arr.as_mut_ptr());
         }

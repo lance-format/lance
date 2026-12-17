@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod table_stats;
+
 #[tokio::test]
 async fn test_create_table() {
     let (namespace, _temp_dir) = create_test_namespace().await;
@@ -650,6 +652,35 @@ async fn test_list_all_tables() {
 }
 
 #[tokio::test]
+async fn test_list_all_tables_paginates() {
+    use lance_namespace::models::ListTablesRequest;
+
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    for name in ["alpha", "beta", "gamma"] {
+        create_scalar_table(&namespace, name).await;
+    }
+
+    let mut tables = Vec::new();
+    let mut page_token = None;
+    loop {
+        let request = ListTablesRequest {
+            id: Some(vec![]),
+            page_token: page_token.clone(),
+            limit: Some(2),
+            ..Default::default()
+        };
+        let response = namespace.list_all_tables(request).await.unwrap();
+        assert!(response.tables.len() <= 2);
+        tables.extend(response.tables);
+        page_token = response.page_token;
+        if page_token.is_none() {
+            break;
+        }
+    }
+    assert_eq!(tables, vec!["alpha", "beta", "gamma"]);
+}
+
+#[tokio::test]
 async fn test_restore_table() {
     use lance_namespace::models::RestoreTableRequest;
 
@@ -824,6 +855,14 @@ async fn test_alter_table_alter_columns_rename() {
     );
 }
 
+#[rstest]
+#[case::known_sizes(0)]
+#[case::unknown_size(1)]
+#[tokio::test]
+async fn test_get_table_stats_uses_manifest_file_sizes(#[case] unknown_sizes: usize) {
+    table_stats::assert_manifest_file_sizes(unknown_sizes).await;
+}
+
 #[tokio::test]
 async fn test_get_table_stats() {
     use lance_namespace::models::{CountTableRowsRequest, GetTableStatsRequest};
@@ -841,10 +880,14 @@ async fn test_get_table_stats() {
 
     // Stats and row counts read the branch the request names, and a
     // version resolves on that branch.
-    create_branch_with_commits(&namespace, "items", "exp", 1).await;
+    let branch = create_branch_with_commits(&namespace, "items", "exp", 1).await;
     req.branch = Some("exp".to_string());
     let response = namespace.get_table_stats(req).await.unwrap();
     assert_eq!(response.num_rows, 5);
+    assert_eq!(
+        response.total_bytes as u64,
+        branch.manifest().summary().total_files_size
+    );
 
     let versions = list_versions(&namespace, "items", Some("exp")).await;
     let branch_latest = versions.unwrap().iter().map(|v| v.version).max();
@@ -862,6 +905,65 @@ async fn test_get_table_stats() {
     assert_eq!(namespace.count_table_rows(at_version).await.unwrap(), 5);
     let missing_on_main = count(None, branch_latest);
     assert!(namespace.count_table_rows(missing_on_main).await.is_err());
+}
+
+#[tokio::test]
+async fn test_get_table_stats_excludes_deleted_rows() {
+    use lance_namespace::models::{DeleteFromTableRequest, GetTableStatsRequest};
+
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    create_scalar_table(&namespace, "items").await;
+    namespace
+        .delete_from_table(DeleteFromTableRequest {
+            id: Some(vec!["items".to_string()]),
+            predicate: "id = 1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut req = GetTableStatsRequest::new();
+    req.id = Some(vec!["items".to_string()]);
+    let response = namespace.get_table_stats(req).await.unwrap();
+    assert_eq!(response.num_rows, 2);
+    assert_eq!(response.fragment_stats.num_fragments, 1);
+    assert_eq!(response.fragment_stats.lengths.max, 2);
+    let dataset = open_dataset(&namespace, "items").await;
+    assert_eq!(dataset.count_deleted_rows().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn test_get_table_stats_fails_when_a_fragment_cannot_be_counted() {
+    use lance_namespace::models::GetTableStatsRequest;
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+
+    // Lance 0.7.5 wrote deletion files without their row count, so counting the fragment's
+    // rows reads the deletion file. Removing that file makes the count fail.
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test_data/v0.7.5/with_deletions");
+    let table_path = temp_dir.join("legacy.lance");
+    copy_dir(&source, &table_path);
+    std::fs::remove_dir_all(table_path.join("_deletions")).unwrap();
+
+    let mut req = GetTableStatsRequest::new();
+    req.id = Some(vec!["legacy".to_string()]);
+    let err = namespace.get_table_stats(req).await.unwrap_err();
+    assert!(
+        err.to_string().contains("Failed to count fragment rows"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -1355,4 +1457,87 @@ async fn test_alter_transaction_persists_changes() {
     assert_eq!(follow_up.status, "Canceled");
     let follow_up_props = follow_up.properties.unwrap();
     assert_eq!(follow_up_props.get("owner"), Some(&"alice".to_string()));
+}
+
+/// Forwards table lookups to a directory namespace and records whether each
+/// asked for vended credentials.
+#[derive(Debug)]
+struct VendRecordingNamespace {
+    inner: DirectoryNamespace,
+    vend_credentials: std::sync::Mutex<Vec<(&'static str, Option<bool>)>>,
+}
+
+#[async_trait]
+impl LanceNamespace for VendRecordingNamespace {
+    async fn declare_table(
+        &self,
+        request: DeclareTableRequest,
+    ) -> lance_core::Result<DeclareTableResponse> {
+        let vend = request.vend_credentials;
+        self.vend_credentials
+            .lock()
+            .unwrap()
+            .push(("declare_table", vend));
+        self.inner.declare_table(request).await
+    }
+
+    async fn describe_table(
+        &self,
+        request: DescribeTableRequest,
+    ) -> lance_core::Result<DescribeTableResponse> {
+        let vend = request.vend_credentials;
+        self.vend_credentials
+            .lock()
+            .unwrap()
+            .push(("describe_table", vend));
+        self.inner.describe_table(request).await
+    }
+
+    fn namespace_id(&self) -> String {
+        self.inner.namespace_id()
+    }
+}
+
+/// Every write mode asks the namespace for vended credentials, as opening a
+/// table does: a server that vends only when asked would otherwise return no
+/// storage options, and the write could not reach the table's storage.
+#[tokio::test]
+async fn test_write_into_namespace_requests_vended_credentials() {
+    use arrow::array::Int32Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+
+    let (inner, _temp_dir) = create_test_namespace().await;
+    let namespace = Arc::new(VendRecordingNamespace {
+        inner,
+        vend_credentials: Default::default(),
+    });
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    for mode in [WriteMode::Create, WriteMode::Append, WriteMode::Overwrite] {
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        Dataset::write_into_namespace(
+            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+            namespace.clone(),
+            vec!["t".to_string()],
+            Some(WriteParams {
+                mode,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    let requests = namespace.vend_credentials.lock().unwrap().clone();
+    let operations = requests.iter().map(|(op, _)| *op).collect::<Vec<_>>();
+    assert!(
+        operations.contains(&"declare_table") && operations.contains(&"describe_table"),
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().all(|(_, vend)| *vend == Some(true)),
+        "every table lookup must request vended credentials: {requests:?}"
+    );
 }
