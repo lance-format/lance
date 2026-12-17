@@ -165,7 +165,7 @@ SSTable holds, as the writer's MemTable accounted for it at flush:
   in UTC milliseconds since the Unix epoch. Writers record it from the clock on
   the MemTable's first write, or recover it from the oldest replayed WAL entry's
   modification time after a crash. Base-table cleanup uses `oldest_write_millis`
-  together with unflushed WAL entry modification times and a one-hour margin
+  together with unflushed WAL entry modification times and a 5-minute margin
   (covering clock skew and the bounded delay between `_blobs/` upload completion
   and WAL entry persistence) to protect uncompacted managed blobs under
   `_blobs/` (see [Blob v2 Garbage Collection](blob.md#garbage-collection)).

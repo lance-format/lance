@@ -1186,6 +1186,19 @@ impl ShardWriter {
             ));
         }
 
+        // Enforce the upper bound on `max_wal_flush_interval` so WAL persistence
+        // completes well within base-table cleanup's MemWAL `CLOCK_SKEW_MARGIN`.
+        if let Some(interval) = config.max_wal_flush_interval
+            && interval > super::MAX_WAL_FLUSH_INTERVAL
+        {
+            return Err(Error::invalid_input(format!(
+                "max_wal_flush_interval ({interval:?}) exceeds maximum allowed ({:?}): \
+                 it must remain strictly lower than base-table cleanup's MemWAL \
+                 CLOCK_SKEW_MARGIN",
+                super::MAX_WAL_FLUSH_INTERVAL,
+            )));
+        }
+
         let shard_id = config.shard_id;
         let manifest_store = Arc::new(ShardManifestStore::new(
             object_store.clone(),

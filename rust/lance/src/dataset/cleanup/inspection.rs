@@ -847,12 +847,20 @@ impl<'a> CleanupTask<'a> {
                 }
             } else if in_working_set
                 && check_mem_wal
-                && super::mem_wal::MemWalBlobsGuard::check_retained_manifest_index(
+                && !inspection.mem_wal_skip_blobs_orphan_gc
+                && index.summary.name == lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME
+                && !inspection
+                    .verified_mem_wal_uuids
+                    .contains(&index.summary.uuid)
+            {
+                if super::mem_wal::MemWalBlobsGuard::check_retained_manifest_index(
                     inspection.inspected_mem_wal_dir_id.as_deref(),
                     index,
-                )
-            {
-                inspection.mem_wal_skip_blobs_orphan_gc = true;
+                ) {
+                    inspection.mem_wal_skip_blobs_orphan_gc = true;
+                } else {
+                    inspection.verified_mem_wal_uuids.insert(index.summary.uuid);
+                }
             }
         }
         Ok(())

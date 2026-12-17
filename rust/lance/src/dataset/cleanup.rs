@@ -513,6 +513,9 @@ struct CleanupInspection {
     mem_wal_blobs_watermark: Option<DateTime<Utc>>,
     /// Fail-closed veto: skip unverified `_blobs/` orphan collection for this run.
     mem_wal_skip_blobs_orphan_gc: bool,
+    /// MemWAL index entry UUIDs already verified to match `inspected_mem_wal_dir_id`,
+    /// avoiding repeated protobuf decodes across retained manifests.
+    verified_mem_wal_uuids: HashSet<uuid::Uuid>,
     /// The earliest timestamp of all retained manifests.
     earliest_retained_manifest_time: Option<DateTime<Utc>>,
     /// The latest timestamp of all manifests that will be removed.
@@ -1195,8 +1198,12 @@ impl<'a> CleanupTask<'a> {
         }
         inspection.payloads.lock().await.config = self.payload_merge;
         if !self.fast_path {
-            let guard =
-                mem_wal::MemWalBlobsGuard::inspect(self.dataset, self.discovery_start).await;
+            let guard = mem_wal::MemWalBlobsGuard::inspect(
+                self.dataset,
+                self.discovery_start,
+                self.unverified_min_age,
+            )
+            .await;
             inspection.inspected_mem_wal_dir_id = guard.dir_id;
             inspection.mem_wal_blobs_watermark = guard.watermark;
             inspection.mem_wal_skip_blobs_orphan_gc = guard.skip_orphan_gc;

@@ -210,7 +210,12 @@ impl CleanupOperation<'_> {
         let root_mem_wal = if root.fast_path {
             mem_wal::MemWalBlobsGuard::default()
         } else {
-            mem_wal::MemWalBlobsGuard::inspect(self.dataset, root.discovery_start).await
+            mem_wal::MemWalBlobsGuard::inspect(
+                self.dataset,
+                root.discovery_start,
+                root.unverified_min_age,
+            )
+            .await
         };
         // Build all work from the exact enumeration covered by the digest.
         let mut manifests = HashMap::new();
@@ -346,7 +351,14 @@ impl DistributedCleanupPlan {
         let guard = match mem_wal_guard {
             Some(guard) => guard,
             None if task.fast_path => mem_wal::MemWalBlobsGuard::default(),
-            None => mem_wal::MemWalBlobsGuard::inspect(dataset, task.discovery_start).await,
+            None => {
+                mem_wal::MemWalBlobsGuard::inspect(
+                    dataset,
+                    task.discovery_start,
+                    task.unverified_min_age,
+                )
+                .await
+            }
         };
         self.header.owners.push(Owner {
             id,

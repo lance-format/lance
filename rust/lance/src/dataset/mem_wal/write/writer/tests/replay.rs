@@ -985,6 +985,33 @@ async fn test_open_rejects_durable_write_without_a_ticker(#[case] enable_memtabl
     );
 }
 
+#[tokio::test]
+async fn test_open_rejects_max_wal_flush_interval_above_limit() {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+
+    let too_long = crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL + Duration::from_secs(1);
+    let config = ShardWriterConfig {
+        max_wal_flush_interval: Some(too_long),
+        ..memtable_config_with_pk(shard_id)
+    };
+
+    let Err(err) = ShardWriter::open(store, base_path, base_uri, config, schema, vec![]).await
+    else {
+        panic!("max_wal_flush_interval above MAX_WAL_FLUSH_INTERVAL must be rejected");
+    };
+    assert!(
+        matches!(err, lance_core::Error::InvalidInput { .. }),
+        "expected InvalidInput, got: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("max_wal_flush_interval")
+            && err.to_string().contains("CLOCK_SKEW_MARGIN"),
+        "expected error to explain the cap and CLOCK_SKEW_MARGIN, got: {err}"
+    );
+}
+
 /// WAL entries must be appended in global batch-position order across a
 /// memtable rotation, because append order *is* primary-key recency order.
 ///

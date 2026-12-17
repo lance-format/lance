@@ -801,6 +801,88 @@ mod tests {
         wait_for_cleanup(scratch).await;
     }
 
+    #[tokio::test]
+    async fn spilled_descriptors_preserve_mixed_timestamps() -> Result<()> {
+        let mut merge = PayloadMerge {
+            config: PayloadMergeConfig {
+                memory_budget_bytes: 1,
+                max_open_fds: 3,
+                partition_count: 1,
+                max_spill_bytes: 4096,
+            },
+            ..Default::default()
+        };
+        let t1 = DateTime::from_timestamp(1_700_000_100, 123_456_789).unwrap();
+        let t2 = DateTime::from_timestamp(1_700_086_400, 987_654_321).unwrap();
+        let inputs = vec![
+            (
+                CleanupFile {
+                    path: Path::from("_blobs/a.blob"),
+                    size_bytes: 111,
+                    unverified: true,
+                    kind: CleanupFileKind::Data,
+                },
+                Some(t1),
+            ),
+            (
+                CleanupFile {
+                    path: Path::from("data/b.lance"),
+                    size_bytes: 222,
+                    unverified: false,
+                    kind: CleanupFileKind::Data,
+                },
+                None,
+            ),
+            (
+                CleanupFile {
+                    path: Path::from("_blobs/c.blob"),
+                    size_bytes: 333,
+                    unverified: false,
+                    kind: CleanupFileKind::Data,
+                },
+                Some(t2),
+            ),
+            (
+                CleanupFile {
+                    path: Path::from("data/d.lance"),
+                    size_bytes: 444,
+                    unverified: true,
+                    kind: CleanupFileKind::Data,
+                },
+                None,
+            ),
+        ];
+
+        let mut queue = DescriptorQueue::default();
+        let mut expected_bytes = 0u64;
+        for (file, modified) in &inputs {
+            expected_bytes +=
+                13 + if modified.is_some() { 12 } else { 0 } + file.path.as_ref().len() as u64;
+            match modified {
+                Some(ts) => {
+                    queue
+                        .push_with_modified(file.clone(), *ts, &mut merge)
+                        .await?
+                }
+                None => queue.push(file.clone(), &mut merge).await?,
+            }
+        }
+        assert!(queue.disk.is_some(), "descriptor queue must spill to disk");
+        assert_eq!(merge.spill_bytes(), expected_bytes);
+
+        let replayed: Vec<_> = queue.stream_with_modified().try_collect().await?;
+        assert_eq!(replayed.len(), inputs.len());
+        for ((actual_file, actual_ts), (expected_file, expected_ts)) in
+            replayed.into_iter().zip(inputs)
+        {
+            assert_eq!(actual_file.path, expected_file.path);
+            assert_eq!(actual_file.size_bytes, expected_file.size_bytes);
+            assert_eq!(actual_file.unverified, expected_file.unverified);
+            assert_eq!(actual_ts, expected_ts);
+        }
+        Ok(())
+    }
+
     #[rstest::rstest]
     #[case(0, 1, 3)]
     #[case(1, 0, 3)]

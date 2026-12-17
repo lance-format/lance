@@ -181,14 +181,23 @@ async fn uncompacted_wal_and_sstable_blobs_survive_cleanup(
     )
     .await?;
 
-    // Day 3: Shard B writes an unflushed WAL entry + its managed blob.
+    // Day 3: Shard B writes a flushed WAL entry (pos 1, older) and an unflushed
+    // WAL entry (pos 2) + its managed blob.
     let shard_b = Uuid::new_v4();
+    set_time(DAY);
+    write_wal_entry(&ds, dir_id, shard_b, 1).await?;
     set_time(3 * DAY);
     let wal_blob = put_object(&ds, "_blobs/wal.blob").await?;
-    write_shard_manifest(&ds, dir_id, shard_b, 0, vec![]).await?;
-    write_wal_entry(&ds, dir_id, shard_b, 1).await?;
+    write_shard_manifest(&ds, dir_id, shard_b, 1, vec![]).await?;
+    write_wal_entry(&ds, dir_id, shard_b, 2).await?;
+    set_time(4 * DAY);
+    write_wal_entry(&ds, dir_id, shard_b, 3).await?;
 
-    // Day 12: Both blobs are >7d old, yet still uncompacted.
+    // Day 12: Both blobs are >7d old, yet still uncompacted. Also assert that
+    // the flushed WAL entry at pos 1 (Day 1) does not drag the watermark back
+    // behind Shard A (Day 2) by placing an orphan between Day 1 and Day 2.
+    set_time(DAY + 12 * HOUR);
+    let between_flushed_and_live = put_object(&ds, "_blobs/between.blob").await?;
     set_time(12 * DAY);
     let report = ds
         .cleanup(
@@ -203,13 +212,14 @@ async fn uncompacted_wal_and_sstable_blobs_survive_cleanup(
     assert!(exists(&ds, &sstable_blob).await?);
     assert!(exists(&ds, &wal_blob).await?);
     assert!(!exists(&ds, &ancient_blob).await?);
+    assert!(!exists(&ds, &between_flushed_and_live).await?);
     assert!(!exists(&ds, &ancient_data).await?);
     Ok(())
 }
 
 /// Once the SSTable is compacted in the base table's MemWAL index, its old
 /// blobs become collectable while fresh in-flight uploads stay protected by
-/// the 1-hour clock-skew margin.
+/// the 5-minute clock-skew margin.
 #[tokio::test]
 async fn blobs_become_collectable_after_compaction() -> Result<()> {
     let dir_id = "d2";
@@ -238,9 +248,12 @@ async fn blobs_become_collectable_after_compaction() -> Result<()> {
     .await?;
     assert!(exists(&ds, &gen1_blob).await?);
 
-    // Compact gen 1 into the base table, then simulate an in-flight upload 10m ago.
+    // Compact gen 1 into the base table, then simulate an older orphan (10m ago,
+    // past the 5m margin) and an in-flight upload (2m ago, within the 5m margin).
     let ds = commit_mem_wal_index(ds, dir_id, vec![CompactedSsTable::new(shard_id, 1)]).await?;
     set_time(10 * DAY + HOUR);
+    let past_margin_blob = put_object(&ds, "_blobs/past_margin.blob").await?;
+    set_time(10 * DAY + HOUR + Duration::from_secs(480));
     let inflight_blob = put_object(&ds, "_blobs/inflight.blob").await?;
     set_time(10 * DAY + HOUR + Duration::from_secs(600));
 
@@ -253,6 +266,7 @@ async fn blobs_become_collectable_after_compaction() -> Result<()> {
     .await?;
 
     assert!(!exists(&ds, &gen1_blob).await?);
+    assert!(!exists(&ds, &past_margin_blob).await?);
     assert!(exists(&ds, &inflight_blob).await?);
     Ok(())
 }

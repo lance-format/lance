@@ -24,14 +24,28 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::Dataset;
-use crate::dataset::mem_wal::ShardManifestStore;
-use crate::dataset::mem_wal::util::{mem_wal_path, parse_bit_reversed_filename, shard_wal_path};
+use crate::dataset::mem_wal::util::{
+    manifest_filename, mem_wal_path, shard_manifest_path, shard_wal_path, wal_entry_filename,
+};
+use crate::dataset::mem_wal::{MAX_WAL_FLUSH_INTERVAL, ShardManifestStore};
 
 /// Margin subtracted from the oldest uncompacted MemWAL timestamp to absorb
 /// writer/storage clock skew and the bounded delay between `_blobs/` upload
 /// completion and WAL entry persistence (default `max_wal_flush_interval` is
-/// 100ms).
-pub(super) const CLOCK_SKEW_MARGIN: TimeDelta = TimeDelta::hours(1);
+/// 100ms, capped by [`MAX_WAL_FLUSH_INTERVAL`]).
+///
+/// **CRITICAL INVARIANT:** `CLOCK_SKEW_MARGIN` MUST remain strictly greater
+/// than [`MAX_WAL_FLUSH_INTERVAL`], with headroom for clock skew and WAL write
+/// latency. If `max_wal_flush_interval` could meet or exceed this margin, a
+/// writer could buffer a write past `CLOCK_SKEW_MARGIN` after uploading a
+/// `_blobs/` payload and base-table cleanup would delete the live payload
+/// before its referencing WAL entry landed.
+pub(super) const CLOCK_SKEW_MARGIN: TimeDelta = TimeDelta::minutes(5);
+
+const _: () = assert!(
+    CLOCK_SKEW_MARGIN.num_seconds() > MAX_WAL_FLUSH_INTERVAL.as_secs() as i64,
+    "CLOCK_SKEW_MARGIN must remain strictly greater than MAX_WAL_FLUSH_INTERVAL",
+);
 
 /// Snapshot of MemWAL `_blobs/` protection computed for one cleanup owner.
 #[derive(Clone, Debug, Default)]
@@ -69,7 +83,11 @@ impl MemWalBlobsGuard {
     }
 
     /// Compute `_blobs/` protection from `dataset`'s snapshot MemWAL state.
-    pub(super) async fn inspect(dataset: &Dataset, discovery_start: DateTime<Utc>) -> Self {
+    pub(super) async fn inspect(
+        dataset: &Dataset,
+        discovery_start: DateTime<Utc>,
+        unverified_min_age: TimeDelta,
+    ) -> Self {
         let indices = match crate::index::loading::load_all_indices(dataset).await {
             Ok(indices) => indices,
             Err(error) => {
@@ -122,22 +140,29 @@ impl MemWalBlobsGuard {
             }
         };
 
-        let results: Vec<Result<ShardBound>> = stream::iter(shard_ids)
+        let results: Vec<(Uuid, Result<ShardBound>)> = stream::iter(shard_ids)
             .map(|shard_id| {
                 let store = Arc::clone(&store);
                 let compacted_gen = compacted_by_shard.get(&shard_id).copied().unwrap_or(0);
                 let dir_id = dir_id.as_str();
-                async move { inspect_shard(&store, base, dir_id, shard_id, compacted_gen).await }
+                async move {
+                    (
+                        shard_id,
+                        inspect_shard(&store, base, dir_id, shard_id, compacted_gen).await,
+                    )
+                }
             })
             .buffer_unordered(store.io_parallelism())
             .collect()
             .await;
 
-        let mut oldest: Option<DateTime<Utc>> = None;
-        for result in results {
+        let mut oldest: Option<(DateTime<Utc>, Uuid)> = None;
+        for (shard_id, result) in results {
             match result {
                 Ok(ShardBound::Oldest(Some(ts))) => {
-                    oldest = Some(oldest.map_or(ts, |cur| cur.min(ts)));
+                    if oldest.is_none_or(|(cur, _)| ts < cur) {
+                        oldest = Some((ts, shard_id));
+                    }
                 }
                 Ok(ShardBound::Oldest(None)) => {}
                 Ok(ShardBound::FailClosed) => {
@@ -147,6 +172,7 @@ impl MemWalBlobsGuard {
                     warn!(
                         target: "lance::dataset::cleanup",
                         dir_id = %dir_id,
+                        %shard_id,
                         %error,
                         "Failed to inspect MemWAL shard; skipping unverified _blobs/ orphan GC"
                     );
@@ -157,7 +183,7 @@ impl MemWalBlobsGuard {
 
         // Clamp against discovery_start so active MemWAL tables protect in-flight
         // blob uploads even when all shards are currently caught up.
-        let floor = oldest.map_or(discovery_start, |ts| ts.min(discovery_start));
+        let floor = oldest.map_or(discovery_start, |(ts, _)| ts.min(discovery_start));
         let Some(watermark) = floor.checked_sub_signed(CLOCK_SKEW_MARGIN) else {
             warn!(
                 target: "lance::dataset::cleanup",
@@ -166,6 +192,19 @@ impl MemWalBlobsGuard {
             );
             return Self::fail_closed(Some(dir_id));
         };
+
+        if let Some(threshold) = discovery_start.checked_sub_signed(unverified_min_age)
+            && watermark < threshold
+        {
+            warn!(
+                target: "lance::dataset::cleanup",
+                dir_id = %dir_id,
+                watermark = %watermark,
+                unverified_threshold = %threshold,
+                oldest_shard_id = ?oldest.map(|(_, shard_id)| shard_id),
+                "MemWAL blob watermark is older than the unverified cleanup threshold; unverified _blobs/ orphans newer than the watermark will be retained until the oldest shard compacts"
+            );
+        }
 
         Self {
             dir_id: Some(dir_id),
@@ -241,9 +280,17 @@ async fn list_shard_ids(store: &ObjectStore, base: &Path, dir_id: &str) -> Resul
 
 /// Inspect one shard for its oldest uncompacted write time.
 ///
-/// Lists `wal/` *before* reading the latest shard manifest so a concurrent flush
-/// that advances `replay_after_wal_entry_position` cannot hide both the WAL
-/// entries and the SSTable that replaced them.
+/// Reads the latest shard manifest and probes the first unflushed WAL entry at
+/// `replay_after_wal_entry_position + 1` with a single `HEAD`, matching how WAL
+/// replay discovers unflushed entries without listing `wal/`. Because WAL
+/// entries are appended strictly sequentially without gaps, `replay_after + 1`
+/// is the oldest unflushed entry (any object-store clock skew across subsequent
+/// entries is absorbed by [`CLOCK_SKEW_MARGIN`]).
+///
+/// If that entry is absent (`NotFound`), checks whether the next shard manifest
+/// version appeared concurrently (which would allow a concurrent flush plus WAL
+/// GC to advance `replay_after` and remove the probed entry) and re-reads the
+/// manifest if so.
 async fn inspect_shard(
     store: &Arc<ObjectStore>,
     base: &Path,
@@ -251,34 +298,73 @@ async fn inspect_shard(
     shard_id: Uuid,
     compacted_gen: u64,
 ) -> Result<ShardBound> {
+    const MAX_MANIFEST_RACE_RETRIES: usize = 2;
+
     let wal_dir = shard_wal_path(base, dir_id, &shard_id);
-    let mut wal_entries: Vec<(u64, DateTime<Utc>)> = Vec::new();
-    let mut wal_stream = store.read_dir_all(&wal_dir, None);
-    while let Some(item) = wal_stream.next().await {
-        match item {
+    let manifest_dir = shard_manifest_path(base, dir_id, &shard_id);
+    let manifest_store = ShardManifestStore::new(Arc::clone(store), base, dir_id, shard_id, 2);
+
+    let mut manifest = manifest_store.latest().await?;
+    let mut oldest: Option<DateTime<Utc>> = None;
+
+    for attempt in 0..=MAX_MANIFEST_RACE_RETRIES {
+        let replay_after = manifest
+            .as_ref()
+            .map_or(0, |m| m.replay_after_wal_entry_position);
+        let Some(first_unflushed) = replay_after.checked_add(1) else {
+            warn!(
+                target: "lance::dataset::cleanup",
+                %shard_id,
+                replay_after,
+                "Shard replay_after_wal_entry_position overflowed; skipping unverified _blobs/ orphan GC"
+            );
+            return Ok(ShardBound::FailClosed);
+        };
+
+        let wal_path = wal_dir.clone().join(wal_entry_filename(first_unflushed));
+        match store.stat(&wal_path).await {
             Ok(meta) => {
-                if let Some(name) = meta.location.filename()
-                    && name.ends_with(".arrow")
-                    && let Some(pos) = parse_bit_reversed_filename(name)
-                {
-                    wal_entries.push((pos, meta.last_modified));
+                oldest = Some(meta.last_modified);
+                break;
+            }
+            Err(object_store::Error::NotFound { .. }) => {
+                // Verify no concurrent flush advanced the manifest (and potentially
+                // GC'd `first_unflushed`) between reading the manifest and this HEAD.
+                let Some(next_version) = manifest.as_ref().map_or(0, |m| m.version).checked_add(1)
+                else {
+                    warn!(
+                        target: "lance::dataset::cleanup",
+                        %shard_id,
+                        "Shard manifest version overflowed; skipping unverified _blobs/ orphan GC"
+                    );
+                    return Ok(ShardBound::FailClosed);
+                };
+                let next_manifest_path = manifest_dir.clone().join(manifest_filename(next_version));
+                match store.stat(&next_manifest_path).await {
+                    Err(object_store::Error::NotFound { .. }) => break,
+                    Ok(_) => {
+                        if attempt == MAX_MANIFEST_RACE_RETRIES {
+                            warn!(
+                                target: "lance::dataset::cleanup",
+                                %shard_id,
+                                "Shard manifest kept advancing during MemWAL WAL probe; skipping unverified _blobs/ orphan GC"
+                            );
+                            return Ok(ShardBound::FailClosed);
+                        }
+                        manifest = manifest_store.latest().await?;
+                    }
+                    Err(error) => {
+                        return Err(Error::io(format!(
+                            "failed to stat shard manifest version {next_version} for shard {shard_id}: {error}"
+                        )));
+                    }
                 }
             }
-            Err(error) if error.is_not_found() => break,
-            Err(error) => return Err(error),
-        }
-    }
-
-    let manifest_store = ShardManifestStore::new(Arc::clone(store), base, dir_id, shard_id, 2);
-    let manifest = manifest_store.latest().await?;
-    let replay_after = manifest
-        .as_ref()
-        .map_or(0, |m| m.replay_after_wal_entry_position);
-
-    let mut oldest: Option<DateTime<Utc>> = None;
-    for (pos, last_modified) in wal_entries {
-        if pos > replay_after {
-            oldest = Some(oldest.map_or(last_modified, |cur| cur.min(last_modified)));
+            Err(error) => {
+                return Err(Error::io(format!(
+                    "failed to stat WAL entry {first_unflushed} for shard {shard_id}: {error}"
+                )));
+            }
         }
     }
 
