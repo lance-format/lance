@@ -529,6 +529,18 @@ def test_filtered_sharded_iterators_keep_seeded_order(
     assert random.getstate() == caller_state
 
 
+def test_filtered_shuffle_keeps_mixing_long_shards(tmp_path: Path):
+    # The shuffle buffer holds 256 batches. Long shards must keep mixing after
+    # it fills instead of drifting back to scan order.
+    dataset = lance.write_dataset(pa.table({"id": range(4000)}), tmp_path)
+    sampler = ShardedBatchSampler(rank=0, world_size=1, randomize=True, seed=7)
+    batches = sampler(dataset, columns=["id"], filter="id >= 0", batch_size=1)
+    ids = [batch["id"][0].as_py() for batch in batches]
+    assert sorted(ids) == list(range(4000))
+    in_scan_order = sum(b == a + 1 for a, b in zip(ids, ids[1:]))
+    assert in_scan_order / (len(ids) - 1) < 0.05
+
+
 def test_sharded_batch_sampler_filter_keeps_global_rng_without_randomize(
     tmp_path: Path, preserve_random_state
 ):
