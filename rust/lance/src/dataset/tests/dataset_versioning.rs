@@ -4299,6 +4299,33 @@ async fn test_reserve_branch_pins_latest_version_of_source_branch() {
     assert_eq!(contents.parent_version, 2);
 }
 
+#[rstest]
+#[tokio::test]
+async fn test_branch_clone_excludes_delete_during_commit(#[values(false, true)] two_phase: bool) {
+    let dir = TempStrDir::default();
+    let root = Dataset::write(id_rows(0, 2), &dir, None).await.unwrap();
+    let mut writer = DatasetBuilder::from_uri(root.uri())
+        .with_commit_handler(Arc::new(DeleteBranchOnCommit {
+            root: root.clone(),
+            after_publish: false,
+            inner: AmbiguousCommitHandler::default(),
+        }))
+        .load()
+        .await
+        .unwrap();
+    // The injected handler propagates the competing delete's error.
+    let result = if two_phase {
+        let reservation = root.reserve_branch("exp", 1).await.unwrap();
+        writer.complete_branch(reservation, None).await
+    } else {
+        writer.create_branch("exp", 1, None).await
+    };
+    let error = result.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert_eq!(root.branches().get("exp").await.unwrap().parent_version, 1);
+    root.branches().delete("exp", false).await.unwrap();
+}
+
 #[tokio::test]
 async fn test_complete_branch_rejects_a_removed_or_replaced_reservation() {
     let tempdir = TempStrDir::default();

@@ -94,8 +94,10 @@ impl<'a> BranchIntent<'a> {
     }
 
     pub(super) async fn finish<T>(self, result: Result<T>) -> Result<T> {
+        let uncertain =
+            self.uncertain || result.as_ref().is_err_and(Error::is_commit_status_unknown);
         for path in self.paths {
-            if self.uncertain {
+            if uncertain {
                 log::warn!("Uncertain ref mutation, retaining branch intent {path}");
             } else if let Err(error) = self.store.delete(&path).await {
                 // A successful publication must not appear to have failed.

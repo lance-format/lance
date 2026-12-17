@@ -724,8 +724,7 @@ impl Dataset {
             .table_view()
             .reserve_branch_with_metadata(branch, version, metadata)
             .await?;
-        // The reservation was just written, so skip complete_branch's ref reread.
-        self.clone_reserved_branch(reservation, store_params).await
+        self.complete_branch(reservation, store_params).await
     }
 
     /// Reserve a branch name at an exact source version without creating the branch dataset.
@@ -768,7 +767,8 @@ impl Dataset {
     /// This is the second phase of [`Self::create_branch`]. Because a reservation can be held
     /// across other work, it first rereads the branch metadata and refuses to clone if the
     /// reservation was deleted ([`Error::RefNotFound`]) or the name was deleted and reserved
-    /// again ([`Error::RefConflict`]). That check is not atomic with the clone commit.
+    /// again ([`Error::RefConflict`]). Cooperating writers cannot delete the reservation
+    /// between validation and the clone commit.
     ///
     /// The clone commits through this dataset's object store and commit handler, so any
     /// handle of the same dataset can complete the reservation. `store_params` defaults to
@@ -780,28 +780,17 @@ impl Dataset {
         reservation: BranchReservation,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
-        let branch = reservation.branch();
-        let contents = self
-            .branches()
-            .get(branch)
+        self.branches()
+            .complete_reservation(
+                &reservation,
+                self.clone_reserved_branch(&reservation, store_params),
+            )
             .await
-            .map_err(|error| match error {
-                Error::RefNotFound { .. } => Error::RefNotFound {
-                    message: format!("branch {branch} was deleted after it was reserved"),
-                },
-                error => error,
-            })?;
-        if &contents.identifier != reservation.identifier() {
-            return Err(Error::RefConflict {
-                message: format!("branch {branch} was deleted and recreated after it was reserved"),
-            });
-        }
-        self.clone_reserved_branch(reservation, store_params).await
     }
 
     async fn clone_reserved_branch(
         &self,
-        reservation: BranchReservation,
+        reservation: &BranchReservation,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
         let branch = reservation.branch();

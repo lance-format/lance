@@ -272,10 +272,11 @@ If a local branch deletion reports a path conflict and the branch is still liste
 
 When a tag write and branch deletion overlap, one or both operations can report a
 conflict. Read the branch and tags again before retrying. This also applies to
-forced deletion, reserving a child from the source branch, and creating
-branches under a shared top-level directory during recursive cleanup. A conflict
-during cleanup can occur after the branch reference was removed. After resolving
-the conflict, check whether the branch still exists before retrying cleanup.
+forced deletion, reserving a child from the source branch, completing a
+reservation, and creating branches under a shared top-level directory during
+recursive cleanup. A conflict during cleanup can occur after the branch
+reference was removed. After resolving the conflict, check whether the branch
+still exists before retrying cleanup.
 
 Writers coordinate through temporary objects under `_refs/intents/`. They need
 permission to write, list and delete these objects. This requires strongly

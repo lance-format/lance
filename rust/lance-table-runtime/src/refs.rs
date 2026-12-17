@@ -906,6 +906,38 @@ impl Branches<'_> {
         }
     }
 
+    /// Validate ownership and protect the reservation through the clone commit.
+    ///
+    /// ```
+    /// # use lance_core::Result;
+    /// # use lance_table_runtime::refs::{BranchReservation, Refs};
+    /// # async fn example(refs: &Refs, reservation: &BranchReservation,
+    /// #     commit: impl Future<Output = Result<()>>) -> Result<()> {
+    /// refs.branches().complete_reservation(reservation, commit).await
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub async fn complete_reservation<T>(
+        &self,
+        reservation: &BranchReservation,
+        commit: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let branch = reservation.branch();
+        let intent = BranchIntent::acquire(self.refs, branch, Operation::Publish).await?;
+        let result = async {
+            if &self.get(branch).await?.identifier != reservation.identifier() {
+                return Err(Error::RefConflict {
+                    message: format!(
+                        "branch {branch} was deleted and recreated after it was reserved"
+                    ),
+                });
+            }
+            commit.await
+        }
+        .await;
+        intent.finish(result).await
+    }
+
     // Only create branch metadata, returning the contents that were written
     #[doc(hidden)]
     pub async fn create(

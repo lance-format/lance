@@ -2862,8 +2862,14 @@ async fn test_create_branch_rejects_negative_from_version() {
     assert!(err.to_string().to_lowercase().contains("from_version"));
 }
 
+#[rstest]
+#[case::version(None, Some(999))]
+#[case::branch(Some("missing"), None)]
 #[tokio::test]
-async fn test_create_branch_nonexistent_from_version() {
+async fn test_create_branch_nonexistent_source(
+    #[case] branch: Option<&str>,
+    #[case] version: Option<i64>,
+) {
     let (namespace, _temp_dir, table_id) = create_tagged_test_table(2).await;
 
     // A missing source must return the documented InvalidInput (400) without reserving the name.
@@ -2871,7 +2877,8 @@ async fn test_create_branch_nonexistent_from_version() {
         .create_table_branch(CreateTableBranchRequest {
             id: Some(table_id.clone()),
             name: "dev".to_string(),
-            from_version: Some(999),
+            from_branch: branch.map(str::to_owned),
+            from_version: version,
             ..Default::default()
         })
         .await
@@ -2879,7 +2886,7 @@ async fn test_create_branch_nonexistent_from_version() {
     assert_eq!(
         namespace_code(&err),
         Some(ErrorCode::InvalidInput),
-        "non-existent from_version should map to InvalidInput, got: {}",
+        "missing source should map to InvalidInput, got: {}",
         err
     );
     assert!(
@@ -2897,6 +2904,50 @@ async fn test_create_branch_nonexistent_from_version() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_branch_intent_is_not_a_duplicate_name() {
+    let (namespace, _temp_dir, table_id) = create_tagged_test_table(1).await;
+    let id = Some(table_id);
+    namespace
+        .create_table_branch(CreateTableBranchRequest {
+            id: id.clone(),
+            name: "dev".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let location = namespace.resolve_table_location(&id).await.unwrap();
+    let table = uri_to_url(&location).unwrap().to_file_path().unwrap();
+    // Recreate an interrupted delete under the scopes used by the parent.
+    for entry in std::fs::read_dir(table.join("_refs/intents")).unwrap() {
+        std::fs::write(entry.unwrap().path().join("delete-pending"), "dev").unwrap();
+    }
+    let tag = CreateTableTagRequest {
+        id: id.clone(),
+        branch: Some("dev".into()),
+        tag: "release".into(),
+        version: 1,
+        ..Default::default()
+    };
+    let child = CreateTableBranchRequest {
+        id,
+        from_branch: Some("dev".into()),
+        name: "child".into(),
+        ..Default::default()
+    };
+    for error in [
+        namespace.create_table_tag(tag).await.unwrap_err(),
+        namespace.create_table_branch(child).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            namespace_code(&error),
+            Some(ErrorCode::ConcurrentModification),
+            "{error}"
+        );
+        assert!(error.to_string().contains("delete-pending"), "{error}");
+    }
 }
 
 #[tokio::test]
