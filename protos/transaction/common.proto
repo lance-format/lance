@@ -50,8 +50,9 @@ message UpdateMap {
 message ExactKeySetFilter {
   // 64-bit hashes of the inserted row keys.
   repeated uint64 key_hashes = 1;
-  // How `key_hashes` were computed. Writers that predate this field leave it
-  // unspecified, and such a set cannot be compared with any other filter.
+  /* How `key_hashes` were computed. Writers that predate this field leave it
+   * unspecified, and such a set cannot be compared with any other filter.
+   */
   KeyHashAlgorithm hash_algorithm = 2;
 }
 
@@ -106,7 +107,8 @@ message KeyExistenceFilter {
 enum KeyHashAlgorithm {
   // Not recorded: the hashes cannot be compared with another writer's.
   KEY_HASH_ALGORITHM_UNSPECIFIED = 0;
-  // XXH64 with seed 0 over the key's encoded bytes, the hash a `BloomFilter`
-  // inserts, so a set can also be probed against a Bloom filter.
+  /* XXH64 with seed 0 over the key's encoded bytes, the hash a `BloomFilter`
+   * inserts, so a set can also be probed against a Bloom filter.
+   */
   KEY_HASH_ALGORITHM_XXH64 = 1;
 }
