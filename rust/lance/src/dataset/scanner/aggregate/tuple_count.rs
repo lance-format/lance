@@ -9,7 +9,10 @@ use std::sync::Arc;
 use arrow::array::ArrayData;
 use arrow::compute::{cast, take_arrays};
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, StructArray, UInt64Array, make_array};
+use arrow_array::{
+    Array, ArrayRef, GenericListArray, LargeListArray, ListArray, MapArray, OffsetSizeTrait,
+    StructArray, UInt64Array, make_array,
+};
 use arrow_buffer::NullBuffer;
 use arrow_row::{OwnedRow, RowConverter, SortField};
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
@@ -17,6 +20,7 @@ use datafusion::common::utils::SingleRowListArrayBuilder;
 use datafusion::common::{Result, ScalarValue, exec_datafusion_err, exec_err};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
+use lance_arrow::list::ListArrayExt;
 
 /// DataFusion's built-in distinct count only accepts one argument. Keep the
 /// arguments separate so each expression is evaluated once, including literals.
@@ -98,18 +102,44 @@ fn state_type(input: &DataType) -> DataType {
     }
 }
 
-// Arrow maps have the same buffers as lists of key/value structs. Expose
-// that layout before casting to LargeList, including maps inside other
-// arrays. This preserves entry order and avoids 32-bit offsets when workers
-// combine groups in one output batch.
-fn maps_as_lists(data: &ArrayData) -> Result<ArrayData> {
-    if !data.data_type().is_nested() {
-        return Ok(data.clone());
+// DataFusion slices the batch per group, but Arrow casts all of list.values().
+// Trim before descending so nested lists also visit only this group's values.
+fn prepare_list<O: OffsetSizeTrait>(list: GenericListArray<O>) -> Result<ArrayData> {
+    let values = prepare_nested(list.trimmed_values().to_data())?;
+    let offsets = list.trimmed_offsets();
+    let len = list.len();
+    let (field, _, _, nulls) = list.into_parts();
+    let field = Arc::new(
+        field
+            .as_ref()
+            .clone()
+            .with_data_type(values.data_type().clone()),
+    );
+    // ListArray::try_new rejects non-nullable items if a dictionary contains
+    // an unused null. Preserve the physical validity until the cast decodes it.
+    let ty = GenericListArray::<O>::DATA_TYPE_CONSTRUCTOR(field);
+    Ok(ArrayData::builder(ty)
+        .len(len)
+        .nulls(nulls)
+        .add_buffer(offsets.into_inner().into_inner())
+        .add_child_data(values)
+        .build()?)
+}
+
+fn prepare_nested(data: ArrayData) -> Result<ArrayData> {
+    match data.data_type() {
+        // Maps use the list layout. Keep entry order when widening their offsets.
+        DataType::Map(..) => return prepare_list(ListArray::from(MapArray::from(data))),
+        DataType::List(_) => return prepare_list(ListArray::from(data)),
+        DataType::LargeList(_) => return prepare_list(LargeListArray::from(data)),
+        ty if !ty.is_nested() => return Ok(data),
+        _ => {}
     }
     let children = data
         .child_data()
         .iter()
-        .map(maps_as_lists)
+        .cloned()
+        .map(prepare_nested)
         .collect::<Result<Vec<_>>>()?;
     let child = |i: usize, f: &FieldRef| {
         Arc::new(
@@ -119,8 +149,6 @@ fn maps_as_lists(data: &ArrayData) -> Result<ArrayData> {
         )
     };
     let ty = match data.data_type() {
-        DataType::Map(f, _) | DataType::List(f) => DataType::List(child(0, f)),
-        DataType::LargeList(f) => DataType::LargeList(child(0, f)),
         DataType::ListView(f) => DataType::ListView(child(0, f)),
         DataType::LargeListView(f) => DataType::LargeListView(child(0, f)),
         DataType::FixedSizeList(f, n) => DataType::FixedSizeList(child(0, f), *n),
@@ -138,7 +166,6 @@ fn maps_as_lists(data: &ArrayData) -> Result<ArrayData> {
         other => return exec_err!("unsupported COUNT(DISTINCT) input {other}"),
     };
     Ok(data
-        .clone()
         .into_builder()
         .data_type(ty)
         .child_data(children)
@@ -239,8 +266,8 @@ impl TupleAccumulator {
             columns.push(if value.data_type() == field.data_type() {
                 value.clone()
             } else if value.data_type().is_nested() {
-                let lists = make_array(maps_as_lists(&value.to_data())?);
-                cast(&lists, field.data_type())?
+                let prepared = make_array(prepare_nested(value.to_data())?);
+                cast(&prepared, field.data_type())?
             } else {
                 cast(value, field.data_type())?
             });
@@ -319,9 +346,68 @@ impl Accumulator for TupleAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::builder::{MapBuilder, StringBuilder, StringDictionaryBuilder};
+    use arrow_array::builder::{
+        LargeListBuilder, ListBuilder, MapBuilder, StringBuilder, StringDictionaryBuilder,
+    };
     use arrow_array::types::Int8Type;
     use arrow_array::{DictionaryArray, Int8Array, StringArray};
+    use arrow_buffer::Buffer;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::first(0)]
+    #[case::middle(1)]
+    #[case::empty(2)]
+    fn tuple_count_limits_list_cast_to_group_slice(#[case] row: usize) {
+        let mut tags = ListBuilder::new(StringBuilder::new());
+        tags.append_value([Some("before")]);
+        tags.append_value([Some("tag"), None]);
+        tags.append(true);
+        tags.append_value([Some("after")]);
+        let tags = tags.finish();
+
+        // DataFusion passes each group a slice with the entire batch's children.
+        let group = tags.slice(row, 1);
+        let prepared = make_array(prepare_nested(group.to_data()).unwrap());
+        let list = prepared.as_list::<i32>();
+        assert_eq!(list.values(), &tags.value(row));
+        assert_eq!(list, &group);
+    }
+
+    #[test]
+    fn tuple_count_trims_each_level_of_a_nested_list() {
+        let mut lists = LargeListBuilder::new(ListBuilder::new(StringBuilder::new()));
+        lists.append_value([Some([Some("before")])]);
+        lists.append_value([Some([Some("tag")]), None]);
+        lists.append_value([Some([Some("after")])]);
+        let group = lists.finish().slice(1, 1);
+        let prepared = make_array(prepare_nested(group.to_data()).unwrap());
+        let outer = prepared.as_list::<i64>();
+        let inner = outer.values().as_list::<i32>();
+        assert_eq!(outer, &group);
+        assert_eq!(inner.len(), 2);
+        assert_eq!(inner.values().len(), 1);
+    }
+
+    #[test]
+    fn tuple_count_preserves_required_list_items_with_unused_dictionary_nulls() {
+        let dictionary = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![0]),
+            Arc::new(StringArray::from(vec![Some("tag"), None])),
+        )
+        .unwrap();
+        let ty = DataType::new_list(dictionary.data_type().clone(), false);
+        let list = ArrayData::builder(ty.clone())
+            .len(1)
+            .add_buffer(Buffer::from_slice_ref([0_i32, 1]))
+            .add_child_data(dictionary.to_data())
+            .build()
+            .unwrap();
+        let prepared = make_array(prepare_nested(list).unwrap());
+        let casted = cast(&prepared, &state_type(&ty)).unwrap();
+        let items = casted.as_list::<i64>().values().as_string::<i64>();
+        assert_eq!(items.iter().collect::<Vec<_>>(), [Some("tag")]);
+    }
 
     #[test]
     fn tuple_count_ignores_logical_nulls_and_keeps_only_distinct_keys() {
@@ -390,7 +476,10 @@ mod tests {
             .collect();
         let udf = TupleCount::try_new(&fields).unwrap();
         let mut worker = TupleAccumulator::try_new(&udf).unwrap();
-        worker.update_batch(&input).unwrap();
+        for row in 0..input[0].len() {
+            let group = input.each_ref().map(|arg| arg.slice(row, 1));
+            worker.update_batch(&group).unwrap();
+        }
         let state = worker.state().unwrap()[0].to_array_of_size(1).unwrap();
         let mut merger = TupleAccumulator::try_new(&udf).unwrap();
         merger.merge_batch(&[state]).unwrap();
