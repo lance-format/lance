@@ -183,6 +183,12 @@ def test_bf16_array_cast():
 
         casted = lance.arrow.cast(bf16_arr, floats.type)
         assert casted == floats
+        assert lance.arrow.cast(bf16_arr, str(floats.type)) == floats
+        assert lance.arrow.cast(bf16_arr, dt.__name__) == floats
+
+    bf16_arr = lance.arrow.cast(pa.array([1.0], pa.float32()), "bfloat16")
+    with pytest.raises(ValueError, match="floating"):
+        lance.arrow.cast(bf16_arr, "int32")
 
 
 def test_bf16_array_cast_with_nulls():

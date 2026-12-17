@@ -619,7 +619,12 @@ def cast(
 
     if isinstance(arr.type, BFloat16Type):
         # Casting bf16 to other float types
-        if not pa.types.is_floating(target_type):
+        float_type = (
+            pa.type_for_alias(target_type)
+            if isinstance(target_type, str)
+            else target_type
+        )
+        if not pa.types.is_floating(float_type):
             raise ValueError(
                 "Only support casting bfloat16 array to floating array,"
                 + f"got: {target_type}"
@@ -633,7 +638,6 @@ def cast(
             count=len(storage),
             offset=storage.offset * 2,
         )
-        float_type = typing.cast("pa.DataType", target_type)
         float_arr = np_arr.astype(float_type.to_pandas_dtype())
         mask = arr.is_null().to_numpy(zero_copy_only=False) if arr.null_count else None
         return pa.array(float_arr, mask=mask)
