@@ -408,27 +408,7 @@ impl Fixture {
 
     /// `(id, first payload byte, payload length)` of every visible row.
     async fn blobs(&self) -> Vec<(i32, u8, usize)> {
-        let base = self.base().await;
-        let mut scanner = base.scan();
-        scanner.with_row_id().project(&["id"]).unwrap();
-        let batch = scanner.try_into_batch().await.unwrap();
-        let ids = batch["id"].as_primitive::<Int32Type>();
-        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
-        let mut rows = Vec::new();
-        for i in 0..batch.num_rows() {
-            let blob = base.take_blobs(&[row_ids.value(i)], "blob").await.unwrap();
-            let bytes = blob
-                .into_iter()
-                .next()
-                .flatten()
-                .unwrap()
-                .read()
-                .await
-                .unwrap();
-            rows.push((ids.value(i), bytes[0], bytes.len()));
-        }
-        rows.sort();
-        rows
+        blobs_of(&self.base().await).await
     }
 
     async fn clean(&self) -> RemovalStats {
@@ -443,6 +423,30 @@ impl Fixture {
         .await
         .unwrap()
     }
+}
+
+/// `(id, first payload byte, payload length)` of every visible row of `base`.
+async fn blobs_of(base: &Dataset) -> Vec<(i32, u8, usize)> {
+    let mut scanner = base.scan();
+    scanner.with_row_id().project(&["id"]).unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    let ids = batch["id"].as_primitive::<Int32Type>();
+    let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+    let mut rows = Vec::new();
+    for i in 0..batch.num_rows() {
+        let blob = base.take_blobs(&[row_ids.value(i)], "blob").await.unwrap();
+        let bytes = blob
+            .into_iter()
+            .next()
+            .flatten()
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        rows.push((ids.value(i), bytes[0], bytes.len()));
+    }
+    rows.sort();
+    rows
 }
 
 #[tokio::test]
@@ -528,6 +532,7 @@ async fn test_adopts_managed_blobs_in_place() {
     fixture.clean().await;
     assert_eq!(fixture.payloads(&sstable_dir), sstable_payloads);
     assert_eq!(fixture.blobs().await, expected);
+    let rewritten = fixture.base().await.version().version;
 
     // Once no file lists it, the commit that rewrites the last one removes
     // the base, and cleanup then reclaims the generation's payloads.
@@ -547,6 +552,33 @@ async fn test_adopts_managed_blobs_in_place() {
     assert!(!base.manifest().base_paths.contains_key(&generation_id));
     let remaining = vec![(5, 5, PAYLOAD_BYTES)];
     assert_eq!(fixture.blobs().await, remaining);
+
+    // A retained older version still names the base through its kind 5
+    // descriptors, so cleanup of every other version keeps the payloads.
+    let latest = base.version().version;
+    let others: Vec<u64> = base
+        .versions()
+        .await
+        .unwrap()
+        .iter()
+        .map(|version| version.version)
+        .filter(|version| *version != rewritten && *version != latest)
+        .collect();
+    assert!(!others.is_empty());
+    cleanup_old_versions(
+        &base,
+        CleanupPolicyBuilder::default()
+            .versions(others)
+            .unwrap()
+            .delete_unverified(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.payloads(&sstable_dir), sstable_payloads);
+    let retained = base.checkout_version(rewritten).await.unwrap();
+    assert_eq!(blobs_of(&retained).await, expected);
+
     fixture.clean().await;
     assert!(fixture.payloads(&sstable_dir).is_empty());
     assert_eq!(fixture.blobs().await, remaining);
