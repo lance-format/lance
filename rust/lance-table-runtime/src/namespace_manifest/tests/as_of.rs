@@ -3,7 +3,7 @@
 
 use super::*;
 
-type ExpectedPage = (Option<&'static str>, ListTableVersionsResponse);
+type ExpectedPage = (Option<&'static str>, Result<ListTableVersionsResponse>);
 
 #[derive(Debug)]
 struct AsOfHistory {
@@ -62,7 +62,7 @@ impl LanceNamespace for AsOfHistory {
             .pop_front()
             .expect("unexpected page request");
         assert_eq!(request.page_token.as_deref(), token);
-        Ok(page)
+        page
     }
 }
 
@@ -106,7 +106,9 @@ async fn managed_as_of_keeps_caller_storage_options(
         exact: exact.clone(),
         storage: false,
         options: catalog_endpoint.map(|value| HashMap::from([("endpoint".into(), value.into())])),
-        pages: std::sync::Mutex::new([(None, ListTableVersionsResponse::new(vec![exact]))].into()),
+        pages: std::sync::Mutex::new(
+            [(None, Ok(ListTableVersionsResponse::new(vec![exact])))].into(),
+        ),
     });
     let id = vec!["t".into()];
     let builder = if explicit {
@@ -155,6 +157,8 @@ enum HistoryCase {
     DetachedCycle,
     Pruned,
     Unboarded,
+    UnregisteredBranch,
+    LostBranch,
     Sparse,
     Empty,
     Shadowed,
@@ -178,6 +182,8 @@ use ManifestNamingScheme::{V1, V2};
 #[case::migrated(HistoryCase::Migrated, None, V2, Ok(2))]
 #[case::pruned(HistoryCase::Pruned, None, V2, Ok(1))]
 #[case::unboarded(HistoryCase::Unboarded, None, V1, Ok(2))]
+#[case::unregistered_branch(HistoryCase::UnregisteredBranch, Some("dev"), V2, Ok(2))]
+#[case::lost_branch(HistoryCase::LostBranch, Some("dev"), V2, Err("missing chain"))]
 #[case::sparse(HistoryCase::Sparse, Some("dev"), V2, Ok(2))]
 #[case::empty(HistoryCase::Empty, None, V2, Ok(2))]
 #[case::shadowed(HistoryCase::Shadowed, None, V2, Ok(1))]
@@ -227,6 +233,11 @@ async fn managed_as_of(
         manifest.version = version;
         manifest.set_timestamp(version as u128);
         let mut path = scheme.manifest_path(&state.base, version);
+        if version == 3 && matches!(case, HistoryCase::Unboarded) {
+            // This V2 registration sorts before the physical V1 history.
+            let nested = state.base.clone().join("_versions").join("0");
+            path = nested.join(V2.manifest_path(&state.base, version).filename().unwrap());
+        }
         if version == 2 {
             path = root.path.clone().join("registered").join("2.manifest");
             match case {
@@ -260,6 +271,8 @@ async fn managed_as_of(
                 }
                 HistoryCase::Migrated
                 | HistoryCase::Unboarded
+                | HistoryCase::UnregisteredBranch
+                | HistoryCase::LostBranch
                 | HistoryCase::Sparse
                 | HistoryCase::Empty => path = scheme.manifest_path(&state.base, version),
                 HistoryCase::Shadowed => {
@@ -319,23 +332,36 @@ async fn managed_as_of(
         store.put(&canonical, b"already published").await.unwrap();
         canonical
     } else {
-        scheme.manifest_path(&state.base, 3)
+        Path::from(first.versions[1].manifest_path.as_str())
     };
-    let mut pages = std::collections::VecDeque::from([(None, first)]);
-    if matches!(case, HistoryCase::Unboarded | HistoryCase::Empty) {
-        let page = &mut pages[0].1;
-        page.page_token = None;
-        if matches!(case, HistoryCase::Empty) {
-            page.versions.clear();
+    let mut pages = std::collections::VecDeque::new();
+    let absent = || {
+        Err(NamespaceError::TableBranchNotFound {
+            message: "missing chain".into(),
         }
+        .into())
+    };
+    if matches!(case, HistoryCase::Unboarded | HistoryCase::Empty) {
+        first.page_token = None;
+        if matches!(case, HistoryCase::Empty) {
+            first.versions.clear();
+        }
+        pages.push_back((None, Ok(first)));
+    } else if matches!(case, HistoryCase::UnregisteredBranch) {
+        pages.push_back((None, absent()));
+    } else if matches!(case, HistoryCase::LostBranch) {
+        pages.push_back((None, Ok(first)));
+        pages.push_back((Some("older"), absent()));
     } else if matches!(case, HistoryCase::Shadowed) {
+        pages.push_back((None, Ok(first)));
         second.versions.extend(records);
         second.page_token = None;
-        pages.push_back((Some("older"), second));
+        pages.push_back((Some("older"), Ok(second)));
     } else if matches!(
         case,
         HistoryCase::DetachedPages | HistoryCase::DetachedCycle
     ) {
+        pages.push_back((None, Ok(first)));
         let detached = |next: &str| {
             let mut page = ListTableVersionsResponse::new(vec![TableVersion::new(
                 -2,
@@ -344,16 +370,17 @@ async fn managed_as_of(
             page.page_token = Some(next.into());
             page
         };
-        pages.push_back((Some("older"), detached("middle")));
+        pages.push_back((Some("older"), Ok(detached("middle"))));
         if matches!(case, HistoryCase::DetachedCycle) {
             // A fourth request would revisit the first detached page.
-            pages.push_back((Some("middle"), detached("older")));
+            pages.push_back((Some("middle"), Ok(detached("older"))));
         } else {
-            pages.push_back((Some("middle"), detached("attached")));
-            pages.push_back((Some("attached"), second));
+            pages.push_back((Some("middle"), Ok(detached("attached"))));
+            pages.push_back((Some("attached"), Ok(second)));
         }
     } else {
-        pages.push_back((Some("older"), second));
+        pages.push_back((None, Ok(first)));
+        pages.push_back((Some("older"), Ok(second)));
     }
     if matches!(case, HistoryCase::Unboarded) {
         // An unpublished physical version above the catalog head is ineligible.
@@ -396,6 +423,8 @@ async fn managed_as_of(
             | HistoryCase::Staged
             | HistoryCase::Sparse
             | HistoryCase::Empty
+            | HistoryCase::UnregisteredBranch
+            | HistoryCase::LostBranch
             | HistoryCase::Shadowed
             | HistoryCase::Archive
     ) {
@@ -422,7 +451,9 @@ async fn managed_as_of(
         Err(message) => {
             let error = actual.unwrap_err();
             assert!(
-                matches!(error, Error::InvalidInput { .. }) || error.is_not_found(),
+                matches!(error, Error::InvalidInput { .. })
+                    || error.is_not_found()
+                    || is_chain_not_found(&error),
                 "{error}"
             );
             assert!(error.to_string().contains(message), "{error}");

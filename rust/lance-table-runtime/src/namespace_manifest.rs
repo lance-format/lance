@@ -476,7 +476,13 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
                     page_token: token.clone(),
                     ..Default::default()
                 };
-                let mut page = self.namespace_client.list_table_versions(request).await?;
+                let mut page = match self.namespace_client.list_table_versions(request).await {
+                    Ok(page) => page,
+                    // Match latest and numbered checkout for a physical branch
+                    // that predates registration. Losing a live cursor is fatal.
+                    Err(e) if token.is_none() && is_chain_not_found(&e) => Default::default(),
+                    Err(e) => return Err(e),
+                };
                 // Validate the binding after each page, including the page
                 // that supplies the selected version.
                 let root = BranchLocation::root_uri(uri, branch.as_deref())?;

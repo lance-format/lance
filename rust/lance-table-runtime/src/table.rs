@@ -23,6 +23,7 @@ use lance_table::format::{
 use lance_table::io::{
     commit::{
         CommitHandler, ManifestLocation, ManifestNamingScheme, VERSIONS_DIR, VersionTagResolver,
+        list_canonical_manifests,
     },
     manifest::read_manifest,
 };
@@ -985,22 +986,7 @@ impl TableState {
             .transpose()?;
         let branch = branch.as_ref();
         let managed = registered.is_some();
-        // An unregistered numbered checkout only probes canonical manifest keys.
-        // A recursive listing can also contain archives with matching filenames.
-        let mut locations = self
-            .commit_handler
-            .list_manifest_locations(&self.base, &self.object_store, true)
-            .try_filter(|location| {
-                std::future::ready(
-                    !lance_table::format::is_detached_version(location.version)
-                        && (!managed
-                            || location.path
-                                == location
-                                    .naming_scheme
-                                    .manifest_path(&self.base, location.version)),
-                )
-            })
-            .peekable();
+        let mut physical = None;
         let read = |location: Result<ManifestLocation>| async move {
             let location = location?;
             // Match numbered checkout during a V1 to V2 naming migration. A
@@ -1048,9 +1034,26 @@ impl TableState {
             };
             let lower = next.as_ref().map_or(0, |(version, _)| *version);
             if before.map_or(next.is_none(), |upper| lower + 1 < upper) {
+                let locations = physical.get_or_insert_with(|| {
+                    if managed {
+                        list_canonical_manifests(&self.base, &self.object_store, before)
+                    } else {
+                        self.commit_handler.list_manifest_locations(
+                            &self.base,
+                            &self.object_store,
+                            true,
+                        )
+                    }
+                    .try_filter(|location| {
+                        std::future::ready(!lance_table::format::is_detached_version(
+                            location.version,
+                        ))
+                    })
+                    .peekable()
+                });
                 // Leave the first entry at or below the boundary for the next gap.
                 let mut locations = stream::poll_fn(|cx| {
-                    let cursor = std::pin::Pin::new(&mut locations);
+                    let cursor = std::pin::Pin::new(&mut *locations);
                     if matches!(std::task::ready!(cursor.poll_peek(cx)), Some(Ok(m)) if m.version <= lower) {
                         return std::task::Poll::Ready(None);
                     }

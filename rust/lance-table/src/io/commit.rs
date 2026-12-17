@@ -863,6 +863,29 @@ pub(crate) fn default_list_manifest_locations<'a>(
     }
 }
 
+/// Physical candidates for numbered checkout before namespace registration.
+/// Filter before inferring the order. A nested V2 registration can sort ahead
+/// of a V1 history, whose filenames require numeric sorting.
+#[doc(hidden)]
+pub fn list_canonical_manifests<'a>(
+    base_path: &'a Path,
+    object_store: &'a ObjectStore,
+    before: Option<u64>,
+) -> BoxStream<'a, Result<ManifestLocation>> {
+    let locations = list_manifests(base_path, &object_store.inner)
+        .try_filter(move |location| {
+            future::ready(
+                before.is_none_or(|upper| location.version < upper)
+                    && location.path
+                        == location
+                            .naming_scheme
+                            .manifest_path(base_path, location.version),
+            )
+        })
+        .boxed();
+    latest_first(locations, object_store.list_is_lexically_ordered)
+}
+
 fn latest_first(
     locations: BoxStream<'_, Result<ManifestLocation>>,
     list_is_lexically_ordered: bool,
