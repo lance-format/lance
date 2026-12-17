@@ -850,6 +850,7 @@ mod tests {
     ) {
         // Group A's first 4 fails the filter, the second passes. B has only
         // null values. The scan excludes the deleted 100 and the filtered 200.
+        // The first 4 still contributes to COUNT(x) despite its null sort key.
         let rows = [
             (Some("A"), Some(2), Some(true), Some("a")),
             (Some("A"), Some(4), Some(false), Some("b")),
@@ -869,7 +870,25 @@ mod tests {
             ("k", Utf8, rows.map(|row| row.0).to_vec()),
             ("x", Int32, rows.map(|row| row.1).to_vec()),
             ("keep", Boolean, rows.map(|row| row.2).to_vec()),
-            ("tag", Utf8, rows.map(|row| row.3).to_vec())
+            ("tag", Utf8, rows.map(|row| row.3).to_vec()),
+            (
+                "t",
+                Int32,
+                [
+                    Some(30),
+                    None,
+                    Some(10),
+                    Some(5),
+                    Some(10),
+                    Some(20),
+                    Some(40),
+                    Some(15),
+                    Some(5),
+                    Some(0),
+                    Some(25),
+                    None
+                ]
+            )
         )
         .unwrap();
         let schema = data.schema();
@@ -885,6 +904,14 @@ mod tests {
         .unwrap();
         dataset.delete("id = 9").await.unwrap();
         let pairs = count_udaf().call(vec![col("x"), col("tag")]);
+        let ordered = |expr: Expr| {
+            expr.order_by(vec![
+                col("t").sort(true, false),
+                (col("id") + lit(1)).sort(false, true),
+            ])
+            .build()
+            .unwrap()
+        };
         let mut scan = dataset.scan();
         scan.batch_size(2)
             .filter("id < 11")
@@ -893,8 +920,13 @@ mod tests {
                 if grouped { vec![col("k")] } else { vec![] },
                 vec![
                     count(lit(1)).alias("rows"),
+                    ordered(count(col("x"))),
                     count_distinct(col("x")).alias("unique_x"),
                     sum(col("x")).alias("total"),
+                    ordered(sum(col("x"))).alias("ordered_total"),
+                    ordered(avg(col("x"))).alias("mean"),
+                    ordered(min(col("x"))).alias("lo"),
+                    ordered(max(col("x"))).alias("hi"),
                     sum_distinct(col("x")).alias("unique_total"),
                     avg_distinct(col("x")).alias("unique_mean"),
                     sum(col("x"))
@@ -905,6 +937,7 @@ mod tests {
                     sum(col("x"))
                         .distinct()
                         .filter(col("keep"))
+                        .order_by(vec![col("x").sort(false, true)])
                         .build()
                         .unwrap()
                         .alias("unique_kept"),
@@ -926,6 +959,7 @@ mod tests {
                     pairs
                         .distinct()
                         .filter(col("keep"))
+                        .order_by(vec![col("tag").sort(true, false)])
                         .build()
                         .unwrap()
                         .alias("kept_pairs"),
@@ -961,6 +995,7 @@ mod tests {
         for split in plan.splits().iter().rev() {
             let mut worker = scan.execute_aggregate_split(split).await.unwrap();
             while let Some(batch) = worker.try_next().await.unwrap() {
+                assert_eq!(batch.schema(), plan.partial_schema());
                 writer.write(&batch).unwrap();
             }
         }
@@ -985,8 +1020,13 @@ mod tests {
             let expected = record_batch!(
                 ("k", Utf8, [None, Some("A"), Some("B")]),
                 ("rows", Int64, [2, 6, 2]),
+                ("present", Int64, [2, 5, 0]),
                 ("unique_x", Int64, [1, 3, 0]),
                 ("total", Int64, [Some(10), Some(24), None]),
+                ("ordered_total", Int64, [Some(10), Some(24), None]),
+                ("mean", Float64, [Some(5.), Some(4.8), None]),
+                ("lo", Int32, [Some(5), Some(2), None]),
+                ("hi", Int32, [Some(5), Some(12), None]),
                 ("unique_total", Int64, [Some(5), Some(18), None]),
                 ("unique_mean", Float64, [Some(5.), Some(6.), None]),
                 ("kept", Int64, [Some(5), Some(20), None]),
@@ -1005,8 +1045,13 @@ mod tests {
             assert_eq!(merged, single);
             let expected = record_batch!(
                 ("rows", Int64, [10]),
+                ("present", Int64, [7]),
                 ("unique_x", Int64, [4]),
                 ("total", Int64, [34]),
+                ("ordered_total", Int64, [34]),
+                ("mean", Float64, [34.0 / 7.0]),
+                ("lo", Int32, [2]),
+                ("hi", Int32, [12]),
                 ("unique_total", Int64, [23]),
                 ("unique_mean", Float64, [5.75]),
                 ("kept", Int64, [25]),
@@ -1734,9 +1779,9 @@ mod tests {
     #[case::negative_scale(vec![col("id")], avg_distinct(lit(ScalarValue::Decimal128(Some(1), 10, -1))), "negative scale")]
     #[case::distinct_sum_string(vec![], sum_distinct(lit("text")), "Utf8")]
     #[case::distinct_avg_string(vec![], avg_distinct(lit("text")), "Utf8")]
-    #[case::ordered_distinct(vec![], sum(col("id")).distinct().order_by(vec![col("id").sort(true, false)]).build().unwrap(), "without ORDER BY")]
-    #[case::ordered_tuple(vec![], count_udaf().call(vec![col("id"), lit(1)]).distinct().order_by(vec![col("id").sort(true, false)]).build().unwrap(), "without ORDER BY")]
-    #[case::ordered(vec![], sum(col("id")).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "cannot split aggregate")]
+    #[case::volatile_sort_key(vec![], sum(col("id")).order_by(vec![random().sort(true, false)]).build().unwrap(), "random")]
+    #[case::nested_aggregate(vec![], count(lit(1)).order_by(vec![sum(col("id")).sort(true, false)]).build().unwrap(), "AggregateFunction")]
+    #[case::ordered_first(vec![], first_value(col("id"), vec![col("id").sort(false, true)]), "cannot split aggregate")]
     #[case::first(vec![], first_value(col("id"), vec![]), "cannot split aggregate")]
     #[case::unsupported_input(vec![], avg(lit("text")), "cannot split aggregate")]
     #[case::volatile_group(vec![random()], count(lit(1)), "random")]
@@ -1771,6 +1816,7 @@ mod tests {
     #[rstest]
     #[case::missing_argument(count_udaf().call(vec![]).distinct().build().unwrap(), "requires an argument")]
     #[case::missing_column(count_distinct(col("missing")), "missing")]
+    #[case::missing_sort_key(count(col("id")).distinct().order_by(vec![col("missing").sort(true, false)]).build().unwrap(), "missing")]
     #[case::missing_tuple_column(count_udaf().call(vec![col("id"), col("missing")]).distinct().build().unwrap(), "missing")]
     #[case::invalid_filter(sum(col("id")).distinct().filter(col("id")).build().unwrap(), "Boolean FILTER")]
     #[case::malformed_sum(sum_udaf().call(vec![col("id"), lit(1)]).distinct().build().unwrap(), "DISTINCT requires one argument")]
@@ -1921,6 +1967,26 @@ mod tests {
                 .unwrap()
                 .splits(),
             narrow
+        );
+        // A column used only by ORDER BY still contributes to the byte cap.
+        aggregate
+            .aggregate(AggregateExpr::datafusion(
+                vec![],
+                vec![
+                    sum(col("id"))
+                        .order_by(vec![col("wide").sort(true, false)])
+                        .build()
+                        .unwrap(),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(
+            aggregate
+                .plan_aggregate_splits(&options)
+                .await
+                .unwrap()
+                .splits(),
+            wide
         );
         aggregate
             .project(&["id"])

@@ -817,7 +817,10 @@ async fn test_aggregate_single_row() {
 #[case::global(false)]
 #[case::grouped(true)]
 #[tokio::test]
-async fn test_distinct_aggregate_splits_from_substrait(#[case] grouped: bool) {
+async fn test_distinct_aggregate_splits_from_substrait(
+    #[case] grouped: bool,
+    #[values(false, true)] ordered: bool,
+) {
     let data = record_batch!(
         ("k", Int32, [1, 1, 1, 2, 1, 1, 1, 2]),
         ("x", Int32, [2, 4, 2, 2, 4, 12, 2, 2]),
@@ -840,18 +843,25 @@ async fn test_distinct_aggregate_splits_from_substrait(#[case] grouped: bool) {
     let mut measures = vec![count_star_measure(0)];
     let mut names = vec!["rows".to_string()];
     let mut extensions = Vec::new();
+    let make_measure = |anchor| {
+        if ordered {
+            ordered_agg_measure(anchor, 1, 1, true)
+        } else {
+            simple_agg_measure(anchor, 1)
+        }
+    };
     for (anchor, name) in ["count", "sum", "avg", "min", "max"]
         .into_iter()
         .enumerate()
     {
         extensions.push(agg_extension(anchor as u32, name));
-        let mut measure = simple_agg_measure(anchor as u32, 1);
+        let mut measure = make_measure(anchor as u32);
         measure.measure.as_mut().unwrap().invocation = AggregationInvocation::Distinct as i32;
         measure.filter = Some(field_ref(2));
         measures.push(measure);
         names.push(format!("unique_{name}"));
     }
-    let mut pairs = simple_agg_measure(0, 1);
+    let mut pairs = make_measure(0);
     let count = pairs.measure.as_mut().unwrap();
     count.invocation = AggregationInvocation::Distinct as i32;
     count.arguments.push(FunctionArgument {
