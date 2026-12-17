@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
+use futures::stream::{self, StreamExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use object_store::path::Path;
@@ -45,13 +46,18 @@ use tokio::sync::OnceCell;
 use tracing::instrument;
 
 use crate::local::{LocalObjectReader, join_local_io, to_local_path};
-use crate::traits::{Reader, buffer_length, checked_usize};
+use crate::traits::{ByteStream, Reader, buffer_length, checked_usize, range_length};
 use crate::utils::tracking_store::IOTracker;
 
 /// Alignment for direct reads: file offsets, lengths and buffer addresses are
 /// multiples of this. 4 KiB satisfies devices with 512-byte and 4 KiB logical
 /// blocks.
 pub const DIRECT_IO_ALIGN: usize = 4096;
+
+/// Minimum chunk size for streaming `O_DIRECT` reads (`get_stream` /
+/// `get_range_stream_u64`), bounding per-stream buffer allocations while
+/// amortizing blocking-pool dispatch.
+const DIRECT_STREAM_MIN_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
 static FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -192,6 +198,50 @@ fn read_direct(file: &File, range: Range<u64>) -> std::io::Result<Bytes> {
     Ok(Bytes::from_owner(buf).slice(offset..offset + len))
 }
 
+/// Stream `range` as bounded `read_direct` chunks.
+///
+/// `chunk_size` must be a non-zero multiple of [`DIRECT_IO_ALIGN`] so that,
+/// after the first (possibly unaligned) chunk, every chunk starts on an aligned
+/// chunk boundary and consecutive reads do not overlap at 4 KiB boundaries.
+fn stream_direct_range(
+    file: Arc<File>,
+    path: Path,
+    io_tracker: Arc<IOTracker>,
+    range: Range<u64>,
+    chunk_size: usize,
+) -> ByteStream {
+    debug_assert!(chunk_size > 0 && chunk_size.is_multiple_of(DIRECT_IO_ALIGN));
+    let chunk_u64 = chunk_size as u64;
+    stream::try_unfold(
+        (file, path, io_tracker, range.start, range.end),
+        move |state| async move {
+            let (file, path, io_tracker, start, end) = state;
+            if start >= end {
+                return Ok(None);
+            }
+
+            let step = chunk_u64 - (start % chunk_u64);
+            let next = start.saturating_add(step).min(end);
+            let num_bytes = next - start;
+
+            let file_clone = file.clone();
+            let path_clone = path.clone();
+            let metrics = io_tracker.begin_io("get");
+            let result = join_local_io(tokio::task::spawn_blocking(move || {
+                read_direct(&file_clone, start..next)
+            }))
+            .await;
+            metrics.record(&result, num_bytes);
+            let bytes = result?;
+
+            io_tracker.record_read("get_range_stream", path_clone, num_bytes, Some(start..next));
+
+            Ok(Some((bytes, (file, path, io_tracker, next, end))))
+        },
+    )
+    .boxed()
+}
+
 /// Object reader for local files opened with `O_DIRECT`. See the module docs.
 #[derive(Debug)]
 pub struct DirectObjectReader {
@@ -211,6 +261,12 @@ impl DeepSizeOf for DirectObjectReader {
 }
 
 impl DirectObjectReader {
+    fn stream_chunk_size(&self) -> usize {
+        self.block_size
+            .max(DIRECT_STREAM_MIN_CHUNK_SIZE)
+            .next_multiple_of(DIRECT_IO_ALIGN)
+    }
+
     /// Opens `path` with `O_DIRECT`, or falls back to a buffered
     /// [`LocalObjectReader`] if the file system does not support it.
     #[instrument(level = "debug")]
@@ -327,6 +383,46 @@ impl Reader for DirectObjectReader {
         })
     }
 
+    fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+        let file = self.file.clone();
+        let path = self.path.clone();
+        let io_tracker = self.io_tracker.clone();
+        let chunk_size = self.stream_chunk_size();
+        Box::pin(async move {
+            let size = self.size_u64().await?;
+            Ok(stream_direct_range(
+                file,
+                path,
+                io_tracker,
+                0..size,
+                chunk_size,
+            ))
+        })
+    }
+
+    fn get_range_stream(
+        &self,
+        range: Range<usize>,
+    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+        self.get_range_stream_u64(range.start as u64..range.end as u64)
+    }
+
+    fn get_range_stream_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+        let file = self.file.clone();
+        let path = self.path.clone();
+        let io_tracker = self.io_tracker.clone();
+        let chunk_size = self.stream_chunk_size();
+        Box::pin(async move {
+            range_length(&range)?;
+            Ok(stream_direct_range(
+                file, path, io_tracker, range, chunk_size,
+            ))
+        })
+    }
+
     #[instrument(level = "debug", skip(self))]
     fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
         Box::pin(async move {
@@ -354,8 +450,17 @@ mod tests {
     use super::*;
     use crate::object_store::providers::local::FileStoreProvider;
     use crate::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+    use futures::TryStreamExt;
     use rstest::rstest;
     use std::io::Write;
+
+    async fn collect_stream(mut stream: ByteStream) -> object_store::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.try_next().await? {
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
 
     #[rstest]
     #[case::first_byte(0..1, 0..4096)]
@@ -457,5 +562,103 @@ mod tests {
             .unwrap();
         let bytes = reader.get_range_u64(123..size as u64 - 1).await.unwrap();
         assert_eq!(bytes.as_ref(), &data[123..size - 1]);
+    }
+
+    #[tokio::test]
+    async fn test_stream_direct_range_small_chunks() {
+        let size = 5 * DIRECT_IO_ALIGN + 123;
+        let (_dir, path, data) = create_test_file(size);
+        let Some(file) = open_direct(&path) else {
+            return;
+        };
+        let tracker = IOTracker::default();
+        let start = 123u64;
+        let end = size as u64 - 19;
+        let stream = stream_direct_range(
+            Arc::new(file),
+            Path::from("test"),
+            Arc::new(tracker.clone()),
+            start..end,
+            2 * DIRECT_IO_ALIGN,
+        );
+        let bytes = collect_stream(stream).await.unwrap();
+        assert_eq!(bytes, data[start as usize..end as usize]);
+        let stats = tracker.incremental_stats();
+        assert_eq!(stats.read_iops, 3);
+        assert_eq!(stats.read_bytes, end - start);
+    }
+
+    #[tokio::test]
+    async fn test_direct_stream_reader_chunks_and_tracker() {
+        let size = 2 * DIRECT_STREAM_MIN_CHUNK_SIZE + 777;
+        let (_dir, path, data) = create_test_file(size);
+        if open_direct(&path).is_none() {
+            return;
+        }
+        let uri = format!("file+direct://{}", path.canonicalize().unwrap().display());
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert("file+direct", Arc::new(FileStoreProvider));
+        let (store, object_path) =
+            ObjectStore::from_uri_and_params(registry, &uri, &ObjectStoreParams::default())
+                .await
+                .unwrap();
+        let reader = store.open(&object_path).await.unwrap();
+
+        let _ = store.io_tracker().incremental_stats();
+        let stream = reader.get_stream().await.unwrap();
+        let bytes = collect_stream(stream).await.unwrap();
+        assert_eq!(bytes, data);
+        let stats = store.io_tracker().incremental_stats();
+        assert!(stats.read_iops >= 3, "{stats:?}");
+        assert_eq!(stats.read_bytes, size as u64);
+        #[cfg(feature = "test-util")]
+        assert!(
+            stats
+                .requests
+                .iter()
+                .all(|r| r.method == "get_range_stream"),
+            "{stats:?}"
+        );
+
+        let start = 123u64;
+        let end = size as u64 - 19;
+        let _ = store.io_tracker().incremental_stats();
+        let stream = reader.get_range_stream_u64(start..end).await.unwrap();
+        let bytes = collect_stream(stream).await.unwrap();
+        assert_eq!(bytes, data[start as usize..end as usize]);
+        let stats = store.io_tracker().incremental_stats();
+        assert!(stats.read_iops >= 3, "{stats:?}");
+        assert_eq!(stats.read_bytes, end - start);
+        #[cfg(feature = "test-util")]
+        assert!(
+            stats
+                .requests
+                .iter()
+                .all(|r| r.method == "get_range_stream"),
+            "{stats:?}"
+        );
+
+        let _ = store.io_tracker().incremental_stats();
+        let stream = reader.get_range_stream_u64(500..500).await.unwrap();
+        let bytes = collect_stream(stream).await.unwrap();
+        assert!(bytes.is_empty());
+        let stats = store.io_tracker().incremental_stats();
+        assert_eq!(stats.read_iops, 0);
+        assert_eq!(stats.read_bytes, 0);
+
+        let _ = store.io_tracker().incremental_stats();
+        let stream = reader
+            .get_range_stream_u64(0..size as u64 + 1)
+            .await
+            .unwrap();
+        let err = collect_stream(stream).await.unwrap_err();
+        let source = match err {
+            object_store::Error::Generic { source, .. } => source,
+            other => panic!("unexpected error: {other}"),
+        };
+        let io_err = source
+            .downcast_ref::<std::io::Error>()
+            .expect("stream error should wrap the io::Error");
+        assert_eq!(io_err.kind(), ErrorKind::UnexpectedEof);
     }
 }
