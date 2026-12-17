@@ -17,7 +17,7 @@ use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{DescribeTableRequest, Identity};
 use object_store::Error as ObjectStoreError;
-use object_store::path::{Path, PathPart};
+use object_store::path::Path;
 
 use super::{DirectoryNamespace, TableStatus, manifest};
 
@@ -769,14 +769,16 @@ impl DirectoryNamespace {
 
     /// Get the object store path for a table (relative to base_path)
     pub(super) fn table_path(&self, table_name: &str) -> Path {
+        // Derive the path through the store's provider, as the writer does, so it
+        // names the directory the table was written to on every store. Joining
+        // the name directly would percent-encode characters such as `[`, `~` or
+        // non-ASCII letters, which the local and cloud providers keep as written.
+        // `construct_full_uri` encodes the name as one URI segment, so a `?` or
+        // `#` that manifest mode accepts stays part of the path.
         let dir_name = format!("{}.lance", table_name);
-        // The table is written through `table_full_uri`, whose URL path decodes
-        // to the raw name. `PathPart::from` would percent-encode characters such
-        // as `[`, `~` or non-ASCII letters and address a different directory.
-        match PathPart::parse(&dir_name) {
-            Ok(part) => self.base_path.clone().join(part),
-            Err(_) => self.base_path.clone().join(dir_name.as_str()),
-        }
+        manifest::ManifestNamespace::construct_full_uri(&self.root, &dir_name)
+            .and_then(|uri| self.object_store_path_from_uri(&uri))
+            .unwrap_or_else(|_| self.base_path.clone().join(dir_name.as_str()))
     }
 
     /// Get the reserved file path for a table
