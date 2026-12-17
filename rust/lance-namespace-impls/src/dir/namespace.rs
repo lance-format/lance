@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -1793,13 +1793,18 @@ impl LanceNamespace for DirectoryNamespace {
             FragmentSummary::new(min, max, mean, pct(0.25), pct(0.50), pct(0.75), pct(0.99))
         };
 
-        // Count non-system indices
+        // Segments of the same logical index share a name.
         let indices = dataset.load_indices().await.map_err(|e| {
             Error::namespace_source(
                 format!("Failed to load indices for table at '{}': {}", table_uri, e).into(),
             )
         })?;
-        let num_indices = indices.iter().filter(|m| !is_system_index(m)).count() as i64;
+        let num_indices = indices
+            .iter()
+            .filter(|metadata| !is_system_index(metadata))
+            .map(|metadata| metadata.name.as_str())
+            .collect::<HashSet<_>>()
+            .len() as i64;
 
         let fragment_stats = FragmentStats::new(num_fragments, num_small_fragments, lengths);
         Ok(GetTableStatsResponse::new(

@@ -13,6 +13,7 @@ use lance::dataset::expire::{
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_io::object_store::ObjectStore;
 use lance_namespace::models::{
@@ -2565,6 +2566,218 @@ async fn test_query_plan_full_text(#[case] structured: bool) {
         .await
         .unwrap();
     assert_analysis_output_rows(&analysis, 1);
+}
+
+fn read_result_ids(bytes: bytes::Bytes) -> Vec<i32> {
+    let reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let mut ids: Vec<i32> = reader
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            batch["id"]
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[rstest]
+#[case::string(false)]
+#[case::structured(true)]
+#[tokio::test]
+async fn test_query_table_full_text_fast_search(#[case] structured: bool) {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["documents".to_string()];
+    let table_uri = format!("{}/documents.lance", temp_dir.to_str().unwrap());
+
+    let indexed_batch =
+        record_batch!(("id", Int32, [1, 2]), ("title", Utf8, ["lance", "other"])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(indexed_batch.clone())], indexed_batch.schema()),
+        &table_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["title"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let unindexed_batch =
+        record_batch!(("id", Int32, [3, 4]), ("title", Utf8, ["lance", "other"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(unindexed_batch.clone())], unindexed_batch.schema()),
+        &table_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let full_text_query = if structured {
+        QueryTableRequestFullTextQuery {
+            structured_query: Some(Box::new(StructuredFtsQuery::new(NamespaceFtsQuery {
+                r#match: Some(Box::new(MatchQuery {
+                    column: Some("title".to_string()),
+                    ..MatchQuery::new("lance".to_string())
+                })),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }
+    } else {
+        QueryTableRequestFullTextQuery {
+            string_query: Some(Box::new(StringFtsQuery {
+                columns: Some(vec!["title".to_string()]),
+                ..StringFtsQuery::new("lance".to_string())
+            })),
+            ..Default::default()
+        }
+    };
+
+    // Without fast_search, both indexed and appended unindexed fragments are scanned.
+    let full_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        fast_search: Some(false),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(full_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1, 3]);
+
+    let full_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id.clone()),
+            k: 10,
+            full_text_query: Some(Box::new(full_text_query.clone())),
+            fast_search: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&full_analysis, 2);
+
+    // With fast_search=true, unindexed fragments are skipped for pure FTS queries.
+    let fast_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        fast_search: Some(true),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(fast_query.clone()).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1]);
+
+    let mut explain = ExplainTableQueryPlanRequest::new(fast_query);
+    explain.id = Some(table_id.clone());
+    let plan = namespace.explain_table_query_plan(explain).await.unwrap();
+    assert!(
+        plan.contains("MatchQuery: column=title, query=[lance]"),
+        "{plan}"
+    );
+    assert!(!plan.contains("FlatMatchQuery"), "{plan}");
+
+    let fast_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 10,
+            full_text_query: Some(Box::new(full_text_query)),
+            fast_search: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&fast_analysis, 1);
+}
+
+#[tokio::test]
+async fn test_query_table_scalar_filter_fast_search() {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["items".to_string()];
+    let table_uri = format!("{}/items.lance", temp_dir.to_str().unwrap());
+
+    let indexed_batch =
+        record_batch!(("id", Int32, [1, 2]), ("category", Utf8, ["a", "b"])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(indexed_batch.clone())], indexed_batch.schema()),
+        &table_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["category"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let unindexed_batch =
+        record_batch!(("id", Int32, [3, 4]), ("category", Utf8, ["a", "b"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(unindexed_batch.clone())], unindexed_batch.schema()),
+        &table_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let filter = Some("category = 'a'".to_string());
+
+    let full_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        filter: filter.clone(),
+        fast_search: Some(false),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(full_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1, 3]);
+
+    let fast_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        filter: filter.clone(),
+        fast_search: Some(true),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(fast_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1]);
+
+    let fast_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 10,
+            filter,
+            fast_search: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&fast_analysis, 1);
 }
 
 #[rstest]

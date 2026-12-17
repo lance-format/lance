@@ -570,9 +570,10 @@ impl<'a> CleanupTask<'a> {
                 first.location.clone(),
                 &first.key.root,
                 false,
+                None,
             )
             .await;
-            let (mut manifest, _) = match result {
+            let (mut manifest, _, _) = match result {
                 // Only a combined scan can fall back to another snapshot.
                 Err(error)
                     if !distributed && error.is_not_found() && group.iter().all(|u| !u.live) =>

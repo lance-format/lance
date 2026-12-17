@@ -5369,9 +5369,10 @@ mod tests {
     #[tokio::test]
     async fn test_update_execute_uncommitted_and_commit() {
         let batch = record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "y", "z"])).unwrap();
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
         let ds = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-            "memory://",
+            dir.as_str(),
             None,
         )
         .await
@@ -5400,6 +5401,10 @@ mod tests {
             "staging an update must not publish before CommitBuilder::execute"
         );
 
+        let observer = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(observer.version_id(), initial_version);
+        assert_eq!(observer.scan().try_into_batch().await.unwrap(), batch);
+
         let affected_rows = uncommitted.affected_rows.clone();
         let tx = build_update_transaction(uncommitted, ds.table_view(), None)
             .unwrap()
@@ -5415,6 +5420,10 @@ mod tests {
         let mut scanner = committed.scan();
         scanner.scan_in_order(true);
         let actual = scanner.try_into_batch().await.unwrap();
+        assert_eq!(observer.scan().try_into_batch().await.unwrap(), batch);
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(latest.version_id(), initial_version + 1);
+        assert_eq!(latest.scan().try_into_batch().await.unwrap(), actual);
         assert_eq!(
             actual,
             record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "w", "w"])).unwrap()

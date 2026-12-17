@@ -272,6 +272,7 @@ impl CleanupOperation<'_> {
                     root.ignored_manifests.clone(),
                     None,
                     None,
+                    Some(root.manifest_budget.clone()),
                 )?;
                 child.tags = root.tags.clone();
                 child.fast_path = root.fast_path && !child.policy.delete_unverified;
@@ -412,10 +413,11 @@ impl DistributedCleanupPlan {
                     location.clone(),
                     &dataset.table_state.base,
                     false,
+                    None,
                 )
                 .await;
                 match result {
-                    Ok((manifest, _)) => {
+                    Ok((manifest, _, _)) => {
                         let verdict = expiry.classify(manifest.version, manifest.timestamp());
                         if let Verdict::Thinned(candidate) = verdict {
                             survivors.offer(candidate, location.version);

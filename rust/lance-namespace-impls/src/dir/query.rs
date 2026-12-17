@@ -248,10 +248,10 @@ impl DirectoryNamespace {
             if let Some(bypass) = request.bypass_vector_index {
                 scanner.use_index(!bypass);
             }
+        }
 
-            if request.fast_search == Some(true) {
-                scanner.fast_search();
-            }
+        if request.fast_search == Some(true) {
+            scanner.fast_search();
         }
 
         if let Some(fts_query) = request.full_text_query.as_deref() {

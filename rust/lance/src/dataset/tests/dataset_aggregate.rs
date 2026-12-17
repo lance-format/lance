@@ -6,20 +6,23 @@
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int64Type};
+use arrow_array::types::{Float64Type, Int32Type, Int64Type};
 use arrow_array::{
     FixedSizeListArray, Float32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
     record_batch,
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use datafusion::prelude::SessionContext;
+use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use datafusion_substrait::substrait::proto::{
     AggregateFunction, AggregateRel, Expression, FunctionArgument, Plan, PlanRel, Rel, RelRoot,
     SortField, Version,
     aggregate_function::AggregationInvocation,
     aggregate_rel::{Grouping, Measure},
     expression::{
-        FieldReference, ReferenceSegment, RexType,
+        FieldReference, Literal, ReferenceSegment, RexType,
         field_reference::{ReferenceType, RootReference, RootType},
+        literal::LiteralType,
         reference_segment::{self, StructField},
     },
     extensions::{
@@ -28,7 +31,7 @@ use datafusion_substrait::substrait::proto::{
     },
     function_argument::ArgType,
     rel::RelType,
-    sort_field::SortKind,
+    sort_field::{SortDirection, SortKind},
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_datafusion::exec::{LanceExecutionOptions, execute_plan};
@@ -181,8 +184,6 @@ fn ordered_agg_measure(
     sort_column_index: i32,
     ascending: bool,
 ) -> Measure {
-    use datafusion_substrait::substrait::proto::sort_field::SortDirection;
-
     let sort_direction = if ascending {
         SortDirection::AscNullsLast
     } else {
@@ -685,6 +686,37 @@ async fn test_sum_specific_fragments() {
 }
 
 #[tokio::test]
+async fn mixed_type_aggregate_filter_from_substrait() {
+    let data = record_batch!(("id", Int32, [Some(0), Some(1), None])).unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_batch("source", data.clone()).unwrap();
+    let query = ctx
+        .sql("SELECT COUNT(*) FILTER (WHERE id < 1) FROM source")
+        .await
+        .unwrap();
+    // Serialize the aggregate below the SELECT projection before the optimizer
+    // inserts casts between the Int32 column and the Int64 literal.
+    let aggregate = query.logical_plan().inputs()[0];
+    let bytes = to_substrait_plan(aggregate, &ctx.state())
+        .unwrap()
+        .encode_to_vec();
+
+    let schema = data.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let results = execute_aggregate(&dataset, &bytes).await.unwrap();
+    assert_eq!(
+        results[0].column(0).as_primitive::<Int64Type>().values(),
+        &[1]
+    );
+}
+
+#[tokio::test]
 async fn test_aggregate_with_filter() {
     let tmp_dir = tempdir().unwrap();
     let uri = tmp_dir.path().to_str().unwrap();
@@ -829,7 +861,8 @@ async fn test_distinct_aggregate_splits_from_substrait(
             Boolean,
             [true, false, true, false, true, true, true, false]
         ),
-        ("tag", Int32, [1, 0, 2, 1, 0, 2, 1, 1])
+        ("tag", Int32, [1, 0, 2, 1, 0, 2, 1, 1]),
+        ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
     )
     .unwrap();
     let schema = data.schema();
@@ -870,6 +903,23 @@ async fn test_distinct_aggregate_splits_from_substrait(
     pairs.filter = Some(field_ref(2));
     measures.push(pairs);
     names.push("pairs".into());
+    if ordered {
+        // Resolve ties on tag across splits by id. Only FIRST_VALUE is filtered.
+        for name in ["first_value", "last_value"] {
+            let anchor = extensions.len() as u32;
+            extensions.push(agg_extension(anchor, name));
+            let mut measure = ordered_agg_measure(anchor, 4, 3, true);
+            measure.measure.as_mut().unwrap().sorts.push(SortField {
+                expr: Some(field_ref(4)),
+                sort_kind: Some(SortKind::Direction(SortDirection::AscNullsLast as i32)),
+            });
+            if name == "first_value" {
+                measure.filter = Some(field_ref(2));
+            }
+            measures.push(measure);
+            names.push(name.into());
+        }
+    }
     let (keys, groups) = if grouped {
         names.insert(0, "key".to_string());
         (
@@ -920,6 +970,16 @@ async fn test_distinct_aggregate_splits_from_substrait(
     assert_eq!(merged, sort(&expected));
     assert_eq!(merged.num_rows(), if grouped { 2 } else { 1 });
     let last = merged.num_rows() - 1;
+    if ordered {
+        let first_id = merged["first_value"].as_primitive::<Int32Type>();
+        let last_id = merged["last_value"].as_primitive::<Int32Type>();
+        assert_eq!(first_id.value(last), 4);
+        assert_eq!(last_id.value(last), 5);
+        if grouped {
+            assert!(merged["first_value"].is_null(0));
+            assert_eq!(last_id.value(0), 7);
+        }
+    }
     assert_eq!(merged["pairs"].as_primitive::<Int64Type>().value(last), 4);
     assert_eq!(
         merged["unique_count"]
@@ -947,6 +1007,82 @@ async fn test_distinct_aggregate_splits_from_substrait(
             assert!(merged[name].is_null(0));
         }
     }
+}
+
+#[tokio::test]
+async fn ordered_collections_from_substrait() {
+    let batch = record_batch!(
+        ("v", Utf8, ["b", "unused", "a", "c", "a"]),
+        ("t", Int32, [10, 0, 20, 10, 5]),
+        ("keep", Boolean, [true, false, true, true, true]),
+        ("id", Int32, [0, 1, 2, 3, 4])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut tags = ordered_agg_measure(0, 0, 1, true);
+    tags.filter = Some(field_ref(2));
+    tags.measure.as_mut().unwrap().sorts.push(SortField {
+        expr: Some(field_ref(3)),
+        sort_kind: Some(SortKind::Direction(SortDirection::DescNullsFirst as i32)),
+    });
+    let mut joined = tags.clone();
+    let func = joined.measure.as_mut().unwrap();
+    func.function_reference = 1;
+    func.arguments.push(FunctionArgument {
+        arg_type: Some(ArgType::Value(Expression {
+            rex_type: Some(RexType::Literal(Literal {
+                literal_type: Some(LiteralType::String("::".into())),
+                ..Default::default()
+            })),
+        })),
+    });
+    let bytes = create_aggregate_rel(
+        vec![tags, joined],
+        vec![],
+        vec![],
+        vec![
+            agg_extension(0, "array_agg"),
+            agg_extension(1, "string_agg"),
+        ],
+        vec!["tags".into(), "joined".into()],
+    );
+    let mut scan = dataset.scan();
+    scan.aggregate(AggregateExpr::substrait(bytes)).unwrap();
+    let plan = scan
+        .plan_aggregate_splits(&SplitOptions {
+            max_rows: Some(2),
+            max_bytes: None,
+        })
+        .await
+        .unwrap();
+    let worker = scan.clone();
+    let partials = stream::iter(plan.splits().to_vec().into_iter().rev())
+        .then(move |split| {
+            let worker = worker.clone();
+            async move { worker.execute_aggregate_split(&split).await }
+        })
+        .try_flatten();
+    let mut result = plan.merge(partials).unwrap();
+    let merged = result.try_next().await.unwrap().unwrap();
+    assert!(result.try_next().await.unwrap().is_none());
+    assert_eq!(merged, scan.try_into_batch().await.unwrap());
+    assert_eq!(
+        merged["tags"]
+            .as_list::<i32>()
+            .value(0)
+            .as_string::<i32>()
+            .iter()
+            .collect::<Vec<_>>(),
+        ["a", "c", "b", "a"].map(Some)
+    );
+    assert_eq!(merged["joined"].as_string::<i64>().value(0), "a::c::b::a");
 }
 
 #[tokio::test]
