@@ -616,7 +616,7 @@ impl InvertedIndex {
         let inverted_list = invert_list_fut.await??;
         let docs = docs_fut.await??;
 
-        let tokenizer = tokenizer_config.build()?;
+        let tokenizer = tokenizer_config.build_for_unpartitioned_index()?;
 
         Ok(Arc::new(Self {
             params: tokenizer_config,
@@ -690,7 +690,7 @@ impl InvertedIndex {
         let inverted_list = invert_list_fut.await??;
         let docs = docs_fut.await??;
 
-        let tokenizer = tokenizer_config.build()?;
+        let tokenizer = tokenizer_config.build_for_unpartitioned_index()?;
 
         Ok(Arc::new(Self {
             params: tokenizer_config,

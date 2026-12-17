@@ -321,6 +321,10 @@ impl IvfSubIndex for FlatIndex {
     type QueryParams = FlatQueryParams;
     type BuildParams = ();
 
+    fn clone_for_query(&self) -> Result<Self> {
+        Ok(self.clone())
+    }
+
     fn query_params(query: &Query, _query_key: &ArrayRef, dist_q_c: f32) -> Self::QueryParams {
         Self::QueryParams::from_query(query, dist_q_c)
     }

@@ -208,10 +208,10 @@ def maybe_sample(
     batch_size : int, optional
         The batch size to use when loading the data, by default 10240.
     max_takes : int, optional
-        The target number of sampling strata, by default 2048. A sufficiently
-        large value can provide an effective random sample. For unfiltered
-        stratified sampling, reads within each output batch are coalesced into
-        takes of at most 8192 rows;
+        The target number of sampling strata, by default 2048. Must be positive.
+        A sufficiently large value can provide an effective random sample. For
+        unfiltered stratified sampling, reads within each output batch are
+        coalesced into takes of at most 8192 rows;
         this parameter does not impose a hard limit on the number of take calls.
     filt : str, optional
         The filter to apply to the dataset, by default None.  If a filter is provided,
@@ -236,6 +236,8 @@ def maybe_sample(
     """
     if n < 0:
         raise ValueError(f"n must be non-negative, got {n}")
+    if max_takes <= 0:
+        raise ValueError(f"max_takes must be positive, got {max_takes}")
 
     if isinstance(dataset, (str, Path)):
         dataset = lance.dataset(dataset)

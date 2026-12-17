@@ -139,6 +139,7 @@ if _PANDAS_AVAILABLE:
         ExtensionDtype,
         register_extension_dtype,
     )
+    from pandas.api.types import is_integer
 
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
@@ -178,7 +179,7 @@ if _PANDAS_AVAILABLE:
             return PandasBFloat16Array(bfloat16_array(scalars))
 
         def __getitem__(self, item):
-            if isinstance(item, int):
+            if isinstance(item, int) or is_integer(item):
                 return self.data[item].as_py()
             elif isinstance(item, slice):
                 return PandasBFloat16Array(self.data[item])

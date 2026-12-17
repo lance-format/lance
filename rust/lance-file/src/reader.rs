@@ -11,12 +11,11 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
 };
 
-use arrow_array::{RecordBatchIterator, RecordBatchReader};
+use arrow_array::RecordBatchReader;
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt, stream::BoxStream};
-use lance_arrow::RecordBatchExt;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_derive::async_trait;
 pub use lance_encoding::decoder::FilterExpression;
@@ -59,6 +58,7 @@ use crate::{
 mod binary_slices;
 pub(crate) mod chunked_read;
 mod decode_dispatch;
+mod error_context;
 mod observed_tail;
 mod read_estimate;
 pub(crate) mod single_get;
@@ -67,6 +67,7 @@ pub(crate) mod structural;
 #[cfg(test)]
 mod blocking_list_tests;
 
+pub(crate) use error_context::{file_context, with_file_context};
 pub use read_estimate::{ReadEstimate, ReadEstimates};
 
 /// Default chunk size for reading large pages (8MiB)
@@ -315,6 +316,7 @@ impl FileMetadataIndex {
             decode_column,
         )
         .await
+        .map_err(|error| with_file_context(path, error))
     }
 
     fn validate_column_indices(&self, column_indices: &[u32]) -> Result<()> {
@@ -574,6 +576,7 @@ impl CachedProjectionPlan {
 
 #[derive(Debug, Clone)]
 pub(crate) struct DecodeEngine {
+    path: Arc<Path>,
     pub scheduler: Arc<dyn EncodingsIo>,
     pub base_projection: ReaderProjection,
     pub metadata_provider: FileMetadataProvider,
@@ -1527,7 +1530,9 @@ impl FileReader {
     pub async fn read_schema_and_global_buffers(
         scheduler: &FileScheduler,
     ) -> Result<(Schema, Vec<BufferDescriptor>)> {
-        let (schema, buffers, _, _) = Self::read_schema_layout(scheduler).await?;
+        let (schema, buffers, _, _) = Self::read_schema_layout(scheduler)
+            .await
+            .map_err(file_context(scheduler))?;
         Ok((schema, buffers))
     }
 
@@ -2180,7 +2185,8 @@ impl DecodeEngine {
                 &self.scheduler,
                 &self.cache,
             )
-            .await?;
+            .await
+            .map_err(|error| with_file_context(&self.path, error))?;
         let projection = &prepared.decoder_projection;
         let mut leaves = Vec::new();
         let list_structure = &self.options.decoder_config.list_structure;
@@ -2251,19 +2257,23 @@ impl DecodeEngine {
         Ok(total)
     }
 
-    pub(crate) fn try_new(
+    #[allow(clippy::too_many_arguments)]
+    fn try_new(
         scheduler: Arc<dyn EncodingsIo>,
+        path: Path,
         base_projection: ReaderProjection,
         decoder_plugins: Arc<DecoderPlugins>,
         metadata_provider: FileMetadataProvider,
         read_projection: Arc<dyn ReadProjection>,
-        cache: Arc<LanceCache>,
+        cache: &LanceCache,
         options: FileReaderOptions,
     ) -> Result<Self> {
+        let cache = Arc::new(cache.with_key_prefix(path.as_ref()));
         let page_pool = Arc::new(StructuralPageSchedulerPool::new_with_file_scoped_cache(
             cache.clone(),
         ));
         Ok(Self {
+            path: Arc::new(path),
             scheduler,
             base_projection,
             metadata_provider,
@@ -2280,6 +2290,7 @@ impl DecodeEngine {
 
     pub(crate) fn with_scheduler(&self, scheduler: Arc<dyn EncodingsIo>) -> Self {
         Self {
+            path: self.path.clone(),
             scheduler,
             base_projection: self.base_projection.clone(),
             metadata_provider: self.metadata_provider.clone(),
@@ -2306,13 +2317,16 @@ impl DecodeEngine {
             .first()
             .is_some_and(|col| col.is_structural());
         let scheduler = if is_structural {
-            Some(Arc::new(ReusableStructuralScheduler::try_new(
-                prepared.decoder_projection.schema.as_ref(),
-                &prepared.decoder_projection.column_indices,
-                &prepared.column_infos,
-                &self.options.decoder_config,
-                &self.page_pool,
-            )?))
+            Some(Arc::new(
+                ReusableStructuralScheduler::try_new(
+                    prepared.decoder_projection.schema.as_ref(),
+                    &prepared.decoder_projection.column_indices,
+                    &prepared.column_infos,
+                    &self.options.decoder_config,
+                    &self.page_pool,
+                )
+                .map_err(|e| with_file_context(&self.path, e))?,
+            ))
         } else {
             None
         };
@@ -2396,7 +2410,8 @@ impl DecodeEngine {
                 &self.scheduler,
                 &self.cache,
             )
-            .await?;
+            .await
+            .map_err(|error| with_file_context(&self.path, error))?;
         let plan = self.build_plan(original, prepared, read_len, output_schema)?;
         self.store_cached_plan(is_base, plan.clone());
         Ok(plan)
@@ -2447,7 +2462,7 @@ impl DecodeEngine {
                     self.options.batch_size_bytes,
                     self.scheduler.clone(),
                 )
-                .await?
+                .await
         } else {
             self.read_prepared_tasks(
                 params,
@@ -2456,20 +2471,10 @@ impl DecodeEngine {
                 plan.read_len,
                 filter,
             )
-            .await?
-        };
-        let Some(output) = plan.output_schema.clone() else {
-            return Ok(tasks);
-        };
-        Ok(tasks
-            .map(move |task| {
-                let output = output.clone();
-                ReadBatchTask {
-                    num_rows: task.num_rows,
-                    task: Box::pin(async move { Ok(task.task.await?.project_by_schema(&output)?) }),
-                }
-            })
-            .boxed())
+            .await
+        }
+        .map_err(|e| with_file_context(&self.path, e))?;
+        Ok(error_context::map_tasks(tasks, plan, self.path.clone()))
     }
 
     async fn read_stream_for_projection(
@@ -2544,7 +2549,8 @@ impl DecodeEngine {
             } else {
                 batch_size
             };
-            if scheduler.can_decode_direct(
+            let path = self.path.clone();
+            let batches = if scheduler.can_decode_direct(
                 &requested_rows,
                 direct_decode_rows,
                 self.options.batch_size_bytes,
@@ -2555,7 +2561,7 @@ impl DecodeEngine {
                     batch_size,
                     "selected direct structural decode"
                 );
-                let batches = scheduler
+                scheduler
                     .schedule_and_decode_direct(
                         requested_rows,
                         effective_filter,
@@ -2563,26 +2569,29 @@ impl DecodeEngine {
                         self.options.batch_size_bytes,
                         io_for_decode,
                     )
-                    .await?;
-                return Ok(Box::pin(RecordBatchStreamAdapter::new(
-                    scheduler.arrow_schema().clone(),
-                    batches,
-                )));
+                    .await
+            } else {
+                scheduler
+                    .schedule_and_decode(
+                        requested_rows,
+                        effective_filter,
+                        batch_size,
+                        self.options.batch_size_bytes,
+                        io_for_decode,
+                    )
+                    .await
+                    .map(|tasks| {
+                        tasks
+                            .map(|task| task.task)
+                            .buffered(batch_readahead as usize)
+                            .boxed()
+                    })
             }
-            let tasks = scheduler
-                .schedule_and_decode(
-                    requested_rows,
-                    effective_filter,
-                    batch_size,
-                    self.options.batch_size_bytes,
-                    io_for_decode,
-                )
-                .await?;
-            return Ok(tasks_to_record_batch_stream_with_schema(
+            .map_err(|e| with_file_context(&path, e))?;
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
                 scheduler.arrow_schema().clone(),
-                tasks,
-                batch_readahead,
-            ));
+                batches.map(move |batch| batch.map_err(|e| with_file_context(&path, e))),
+            )));
         }
         if mode == StreamMode::ByteViews {
             // Files finalized without batches have no pages to build a scheduler from.
@@ -2875,7 +2884,11 @@ impl FileReader {
                 .with_block_size(0)
                 .with_metadata_read_size(FOOTER_LEN)?
         };
-        let metadata = match Self::read_raw_metadata_for_dispatch(&scheduler).await? {
+        let context = file_context(&scheduler);
+        let metadata = match Self::read_raw_metadata_for_dispatch(&scheduler)
+            .await
+            .map_err(context)?
+        {
             RawFileMetadataOpen::Legacy {
                 major_version,
                 minor_version,
@@ -2886,7 +2899,7 @@ impl FileReader {
                 });
             }
             RawFileMetadataOpen::Current { version, metadata } => {
-                Arc::new(versions::finish_metadata(version, metadata)?)
+                Arc::new(versions::finish_metadata(version, metadata).map_err(context)?)
             }
         };
         let path = scheduler.reader().path().clone();
@@ -2930,9 +2943,9 @@ impl FileReader {
         if has_explicit_projection {
             Self::validate_projection(&base_projection, &metadata)?;
         }
-        let cache = Arc::new(cache.with_key_prefix(path.as_ref()));
         let core = DecodeEngine::try_new(
             scheduler,
+            path,
             base_projection,
             decoder_plugins,
             FileMetadataProvider::Full(metadata.clone()),
@@ -2944,7 +2957,11 @@ impl FileReader {
     }
 
     pub async fn read_all_metadata(scheduler: &FileScheduler) -> Result<CachedFileMetadata> {
-        match Self::read_raw_metadata_for_dispatch(scheduler).await? {
+        let context = file_context(scheduler);
+        match Self::read_raw_metadata_for_dispatch(scheduler)
+            .await
+            .map_err(context)?
+        {
             RawFileMetadataOpen::Legacy {
                 major_version,
                 minor_version,
@@ -2954,14 +2971,17 @@ impl FileReader {
                 minor_version,
             )),
             RawFileMetadataOpen::Current { version, metadata } => {
-                versions::finish_metadata(version, metadata)
+                versions::finish_metadata(version, metadata).map_err(context)
             }
         }
     }
 
     pub async fn read_metadata_index(scheduler: &FileScheduler) -> Result<FileMetadataIndex> {
-        let index = Self::read_raw_metadata_index(scheduler).await?;
-        versions::finish_metadata_index(index)
+        let context = file_context(scheduler);
+        let index = Self::read_raw_metadata_index(scheduler)
+            .await
+            .map_err(context)?;
+        versions::finish_metadata_index(index).map_err(context)
     }
 
     pub async fn read_metadata_index_with_schema(
@@ -2969,9 +2989,11 @@ impl FileReader {
         file_schema: Arc<Schema>,
         num_rows: u64,
     ) -> Result<FileMetadataIndex> {
-        let index =
-            Self::read_raw_metadata_index_with_schema(scheduler, file_schema, num_rows).await?;
-        versions::finish_metadata_index(index)
+        let context = file_context(scheduler);
+        let index = Self::read_raw_metadata_index_with_schema(scheduler, file_schema, num_rows)
+            .await
+            .map_err(context)?;
+        versions::finish_metadata_index(index).map_err(context)
     }
 
     pub fn version(&self) -> ConcreteFileVersion {
@@ -3122,7 +3144,7 @@ impl FileReader {
                 filter,
                 batch_size,
                 self.core.scheduler.clone(),
-            )?
+            )
         } else {
             self.read_prepared_blocking(
                 params,
@@ -3130,16 +3152,14 @@ impl FileReader {
                 plan.prepared.clone(),
                 plan.read_len,
                 filter,
-            )?
-        };
-        let Some(output) = plan.output_schema.clone() else {
-            return Ok(reader);
-        };
-        let schema = output.clone();
-        Ok(Box::new(RecordBatchIterator::new(
-            reader.map(move |batch| batch?.project_by_schema(&output)),
-            schema,
-        )))
+            )
+        }
+        .map_err(|e| with_file_context(&self.core.path, e))?;
+        Ok(error_context::map_blocking(
+            reader,
+            &plan,
+            self.core.path.clone(),
+        ))
     }
 
     /// Read the base projection. Both `batch_size` and `batch_readahead` must be positive.
@@ -3219,9 +3239,9 @@ impl ProjectedFileReader {
         })?;
         let read_projection = versions::read_projection(metadata_index.version)?;
         read_projection.validate_indexed(&base_projection, &metadata_index)?;
-        let cache = Arc::new(cache.with_key_prefix(path.as_ref()));
         let core = DecodeEngine::try_new(
             scheduler,
+            path,
             base_projection,
             decoder_plugins,
             FileMetadataProvider::Indexed(metadata_index),
@@ -3257,9 +3277,9 @@ impl ProjectedFileReader {
         if has_explicit_projection {
             FileReader::validate_projection(&base_projection, &metadata)?;
         }
-        let cache = Arc::new(cache.with_key_prefix(path.as_ref()));
         let core = DecodeEngine::try_new(
             scheduler,
+            path,
             base_projection,
             decoder_plugins,
             FileMetadataProvider::Full(metadata),
@@ -3689,6 +3709,8 @@ impl EncodedBatchReaderExt for EncodedBatch {
     }
 }
 
+#[cfg(test)]
+mod error_context_tests;
 #[cfg(test)]
 mod metadata_tests;
 #[cfg(test)]

@@ -35,7 +35,11 @@ impl<'a> CleanupTask<'a> {
     /// and per-fragment deletion-vector and row-id-sequence entries.
     pub(super) async fn invalidate_stale_version_caches(&self, inspection: &CleanupInspection) {
         let state = &self.dataset.table_state;
-        for location in inspection.old_manifests.values() {
+        for location in inspection
+            .old_manifests
+            .values()
+            .filter_map(|expired| expired.cache_location.as_ref())
+        {
             let version = location.version;
             let e_tag = location.e_tag.as_deref();
             state

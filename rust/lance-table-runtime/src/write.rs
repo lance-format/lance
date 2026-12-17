@@ -4,6 +4,7 @@
 //! Physical table writers, streaming inserts, and host callbacks.
 
 pub(crate) mod bases;
+mod column_rewrites;
 mod deletions;
 #[doc(hidden)]
 pub mod dictionary_budget;
@@ -23,6 +24,9 @@ pub use bases::{
     PRIMARY_BASE_ID, TargetBaseInfo, validate_and_resolve_target_bases,
     validate_and_resolve_target_bases_with_primary,
 };
+pub use column_rewrites::{
+    materialize_column_rewrites, rewritten_column_files, rewritten_column_offsets,
+};
 pub use deletions::{
     AppliedDeletions, DeletionArtifacts, DeletionWriteOptions, FragmentDeletion,
     UpdatedDeletionFile, apply_deletions, apply_deletions_with_options, write_deletions,
@@ -33,8 +37,11 @@ pub use file::{
     GenericWriter, open_update_writer, open_update_writer_with_options, writes_blob_v2,
 };
 #[doc(hidden)]
-pub use fragments::{FragmentWriteOptions, cleanup_data_fragments, write_fragments};
+pub use fragments::{
+    FragmentWriteOptions, cleanup_data_files, cleanup_data_fragments, write_fragments,
+};
 pub use insert::{InsertBuilder, WrittenFragments};
+pub use lance_table::transaction::FragmentColumnRewrite;
 #[doc(hidden)]
 pub use params::WriteParams as WriteParamsWithSession;
 pub use params::{AutoCleanupParams, ExternalBlobMode, WriteMode};

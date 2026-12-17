@@ -4,6 +4,7 @@
 //! Cleanup tests for manifests.
 
 use super::*;
+use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 
 #[tokio::test]
 async fn duplicate_live_column_needs_room_for_temporary_bindings() -> Result<()> {
@@ -87,6 +88,77 @@ async fn vanished_blob_representative(#[values(true, false)] retained: bool) -> 
 }
 
 #[tokio::test]
+async fn failed_parent_preflight_preserves_child_records_and_empty_directories() -> Result<()> {
+    let uri = TempStrDir::default();
+    let mut parent = Dataset::write(some_batch(), uri.as_str(), None).await?;
+    let mut child = parent.create_branch("child", 1, None).await?;
+    child
+        .update_config([
+            ("lance.auto_cleanup.interval", "1"),
+            ("lance.auto_cleanup.retain_versions", "1"),
+        ])
+        .await?;
+    child
+        .append(
+            some_batch(),
+            Some(WriteParams {
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    parent.append(some_batch(), None).await?;
+    parent.tags().create("pin", 1).await?;
+
+    // The external store tracks only the child branch.
+    let state = &child.table_state;
+    let store = Arc::new(IdentifiedStore {
+        branch_base: Some(state.base.clone()),
+        ..Default::default()
+    });
+    let mut locations =
+        state
+            .commit_handler
+            .list_manifest_locations(&state.base, &state.object_store, false);
+    while let Some(loc) = locations.try_next().await? {
+        store
+            .put_if_not_exists(
+                state.base.as_ref(),
+                loc.version,
+                loc.path.as_ref(),
+                state.object_store.size(&loc.path).await?,
+                None,
+            )
+            .await?;
+    }
+    let before = store.rows.lock().unwrap().clone();
+    assert!(before.len() > 1);
+    parent.table_state.commit_handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: store.clone(),
+    });
+    let empty = PathBuf::from(lance_io::local::to_local_path(&child.data_dir())).join("empty");
+    std::fs::create_dir_all(&empty)?;
+    MockClock::set_system_time(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            + Duration::from_secs(60),
+    );
+    let operation = parent
+        .cleanup(CleanupPolicy {
+            clean_referenced_branches: true,
+            ..Default::default()
+        })
+        .with_unverified_min_age(Duration::ZERO);
+    let error = operation.execute().await.unwrap_err();
+    assert!(matches!(error, Error::Cleanup { .. }));
+    assert_contains!(error.to_string(), "tagged version");
+    assert_eq!(*store.rows.lock().unwrap(), before);
+    assert!(empty.is_dir());
+    Ok(())
+}
+
+#[tokio::test]
 async fn cleanup_ignores_old_manifest_removed_after_listing() {
     let fixture = MockDatasetFixture::try_new().unwrap();
     fixture.create_some_data().await.unwrap();
@@ -127,6 +199,93 @@ async fn cleanup_ignores_old_manifest_removed_after_listing() {
         )
         .await
         .unwrap();
+}
+
+/// Large manifests decode and collect their references on the CPU pool. Every
+/// file they reference must still reach the inspection.
+#[tokio::test]
+async fn large_manifests_record_every_reference() {
+    use super::super::inspection::{MIN_FRAGMENTS_ON_CPU, MIN_MANIFEST_BYTES_ON_CPU};
+    use lance_table::io::manifest::read_encoded_manifest;
+
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let mut dataset = fixture.open().await.unwrap();
+    let template = dataset.get_fragments()[0].metadata().clone();
+    let data_paths = |fragments: &[Fragment]| -> Vec<Path> {
+        fragments
+            .iter()
+            .flat_map(|fragment| &fragment.files)
+            .map(|file| Path::from(format!("data/{}", file.path)))
+            .collect()
+    };
+    // Two versions referencing disjoint files: the older one expires, so its
+    // files are recorded as verified and the latest one's as referenced.
+    let mut expected: Vec<HashSet<Path>> = Vec::new();
+    for version in 0..2 {
+        let fragments: Vec<Fragment> = (0..1000_u64)
+            .map(|id| {
+                let mut fragment = template.clone();
+                fragment.id = id;
+                for (i, file) in fragment.files.iter_mut().enumerate() {
+                    file.path = format!("synthetic-{version}-{id:04}-{i}-{}.lance", "x".repeat(40));
+                }
+                fragment
+            })
+            .collect();
+        expected.push(data_paths(&fragments).into_iter().collect());
+        let transaction = Transaction::new(
+            dataset.manifest.version,
+            Operation::Overwrite {
+                fragments,
+                schema: dataset.schema().clone(),
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        );
+        dataset
+            .apply_commit(transaction, &Default::default(), &Default::default())
+            .await
+            .unwrap();
+    }
+    let location = &dataset.table_state.manifest_location;
+    let encoded = read_encoded_manifest(
+        &dataset.table_state.object_store,
+        &location.path,
+        location.size,
+    )
+    .await
+    .unwrap();
+    assert!(encoded.message_len() >= MIN_MANIFEST_BYTES_ON_CPU);
+    assert!(dataset.manifest.fragments.len() >= MIN_FRAGMENTS_ON_CPU);
+
+    let task = CleanupTask::new(
+        &dataset.cleanup(CleanupPolicyBuilder::default().build()),
+        CleanupAction::Execute,
+    )
+    .unwrap();
+    let inspection = task
+        .process_manifests(&legacy_expiry(&task), CleanupInspection::default())
+        .await
+        .unwrap();
+    let referenced: HashSet<Path> = inspection
+        .referenced_files
+        .data_paths
+        .keys()
+        .cloned()
+        .collect();
+    let verified: HashSet<Path> = inspection
+        .verified_files
+        .data_paths
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(referenced, expected[1]);
+    assert!(
+        expected[0].is_subset(&verified),
+        "unrecorded references of the expired version"
+    );
 }
 
 #[rstest]

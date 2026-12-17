@@ -491,7 +491,7 @@ impl<'a> CleanupTask<'a> {
             }
             std::mem::take(column_plan)
         };
-        self.scan_planned_columns(&mut plan, inspection, true)
+        self.scan_planned_columns(&mut plan, inspection, true, false)
             .await?;
         plan.units.retain(|_, reps| reps.lineage_source.is_none());
         plan.selections = plan.units.values().map(|r| r.locations.len()).sum();
@@ -504,7 +504,17 @@ impl<'a> CleanupTask<'a> {
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<()> {
         let mut plan = std::mem::take(&mut inspection.lock().unwrap().column_plan);
-        self.scan_planned_columns(&mut plan, inspection, false)
+        self.scan_planned_columns(&mut plan, inspection, false, false)
+            .await
+    }
+
+    // A live-only worker can protect an expired payload discovered by another worker.
+    pub(super) async fn scan_partition_columns(
+        &self,
+        inspection: &Mutex<CleanupInspection>,
+    ) -> Result<()> {
+        let mut plan = std::mem::take(&mut inspection.lock().unwrap().column_plan);
+        self.scan_planned_columns(&mut plan, inspection, false, true)
             .await
     }
 
@@ -513,8 +523,9 @@ impl<'a> CleanupTask<'a> {
         plan: &mut ColumnPlan,
         inspection: &Mutex<CleanupInspection>,
         lineage: bool,
+        distributed: bool,
     ) -> Result<()> {
-        let emit = lineage || plan.units.values().any(|reps| !reps.live);
+        let emit = distributed || lineage || plan.units.values().any(|reps| !reps.live);
         let mut resolved = vec![false; plan.units.len()];
         let mut units = Vec::with_capacity(plan.selections);
         for (index, (key, reps)) in plan.units.iter().enumerate() {
@@ -559,10 +570,16 @@ impl<'a> CleanupTask<'a> {
                 first.location.clone(),
                 &first.key.root,
                 false,
+                None,
             )
             .await;
-            let (mut manifest, _) = match result {
-                Err(error) if error.is_not_found() && group.iter().all(|u| !u.live) => continue,
+            let (mut manifest, _, _) = match result {
+                // Only a combined scan can fall back to another snapshot.
+                Err(error)
+                    if !distributed && error.is_not_found() && group.iter().all(|u| !u.live) =>
+                {
+                    continue;
+                }
                 result => result?,
             };
             // The read context needs the schema and base mappings. Keep only
@@ -879,7 +896,13 @@ impl<'a> CleanupTask<'a> {
                 } else if retained && !payloads.unresolved_local_reference {
                     warn!(target: "lance::dataset::cleanup", version, fragment_id,
                         "Skipping .blob and .payload deletions because a retained local reference has no resolvable physical path");
-                    super::telemetry::record_blob_skip();
+                    if !matches!(
+                        self.action,
+                        super::CleanupAction::DistributedScan
+                            | super::CleanupAction::CascadePreflight
+                    ) {
+                        super::telemetry::record_blob_skip();
+                    }
                     payloads.unresolved_local_reference = true;
                 }
             }

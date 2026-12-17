@@ -46,7 +46,7 @@ use lance::dataset::refs::{BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
-    FragmentSlice, MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
+    MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{
@@ -1598,14 +1598,7 @@ impl Dataset {
         }
 
         if let Some(fragment_slices) = fragment_slices {
-            let fragment_slices: Vec<FragmentSlice> = fragment_slices
-                .into_iter()
-                .map(|(fragment_id, row_offset, row_count)| FragmentSlice {
-                    fragment_id,
-                    row_offset,
-                    row_count,
-                })
-                .collect();
+            let fragment_slices = crate::scanner::fragment_slices(fragment_slices);
             rt().block_on(
                 Some(self_.py()),
                 scanner.with_fragment_slices(&fragment_slices),
@@ -4595,6 +4588,22 @@ impl Dataset {
     /// `maintain_all_indexes` is what distinguishes maintaining every index
     /// the table has from maintaining none: both leave `maintained_indexes`
     /// empty.
+    fn mem_wal_shard_snapshots(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Vec<crate::mem_wal::PyShardSnapshot>> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
+        let ds = self.ds.clone();
+        let snapshots = rt()
+            .block_on(Some(py), async move { ds.mem_wal_shard_snapshots().await })?
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(snapshots
+            .into_iter()
+            .map(|inner| crate::mem_wal::PyShardSnapshot { inner })
+            .collect())
+    }
+
     fn mem_wal_index_details<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         use lance::dataset::mem_wal::DatasetMemWalExt;
 

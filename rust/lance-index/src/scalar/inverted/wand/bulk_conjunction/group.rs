@@ -5,8 +5,8 @@
 //! the group gives the merge kernels one list built from its members' slices:
 //! the essential member's when the member split holds (no document with only
 //! the other member can compete), otherwise the union of both. After the
-//! merge each match learns which members are on it, so pass B bounds, scores
-//! and records the group as the doc-at-a-time loop does.
+//! merge each match learns which members are on it, so pass B bounds, scores,
+//! records and parks the group as the doc-at-a-time loop does.
 
 use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
 use crate::scalar::inverted::scorer::Scorer;
@@ -149,7 +149,7 @@ impl BulkGroup {
             self.windows_without_essential +=
                 usize::from(essential.is_some_and(|member| !has_docs[member]));
         }
-        let window = match (essential, has_docs) {
+        match (essential, has_docs) {
             // The split holds for this window only.
             (Some(member), _) if !has_docs[member] => GroupWindow::Skip { jump_to: 0 },
             (Some(member), _) => {
@@ -177,11 +177,15 @@ impl BulkGroup {
                 self.source = Some(usize::from(!has_first));
                 GroupWindow::Merge
             }
-        };
-        // Each member's cursor on its first document after the window, so the
-        // shared window advance bounds the group by the members that can be
-        // in the next window. Nothing on this path reads its frequency.
-        let members = lead[self.clause].group_members_mut();
+        }
+    }
+
+    /// Put each member's cursor on its first document after the window, so
+    /// the shared window advance bounds the group by the members that can be
+    /// in the next window. Run at the window's end, after the position checks
+    /// that park the members. Nothing on this path reads its frequency.
+    pub(super) fn leave_window(&self, posting: &mut PostingIterator) {
+        let members = posting.group_members_mut();
         for (member, slice) in members.iter_mut().zip(&self.slices) {
             let next_doc = first_doc_from(member, slice, slice.hi);
             member.current_doc = next_doc.map(|doc_id| {
@@ -191,7 +195,29 @@ impl BulkGroup {
                 })
             });
         }
-        window
+    }
+
+    /// Park the group and each member on match `index`, document `doc`, so
+    /// the position check reads the members on it as the doc-at-a-time loop
+    /// does. A member not on it stays after the window or on an earlier match.
+    pub(super) fn park_members(&self, posting: &mut PostingIterator, index: usize, doc: u32) {
+        let offsets = self.match_offsets[index];
+        let members = posting.group_members_mut().iter_mut().zip(&self.slices);
+        for ((member, slice), (offset, freq)) in
+            members.zip(offsets.into_iter().zip(self.freqs_on_match(index)))
+        {
+            if let Some(frequency) = freq {
+                member.index = slice.block_start + usize::from(offset);
+                member.current_doc = Some(DocInfo::Raw(RawDocInfo {
+                    doc_id: doc,
+                    frequency,
+                }));
+            }
+        }
+        posting.current_doc = Some(DocInfo::Raw(RawDocInfo {
+            doc_id: doc,
+            frequency: 0,
+        }));
     }
 
     /// The group's list for the merge: documents, first and end offsets.

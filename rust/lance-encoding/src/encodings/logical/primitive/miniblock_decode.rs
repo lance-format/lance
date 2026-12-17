@@ -3283,9 +3283,24 @@ impl StructuralPageScheduler for MiniBlockScheduler {
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
     ) -> Result<Vec<PageLoadTask>> {
+        self.schedule_ranges_with_context(ranges, io, Default::default())
+    }
+
+    fn schedule_ranges_with_context(
+        &self,
+        ranges: &[Range<u64>],
+        io: &Arc<dyn EncodingsIo>,
+        context: super::PageSchedulingContext<'_>,
+    ) -> Result<Vec<PageLoadTask>> {
         let (load_bytes, split_threshold_bytes) =
             super::simple_page_load_policy(super::cached_cgroup_memory_limit_bytes());
-        self.schedule_ranges_with_policy(ranges, io, load_bytes, split_threshold_bytes)
+        self.schedule_ranges_with_policy(
+            ranges,
+            io,
+            context.struct_depth,
+            load_bytes,
+            split_threshold_bytes,
+        )
     }
 }
 
@@ -3301,6 +3316,7 @@ impl MiniBlockScheduler {
         &self,
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
+        struct_depth: usize,
         load_bytes: u64,
         split_threshold_bytes: u64,
     ) -> Result<Vec<PageLoadTask>> {
@@ -3326,11 +3342,11 @@ impl MiniBlockScheduler {
         let mut boundary = None;
         if self.allow_sharding
             && num_rows > 1
-            // Layers are leaf-first. A parent item can be a fixed-size list
-            // whose dimension is only known to the wrapping field scheduler.
-            // A complete child row is not then a safe decoder boundary.
-            && self.def_meaning.iter().skip(1).all(DefinitionInterpretation::is_list)
             && self.buffers.chunk_data.1 > split_threshold_bytes
+            // After the leaf, both structs and fixed-size lists are item layers.
+            // Only structs preserve row boundaries. Any extra item layer could
+            // split a fixed-size list parent across decoders.
+            && self.def_meaning.iter().skip(1).filter(|layer| !layer.is_list()).count() == struct_depth
         {
             let loads = load::plan(
                 &page_meta.chunk_index,

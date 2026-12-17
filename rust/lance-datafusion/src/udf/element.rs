@@ -51,6 +51,17 @@
 //! ```sql
 //! filter_elements(detections, 'label = ''car'' AND confidence > 0.9')
 //! ```
+//!
+//! `transform_elements(list, 'expression')` derives a new value from each
+//! non-NULL struct element. The immutable SQL expression determines the result
+//! element type. Order, NULL lists, and NULL elements are preserved; hidden
+//! backing values are excluded before evaluation. List and LargeList keep
+//! their offset width, while FixedSizeList returns List. For example:
+//!
+//! ```sql
+//! transform_elements(detections, 'upper(label)')
+//! transform_elements(detections, 'confidence * 100')
+//! ```
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -60,7 +71,7 @@ use arrow_array::builder::{BooleanBuilder, Int64Builder, UInt64Builder};
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, GenericListArray, Int64Array, OffsetSizeTrait, RecordBatch,
-    RecordBatchOptions, StructArray,
+    RecordBatchOptions, StructArray, make_array,
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -77,8 +88,10 @@ use lance_core::{Error, Result};
 use crate::planner::Planner;
 
 mod lambda;
+mod transform;
 
 pub use lambda::rewrite_element_lambdas;
+pub(super) use transform::transform_elements_udf;
 
 /// The name `any_element` is registered under.
 pub const ANY_ELEMENT: &str = "any_element";
@@ -237,6 +250,8 @@ fn compile(predicate: &str, list_type: &DataType, function: &'static str) -> Res
 ///
 /// Arrow allows any values under a NULL slot, and DataFusion's `get_field`
 /// returns a struct's child as stored, without the struct's own nulls.
+/// Descend through collections too, because element access can expose their
+/// struct values to a subsequent field access.
 fn with_nulls_pushed_down(
     array: &ArrayRef,
     null_mask: Option<&BooleanArray>,
@@ -246,7 +261,21 @@ fn with_nulls_pushed_down(
         None => array.clone(),
     };
     let DataType::Struct(fields) = array.data_type() else {
-        return Ok(array);
+        let data = array.to_data();
+        if data.child_data().is_empty() {
+            return Ok(array);
+        }
+        let children = data
+            .child_data()
+            .iter()
+            .map(|child| {
+                with_nulls_pushed_down(&make_array(child.clone()), None)
+                    .map(|child| child.to_data())
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+        return Ok(make_array(
+            data.into_builder().child_data(children).build()?,
+        ));
     };
     if fields.is_empty() {
         return Ok(array);
@@ -1118,6 +1147,338 @@ mod tests {
             .create_physical_expr(&expr)?
             .evaluate(batch)?
             .into_array(batch.num_rows())?)
+    }
+
+    #[rstest]
+    fn test_transform_elements(#[values(false, true)] is_large: bool) {
+        let batch = batch(&rows(), is_large);
+        let output =
+            evaluate_projection(&batch, "transform_elements(detections, 'upper(label)')").unwrap();
+        let check = |list: &dyn Array, values: &ArrayRef, offsets: Vec<usize>| {
+            assert_eq!(list.len(), rows().len());
+            assert!(list.is_null(3));
+            assert_eq!(offsets, vec![0, 2, 3, 3, 3, 5, 6, 7, 8, 10]);
+            assert_eq!(
+                values.as_string::<i32>(),
+                &StringArray::from(vec![
+                    Some("CAR"),
+                    Some("PERSON"),
+                    Some("CAR"),
+                    None,
+                    Some("CAR"),
+                    None,
+                    Some("CAR"),
+                    Some("CAR"),
+                    Some("CAR"),
+                    Some("PERSON"),
+                ])
+            );
+        };
+        if is_large {
+            let list = output.as_list::<i64>();
+            check(
+                list,
+                list.values(),
+                list.value_offsets().iter().map(|o| *o as usize).collect(),
+            );
+        } else {
+            let list = output.as_list::<i32>();
+            check(
+                list,
+                list.values(),
+                list.value_offsets().iter().map(|o| *o as usize).collect(),
+            );
+        }
+        let sliced = batch.slice(1, 5);
+        let transformed =
+            evaluate_projection(&sliced, "transform_elements(detections, 'upper(label)')").unwrap();
+        assert_eq!(transformed.as_ref(), output.slice(1, 5).as_ref());
+    }
+
+    #[rstest]
+    #[case::numeric("confidence * 2", DataType::Float32)]
+    #[case::boolean("confidence > 0.9", DataType::Boolean)]
+    #[case::constant("42", DataType::Int64)]
+    #[case::null("NULL", DataType::Null)]
+    fn test_transform_elements_result_types(#[case] expression: &str, #[case] expected: DataType) {
+        let batch = batch(&rows(), false);
+        let output = evaluate_projection(
+            &batch,
+            &format!("transform_elements(detections, '{expression}')"),
+        )
+        .unwrap();
+        let list = output.as_list::<i32>();
+        assert_eq!(list.values().data_type(), &expected);
+        assert!(list.is_null(3));
+        let nulls = list.values().logical_nulls().unwrap();
+        assert!(nulls.is_null(3));
+        assert!(nulls.is_null(5));
+        if expected == DataType::Int64 {
+            assert_eq!(
+                list.value(0)
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .values(),
+                &[42, 42]
+            );
+        }
+        if expected == DataType::Float32 {
+            assert_eq!(
+                list.value(0)
+                    .as_primitive::<arrow_array::types::Float32Type>()
+                    .values(),
+                &[0.6, 1.9]
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::outside_field("'width'", "width")]
+    #[case::bad_expression("'label +'", "cannot plan")]
+    #[case::volatile("'random()'", "non-immutable")]
+    #[case::stable("'now()'", "non-immutable")]
+    #[case::dynamic("CAST(width AS VARCHAR)", "string literal")]
+    #[case::null("NULL", "string literal")]
+    #[case::number("42", "string literal")]
+    fn test_transform_elements_rejects_invalid(#[case] expression: &str, #[case] message: &str) {
+        let batch = batch(&rows(), false);
+        let err = evaluate_projection(
+            &batch,
+            &format!("transform_elements(detections, {expression})"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains(message), "{err}");
+    }
+
+    #[test]
+    fn test_transform_elements_composition() {
+        let batch = batch(&rows(), false);
+        let output = evaluate_projection(
+            &batch,
+            "transform_elements(filter_elements(detections, 'label = ''car'''), \
+             'named_struct(''label'', upper(label), ''confidence'', confidence)')",
+        )
+        .unwrap();
+        let list = output.as_list::<i32>();
+        assert_eq!(list.value_length(0), 1);
+        let first = list.value(0);
+        let first = first.as_struct();
+        assert_eq!(
+            first
+                .column_by_name("label")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "CAR"
+        );
+        assert_eq!(
+            first
+                .column_by_name("confidence")
+                .unwrap()
+                .as_primitive::<arrow_array::types::Float32Type>()
+                .value(0),
+            0.3
+        );
+        assert!(list.is_null(3));
+    }
+
+    #[rstest]
+    fn test_transform_elements_hidden_values(
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] sliced: bool,
+    ) {
+        let values = StructArray::new(
+            Fields::from(vec![Field::new("value", DataType::Utf8, false)]),
+            vec![Arc::new(StringArray::from(vec![
+                "1", "invalid", "invalid", "2",
+            ]))],
+            Some(NullBuffer::from(vec![true, true, false, true])),
+        );
+        let list = ListArray::new(
+            Arc::new(Field::new("item", values.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 1, 2]),
+            Arc::new(values),
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let ty = if is_large {
+            let DataType::List(item) = list.data_type() else {
+                unreachable!()
+            };
+            DataType::LargeList(item.clone())
+        } else {
+            list.data_type().clone()
+        };
+        let list = cast(&list, &ty).unwrap();
+        let batch = RecordBatch::try_from_iter(vec![("items", list)]).unwrap();
+        let batch = if sliced { batch.slice(1, 2) } else { batch };
+        let output =
+            evaluate_projection(&batch, "transform_elements(items, 'CAST(value AS INT)')").unwrap();
+        let check = |output: &dyn Array, last: ArrayRef| {
+            assert!(output.is_null(if sliced { 0 } else { 1 }));
+            assert_eq!(last.as_ref(), &Int32Array::from(vec![None, Some(2)]));
+        };
+        if is_large {
+            let list = output.as_list::<i64>();
+            check(list, list.value(list.len() - 1));
+        } else {
+            let list = output.as_list::<i32>();
+            check(list, list.value(list.len() - 1));
+        }
+    }
+
+    #[rstest]
+    #[case::empty_batch(Vec::new())]
+    #[case::empty_lists(vec![(1, Some(vec![]))])]
+    #[case::null_lists(vec![(1, None)])]
+    #[case::null_elements(vec![(1, Some(vec![None]))])]
+    fn test_transform_elements_empty_inputs(#[case] input: Vec<(i32, Option<Vec<Option<Det>>>)>) {
+        let batch = batch(&input, false);
+        let output =
+            evaluate_projection(&batch, "transform_elements(detections, 'upper(label)')").unwrap();
+        assert_eq!(output.len(), input.len());
+        if let Some((_, row)) = input.first() {
+            let list = output.as_list::<i32>();
+            assert_eq!(list.is_null(0), row.is_none());
+            assert_eq!(
+                list.value_length(0) as usize,
+                row.as_ref().map_or(0, Vec::len)
+            );
+            assert_eq!(list.values().null_count(), row.as_ref().map_or(0, Vec::len));
+        }
+    }
+
+    #[test]
+    fn test_transform_elements_fixed_size() {
+        let input = batch(
+            &[
+                (1, Some(vec![car(0.5, 1.0), None])),
+                (2, Some(vec![person(0.2, 2.0), car(0.8, 3.0)])),
+            ],
+            false,
+        );
+        let list = input.column_by_name("detections").unwrap();
+        let DataType::List(item) = list.data_type() else {
+            unreachable!()
+        };
+        let fixed = cast(list, &DataType::FixedSizeList(item.clone(), 2)).unwrap();
+        let fixed = RecordBatch::try_from_iter(vec![("detections", fixed)]).unwrap();
+        let sql = "transform_elements(detections, 'upper(label)')";
+        assert_eq!(
+            evaluate_projection(&fixed, sql).unwrap().as_ref(),
+            evaluate_projection(&input, sql).unwrap().as_ref()
+        );
+    }
+
+    #[test]
+    fn test_transform_elements_visible_invalid() {
+        let input = batch(&[(1, Some(vec![car(0.5, 1.0)]))], false);
+        let error = evaluate_projection(
+            &input,
+            "transform_elements(detections, 'CAST(label AS INT)')",
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Arrow { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("Cannot cast string 'car'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_transform_elements_nested_nulls() {
+        let nested = StructArray::new(
+            Fields::from(vec![Field::new("value", DataType::Utf8, false)]),
+            vec![Arc::new(StringArray::from(vec!["invalid", "7"]))],
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let elements = StructArray::from(vec![(
+            Arc::new(Field::new("nested", nested.data_type().clone(), true)),
+            Arc::new(nested) as ArrayRef,
+        )]);
+        let list = ListArray::new(
+            Arc::new(Field::new("item", elements.data_type().clone(), false)),
+            OffsetBuffer::from_lengths([2]),
+            Arc::new(elements),
+            None,
+        );
+        let batch =
+            RecordBatch::try_from_iter(vec![("items", Arc::new(list) as ArrayRef)]).unwrap();
+        let output = evaluate_projection(
+            &batch,
+            "transform_elements(items, 'coalesce(CAST(nested.value AS INT), 0)')",
+        )
+        .unwrap();
+        assert_eq!(
+            output.as_list::<i32>().values().as_ref(),
+            &Int64Array::from(vec![0, 7])
+        );
+    }
+
+    #[rstest]
+    #[case::list("list")]
+    #[case::large_list("large_list")]
+    #[case::fixed_size_list("fixed_size_list")]
+    fn test_transform_elements_nested_collection_nulls(
+        #[case] kind: &str,
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] is_sliced: bool,
+    ) {
+        let nested = StructArray::new(
+            Fields::from(vec![Field::new("value", DataType::Int32, true)]),
+            vec![Arc::new(Int32Array::from(vec![13, 99, 7, 9]))],
+            Some(NullBuffer::from(vec![true, false, true, true])),
+        );
+        let nested = ListArray::new(
+            Arc::new(Field::new("item", nested.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 1, 1, 1]),
+            Arc::new(nested),
+            Some(NullBuffer::from(vec![true, true, true, false])),
+        );
+        let DataType::List(item) = nested.data_type() else {
+            unreachable!()
+        };
+        let nested_type = match kind {
+            "list" => nested.data_type().clone(),
+            "large_list" => DataType::LargeList(item.clone()),
+            "fixed_size_list" => DataType::FixedSizeList(item.clone(), 1),
+            _ => unreachable!(),
+        };
+        let nested = cast(&nested, &nested_type).unwrap().slice(1, 3);
+        let elements = StructArray::from(vec![(
+            Arc::new(Field::new("nested", nested_type, true)),
+            nested,
+        )]);
+        let list = ListArray::new(
+            Arc::new(Field::new("item", elements.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 2]),
+            Arc::new(elements),
+            None,
+        );
+        let DataType::List(item) = list.data_type() else {
+            unreachable!()
+        };
+        let list_type = if is_large {
+            DataType::LargeList(item.clone())
+        } else {
+            list.data_type().clone()
+        };
+        let list = cast(&list, &list_type).unwrap();
+        let input = RecordBatch::try_from_iter(vec![("items", list)]).unwrap();
+        let input = if is_sliced { input.slice(0, 1) } else { input };
+        let output =
+            evaluate_projection(&input, "transform_elements(items, 'nested[1][''value'']')")
+                .unwrap();
+        let expected = if is_sliced {
+            Int32Array::from(vec![None])
+        } else {
+            Int32Array::from(vec![None, Some(7), None])
+        };
+        let values = if is_large {
+            output.as_list::<i64>().values()
+        } else {
+            output.as_list::<i32>().values()
+        };
+        assert_eq!(values.as_ref(), &expected);
     }
 
     #[rstest]

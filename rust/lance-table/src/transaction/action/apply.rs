@@ -25,16 +25,20 @@
 
 use super::{CompositeOperation, FieldId, FieldRef, Ref, UserStep};
 use crate::feature_flags::{
-    FLAG_MANAGED_BLOBS, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_minor_versions,
-    apply_index_object_metadata_flag, apply_zone_write_seeds_version_config,
-    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
+    FLAG_MANAGED_BLOBS, FLAG_OBJECT_METADATA, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
+    apply_index_minor_versions, apply_index_object_metadata_flag,
+    apply_zone_write_seeds_version_config, inherit_sticky_feature_flags, managed_blobs_enabled,
+    settings_with_prefix, validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
     validate_paired_feature_flags, validate_written_auto_cleanup_interval,
     validate_zone_write_seeds_config,
 };
+use crate::format::clustering::{
+    ChangedReferences, same_field_type_identity, validate_clustering_of,
+};
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
-    BasePath, DataFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig, RowIdMeta,
+    BasePath, ClusteringDefinition, DataFile, Fragment, IndexMetadata, Manifest,
+    ManifestBuildConfig, RowIdMeta,
 };
 use crate::rowids::read_row_ids;
 use crate::rowids::version::{LoadedRowLineage, SpilledRowLineage, build_version_meta};
@@ -68,7 +72,7 @@ pub(super) use error::ApplyResult;
 
 /// The field id written into a data file's field list once the file no longer
 /// backs that field. A file whose every slot is tombstoned is dropped.
-pub(super) const TOMBSTONED_FIELD: i32 = -2;
+pub const TOMBSTONED_FIELD: i32 = -2;
 
 /// The largest fragment id a manifest can record: its high-water mark is a
 /// `u32`, so an id past it could be handed out again.
@@ -100,7 +104,13 @@ impl Transaction {
         // has nothing to run against, so only an apply onto the read version
         // itself -- a detached commit, or a build with no history -- proceeds.
         let read_manifest = match &read_version_state {
-            Some(read) => read.manifest,
+            Some(read) if read.manifest.version == self.read_version => read.manifest,
+            Some(read) => {
+                return Err(ApplyError::Internal(Error::invalid_input(format!(
+                    "action transaction read version {} does not match supplied read manifest version {}",
+                    self.read_version, read.manifest.version
+                ))));
+            }
             None if current_manifest.version == self.read_version => current_manifest,
             None => {
                 return Err(ApplyError::Internal(Error::invalid_input(format!(
@@ -112,12 +122,30 @@ impl Transaction {
             }
         };
 
+        let has_committed_clustering_keys = composite_operation.iter_actions().any(|action| {
+            matches!(action, super::Action::AddClustering(clustering)
+                if clustering.columns().iter().any(|column| column.committed().is_some()))
+        });
+        if has_committed_clustering_keys
+            && !read_manifest.uses_non_reusable_field_ids()
+            && current_manifest.version != self.read_version
+            && !config.has_verified_clustering_schema(self.read_version, current_manifest.version)
+        {
+            return Err(ApplyError::rejected(format!(
+                "AddClustering with committed keys from legacy read version {} requires \
+                 verified schema history through landing version {}; equal endpoint schemas \
+                 do not exclude field ID reuse",
+                self.read_version, current_manifest.version
+            )));
+        }
+
         let mut state = WorkingManifest::new(
             Arc::new(current_manifest.clone()),
             current_indices,
             config,
             self.read_version,
-            ReadMarks::of(read_manifest),
+            read_manifest,
+            has_committed_clustering_keys,
         )?;
         if let FragReuseUpdate::Actions(inputs) = frag_reuse {
             state.frag_reuse_inputs = inputs.clone();
@@ -149,6 +177,7 @@ struct ReadMarks {
     fragment: Option<u64>,
     field: i32,
     base: u32,
+    clustering: u32,
     /// The read version's row id watermark; `None` when it has no stable row
     /// ids, so no row id could have been reserved.
     next_row_id: Option<u64>,
@@ -160,6 +189,7 @@ impl ReadMarks {
             fragment: manifest.max_fragment_id(),
             field: manifest.max_field_id(),
             base: max_base_id(manifest),
+            clustering: manifest.max_clustering_id,
             next_row_id: manifest
                 .uses_stable_row_ids()
                 .then_some(manifest.next_row_id),
@@ -292,6 +322,9 @@ pub struct WorkingManifest {
     /// attempt, the latest committed version on a retry.
     current_manifest: Arc<Manifest>,
     read_marks: ReadMarks,
+    /// Only a clustering replay onto a newer version needs a separate copy.
+    /// At the read version, `current_manifest` already owns the original schema.
+    read_schema: Option<Arc<Schema>>,
     /// Options controlling how manifests are assembled from this state. Fixed
     /// at creation; `spilled_row_lineage` is tracked separately below so later
     /// steps can extend it without cloning the config.
@@ -330,6 +363,10 @@ pub struct WorkingManifest {
     /// actions edit this list; the assembly then prunes whatever the data
     /// actions invalidated.
     indices: Arc<Vec<IndexMetadata>>,
+    /// Definitions minted by this operation, appended to the inherited list
+    /// when assembling the manifest. ResetTable preserves them.
+    new_clustering: Arc<Vec<ClusteringDefinition>>,
+    existing_clustering_ids: Arc<RoaringBitmap>,
     /// The manifest's string maps. Unlike the schema and the fragment list,
     /// these are inherited wholesale by the manifest assembly, so an edit has
     /// to be written back over the assembled manifest.
@@ -351,11 +388,13 @@ pub struct WorkingManifest {
     fragment_high_water: Option<u64>,
     field_high_water: i32,
     base_high_water: u32,
+    clustering_high_water: u32,
 
     /// Local token -> the id minted for it, one map per id space.
     fragment_tokens: Arc<HashMap<u32, u64>>,
     field_tokens: Arc<HashMap<u32, i32>>,
     base_tokens: Arc<HashMap<u32, u32>>,
+    clustering_tokens: Arc<HashMap<u32, u32>>,
     /// Legacy blob field ids already promoted to blob v2 by earlier steps
     /// in this working manifest.
     promoted_blob_fields: Arc<BTreeSet<i32>>,
@@ -432,6 +471,7 @@ struct UnvalidatedScope {
     dirty_fragments: Vec<u64>,
     changed_schema: bool,
     changed_config: bool,
+    changed_clustering: bool,
     pins_base_version: bool,
 }
 
@@ -491,8 +531,15 @@ impl WorkingManifest {
     ) -> Result<Self> {
         reject_unsupported_build_config(config, &base)?;
         let read_version = base.version;
-        let read_marks = ReadMarks::of(&base);
-        Self::new(base, indices, config, read_version, read_marks).map_err(Error::from)
+        Self::new(
+            Arc::clone(&base),
+            indices,
+            config,
+            read_version,
+            &base,
+            false,
+        )
+        .map_err(Error::from)
     }
 
     fn new(
@@ -500,7 +547,8 @@ impl WorkingManifest {
         indices: Vec<IndexMetadata>,
         build_config: &ManifestBuildConfig,
         read_version: u64,
-        read_marks: ReadMarks,
+        read_manifest: &Manifest,
+        has_committed_clustering_keys: bool,
     ) -> ApplyResult<Self> {
         let fragments = WorkingFragments::from_manifest(&manifest)?;
         let fragment_high_water = match (manifest.max_fragment_id(), fragments.max_base_id()) {
@@ -509,7 +557,9 @@ impl WorkingManifest {
         };
         Ok(Self {
             read_version,
-            read_marks,
+            read_marks: ReadMarks::of(read_manifest),
+            read_schema: (has_committed_clustering_keys && manifest.version != read_version)
+                .then(|| Arc::new(read_manifest.schema.clone())),
             spilled_row_lineage: Arc::clone(build_config.spilled_row_lineage()),
             build_config: Arc::new(build_config.clone()),
             mem_wal_segments_before: indices
@@ -524,6 +574,14 @@ impl WorkingManifest {
             added_row_ids_without_counter: false,
             unvalidated: UnvalidatedScope::default(),
             indices: Arc::new(indices),
+            new_clustering: Default::default(),
+            existing_clustering_ids: Arc::new(
+                manifest
+                    .clustering
+                    .iter()
+                    .map(|definition| definition.id)
+                    .collect(),
+            ),
             new_bases: Default::default(),
             existing_base_paths: Arc::new(manifest.base_paths.clone()),
             config: Arc::new(manifest.config.clone()),
@@ -534,9 +592,11 @@ impl WorkingManifest {
             fragment_high_water,
             field_high_water: manifest.max_field_id(),
             base_high_water: max_base_id(&manifest),
+            clustering_high_water: manifest.max_clustering_id,
             fragment_tokens: Default::default(),
             field_tokens: Default::default(),
             base_tokens: Default::default(),
+            clustering_tokens: Default::default(),
             promoted_blob_fields: Default::default(),
             new_fragments: Default::default(),
             rearranged_fragments: Default::default(),
@@ -652,7 +712,7 @@ impl WorkingManifest {
     ///
     /// Steps touching only fragments, index segments, or id reservations are
     /// validated against the pending dirty fragments without assembling a full
-    /// manifest. Unvalidated schema, config, fragment reuse history, MemWAL,
+    /// manifest. Unvalidated schema, config, clustering, fragment reuse history, MemWAL,
     /// legacy unpromoted blob promotion, or uncounted row-id changes fall back
     /// to [`Self::build_manifest`], as does any state the incremental check
     /// refuses so the returned error matches commit-time validation. Clears
@@ -660,8 +720,10 @@ impl WorkingManifest {
     pub(crate) fn validate_step_invariants(&mut self) -> Result<StepOutcome> {
         let dirty_fragments = self.unvalidated_dirty_fragments()?;
         let newly_promoted_blobs = self.newly_promoted_blobs(&dirty_fragments);
-        let needs_build =
-            self.needs_manifest_build_for_validation(newly_promoted_blobs.as_ref().ok());
+        let needs_build = self.needs_manifest_build_for_validation(
+            &dirty_fragments,
+            newly_promoted_blobs.as_ref().ok(),
+        );
         let built_manifest =
             if needs_build || self.check_step_incrementally(dirty_fragments).is_err() {
                 Some(self.build_manifest()?)
@@ -711,6 +773,7 @@ impl WorkingManifest {
 
     fn needs_manifest_build_for_validation(
         &self,
+        dirty_fragments: &[Fragment],
         newly_promoted_blobs: Option<&BTreeSet<i32>>,
     ) -> bool {
         let may_promote_a_blob = newly_promoted_blobs.is_none_or(|blobs| !blobs.is_empty());
@@ -718,10 +781,16 @@ impl WorkingManifest {
             && self.touched_index_names.contains(MEM_WAL_INDEX_NAME);
         self.unvalidated.changed_schema
             || self.unvalidated.changed_config
+            || self.unvalidated.changed_clustering
             || self.has_frag_reuse_history_work()
             || rewrote_the_mem_wal_entry
             || may_promote_a_blob
             || self.added_row_ids_without_counter
+            // Every snapshot repeats activation while the base has reusable
+            // ids, so later fragment edits must also be safe to activate.
+            || (!self.new_clustering.is_empty()
+                && !self.current_manifest.uses_non_reusable_field_ids()
+                && Transaction::duplicate_file_field_id(dirty_fragments).is_some())
     }
 
     fn check_step_incrementally(&self, mut dirty_fragments: Vec<Fragment>) -> ApplyResult<()> {
@@ -758,6 +827,12 @@ impl WorkingManifest {
             .uses_stable_row_ids()
             .then_some(current_manifest.next_row_id);
         self.assign_row_ids_to_new_fragments(&mut next_row_id, new_version)?;
+        if self.unvalidated.pins_base_version && current_manifest.version != self.read_version {
+            return Err(ApplyError::rejected(format!(
+                "operation pins read version {} and cannot rebase onto version {}",
+                self.read_version, current_manifest.version
+            )));
+        }
         self.take_row_id_reservation(&mut next_row_id)?;
         self.take_fragment_id_reservation()?;
         let mut fragments = self.build_fragments()?;
@@ -767,6 +842,8 @@ impl WorkingManifest {
             indices,
             touched_index_names,
             new_bases,
+            new_clustering,
+            clustering_high_water,
             fragment_high_water,
             field_high_water,
             config: dataset_config,
@@ -856,8 +933,10 @@ impl WorkingManifest {
         // An unknown data file version is a capability gap, as in DropField.
         let blob_v2_fields = Transaction::legacy_blobs_written_as_v2(&schema, &fragments)
             .map_err(ApplyError::Unsupported)?;
-        Transaction::promote_blobs_to_v2(&mut schema, blob_v2_fields, Some(current_manifest))
-            .map_err(ApplyError::Internal)?;
+        // Dropped fields still own their ids, including clustering keys minted
+        // in this operation. Promotion must allocate above those ids too.
+        Transaction::promote_blobs_to_v2(&mut schema, blob_v2_fields, field_high_water)
+            .map_err(ApplyError::rejection)?;
         // With the committed flags checked above, only what the set produced
         // can fail here.
         let mut manifest = Transaction::assemble_manifest(
@@ -890,6 +969,19 @@ impl WorkingManifest {
         // a bug.
         inherit_sticky_feature_flags(&mut manifest, current_manifest)
             .map_err(ApplyError::Internal)?;
+        if !new_clustering.is_empty() {
+            Transaction::activate_field_identity_for_clustering(&mut manifest)
+                .map_err(ApplyError::rejection)?;
+            manifest
+                .clustering
+                .extend(Arc::unwrap_or_clone(new_clustering));
+            manifest.max_clustering_id = clustering_high_water;
+            manifest.writer_feature_flags |= FLAG_OBJECT_METADATA;
+        }
+        // References have already resolved at apply. The definition set still
+        // needs its uniqueness and watermark checks, including inherited entries.
+        validate_clustering_of(&manifest, &ChangedReferences::default())
+            .map_err(ApplyError::rejection)?;
         apply_index_object_metadata_flag(&mut manifest, &indices);
         // Before the minor versions: a ConfigUpdate here may opt in.
         manifest.config = Arc::unwrap_or_clone(dataset_config);
@@ -959,7 +1051,7 @@ impl WorkingManifest {
         Ok((manifest, indices))
     }
 
-    pub(super) fn uses_stable_row_ids(&self) -> bool {
+    pub fn uses_stable_row_ids(&self) -> bool {
         self.current_manifest.uses_stable_row_ids()
     }
 
@@ -1103,8 +1195,46 @@ impl WorkingManifest {
         Arc::clone(&self.spilled_row_lineage)
     }
 
-    pub(super) fn schema(&self) -> &Schema {
+    /// Spilled row lineage loaded ahead of this working manifest.
+    pub(crate) fn spilled_row_lineage_ref(&self) -> &SpilledRowLineage {
+        &self.spilled_row_lineage
+    }
+
+    pub fn schema(&self) -> &Schema {
         &self.schema
+    }
+
+    pub(crate) fn live_fragments(&self) -> Result<Vec<Fragment>> {
+        self.build_fragments().map_err(Error::from)
+    }
+
+    pub(crate) fn local_fragment_ids(&self) -> HashMap<u64, u32> {
+        self.fragment_tokens
+            .iter()
+            .map(|(&token, &id)| (id, token))
+            .collect()
+    }
+
+    pub(crate) fn base_ref_for_id(&self, base_id: u32) -> Ref {
+        if let Some(token) = self
+            .base_tokens
+            .iter()
+            .find_map(|(&token, &allocated)| (allocated == base_id).then_some(token))
+        {
+            return Ref::Local(token);
+        }
+        Ref::Committed(u64::from(base_id))
+    }
+
+    pub(crate) fn field_ref_for_id(&self, field_id: i32) -> FieldRef {
+        if let Some(token) = self
+            .field_tokens
+            .iter()
+            .find_map(|(&token, &allocated)| (allocated == field_id).then_some(token))
+        {
+            return FieldRef::Local(token);
+        }
+        FieldRef::Committed(field_id)
     }
 
     pub(super) fn schema_mut(&mut self) -> &mut Schema {
@@ -1487,6 +1617,62 @@ impl WorkingManifest {
             .ok_or_else(|| exhausted_err("base id", u32::MAX))?;
         self.base_high_water = id;
         Arc::make_mut(&mut self.base_tokens).insert(token, id);
+        Ok(id)
+    }
+
+    pub(super) fn mint_clustering(&mut self, token: u32) -> ApplyResult<u32> {
+        if self.clustering_tokens.contains_key(&token) {
+            return Err(duplicate_token_err("clustering", token));
+        }
+        let id = self
+            .clustering_high_water
+            .checked_add(1)
+            .ok_or_else(|| exhausted_err("clustering id", u32::MAX))?;
+        self.clustering_high_water = id;
+        Arc::make_mut(&mut self.clustering_tokens).insert(token, id);
+        Ok(id)
+    }
+
+    pub(super) fn push_clustering(&mut self, definition: ClusteringDefinition) {
+        Arc::make_mut(&mut self.new_clustering).push(definition);
+        self.unvalidated.changed_clustering = true;
+    }
+
+    pub(super) fn resolve_clustering(&self, reference: Ref) -> ApplyResult<u32> {
+        match reference {
+            Ref::Committed(id) if id > u64::from(self.read_marks.clustering) => Err(
+                beyond_read_mark_err("clustering", id, self.read_marks.clustering.to_string()),
+            ),
+            Ref::Committed(id) => u32::try_from(id).ok()
+                .filter(|id| *id != 0 && self.existing_clustering_ids.contains(*id))
+                .ok_or_else(|| ApplyError::rejected(format!(
+                    "clustering id {id} in an action names no clustering definition of the dataset"
+                ))),
+            Ref::Local(token) => self.clustering_tokens.get(&token).copied()
+                .ok_or_else(|| unbound_token_err("clustering", token)),
+        }
+    }
+
+    pub(super) fn resolve_clustering_column(&self, reference: FieldRef) -> ApplyResult<i32> {
+        let id = self.resolve_schema_field(reference, "AddClustering")?;
+        if self.schema.field_by_id(id).is_none() {
+            return Err(ApplyError::rejected(format!(
+                "AddClustering.columns names field {id}, which is not in the schema"
+            )));
+        }
+        if reference.committed().is_some()
+            && !same_field_type_identity(
+                self.read_schema
+                    .as_deref()
+                    .unwrap_or(&self.current_manifest.schema),
+                &self.current_manifest.schema,
+                id,
+            )
+        {
+            return Err(ApplyError::rejected(format!(
+                "AddClustering.columns names field {id}, whose type identity changed since the read version"
+            )));
+        }
         Ok(id)
     }
 
@@ -2241,7 +2427,7 @@ mod tests {
         FLAG_NON_REUSABLE_FIELD_IDS, FLAG_OBJECT_METADATA, MANAGED_BLOBS_META_KEY,
     };
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
-    use crate::format::{DataFile, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID};
+    use crate::format::{ClusteringDefinition, DataFile, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID};
     use crate::rowids::version::{
         LoadedRowLineage, RowDatasetVersionMeta, RowDatasetVersionSequence,
     };
@@ -2256,12 +2442,12 @@ mod tests {
     use crate::transaction::action::test_support::{
         added_field, any_deletion_file, apply, apply_after_reading, apply_with_indices,
         backed_manifest, frag_reuse, last_updated_versions, manifest_with_base, mint_base,
-        one_column_file, refresh, refresh_rows, replace_field_data,
+        one_column_file, refresh, refresh_rows, replace_field_data, unbacked_manifest,
     };
     use crate::transaction::action::{
-        Action, AddBase, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
-        AddIndexSegmentParts, AdjustIndexCoverage, AdjustIndexCoverageParts, AlterField,
-        AssertCellsUnchanged, CompositeOperation, ConfigUpdate, DropField, DropIndex,
+        Action, AddBase, AddClustering, AddDataFile, AddField, AddFragment, AddFragmentParts,
+        AddIndexSegment, AddIndexSegmentParts, AdjustIndexCoverage, AdjustIndexCoverageParts,
+        AlterField, AssertCellsUnchanged, CompositeOperation, ConfigUpdate, DropField, DropIndex,
         RemoveFragment, RemoveIndexSegment, ReserveFragmentIds, ReserveRowIds, ResetTable,
         RowSelection, SelectedRows, SetDeletionFile, TombstoneFieldData, UpdateCompactedSsTables,
         UserStep,
@@ -2395,6 +2581,125 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::retained(7, true)]
+    #[case::removed(7, false)]
+    #[case::zero(0, true)]
+    #[case::undefined(6, true)]
+    #[case::concurrent(9, true)]
+    fn test_object_metadata_replay_checks_the_landing_definition(
+        #[case] clustering_id: u32,
+        #[case] retain_definition: bool,
+        #[values(false, true)] add_index: bool,
+    ) {
+        let mut read = unbacked_manifest();
+        read.clustering.push(ClusteringDefinition {
+            id: 7,
+            columns: vec![0],
+            provider: "org.example.cluster".into(),
+            version: 1,
+        });
+        read.max_clustering_id = 7;
+        let mut current = apply(&read, vec![mint_fragment(0)]).unwrap();
+        if !retain_definition {
+            current.clustering.clear();
+        }
+        if clustering_id == 9 {
+            current.clustering.push(ClusteringDefinition {
+                id: 9,
+                ..read.clustering[0].clone()
+            });
+            current.max_clustering_id = 9;
+        }
+        let metadata = Arc::new(HashMap::from([(
+            "org.example.unknown".into(),
+            "preserved on replay".into(),
+        )]));
+        let action = if add_index {
+            Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                    uuid: Uuid::from_u128(17),
+                    name: "by_a".into(),
+                    fields: vec![FieldRef::Committed(0)],
+                    covering_fields: Vec::new(),
+                    index_details: None,
+                    index_version: 1,
+                    covered_fragments: Some(vec![Ref::Committed(0)]),
+                    files: Vec::new(),
+                    base: None,
+                    created_at: None,
+                    dataset_version: None,
+                    clustering_id: Some(Ref::Committed(u64::from(clustering_id))),
+                    metadata: metadata.clone(),
+                    data_change: false,
+                    minor_version: 0,
+                })
+                .unwrap(),
+            )
+        } else {
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                id: Ref::Local(0),
+                physical_rows: 10,
+                row_id_meta: None,
+                last_updated_at_version_meta: None,
+                created_at_version_meta: None,
+                clustering_id: Some(Ref::Committed(u64::from(clustering_id))),
+                metadata: metadata.clone(),
+                data_change: true,
+            }))
+        };
+        let result = try_apply(
+            read.version,
+            Some(&read),
+            &current,
+            Vec::new(),
+            vec![action],
+            &default_build_config(),
+        );
+        if clustering_id != 7 || !retain_definition {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ApplyError::Rejected {
+                        error: Error::InvalidInput { .. },
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+            let error = Error::from(error);
+            let message = error.to_string();
+            assert!(
+                message.contains("clustering") && message.contains(&clustering_id.to_string()),
+                "{error}"
+            );
+            assert!(
+                message.contains(if clustering_id > read.max_clustering_id {
+                    "read version"
+                } else {
+                    "names no clustering definition"
+                }),
+                "{error}"
+            );
+            return;
+        }
+        let (next, indices) = result.unwrap();
+        assert_eq!(&next.fragments[..2], current.fragments.as_slice());
+        if add_index {
+            assert_eq!(indices.len(), 1);
+            assert_eq!(indices[0].clustering_id, Some(7));
+            assert_eq!(&indices[0].metadata, metadata.as_ref());
+            assert_eq!(indices[0].fragment_bitmap, Some([0].into_iter().collect()));
+            assert_eq!(indices[0].dataset_version, read.version);
+        } else {
+            assert_eq!(next.fragments.len(), 3);
+            assert_eq!(next.fragments[2].id, 2);
+            assert_eq!(next.fragments[2].clustering_id, Some(7));
+            assert_eq!(&next.fragments[2].metadata, metadata.as_ref());
+        }
+    }
+
     #[test]
     fn test_an_action_set_relocates_onto_a_newer_version() {
         let actions = vec![
@@ -2405,6 +2710,8 @@ mod tests {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -2562,6 +2869,8 @@ mod tests {
                     base: None,
                     created_at: None,
                     dataset_version: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: false,
                     minor_version: 0,
                 })
@@ -2666,6 +2975,8 @@ mod tests {
             row_id_meta: None,
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         }))
     }
@@ -3159,6 +3470,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 },
             ))],
@@ -3593,6 +3906,8 @@ mod tests {
             base: None,
             created_at: None,
             dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: false,
             minor_version: 0,
         })
@@ -3842,6 +4157,8 @@ mod tests {
                 row_id_meta: Some(RowIdMeta::Column),
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             }))],
         ),
@@ -3864,6 +4181,8 @@ mod tests {
                         row_id_meta: Some(RowIdMeta::Inline(vec![0xff; 4].into())),
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                     })),
                 ],
@@ -3942,6 +4261,8 @@ mod tests {
                         base: None,
                         created_at: None,
                         dataset_version: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                         minor_version: 0,
                     })
@@ -3996,6 +4317,8 @@ mod tests {
                             base: None,
                             created_at: None,
                             dataset_version: None,
+                            clustering_id: None,
+                            metadata: Default::default(),
                             data_change: true,
                             minor_version: 0,
                         })
@@ -4518,6 +4841,8 @@ mod tests {
                             base: None,
                             created_at: None,
                             dataset_version: None,
+                            clustering_id: None,
+                            metadata: Default::default(),
                             data_change: false,
                             minor_version: 0,
                         })
@@ -4603,6 +4928,8 @@ mod tests {
             row_id_meta: None,
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         }));
 
@@ -4644,6 +4971,8 @@ mod tests {
                 row_id_meta: Some(RowIdMeta::Inline(write_row_ids(&(100..110).into()).into())),
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             write_data(Ref::Local(0), FieldRef::Committed(0)),
@@ -4760,6 +5089,8 @@ mod tests {
                 base: None,
                 created_at: None,
                 dataset_version: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
                 minor_version: 0,
             })
@@ -4808,6 +5139,14 @@ mod tests {
         true
     )]
     #[case::config(frag_reuse::table(2, true), Vec::new(), vec![config_update()], true)]
+    #[case::clustering(
+        frag_reuse::table(2, true),
+        Vec::new(),
+        vec![Action::AddClustering(AddClustering::try_new(
+            0, vec![FieldRef::Committed(0)], "provider".into(), 1,
+        ).unwrap())],
+        true
+    )]
     #[case::reset(
         frag_reuse::table(2, true),
         Vec::new(),
@@ -4863,7 +5202,7 @@ mod tests {
         let dirty = stepped.unvalidated_dirty_fragments().unwrap();
         let promoted = stepped.newly_promoted_blobs(&dirty);
         assert_eq!(
-            stepped.needs_manifest_build_for_validation(promoted.as_ref().ok()),
+            stepped.needs_manifest_build_for_validation(&dirty, promoted.as_ref().ok()),
             needs_build
         );
         if !needs_build {
@@ -4947,6 +5286,28 @@ mod tests {
         assert!(working.unvalidated.changed_config);
         working.validate_step_invariants().unwrap();
         assert!(!working.unvalidated.changed_config);
+
+        working
+            .apply_step(&UserStep::new(
+                "clustering",
+                vec![Action::AddClustering(
+                    AddClustering::try_new(0, vec![FieldRef::Committed(0)], "provider".into(), 1)
+                        .unwrap(),
+                )],
+            ))
+            .unwrap();
+        assert!(working.unvalidated.changed_clustering);
+        working.validate_step_invariants().unwrap();
+        assert!(!working.unvalidated.changed_clustering);
+
+        working
+            .apply_step(&UserStep::new("append after clustering", whole_fragment(1)))
+            .unwrap();
+        assert_eq!(dirty_ids(&working), vec![5]);
+        let dirty = working.unvalidated_dirty_fragments().unwrap();
+        let promoted = working.newly_promoted_blobs(&dirty);
+        assert!(!working.needs_manifest_build_for_validation(&dirty, promoted.as_ref().ok()));
+        working.validate_step_invariants().unwrap();
 
         let assertion = AssertCellsUnchanged::try_new(
             vec![FieldRef::Committed(0)],
@@ -5230,6 +5591,8 @@ mod tests {
                         )),
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                     })),
                     write_data(Ref::Local(0), FieldRef::Committed(0)),
@@ -5258,6 +5621,8 @@ mod tests {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             }))
         };
@@ -5386,6 +5751,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -5411,6 +5778,8 @@ mod tests {
                         base: None,
                         created_at: None,
                         dataset_version: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                         minor_version: 0,
                     })
@@ -5423,5 +5792,273 @@ mod tests {
             ApplyError::Rejected { error, .. }
                 if error.to_string().contains("mixes row-ID and row-address")
         ));
+    }
+
+    #[test]
+    fn test_inline_deletion_does_not_allow_unreserved_provisional_row_ids() {
+        let config = default_build_config();
+        let base = Arc::new(frag_reuse::table(2, true));
+        let start = base.next_row_id;
+        let working = WorkingManifest::at_read_version(base, Vec::new(), &config).unwrap();
+
+        let step1 = UserStep::new(
+            "append_3",
+            vec![
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(0),
+                    physical_rows: 3,
+                    row_id_meta: None,
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        one_column_file("staged_3.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        );
+        let working = working.apply_step_checked(&step1).unwrap();
+
+        let mut deleted = RoaringBitmap::new();
+        deleted.insert(0);
+        let mut inline_bytes = Vec::new();
+        deleted.serialize_into(&mut inline_bytes).unwrap();
+        let inline_dv = crate::format::DeletionFile {
+            read_version: 1,
+            id: 0,
+            file_type: crate::format::DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: Some(inline_bytes.into()),
+        };
+
+        let reuse_step = |name, action| {
+            UserStep::new(
+                name,
+                vec![
+                    action,
+                    Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                        id: Ref::Local(1),
+                        physical_rows: 1,
+                        row_id_meta: Some(RowIdMeta::Inline(
+                            write_row_ids(&crate::rowids::RowIdSequence::from(&[start][..])).into(),
+                        )),
+                        last_updated_at_version_meta: None,
+                        created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
+                        data_change: true,
+                    })),
+                    Action::AddDataFile(
+                        AddDataFile::try_new_unchecked(
+                            Ref::Local(1),
+                            one_column_file("reused.lance"),
+                            vec![FieldRef::Committed(0)],
+                            None,
+                            true,
+                        )
+                        .unwrap(),
+                    ),
+                ],
+            )
+        };
+
+        let Err(err) = working.apply_step_checked(&reuse_step(
+            "inline_delete_reuse",
+            Action::SetDeletionFile(
+                SetDeletionFile::try_new_unchecked(Ref::Local(0), inline_dv, None, true).unwrap(),
+            ),
+        )) else {
+            panic!("supplying unreserved provisional row id after inline delete must fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("no commit has reserved as of the read version"),
+            "{err}"
+        );
+
+        let Err(err) = working.apply_step_checked(&reuse_step(
+            "remove_fragment_reuse",
+            Action::RemoveFragment(RemoveFragment::new(Ref::Local(0))),
+        )) else {
+            panic!("supplying unreserved provisional row id after fragment removal must fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("no commit has reserved as of the read version"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_cross_fragment_duplicate_check_still_runs_with_external_deletion_file() {
+        let mut base = frag_reuse::table(2, true);
+        let config = default_build_config();
+        // Reserve row ids 10..20 at the read version so both fragments carry reserved ids.
+        let manifest = apply(&base, vec![Action::ReserveRowIds(ReserveRowIds::new(20))]).unwrap();
+        let base_next = manifest.next_row_id;
+        assert!(base_next >= 20);
+        base = manifest;
+        let working =
+            WorkingManifest::at_read_version(Arc::new(base), Vec::new(), &config).unwrap();
+
+        let external_dv = crate::format::DeletionFile {
+            read_version: 1,
+            id: 77,
+            file_type: crate::format::DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: Some("_deletions/ext.bin".into()),
+            inline: None,
+        };
+        let step = UserStep::new(
+            "duplicate_with_external_dv",
+            vec![
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(0),
+                    physical_rows: 2,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[10, 11][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        one_column_file("a.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(Ref::Local(0), external_dv, None, true)
+                        .unwrap(),
+                ),
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(1),
+                    physical_rows: 2,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[11, 12][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(1),
+                        one_column_file("b.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        );
+        let Err(err) = working.apply_step_checked(&step) else {
+            panic!("cross-fragment duplicate row id must fail");
+        };
+        assert!(err.to_string().contains("carries row id 11"), "{err}");
+    }
+
+    #[test]
+    fn test_inline_deletion_does_not_allow_duplicate_supplied_row_ids() {
+        let mut base = frag_reuse::table(2, true);
+        let config = default_build_config();
+        let manifest = apply(&base, vec![Action::ReserveRowIds(ReserveRowIds::new(20))]).unwrap();
+        assert!(manifest.next_row_id >= 20);
+        base = manifest;
+        let working =
+            WorkingManifest::at_read_version(Arc::new(base), Vec::new(), &config).unwrap();
+
+        let mut deleted = RoaringBitmap::new();
+        deleted.insert(1);
+        let mut inline_bytes = Vec::new();
+        deleted.serialize_into(&mut inline_bytes).unwrap();
+        let inline_dv = crate::format::DeletionFile {
+            read_version: 1,
+            id: 0,
+            file_type: crate::format::DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: Some(inline_bytes.into()),
+        };
+        let step = UserStep::new(
+            "duplicate_with_inline_dv",
+            vec![
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(0),
+                    physical_rows: 2,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[10, 11][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        one_column_file("a.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(Ref::Local(0), inline_dv, None, true)
+                        .unwrap(),
+                ),
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(1),
+                    physical_rows: 2,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[11, 12][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(1),
+                        one_column_file("b.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        );
+        let Err(err) = working.apply_step_checked(&step) else {
+            panic!("duplicate supplied row id with inline deletion must fail");
+        };
+        assert!(err.to_string().contains("carries row id 11"), "{err}");
     }
 }

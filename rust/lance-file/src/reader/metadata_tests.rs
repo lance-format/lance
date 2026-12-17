@@ -4,6 +4,7 @@
 //! Footer and schema validation, metadata accounting and global buffers.
 
 use super::tests::create_some_file;
+use crate::raw_section::RawSectionReader;
 use crate::reader::{EncodedBatchReaderExt, FileReader, FileReaderOptions};
 use crate::testing::{FsFixture, test_cache, write_lance_file};
 use crate::version::ConcreteFileVersion;
@@ -260,6 +261,8 @@ async fn test_known_schema_rejects_decimal32_and_decimal64_below_v2_3(
 #[case::read_all_metadata("read_all_metadata")]
 #[case::read_schema("read_schema")]
 #[case::read_metadata_index("read_metadata_index")]
+#[case::read_managed_blob_columns("read_managed_blob_columns")]
+#[case::raw_section_open("raw_section_open")]
 #[case::self_described_lance("self_described_lance")]
 #[tokio::test]
 async fn test_file_version_from_footer_rejects_decimal32_below_v2_3(#[case] entry: &str) {
@@ -298,6 +301,19 @@ async fn test_file_version_from_footer_rejects_decimal32_below_v2_3(#[case] entr
         "read_all_metadata" => FileReader::read_all_metadata(&scheduler).await.err(),
         "read_schema" => FileReader::read_schema(&scheduler).await.err(),
         "read_metadata_index" => FileReader::read_metadata_index(&scheduler).await.err(),
+        "read_managed_blob_columns" => {
+            FileReader::read_managed_blob_columns(&scheduler, usize::MAX)
+                .await
+                .err()
+        }
+        "raw_section_open" => RawSectionReader::open(
+            fs.object_store.clone(),
+            (*fs.tmp_path).clone(),
+            Default::default(),
+            None,
+        )
+        .await
+        .err(),
         "self_described_lance" => {
             EncodedBatch::try_from_self_described_lance(Bytes::from(bytes.clone())).err()
         }
@@ -312,6 +328,14 @@ async fn test_file_version_from_footer_rejects_decimal32_below_v2_3(#[case] entr
         error.to_string().contains("File version 2.2 has field 'd'"),
         "{entry}: {error}"
     );
+    if entry != "self_described_lance" {
+        let message = error.to_string();
+        assert_eq!(
+            message.matches(fs.tmp_path.as_ref().as_ref()).count(),
+            1,
+            "{entry}: {error}"
+        );
+    }
 }
 
 /// An out-of-range or non-canonical `decimal:32` stored by another writer fails to

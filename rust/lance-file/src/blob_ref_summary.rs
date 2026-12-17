@@ -14,7 +14,7 @@ use lance_core::datatypes::{BlobKind, Schema};
 
 use crate::raw_section::crc32c_bytes;
 use crate::reader::{
-    FileReader, chunked_read,
+    FileReader, chunked_read, file_context,
     structural::{has_blob_v2_descriptor_layout, stored_physical_fields},
 };
 use lance_encoding::{
@@ -164,7 +164,9 @@ impl FileReader {
         file: &FileScheduler,
         budget: usize,
     ) -> lance_core::Result<ManagedBlobRefSummary> {
-        let (schema, buffers, version, footer) = Self::read_schema_layout(file).await?;
+        let (schema, buffers, version, footer) = Self::read_schema_layout(file)
+            .await
+            .map_err(file_context(file))?;
         let Some(index) = summary_index(&schema, buffers.len()) else {
             return Ok(Default::default());
         };

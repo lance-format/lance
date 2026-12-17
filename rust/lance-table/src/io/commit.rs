@@ -738,7 +738,14 @@ fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocatio
     }
 
     if let Some((version, entry, naming_scheme)) = latest_entry {
-        let metadata = entry.metadata()?;
+        // Use `fs::metadata` rather than `DirEntry::metadata`: the latter does
+        // not follow symlinks (e.g., lstat on Unix) and would return the
+        // symlink path length and link metadata instead of the target manifest
+        // file's metadata.
+        let metadata = std::fs::metadata(entry.path())?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
         Ok(Some(ManifestLocation {
             version,
             path: naming_scheme.manifest_path(base, version),
@@ -3405,5 +3412,136 @@ mod tests {
              used to follow it drained up to a thousand more, spilling into \
              further listing pages"
         );
+    }
+
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_current_manifest_path_follows_symlink(
+        #[values(ManifestNamingScheme::V1, ManifestNamingScheme::V2)]
+        naming_scheme: ManifestNamingScheme,
+    ) {
+        use lance_core::utils::tempfile::TempStdDir;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempStdDir::default();
+        let blobs_dir = sandbox.join("blobs");
+        let snapshot_base = sandbox.join("snapshots").join("dataset.lance");
+        let versions_dir = snapshot_base.join(VERSIONS_DIR);
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&versions_dir).unwrap();
+
+        let object_store = ObjectStore::local();
+        let blob_fs_path = blobs_dir.join("manifest_blob");
+        let blob_obj_path = Path::from_absolute_path(&blob_fs_path).unwrap();
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+        write_manifest_file_to_path(&object_store, &mut manifest, None, &blob_obj_path, None)
+            .await
+            .unwrap();
+
+        let target_metadata = std::fs::metadata(&blob_fs_path).unwrap();
+        assert!(
+            target_metadata.len() > 64,
+            "real manifest should be larger than the relative symlink path"
+        );
+
+        let base = Path::from_absolute_path(&snapshot_base).unwrap();
+        let manifest_path = naming_scheme.manifest_path(&base, 1);
+        let manifest_filename = manifest_path.filename().unwrap();
+        // Relative symlink matching HuggingFace Hub's snapshot -> blobs layout.
+        symlink(
+            "../../../blobs/manifest_blob",
+            versions_dir.join(manifest_filename),
+        )
+        .unwrap();
+
+        let location = current_manifest_path(&object_store, &base).await.unwrap();
+        assert_eq!(location.version, 1);
+        assert_eq!(location.naming_scheme, naming_scheme);
+        assert_eq!(location.path, manifest_path);
+        assert_eq!(
+            location.size,
+            Some(target_metadata.len()),
+            "manifest location size must reflect the symlink target, not the symlink path"
+        );
+        assert_eq!(
+            location.e_tag,
+            Some(get_etag(&target_metadata)),
+            "manifest location e_tag must reflect the symlink target"
+        );
+
+        // Opening with the reported size and reading via `read_manifest_proto`
+        // must succeed with the exact target file size.
+        let reader = object_store
+            .open_with_size_u64(&location.path, location.size.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reader.size_u64().await.unwrap(), target_metadata.len());
+        let decoded =
+            crate::io::manifest::read_manifest_proto(&object_store, &location.path, location.size)
+                .await
+                .unwrap();
+        assert_eq!(decoded.version, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_current_manifest_path_ignores_broken_symlink() {
+        use lance_core::utils::tempfile::TempStdDir;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempStdDir::default();
+        let dataset_dir = sandbox.join("dataset.lance");
+        let versions_dir = dataset_dir.join(VERSIONS_DIR);
+        std::fs::create_dir_all(&versions_dir).unwrap();
+
+        let object_store = ObjectStore::local();
+        let base = Path::from_absolute_path(&dataset_dir).unwrap();
+        let v1_path = ManifestNamingScheme::V1.manifest_path(&base, 1);
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+        write_manifest_file_to_path(&object_store, &mut manifest, None, &v1_path, None)
+            .await
+            .unwrap();
+
+        // Broken symlink for a higher version must not be returned as the latest manifest.
+        symlink("../../../blobs/missing", versions_dir.join("2.manifest")).unwrap();
+
+        let location = current_manifest_path(&object_store, &base).await.unwrap();
+        assert_eq!(location.version, 1);
+        assert_eq!(location.path, v1_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_current_manifest_path_ignores_symlink_to_directory() {
+        use lance_core::utils::tempfile::TempStdDir;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempStdDir::default();
+        let target_dir = sandbox.join("not_a_manifest_dir");
+        let dataset_dir = sandbox.join("dataset.lance");
+        let versions_dir = dataset_dir.join(VERSIONS_DIR);
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&versions_dir).unwrap();
+
+        let object_store = ObjectStore::local();
+        let base = Path::from_absolute_path(&dataset_dir).unwrap();
+        let v1_path = ManifestNamingScheme::V1.manifest_path(&base, 1);
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+        write_manifest_file_to_path(&object_store, &mut manifest, None, &v1_path, None)
+            .await
+            .unwrap();
+
+        // A symlink-to-directory at a higher version must fall back cleanly to
+        // listing instead of returning a directory as the latest manifest.
+        symlink(&target_dir, versions_dir.join("2.manifest")).unwrap();
+
+        assert!(current_manifest_local(&base).unwrap().is_none());
+        let location = current_manifest_path(&object_store, &base).await.unwrap();
+        assert_eq!(location.version, 1);
+        assert_eq!(location.path, v1_path);
     }
 }

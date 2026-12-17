@@ -45,6 +45,11 @@ the code analyzer disables stemming and stop-word removal unless explicitly
 overridden. The exception is `max_token_length`: omitting it keeps the default
 length limit of 40 UTF-8 bytes, while `max_token_length=None` disables the limit.
 
+The `simple` and `code` tokenizers keep combining marks attached to the preceding
+word. For example, each treats `नमस्ते` as one word. With ASCII folding enabled,
+both `"naïve"` and `"nai\u0308ve"` (an `i` followed by a combining diaeresis) produce
+the search term `naive`. The length limit applies to the original UTF-8 spelling.
+
 ### Token length limit
 
 `max_token_length` is an exclusive limit in UTF-8 bytes, not characters. Tokens
@@ -81,16 +86,16 @@ ds.create_scalar_index("source", "INVERTED", analyzer="code")
 
 Indexes built with the code analyzer require FTS format v3.
 
-Identifiers are Unicode alphanumeric characters plus `_`. Everything else is a
-lexical boundary. Punctuation such as `@`, `#`, `$`, and the single period in
-`object.field` is dropped.
+Identifiers start with a Unicode letter, number or `_` and may also contain
+combining marks. Other characters delimit identifiers. Punctuation such as
+`@`, `#`, `$`, and the single period in `object.field` is dropped.
 
 The code profile changes the defaults and adds four flags:
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `split_identifiers` | `False` | Split identifiers such as `getUserName` into subwords (`get`, `User`, `Name`). |
-| `split_on_numerics` | `True` | Split subwords at letter/number boundaries (for example `value42` into `value` and `42`). |
+| `split_identifiers` | `False` | Split identifiers at underscores, case transitions, and boundaries between cased and uncased letters (for example `日本語Variable` into `日本語` and `Variable`). |
+| `split_on_numerics` | `True` | Split subwords at Unicode letter/number boundaries (for example `value42` into `value` and `42`, or `x²` into `x` and `²` before ASCII folding). |
 | `preserve_original` | `True` | Index the complete identifier in addition to its subwords. |
 | `index_operators` | `False` | Index operators such as `::`, `->`, and `!=`. |
 

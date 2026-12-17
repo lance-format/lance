@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod offset_deletions;
+
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -28,6 +30,8 @@ use super::{
 };
 use crate::Table;
 use crate::test_util::{publish_manifest, write_file};
+
+mod scan;
 
 async fn number_table(
     row_id_starts: Option<&[u64]>,
@@ -139,7 +143,7 @@ async fn test_offset_mapping_skips_wholly_deleted_fragment() {
 #[rstest]
 #[case::past_end(&[7], 7)]
 #[case::after_valid_index(&[0, 8], 8)]
-#[case::before_valid_index(&[9, 1, 10], 9)]
+#[case::first_invalid_in_request_order(&[10, 1, 9], 10)]
 #[tokio::test]
 async fn test_take_index_out_of_bounds(#[case] indices: &[u64], #[case] reported: u64) {
     // Two fragments of four rows with one deletion leave seven live rows.
@@ -157,7 +161,7 @@ async fn test_take_index_out_of_bounds(#[case] indices: &[u64], #[case] reported
 #[rstest]
 #[case::last_fragment(&[23], &[31], &[7], true, true)]
 #[case::duplicates_unordered(&[23, 21, 23, 22], &[31, 29, 31, 30], &[7], true, true)]
-#[case::multiple_fragments(&[23, 0, 22, 3], &[31, 1, 30, 5], &[0, 1, 7], true, true)]
+#[case::multiple_fragments(&[23, 0, 22, 3, 23], &[31, 1, 30, 5, 31], &[0, 1, 7], true, true)]
 #[case::empty(&[], &[], &[], true, true)]
 #[case::empty_missing_deletion_counts(&[], &[], &[], true, false)]
 #[case::no_deletions(&[31, 28, 31, 0], &[31, 28, 31, 0], &[], false, true)]
@@ -169,6 +173,7 @@ async fn test_take_selected_deletion_reads(
     #[case] expected_deletion_fragments: &[usize],
     #[case] has_deletions: bool,
     #[case] has_deletion_counts: bool,
+    #[values(false, true)] with_row_offset: bool,
 ) {
     let deleted: &[u32] = if has_deletions { &[0] } else { &[] };
     let (_dir, mut table) = number_table(None, &[deleted; 8]).await;
@@ -178,18 +183,36 @@ async fn test_take_selected_deletion_reads(
             fragment.deletion_file.as_mut().unwrap().num_deleted_rows = None;
         }
     }
-    let expected_paths: Vec<_> = expected_deletion_fragments
+    let mut expected_paths: Vec<_> = expected_deletion_fragments
         .iter()
         .map(|&slot| deletion_path(&table, slot))
         .collect();
     table.state.object_store.io_stats_incremental();
 
-    let batch = table.take(offsets, table.schema()).await.unwrap();
+    let columns: &[&str] = if with_row_offset {
+        &["i", ROW_OFFSET]
+    } else {
+        &["i"]
+    };
+    let projection = table
+        .schema()
+        .project_preserve_system_columns(columns)
+        .unwrap();
+    let batch = table.take(offsets, &projection).await.unwrap();
     assert_eq!(values(&batch), expected_values);
+    if with_row_offset {
+        assert_eq!(
+            batch[ROW_OFFSET].as_primitive::<UInt64Type>().values(),
+            offsets
+        );
+    }
     if offsets.is_empty() {
         assert_eq!(table.state.object_store.io_stats_snapshot().read_iops, 0);
     }
-    assert_eq!(deletion_reads(&table), expected_paths);
+    let mut actual_paths = deletion_reads(&table);
+    actual_paths.sort_unstable();
+    expected_paths.sort_unstable();
+    assert_eq!(actual_paths, expected_paths);
 }
 
 #[tokio::test]

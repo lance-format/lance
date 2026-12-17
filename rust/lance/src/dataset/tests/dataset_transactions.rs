@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 use crate::dataset::write::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
+use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
 use arrow_array::Array;
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -1870,9 +1871,17 @@ async fn test_restore_from_rejects_a_concurrent_commit(#[case] commit: Concurren
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum CommitPause {
+    Before,
+    AfterPublication,
+    BeforeAndAfterConflict,
+}
+
 #[derive(Debug)]
 struct GateNextCommitHandler {
     inner: Arc<dyn CommitHandler>,
+    pause_at: CommitPause,
     gate_next: AtomicBool,
     entered: Notify,
     release: Notify,
@@ -1908,11 +1917,13 @@ impl CommitHandler for GateNextCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<ManifestTransaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        if self.gate_next.swap(false, Ordering::SeqCst) {
+        let pause = self.gate_next.swap(false, Ordering::SeqCst);
+        if pause && self.pause_at != CommitPause::AfterPublication {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        self.inner
+        let result = self
+            .inner
             .commit(
                 manifest,
                 indices,
@@ -1922,8 +1933,67 @@ impl CommitHandler for GateNextCommitHandler {
                 naming_scheme,
                 transaction,
             )
-            .await
+            .await;
+        if pause
+            && (self.pause_at == CommitPause::AfterPublication
+                || (self.pause_at == CommitPause::BeforeAndAfterConflict
+                    && matches!(result, Err(CommitError::CommitConflict))))
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        result
     }
+}
+
+#[rstest::rstest]
+#[case::acknowledged(false)]
+#[case::lost_acknowledgement(true)]
+#[tokio::test]
+async fn test_reader_before_commit_acknowledgement(#[case] lose_ack: bool) {
+    let dir = TempStrDir::default();
+    let first = record_batch!(("id", Int32, [1, 2])).unwrap();
+    let base = InsertBuilder::new(dir.as_str())
+        .execute(vec![first.clone()])
+        .await
+        .unwrap();
+    let inner = Arc::new(AmbiguousCommitHandler::default());
+    if lose_ack {
+        inner.fail_next(AmbiguousFailure::LandAndError);
+    }
+    let gate = Arc::new(GateNextCommitHandler {
+        inner,
+        pause_at: CommitPause::AfterPublication,
+        gate_next: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        commit_handler: Some(gate.clone()),
+        ..Default::default()
+    };
+    let writer = InsertBuilder::new(dir.as_str()).with_params(&params);
+    let published = record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            writer.execute(vec![record_batch!(("id", Int32, [3, 4])).unwrap()]),
+            async {
+                gate.entered.notified().await;
+                let reader = Dataset::open(dir.as_str()).await.unwrap();
+                assert_eq!(reader.version_id(), 2);
+                assert_eq!(reader.scan().try_into_batch().await.unwrap(), published);
+                assert_eq!(base.scan().try_into_batch().await.unwrap(), first);
+                gate.release.notify_one();
+            }
+        )
+    })
+    .await
+    .expect("writer must reach the acknowledgement boundary");
+    assert_eq!(result.unwrap().version_id(), 2);
+    let latest = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(latest.versions().await.unwrap().len(), 2);
+    assert_eq!(latest.scan().try_into_batch().await.unwrap(), published);
 }
 
 async fn stage_one_row_update(dir: &str) -> (Dataset, UncommittedMergeInsert) {
@@ -1963,6 +2033,7 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
 
     let handler = Arc::new(GateNextCommitHandler {
         inner: Arc::new(ConditionalPutCommitHandler),
+        pause_at: CommitPause::BeforeAndAfterConflict,
         gate_next: AtomicBool::new(true),
         entered: Notify::new(),
         release: Notify::new(),
@@ -1995,6 +2066,23 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
         dataset.delete("id = 2").await.unwrap();
     }
     handler.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::select! {
+            _ = handler.entered.notified() => {}
+            result = &mut commit => panic!("expected a conflict before retry: {result:?}"),
+        }
+    })
+    .await
+    .expect("losing publication must report a conflict");
+    let observer = Dataset::open(dir.as_str()).await.unwrap();
+    let winning_rows = if restore {
+        vec![(0, 0), (1, 0), (2, 0), (3, 0)]
+    } else {
+        vec![(1, 0), (3, 0)]
+    };
+    assert_eq!(observer.version_id(), 3);
+    assert_eq!(sorted_id_values(&observer).await, winning_rows);
+    handler.release.notify_one();
     let committed = commit
         .await
         .expect("expected staged disjoint rows to commit after retry");
@@ -2005,6 +2093,10 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
         vec![(1, 10), (3, 0)]
     };
     assert_eq!(sorted_id_values(&committed).await, expected);
+    assert_eq!(sorted_id_values(&observer).await, winning_rows);
+    let latest = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(latest.version_id(), 4);
+    assert_eq!(sorted_id_values(&latest).await, expected);
 }
 
 async fn sorted_id_values(dataset: &Dataset) -> Vec<(i32, i32)> {
@@ -2176,6 +2268,7 @@ async fn test_restore_from_does_not_rebase_after_predecessor_validation() {
     let (dir, _) = restore_fence_dataset().await;
     let handler = Arc::new(GateNextCommitHandler {
         inner: Arc::new(ConditionalPutCommitHandler),
+        pause_at: CommitPause::Before,
         gate_next: AtomicBool::new(false),
         entered: Notify::new(),
         release: Notify::new(),
@@ -2236,6 +2329,7 @@ async fn test_staged_commit_after_a_scan_does_not_rebase_past_a_racer() {
     let (dir, dataset) = restore_fence_dataset().await;
     let handler = Arc::new(GateNextCommitHandler {
         inner: Arc::new(ConditionalPutCommitHandler),
+        pause_at: CommitPause::BeforeAndAfterConflict,
         gate_next: AtomicBool::new(false),
         entered: Notify::new(),
         release: Notify::new(),
@@ -2275,12 +2369,30 @@ async fn test_staged_commit_after_a_scan_does_not_rebase_past_a_racer() {
         .unwrap();
 
     handler.release.notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        handler.entered.notified(),
+    )
+    .await
+    .expect("losing publication must report a conflict");
+    let observer = reopen(&dir).await;
+    assert_eq!(observer.version_id(), 3);
+    let winning_rows = observer.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        winning_rows["id"].as_primitive::<Int32Type>().values(),
+        &[1, 2, 4]
+    );
+    handler.release.notify_one();
     let error = commit.await.unwrap().unwrap_err();
     assert!(
         matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
         "staged commit must not rebase after a scan: {error:?}"
     );
 
+    assert_eq!(
+        observer.scan().try_into_batch().await.unwrap(),
+        winning_rows
+    );
     let latest = reopen(&dir).await;
     assert_eq!(latest.version().version, 3);
     let rows = latest.scan().try_into_batch().await.unwrap();
@@ -2749,6 +2861,10 @@ async fn stage_action_append(read: &Arc<Dataset>, batch: RecordBatch) -> Transac
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: fragment
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
+                metadata: Arc::new(fragment.metadata),
                 data_change: true,
             },
         )));
@@ -3648,7 +3764,8 @@ mod composite {
     };
     use lance_linalg::distance::DistanceType;
     use lance_table::feature_flags::{
-        FLAG_COVERED_INDEX_METADATA, FLAG_MANAGED_BLOBS, MANAGED_BLOBS_META_KEY,
+        FLAG_COVERED_INDEX_METADATA, FLAG_MANAGED_BLOBS, FLAG_OBJECT_METADATA,
+        MANAGED_BLOBS_META_KEY,
     };
     use lance_table::format::key_existence::{FilterType, KeyExistenceFilter};
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -3889,6 +4006,8 @@ mod composite {
                             row_id_meta: None,
                             last_updated_at_version_meta: None,
                             created_at_version_meta: None,
+                            clustering_id: None,
+                            metadata: Default::default(),
                             data_change: true,
                         })),
                     ],
@@ -3911,6 +4030,8 @@ mod composite {
                         row_id_meta: None,
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                     })),
                     Action::AddDataFile(
@@ -4167,6 +4288,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -4403,6 +4526,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
@@ -4411,6 +4536,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
             ],
@@ -4463,6 +4590,8 @@ mod composite {
                     )),
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -4503,6 +4632,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 },
             ))]
@@ -4751,6 +4882,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -4774,6 +4907,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -4938,6 +5073,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -5290,6 +5427,8 @@ mod composite {
             base: None,
             created_at: None,
             dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: false,
             minor_version: 0,
         })
@@ -5310,11 +5449,34 @@ mod composite {
             .collect()
     }
 
+    #[rstest::rstest]
+    #[case::plain(false)]
+    #[case::metadata(true)]
     #[tokio::test]
-    async fn test_one_commit_appends_and_indexes_what_it_appended() {
-        let dataset = test_dataset(false).await;
+    async fn test_one_commit_appends_and_indexes_what_it_appended(#[case] has_metadata: bool) {
+        let dir = TempStrDir::default();
+        let data =
+            arrow_array::record_batch!(("a", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap();
+        let dataset = InsertBuilder::new(dir.as_str())
+            .with_params(&WriteParams {
+                max_rows_per_file: 5,
+                ..Default::default()
+            })
+            .execute(vec![data])
+            .await
+            .unwrap();
         let existing = dataset.fragments()[0].id;
         let file = existing_data_file(&dataset, 0);
+        let fragment_metadata = Arc::new(if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "fragment".into())])
+        } else {
+            HashMap::new()
+        });
+        let segment_metadata = Arc::new(if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "segment".into())])
+        } else {
+            HashMap::new()
+        });
 
         let dataset = commit(
             dataset,
@@ -5325,6 +5487,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: fragment_metadata.clone(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -5339,10 +5503,14 @@ mod composite {
                 ),
                 // The index covers the fragment this same commit minted, which
                 // has no id until the commit lands.
-                Action::AddIndexSegment(index_segment(
-                    "by_a",
-                    vec![Ref::Committed(existing), Ref::Local(0)],
-                )),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        metadata: segment_metadata.clone(),
+                        ..index_segment("by_a", vec![Ref::Committed(existing), Ref::Local(0)])
+                            .into_parts()
+                    })
+                    .unwrap(),
+                ),
             ],
         )
         .await;
@@ -5351,6 +5519,28 @@ mod composite {
         assert_eq!(
             index_coverage(&dataset, "by_a").await,
             vec![existing as u32, appended as u32]
+        );
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.fragments().len(), 3);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 15);
+        assert_eq!(
+            &reopened.fragments().last().unwrap().metadata,
+            fragment_metadata.as_ref()
+        );
+        let indices = load_all_indices(&reopened).await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(&indices[0].metadata, segment_metadata.as_ref());
+        assert_eq!(
+            index_coverage(&reopened, "by_a").await,
+            vec![existing as u32, appended as u32]
+        );
+        assert_eq!(
+            reopened.manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            has_metadata
+        );
+        assert_eq!(
+            reopened.manifest.reader_feature_flags & FLAG_OBJECT_METADATA,
+            0
         );
     }
 
@@ -5684,6 +5874,10 @@ mod composite {
                 base: metadata.base_id.map(|id| Ref::Committed(id as u64)),
                 created_at: metadata.created_at,
                 dataset_version: Some(metadata.dataset_version),
+                clustering_id: metadata
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
+                metadata: Arc::new(metadata.metadata),
                 data_change: false,
                 minor_version: 0,
             })
@@ -5837,6 +6031,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6133,6 +6329,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6279,6 +6477,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -6477,6 +6677,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6604,6 +6806,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -6723,6 +6927,10 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: written
+                        .clustering_id
+                        .map(|id| Ref::Committed(u64::from(id))),
+                    metadata: Arc::new(written.metadata.clone()),
                     data_change: false,
                 },
             )));

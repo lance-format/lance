@@ -189,7 +189,9 @@ impl<'a> InsertBuilder<'a> {
         let scope = self.observe()?;
         let stages = scope.stages();
         let write_stage = stages.start("write_fragments");
-        let (written, context) = self.write_uncommitted_fragments_impl(data, false).await?;
+        let (written, context) = self
+            .write_uncommitted_fragments_impl(data, false, true)
+            .await?;
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         let table = self.do_commit(&context, transaction, &stages).await?;
@@ -208,7 +210,7 @@ impl<'a> InsertBuilder<'a> {
         let write_stage = stages.start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (written, context) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, false)
+            .write_uncommitted_fragments_stream_impl(stream, schema, false, true)
             .await?;
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
@@ -225,10 +227,30 @@ impl<'a> InsertBuilder<'a> {
     ) -> Result<WrittenFragments> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
-        let (written, _) = self.write_uncommitted_fragments_impl(data, true).await?;
+        let (written, _) = self
+            .write_uncommitted_fragments_impl(data, true, false)
+            .await?;
         write_stage.complete();
         scope.finish();
         Ok(written)
+    }
+
+    /// Write data files and return both the physical [`WrittenFragments`] and
+    /// owned [`CommitArtifacts`] without wrapping them in a [`Transaction`].
+    #[doc(hidden)]
+    pub async fn write_uncommitted_fragments_with_artifacts(
+        &self,
+        data: Vec<RecordBatch>,
+    ) -> Result<(WrittenFragments, CommitArtifacts)> {
+        let scope = self.observe()?;
+        let write_stage = scope.stages().start("write_fragments");
+        let (written, context) = self
+            .write_uncommitted_fragments_impl(data, true, true)
+            .await?;
+        let artifacts = Self::build_commit_artifacts(&written, &context);
+        write_stage.complete();
+        scope.finish();
+        Ok((written, artifacts))
     }
 
     /// Write data files from a stream and return the physical
@@ -241,11 +263,31 @@ impl<'a> InsertBuilder<'a> {
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (written, _) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, true)
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, false)
             .await?;
         write_stage.complete();
         scope.finish();
         Ok(written)
+    }
+
+    /// Write data files from a stream and return both the physical
+    /// [`WrittenFragments`] and owned [`CommitArtifacts`] without wrapping
+    /// them in a [`Transaction`].
+    #[doc(hidden)]
+    pub async fn write_uncommitted_fragments_stream_with_artifacts(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<(WrittenFragments, CommitArtifacts)> {
+        let scope = self.observe()?;
+        let write_stage = scope.stages().start("write_fragments");
+        let (stream, schema) = source.into_stream_and_schema().await?;
+        let (written, context) = self
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, true)
+            .await?;
+        let artifacts = Self::build_commit_artifacts(&written, &context);
+        write_stage.complete();
+        scope.finish();
+        Ok((written, artifacts))
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -275,11 +317,30 @@ impl<'a> InsertBuilder<'a> {
     pub async fn execute_uncommitted(&self, data: Vec<RecordBatch>) -> Result<Transaction> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
-        let (written, context) = self.write_uncommitted_fragments_impl(data, true).await?;
+        let (written, context) = self
+            .write_uncommitted_fragments_impl(data, true, false)
+            .await?;
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         scope.finish();
         Ok(transaction)
+    }
+
+    fn build_commit_artifacts(
+        written: &WrittenFragments,
+        context: &WriteContext<'_>,
+    ) -> CommitArtifacts {
+        let mut artifacts = CommitArtifacts::new()
+            .with_data_fragments(written.fragments.clone())
+            .with_target_bases(context.target_bases.clone());
+        if let Some(payloads) = context
+            .created_blob_payloads
+            .as_ref()
+            .filter(|payloads| !payloads.is_empty())
+        {
+            artifacts = artifacts.with_blob_payloads(Some(payloads.clone()));
+        }
+        artifacts
     }
 
     async fn do_commit(
@@ -359,6 +420,7 @@ impl<'a> InsertBuilder<'a> {
         &self,
         data: Vec<RecordBatch>,
         staged: bool,
+        track_blob_payloads: bool,
     ) -> Result<(WrittenFragments, WriteContext<'_>)> {
         // TODO: This should be able to split the data up based on max_rows_per_file
         // and write in parallel. https://github.com/lance-format/lance/issues/1980
@@ -375,7 +437,7 @@ impl<'a> InsertBuilder<'a> {
         }
         let reader = RecordBatchIterator::new(data.into_iter().map(Ok), schema);
         let (stream, schema) = StreamingWriteSource::into_stream_and_schema(reader).await?;
-        self.write_uncommitted_fragments_stream_impl(stream, schema, staged)
+        self.write_uncommitted_fragments_stream_impl(stream, schema, staged, track_blob_payloads)
             .await
     }
 
@@ -390,7 +452,7 @@ impl<'a> InsertBuilder<'a> {
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (written, context) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, true)
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, false)
             .await?;
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
@@ -403,6 +465,7 @@ impl<'a> InsertBuilder<'a> {
         stream: SendableRecordBatchStream,
         schema: Schema,
         staged: bool,
+        track_blob_payloads: bool,
     ) -> Result<(WrittenFragments, WriteContext<'_>)> {
         let mut context = Box::pin(self.resolve_context()).await?;
 
@@ -438,11 +501,12 @@ impl<'a> InsertBuilder<'a> {
         // Reclaimed if the commit in this call fails conclusively. A staged
         // write hands its transaction, and the files it references, to a
         // caller that commits them itself.
-        let created_blob_payloads = if staged || self.preassigned_data_file_name.is_some() {
-            None
-        } else {
-            Some(BlobPayloadInventory::default())
-        };
+        let created_blob_payloads =
+            if (!track_blob_payloads && staged) || self.preassigned_data_file_name.is_some() {
+                None
+            } else {
+                Some(BlobPayloadInventory::default())
+            };
         let (written_fragments, written_schema) = Box::pin(write_fragments(
             context.storage_version,
             context.dest.table(),

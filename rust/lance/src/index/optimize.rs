@@ -130,6 +130,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[cfg(any(test, doc))]
 use super::DatasetIndexExt;
 use super::append::{
     append_vector_segment, expects_definition_only, fragment_reuse_affects_segments,
@@ -1761,15 +1762,27 @@ impl OptimizeIndexMerge {
                 if inputs.len() == 1 && !may_hold_stale_postings(&dataset, &inputs[0]) {
                     return Ok(None);
                 }
+                let task_built: Vec<IndexMetadata> = task_results
+                    .iter()
+                    .filter(|result| result.group == self.group)
+                    .map(|result| result.segment.clone())
+                    .collect();
                 if segment_has_vector_details(&inputs[0]) {
-                    super::provenance::normalize_staged_coverage(&dataset, &mut inputs).await?;
+                    super::provenance::normalize_staged_coverage_with_built(
+                        &dataset,
+                        &mut inputs,
+                        &task_built,
+                    )
+                    .await?;
                     let field = keyed_field(&dataset, &inputs[0])?;
                     let merged =
                         merge_vector_segments(&dataset, field.id, inputs, progress).await?;
                     super::provenance::record_written_coverage(&dataset, &merged).await?;
                     merged
                 } else {
-                    dataset.merge_existing_index_segments(inputs).await?
+                    dataset
+                        .merge_existing_index_segments_with_built(inputs, &task_built)
+                        .await?
                 }
             }
         };
@@ -2098,7 +2111,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::scalar::ScalarValue;
     use lance_arrow::FixedSizeListArrayExt;
-    use lance_core::ROW_ID;
+    use lance_core::ROW_ADDR;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
@@ -2108,11 +2121,18 @@ mod tests {
     use lance_linalg::distance::MetricType;
     use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
     use lance_testing::datagen::generate_random_array;
+    use object_store::ObjectStoreExt;
     use prost::Message;
 
     use crate::dataset::builder::DatasetBuilder;
-    use crate::dataset::optimize::{CompactionOptions, compact_files};
-    use crate::dataset::transaction::{UpdateMode, UpdatedFragmentOffsets};
+    use crate::dataset::index::{
+        DatasetIndexRemapperOptions, frag_reuse::cleanup_frag_reuse_index,
+    };
+    use crate::dataset::optimize::{
+        CompactionOptions, CompactionTask, TaskData, commit_compaction, compact_files,
+    };
+    use crate::dataset::transaction::{Transaction, UpdateMode, UpdatedFragmentOffsets};
+    use crate::dataset::write::CommitBuilder;
     use crate::dataset::{
         ColumnAlteration, InsertBuilder, NewColumnTransform, UpdateBuilder, WriteMode, WriteParams,
     };
@@ -2120,6 +2140,7 @@ mod tests {
     use crate::index::frag_reuse_reader::tests::{
         fixture_with_index, install, persist_fixture, prepare,
     };
+    use crate::index::provenance::STAGED_COVERAGE_FILE;
     use crate::index::scalar::zonemap::SEED_REUSE_REPORTS;
     use crate::session::Session;
 
@@ -2938,9 +2959,29 @@ mod tests {
         offsets: &[u64],
         values: &[Option<i32>],
     ) -> Dataset {
+        let operation = rewrite_values_operation(&dataset, fragment_id, offsets, values).await;
+        Dataset::commit(
+            uri,
+            operation,
+            Some(dataset.version().version),
+            None,
+            None,
+            Default::default(),
+            true,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn rewrite_values_operation(
+        dataset: &Dataset,
+        fragment_id: u64,
+        offsets: &[u64],
+        values: &[Option<i32>],
+    ) -> Operation {
         let mut fragment = dataset.get_fragment(fragment_id as usize).unwrap();
         let schema = Arc::new(Schema::new(vec![
-            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
             Field::new("value", DataType::Int32, true),
         ]));
         let rewrite = RecordBatch::try_new(
@@ -2961,37 +3002,27 @@ mod tests {
         let updated = fragment
             .update_columns_with_offsets(
                 RecordBatchIterator::new(vec![Ok(rewrite)], schema),
-                ROW_ID,
-                ROW_ID,
+                ROW_ADDR,
+                ROW_ADDR,
             )
             .await
             .unwrap();
         let updated_fragment_id = updated.fragment.id;
-        Dataset::commit(
-            uri,
-            Operation::Update {
-                removed_fragment_ids: vec![],
-                updated_fragments: vec![updated.fragment],
-                new_fragments: vec![],
-                fields_modified: updated.fields_modified,
-                mem_wal_dir_id: None,
-                compacted_sstables: Vec::new(),
-                fields_for_preserving_frag_bitmap: vec![],
-                update_mode: Some(UpdateMode::RewriteColumns),
-                inserted_rows_filter: None,
-                updated_fragment_offsets: Some(UpdatedFragmentOffsets(HashMap::from([(
-                    updated_fragment_id,
-                    updated.matched_offsets,
-                )]))),
-            },
-            Some(dataset.version().version),
-            None,
-            None,
-            Default::default(),
-            true,
-        )
-        .await
-        .unwrap()
+        Operation::Update {
+            removed_fragment_ids: vec![],
+            updated_fragments: vec![updated.fragment],
+            new_fragments: vec![],
+            fields_modified: updated.fields_modified,
+            mem_wal_dir_id: None,
+            compacted_sstables: Vec::new(),
+            fields_for_preserving_frag_bitmap: vec![],
+            update_mode: Some(UpdateMode::RewriteColumns),
+            inserted_rows_filter: None,
+            updated_fragment_offsets: Some(UpdatedFragmentOffsets(HashMap::from([(
+                updated_fragment_id,
+                updated.matched_offsets,
+            )]))),
+        }
     }
 
     #[rstest::rstest]
@@ -3191,6 +3222,1373 @@ mod tests {
             "{error}"
         );
         publish(first).await.unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[rstest::rstest]
+    #[case::recorded(true)]
+    #[case::legacy(false)]
+    #[tokio::test]
+    async fn test_srid_fri_rejects_zonemap_from_detached_rewrite(#[case] with_receipt: bool) {
+        let dir = TempStrDir::default();
+        let rows = batch(0, 200);
+        let reader = RecordBatchIterator::new(vec![Ok(rows.clone())], rows.schema());
+        let mut base = Dataset::write(
+            reader,
+            dir.as_str(),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..params(50)
+            }),
+        )
+        .await
+        .unwrap();
+        compact_files(
+            &mut base,
+            CompactionOptions {
+                target_rows_per_fragment: 100,
+                excluded_fragment_ids: vec![0, 1],
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        cleanup_frag_reuse_index(&mut base).await.unwrap();
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+            .with_params(&serde_json::json!({"rows_per_zone": 50, "store_null_bitmap": true}));
+        base.create_index(
+            &["value"],
+            IndexType::ZoneMap,
+            Some(SCALAR_INDEX.into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+        let current = base.load_indices_by_name(SCALAR_INDEX).await.unwrap();
+        let first = CreateIndexBuilder::new(&mut base, &["value"], IndexType::ZoneMap, &params)
+            .name(SCALAR_INDEX.into())
+            .replace(true)
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let rewrite = rewrite_values_operation(&base, 1, &[2, 3], &[Some(53), None]).await;
+        let mut other = CommitBuilder::new(Arc::new(base.clone()))
+            .with_detached(true)
+            .execute(Transaction::new(base.version_id(), rewrite, None))
+            .await
+            .unwrap();
+        let second = CreateIndexBuilder::new(&mut other, &["value"], IndexType::ZoneMap, &params)
+            .name(SCALAR_INDEX.into())
+            .replace(true)
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let stale = other
+            .merge_existing_index_segments(vec![first.clone(), second.clone()])
+            .await
+            .unwrap();
+        assert_eq!(stale.dataset_version, base.version_id());
+        let sources = RoaringBitmap::from_iter([0, 1]);
+        assert_eq!(stale.fragment_bitmap.as_ref(), Some(&sources));
+        if !with_receipt {
+            let receipt = base
+                .indices_dir()
+                .join(stale.uuid.to_string())
+                .join(STAGED_COVERAGE_FILE);
+            base.table_state
+                .object_store
+                .inner
+                .delete(&receipt)
+                .await
+                .unwrap();
+        }
+
+        let publish = |index, detached| {
+            CommitBuilder::new(Arc::new(base.clone()))
+                .with_detached(detached)
+                .execute(Transaction::new(
+                    base.version_id(),
+                    Operation::CreateIndex {
+                        new_indices: vec![index],
+                        removed_indices: current.clone(),
+                    },
+                    None,
+                ))
+        };
+        let expected: Vec<_> = (3..200).step_by(7).collect();
+        let valid = publish(first, true).await.unwrap();
+        assert_srid_zonemap_null_ids(&valid, &expected).await;
+        for detached in [false, true] {
+            let result = publish(stale.clone(), detached).await;
+            if let Ok(published) = &result {
+                assert_srid_zonemap_null_ids(published, &expected).await;
+            }
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            let latest = Dataset::open(dir.as_str()).await.unwrap();
+            assert_eq!(latest.version_id(), base.version_id());
+            assert_eq!(
+                latest.load_indices_by_name(SCALAR_INDEX).await.unwrap()[0].uuid,
+                current[0].uuid
+            );
+        }
+        let error = publish(second, true).await.unwrap_err();
+        assert!(
+            error.to_string().contains("different detached snapshot"),
+            "{error}"
+        );
+        base.merge_existing_index_segments(vec![stale.clone()])
+            .await
+            .unwrap_err();
+
+        let excluded_fragment_ids = base
+            .fragments()
+            .iter()
+            .filter(|fragment| fragment.id > 1)
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        compact_files(
+            &mut base,
+            CompactionOptions {
+                target_rows_per_fragment: 100,
+                excluded_fragment_ids,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(sources.is_disjoint(base.fragment_bitmap().as_ref()));
+        let reuse = base
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut projected = sources.clone();
+        reuse.remap_fragment_bitmap(&mut projected).unwrap();
+        assert_eq!(projected.len(), 1);
+        assert!(projected.is_subset(base.fragment_bitmap().as_ref()));
+        base.merge_existing_index_segments(vec![stale])
+            .await
+            .unwrap_err();
+        let registered = base.load_indices_by_name(SCALAR_INDEX).await.unwrap();
+        assert_eq!(registered[0].uuid, current[0].uuid);
+        assert!(projected.is_subset(registered[0].fragment_bitmap.as_ref().unwrap()));
+        let valid = base
+            .merge_existing_index_segments(registered.clone())
+            .await
+            .unwrap();
+        assert!(projected.is_subset(valid.fragment_bitmap.as_ref().unwrap()));
+        let merged_uuid = valid.uuid;
+        let published = CommitBuilder::new(Arc::new(base.clone()))
+            .execute(Transaction::new(
+                base.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![valid],
+                    removed_indices: registered,
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        let segment = published.load_indices_by_name(SCALAR_INDEX).await.unwrap();
+        assert_eq!(segment[0].uuid, merged_uuid);
+        assert_srid_zonemap_null_ids(&published, &expected).await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[rstest::rstest]
+    #[case::attached(false)]
+    #[case::detached(true)]
+    #[tokio::test]
+    async fn test_srid_fri_raw_publication_checks_rewritten_sources(
+        #[case] detached: bool,
+        #[values(IndexType::ZoneMap, IndexType::BTree)] index_type: IndexType,
+    ) {
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let rows = batch(0, 100);
+        let reader = RecordBatchIterator::new(vec![Ok(rows.clone())], rows.schema());
+        let mut base = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..params(50)
+            }),
+        )
+        .await
+        .unwrap();
+        let params = srid_test_index_params(index_type);
+        let stale = CreateIndexBuilder::new(&mut base, &["value"], index_type, &params)
+            .name(SCALAR_INDEX.into())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        // Keep the zone statistics and null count while moving one null.
+        let mut base = rewrite_values(base, uri, 1, &[2, 3], &[Some(53), None]).await;
+        let fresh = CreateIndexBuilder::new(&mut base, &["value"], index_type, &params)
+            .name(SCALAR_INDEX.into())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let sources = RoaringBitmap::from_iter([0, 1]);
+        assert_eq!(stale.fragment_bitmap.as_ref(), Some(&sources));
+        assert_eq!(fresh.fragment_bitmap.as_ref(), Some(&sources));
+        compact_files(
+            &mut base,
+            CompactionOptions {
+                target_rows_per_fragment: 100,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let reuse = base
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sources.is_disjoint(base.fragment_bitmap().as_ref()));
+        let mut projected = sources;
+        reuse.remap_fragment_bitmap(&mut projected).unwrap();
+        assert_eq!(&projected, base.fragment_bitmap().as_ref());
+
+        let publish = |index| {
+            CommitBuilder::new(Arc::new(base.clone()))
+                .with_detached(detached)
+                .execute(Transaction::new(
+                    base.version_id(),
+                    Operation::CreateIndex {
+                        new_indices: vec![index],
+                        removed_indices: vec![],
+                    },
+                    None,
+                ))
+        };
+        let expected: Vec<_> = (3..100)
+            .step_by(7)
+            .map(|id| if id == 52 { 53 } else { id })
+            .collect();
+        let result = publish(stale).await;
+        if let Ok(published) = &result {
+            assert_srid_index_ids(published, index_type, "value IS NULL", &expected).await;
+        }
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("retired source coverage"),
+            "{error}"
+        );
+        let latest = Dataset::open(uri).await.unwrap();
+        assert_eq!(latest.version_id(), base.version_id());
+        assert!(
+            latest
+                .load_indices_by_name(SCALAR_INDEX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let valid = publish(fresh).await.unwrap();
+        assert_srid_index_ids(&valid, index_type, "value IS NULL", &expected).await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[rstest::rstest]
+    #[case::separate_destination(101)]
+    #[case::shared_destination(52)]
+    #[tokio::test]
+    async fn test_srid_fri_merge_keeps_only_each_sources_rows(
+        #[case] rewritten_id: i32,
+        #[values(IndexType::ZoneMap, IndexType::BTree)] index_type: IndexType,
+    ) {
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let rows = batch(0, 150);
+        let reader = RecordBatchIterator::new(vec![Ok(rows.clone())], rows.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..params(50)
+            }),
+        )
+        .await
+        .unwrap();
+        let params = srid_test_index_params(index_type);
+        dataset
+            .create_index(
+                &["value"],
+                index_type,
+                Some(SCALAR_INDEX.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(value_is_null(rewritten_id));
+        let rewritten_fragment = (rewritten_id / 50) as u32;
+        let mut dataset = rewrite_value(dataset, uri, rewritten_id).await;
+        let mut originals = dataset.load_indices_by_name(SCALAR_INDEX).await.unwrap();
+        assert_eq!(originals.len(), 1);
+        assert!(
+            !originals[0]
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .contains(rewritten_fragment)
+        );
+        let fresh = CreateIndexBuilder::new(&mut dataset, &["value"], index_type, &params)
+            .name(SCALAR_INDEX.into())
+            .replace(true)
+            .fragments(vec![rewritten_fragment])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        // The default planner splits at registered index coverage boundaries.
+        // An explicit distributed rewrite can combine these scalar sources.
+        let options = CompactionOptions {
+            target_rows_per_fragment: 100,
+            defer_index_remap: true,
+            ..Default::default()
+        };
+        let task = CompactionTask {
+            task: TaskData::rewrite_fragments(dataset.fragments()[..2].to_vec()),
+            read_version: dataset.version_id(),
+            options: options.clone(),
+        };
+        let rewrite = task.execute(&dataset).await.unwrap();
+        assert_eq!(rewrite.new_fragments.len(), 1);
+        commit_compaction(
+            &mut dataset,
+            vec![rewrite],
+            Arc::new(DatasetIndexRemapperOptions::default()),
+            &options,
+        )
+        .await
+        .unwrap();
+        assert!(!dataset.fragment_bitmap().contains(0));
+        assert!(!dataset.fragment_bitmap().contains(1));
+        let registered = dataset.load_indices_by_name(SCALAR_INDEX).await.unwrap();
+        if rewritten_fragment == 2 {
+            // Exercise the public projection when the old source fully covers
+            // the compacted group. In the split case the individual listing
+            // does not retain that projection, so use the saved source bitmap.
+            originals.clone_from(&registered);
+        }
+        originals.push(fresh);
+        let merged = dataset
+            .merge_existing_index_segments(originals)
+            .await
+            .unwrap();
+        assert_eq!(
+            merged.fragment_bitmap.as_ref(),
+            Some(dataset.fragment_bitmap().as_ref())
+        );
+        let merged_uuid = merged.uuid;
+        let published = CommitBuilder::new(Arc::new(dataset.clone()))
+            .execute(Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![merged],
+                    removed_indices: registered,
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            published
+                .load_index_by_name(SCALAR_INDEX)
+                .await
+                .unwrap()
+                .unwrap()
+                .uuid,
+            merged_uuid
+        );
+        let nulls: Vec<_> = (0..150)
+            .filter(|&id| value_is_null(id) && id != rewritten_id)
+            .collect();
+        let non_nulls: Vec<_> = (0..150)
+            .filter(|&id| !value_is_null(id) || id == rewritten_id)
+            .collect();
+        assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
+        assert_srid_index_ids(&published, index_type, "value IS NOT NULL", &non_nulls).await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[rstest::rstest]
+    #[case::index_dropped(true, false)]
+    #[case::compacted_again(false, false)]
+    #[case::physical_listing_then_index_dropped(true, true)]
+    #[tokio::test]
+    async fn test_srid_fri_merge_saved_projection(
+        #[case] drop_index: bool,
+        #[case] save_before_compaction: bool,
+        #[values(IndexType::BTree, IndexType::ZoneMap)] index_type: IndexType,
+    ) {
+        let dir = TempStrDir::default();
+        let rows = batch(0, 200);
+        let reader = RecordBatchIterator::new(vec![Ok(rows.clone())], rows.schema());
+        let mut dataset = Dataset::write(
+            reader,
+            dir.as_str(),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..params(50)
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["value"],
+                index_type,
+                Some(SCALAR_INDEX.into()),
+                &srid_test_index_params(index_type),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let physical = if save_before_compaction {
+            dataset
+                .create_index(
+                    &["id"],
+                    IndexType::BTree,
+                    Some("sibling".into()),
+                    &srid_test_index_params(IndexType::BTree),
+                    false,
+                )
+                .await
+                .unwrap();
+            Some(segments(&dataset, SCALAR_INDEX).await)
+        } else {
+            None
+        };
+        let options = CompactionOptions {
+            target_rows_per_fragment: 100,
+            defer_index_remap: true,
+            excluded_fragment_ids: [2, 3].into_iter().collect(),
+            ..Default::default()
+        };
+        compact_files(&mut dataset, options.clone(), None)
+            .await
+            .unwrap();
+        let saved = match physical {
+            Some(physical) => physical,
+            None => segments(&dataset, SCALAR_INDEX).await,
+        };
+        assert_eq!(saved.len(), 1);
+        let expected = if save_before_compaction {
+            RoaringBitmap::from_iter([0, 1, 2, 3])
+        } else {
+            RoaringBitmap::from_iter([2, 3, 4])
+        };
+        assert_eq!(saved[0].fragment_bitmap.as_ref(), Some(&expected));
+        let removed_indices = if drop_index {
+            dataset.drop_index(SCALAR_INDEX).await.unwrap();
+            assert!(
+                dataset
+                    .load_indices_by_name(SCALAR_INDEX)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            Vec::new()
+        } else {
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    excluded_fragment_ids: [4].into_iter().collect(),
+                    ..options
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            let current = dataset.load_indices_by_name(SCALAR_INDEX).await.unwrap();
+            assert_eq!(current.len(), 1);
+            assert_eq!(current[0].uuid, saved[0].uuid);
+            assert_eq!(
+                current[0].fragment_bitmap.as_ref(),
+                Some(&RoaringBitmap::from_iter([4, 5]))
+            );
+            current
+        };
+        let merged = dataset.merge_existing_index_segments(saved).await.unwrap();
+        assert_eq!(
+            merged.fragment_bitmap.as_ref(),
+            Some(dataset.fragment_bitmap().as_ref())
+        );
+        let published = CommitBuilder::new(Arc::new(dataset.clone()))
+            .execute(Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![merged],
+                    removed_indices,
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        let nulls: Vec<_> = (0..200).filter(|&id| value_is_null(id)).collect();
+        let non_nulls: Vec<_> = (0..200).filter(|&id| !value_is_null(id)).collect();
+        assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
+        assert_srid_index_ids(&published, index_type, "value IS NOT NULL", &non_nulls).await;
+    }
+
+    fn srid_test_index_params(index_type: IndexType) -> ScalarIndexParams {
+        match index_type {
+            IndexType::ZoneMap => ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+                .with_params(&serde_json::json!({"rows_per_zone": 50, "store_null_bitmap": true})),
+            IndexType::BTree => ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            _ => unreachable!("unexpected test index type {index_type:?}"),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    async fn assert_srid_zonemap_null_ids(dataset: &Dataset, expected: &[i32]) {
+        assert_srid_index_ids(dataset, IndexType::ZoneMap, "value IS NULL", expected).await;
+    }
+
+    #[cfg(debug_assertions)]
+    #[rstest::rstest]
+    #[case::zonemap(IndexType::ZoneMap)]
+    #[case::bloomfilter(IndexType::BloomFilter)]
+    #[tokio::test]
+    async fn test_srid_fri_merge_after_local_zonemap_optimize(#[case] index_type: IndexType) {
+        let dir = TempStrDir::default();
+        let mut dataset = write_srid_dataset(dir.as_str(), 100).await;
+        let params = match index_type {
+            IndexType::ZoneMap => ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+                .with_params(&serde_json::json!({"rows_per_zone": 80, "store_null_bitmap": true})),
+            IndexType::BloomFilter => ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter)
+                .with_params(&serde_json::json!({"number_of_items": 80, "probability": 0.01})),
+            other => unreachable!("unexpected index type {other:?}"),
+        };
+        dataset
+            .create_index(
+                &["value"],
+                index_type,
+                Some(SCALAR_INDEX.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let original = segments(&dataset, SCALAR_INDEX).await.remove(0);
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 100,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let compacted = dataset.fragment_bitmap().as_ref().clone();
+        assert_eq!(compacted.len(), 1);
+        assert!(compacted.is_disjoint(original.fragment_bitmap.as_ref().unwrap()));
+        append(&mut dataset, 50, 50).await;
+        dataset
+            .optimize_indices(&OptimizeOptions::merge(1))
+            .await
+            .unwrap();
+        let dataset = Dataset::open(dir.as_str()).await.unwrap();
+        assert!(
+            dataset
+                .open_frag_reuse_index(&NoOpMetricsCollector)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let optimized = segments(&dataset, SCALAR_INDEX).await;
+        assert_eq!(optimized.len(), 1);
+        assert_ne!(optimized[0].uuid, original.uuid);
+        assert_eq!(optimized[0].dataset_version, original.dataset_version);
+        let stored = dataset
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap();
+        let stored = stored
+            .iter()
+            .find(|segment| segment.uuid == optimized[0].uuid)
+            .unwrap();
+        assert_eq!(
+            stored.fragment_bitmap.as_ref(),
+            Some(dataset.fragment_bitmap().as_ref())
+        );
+
+        let merged = dataset
+            .merge_existing_index_segments(optimized.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            merged.fragment_bitmap.as_ref(),
+            Some(dataset.fragment_bitmap().as_ref())
+        );
+        let published = CommitBuilder::new(Arc::new(dataset.clone()))
+            .execute(Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![merged],
+                    removed_indices: optimized,
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        let nulls: Vec<_> = (0..150).filter(|&id| value_is_null(id)).collect();
+        assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
+        for v in 0..150 {
+            let expected: &[i32] = if value_is_null(v) { &[] } else { &[v] };
+            assert_srid_index_ids(&published, index_type, &format!("value = {v}"), expected).await;
+        }
+    }
+
+    async fn write_srid_dataset(uri: &str, num_rows: usize) -> Dataset {
+        let rows = batch(0, num_rows);
+        let reader = RecordBatchIterator::new(vec![Ok(rows.clone())], rows.schema());
+        Dataset::write(
+            reader,
+            uri,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..params(50)
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn staged_value_index(
+        dataset: &mut Dataset,
+        index_type: IndexType,
+        fragments: Vec<u32>,
+    ) -> IndexMetadata {
+        CreateIndexBuilder::new(
+            dataset,
+            &["value"],
+            index_type,
+            &srid_test_index_params(index_type),
+        )
+        .name(SCALAR_INDEX.into())
+        .fragments(fragments)
+        .execute_uncommitted()
+        .await
+        .unwrap()
+    }
+
+    #[cfg(debug_assertions)]
+    async fn remove_staged_coverage_receipt(dataset: &Dataset, segment: &IndexMetadata) {
+        let proof = dataset
+            .indice_files_dir(segment)
+            .unwrap()
+            .join(segment.uuid.to_string())
+            .join(super::super::provenance::STAGED_COVERAGE_FILE);
+        dataset
+            .object_store_for_index(segment)
+            .await
+            .unwrap()
+            .delete(&proof)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[rstest::rstest]
+    #[case::zonemap_after_compact(IndexType::ZoneMap, true, false, true)]
+    #[case::btree_after_compact(IndexType::BTree, true, false, true)]
+    #[case::btree_same_snapshot(IndexType::BTree, false, false, true)]
+    #[case::btree_after_restore_and_compact(IndexType::BTree, true, true, true)]
+    #[case::btree_without_receipt_after_restore(IndexType::BTree, true, true, false)]
+    #[tokio::test]
+    async fn test_srid_fri_raw_publication_checks_merge_build_snapshot(
+        #[case] index_type: IndexType,
+        #[case] rewrite: bool,
+        #[case] restore: bool,
+        #[case] with_receipt: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let mut base = write_srid_dataset(dir.as_str(), 100).await;
+        base.create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("sibling".into()),
+            &srid_test_index_params(IndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+        let first = staged_value_index(&mut base, index_type, vec![0]).await;
+        let mut current = if rewrite {
+            rewrite_values(base.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await
+        } else {
+            base.clone()
+        };
+        let second = staged_value_index(&mut current, index_type, vec![1]).await;
+        let merged = current
+            .merge_existing_index_segments(vec![first, second])
+            .await
+            .unwrap();
+        assert_eq!(merged.dataset_version, base.version_id());
+        let physical = RoaringBitmap::from_iter([0, 1]);
+        assert_eq!(merged.fragment_bitmap.as_ref(), Some(&physical));
+        if !with_receipt {
+            remove_staged_coverage_receipt(&current, &merged).await;
+        }
+        if restore {
+            base.restore().await.unwrap();
+            current = base;
+        }
+        compact_files(
+            &mut current,
+            CompactionOptions {
+                target_rows_per_fragment: 100,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let live = current.fragment_bitmap().as_ref();
+        assert_eq!(live.len(), 1);
+        assert!(live.is_disjoint(&physical));
+        let reuse = current
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut projected = physical.clone();
+        reuse.remap_fragment_bitmap(&mut projected).unwrap();
+        assert_eq!(&projected, live);
+        let index_uuid = merged.uuid;
+        let result = CommitBuilder::new(Arc::new(current.clone()))
+            .execute(Transaction::new(
+                current.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![merged.clone()],
+                    removed_indices: vec![],
+                },
+                None,
+            ))
+            .await;
+        if restore {
+            if let Ok(published) = &result {
+                assert_srid_index_ids(published, index_type, "value = 53", &[53]).await;
+                assert_srid_index_ids(published, index_type, "value = 555", &[]).await;
+            }
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            let diagnostic = if with_receipt {
+                "unverified fragments"
+            } else {
+                "no verified build snapshot"
+            };
+            assert!(error.to_string().contains(diagnostic), "{error}");
+            let latest = Dataset::open(dir.as_str()).await.unwrap();
+            assert_eq!(latest.version_id(), current.version_id());
+            assert!(segments(&latest, SCALAR_INDEX).await.is_empty());
+            assert_eq!(ids_where(&current, "value = 53").await, vec![53]);
+            assert!(ids_where(&current, "value = 555").await.is_empty());
+            return;
+        }
+        let published = result.unwrap();
+        let stored = published
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap();
+        let stored = stored
+            .iter()
+            .find(|segment| segment.uuid == index_uuid)
+            .unwrap();
+        assert_eq!(stored.fragment_bitmap.as_ref(), Some(&physical));
+        assert_eq!(coverage(&segments(&published, SCALAR_INDEX).await), *live);
+        let remerged = current
+            .merge_existing_index_segments(vec![merged])
+            .await
+            .unwrap();
+        assert_eq!(remerged.fragment_bitmap.as_ref(), Some(live));
+        let nulls: Vec<_> = (0..100).filter(|&id| value_is_null(id)).collect();
+        assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
+        if index_type == IndexType::BTree {
+            let (original, updated): (&[i32], &[i32]) =
+                if rewrite { (&[], &[53]) } else { (&[53], &[]) };
+            assert_srid_index_ids(&published, index_type, "value = 53", original).await;
+            assert_srid_index_ids(&published, index_type, "value = 555", updated).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_srid_btree_merge_keeps_coverage_for_caller_uuid_without_fri() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_srid_dataset(dir.as_str(), 100).await;
+        let index_type = IndexType::BTree;
+        let uuid = Uuid::new_v4();
+        let source = CreateIndexBuilder::new(
+            &mut dataset,
+            &["value"],
+            index_type,
+            &srid_test_index_params(index_type),
+        )
+        .name(SCALAR_INDEX.into())
+        .index_uuid(uuid)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        assert_eq!(source.uuid, uuid);
+        let live = dataset.fragment_bitmap().as_ref();
+        assert_eq!(source.fragment_bitmap.as_ref(), Some(live));
+        let merged = dataset
+            .merge_existing_index_segments(vec![source])
+            .await
+            .unwrap();
+        assert_eq!(merged.fragment_bitmap.as_ref(), Some(live));
+        let receipt = dataset
+            .indice_files_dir(&merged)
+            .unwrap()
+            .join(merged.uuid.to_string())
+            .join(STAGED_COVERAGE_FILE);
+        assert!(
+            !dataset
+                .object_store_for_index(&merged)
+                .await
+                .unwrap()
+                .exists(&receipt)
+                .await
+                .unwrap()
+        );
+        let published = CommitBuilder::new(Arc::new(dataset.clone()))
+            .execute(Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![merged],
+                    removed_indices: vec![],
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(coverage(&segments(&published, SCALAR_INDEX).await), *live);
+        let nulls: Vec<_> = (0..100).filter(|&id| value_is_null(id)).collect();
+        let non_nulls: Vec<_> = (0..100).filter(|&id| !value_is_null(id)).collect();
+        assert_srid_index_ids(&published, index_type, "value IS NULL", &nulls).await;
+        assert_srid_index_ids(&published, index_type, "value IS NOT NULL", &non_nulls).await;
+        for v in 0..100 {
+            let expected: &[i32] = if value_is_null(v) { &[] } else { &[v] };
+            assert_srid_index_ids(&published, index_type, &format!("value = {v}"), expected).await;
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum DetachedBTreeOrigin {
+        PreprocessedMixed,
+        ExplicitUuidMixed,
+        RecordedMixed,
+        SameDetached,
+    }
+
+    #[rstest::rstest]
+    #[case::preprocessed_mixed_merge(DetachedBTreeOrigin::PreprocessedMixed)]
+    #[case::explicit_uuid_mixed_merge(DetachedBTreeOrigin::ExplicitUuidMixed)]
+    #[case::recorded_mixed_merge(DetachedBTreeOrigin::RecordedMixed)]
+    #[case::same_detached_snapshot_merge(DetachedBTreeOrigin::SameDetached)]
+    #[tokio::test]
+    async fn test_srid_detached_btree_cannot_overwrite_attached_before_fri(
+        #[case] origin: DetachedBTreeOrigin,
+    ) {
+        use crate::dataset::scanner::ColumnOrdering;
+        use futures::TryStreamExt;
+
+        async fn build_preprocessed_on_detached(
+            detached: &mut Dataset,
+            btree_params: &ScalarIndexParams,
+        ) -> IndexMetadata {
+            let fragment_meta = detached.get_fragment(1).unwrap().metadata().clone();
+            let mut scan = detached.scan();
+            scan.with_fragments(vec![fragment_meta])
+                .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                    "value".to_string(),
+                )]))
+                .unwrap()
+                .with_row_address()
+                .project_with_transform(&[("value", "value")])
+                .unwrap();
+            let sorted_batches: Vec<RecordBatch> = scan
+                .try_into_stream()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let schema = sorted_batches[0].schema();
+            let reader = RecordBatchIterator::new(sorted_batches.into_iter().map(Ok), schema);
+            CreateIndexBuilder::new(detached, &["value"], IndexType::BTree, btree_params)
+                .name(SCALAR_INDEX.into())
+                .fragments(vec![1])
+                .preprocessed_data(Box::new(reader))
+                .execute_uncommitted()
+                .await
+                .unwrap()
+        }
+
+        async fn scan_ids(dataset: &Dataset, filter: &str, use_index: bool) -> Vec<i32> {
+            let mut scan = dataset.scan();
+            scan.filter(filter)
+                .unwrap()
+                .project(&["id"])
+                .unwrap()
+                .use_scalar_index(use_index);
+            let batch = scan.try_into_batch().await.unwrap();
+            let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            ids
+        }
+
+        async fn assert_full_scan_parity(dataset: &Dataset) {
+            let nulls: Vec<_> = (0..200).filter(|&id| value_is_null(id)).collect();
+            let non_nulls: Vec<_> = (0..200).filter(|&id| !value_is_null(id)).collect();
+            for (filter, expected) in [
+                ("value IS NULL", nulls.as_slice()),
+                ("value IS NOT NULL", non_nulls.as_slice()),
+                ("value = 53", &[53][..]),
+                ("value = 555", &[][..]),
+            ] {
+                let flat = scan_ids(dataset, filter, false).await;
+                let indexed = scan_ids(dataset, filter, true).await;
+                assert_eq!(flat, expected, "flat scan mismatch for {filter}");
+                assert_eq!(
+                    indexed, flat,
+                    "indexed vs flat scan mismatch for {filter}: indexed={indexed:?}, flat={flat:?}"
+                );
+            }
+            for v in 0..200 {
+                let filter = format!("value = {v}");
+                let expected: &[i32] = if value_is_null(v) { &[] } else { &[v] };
+                let flat = scan_ids(dataset, &filter, false).await;
+                let indexed = scan_ids(dataset, &filter, true).await;
+                assert_eq!(flat, expected, "flat scan mismatch for {filter}");
+                assert_eq!(
+                    indexed, flat,
+                    "indexed vs flat scan mismatch for {filter}: indexed={indexed:?}, flat={flat:?}"
+                );
+            }
+        }
+
+        let dir = TempStrDir::default();
+        let mut attached = write_srid_dataset(dir.as_str(), 200).await;
+        let btree_params = srid_test_index_params(IndexType::BTree);
+        attached
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("sibling".into()),
+                &btree_params,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let first = staged_value_index(&mut attached, IndexType::BTree, vec![0]).await;
+
+        let base_for_detached = if matches!(origin, DetachedBTreeOrigin::ExplicitUuidMixed) {
+            // Drop fragment 0 on the detached lineage so a full-table explicit-UUID
+            // BTree on the detached snapshot is disjoint from `first`'s fragment 0.
+            CommitBuilder::new(Arc::new(attached.clone()))
+                .with_detached(true)
+                .execute(Transaction::new(
+                    attached.version_id(),
+                    Operation::Delete {
+                        updated_fragments: vec![],
+                        deleted_fragment_ids: vec![0],
+                        predicate: "id < 50".to_string(),
+                    },
+                    None,
+                ))
+                .await
+                .unwrap()
+        } else {
+            attached.clone()
+        };
+        let rewrite = rewrite_values_operation(&base_for_detached, 1, &[3], &[Some(555)]).await;
+        let mut detached = CommitBuilder::new(Arc::new(base_for_detached.clone()))
+            .with_detached(true)
+            .execute(Transaction::new(
+                base_for_detached.version_id(),
+                rewrite,
+                None,
+            ))
+            .await
+            .unwrap();
+
+        let merged = match origin {
+            DetachedBTreeOrigin::PreprocessedMixed => {
+                let second = build_preprocessed_on_detached(&mut detached, &btree_params).await;
+                detached
+                    .merge_existing_index_segments(vec![first, second])
+                    .await
+                    .unwrap()
+            }
+            DetachedBTreeOrigin::ExplicitUuidMixed => {
+                let second = CreateIndexBuilder::new(
+                    &mut detached,
+                    &["value"],
+                    IndexType::BTree,
+                    &btree_params,
+                )
+                .name(SCALAR_INDEX.into())
+                .index_uuid(Uuid::new_v4())
+                .execute_uncommitted()
+                .await
+                .unwrap();
+                assert_eq!(
+                    second.fragment_bitmap,
+                    Some(RoaringBitmap::from_iter([1, 2, 3]))
+                );
+                detached
+                    .merge_existing_index_segments(vec![first, second])
+                    .await
+                    .unwrap()
+            }
+            DetachedBTreeOrigin::RecordedMixed => {
+                let second = staged_value_index(&mut detached, IndexType::BTree, vec![1]).await;
+                detached
+                    .merge_existing_index_segments(vec![first, second])
+                    .await
+                    .unwrap()
+            }
+            DetachedBTreeOrigin::SameDetached => {
+                let second = build_preprocessed_on_detached(&mut detached, &btree_params).await;
+                detached
+                    .merge_existing_index_segments(vec![second])
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let raw_result = CommitBuilder::new(Arc::new(attached.clone()))
+            .execute(Transaction::new(
+                attached.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![merged.clone()],
+                    removed_indices: vec![],
+                },
+                None,
+            ))
+            .await;
+
+        #[cfg_attr(not(debug_assertions), allow(unused_variables, unused_mut))]
+        let mut after_publish = match raw_result {
+            Ok(published) => {
+                assert_full_scan_parity(&published).await;
+                assert!(
+                    !coverage(&segments(&published, SCALAR_INDEX).await).contains(1),
+                    "detached fragment 1 must never become attached coverage"
+                );
+                published
+            }
+            Err(error) => {
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+                let latest = Dataset::open(dir.as_str()).await.unwrap();
+                assert_eq!(latest.version_id(), attached.version_id());
+                assert!(segments(&latest, SCALAR_INDEX).await.is_empty());
+                assert_full_scan_parity(&latest).await;
+
+                let mut convenience = latest.clone();
+                match convenience
+                    .commit_existing_index_segments(SCALAR_INDEX, "value", vec![merged.clone()])
+                    .await
+                {
+                    Ok(()) => {
+                        assert_full_scan_parity(&convenience).await;
+                        assert!(
+                            !coverage(&segments(&convenience, SCALAR_INDEX).await).contains(1),
+                            "convenience commit must not retain detached fragment 1"
+                        );
+                        convenience
+                    }
+                    Err(conv_err) => {
+                        assert!(matches!(conv_err, Error::InvalidInput { .. }), "{conv_err}");
+                        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+                        assert_eq!(reopened.version_id(), attached.version_id());
+                        assert!(segments(&reopened, SCALAR_INDEX).await.is_empty());
+                        reopened
+                    }
+                }
+            }
+        };
+
+        #[cfg(debug_assertions)]
+        {
+            let fresh = CreateIndexBuilder::new(
+                &mut after_publish,
+                &["value"],
+                IndexType::BTree,
+                &btree_params,
+            )
+            .name(SCALAR_INDEX.into())
+            .replace(true)
+            .fragments(vec![2, 3])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+            compact_files(
+                &mut after_publish,
+                CompactionOptions {
+                    target_rows_per_fragment: 100,
+                    excluded_fragment_ids: [0, 1].into_iter().collect(),
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            let live = after_publish.fragment_bitmap().as_ref().clone();
+            let kept_live = RoaringBitmap::from_iter([0, 1]);
+            let compacted = &live - &kept_live;
+            assert_eq!(compacted.len(), 1);
+            assert!(kept_live.is_subset(&live));
+
+            let existing = segments(&after_publish, SCALAR_INDEX).await;
+            let v0_inputs = if existing.is_empty() {
+                match after_publish
+                    .merge_existing_index_segments(vec![merged, fresh.clone()])
+                    .await
+                {
+                    Ok(remerged) => {
+                        assert!(!remerged.fragment_bitmap.as_ref().unwrap().contains(1));
+                        (vec![remerged], vec![])
+                    }
+                    Err(err) => {
+                        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+                        let valid = after_publish
+                            .merge_existing_index_segments(vec![fresh])
+                            .await
+                            .unwrap();
+                        (vec![valid], vec![])
+                    }
+                }
+            } else {
+                let mut inputs = existing.clone();
+                inputs.push(fresh);
+                let remerged = after_publish
+                    .merge_existing_index_segments(inputs)
+                    .await
+                    .unwrap();
+                assert!(!remerged.fragment_bitmap.as_ref().unwrap().contains(1));
+                assert_eq!(remerged.fragment_bitmap.as_ref(), Some(&compacted));
+                (vec![remerged], existing)
+            };
+
+            let v0_published = CommitBuilder::new(Arc::new(after_publish.clone()))
+                .execute(Transaction::new(
+                    after_publish.version_id(),
+                    Operation::CreateIndex {
+                        new_indices: v0_inputs.0,
+                        removed_indices: v0_inputs.1,
+                    },
+                    None,
+                ))
+                .await
+                .unwrap();
+            assert!(!coverage(&segments(&v0_published, SCALAR_INDEX).await).contains(1));
+            assert_eq!(
+                coverage(&segments(&v0_published, SCALAR_INDEX).await),
+                compacted
+            );
+            assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 53", &[53]).await;
+            assert_srid_index_ids(&v0_published, IndexType::BTree, "value = 555", &[]).await;
+            assert_full_scan_parity(&v0_published).await;
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[rstest::rstest]
+    #[case::attached_restore(false, false, false)]
+    #[case::attached_restore_with_receipt(false, true, false)]
+    #[case::detached_rewrite(true, false, false)]
+    #[case::detached_rewrite_via_intermediate_merge(true, false, true)]
+    #[tokio::test]
+    async fn test_srid_fri_mixed_btree_merge_checks_live_source_origin(
+        #[case] detached: bool,
+        #[case] with_receipt: bool,
+        #[case] intermediate_merge: bool,
+    ) {
+        use datafusion::scalar::ScalarValue;
+        use lance_core::utils::address::RowAddress;
+        use lance_index::scalar::{SargableQuery, SearchResult};
+
+        let dir = TempStrDir::default();
+        let mut restored = write_srid_dataset(dir.as_str(), 200).await;
+        let index_type = IndexType::BTree;
+        restored
+            .create_index(
+                &["id"],
+                index_type,
+                Some("sibling".into()),
+                &srid_test_index_params(index_type),
+                false,
+            )
+            .await
+            .unwrap();
+        let first = staged_value_index(&mut restored, index_type, vec![0]).await;
+        let mut updated = if detached {
+            let rewrite = rewrite_values_operation(&restored, 1, &[3], &[Some(555)]).await;
+            CommitBuilder::new(Arc::new(restored.clone()))
+                .with_detached(true)
+                .execute(Transaction::new(restored.version_id(), rewrite, None))
+                .await
+                .unwrap()
+        } else {
+            rewrite_values(restored.clone(), dir.as_str(), 1, &[3], &[Some(555)]).await
+        };
+        let second = staged_value_index(&mut updated, index_type, vec![1]).await;
+        let stale = updated
+            .merge_existing_index_segments(vec![first, second])
+            .await
+            .unwrap();
+        assert_eq!(stale.dataset_version, restored.version_id());
+        let kept_live = RoaringBitmap::from_iter([0, 1]);
+        let actual_coverage = if detached {
+            // The attached history cannot prove fragment 0 on the detached
+            // target. Fragment 1 still holds the detached value rewrite.
+            RoaringBitmap::from_iter([1])
+        } else {
+            kept_live.clone()
+        };
+        assert_eq!(stale.fragment_bitmap.as_ref(), Some(&actual_coverage));
+        let index = crate::index::scalar::open_scalar_index_with_plan(
+            &updated,
+            "value",
+            &stale,
+            None,
+            crate::index::frag_reuse::OpenPurpose::Maintenance,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        let SearchResult::Exact(matches) = index
+            .search(
+                &SargableQuery::Equals(ScalarValue::Int32(Some(555))),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected an exact BTree match");
+        };
+        assert_eq!(
+            matches.true_rows().row_addrs().unwrap().collect::<Vec<_>>(),
+            [RowAddress::new_from_parts(1, 3)]
+        );
+        if !with_receipt {
+            remove_staged_coverage_receipt(&updated, &stale).await;
+        }
+
+        if !detached {
+            restored.restore().await.unwrap();
+        }
+        let fresh = staged_value_index(&mut restored, index_type, vec![2, 3]).await;
+        compact_files(
+            &mut restored,
+            CompactionOptions {
+                target_rows_per_fragment: 100,
+                excluded_fragment_ids: [0, 1].into_iter().collect(),
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let live = restored.fragment_bitmap().as_ref();
+        let compacted = live - &kept_live;
+        assert_eq!(compacted.len(), 1);
+        assert!(kept_live.is_subset(live));
+        assert!(live.is_disjoint(fresh.fragment_bitmap.as_ref().unwrap()));
+        let stale = if intermediate_merge {
+            let merged = restored
+                .merge_existing_index_segments(vec![stale])
+                .await
+                .unwrap();
+            assert_eq!(merged.fragment_bitmap.as_ref(), Some(&RoaringBitmap::new()));
+            merged
+        } else {
+            stale
+        };
+        let merged = restored
+            .merge_existing_index_segments(vec![stale, fresh])
+            .await
+            .unwrap();
+        let mut expected = compacted;
+        if with_receipt {
+            expected.insert(0);
+        }
+        assert_eq!(merged.fragment_bitmap.as_ref(), Some(&expected));
+        let published = CommitBuilder::new(Arc::new(restored.clone()))
+            .execute(Transaction::new(
+                restored.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![merged],
+                    removed_indices: vec![],
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            coverage(&segments(&published, SCALAR_INDEX).await),
+            expected
+        );
+        assert_srid_index_ids(&published, index_type, "value = 53", &[53]).await;
+        assert_srid_index_ids(&published, index_type, "value = 555", &[]).await;
+        assert_srid_index_ids(&published, index_type, "value = 103", &[103]).await;
+    }
+
+    async fn assert_srid_index_ids(
+        dataset: &Dataset,
+        index_type: IndexType,
+        filter: &str,
+        expected: &[i32],
+    ) {
+        let index_in_plan = format!("@{SCALAR_INDEX}({index_type:?})");
+        for use_index in [false, true] {
+            let mut scan = dataset.scan();
+            scan.filter(filter)
+                .unwrap()
+                .project(&["id"])
+                .unwrap()
+                .use_scalar_index(use_index);
+            if use_index {
+                let plan = scan.explain_plan(false).await.unwrap();
+                assert!(plan.contains(&index_in_plan), "{plan}");
+            }
+            let batch = scan.try_into_batch().await.unwrap();
+            let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+        }
     }
 
     #[rstest::rstest]

@@ -30,6 +30,7 @@ use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::bitmap_to_ranges;
 use lance_table::format::Fragment;
 use lance_table::rowids::compute_row_offset_array;
+use roaring::RoaringBitmap;
 
 use crate::fragment::{BaseSchedulers, FragmentReadContext};
 use crate::rowids::resolve_take_row_ids;
@@ -80,10 +81,11 @@ pub struct TakeOptions {
     pub ignore_deletions: bool,
     /// How to handle stable IDs that do not resolve to a physical address.
     pub missing_row_policy: MissingRowPolicy,
-    /// Cap primary-base data read concurrency for current-format files.
+    /// Cap current-format data reads on the primary base and deletion-vector
+    /// loads when converting logical row offsets to physical addresses.
     ///
     /// By default the object store chooses the limit. Additional bases, legacy
-    /// data files, and auxiliary metadata reads use their own schedulers.
+    /// data files, and other auxiliary metadata reads use their own schedulers.
     pub io_parallelism: Option<NonZeroU32>,
 }
 
@@ -285,9 +287,18 @@ impl<'a> TableView<'a> {
         if selection.is_empty() {
             return Ok(None);
         }
+        let store = &self.state.object_store;
+        let store_io_parallelism = store.io_parallelism();
+        let fragment_concurrency = options
+            .io_parallelism
+            .map_or(store_io_parallelism, |limit| {
+                store_io_parallelism.min(limit.get() as usize)
+            });
         let row_addrs = match selection {
             TakeSelection::Indices(indices) => {
-                let row_addrs = self.row_offsets_to_row_addresses(indices).await?;
+                let row_addrs = self
+                    .row_offsets_to_row_addresses(indices, fragment_concurrency)
+                    .await?;
                 if let Some(position) = row_addrs
                     .iter()
                     .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
@@ -323,12 +334,9 @@ impl<'a> TableView<'a> {
         const MAX_AUTO_MULTI_FRAG_IO_PARALLELISM: usize = 1024;
         const MAX_AUTO_MULTI_FRAG_SCALE: usize = 16;
 
-        let store = &self.state.object_store;
-        let mut fragment_concurrency = store.io_parallelism();
         let config = SchedulerConfig::max_bandwidth(store);
         let scan_scheduler = match options.io_parallelism {
             Some(io_parallelism) => {
-                fragment_concurrency = fragment_concurrency.min(io_parallelism.get() as usize);
                 ScanScheduler::new_with_io_parallelism(store.clone(), config, io_parallelism)
             }
             None => {
@@ -339,7 +347,6 @@ impl<'a> TableView<'a> {
                 // keeps `ScanScheduler::new(store, config)` so neither global
                 // nor per-file concurrency can exceed the configured cap, even
                 // when fragment workloads are unbalanced.
-                let store_io_parallelism = store.io_parallelism();
                 let default_io_parallelism = store.default_io_parallelism();
                 let active_fragments =
                     count_distinct_fragments(&row_addrs, MAX_AUTO_MULTI_FRAG_SCALE)
@@ -393,7 +400,13 @@ impl<'a> TableView<'a> {
 
             let row_addr_col = UInt64Array::from(row_addrs.into_owned());
             if with_row_offset && batch.column_by_name(ROW_OFFSET).is_none() {
-                let offsets = self.fragment_row_offsets().await?;
+                // Only fragments holding taken rows need their deletion vectors.
+                let fragment_ids = row_addr_col
+                    .values()
+                    .iter()
+                    .map(|&addr| RowAddress::new_from_u64(addr).fragment_id())
+                    .collect::<RoaringBitmap>();
+                let offsets = self.fragment_row_offsets(Some(&fragment_ids)).await?;
                 let row_offset_col = compute_row_offset_array(&row_addr_col, &offsets)?;
                 batch = batch.try_with_column(
                     Field::new(ROW_OFFSET, DataType::UInt64, false),

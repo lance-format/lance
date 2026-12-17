@@ -3,7 +3,8 @@
 
 use super::*;
 
-use arrow::array::{ArrayRef, Int32Array, record_batch};
+use arrow::array::{ArrayRef, FixedSizeListArray, Int32Array, record_batch};
+use arrow::datatypes::Float32Type;
 use arrow::record_batch::RecordBatch;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::cleanup::CleanupPolicyBuilder;
@@ -12,8 +13,14 @@ use lance::dataset::expire::{
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_io::object_store::ObjectStore;
-use lance_namespace::models::ListTableTagsResponse;
+use lance_namespace::models::{
+    AnalyzeTableQueryPlanRequest, ExplainTableQueryPlanRequest, FtsQuery as NamespaceFtsQuery,
+    ListTableTagsResponse, MatchQuery, QueryTableRequestFullTextQuery, QueryTableRequestVector,
+    StringFtsQuery, StructuredFtsQuery,
+};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::{
     ExternalManifestCommitHandler, ExternalManifestStore,
@@ -2433,19 +2440,407 @@ async fn test_query_table_offset_without_limit() {
 
     // k=0 means no limit, but the offset must still skip rows.
     let request = QueryTableRequest {
-        id: Some(table_id),
+        id: Some(table_id.clone()),
         k: 0,
         offset: Some(1),
         ..Default::default()
     };
 
     let bytes = namespace.query_table(request).await.unwrap();
-
-    let cursor = Cursor::new(bytes.to_vec());
-    let reader = FileReader::try_new(cursor, None).unwrap();
-    let batches: Vec<_> = reader.into_iter().map(|b| b.unwrap()).collect();
-    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    let reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let total_rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
     assert_eq!(total_rows, 2);
+
+    let analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 0,
+            offset: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&analysis, 2);
+}
+
+fn assert_analysis_output_rows(analysis: &str, expected: usize) {
+    // AnalyzeExec wraps the query plan in TracedExec.
+    let output_metrics = analysis.lines().nth(2).unwrap_or_default();
+    let (_, metrics) = output_metrics.split_once("metrics=[").unwrap_or_default();
+    let expected_metric = format!("output_rows={expected}");
+    assert!(
+        metrics
+            .trim_end_matches(']')
+            .split(", ")
+            .any(|metric| metric == expected_metric),
+        "{analysis}"
+    );
+}
+
+#[rstest]
+#[case::string(false)]
+#[case::structured(true)]
+#[tokio::test]
+async fn test_query_plan_full_text(#[case] structured: bool) {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["documents".to_string()];
+    let batch = record_batch!(
+        ("id", Int32, [1, 2, 3]),
+        ("title", Utf8, ["lance", "other", "other"]),
+        ("body", Utf8, ["other", "lance", "other"])
+    )
+    .unwrap();
+    let params = WriteParams {
+        max_rows_per_file: 2,
+        max_rows_per_group: 2,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        format!("{}/documents.lance", temp_dir.to_str().unwrap()).as_str(),
+        Some(params),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    for column in ["title", "body"] {
+        dataset
+            .create_index(
+                &[column],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let full_text_query = if structured {
+        QueryTableRequestFullTextQuery {
+            structured_query: Some(Box::new(StructuredFtsQuery::new(NamespaceFtsQuery {
+                r#match: Some(Box::new(MatchQuery {
+                    column: Some("title".to_string()),
+                    ..MatchQuery::new("lance".to_string())
+                })),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }
+    } else {
+        QueryTableRequestFullTextQuery {
+            string_query: Some(Box::new(StringFtsQuery {
+                columns: Some(vec!["title".to_string()]),
+                ..StringFtsQuery::new("lance".to_string())
+            })),
+            ..Default::default()
+        }
+    };
+    let query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(query.clone()).await.unwrap();
+    let mut reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let results = reader.next().unwrap().unwrap();
+    assert_eq!(results.num_rows(), 1);
+    let ids = results["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(ids.value(0), 1);
+
+    let mut explain = ExplainTableQueryPlanRequest::new(query);
+    explain.id = Some(table_id.clone());
+    let plan = namespace.explain_table_query_plan(explain).await.unwrap();
+    assert!(
+        plan.contains("MatchQuery: column=title, query=[lance]"),
+        "{plan}"
+    );
+
+    let analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            full_text_query: Some(Box::new(full_text_query)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&analysis, 1);
+}
+
+fn read_result_ids(bytes: bytes::Bytes) -> Vec<i32> {
+    let reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let mut ids: Vec<i32> = reader
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            batch["id"]
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[rstest]
+#[case::string(false)]
+#[case::structured(true)]
+#[tokio::test]
+async fn test_query_table_full_text_fast_search(#[case] structured: bool) {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["documents".to_string()];
+    let table_uri = format!("{}/documents.lance", temp_dir.to_str().unwrap());
+
+    let indexed_batch =
+        record_batch!(("id", Int32, [1, 2]), ("title", Utf8, ["lance", "other"])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(indexed_batch.clone())], indexed_batch.schema()),
+        &table_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["title"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let unindexed_batch =
+        record_batch!(("id", Int32, [3, 4]), ("title", Utf8, ["lance", "other"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(unindexed_batch.clone())], unindexed_batch.schema()),
+        &table_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let full_text_query = if structured {
+        QueryTableRequestFullTextQuery {
+            structured_query: Some(Box::new(StructuredFtsQuery::new(NamespaceFtsQuery {
+                r#match: Some(Box::new(MatchQuery {
+                    column: Some("title".to_string()),
+                    ..MatchQuery::new("lance".to_string())
+                })),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }
+    } else {
+        QueryTableRequestFullTextQuery {
+            string_query: Some(Box::new(StringFtsQuery {
+                columns: Some(vec!["title".to_string()]),
+                ..StringFtsQuery::new("lance".to_string())
+            })),
+            ..Default::default()
+        }
+    };
+
+    // Without fast_search, both indexed and appended unindexed fragments are scanned.
+    let full_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        fast_search: Some(false),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(full_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1, 3]);
+
+    let full_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id.clone()),
+            k: 10,
+            full_text_query: Some(Box::new(full_text_query.clone())),
+            fast_search: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&full_analysis, 2);
+
+    // With fast_search=true, unindexed fragments are skipped for pure FTS queries.
+    let fast_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        fast_search: Some(true),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(fast_query.clone()).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1]);
+
+    let mut explain = ExplainTableQueryPlanRequest::new(fast_query);
+    explain.id = Some(table_id.clone());
+    let plan = namespace.explain_table_query_plan(explain).await.unwrap();
+    assert!(
+        plan.contains("MatchQuery: column=title, query=[lance]"),
+        "{plan}"
+    );
+    assert!(!plan.contains("FlatMatchQuery"), "{plan}");
+
+    let fast_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 10,
+            full_text_query: Some(Box::new(full_text_query)),
+            fast_search: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&fast_analysis, 1);
+}
+
+#[tokio::test]
+async fn test_query_table_scalar_filter_fast_search() {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["items".to_string()];
+    let table_uri = format!("{}/items.lance", temp_dir.to_str().unwrap());
+
+    let indexed_batch =
+        record_batch!(("id", Int32, [1, 2]), ("category", Utf8, ["a", "b"])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(indexed_batch.clone())], indexed_batch.schema()),
+        &table_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["category"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let unindexed_batch =
+        record_batch!(("id", Int32, [3, 4]), ("category", Utf8, ["a", "b"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(unindexed_batch.clone())], unindexed_batch.schema()),
+        &table_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let filter = Some("category = 'a'".to_string());
+
+    let full_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        filter: filter.clone(),
+        fast_search: Some(false),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(full_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1, 3]);
+
+    let fast_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        filter: filter.clone(),
+        fast_search: Some(true),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(fast_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1]);
+
+    let fast_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 10,
+            filter,
+            fast_search: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&fast_analysis, 1);
+}
+
+#[rstest]
+#[case::default_k(0, 10)]
+#[case::explicit_k(4, 4)]
+#[tokio::test]
+async fn test_query_plan_vector_limit(#[case] k: i32, #[case] expected_rows: usize) {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["vectors".to_string()];
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (1..=12).map(|id| Some([Some(id as f32), Some(0.0)])),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter([("vector", Arc::new(vectors) as ArrayRef)]).unwrap();
+    let params = WriteParams {
+        max_rows_per_file: 6,
+        max_rows_per_group: 6,
+        ..Default::default()
+    };
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        format!("{}/vectors.lance", temp_dir.to_str().unwrap()).as_str(),
+        Some(params),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let vector = Box::new(QueryTableRequestVector {
+        single_vector: Some(vec![1.0, 0.0]),
+        multi_vector: None,
+    });
+    let query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k,
+        vector: vector.clone(),
+        distance_type: Some("INNER_PRODUCT".to_string()),
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(query.clone()).await.unwrap();
+    let reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let total_rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
+    assert_eq!(total_rows, expected_rows);
+
+    let mut explain = ExplainTableQueryPlanRequest::new(query);
+    explain.id = Some(table_id.clone());
+    let plan = namespace.explain_table_query_plan(explain).await.unwrap();
+    let top_k = format!("TopK(fetch={expected_rows})");
+    assert!(plan.contains(&top_k), "{plan}");
+
+    let analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k,
+            vector,
+            distance_type: Some("INNER_PRODUCT".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(analysis.contains(&top_k), "{analysis}");
+    assert_analysis_output_rows(&analysis, expected_rows);
 }
 
 #[tokio::test]
@@ -2773,26 +3168,32 @@ async fn test_query_table_multi_vector_offset_boundary() {
     assert_eq!(batch.num_rows(), 6);
 
     let request = QueryTableRequest {
-        id: Some(table_id),
+        id: Some(table_id.clone()),
         k: 2,
         vector: vector(),
         offset: Some(1),
         ..Default::default()
     };
-    let err = namespace.query_table(request).await.unwrap_err();
-    let lance_core::Error::Namespace { source, .. } = &err else {
-        panic!("expected a Namespace error, got: {}", err);
-    };
-    let ns_err = source
-        .downcast_ref::<NamespaceError>()
-        .expect("expected a NamespaceError source");
-    assert_eq!(ns_err.code(), ErrorCode::InvalidInput);
-    assert!(
-        err.to_string()
-            .contains("multi_vector batch search does not support offset > 0"),
-        "unexpected error: {}",
-        err
-    );
+    let query_error = namespace.query_table(request).await.unwrap_err();
+    let analyze_error = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 2,
+            vector: vector(),
+            offset: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    for error in [query_error, analyze_error] {
+        assert!(
+            error
+                .to_string()
+                .contains("multi_vector batch search does not support offset > 0"),
+            "{error}"
+        );
+        assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+    }
 }
 
 #[tokio::test]
@@ -2968,8 +3369,6 @@ async fn test_query_table_rejects_invalid_query_vectors(
 
 #[tokio::test]
 async fn test_explain_table_query_plan_multi_vector() {
-    use lance_namespace::models::ExplainTableQueryPlanRequest;
-
     let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
     let query = QueryTableRequest {
         k: 2,
@@ -3096,10 +3495,73 @@ async fn test_query_table_vector_search_with_nprobes_and_refine() {
     assert_eq!(total_rows, 2);
 }
 
+#[rstest]
+#[case::ef(Some(-1), None, "ef must be non-negative, got -1")]
+#[case::refine_factor(None, Some(-2), "refine_factor must be non-negative, got -2")]
+#[tokio::test]
+async fn test_query_plan_rejects_negative_vector_search_parameters(
+    #[case] ef: Option<i32>,
+    #[case] refine_factor: Option<i32>,
+    #[case] expected_message: &str,
+) {
+    let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
+    let query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        vector: Box::new(QueryTableRequestVector {
+            single_vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            multi_vector: None,
+        }),
+        k: 2,
+        ef,
+        refine_factor,
+        ..Default::default()
+    };
+    let analyze = AnalyzeTableQueryPlanRequest {
+        id: query.id.clone(),
+        vector: query.vector.clone(),
+        k: query.k,
+        ef,
+        refine_factor,
+        ..Default::default()
+    };
+    let mut explain = ExplainTableQueryPlanRequest::new(query.clone());
+    explain.id = Some(table_id);
+
+    for (endpoint, result) in [
+        (
+            "query_table",
+            namespace.query_table(query).await.map(|_| ()),
+        ),
+        (
+            "explain_table_query_plan",
+            namespace
+                .explain_table_query_plan(explain)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "analyze_table_query_plan",
+            namespace
+                .analyze_table_query_plan(analyze)
+                .await
+                .map(|_| ()),
+        ),
+    ] {
+        let error = result.expect_err(endpoint);
+        assert!(
+            error.to_string().contains(expected_message),
+            "{endpoint}: {error}"
+        );
+        assert_eq!(
+            mutation_error_code(error),
+            ErrorCode::InvalidInput,
+            "{endpoint}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_explain_vector_probe_fields_are_applied_independently() {
-    use lance_namespace::models::ExplainTableQueryPlanRequest;
-
     let (namespace, temp_dir, table_id) = create_ns_with_vector_table().await;
     let table_uri = format!("{}/vector_table.lance", temp_dir.to_str().unwrap());
     let mut dataset = Dataset::open(&table_uri).await.unwrap();

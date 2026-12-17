@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 import pyarrow as pa
 
@@ -157,10 +157,31 @@ class ShardSnapshot:
     def __init__(self, shard_id: str) -> None:
         self._raw = _ShardSnapshot(shard_id)
 
+    @classmethod
+    def _from_raw(cls, raw: _ShardSnapshot) -> "ShardSnapshot":
+        snapshot = cls.__new__(cls)
+        snapshot._raw = raw
+        return snapshot
+
     @property
     def shard_id(self) -> str:
         """UUID string for this shard."""
         return self._raw.shard_id
+
+    @property
+    def spec_id(self) -> int:
+        """Sharding spec ID, 0 for a manually created shard."""
+        return self._raw.spec_id
+
+    @property
+    def current_generation(self) -> int:
+        """Generation the shard's next flush will write."""
+        return self._raw.current_generation
+
+    @property
+    def sstables(self) -> List[Tuple[int, str]]:
+        """The SSTables as ``(generation, path)`` pairs."""
+        return self._raw.sstables
 
     def with_spec_id(self, spec_id: int) -> "ShardSnapshot":
         """Set the sharding spec ID."""
@@ -296,6 +317,37 @@ class ShardWriter:
         reader = _coerce_reader(keys, schema)
         self._raw.delete(reader, max_bytes=max_bytes)
 
+    def flush(self) -> None:
+        """Publish pending writes to this shard without closing the writer.
+
+        A durable :meth:`put` waits for the WAL. Call ``flush()`` when another
+        reader needs to see those writes through :meth:`LsmScanner.latest`.
+        This freezes the active MemTable and waits for it and any previously
+        frozen MemTables to be published as SSTables. Writes to the next
+        MemTable can proceed while this call waits. The wait has no timeout
+        and can continue indefinitely if SSTable writes keep retrying.
+
+        This does not merge SSTables into the base dataset. Frequent calls
+        can create many small SSTables.
+
+        Raises
+        ------
+        IOError
+            If the writer is closed, fenced by another writer, in WAL-only
+            mode, or reports a terminal flush failure.
+
+        Examples
+        --------
+        ::
+
+            with dataset.mem_wal_writer(shard_id) as writer:
+                writer.put(batch)
+                writer.flush()
+                rows = LsmScanner.latest(dataset).to_table()
+                writer.put(next_batch)
+        """
+        self._raw.flush()
+
     def close(self) -> None:
         """Flush and close the writer.
 
@@ -382,7 +434,8 @@ class LsmScanner:
     each row across base table, SSTables, and the active MemTable.
 
     Obtain an instance from `ShardWriter.lsm_scanner` (includes
-    active MemTable) or `LsmScanner.from_snapshots` (SSTables only).
+    active MemTable), `LsmScanner.latest` (every flushed SSTable) or
+    `LsmScanner.from_snapshots` (the given SSTables).
 
     The builder methods (`project`, `filter`, `full_text_search`, `limit`)
     return ``self`` for chaining.
@@ -416,6 +469,23 @@ class LsmScanner:
         """
         raw = _LsmScanner.from_snapshots(dataset._ds, [s._raw for s in shard_snapshots])
         return LsmScanner(raw)
+
+    @staticmethod
+    def latest(dataset: "LanceDataset") -> "LsmScanner":
+        """Create a scanner over the dataset and every flushed SSTable.
+
+        The SSTables come from the latest manifest of each MemWAL shard, as
+        `LanceDataset.mem_wal_shard_snapshots` returns them, so a reader that
+        has only the dataset sees the rows every writer has flushed. Rows
+        still in a writer's MemTable are not included; use
+        `ShardWriter.lsm_scanner` for those.
+
+        Parameters
+        ----------
+        dataset : LanceDataset
+            The base dataset to scan. It must have an unenforced primary key.
+        """
+        return LsmScanner(_LsmScanner.latest(dataset._ds))
 
     def project(self, columns: List[str]) -> "LsmScanner":
         """Select specific columns to return."""

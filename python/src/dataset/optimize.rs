@@ -41,10 +41,14 @@ fn parse_compaction_options(
 
         match key.as_str() {
             "target_rows_per_fragment" => {
-                opts.target_rows_per_fragment = extract_in_range(&key, &value)?;
+                if let Some(value) = extract_in_range(&key, &value)? {
+                    opts.target_rows_per_fragment = value;
+                }
             }
             "max_rows_per_group" => {
-                opts.max_rows_per_group = extract_in_range(&key, &value)?;
+                if let Some(value) = extract_in_range(&key, &value)? {
+                    opts.max_rows_per_group = value;
+                }
             }
             "max_bytes_per_file" => {
                 opts.max_bytes_per_file = extract_in_range(&key, &value)?;
@@ -55,13 +59,19 @@ fn parse_compaction_options(
                 }
             }
             "materialize_deletions" => {
-                opts.materialize_deletions = extract_in_range(&key, &value)?;
+                if let Some(value) = extract_in_range(&key, &value)? {
+                    opts.materialize_deletions = value;
+                }
             }
             "materialize_deletions_threshold" => {
-                opts.materialize_deletions_threshold = extract_in_range(&key, &value)?;
+                if let Some(value) = extract_in_range(&key, &value)? {
+                    opts.materialize_deletions_threshold = value;
+                }
             }
             "defer_index_remap" => {
-                opts.defer_index_remap = extract_in_range(&key, &value)?;
+                if let Some(value) = extract_in_range(&key, &value)? {
+                    opts.defer_index_remap = value;
+                }
             }
             "num_threads" => {
                 opts.num_threads = extract_in_range(&key, &value)?;

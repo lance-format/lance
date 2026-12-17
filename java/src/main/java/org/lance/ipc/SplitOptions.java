@@ -16,7 +16,8 @@ package org.lance.ipc;
 import java.util.Optional;
 
 /**
- * Caps on the size of each split planned by {@link LanceScanner#planSplits(SplitOptions)}.
+ * Caps on the size of each split planned by {@link LanceScanner#planSplits(SplitOptions)} or {@link
+ * LanceScanner#planAggregateSplits(SplitOptions)}.
  *
  * <p>With neither cap, each candidate fragment is one split. A cap must be positive.
  *

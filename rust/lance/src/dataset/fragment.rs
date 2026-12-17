@@ -1546,8 +1546,8 @@ pub(crate) mod tests {
         use std::sync::Arc;
 
         use arrow_array::{
-            Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
-            StructArray, UInt64Array,
+            Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+            RecordBatchIterator, StringArray, StructArray, UInt64Array,
         };
         use arrow_buffer::NullBuffer;
         use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
@@ -1560,6 +1560,7 @@ pub(crate) mod tests {
         use lance_io::read_budget::QueryId;
         use lance_io::scheduler::IoStats;
         use lance_io::utils::CachedFileSize;
+        use lance_io::utils::tracking_store::IoRequestRecord;
         use lance_table::format::DataFile;
         use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
         use object_store::path::Path;
@@ -2325,6 +2326,7 @@ pub(crate) mod tests {
             // Read through the same fragment context with a fresh recorder for
             // the unit. Compare the charge with the same base read before the
             // overlay existed, and check that it did not repeat the footer I/O.
+            // Offset 3 is uncovered, so the unit still reads the base column.
             let base = dataset.checkout_version(base_version).await.unwrap();
             let base_reader = base
                 .get_fragment(0)
@@ -2335,7 +2337,7 @@ pub(crate) mod tests {
             let base_stats = IoStats::new();
             base_reader
                 .with_io_stats(base_stats.recorder())
-                .take_range(4..5, 1)
+                .take_range(3..5, 2)
                 .await
                 .unwrap()
                 .buffered(1)
@@ -2347,14 +2349,14 @@ pub(crate) mod tests {
             let unit_stats = IoStats::new();
             let batches = reader
                 .with_io_stats(unit_stats.recorder())
-                .take_range(4..5, 1)
+                .take_range(3..5, 2)
                 .await
                 .unwrap()
                 .buffered(1)
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
-            assert_eq!(col(&batches[0], "val").values(), &[400]);
+            assert_eq!(col(&batches[0], "val").values(), &[30, 400]);
             assert!(unit_stats.snapshot().bytes_read > base_stats.snapshot().bytes_read);
             let requests = store.io_stats_incremental().requests;
             let payload: Vec<_> = requests
@@ -2444,6 +2446,169 @@ pub(crate) mod tests {
             let val = col(&batch, "val");
             assert_eq!(val.value(0), values[0]);
             assert_eq!(val.value(1), values[1]);
+        }
+
+        /// Rows whose projected column overlays fully cover must not read that
+        /// column from the base data file. The base value is always replaced, and
+        /// reading it cost one object-store request per scattered taken row.
+        #[rstest]
+        #[tokio::test]
+        async fn test_fully_overlaid_column_skips_base_read(
+            #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1)] version: LanceFileVersion,
+        ) {
+            const N: u32 = 4096;
+            const DIM: i32 = 32;
+            let item = Arc::new(ArrowField::new("item", DataType::Float32, true));
+            let emb = |offsets: &[u32], add: f32| -> ArrayRef {
+                let values = offsets
+                    .iter()
+                    .flat_map(|&offset| std::iter::repeat_n(offset as f32 + add, DIM as usize))
+                    .collect::<Vec<_>>();
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item.clone(),
+                        DIM,
+                        Arc::new(Float32Array::from(values)),
+                        None,
+                    )
+                    .unwrap(),
+                )
+            };
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int32, true),
+                ArrowField::new("emb", DataType::FixedSizeList(item.clone(), DIM), true),
+            ]));
+            let all = (0..N).collect::<Vec<_>>();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(0..N as i32)),
+                    emb(&all, 0.0),
+                ],
+            )
+            .unwrap();
+            let write_params = WriteParams {
+                max_rows_per_file: N as usize,
+                data_storage_version: Some(version),
+                ..Default::default()
+            };
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
+            let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
+                .await
+                .unwrap();
+            dataset.delete("id = 70").await.unwrap();
+            // Together the overlays cover offsets 0..3072; the newer wins on 1024..2048.
+            let older = (0..2048).collect::<Vec<_>>();
+            let dataset = commit_overlay(
+                dataset,
+                "older",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap(older.iter().copied())),
+                vec![emb(&older, 10_000.0)],
+                version,
+            )
+            .await;
+            let newer = (1024..3072).collect::<Vec<_>>();
+            let dataset = commit_overlay(
+                dataset,
+                "newer",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap(newer.iter().copied())),
+                vec![emb(&newer, 20_000.0)],
+                version,
+            )
+            .await;
+
+            let frag = dataset.get_fragment(0).unwrap();
+            let base_files = frag
+                .metadata()
+                .files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect::<Vec<_>>();
+            let base_requests = |requests: &[IoRequestRecord]| {
+                requests
+                    .iter()
+                    .filter(|request| {
+                        request
+                            .path
+                            .filename()
+                            .is_some_and(|name| base_files.iter().any(|file| file.ends_with(name)))
+                    })
+                    .count()
+            };
+            let first_values = |batch: &RecordBatch| -> Vec<f32> {
+                let emb = batch
+                    .column_by_name("emb")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<FixedSizeListArray>()
+                    .unwrap();
+                (0..emb.len())
+                    .map(|row| {
+                        let value = emb.value(row);
+                        let value = value.as_any().downcast_ref::<Float32Array>().unwrap();
+                        assert!(value.values().iter().all(|v| *v == value.value(0)));
+                        value.value(0)
+                    })
+                    .collect()
+            };
+            let store = dataset.table_state.object_store.clone();
+            let emb_only = dataset.schema().project_by_ids(&[1], true);
+            let reader = frag
+                .open(&emb_only, FragReadConfig::default())
+                .await
+                .unwrap();
+
+            // A take of covered rows, including a deleted one, reads only overlays.
+            store.io_stats_incremental();
+            let batch = reader
+                .take_as_batch(&[10, 70, 1500, 3000], None)
+                .await
+                .unwrap();
+            let requests = store.io_stats_incremental().requests;
+            assert_eq!(first_values(&batch), vec![10_010.0, 21_500.0, 23_000.0]);
+            assert_eq!(base_requests(&requests), 0, "{requests:#?}");
+            assert!(!requests.is_empty());
+
+            // So does a ranged read, the path the filtered scan uses.
+            let batches = reader
+                .read_ranges(Arc::from([0..3, 2046..2050]), 1024)
+                .await
+                .unwrap()
+                .buffered(1)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let requests = store.io_stats_incremental().requests;
+            let values = batches.iter().flat_map(first_values).collect::<Vec<_>>();
+            assert_eq!(
+                values,
+                vec![
+                    10_000.0, 10_001.0, 10_002.0, 22_046.0, 22_047.0, 22_048.0, 22_049.0
+                ]
+            );
+            assert_eq!(base_requests(&requests), 0, "{requests:#?}");
+
+            // An uncovered row still reads its base value.
+            let batch = reader.take_as_batch(&[10, 3500], None).await.unwrap();
+            let requests = store.io_stats_incremental().requests;
+            assert_eq!(first_values(&batch), vec![10_010.0, 3500.0]);
+            assert!(base_requests(&requests) > 0);
+
+            // An uncovered column in the projection still reads from the base.
+            let reader = frag
+                .open(&full_schema(&dataset), FragReadConfig::default())
+                .await
+                .unwrap();
+            store.io_stats_incremental();
+            let batch = reader.take_as_batch(&[10, 1500], None).await.unwrap();
+            let requests = store.io_stats_incremental().requests;
+            assert_eq!(col(&batch, "id").values(), &[10, 1500]);
+            assert_eq!(first_values(&batch), vec![10_010.0, 21_500.0]);
+            assert!(base_requests(&requests) > 0);
         }
 
         /// Row-selection pruning: an overlay whose coverage is disjoint from the

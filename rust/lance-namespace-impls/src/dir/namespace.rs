@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use lance::dataset::refs::{check_valid_branch, tag_name_from_selector};
-use lance::dataset::statistics::DatasetStatisticsExt;
 use lance::dataset::{
     Dataset, MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched,
     WhenNotMatchedBySource, WriteMode,
@@ -15,8 +14,6 @@ use lance::index::DatasetIndexExt;
 use lance_core::{Error, Result, box_error};
 use lance_derive::async_trait;
 use lance_index::is_system_index;
-use lance_index::scalar::FullTextSearchQuery;
-use lance_linalg::distance::MetricType;
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
@@ -54,13 +51,15 @@ use object_store::path::{Path, PathPart};
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 
 use super::marker::{MarkerFileError, put_marker_file_atomic};
-use super::query::{apply_probe_bounds, build_engine_fts_query};
+use super::query::query_request_for_analysis;
 use super::versions::{ExistingTableVersionResolve, TableDeleteEntry};
 use super::{
     DirectoryNamespace, TableDiscoveryMode, build_column_alterations, build_sql_expressions,
     manifest_feature_flags,
 };
 use crate::merge_insert_on_columns;
+
+mod data_file_sizes;
 
 fn check_branch_cursor(token: &str) -> Result<()> {
     // OpenDAL lists a native flat branch key with its escaping intact.
@@ -1741,26 +1740,13 @@ impl LanceNamespace for DirectoryNamespace {
     ) -> Result<GetTableStatsResponse> {
         let table_uri = self.resolve_table_location(&request.id).await?;
         let branch = request.branch.as_deref();
-        let dataset = Arc::new(
-            self.load_branch_dataset(&table_uri, branch, None, "get_table_stats")
-                .await?,
-        );
+        let dataset = self
+            .load_branch_dataset(&table_uri, branch, None, "get_table_stats")
+            .await?;
 
-        // Compute total bytes on disk using field-level statistics
-        let data_stats = dataset.calculate_data_stats().await.map_err(|e| {
-            Error::namespace_source(
-                format!(
-                    "Failed to calculate data statistics for table at '{}': {}",
-                    table_uri, e
-                )
-                .into(),
-            )
+        let total_bytes = data_file_sizes::total(&dataset).await.map_err(|e| {
+            Error::namespace_source(format!("Cannot size data files at '{table_uri}': {e}").into())
         })?;
-        let total_bytes: i64 = data_stats
-            .fields
-            .iter()
-            .map(|f| f.bytes_on_disk as i64)
-            .sum();
 
         // Collect per-fragment row counts, excluding deleted rows
         let fragment_row_futures: Vec<_> = dataset
@@ -1807,13 +1793,18 @@ impl LanceNamespace for DirectoryNamespace {
             FragmentSummary::new(min, max, mean, pct(0.25), pct(0.50), pct(0.75), pct(0.99))
         };
 
-        // Count non-system indices
+        // Segments of the same logical index share a name.
         let indices = dataset.load_indices().await.map_err(|e| {
             Error::namespace_source(
                 format!("Failed to load indices for table at '{}': {}", table_uri, e).into(),
             )
         })?;
-        let num_indices = indices.iter().filter(|m| !is_system_index(m)).count() as i64;
+        let num_indices = indices
+            .iter()
+            .filter(|metadata| !is_system_index(metadata))
+            .map(|metadata| metadata.name.as_str())
+            .collect::<HashSet<_>>()
+            .len() as i64;
 
         let fragment_stats = FragmentStats::new(num_fragments, num_small_fragments, lengths);
         Ok(GetTableStatsResponse::new(
@@ -1857,28 +1848,7 @@ impl LanceNamespace for DirectoryNamespace {
         let verbose = request.verbose.unwrap_or(false);
 
         let mut scanner = dataset.scan();
-        Self::apply_query_params_to_scanner(
-            &mut scanner,
-            request.query.filter.as_deref(),
-            request.query.columns.as_deref(),
-            request.query.vector_column.as_deref(),
-            &request.query.vector,
-            request.query.k,
-            request.query.offset,
-            request.query.prefilter,
-            request.query.bypass_vector_index,
-            request.query.nprobes,
-            request.query.minimum_nprobes,
-            request.query.maximum_nprobes,
-            request.query.ef,
-            request.query.refine_factor,
-            request.query.distance_type.as_deref(),
-            request.query.fast_search,
-            request.query.with_row_id,
-            request.query.lower_bound,
-            request.query.upper_bound,
-            "explain_table_query_plan",
-        )?;
+        Self::apply_query_params_to_scanner(&mut scanner, &request.query)?;
 
         scanner.explain_plan(verbose).await.map_err(|e| {
             Error::namespace_source(
@@ -1906,29 +1876,9 @@ impl LanceNamespace for DirectoryNamespace {
             )
             .await?;
 
+        let query = query_request_for_analysis(request);
         let mut scanner = dataset.scan();
-        Self::apply_query_params_to_scanner(
-            &mut scanner,
-            request.filter.as_deref(),
-            request.columns.as_deref(),
-            request.vector_column.as_deref(),
-            &request.vector,
-            request.k,
-            request.offset,
-            request.prefilter,
-            request.bypass_vector_index,
-            request.nprobes,
-            request.minimum_nprobes,
-            request.maximum_nprobes,
-            request.ef,
-            request.refine_factor,
-            request.distance_type.as_deref(),
-            request.fast_search,
-            request.with_row_id,
-            request.lower_bound,
-            request.upper_bound,
-            "analyze_table_query_plan",
-        )?;
+        Self::apply_query_params_to_scanner(&mut scanner, &query)?;
 
         scanner.analyze_plan().await.map_err(|e| {
             Error::namespace_source(
@@ -2235,188 +2185,9 @@ impl LanceNamespace for DirectoryNamespace {
             .load_branch_dataset(&table_uri, branch, request.version, "query_table")
             .await?;
 
-        // Build scanner
         let mut scanner = dataset.scan();
 
-        let query_array =
-            Self::query_vector_array(&request.vector, request.offset).map_err(|e| {
-                NamespaceError::InvalidInput {
-                    message: format!("Invalid vector search for query_table: {}", e),
-                }
-            })?;
-        let has_vector_query = query_array.is_some();
-
-        // Apply prefilter setting (must be set before nearest)
-        if let Some(prefilter) = request.prefilter {
-            scanner.prefilter(prefilter);
-        }
-
-        // Apply vector search if query vector is provided
-        if let Some(query_array) = query_array {
-            let vector_column = request.vector_column.as_deref().unwrap_or("vector");
-
-            let k = if request.k > 0 {
-                request.k as usize
-            } else {
-                10
-            };
-            scanner
-                .nearest(vector_column, query_array.as_ref(), k)
-                .map_err(|e| NamespaceError::InvalidInput {
-                    message: format!("Invalid vector search: {:?}", e),
-                })?;
-
-            // Apply distance type if specified
-            if let Some(ref distance_type) = request.distance_type {
-                let metric = match distance_type.to_lowercase().as_str() {
-                    "l2" | "euclidean" => MetricType::L2,
-                    "cosine" => MetricType::Cosine,
-                    "dot" | "inner_product" => MetricType::Dot,
-                    "hamming" => MetricType::Hamming,
-                    _ => {
-                        return Err(NamespaceError::InvalidInput {
-                            message: format!("Unknown distance type: {}", distance_type),
-                        }
-                        .into());
-                    }
-                };
-                scanner.distance_metric(metric);
-            }
-
-            apply_probe_bounds(
-                &mut scanner,
-                request.nprobes,
-                request.minimum_nprobes,
-                request.maximum_nprobes,
-            )?;
-
-            // Apply ef (HNSW search effort) if specified
-            if let Some(ef) = request.ef {
-                scanner.ef(ef as usize);
-            }
-
-            // Apply refine_factor if specified
-            if let Some(refine_factor) = request.refine_factor {
-                scanner.refine(refine_factor as u32);
-            }
-
-            // Apply distance bounds if specified
-            if request.lower_bound.is_some() || request.upper_bound.is_some() {
-                scanner.distance_range(request.lower_bound, request.upper_bound);
-            }
-
-            // Apply use_index (inverse of bypass_vector_index)
-            if let Some(bypass) = request.bypass_vector_index {
-                scanner.use_index(!bypass);
-            }
-
-            // Apply fast_search if specified
-            if request.fast_search == Some(true) {
-                scanner.fast_search();
-            }
-        }
-
-        // Apply full text search if specified
-        if let Some(ref fts_query) = request.full_text_query {
-            // Handle string_query (simple string FTS)
-            if let Some(ref string_query) = fts_query.string_query {
-                let mut fts = FullTextSearchQuery::new(string_query.query.clone());
-
-                // Apply column filter if specified
-                if let Some(ref columns) = string_query.columns
-                    && !columns.is_empty()
-                {
-                    fts = fts
-                        .with_columns(columns)
-                        .map_err(|e| NamespaceError::InvalidInput {
-                            message: format!("Invalid FTS columns: {:?}", e),
-                        })?;
-                }
-
-                scanner
-                    .full_text_search(fts)
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid full text search: {:?}", e),
-                    })?;
-            } else if let Some(ref structured_query) = fts_query.structured_query {
-                // Structured FTS: map the namespace query model into the engine FtsQuery.
-                let engine_query = build_engine_fts_query(&structured_query.query)?;
-                let fts = FullTextSearchQuery::new_query(engine_query);
-                scanner
-                    .full_text_search(fts)
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid full text search: {:?}", e),
-                    })?;
-            }
-        }
-
-        // Apply column projection if specified
-        if let Some(ref columns) = request.columns {
-            if let Some(ref column_names) = columns.column_names
-                && !column_names.is_empty()
-            {
-                scanner
-                    .project(column_names)
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid column projection: {:?}", e),
-                    })?;
-            } else if let Some(ref column_aliases) = columns.column_aliases
-                && !column_aliases.is_empty()
-            {
-                // column_aliases is HashMap<String, String> where key is alias, value is SQL expression
-                let transform_pairs: Vec<(String, String)> = column_aliases
-                    .iter()
-                    .map(|(alias, sql)| (alias.clone(), sql.clone()))
-                    .collect();
-                scanner
-                    .project_with_transform(
-                        &transform_pairs
-                            .iter()
-                            .map(|(a, s)| (a.as_str(), s.as_str()))
-                            .collect::<Vec<_>>(),
-                    )
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid column alias expression: {:?}", e),
-                    })?;
-            }
-        }
-
-        // Apply filter if specified
-        if let Some(ref filter) = request.filter
-            && !filter.is_empty()
-        {
-            scanner
-                .filter(filter)
-                .map_err(|e| NamespaceError::InvalidInput {
-                    message: format!("Invalid filter expression: {:?}", e),
-                })?;
-        }
-
-        // Apply with_row_id if requested
-        if request.with_row_id == Some(true) {
-            scanner.with_row_id();
-        }
-
-        // Apply limit if specified (k is the number of results to return)
-        // k == 0 means no limit, but an offset still applies
-        // Note: For vector search, limit is already applied via nearest()
-        if !has_vector_query && (request.k > 0 || request.offset.is_some()) {
-            let limit = (request.k > 0).then_some(request.k as i64);
-            let offset = request.offset.map(|o| o as i64);
-            scanner
-                .limit(limit, offset)
-                .map_err(|e| NamespaceError::InvalidInput {
-                    message: format!("Invalid limit/offset: {:?}", e),
-                })?;
-        } else if has_vector_query && request.offset.is_some() {
-            // For vector search, offset is handled separately
-            let offset = request.offset.map(|o| o as i64);
-            scanner
-                .limit(None, offset)
-                .map_err(|e| NamespaceError::InvalidInput {
-                    message: format!("Invalid offset: {:?}", e),
-                })?;
-        }
+        Self::apply_query_params_to_scanner(&mut scanner, &request)?;
 
         // Execute the scan and collect results
         let batch = scanner

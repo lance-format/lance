@@ -692,40 +692,108 @@ impl MiniBlockDecompressor for FsstMiniBlockDecompressor {
             .checked_mul(8)
     }
 
-    fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
-        let decompressor = get_fsst_decompressor(&self.decompressor)?;
+    fn allocates_output(&self) -> bool {
+        true
+    }
 
-        // Step 1. decompress data using `BinaryMiniBlockDecompressor`
-        let compressed_data_block = self.inner_decompressor.decompress(data, num_values)?;
+    fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
+        self.decompress_range(data, num_values, 0..num_values)
+    }
+
+    fn decompress_range(
+        &self,
+        data: Vec<LanceBuffer>,
+        num_values: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<DataBlock> {
+        if range.start > range.end || range.end > num_values {
+            return Err(Error::corrupt_file_named(
+                "fsst mini-block",
+                format!(
+                    "selection {:?} exceeds {} values in fsst mini-block chunk",
+                    range, num_values
+                ),
+            ));
+        }
+        let decompressor = get_fsst_decompressor(&self.decompressor)?;
+        let selected_values = range.end - range.start;
+
+        // Step 1. decompress selected range using the inner mini-block decompressor
+        let compressed_data_block = self
+            .inner_decompressor
+            .decompress_range(data, num_values, range)?;
         let DataBlock::VariableWidth(compressed_data_block) = compressed_data_block else {
-            panic!("BinaryMiniBlockDecompressor should output VariableWidth DataBlock")
+            return Err(Error::corrupt_file_named(
+                "fsst mini-block",
+                "FSST inner mini-block decompressor must output VariableWidth DataBlock",
+            ));
         };
 
-        // Step 2. FSST decompress using the pre-parsed symbol table
+        // Step 2. FSST decompress only the selected range using the pre-parsed symbol table
         let bytes = compressed_data_block.data.as_ref();
-        let num_offsets = (num_values + 1) as usize;
-        let (decompress_bytes_buf, decompress_offset_buf) =
-            if compressed_data_block.bits_per_offset == 64 {
+        let num_offsets = usize::try_from(selected_values)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "fsst mini-block",
+                    format!("FSST selection count {selected_values} overflows usize"),
+                )
+            })?;
+        let (mut decompress_bytes_buf, decompress_offset_buf) = match compressed_data_block
+            .bits_per_offset
+        {
+            64 => {
                 let offsets = compressed_data_block.offsets.borrow_to_typed_slice::<i64>();
-                let offsets = &offsets.as_ref()[..num_offsets.min(offsets.len())];
+                let offsets = offsets.as_ref();
+                if offsets.len() < num_offsets {
+                    return Err(Error::corrupt_file_named(
+                        "fsst mini-block",
+                        format!(
+                            "FSST inner mini-block returned {} offsets, expected at least {num_offsets}",
+                            offsets.len()
+                        ),
+                    ));
+                }
                 let (bytes_buf, offset_buf) = decompressor
-                    .decompress_into(bytes, offsets)
+                    .decompress_into(bytes, &offsets[..num_offsets])
                     .map_err(map_fsst_error)?;
                 (bytes_buf, LanceBuffer::reinterpret_vec(offset_buf))
-            } else {
+            }
+            32 => {
                 let offsets = compressed_data_block.offsets.borrow_to_typed_slice::<i32>();
-                let offsets = &offsets.as_ref()[..num_offsets.min(offsets.len())];
+                let offsets = offsets.as_ref();
+                if offsets.len() < num_offsets {
+                    return Err(Error::corrupt_file_named(
+                        "fsst mini-block",
+                        format!(
+                            "FSST inner mini-block returned {} offsets, expected at least {num_offsets}",
+                            offsets.len()
+                        ),
+                    ));
+                }
                 let (bytes_buf, offset_buf) = decompressor
-                    .decompress_into(bytes, offsets)
+                    .decompress_into(bytes, &offsets[..num_offsets])
                     .map_err(map_fsst_error)?;
                 (bytes_buf, LanceBuffer::reinterpret_vec(offset_buf))
-            };
+            }
+            bits => {
+                return Err(Error::corrupt_file_named(
+                    "fsst mini-block",
+                    format!("unsupported FSST offset width {bits}"),
+                ));
+            }
+        };
+
+        // Release unused 8x decompression headroom so `allocates_output() == true`
+        // upholds exact capacity without pinning oversized buffers.
+        decompress_bytes_buf.shrink_to_fit();
 
         Ok(DataBlock::VariableWidth(VariableWidthBlock {
             data: LanceBuffer::from(decompress_bytes_buf),
             offsets: decompress_offset_buf,
             bits_per_offset: compressed_data_block.bits_per_offset,
-            num_values,
+            num_values: selected_values,
             block_info: BlockInfo::new(),
         }))
     }
@@ -1063,5 +1131,247 @@ mod tests {
             "compressed {} bytes",
             compressor.input_bytes.load(Ordering::Relaxed)
         );
+    }
+
+    #[test]
+    fn test_fsst_miniblock_decompress_range_and_allocates_output() {
+        use crate::compression::MiniBlockDecompressor;
+        use crate::data::VariableWidthBlock;
+        use crate::encodings::physical::binary::BinaryMiniBlockDecompressor;
+        use crate::format::pb23 as metadata;
+
+        fn encode_fsst_legacy_chunk(
+            values: &[&str],
+            bits_per_offset: u8,
+        ) -> (LanceBuffer, Vec<u8>) {
+            let mut raw = Vec::new();
+            let mut symbol_table = vec![0_u8; FSST_SYMBOL_TABLE_SIZE];
+            let chunk = if bits_per_offset == 64 {
+                let mut offs = Vec::with_capacity(values.len() + 1);
+                offs.push(0_i64);
+                for s in values {
+                    raw.extend_from_slice(s.as_bytes());
+                    offs.push(raw.len() as i64);
+                }
+                let (fsst_bytes, fsst_offsets) =
+                    fsst::fsst::compress_into(&mut symbol_table, &raw, &offs).unwrap();
+                let bytes_start = (fsst_offsets.len() * std::mem::size_of::<u64>()) as u64;
+                let mut buf = Vec::with_capacity(bytes_start as usize + fsst_bytes.len());
+                for off in fsst_offsets {
+                    buf.extend_from_slice(&(off as u64 + bytes_start).to_le_bytes());
+                }
+                buf.extend_from_slice(&fsst_bytes);
+                while !buf.len().is_multiple_of(8) {
+                    buf.push(0);
+                }
+                buf
+            } else {
+                let mut offs = Vec::with_capacity(values.len() + 1);
+                offs.push(0_i32);
+                for s in values {
+                    raw.extend_from_slice(s.as_bytes());
+                    offs.push(raw.len() as i32);
+                }
+                let (fsst_bytes, fsst_offsets) =
+                    fsst::fsst::compress_into(&mut symbol_table, &raw, &offs).unwrap();
+                let bytes_start = (fsst_offsets.len() * std::mem::size_of::<u32>()) as u32;
+                let mut buf = Vec::with_capacity(bytes_start as usize + fsst_bytes.len());
+                for off in fsst_offsets {
+                    buf.extend_from_slice(&(off as u32 + bytes_start).to_le_bytes());
+                }
+                buf.extend_from_slice(&fsst_bytes);
+                while !buf.len().is_multiple_of(8) {
+                    buf.push(0);
+                }
+                buf
+            };
+            (LanceBuffer::from(chunk), symbol_table)
+        }
+
+        fn extract_strings(block: &VariableWidthBlock) -> Vec<String> {
+            let bytes = block.data.as_ref();
+            let n = block.num_values as usize;
+            if block.bits_per_offset == 64 {
+                let offs = block.offsets.borrow_to_typed_slice::<i64>();
+                (0..n)
+                    .map(|i| {
+                        let s = offs.as_ref()[i] as usize;
+                        let e = offs.as_ref()[i + 1] as usize;
+                        String::from_utf8(bytes[s..e].to_vec()).unwrap()
+                    })
+                    .collect()
+            } else {
+                let offs = block.offsets.borrow_to_typed_slice::<i32>();
+                (0..n)
+                    .map(|i| {
+                        let s = offs.as_ref()[i] as usize;
+                        let e = offs.as_ref()[i + 1] as usize;
+                        String::from_utf8(bytes[s..e].to_vec()).unwrap()
+                    })
+                    .collect()
+            }
+        }
+
+        // Use > 32 KiB raw payload (~60 KiB) so FSST actually trains a symbol table and
+        // activates `decoder_switch_on == true` (making the `shrink_to_fit()` exact-capacity
+        // assertion genuinely non-vacuous).
+        let owned_strings: Vec<String> = (0..1024)
+            .map(|i| {
+                if i % 17 == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "https://example.org/users/{i:04}/events/stream_payload_record_{}",
+                        i % 13
+                    )
+                }
+            })
+            .collect();
+        let raw_payload_bytes: usize = owned_strings.iter().map(String::len).sum();
+        assert!(
+            raw_payload_bytes > 32 * 1024,
+            "FSST test corpus must exceed 32 KiB compression threshold"
+        );
+        let refs: Vec<&str> = owned_strings.iter().map(String::as_str).collect();
+        let chunk_values = refs.len() as u64;
+
+        for bits_per_offset in [32_u8, 64_u8] {
+            let (chunk_buf, symbol_table) = encode_fsst_legacy_chunk(&refs, bits_per_offset);
+            let offsets_header_bytes = (refs.len() + 1) * (bits_per_offset as usize / 8);
+            assert!(
+                chunk_buf.len() < offsets_header_bytes + raw_payload_bytes,
+                "FSST compression must be active (compressed={}, raw+offsets={})",
+                chunk_buf.len(),
+                offsets_header_bytes + raw_payload_bytes
+            );
+            let inner: Box<dyn MiniBlockDecompressor> =
+                Box::new(BinaryMiniBlockDecompressor::new(bits_per_offset).unwrap());
+            let decompressor = FsstMiniBlockDecompressor::new(
+                &metadata::Fsst {
+                    symbol_table: symbol_table.into(),
+                    values: None,
+                },
+                inner,
+            );
+            assert!(decompressor.allocates_output());
+
+            let input_start = chunk_buf.as_ptr() as usize;
+            let input_end = input_start + chunk_buf.len();
+
+            let full = decompressor
+                .decompress(vec![chunk_buf.clone()], chunk_values)
+                .unwrap();
+            let DataBlock::VariableWidth(full_vw) = full else {
+                panic!("expected VariableWidth");
+            };
+            let full_strings = extract_strings(&full_vw);
+            assert_eq!(full_strings, owned_strings);
+
+            let ranges = [
+                0..0,
+                7..7,
+                chunk_values..chunk_values,
+                0..1,
+                1..2,
+                17..18,
+                (chunk_values - 1)..chunk_values,
+                3..19,
+                0..chunk_values,
+            ];
+            for r in ranges {
+                let sub = decompressor
+                    .decompress_range(vec![chunk_buf.clone()], chunk_values, r.clone())
+                    .unwrap();
+                let DataBlock::VariableWidth(sub_vw) = sub else {
+                    panic!("expected VariableWidth");
+                };
+                assert_eq!(sub_vw.bits_per_offset, bits_per_offset);
+                assert_eq!(sub_vw.num_values, r.end - r.start);
+                assert_eq!(
+                    extract_strings(&sub_vw),
+                    full_strings[r.start as usize..r.end as usize]
+                );
+
+                // Verify `allocates_output() == true` exact capacity and non-pinning.
+                let data_arrow = sub_vw.data.into_buffer();
+                assert_eq!(
+                    data_arrow.capacity(),
+                    data_arrow.len(),
+                    "FSST data buffer must have exact capacity for range {r:?}"
+                );
+                if !data_arrow.is_empty() {
+                    let ptr = data_arrow.as_ptr() as usize;
+                    assert!(
+                        ptr < input_start || ptr >= input_end,
+                        "FSST data buffer must not pin input chunk"
+                    );
+                }
+                let offs_arrow = sub_vw.offsets.into_buffer();
+                assert_eq!(
+                    offs_arrow.capacity(),
+                    offs_arrow.len(),
+                    "FSST offsets buffer must have exact capacity for range {r:?}"
+                );
+                let offs_ptr = offs_arrow.as_ptr() as usize;
+                assert!(
+                    offs_ptr < input_start || offs_ptr >= input_end,
+                    "FSST offsets buffer must not pin input chunk"
+                );
+            }
+
+            // Out-of-bounds and inverted ranges must return CorruptFile, never panic.
+            for bad in [
+                chunk_values..(chunk_values + 1),
+                std::ops::Range { start: 5, end: 3 },
+                0..(chunk_values + 1),
+            ] {
+                let err = decompressor
+                    .decompress_range(vec![chunk_buf.clone()], chunk_values, bad)
+                    .unwrap_err();
+                assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+            }
+        }
+
+        // Verify `decoder_switch_on == false` (tiny input below FSST compression threshold)
+        // still returns exact-capacity, non-pinning buffers.
+        let (raw_buf, passthrough_table) = encode_fsst_legacy_chunk(&["abc", "", "xyz"], 32);
+        let passthrough = FsstMiniBlockDecompressor::new(
+            &metadata::Fsst {
+                symbol_table: passthrough_table.clone().into(),
+                values: None,
+            },
+            Box::new(BinaryMiniBlockDecompressor::new(32).unwrap()),
+        );
+        let DataBlock::VariableWidth(sub) = passthrough
+            .decompress_range(vec![raw_buf.clone()], 3, 1..3)
+            .unwrap()
+        else {
+            panic!("expected VariableWidth");
+        };
+        assert_eq!(extract_strings(&sub), vec!["", "xyz"]);
+        let raw_ptr_start = raw_buf.as_ptr() as usize;
+        let raw_ptr_end = raw_ptr_start + raw_buf.len();
+        let data_arrow = sub.data.into_buffer();
+        assert_eq!(data_arrow.capacity(), data_arrow.len());
+        let data_ptr = data_arrow.as_ptr() as usize;
+        assert!(data_ptr < raw_ptr_start || data_ptr >= raw_ptr_end);
+
+        // Non-VariableWidth inner decompressor must return CorruptFile instead of panicking.
+        let fixed_inner: Box<dyn MiniBlockDecompressor> = Box::new(
+            crate::encodings::physical::value::ValueDecompressor::from_flat(&metadata::Flat {
+                bits_per_value: 32,
+            }),
+        );
+        let bad_fsst = FsstMiniBlockDecompressor::new(
+            &metadata::Fsst {
+                symbol_table: passthrough_table.into(),
+                values: None,
+            },
+            fixed_inner,
+        );
+        let err = bad_fsst
+            .decompress_range(vec![LanceBuffer::from(vec![0_u8; 16])], 4, 0..2)
+            .unwrap_err();
+        assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
     }
 }
