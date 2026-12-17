@@ -58,23 +58,24 @@ the full list of known `lance.` configuration keys and their meanings.
 
 ### Table UUID
 
-Table identity is opt-in at creation. The manifest must contain `table_uuid` if and only if
-the [writer flag](versioning.md) `FLAG_TABLE_UUID` is set. Bit 26 of `reader_feature_flags`
-must be clear. By default, writers leave both the UUID and the writer flag unset.
+`table_uuid` is an optional, persistent identifier for a table, independent of its
+location and version.
 
-When enabled, the writer must generate a new random UUID for the first committed manifest,
-even when reusing a previous table's location. The nil UUID is invalid. Readers must accept
-any non-nil UUID regardless of its version.
+Table UUIDs are opt-in at creation. When enabled, writers must generate a new random
+UUID for the first committed manifest. The nil UUID is invalid. Readers must accept
+any non-nil UUID.
 
-Subsequent commits, including overwrites and detached commits, and branches must preserve
-the UUID or its absence. Independent shallow and deep clones inherit whether the feature
-is enabled. An enabled clone must generate its own random UUID.
+The manifest must contain `table_uuid` if and only if the [writer flag](versioning.md)
+`FLAG_TABLE_UUID` is set. Bit 26 of `reader_feature_flags` must be clear.
 
-A restore must preserve the current manifest's UUID, including its absence. It must fail
-if the target has a UUID and the current manifest has a different UUID or none.
-A target without a UUID leaves the current identity unchanged.
+All subsequent versions and branches must preserve the UUID or its absence.
+Shallow and deep clones inherit whether the feature is enabled. Each enabled clone
+must generate its own random UUID.
 
-Two absent UUIDs do not establish that two snapshots belong to the same table.
+A restore must preserve the current table's UUID or its absence. It must fail
+if the target has a UUID and the current table has a different UUID or none.
+
+Two absent UUIDs do not establish table identity.
 This specification does not yet define how to add a UUID to an existing table.
 
 ## Schema & Fields
