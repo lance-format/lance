@@ -132,6 +132,9 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
     table = pa.table({"x": bfloat16_array([1.0, 2.5, None, 4.0]), "i": [1, 2, 3, 4]})
     df = table.to_pandas()
 
+    pos = df["i"].to_numpy().argmax()
+    assert df["x"].iloc[pos] == BFloat16(4.0)
+    assert df["x"].iloc[np.int64(-2)] is None
     assert df.head(2)["x"].tolist() == [BFloat16(1.0), BFloat16(2.5)]
     assert df.copy()["x"].tolist() == [
         BFloat16(1.0),

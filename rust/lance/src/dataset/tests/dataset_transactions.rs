@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 use crate::dataset::write::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
+use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
 use arrow_array::Array;
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -1870,9 +1871,17 @@ async fn test_restore_from_rejects_a_concurrent_commit(#[case] commit: Concurren
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum CommitPause {
+    Before,
+    AfterPublication,
+    BeforeAndAfterConflict,
+}
+
 #[derive(Debug)]
 struct GateNextCommitHandler {
     inner: Arc<dyn CommitHandler>,
+    pause_at: CommitPause,
     gate_next: AtomicBool,
     entered: Notify,
     release: Notify,
@@ -1908,11 +1917,13 @@ impl CommitHandler for GateNextCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<ManifestTransaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        if self.gate_next.swap(false, Ordering::SeqCst) {
+        let pause = self.gate_next.swap(false, Ordering::SeqCst);
+        if pause && self.pause_at != CommitPause::AfterPublication {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        self.inner
+        let result = self
+            .inner
             .commit(
                 manifest,
                 indices,
@@ -1922,8 +1933,67 @@ impl CommitHandler for GateNextCommitHandler {
                 naming_scheme,
                 transaction,
             )
-            .await
+            .await;
+        if pause
+            && (self.pause_at == CommitPause::AfterPublication
+                || (self.pause_at == CommitPause::BeforeAndAfterConflict
+                    && matches!(result, Err(CommitError::CommitConflict))))
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        result
     }
+}
+
+#[rstest::rstest]
+#[case::acknowledged(false)]
+#[case::lost_acknowledgement(true)]
+#[tokio::test]
+async fn test_reader_before_commit_acknowledgement(#[case] lose_ack: bool) {
+    let dir = TempStrDir::default();
+    let first = record_batch!(("id", Int32, [1, 2])).unwrap();
+    let base = InsertBuilder::new(dir.as_str())
+        .execute(vec![first.clone()])
+        .await
+        .unwrap();
+    let inner = Arc::new(AmbiguousCommitHandler::default());
+    if lose_ack {
+        inner.fail_next(AmbiguousFailure::LandAndError);
+    }
+    let gate = Arc::new(GateNextCommitHandler {
+        inner,
+        pause_at: CommitPause::AfterPublication,
+        gate_next: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        commit_handler: Some(gate.clone()),
+        ..Default::default()
+    };
+    let writer = InsertBuilder::new(dir.as_str()).with_params(&params);
+    let published = record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            writer.execute(vec![record_batch!(("id", Int32, [3, 4])).unwrap()]),
+            async {
+                gate.entered.notified().await;
+                let reader = Dataset::open(dir.as_str()).await.unwrap();
+                assert_eq!(reader.version_id(), 2);
+                assert_eq!(reader.scan().try_into_batch().await.unwrap(), published);
+                assert_eq!(base.scan().try_into_batch().await.unwrap(), first);
+                gate.release.notify_one();
+            }
+        )
+    })
+    .await
+    .expect("writer must reach the acknowledgement boundary");
+    assert_eq!(result.unwrap().version_id(), 2);
+    let latest = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(latest.versions().await.unwrap().len(), 2);
+    assert_eq!(latest.scan().try_into_batch().await.unwrap(), published);
 }
 
 async fn stage_one_row_update(dir: &str) -> (Dataset, UncommittedMergeInsert) {
@@ -1963,6 +2033,7 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
 
     let handler = Arc::new(GateNextCommitHandler {
         inner: Arc::new(ConditionalPutCommitHandler),
+        pause_at: CommitPause::BeforeAndAfterConflict,
         gate_next: AtomicBool::new(true),
         entered: Notify::new(),
         release: Notify::new(),
@@ -1995,6 +2066,23 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
         dataset.delete("id = 2").await.unwrap();
     }
     handler.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::select! {
+            _ = handler.entered.notified() => {}
+            result = &mut commit => panic!("expected a conflict before retry: {result:?}"),
+        }
+    })
+    .await
+    .expect("losing publication must report a conflict");
+    let observer = Dataset::open(dir.as_str()).await.unwrap();
+    let winning_rows = if restore {
+        vec![(0, 0), (1, 0), (2, 0), (3, 0)]
+    } else {
+        vec![(1, 0), (3, 0)]
+    };
+    assert_eq!(observer.version_id(), 3);
+    assert_eq!(sorted_id_values(&observer).await, winning_rows);
+    handler.release.notify_one();
     let committed = commit
         .await
         .expect("expected staged disjoint rows to commit after retry");
@@ -2005,6 +2093,10 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
         vec![(1, 10), (3, 0)]
     };
     assert_eq!(sorted_id_values(&committed).await, expected);
+    assert_eq!(sorted_id_values(&observer).await, winning_rows);
+    let latest = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(latest.version_id(), 4);
+    assert_eq!(sorted_id_values(&latest).await, expected);
 }
 
 async fn sorted_id_values(dataset: &Dataset) -> Vec<(i32, i32)> {
@@ -2176,6 +2268,7 @@ async fn test_restore_from_does_not_rebase_after_predecessor_validation() {
     let (dir, _) = restore_fence_dataset().await;
     let handler = Arc::new(GateNextCommitHandler {
         inner: Arc::new(ConditionalPutCommitHandler),
+        pause_at: CommitPause::Before,
         gate_next: AtomicBool::new(false),
         entered: Notify::new(),
         release: Notify::new(),
@@ -2236,6 +2329,7 @@ async fn test_staged_commit_after_a_scan_does_not_rebase_past_a_racer() {
     let (dir, dataset) = restore_fence_dataset().await;
     let handler = Arc::new(GateNextCommitHandler {
         inner: Arc::new(ConditionalPutCommitHandler),
+        pause_at: CommitPause::BeforeAndAfterConflict,
         gate_next: AtomicBool::new(false),
         entered: Notify::new(),
         release: Notify::new(),
@@ -2275,12 +2369,30 @@ async fn test_staged_commit_after_a_scan_does_not_rebase_past_a_racer() {
         .unwrap();
 
     handler.release.notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        handler.entered.notified(),
+    )
+    .await
+    .expect("losing publication must report a conflict");
+    let observer = reopen(&dir).await;
+    assert_eq!(observer.version_id(), 3);
+    let winning_rows = observer.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        winning_rows["id"].as_primitive::<Int32Type>().values(),
+        &[1, 2, 4]
+    );
+    handler.release.notify_one();
     let error = commit.await.unwrap().unwrap_err();
     assert!(
         matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
         "staged commit must not rebase after a scan: {error:?}"
     );
 
+    assert_eq!(
+        observer.scan().try_into_batch().await.unwrap(),
+        winning_rows
+    );
     let latest = reopen(&dir).await;
     assert_eq!(latest.version().version, 3);
     let rows = latest.scan().try_into_batch().await.unwrap();

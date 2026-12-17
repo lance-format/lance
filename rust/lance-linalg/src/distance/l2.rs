@@ -89,6 +89,42 @@ pub fn l2_f32(x: &[f32], y: &[f32]) -> f32 {
     f32::l2(x, y)
 }
 
+/// Pairwise squared-L2 reduction for one operation on float32 vectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum F32L2Kernel {
+    #[default]
+    Standard,
+    /// Use four independent FMA chains on the AVX2 tier. Other tiers use the standard kernel.
+    FourAccumulators,
+}
+
+impl F32L2Kernel {
+    /// Score one pair of equal-length vectors.
+    pub fn pair(self) -> super::DistanceFunc<f32> {
+        match self {
+            Self::Standard => f32::l2,
+            Self::FourAccumulators => |x, y| {
+                assert_equal_lengths(x.len(), y.len());
+                L2_F32_FOUR_ACCUMULATORS.get().call(x, y)
+            },
+        }
+    }
+
+    /// Score selected rows using exactly the same reduction as `pair`.
+    pub fn pair_batch(self) -> fn(&[f32], &[f32], usize, &mut [f32]) {
+        match self {
+            Self::Standard => f32::l2_pair_batch_into,
+            Self::FourAccumulators => |x, batch, dimension, output| {
+                assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+                let kernel = L2_F32_FOUR_ACCUMULATORS.get();
+                for (score, row) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+                    *score = kernel.call(x, row);
+                }
+            },
+        }
+    }
+}
+
 /// Calculate L2 distance between two uint8 slices.
 ///
 /// # Panics
@@ -539,6 +575,25 @@ lance_core::dispatch! {
         {
             &[
                 x86::L2_F32_AVX512,
+                x86::L2_F32_AVX_FMA,
+                x86::L2_F32_AVX,
+                L2_F32_SCALAR,
+            ]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[L2_F32_SCALAR]
+        }
+    };
+}
+
+lance_core::dispatch! {
+    static L2_F32_FOUR_ACCUMULATORS: Dispatch<PairKernel> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                x86::L2_F32_AVX512,
+                x86::L2_F32_AVX2_FMA_4ACC,
                 x86::L2_F32_AVX_FMA,
                 x86::L2_F32_AVX,
                 L2_F32_SCALAR,
@@ -1446,6 +1501,45 @@ mod x86 {
     }
 
     lance_core::target_kernel! {
+        #[target_features("avx2", "fma")]
+        #[candidate(pub(super) L2_F32_AVX2_FMA_4ACC: PairKernel)]
+        #[inline]
+        fn l2_f32_avx2_fma_4acc(x: &[f32], y: &[f32]) -> f32 {
+            let dim = x.len().min(y.len());
+            if dim < 32 {
+                return l2_f32_avx_fma(x, y);
+            }
+            let accumulate = |sum, x: &[f32; 8], y: &[f32; 8]| {
+                // SAFETY: Each input holds eight floats and loadu permits any alignment.
+                let (x, y) = unsafe { (_mm256_loadu_ps(x.as_ptr()), _mm256_loadu_ps(y.as_ptr())) };
+                let diff = _mm256_sub_ps(x, y);
+                _mm256_fmadd_ps(diff, diff, sum)
+            };
+            // Four eight-lane FMAs cover 32 coordinates without a loop-carried dependency between chains.
+            let (x, x_tail) = x[..dim].as_chunks::<8>();
+            let (y, y_tail) = y[..dim].as_chunks::<8>();
+            let (x, x_rem) = x.as_chunks::<4>();
+            let (y, y_rem) = y.as_chunks::<4>();
+            let mut sums = [_mm256_setzero_ps(); 4];
+            for (x, y) in x.iter().zip(y) {
+                for i in 0..4 {
+                    sums[i] = accumulate(sums[i], &x[i], &y[i]);
+                }
+            }
+            let mut sum = _mm256_add_ps(
+                _mm256_add_ps(sums[0], sums[1]),
+                _mm256_add_ps(sums[2], sums[3]),
+            );
+            for (x, y) in x_rem.iter().zip(y_rem) {
+                sum = accumulate(sum, x, y);
+            }
+            let tail: f32 = x_tail.iter().zip(y_tail).map(|(&a, &b)| (a - b) * (a - b)).sum();
+            // SAFETY: AVX2 includes the AVX instructions used by the horizontal sum.
+            (unsafe { hsum256_ps(sum) }) + tail
+        }
+    }
+
+    lance_core::target_kernel! {
         #[target_features("avx")]
         #[candidate(pub(super) L2_F32_AVX: PairKernel)]
         /// AVX-only path for f32 (no FMA): squared diff via `_mm256_mul_ps` + `_mm256_add_ps` for Sandy/Ivy Bridge.
@@ -1865,6 +1959,59 @@ mod tests {
         let mut distances = vec![0.0; to.len() / dimension];
         l2_distance_batch_into(from, to, dimension, &mut distances);
         distances
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn hnsw_build_avx2_reduction() {
+        let Some(kernel) = x86::L2_F32_AVX2_FMA_4ACC.kernel() else {
+            return;
+        };
+        let base = x86::L2_F32_AVX_FMA.kernel().unwrap();
+        let x: Vec<_> = (0..1032).map(|i| (i as f32 * 0.13).sin()).collect();
+        let y: Vec<_> = (0..1032).map(|i| (i as f32 * 0.37).cos()).collect();
+        for dim in (0..=96).chain([127, 128, 129, 959, 960, 1024]) {
+            for offset in 0..8 {
+                let x = &x[offset..][..dim];
+                let y = &y[7 - offset..][..dim];
+                let value = kernel.call(x, y);
+                if dim < 32 {
+                    assert_eq!(value.to_bits(), base.call(x, y).to_bits());
+                }
+                let exact: f64 = x
+                    .iter()
+                    .zip(y)
+                    .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                    .sum();
+                assert_relative_eq!(value, exact as f32, max_relative = 2e-6);
+            }
+        }
+        let x = [0.0; 128];
+        let mut y = [1.0; 128];
+        y[0] = 4096.0; // At 2^24, adding a single squared unit rounds down.
+        assert_eq!(kernel.call(&x, &y), 16_777_340.0);
+        assert_eq!(base.call(&x, &y), 16_777_328.0);
+        if x86::L2_F32_AVX512.kernel().is_none() {
+            assert_eq!(F32L2Kernel::FourAccumulators.pair()(&x, &y), 16_777_340.0);
+        }
+        y[127] = f32::INFINITY;
+        assert_eq!(kernel.call(&x, &y), f32::INFINITY);
+        y[127] = f32::NAN;
+        assert!(kernel.call(&x, &y).is_nan());
+    }
+
+    #[test]
+    fn hnsw_build_pair_batch_matches_pairs() {
+        let kernel = F32L2Kernel::FourAccumulators;
+        for dim in [1, 7, 31, 32, 33, 63, 128, 960] {
+            let query = vec![0.25; dim];
+            let rows: Vec<_> = (0..dim * 4).map(|i| (i as f32 * 0.73).sin()).collect();
+            let mut batch = [0.0; 4];
+            kernel.pair_batch()(&query, &rows, dim, &mut batch);
+            for (row, value) in rows.chunks_exact(dim).zip(batch) {
+                assert_eq!(value.to_bits(), kernel.pair()(&query, row).to_bits());
+            }
+        }
     }
 
     #[test]

@@ -150,6 +150,7 @@ pub use append_frag_reuse_transition::{AppendFragReuseTransition, FragReuseMappi
 pub(crate) use apply::TOMBSTONED_FIELD;
 pub use apply::{ApplyError, StepOutcome, WorkingManifest};
 pub use assert_cells_unchanged::AssertCellsUnchanged;
+pub(crate) use assert_cells_unchanged::is_assertable_field;
 pub use assert_unique_keys::AssertUniqueKeys;
 pub(super) use config_update::refresh_reserved_key_positions;
 pub use config_update::{ConfigUpdate, FieldMetadataUpdate};

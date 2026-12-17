@@ -282,6 +282,35 @@ pub async fn copy_blob_columns_with_initial_lock(
     initial_lock: Option<&InitialHistoryLock>,
     copy_parallelism: usize,
 ) -> Result<()> {
+    copy_blob_columns_with_requirements(
+        source,
+        store,
+        base,
+        uri,
+        manifest,
+        references.into_iter().map(|key| (key, true)),
+        seed_hook,
+        initial_lock,
+        copy_parallelism,
+    )
+    .await
+}
+
+/// Copy the objects identified by [`super::managed_clone_requirements`] and
+/// rebind registered descriptors even when an empty range has no source object.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn copy_blob_columns_with_requirements(
+    source: &Table,
+    store: Arc<ObjectStore>,
+    base: Path,
+    uri: &str,
+    manifest: &mut Manifest,
+    requirements: impl IntoIterator<Item = ((Option<u32>, String), bool)>,
+    seed_hook: Option<Arc<dyn WriteSeedHook>>,
+    initial_lock: Option<&InitialHistoryLock>,
+    copy_parallelism: usize,
+) -> Result<()> {
     let mut target = source.clone();
     target.state.object_store = store;
     target.state.base = base;
@@ -289,8 +318,8 @@ pub async fn copy_blob_columns_with_initial_lock(
     target.state.clear_base_object_stores();
     target.manifest = Arc::new(manifest.clone());
     let target = &target;
-    let copies: BlobCopies = stream::iter(references)
-        .map(|(id, uri)| async move {
+    let copies: BlobCopies = stream::iter(requirements)
+        .map(|((id, uri), required)| async move {
             let root = source.view().blob_base_path(id)?;
             let path = join_base_and_relative_path(&root, &uri)?;
             // Local objects keep their relative address, so their data files can be
@@ -302,14 +331,16 @@ pub async fn copy_blob_columns_with_initial_lock(
             };
             let target_path = join_base_and_relative_path(&target.state.base, &target_uri)?;
             let source_store = source.object_store(id).await?;
-            InitialHistoryLock::copy_file(
-                initial_lock,
-                &source_store,
-                &path,
-                &target.state.object_store,
-                &target_path,
-            )
-            .await?;
+            if required || source_store.exists(&path).await? {
+                InitialHistoryLock::copy_file(
+                    initial_lock,
+                    &source_store,
+                    &path,
+                    &target.state.object_store,
+                    &target_path,
+                )
+                .await?;
+            }
             Ok::<_, Error>(id.map(|_| ((id, uri), target_uri)))
         })
         .buffer_unordered(copy_parallelism.max(1))

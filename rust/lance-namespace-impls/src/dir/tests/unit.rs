@@ -3,6 +3,9 @@
 
 use super::*;
 use crate::context::{DynamicContextProvider, OperationInfo};
+use lance_namespace::models::{
+    AnalyzeTableQueryPlanRequest, Identity, QueryTableRequestFullTextQuery, StructuredFtsQuery,
+};
 
 /// The builder's three flags have supported combinations that must resolve to
 /// the same discovery behavior they had before the internal mode existed.
@@ -128,6 +131,42 @@ fn test_build_index_params_rejects_invalid_ivf_rq_num_bits(
         )),
         "unexpected error message: {message}"
     );
+}
+
+#[test]
+fn test_query_request_for_analysis_preserves_options() {
+    let expected = QueryTableRequest {
+        id: Some(vec!["documents".to_string()]),
+        branch: Some("review".to_string()),
+        version: Some(3),
+        identity: Some(Box::new(Identity {
+            api_key: Some("test-key".to_string()),
+            ..Default::default()
+        })),
+        context: Some([("request_id".to_string(), "review-test".to_string())].into()),
+        full_text_query: Some(Box::new(QueryTableRequestFullTextQuery {
+            structured_query: Some(Box::new(StructuredFtsQuery::new(ns_match_query(
+                "lance", "body",
+            )))),
+            ..Default::default()
+        })),
+        k: 7,
+        offset: Some(2),
+        ..Default::default()
+    };
+    let request = AnalyzeTableQueryPlanRequest {
+        id: expected.id.clone(),
+        branch: expected.branch.clone(),
+        version: expected.version,
+        identity: expected.identity.clone(),
+        context: expected.context.clone(),
+        full_text_query: expected.full_text_query.clone(),
+        k: expected.k,
+        offset: expected.offset,
+        ..Default::default()
+    };
+
+    assert_eq!(query_request_for_analysis(request), expected);
 }
 
 #[test]

@@ -94,8 +94,8 @@ The code profile changes the defaults and adds four flags:
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `split_identifiers` | `False` | Split identifiers such as `getUserName` into subwords (`get`, `User`, `Name`). |
-| `split_on_numerics` | `True` | Split subwords at letter/number boundaries (for example `value42` into `value` and `42`). |
+| `split_identifiers` | `False` | Split identifiers at underscores, case transitions, and boundaries between cased and uncased letters (for example `日本語Variable` into `日本語` and `Variable`). |
+| `split_on_numerics` | `True` | Split subwords at Unicode letter/number boundaries (for example `value42` into `value` and `42`, or `x²` into `x` and `²` before ASCII folding). |
 | `preserve_original` | `True` | Index the complete identifier in addition to its subwords. |
 | `index_operators` | `False` | Index operators such as `::`, `->`, and `!=`. |
 

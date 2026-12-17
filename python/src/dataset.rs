@@ -46,7 +46,7 @@ use lance::dataset::refs::{BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
-    FragmentSlice, MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
+    MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{
@@ -1598,14 +1598,7 @@ impl Dataset {
         }
 
         if let Some(fragment_slices) = fragment_slices {
-            let fragment_slices: Vec<FragmentSlice> = fragment_slices
-                .into_iter()
-                .map(|(fragment_id, row_offset, row_count)| FragmentSlice {
-                    fragment_id,
-                    row_offset,
-                    row_count,
-                })
-                .collect();
+            let fragment_slices = crate::scanner::fragment_slices(fragment_slices);
             rt().block_on(
                 Some(self_.py()),
                 scanner.with_fragment_slices(&fragment_slices),

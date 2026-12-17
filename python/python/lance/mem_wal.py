@@ -317,6 +317,37 @@ class ShardWriter:
         reader = _coerce_reader(keys, schema)
         self._raw.delete(reader, max_bytes=max_bytes)
 
+    def flush(self) -> None:
+        """Publish pending writes to this shard without closing the writer.
+
+        A durable :meth:`put` waits for the WAL. Call ``flush()`` when another
+        reader needs to see those writes through :meth:`LsmScanner.latest`.
+        This freezes the active MemTable and waits for it and any previously
+        frozen MemTables to be published as SSTables. Writes to the next
+        MemTable can proceed while this call waits. The wait has no timeout
+        and can continue indefinitely if SSTable writes keep retrying.
+
+        This does not merge SSTables into the base dataset. Frequent calls
+        can create many small SSTables.
+
+        Raises
+        ------
+        IOError
+            If the writer is closed, fenced by another writer, in WAL-only
+            mode, or reports a terminal flush failure.
+
+        Examples
+        --------
+        ::
+
+            with dataset.mem_wal_writer(shard_id) as writer:
+                writer.put(batch)
+                writer.flush()
+                rows = LsmScanner.latest(dataset).to_table()
+                writer.put(next_batch)
+        """
+        self._raw.flush()
+
     def close(self) -> None:
         """Flush and close the writer.
 

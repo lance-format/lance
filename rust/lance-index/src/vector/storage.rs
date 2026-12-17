@@ -45,6 +45,7 @@ use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::IoStats;
 use lance_io::spill::SpillStore;
 use lance_linalg::distance::DistanceType;
+use lance_linalg::distance::l2::F32L2Kernel;
 use lance_select::RowAddrMask;
 use prost::Message;
 use std::{
@@ -824,6 +825,11 @@ pub trait VectorStore: Send + Sync + Sized + Clone {
     fn to_batches(&self) -> Result<impl Iterator<Item = RecordBatch> + Send>;
 
     fn len(&self) -> usize;
+
+    /// Select the pairwise reduction for a temporary build store.
+    fn with_f32_l2(self, _kernel: F32L2Kernel) -> Self {
+        self
+    }
 
     /// Returns true if this graph is empty.
     fn is_empty(&self) -> bool {
