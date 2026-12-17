@@ -3,11 +3,14 @@
 
 //! Ordered ARRAY_AGG and STRING_AGG use DataFusion's sorted partial lists.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
-use arrow::compute::cast;
+use arrow::compute::{cast, interleave, take};
 use arrow_array::{
-    Array, ArrayRef, FixedSizeListArray, LargeListArray, MapArray, StructArray, cast::AsArray,
+    Array, ArrayRef, BinaryViewArray, DictionaryArray, FixedSizeListArray, LargeListArray,
+    MapArray, PrimitiveArray, StringViewArray, StructArray, cast::AsArray,
+    downcast_dictionary_array, new_empty_array, types::ArrowDictionaryKeyType,
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, FieldRef, Schema};
@@ -24,6 +27,7 @@ use datafusion::physical_plan::aggregates::AggregateMode;
 use lance_arrow::list::ListArrayExt;
 
 use crate::Error;
+use crate::dataset::merge_join::compact_dictionary_keys;
 
 // DataFusion 55 can reverse an aggregate to share a sort with another
 // measure. Its DISTINCT collection accumulator ignores the reversal flag,
@@ -124,13 +128,86 @@ fn state_inputs(fields: &[FieldRef]) -> Vec<FieldRef> {
     inputs
 }
 
+// Arrow widens the whole dictionary before decoding. Remap the group's keys
+// first so each referenced value is widened once, even for repeated keys.
+fn prepare_group_dictionary<K: ArrowDictionaryKeyType>(
+    dict: &DictionaryArray<K>,
+    target: &DataType,
+) -> Result<(PrimitiveArray<K>, ArrayRef)> {
+    let values = dict.values();
+    let (keys, indices) = compact_dictionary_keys(dict.keys())?;
+    let rows = indices.values().iter().map(|&i| i as usize);
+    let selected: ArrayRef = match values.data_type() {
+        // Arrow's take clones every backing buffer descriptor for byte views.
+        DataType::Utf8View => {
+            let view = values.as_string_view();
+            Arc::new(StringViewArray::from_iter(
+                rows.map(|i| view.is_valid(i).then(|| view.value(i))),
+            ))
+        }
+        DataType::BinaryView => {
+            let view = values.as_binary_view();
+            Arc::new(BinaryViewArray::from_iter(
+                rows.map(|i| view.is_valid(i).then(|| view.value(i))),
+            ))
+        }
+        _ if indices.is_empty() => new_empty_array(target),
+        _ if indices.len() == 1 => {
+            cast_group_values(&values.slice(indices.value(0) as usize, 1), target, true)?
+        }
+        // Taking a list before decoding its children can reject a required
+        // item because of an unused null in its backing dictionary.
+        ty if ty.is_nested() => {
+            let parts = rows
+                .map(|i| cast_group_values(&values.slice(i, 1), target, true))
+                .collect::<Result<Vec<_>>>()?;
+            // Concatenating ListView slices would copy the full backing child
+            // once per key. Interleave selects just the referenced ranges.
+            let indices = (0..parts.len()).map(|i| (i, 0)).collect::<Vec<_>>();
+            interleave(
+                &parts.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+                &indices,
+            )?
+        }
+        _ => cast_group_values(&take(values, &indices, None)?, target, true)?,
+    };
+    Ok((keys, selected))
+}
+
+// Interleaving dictionary slices otherwise allocates a buffer table for every
+// view, including buffers that no selected row references.
+fn contains_byte_view(ty: &DataType) -> bool {
+    match ty {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::Struct(fields) => fields.iter().any(|f| contains_byte_view(f.data_type())),
+        DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::Map(f, _) => {
+            contains_byte_view(f.data_type())
+        }
+        _ => false,
+    }
+}
+
 // DataFusion slices one batch per group. Arrow casts the entire child of a
 // sliced list or map, so narrow each child range before widening its offsets.
-fn cast_group_values(value: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
-    if value.data_type() == target {
+fn cast_group_values(value: &ArrayRef, target: &DataType, compact_views: bool) -> Result<ArrayRef> {
+    if value.data_type() == target && !(compact_views && contains_byte_view(target)) {
         return Ok(value.clone());
     }
+    downcast_dictionary_array!(value => {
+        // Keep Arrow's native conversion for unchanged values and encodings
+        // whose null semantics differ from a plain take.
+        if matches!(target, DataType::RunEndEncoded(..) | DataType::Union(..))
+            || (value.values().data_type() == target && !contains_byte_view(target))
+        {
+            return Ok(cast(value, target)?);
+        }
+        let (keys, selected) = prepare_group_dictionary(value, target)?;
+        return Ok(take(&selected, &keys, None)?);
+    }
+    _ => {});
     match (value.data_type(), target) {
+        (DataType::Utf8View, _) => Ok(Arc::new(value.as_string_view().gc())),
+        (DataType::BinaryView, _) => Ok(Arc::new(value.as_binary_view().gc())),
         (DataType::List(_) | DataType::LargeList(_), DataType::LargeList(item)) => {
             let (offsets, values) = if let Some(list) = value.as_list_opt::<i32>() {
                 (
@@ -144,7 +221,7 @@ fn cast_group_values(value: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
             Ok(Arc::new(LargeListArray::try_new(
                 item.clone(),
                 offsets,
-                cast_group_values(&values, item.data_type())?,
+                cast_group_values(&values, item.data_type(), compact_views)?,
                 value.nulls().cloned(),
             )?))
         }
@@ -154,7 +231,7 @@ fn cast_group_values(value: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
                 .columns()
                 .iter()
                 .zip(fields)
-                .map(|(column, field)| cast_group_values(column, field.data_type()))
+                .map(|(column, field)| cast_group_values(column, field.data_type(), compact_views))
                 .collect::<Result<_>>()?;
             Ok(Arc::new(StructArray::try_new(
                 fields.clone(),
@@ -167,7 +244,7 @@ fn cast_group_values(value: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
             Ok(Arc::new(FixedSizeListArray::try_new_with_length(
                 item.clone(),
                 *size,
-                cast_group_values(values, item.data_type())?,
+                cast_group_values(values, item.data_type(), compact_views)?,
                 value.nulls().cloned(),
                 value.len(),
             )?))
@@ -178,7 +255,7 @@ fn cast_group_values(value: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
             let start = offsets[0];
             let len = offsets[map.len()] - start;
             let entries: ArrayRef = Arc::new(map.entries().slice(start as usize, len as usize));
-            let entries = cast_group_values(&entries, field.data_type())?;
+            let entries = cast_group_values(&entries, field.data_type(), compact_views)?;
             Ok(Arc::new(MapArray::try_new(
                 field.clone(),
                 offsets.clone().subtract(start),
@@ -279,17 +356,17 @@ impl Accumulator for CollectionAccumulator {
         let Some(value) = values.first() else {
             return Ok(());
         };
+        let mut columns = Cow::Borrowed(values);
+        if value.data_type() != self.value_field.data_type() {
+            columns.to_mut()[0] = cast_group_values(value, self.value_field.data_type(), false)?;
+        }
+        // Counting nulls on a dictionary of dictionaries visits every inner key.
         let nulls = if self.ignore_nulls {
-            value.logical_null_count()
+            columns[0].logical_null_count()
         } else {
             0
         };
         self.reserve_items(value.len() - nulls)?;
-        if value.data_type() == self.value_field.data_type() {
-            return self.inner.update_batch(values);
-        }
-        let mut columns = values.to_vec();
-        columns[0] = cast_group_values(value, self.value_field.data_type())?;
         self.inner.update_batch(&columns)
     }
 
@@ -323,14 +400,161 @@ impl Accumulator for CollectionAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::ArrayData;
     use arrow_array::builder::{
         FixedSizeListBuilder, LargeListBuilder, ListBuilder, MapBuilder, StringBuilder,
     };
-    use arrow_array::{Int32Array, ListArray, types::Int32Type};
+    use arrow_array::{
+        Int32Array, ListArray, ListViewArray, StringArray, make_array, types::Int32Type,
+    };
+    use arrow_buffer::Buffer;
     use arrow_schema::Field;
     use datafusion::functions_aggregate::array_agg::{
         ArrayAggAccumulator, DistinctArrayAggAccumulator,
     };
+    use rstest::rstest;
+
+    #[test]
+    fn grouped_collection_widens_only_referenced_dictionary_values() -> Result<()> {
+        let keys = vec![Some(0), Some(3), None, Some(1), Some(3), Some(2), Some(4)];
+        let values = vec![Some("before"), Some("a"), None, Some("b"), Some("after")];
+        let dict = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(keys),
+            Arc::new(StringArray::from(values)),
+        )?;
+        let (_, single) = prepare_group_dictionary(&dict.slice(1, 1), &DataType::LargeUtf8)?;
+        assert_eq!(
+            single.as_string::<i64>().iter().collect::<Vec<_>>(),
+            [Some("b")]
+        );
+
+        let group = dict.slice(1, 5);
+        // The decoded rows alone cannot detect a cast of the entire dictionary.
+        let (keys, values) = prepare_group_dictionary(&group, &DataType::LargeUtf8)?;
+        assert_eq!(
+            keys,
+            Int32Array::from(vec![Some(0), None, Some(1), Some(0), Some(2)])
+        );
+        assert_eq!(
+            values.as_string::<i64>().iter().collect::<Vec<_>>(),
+            [Some("b"), Some("a"), None]
+        );
+
+        let group: ArrayRef = Arc::new(group);
+        let casted = cast_group_values(&group, &DataType::LargeUtf8, false)?;
+        assert_eq!(
+            casted.as_string::<i64>().iter().collect::<Vec<_>>(),
+            [Some("b"), None, Some("a"), Some("b"), None]
+        );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::direct(false)]
+    #[case::nested(true)]
+    fn grouped_collection_skips_unused_dictionary_view_buffers(#[case] nested: bool) -> Result<()> {
+        let views = StringViewArray::from(vec!["an unused out-of-line string", "tag"]);
+        assert!(!views.data_buffers().is_empty());
+        let values: ArrayRef = if nested {
+            // Only the sibling needs widening. The view's container keeps its type.
+            let info = StructArray::from(vec![(
+                Arc::new(Field::new("tag", DataType::Utf8View, true)),
+                Arc::new(views) as ArrayRef,
+            )]);
+            Arc::new(StructArray::from(vec![
+                (
+                    Arc::new(Field::new("info", info.data_type().clone(), true)),
+                    Arc::new(info) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("s", DataType::Utf8, true)),
+                    Arc::new(StringArray::from(vec!["a", "b"])),
+                ),
+            ]))
+        } else {
+            Arc::new(views)
+        };
+        let dict = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), Some(1), None, Some(1)]),
+            values,
+        )?;
+        let field = Arc::new(Field::new("tags", dict.data_type().clone(), true));
+        let group: ArrayRef = Arc::new(dict.slice(1, 3));
+        let casted = cast_group_values(&group, state_field(&field).data_type(), false)?;
+        let tags = if nested {
+            casted.as_struct().column(0).as_struct().column(0)
+        } else {
+            &casted
+        }
+        .as_string_view();
+        assert_eq!(
+            tags.iter().collect::<Vec<_>>(),
+            [Some("tag"), None, Some("tag")]
+        );
+        assert!(tags.data_buffers().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_collection_keeps_dictionary_list_views_bounded() -> Result<()> {
+        let views = ListViewArray::try_new(
+            Arc::new(Field::new_list_field(DataType::Int32, false)),
+            vec![2, 0, 1].into(),
+            vec![1, 1, 1].into(),
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
+            None,
+        )?;
+        let values = StructArray::from(vec![
+            (
+                Arc::new(Field::new("ids", views.data_type().clone(), false)),
+                Arc::new(views) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("tag", DataType::Utf8, false)),
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+            ),
+        ]);
+        let dict =
+            DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![2, 0]), Arc::new(values))?;
+        let field = Arc::new(Field::new("tags", dict.data_type().clone(), true));
+        let group: ArrayRef = Arc::new(dict);
+        let casted = cast_group_values(&group, state_field(&field).data_type(), false)?;
+        let views = casted.as_struct().column(0).as_list_view::<i32>();
+        assert_eq!(views.value(0).as_ref(), &Int32Array::from(vec![20]));
+        assert_eq!(views.value(1).as_ref(), &Int32Array::from(vec![30]));
+        assert_eq!(views.values().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_collection_casts_only_referenced_dictionary_lists() -> Result<()> {
+        // The required items start at offset one. Decoding the unused prefix
+        // would introduce a null into the non-nullable list child.
+        let items = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1, 2]),
+            Arc::new(StringArray::from(vec![None, Some("a"), Some("b")])),
+        )?;
+        let lists = ArrayData::builder(DataType::new_list(items.data_type().clone(), false))
+            .len(2)
+            .add_buffer(Buffer::from_slice_ref([1_i32, 2, 3]))
+            .add_child_data(items.to_data())
+            .build()?;
+        let dict = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(1), Some(0), Some(1), None]),
+            make_array(lists),
+        )?;
+        let field = Arc::new(Field::new("tags", dict.data_type().clone(), true));
+        let group: ArrayRef = Arc::new(dict);
+        let casted = cast_group_values(&group, state_field(&field).data_type(), false)?;
+        let lists = casted.as_list::<i64>();
+        assert_eq!(lists.value_offsets(), [0, 1, 2, 3, 3]);
+        assert!(lists.is_null(3));
+        assert_eq!(
+            lists.values().as_string::<i64>().iter().collect::<Vec<_>>(),
+            [Some("b"), Some("a"), Some("b")]
+        );
+        Ok(())
+    }
 
     #[test]
     fn grouped_collection_trims_nested_values() -> Result<()> {
@@ -383,7 +607,7 @@ mod tests {
         }
         let group: ArrayRef = Arc::new(maps.finish().slice(1, 1));
         let field = Arc::new(Field::new("m", group.data_type().clone(), true));
-        let state = cast_group_values(&group, state_field(&field).data_type())?;
+        let state = cast_group_values(&group, state_field(&field).data_type(), false)?;
         let map = state.as_map();
         assert_eq!(map.value_offsets(), [0, 1]);
         assert_eq!(map.keys().len(), 1);

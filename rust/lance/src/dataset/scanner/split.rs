@@ -1179,8 +1179,13 @@ mod tests {
         let order = vec![col("t").sort(true, false), col("id").sort(true, false)];
         let tags = array_agg(col("tag"));
         let joined = string_agg(col("tag"), lit(","));
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
         let measures = vec![
             tags.clone().order_by(order.clone()).build()?.alias("tags"),
+            array_agg(cast(col("tag"), dictionary.clone()))
+                .order_by(order.clone())
+                .build()?
+                .alias("encoded_tags"),
             array_agg(cast(
                 col("tag"),
                 DataType::new_large_list(DataType::Utf8, true),
@@ -1224,6 +1229,11 @@ mod tests {
             );
             assert_collection_pair(&merged, i, "tags", "joined", tags);
             assert_collection_pair(&merged, i, "kept", "kept_joined", kept);
+            let encoded = merged["encoded_tags"].as_list::<i32>();
+            assert!(encoded.is_valid(i));
+            assert_eq!(encoded.values().data_type(), &dictionary);
+            let decoded = arrow::compute::cast(&encoded.value(i), &DataType::Utf8).unwrap();
+            assert_eq!(decoded.as_string::<i32>().iter().collect::<Vec<_>>(), tags);
             let lists = merged["tag_lists"].as_list::<i32>().value(i);
             let lists = lists.as_list::<i64>();
             assert_eq!(lists.len(), tags.len());
