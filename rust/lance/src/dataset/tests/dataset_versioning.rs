@@ -4320,10 +4320,19 @@ async fn test_branch_clone_excludes_delete_during_commit(#[values(false, true)] 
     } else {
         writer.create_branch("exp", 1, None).await
     };
+    // A custom handler's failure is ambiguous. Keep protecting the original
+    // reservation even after the clone call returns.
     let error = result.unwrap_err();
-    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.is_commit_status_unknown(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("branch exp has a conflicting operation"),
+        "{error}"
+    );
+    let delete = root.branches().delete("exp", true).await.unwrap_err();
+    assert!(matches!(delete, Error::RefConflict { .. }), "{delete}");
     assert_eq!(root.branches().get("exp").await.unwrap().parent_version, 1);
-    root.branches().delete("exp", false).await.unwrap();
 }
 
 #[tokio::test]
