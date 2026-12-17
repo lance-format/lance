@@ -255,7 +255,7 @@ public class WriteParams {
     }
 
     /**
-     * Enable stable row ids (experimental).
+     * Enable stable row ids.
      *
      * <p>A row then keeps the same {@code _rowid} for its lifetime: compaction, update and merge
      * insert relocate or rewrite the row without changing its id.
