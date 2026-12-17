@@ -1075,7 +1075,6 @@ pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
     validate_paired_feature_flags(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
     validate_non_reusable_base_id_flags(manifest)?;
-    validate_mem_wal_generation_root_base_flags(manifest)?;
     if !can_read_dataset(manifest.reader_feature_flags) {
         return Err(Error::not_supported_source(
             format!(

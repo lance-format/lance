@@ -289,15 +289,12 @@ mod tests {
         let next = commit(
             &manifest,
             Operation::UpdateBases {
-                new_bases: vec![
-                    BasePath::new(
-                        0,
-                        "memory://t/_d1_mem_wal/s/abc_gen_1".into(),
-                        Some(name),
-                        true,
-                    )
-                    .removed_when_unreferenced(),
-                ],
+                new_bases: vec![BasePath::new(
+                    0,
+                    "memory://t/_d1_mem_wal/s/abc_gen_1".into(),
+                    Some(name),
+                    true,
+                )],
             },
         )
         .unwrap();
