@@ -1652,7 +1652,11 @@ impl LanceNamespace for DirectoryNamespace {
                 if !manifest_root_locations.contains(&full_location)
                     && !manifest_root_locations.contains(&relative_location)
                 {
-                    tables.push(table_name);
+                    // Encode the name like a manifest ID, so a root table `a$b` does
+                    // not collide with the table `b` in child namespace `a`.
+                    tables.push(super::manifest::ManifestNamespace::str_object_id(&[
+                        table_name,
+                    ]));
                 }
             }
         }
