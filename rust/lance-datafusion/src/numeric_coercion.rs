@@ -872,17 +872,33 @@ mod tests {
         );
     }
 
-    /// Numbers no 256-bit decimal can hold exactly stay floats and keep the
-    /// existing error, as the filter guide documents.
+    /// Numbers no 256-bit decimal can hold exactly are rejected, as the
+    /// filter guide documents, rather than rounded to a float that the
+    /// lowering would then compare as exact.
     #[rstest]
     #[case::too_many_fraction_digits("d > 1e-80")]
     #[case::exponent_past_scale("d < 1e200")]
+    #[case::rounds_to_one(
+        "d = 0.999999999999999999999999999999999999999999999999999999999999999999999999999999998"
+    )]
+    #[case::rounds_to_one_negative(
+        "d = -0.999999999999999999999999999999999999999999999999999999999999999999999999999999998"
+    )]
+    #[case::rounds_to_one_between(
+        "d BETWEEN 0.999999999999999999999999999999999999999999999999999999999999999999999999999999998 AND 2"
+    )]
+    #[case::rounds_to_one_in_list(
+        "d IN (2, 0.999999999999999999999999999999999999999999999999999999999999999999999999999999998)"
+    )]
+    #[case::rounds_to_one_left(
+        "0.999999999999999999999999999999999999999999999999999999999999999999999999999999998 = d"
+    )]
     fn decimal_column_with_unrepresentable_numbers(#[case] sql: &str) {
-        let planner = Planner::new(decimal_batch(&PRICE, 0).schema());
+        let planner = Planner::new(decimal_batch(&PRICE, 100).schema());
         let error = planner.parse_filter(sql).unwrap_err();
         assert!(
             matches!(error, lance_core::Error::InvalidInput { .. })
-                && error.to_string().contains("could not convert"),
+                && error.to_string().contains("do not fit a 256-bit decimal"),
             "{sql}: {error}"
         );
     }
