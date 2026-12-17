@@ -794,7 +794,7 @@ impl Scanner {
     /// `Dataset::unindexed_fragments` would do): a caller may select a subset
     /// via [`with_index_segments`](Self::with_index_segments) while another,
     /// unselected segment covers one of the requested fragments.
-    async fn fragments_missing_from_index_segments(
+    pub(super) async fn fragments_missing_from_index_segments(
         &self,
         index_name: &str,
         index_segments: &[IndexMetadata],
@@ -816,7 +816,7 @@ impl Scanner {
     }
 
     /// The ANN node's input scale and the factor to apply to its output.
-    async fn indexed_distance_scales(
+    pub(super) async fn indexed_distance_scales(
         &self,
         query: &Query,
         segments: &[IndexMetadata],
@@ -1632,7 +1632,7 @@ impl Scanner {
         Ok(())
     }
 
-    fn retain_relevant_index_segments(
+    pub(super) fn retain_relevant_index_segments(
         &self,
         index_segments: Vec<IndexMetadata>,
     ) -> Vec<IndexMetadata> {
