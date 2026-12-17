@@ -1241,7 +1241,7 @@ async fn test_adoption_keeps_a_btree_index_within_its_segment_bound() {
         );
     }
     let rows: Vec<(i32, &str)> = rows.iter().map(|(id, name)| (*id, name.as_str())).collect();
-    assert_indexed_once(&fixture.base().await, &rows).await;
+    assert_indexed_once(&*fixture.base().await, &rows).await;
 }
 
 /// A segment whose only fragment was deleted whole covers no live rows, so it
