@@ -157,11 +157,25 @@ You can drop the `--no-inline` to have the program try to identify which functio
 were inlined to get more detail, though this will make the processing take
 considerably longer.
 
-This will only work on Linux. You may need `perf` installed and unprivileged profiling enabled:
+This will only work on Linux. You need `perf` installed:
 
 ```shell
 sudo apt install linux-tools-common linux-tools-generic linux-tools-$(uname -r)
-sudo sh -c "echo -1 > /proc/sys/kernel/perf_event_paranoid"
+```
+
+If `perf` reports a permissions error, you can temporarily lower
+`kernel.perf_event_paranoid`. This setting applies to every user on the host, so
+only change it on a dedicated development machine, and restore it when you are
+done:
+
+```shell
+# Save the current value
+PARANOID=$(cat /proc/sys/kernel/perf_event_paranoid)
+sudo sysctl -w kernel.perf_event_paranoid=1
+
+# ... run flamegraph ...
+
+sudo sysctl -w kernel.perf_event_paranoid=$PARANOID
 ```
 
 Note that you'll want to run the benchmarks once prior to profiling, so that
