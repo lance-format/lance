@@ -269,7 +269,7 @@ impl PQIndex {
             .iter()
             .skip(vec_idx)
             .step_by(num_vectors)
-            .cloned()
+            .copied()
             .collect()
     }
 }
@@ -1661,7 +1661,7 @@ mod tests {
         fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
             row_ids
                 .filter(|&row_id| self.row_ids.contains(row_id))
-                .cloned()
+                .copied()
                 .collect()
         }
     }

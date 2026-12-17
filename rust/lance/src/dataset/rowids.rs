@@ -2208,11 +2208,11 @@ mod test {
             .await
             .unwrap();
         let ids = result["i"].as_any().downcast_ref::<Int32Array>().unwrap();
-        let id_set = ids.values().iter().cloned().collect::<HashSet<_>>();
+        let id_set = ids.values().iter().copied().collect::<HashSet<_>>();
         let expected: Vec<i32> = (0..60)
             .filter(|&i| i != 2 && i != 3 && i != 5 && i != 9)
             .collect();
-        assert_eq!(id_set, expected.iter().cloned().collect::<HashSet<_>>());
+        assert_eq!(id_set, expected.iter().copied().collect::<HashSet<_>>());
 
         // get the row_id where i == 15
         let mut scan = dataset.scan();

@@ -418,12 +418,12 @@ pub struct DataFileFieldInterner {
     inline_bytes: InternCache<u8>,
 }
 
-/// A cache that uses linear scan for small sizes and HashMap for large.
+/// A cache that uses linear scan for small sizes and HashSet for large.
 /// The threshold is chosen so that scan + compare is cheaper than hash for
 /// typical payload sizes (20-200 bytes).
 enum InternCache<T: Eq + std::hash::Hash + Clone> {
     Small(Vec<Arc<[T]>>),
-    Large(HashMap<Arc<[T]>, ()>),
+    Large(HashSet<Arc<[T]>>),
 }
 
 const INTERN_CACHE_UPGRADE_THRESHOLD: usize = 16;
@@ -446,20 +446,17 @@ impl<T: Eq + std::hash::Hash + Clone> InternCache<T> {
                 let arc: Arc<[T]> = Arc::from(v);
                 entries.push(arc.clone());
                 if entries.len() > INTERN_CACHE_UPGRADE_THRESHOLD {
-                    let mut map = HashMap::with_capacity(entries.len());
-                    for e in entries.drain(..) {
-                        map.insert(e, ());
-                    }
-                    *self = Self::Large(map);
+                    let set: HashSet<Arc<[T]>> = entries.drain(..).collect();
+                    *self = Self::Large(set);
                 }
                 arc
             }
-            Self::Large(map) => {
-                if let Some((existing, _)) = map.get_key_value(v.as_slice()) {
+            Self::Large(set) => {
+                if let Some(existing) = set.get(v.as_slice()) {
                     existing.clone()
                 } else {
                     let arc: Arc<[T]> = Arc::from(v);
-                    map.insert(arc.clone(), ());
+                    set.insert(arc.clone());
                     arc
                 }
             }

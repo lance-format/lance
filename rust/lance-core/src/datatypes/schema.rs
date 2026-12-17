@@ -1273,7 +1273,7 @@ pub fn explain_fields_difference(
     // Check there are no extra fields or missing fields
     let unexpected_fields = field_names
         .difference(&expected_names)
-        .cloned()
+        .copied()
         .map(prepend_path)
         .collect::<Vec<_>>();
     let missing_fields = expected_names.difference(&field_names);
@@ -1286,12 +1286,12 @@ pub fn explain_fields_difference(
                 let expected_field = expected.iter().find(|ef| ef.name == **f).unwrap();
                 !expected_field.nullable
             })
-            .cloned()
+            .copied()
             .map(prepend_path)
             .collect::<Vec<_>>()
     } else {
         missing_fields
-            .cloned()
+            .copied()
             .map(prepend_path)
             .collect::<Vec<_>>()
     };
