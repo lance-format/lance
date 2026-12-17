@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, UInt64Type};
 use arrow::pyarrow::{PyArrowType, ToPyArrow};
-use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray};
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray, make_array};
 use arrow_data::ArrayData;
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
@@ -632,11 +633,25 @@ async fn has_indexable_vector(
 ) -> lance::Result<bool> {
     for chunk in positions.chunks(COVERAGE_CHECK_BATCH_ROWS) {
         let batch = fragment.take(chunk, projection).await?;
-        if keeps_any_vector(batch.column(0), distance_type)? {
+        if keeps_any_vector(&projected_vectors(batch.column(0).clone())?, distance_type)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// The vector column of a projected nested column such as `item.vector`,
+/// which the projection returns inside its parent structs. A vector whose
+/// parent is null is null too, so the parents' nulls are carried down.
+fn projected_vectors(mut array: ArrayRef) -> lance::Result<ArrayRef> {
+    while let Some(parent) = array.as_struct_opt() {
+        // The projection keeps only the field on the path to the vector.
+        let child = parent.column(0);
+        let nulls = NullBuffer::union(parent.nulls(), child.nulls());
+        let data = child.to_data().into_builder().nulls(nulls).build()?;
+        array = make_array(data);
+    }
+    Ok(array)
 }
 
 /// Applies the eligibility rule of the IVF transform: flatten multivectors,
