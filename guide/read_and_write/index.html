@@ -945,9 +945,22 @@ filters. Other scan split restrictions still apply.</p>
 <code>DISTINCT</code>. For example, <code>COUNT(price ORDER BY ts)</code> and <code>AVG(price ORDER BY ts)</code>
 both include a non-null price even when <code>ts</code> is null. As in a single scan,
 Lance validates the sort keys but does not sort the inputs. Floating-point
-sums and means can still round differently across splits. Ordering the
-whole scan and splitting order-sensitive aggregates such as <code>FIRST_VALUE</code>
-remain unsupported.</p>
+sums and means can still round differently across splits.</p>
+<p><code>FIRST_VALUE</code> and <code>LAST_VALUE</code> require an <code>ORDER BY</code> inside the aggregate.
+For example, <code>FIRST_VALUE(price ORDER BY ts ASC NULLS LAST, id ASC)</code>
+returns the price at the earliest timestamp. A unique <code>id</code> breaks ties.
+Without a unique final key, any row tied for first or last can win.
+Workers send the candidate value and its sort keys, so their batches can
+arrive in any order.</p>
+<p><code>NULLS LAST</code> places rows with a null timestamp last. A null price on
+the winning row still yields null. Use <code>IGNORE NULLS</code> in the DataFusion
+expression to skip rows with a null price. Substrait plans use the default
+<code>RESPECT NULLS</code> and reject function options for these two aggregates.
+A measure's <code>FILTER</code> applies before it selects a candidate. If no row
+qualifies, the result is null.</p>
+<p>Split plans for these two functions do not support <code>DISTINCT</code> or sort keys
+containing Arrow unions. Ordering the whole scan remains unsupported, and
+result groups can arrive in any order.</p>
 <p>Each worker opens the same dataset version and configures the same
 scanner. It sends every batch from <code>execute_aggregate_split</code> to the
 coordinator, which calls <code>merge</code> once for the whole plan. For example,
