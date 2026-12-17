@@ -367,24 +367,6 @@ async fn test_take_duplicates_with_system_and_empty_projections() {
     );
 }
 
-async fn take_physical_addresses(
-    table: &Table,
-    projection: &Projection,
-    addresses: &[u64],
-) -> RecordBatch {
-    table
-        .take_physical_with_io_stats(
-            TakeSelection::RowAddresses(addresses),
-            projection,
-            false,
-            TakeOptions::default(),
-            None,
-        )
-        .await
-        .unwrap()
-        .unwrap()
-}
-
 #[tokio::test]
 async fn test_take_physical_unsorted_addresses_do_not_leak_row_addr() {
     let (_dir, table) = number_table(None, &[&[], &[]]).await;
@@ -400,7 +382,16 @@ async fn test_take_physical_unsorted_addresses_do_not_leak_row_addr() {
         (&[3_u64, 0][..], &[3_i32, 0][..]), // unsorted within one fragment
         (&[second_fragment_row0, 0_u64][..], &[4_i32, 0][..]), // unsorted across fragments
     ] {
-        let batch = take_physical_addresses(&table, &projection, addresses).await;
+        let batch = table
+            .take_physical(
+                TakeSelection::RowAddresses(addresses),
+                &projection,
+                false,
+                TakeOptions::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             batch.column_by_name(ROW_ADDR).is_none(),
             "take {addresses:?} leaked _rowaddr into schema {:?}",

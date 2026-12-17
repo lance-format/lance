@@ -8,7 +8,10 @@ use std::sync::atomic::Ordering;
 
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
-    RecordBatchIterator, StringArray, StructArray, UInt64Array, types::Float32Type,
+    RecordBatchIterator, StringArray, StructArray, UInt64Array,
+    cast::AsArray,
+    record_batch,
+    types::{Float32Type, Int32Type, UInt64Type},
 };
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
 use datafusion_expr::{col, lit};
@@ -1312,26 +1315,22 @@ async fn take_physical_projection_boundary_and_backfill() {
 #[case::stable_row_ids_with_row_addr(true, true)]
 #[tokio::test]
 async fn take_physical_schema_does_not_depend_on_selection_order(
-    #[case] by_row_id: bool,
-    #[case] with_row_addr: bool,
+    #[case] is_row_id_selection: bool,
+    #[case] has_row_addr: bool,
 ) {
-    let batch = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)])),
-        vec![Arc::new(Int32Array::from(vec![0, 1, 2, 3]))],
-    )
-    .unwrap();
+    let batch = record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
     let mut ds = Dataset::write(
         batch_reader(batch),
         "memory://",
         Some(WriteParams {
-            enable_stable_row_ids: by_row_id,
+            enable_stable_row_ids: is_row_id_selection,
             max_rows_per_file: 2,
             ..Default::default()
         }),
     )
     .await
     .unwrap();
-    if by_row_id {
+    if is_row_id_selection {
         // Move row id 0 into a new fragment so ascending row ids resolve to
         // descending addresses.
         ds = crate::dataset::UpdateBuilder::new(Arc::new(ds))
@@ -1352,22 +1351,28 @@ async fn take_physical_schema_does_not_depend_on_selection_order(
         .empty_projection()
         .union_column("id", OnMissing::Error)
         .unwrap();
-    if with_row_addr {
+    if has_row_addr {
         projection = projection.with_row_addr();
     }
     let second_fragment = u64::from(RowAddress::new_from_parts(1, 0));
-    let (ordered, reversed) = if by_row_id {
-        (vec![0, 2], vec![2, 0])
+    let third_fragment = u64::from(RowAddress::new_from_parts(2, 0));
+    // One order of each pair goes through the sorted path and the other through
+    // the unsorted reorder: by row id, `[0, 2]` resolves to descending addresses.
+    let cases: [(Vec<u64>, [i32; 2]); 2] = if is_row_id_selection {
+        [(vec![0, 2], [10, 2]), (vec![2, 0], [2, 10])]
     } else {
-        (vec![0, second_fragment], vec![second_fragment, 0])
+        [
+            (vec![0, second_fragment], [0, 2]),
+            (vec![second_fragment, 0], [2, 0]),
+        ]
     };
 
     let mut schemas = Vec::new();
-    for ids in [&ordered, &reversed] {
-        let selection = if by_row_id {
-            TakeSelection::RowIds(ids)
+    for (selection_values, expected_ids) in &cases {
+        let selection = if is_row_id_selection {
+            TakeSelection::RowIds(selection_values)
         } else {
-            TakeSelection::RowAddresses(ids)
+            TakeSelection::RowAddresses(selection_values)
         };
         let batch = take_physical(
             &ds,
@@ -1380,28 +1385,26 @@ async fn take_physical_schema_does_not_depend_on_selection_order(
         .await
         .unwrap()
         .unwrap();
-        schemas.push(batch.schema());
-        if with_row_addr {
-            let ids = batch["id"].as_any().downcast_ref::<Int32Array>().unwrap();
-            let addrs = batch[ROW_ADDR]
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .unwrap();
-            for (id, addr) in ids.values().iter().zip(addrs.values()) {
-                let expected = match id {
-                    10 => u64::from(RowAddress::new_from_parts(2, 0)),
+        let ids = batch["id"].as_primitive::<Int32Type>().values();
+        assert_eq!(ids, expected_ids, "take {selection_values:?}");
+        if has_row_addr {
+            let addrs = batch[ROW_ADDR].as_primitive::<UInt64Type>().values();
+            let expected_addrs: Vec<u64> = ids
+                .iter()
+                .map(|id| match id {
+                    10 => third_fragment,
                     2 => second_fragment,
-                    0 => 0,
-                    other => panic!("unexpected id {other}"),
-                };
-                assert_eq!(*addr, expected, "row {id} has the wrong _rowaddr");
-            }
+                    _ => 0,
+                })
+                .collect();
+            assert_eq!(addrs, &expected_addrs, "take {selection_values:?}");
         }
+        schemas.push(batch.schema());
     }
     assert_eq!(schemas[0], schemas[1]);
     assert_eq!(
         schemas[1].column_with_name(ROW_ADDR).is_some(),
-        with_row_addr,
+        has_row_addr,
         "{:?}",
         schemas[1].fields()
     );
