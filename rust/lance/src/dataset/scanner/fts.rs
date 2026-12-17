@@ -215,7 +215,9 @@ fn supports_compound_scorer(query: &FtsQuery) -> bool {
 
 fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
     match query {
-        FtsQuery::Match(query) => query.fuzziness == Some(0),
+        // The residual path matches exact analyzed terms. A leaf that expands
+        // its vocabulary needs the indexed plus flat fallback.
+        FtsQuery::Match(query) => !query.expands_vocabulary(),
         // MemWAL phrase matching currently collapses tokenizer position gaps.
         // Keep phrase queries on the established fallback until it can retain
         // those gaps exactly (notably when stop words are configured).
@@ -227,7 +229,7 @@ fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
         FtsQuery::MultiMatch(query) => query
             .match_queries
             .iter()
-            .all(|query| query.fuzziness == Some(0)),
+            .all(|query| !query.expands_vocabulary()),
         FtsQuery::Boolean(query) => query
             .should
             .iter()
@@ -2032,7 +2034,7 @@ impl Scanner {
         // The flat arm runs a phrase as an AND match of its terms that must also match
         // their positions, as `plan_phrase_query` does.
         let (phrase, match_query, match_params) = match query {
-            FtsQuery::Match(query) if query.fuzziness == Some(0) => {
+            FtsQuery::Match(query) if !query.expands_vocabulary() => {
                 (None, query.clone(), params.clone())
             }
             FtsQuery::Phrase(query)

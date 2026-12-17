@@ -6,6 +6,7 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt64Type};
 use arrow_array::{RecordBatch, RecordBatchIterator};
+use futures::TryStreamExt;
 use lance_core::ROW_ID;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
@@ -13,6 +14,7 @@ use lance_index::scalar::inverted::SCORE_COL;
 use lance_index::scalar::inverted::query::{BooleanQuery, FtsQuery, MatchQuery, Occur, Operator};
 
 use crate::Dataset;
+use crate::dataset::scanner::{MetadataRequest, TrackTotalHits};
 use crate::dataset::tests::dataset_index::create_fragmented_fts_index_with_groups;
 use crate::index::DatasetIndexExt;
 
@@ -136,4 +138,100 @@ async fn test_match_last_as_prefix_across_index_coverage() {
         .collect::<Vec<_>>();
     rows.sort_unstable();
     assert_eq!(rows, vec![0, 1, 3, (1 << 32), (1 << 32) + 1]);
+}
+
+#[tokio::test]
+async fn test_limited_boolean_prefix_reads_unindexed_rows() {
+    let initial = arrow_array::record_batch!(("body", Utf8, ["lazy cat", "quick fox"])).unwrap();
+    let schema = initial.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(initial)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    create_fragmented_fts_index_with_groups(&mut dataset, "body", false, vec![vec![0]]).await;
+    let tail = arrow_array::record_batch!(("body", Utf8, ["lazy walnut"])).unwrap();
+    let schema = tail.schema();
+    dataset
+        .append(RecordBatchIterator::new([Ok(tail)], schema), None)
+        .await
+        .unwrap();
+
+    // A limit used to send this to the hybrid compound scorer, whose residual
+    // path matches `wal` exactly and so missed the appended `walnut`.
+    let query: FtsQuery = BooleanQuery::new([
+        (
+            Occur::Must,
+            MatchQuery::new("lazy".into())
+                .with_column(Some("body".into()))
+                .into(),
+        ),
+        (
+            Occur::Must,
+            MatchQuery::new("wal".into())
+                .with_column(Some("body".into()))
+                .with_last_as_prefix(true)
+                .into(),
+        ),
+    ])
+    .into();
+    let mut scan = dataset.scan();
+    scan.with_row_id()
+        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let unlimited = batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+    assert_eq!(unlimited, vec![1 << 32]);
+    let plan = fts_plan(&dataset, query.clone()).await;
+    let limited = fts_results(&dataset, query)
+        .await
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    assert_eq!(limited, unlimited, "{plan}");
+}
+
+#[tokio::test]
+async fn test_exact_total_hits_refuses_prefix_queries() {
+    let batch = arrow_array::record_batch!(("body", Utf8, ["walrus", "walnut"])).unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    create_fragmented_fts_index_with_groups(&mut dataset, "body", false, vec![vec![0]]).await;
+    let prefix = MatchQuery::new("wal".into())
+        .with_column(Some("body".into()))
+        .with_last_as_prefix(true);
+    // The counter looks up `wal` as it is and would certify zero hits, so the
+    // request is refused, also for a prefix leaf inside a positive OR.
+    for query in [
+        FtsQuery::from(prefix.clone()),
+        BooleanQuery::new([(Occur::Should, prefix.into())]).into(),
+    ] {
+        let mut scan = dataset.scan();
+        scan.full_text_search(FullTextSearchQuery::new_query(query))
+            .unwrap();
+        let err = match scan
+            .try_into_stream_with_metadata(
+                MetadataRequest::new().track_total_hits(TrackTotalHits::Exact),
+            )
+            .await
+        {
+            Ok(mut stream) => {
+                while stream.try_next().await.unwrap().is_some() {}
+                panic!(
+                    "exact total hits accepted a prefix query: {:?}",
+                    stream.metadata()
+                );
+            }
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("UnsupportedMetadata"), "{err}");
+    }
 }
