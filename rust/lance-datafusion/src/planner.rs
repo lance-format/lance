@@ -917,7 +917,7 @@ impl Planner {
             }
             SQLDataType::Decimal(number_info) => match number_info {
                 ExactNumberInfo::PrecisionAndScale(precision, scale) => {
-                    Ok(ArrowDataType::Decimal128(*precision as u8, *scale as i8))
+                    decimal_type(*precision, *scale)
                 }
                 _ => Err(Error::invalid_input(format!(
                     "Must provide precision and scale for decimal: {:?}",
@@ -1573,6 +1573,32 @@ impl Planner {
     pub fn column_names_in_expr(expr: &Expr) -> Vec<String> {
         lance_datafusion_exec::expr::column_names_in_expr(expr)
     }
+}
+
+/// The decimal type `DECIMAL(precision, scale)` names: `Decimal128` up to 38
+/// digits and `Decimal256` up to 76, as DataFusion's SQL planner chooses. Any
+/// other precision, or a scale with more digits than the precision, has no
+/// Arrow decimal type.
+fn decimal_type(precision: u64, scale: i64) -> Result<ArrowDataType> {
+    let invalid = || {
+        Error::invalid_input(format!(
+            "Decimal precision must be between 1 and {DECIMAL256_MAX_PRECISION} and the scale \
+             must not have more digits than the precision, got DECIMAL({precision}, {scale})"
+        ))
+    };
+    let precision = u8::try_from(precision)
+        .ok()
+        .filter(|precision| (1..=DECIMAL256_MAX_PRECISION).contains(precision))
+        .ok_or_else(invalid)?;
+    let scale = i8::try_from(scale)
+        .ok()
+        .filter(|scale| scale.unsigned_abs() <= precision)
+        .ok_or_else(invalid)?;
+    Ok(if precision <= DECIMAL128_MAX_PRECISION {
+        ArrowDataType::Decimal128(precision, scale)
+    } else {
+        ArrowDataType::Decimal256(precision, scale)
+    })
 }
 
 /// Gives a zoneless timestamp type the UTC zone when `value` has an explicit UTC offset,
@@ -4041,6 +4067,73 @@ mod tests {
                 },
                 _ => panic!("Expected binary expression"),
             }
+        }
+    }
+
+    /// `DECIMAL(p, s)` with more than 38 digits is a `Decimal256`, as in
+    /// DataFusion SQL, so a filter or a projection casting to it plans and
+    /// runs. A precision or scale no Arrow decimal holds is an error rather
+    /// than a type DataFusion cannot plan with.
+    #[rstest]
+    #[case::decimal128("DECIMAL(38, 2)", ArrowDataType::Decimal128(38, 2))]
+    #[case::decimal256("DECIMAL(50, 2)", ArrowDataType::Decimal256(50, 2))]
+    #[case::max_precision("DECIMAL(76, 0)", ArrowDataType::Decimal256(76, 0))]
+    fn test_sql_cast_decimal_precision(#[case] decimal: &str, #[case] expected: ArrowDataType) {
+        let batch = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int32Array::from(vec![Some(1), Some(-2), Some(300), None])) as ArrayRef,
+        )])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+
+        let projected = planner
+            .parse_expr(&format!("CAST(x AS {decimal})"))
+            .unwrap();
+        let projected = planner.optimize_expr(projected).unwrap();
+        let df_schema = DFSchema::try_from(batch.schema().as_ref().clone()).unwrap();
+        assert_eq!(
+            projected.get_type(&df_schema).unwrap(),
+            expected,
+            "{decimal}"
+        );
+
+        let filter = planner
+            .parse_filter(&format!("CAST(x AS {decimal}) > 100"))
+            .unwrap();
+        let filter = planner.optimize_expr(filter).unwrap();
+        let result = planner
+            .create_physical_expr(&filter)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(vec![Some(false), Some(false), Some(true), None]) as &dyn Array,
+            "{decimal}"
+        );
+    }
+
+    #[rstest]
+    #[case::precision_above_decimal256("DECIMAL(77, 2)")]
+    #[case::precision_above_u8("DECIMAL(300, 2)")]
+    #[case::zero_precision("DECIMAL(0, 0)")]
+    #[case::scale_above_precision("DECIMAL(5, 10)")]
+    fn test_sql_cast_invalid_decimal(#[case] decimal: &str) {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let planner = Planner::new(schema);
+        for sql in [
+            format!("CAST(x AS {decimal}) > 1"),
+            format!("x > {decimal} '1'"),
+        ] {
+            let error = planner.parse_filter(&sql).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Decimal precision must be between 1 and 76"),
+                "{sql}: {error}"
+            );
         }
     }
 
