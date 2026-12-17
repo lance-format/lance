@@ -14,10 +14,10 @@
 //! upstream to drain. Output decoded from an overdrawn unit keeps the overdraft
 //! until it is released.
 //!
-//! A reader that holds nothing and waits is stuck, because its consumer waits
-//! on it. Freed memory goes to stuck readers before read-ahead, oldest first.
-//! The overdraft holder is never held back, since stuck readers may be waiting
-//! for its overdraft.
+//! A reader is stuck when it has no bytes reserved and its next unit is
+//! waiting for memory. The oldest stuck reader that can be admitted takes
+//! priority over read-ahead. The overdraft holder bypasses this queue
+//! because stuck readers may need it to release the overdraft.
 //!
 //! Every wait ends once consumers take what was read. A query whose consumer
 //! stops while it holds the overdraft therefore holds up other queries'
@@ -171,8 +171,7 @@ struct BudgetState {
     cached_pages: u64,
     /// The query holding the overdraft and the number of its reservations it covers.
     overdraft: Option<ActiveOverdraft>,
-    /// Readers waiting while they hold nothing, so their consumers wait on
-    /// them, oldest first.
+    /// Readers in the order they became stuck.
     stuck: VecDeque<StuckReader>,
     next_stuck_id: u64,
     /// Admissions waiting for a release, so a release wakes them only if
@@ -200,10 +199,19 @@ struct ActiveOverdraft {
     hold: ReadOverdraft,
 }
 
-struct StuckReader {
+/// One entry in the snapshot from [`ReadMemoryBudget::stuck_readers`].
+/// This internal API may change.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct StuckReader {
     id: u64,
-    query: QueryId,
-    bytes: u64,
+    /// The reader's query. This ID retains the owner passed to [`QueryId::of`].
+    pub query: QueryId,
+    /// Bytes requested for the unit at the last admission check.
+    pub bytes: u64,
+    /// When the reader joined the stuck queue. Revising the requested size
+    /// leaves this timestamp unchanged.
+    pub since: std::time::Instant,
 }
 
 impl BudgetState {
@@ -389,6 +397,26 @@ impl ReadMemoryBudget {
     #[doc(hidden)]
     pub fn reserved_bytes(&self) -> u64 {
         self.state.lock().unwrap().reserved()
+    }
+
+    /// Snapshot of readers that were waiting for memory with no bytes reserved
+    /// at their last admission check, oldest first. [`Self::waiting_readers`]
+    /// also counts read-ahead and units waiting for their turn or a size estimate.
+    ///
+    /// One query can have several stuck readers and still make progress on others.
+    ///
+    /// ```
+    /// # use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+    /// # fn example(budget: &ReadMemoryBudget, query: &QueryId) {
+    /// let longest_wait = budget.stuck_readers()
+    ///     .iter()
+    ///     .find(|reader| &reader.query == query)
+    ///     .map(|reader| reader.since.elapsed());
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub fn stuck_readers(&self) -> Vec<StuckReader> {
+        self.state.lock().unwrap().stuck.iter().cloned().collect()
     }
 
     /// Opportunistically retain encoded pages across units. Never wait behind
@@ -701,6 +729,7 @@ impl Admission {
                             id,
                             query: reader.query.clone(),
                             bytes,
+                            since: std::time::Instant::now(),
                         });
                         self.stuck = Some(id);
                     }
@@ -920,7 +949,7 @@ impl Drop for Reservation {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use futures::FutureExt;
     use rand::{Rng, SeedableRng};
@@ -1088,7 +1117,7 @@ mod tests {
         let read_ahead = assert_waits(other.admission(), 10).await;
         if gives_up {
             stuck.abort();
-            assert!(stuck.await.is_err());
+            assert!(stuck.await.unwrap_err().is_cancelled());
         } else {
             drop(held);
             stuck.await.unwrap();
@@ -1097,20 +1126,22 @@ mod tests {
             .await
             .expect("read-ahead stayed held back")
             .unwrap();
-        assert!(budget.state.lock().unwrap().stuck.is_empty());
+        assert!(budget.stuck_readers().is_empty());
     }
 
-    /// Stuck readers are served oldest first among those that can be admitted,
-    /// so one waiting for the overdraft does not hold up a later one that fits,
-    /// nor, since its unit is larger than the limit, read-ahead. The overdraft
-    /// holder's read-ahead is never held back.
+    /// The snapshot lists all stuck readers in arrival order. Admission skips
+    /// an oversized unit until the overdraft is free, and stuck readers do
+    /// not block the overdraft holder's read-ahead.
     #[tokio::test]
     async fn test_stuck_readers_served_oldest_first() {
         let budget = budget(1000);
         let holder = budget.reader(QueryId::unique());
         let _overdraft = hold_overdraft(&holder, 500).await;
-        let _needs_overdraft =
-            assert_waits(budget.reader(QueryId::unique()).admission(), 1001).await;
+        let large_query = QueryId::unique();
+        let large_reader = budget.reader(large_query.clone());
+        let start = Instant::now();
+        let _needs_overdraft = assert_waits(large_reader.admission(), 1001).await;
+        let between = Instant::now();
         let fits_reader = budget.reader(QueryId::unique());
         let fits = fits_reader
             .admission()
@@ -1122,8 +1153,21 @@ mod tests {
             .reserve(10)
             .now_or_never()
             .expect("a unit larger than the limit held back read-ahead");
-        let older = assert_waits(budget.reader(QueryId::unique()).admission(), 300).await;
+        let older_query = QueryId::unique();
+        let older = assert_waits(budget.reader(older_query.clone()).admission(), 300).await;
+        let both_waiting = Instant::now();
         let held_back = assert_waits(fits_reader.admission(), 10).await;
+
+        // Read-ahead and the unit behind the oversized request wait without being stuck.
+        let mut queued = Box::pin(large_reader.admission().reserve(1));
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert_eq!(budget.waiting_readers(), 4);
+        let [first, second]: [_; 2] = budget.stuck_readers().try_into().unwrap();
+        assert_eq!((first.query, first.bytes), (large_query, 1001));
+        assert_eq!((second.query, second.bytes), (older_query, 300));
+        assert!((start..=between).contains(&first.since));
+        assert!((between..=both_waiting).contains(&second.since));
+
         holder
             .admission()
             .reserve(10)
@@ -1269,18 +1313,18 @@ mod tests {
             tokio::spawn(admission.reserve_when(move || Some(size.load(Ordering::Relaxed))))
         };
         wait_for_waiters(&budget, 1).await;
+        let [initial]: [_; 1] = budget.stuck_readers().try_into().unwrap();
+        assert_eq!(initial.bytes, 800);
         size.store(1500, Ordering::Relaxed);
         holder.resize(300);
-        tokio::time::sleep(WAIT).await;
-        assert!(
-            !stuck.is_finished(),
-            "the overdraft is held by another query"
-        );
         let reader = budget.reader(QueryId::unique());
         let _first = reader.admission().reserve(100).await;
         tokio::time::timeout(Duration::from_secs(5), reader.admission().reserve(100))
             .await
             .expect("read-ahead left room for a unit larger than the limit");
+        assert!(!stuck.is_finished(), "another query holds the overdraft");
+        let [resized]: [_; 1] = budget.stuck_readers().try_into().unwrap();
+        assert_eq!((resized.bytes, resized.since), (1500, initial.since));
         drop(holder);
         stuck.await.unwrap();
     }
