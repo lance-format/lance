@@ -725,10 +725,16 @@ manifests from Lance 0.16 and earlier can contain. A plan holds at most
 
 Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
 `SUM`, `MIN`, `MAX` and `AVG`, with or without `GROUP BY`. The byte cap
-counts files needed by the group keys, aggregate inputs and filters.
-Other scan split restrictions still apply. Aggregates with `ORDER BY`
-are unsupported. Floating-point sums and means can round differently
-across splits.
+counts files needed by the group keys, aggregate inputs, sort keys and
+filters. Other scan split restrictions still apply.
+
+These functions accept `ORDER BY` inside the aggregate, including with
+`DISTINCT`. For example, `COUNT(price ORDER BY ts)` and `AVG(price ORDER BY ts)`
+both include a non-null price even when `ts` is null. As in a single scan,
+Lance validates the sort keys but does not sort the inputs. Floating-point
+sums and means can still round differently across splits. Ordering the
+whole scan and splitting order-sensitive aggregates such as `FIRST_VALUE`
+remain unsupported.
 
 Each worker opens the same dataset version and configures the same
 scanner. It sends every batch from `execute_aggregate_split` to the
@@ -805,8 +811,8 @@ returns no rows.
 ### Aggregate results across languages
 
 Single-stage scans in Python, Java and Rust share the following rules
-with distributed scans in Rust. Result schemas are unchanged. When
-upgrading, check the following cases for aggregates without `ORDER BY`.
+with distributed scans in Rust. These rules apply with or without
+an aggregate `ORDER BY`. Result schemas are unchanged.
 The `MIN` and `MAX` rules apply with or without `DISTINCT`.
 
 - Grouped floating-point `MIN` and `MAX` use Arrow's total order for NaNs,

@@ -2834,10 +2834,11 @@ mod tests {
     // ==================== Aggregate parsing tests ====================
 
     use datafusion_substrait::substrait::proto::{
-        AggregateFunction, AggregateRel, Plan, PlanRel, Rel, RelRoot,
+        AggregateFunction, AggregateRel, Plan, PlanRel, Rel, RelRoot, SortField,
         aggregate_function::AggregationInvocation,
         aggregate_rel::{Grouping, Measure},
         rel::RelType,
+        sort_field::{SortDirection, SortKind},
     };
 
     /// Helper to create a field reference expression for a column index
@@ -2998,6 +2999,16 @@ mod tests {
         count.arguments.push(FunctionArgument {
             arg_type: Some(ArgType::Value(agg_field_ref(2))),
         });
+        count.sorts = vec![
+            SortField {
+                expr: Some(agg_field_ref(2)),
+                sort_kind: Some(SortKind::Direction(SortDirection::DescNullsFirst as i32)),
+            },
+            SortField {
+                expr: Some(agg_field_ref(0)),
+                sort_kind: Some(SortKind::Direction(SortDirection::AscNullsLast as i32)),
+            },
+        ];
         let bytes = create_aggregate_plan(
             vec![measure, pairs],
             vec![],
@@ -3022,7 +3033,12 @@ mod tests {
             assert_eq!(function.params.filter.as_deref(), Some(&col("keep")));
         }
         assert_eq!(sum.params.args, [col("x")]);
+        assert!(sum.params.order_by.is_empty());
         assert_eq!(count.params.args, [col("x"), col("tag")]);
+        assert_eq!(
+            count.params.order_by,
+            [col("tag").sort(false, true), col("x").sort(true, false)]
+        );
     }
 
     #[tokio::test]
