@@ -49,10 +49,14 @@ they should return an "unsupported" error on any read or write operation.
 | `2^23`   | `FLAG_DECIMAL32_AND_DECIMAL64` | Yes            | Yes             | The schema contains, or a snapshot this one derives from contained, a `decimal:32` or `decimal:64` field, or a `fixed_size_list`, possibly nested, of them. A client that does not implement these [logical types](schema.md#decimal32-and-decimal64) cannot parse the schema. Both bits are set in every commit whose schema contains such a field and remain set in derived snapshots, including clones and restores. |
 | `2^24`   | `FLAG_INDEX_FEATURE_FLAGS`     | Yes             | Yes             | Some retained index segment declares a nonzero `IndexMetadata.index_feature_flags`, the segment-level word naming the capabilities a client needs to use that segment.  See [Index feature flags](../index/index.md#index-feature-flags). |
 | `2^25`   | `FLAG_INDEX_MINOR_VERSIONS`    | No              | Yes             | The table records index [minor versions](../index/index.md#minor-version) (`IndexMetadata.minor_version`). Set only on request, never cleared. Writers that do not record minor versions could leave a stale value on a rewritten segment. Readers ignore minor versions. |
-| `2^26`   | `FLAG_TABLE_UUID`              | No              | Yes             | The manifest contains a persistent [table UUID](index.md#manifest). Writers must preserve it across commits and branches. |
+| `2^26`   | `FLAG_TABLE_UUID`              | No              | Yes             | The table opted into a persistent [table UUID](index.md#table-uuid) at creation. |
 
 </div>
 
 Bits 12, 22, 24, and 25 are reserved and remain unsupported. Bits 13, 16, 17, 20, 23, and 26 are supported. Bits at positions 27 and above are unknown. Unknown or unsupported flags cause implementations to reject the corresponding read or write operation with an "unsupported" error. The paired mixed-version, Managed Blob, zone write-seed, local fragment alias, Decimal32/Decimal64, and index segment feature flag reader and writer bits must each either both be set or both be clear. A half-set manifest is invalid. `FLAG_DELETION_FILE_PATHS` requires the writer bit whenever the reader bit is set.
+
+Lance writers before 12.0.0 did not check writer flags on every commit path. Operations such
+as restore and compaction can silently clear unknown flags. Upgrade all writers, including
+maintenance jobs, before relying on a writer flag.
 
 Once `FLAG_MANAGED_BLOBS` is activated, removing Blob fields or restoring an older snapshot does not clear it. Before activation, all maintenance clients must support Managed Blobs: the flag cannot revoke old handles or prevent older clients from running cleanup through an unflagged historical snapshot. Writer defaults and configuration controls are described in [client compatibility](../../guide/blob.md#managed-objects-and-client-compatibility).

@@ -1041,10 +1041,10 @@ pub struct Manifest {
     /// FLAG_NON_REUSABLE_FIELD_IDS, even after all definitions have been removed.
     #[prost(uint32, tag = "26")]
     pub max_clustering_id: u32,
-    /// Persistent identity of this table, shared by its versions and branches.
-    /// Writers assign a fresh UUID to each new table, including independent clones.
-    /// Older tables without an identity leave this field and writer bit 26 unset.
-    /// The field and writer bit must either both be present or both be absent.
+    /// Optional identity shared by all versions and branches. Absent by default.
+    /// When enabled at creation, generate a random UUID and set writer bit 26.
+    /// Independent clones of an enabled table generate their own random UUID.
+    /// This field must be present if and only if writer bit 26 is set.
     #[prost(message, optional, tag = "27")]
     pub table_uuid: ::core::option::Option<Uuid>,
 }
