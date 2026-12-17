@@ -46,6 +46,7 @@ use tokio::sync::OnceCell;
 use tracing::instrument;
 
 use crate::local::{LocalObjectReader, join_local_io, to_local_path};
+use crate::object_store::DIRECT_IO_MIN_IOP_SIZE;
 use crate::traits::{ByteStream, Reader, buffer_length, checked_usize, range_length};
 use crate::utils::tracking_store::IOTracker;
 
@@ -58,6 +59,19 @@ pub const DIRECT_IO_ALIGN: usize = 4096;
 /// `get_range_stream_u64`), bounding per-stream buffer allocations while
 /// amortizing blocking-pool dispatch.
 const DIRECT_STREAM_MIN_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+
+/// Maximum chunk size for streaming `O_DIRECT` reads, matching
+/// [`DIRECT_IO_MIN_IOP_SIZE`] so oversized `block_size` hints (e.g.
+/// `usize::MAX`) neither overflow alignment rounding nor cause unbounded
+/// single-chunk allocations.
+const DIRECT_STREAM_MAX_CHUNK_SIZE: usize = DIRECT_IO_MIN_IOP_SIZE as usize;
+
+const _: () = {
+    assert!(DIRECT_STREAM_MIN_CHUNK_SIZE > 0);
+    assert!(DIRECT_STREAM_MIN_CHUNK_SIZE <= DIRECT_STREAM_MAX_CHUNK_SIZE);
+    assert!(DIRECT_STREAM_MIN_CHUNK_SIZE.is_multiple_of(DIRECT_IO_ALIGN));
+    assert!(DIRECT_STREAM_MAX_CHUNK_SIZE.is_multiple_of(DIRECT_IO_ALIGN));
+};
 
 static FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -198,6 +212,17 @@ fn read_direct(file: &File, range: Range<u64>) -> std::io::Result<Bytes> {
     Ok(Bytes::from_owner(buf).slice(offset..offset + len))
 }
 
+/// Chunk size for streaming `O_DIRECT` reads given a `block_size` hint.
+///
+/// Clamping before alignment rounding keeps `block_size = usize::MAX` from
+/// overflowing `next_multiple_of`, and bounds memory even when the caller asks
+/// for larger blocks (such as a "read the whole file" hint).
+fn stream_chunk_size(block_size: usize) -> usize {
+    block_size
+        .clamp(DIRECT_STREAM_MIN_CHUNK_SIZE, DIRECT_STREAM_MAX_CHUNK_SIZE)
+        .next_multiple_of(DIRECT_IO_ALIGN)
+}
+
 /// Stream `range` as bounded `read_direct` chunks.
 ///
 /// `chunk_size` must be a non-zero multiple of [`DIRECT_IO_ALIGN`] so that,
@@ -261,12 +286,6 @@ impl DeepSizeOf for DirectObjectReader {
 }
 
 impl DirectObjectReader {
-    fn stream_chunk_size(&self) -> usize {
-        self.block_size
-            .max(DIRECT_STREAM_MIN_CHUNK_SIZE)
-            .next_multiple_of(DIRECT_IO_ALIGN)
-    }
-
     /// Opens `path` with `O_DIRECT`, or falls back to a buffered
     /// [`LocalObjectReader`] if the file system does not support it.
     #[instrument(level = "debug")]
@@ -387,7 +406,7 @@ impl Reader for DirectObjectReader {
         let file = self.file.clone();
         let path = self.path.clone();
         let io_tracker = self.io_tracker.clone();
-        let chunk_size = self.stream_chunk_size();
+        let chunk_size = stream_chunk_size(self.block_size);
         Box::pin(async move {
             let size = self.size_u64().await?;
             Ok(stream_direct_range(
@@ -414,7 +433,7 @@ impl Reader for DirectObjectReader {
         let file = self.file.clone();
         let path = self.path.clone();
         let io_tracker = self.io_tracker.clone();
-        let chunk_size = self.stream_chunk_size();
+        let chunk_size = stream_chunk_size(self.block_size);
         Box::pin(async move {
             range_length(&range)?;
             Ok(stream_direct_range(
@@ -564,6 +583,22 @@ mod tests {
         assert_eq!(bytes.as_ref(), &data[123..size - 1]);
     }
 
+    #[rstest]
+    #[case::zero(0, DIRECT_STREAM_MIN_CHUNK_SIZE)]
+    #[case::min(DIRECT_STREAM_MIN_CHUNK_SIZE, DIRECT_STREAM_MIN_CHUNK_SIZE)]
+    #[case::unaligned_mid(
+        5 * 1024 * 1024 + 123,
+        5 * 1024 * 1024 + DIRECT_IO_ALIGN
+    )]
+    #[case::max_bound(DIRECT_STREAM_MAX_CHUNK_SIZE, DIRECT_STREAM_MAX_CHUNK_SIZE)]
+    #[case::huge(usize::MAX, DIRECT_STREAM_MAX_CHUNK_SIZE)]
+    #[case::huge_minus_one(usize::MAX - 1, DIRECT_STREAM_MAX_CHUNK_SIZE)]
+    fn test_stream_chunk_size(#[case] block_size: usize, #[case] expected: usize) {
+        let chunk_size = stream_chunk_size(block_size);
+        assert_eq!(chunk_size, expected);
+        assert!(chunk_size > 0 && chunk_size.is_multiple_of(DIRECT_IO_ALIGN));
+    }
+
     #[tokio::test]
     async fn test_stream_direct_range_small_chunks() {
         let size = 5 * DIRECT_IO_ALIGN + 123;
@@ -660,5 +695,42 @@ mod tests {
             .downcast_ref::<std::io::Error>()
             .expect("stream error should wrap the io::Error");
         assert_eq!(io_err.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn test_direct_stream_reader_large_block_size_hint() {
+        let size = DIRECT_IO_ALIGN + 10;
+        let (_dir, path, data) = create_test_file(size);
+        if open_direct(&path).is_none() {
+            return;
+        }
+        let uri = format!("file+direct://{}", path.canonicalize().unwrap().display());
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        registry.insert("file+direct", Arc::new(FileStoreProvider));
+        let params = ObjectStoreParams {
+            block_size: Some(usize::MAX),
+            ..Default::default()
+        };
+        let (store, object_path) = ObjectStore::from_uri_and_params(registry, &uri, &params)
+            .await
+            .unwrap();
+        let reader = store.open(&object_path).await.unwrap();
+        assert_eq!(reader.block_size(), usize::MAX);
+
+        let _ = store.io_tracker().incremental_stats();
+        let stream = reader.get_range_stream_u64(10..11).await.unwrap();
+        let bytes = collect_stream(stream).await.unwrap();
+        assert_eq!(bytes, &data[10..11]);
+        let stats = store.io_tracker().incremental_stats();
+        assert_eq!(stats.read_iops, 1, "{stats:?}");
+        assert_eq!(stats.read_bytes, 1);
+
+        let _ = store.io_tracker().incremental_stats();
+        let stream = reader.get_stream().await.unwrap();
+        let bytes = collect_stream(stream).await.unwrap();
+        assert_eq!(bytes, data);
+        let stats = store.io_tracker().incremental_stats();
+        assert_eq!(stats.read_iops, 1, "{stats:?}");
+        assert_eq!(stats.read_bytes, size as u64);
     }
 }
