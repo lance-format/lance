@@ -448,6 +448,11 @@ impl MergeCompatibility {
 
     fn check(&self, segment: &InvertedIndex) -> Result<()> {
         if segment.params != self.params {
+            if !segment.params.same_tokenization(&self.params) {
+                return Err(Error::invalid_input(
+                    "FTS index has inconsistent tokenization across segments",
+                ));
+            }
             return Err(Error::index(
                 "cannot merge inverted index segments with different parameters".to_string(),
             ));

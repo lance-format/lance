@@ -2007,7 +2007,7 @@ pub(in crate::index) async fn merge_segments(
         .await?;
 
     let mut retained = Vec::with_capacity(segments.len());
-    let mut merge_params: Option<InvertedIndexParams> = None;
+    let mut skipped_params: Option<InvertedIndexParams> = None;
     progress
         .stage_start(
             "prepare_fts_segments",
@@ -2021,11 +2021,12 @@ pub(in crate::index) async fn merge_segments(
             .is_some_and(OldIndexDataFilter::has_empty_allowlist);
         if keep {
             retained.push((segment, filter));
-        }
-        if !refresh.is_empty() || !keep {
+        } else {
+            // These sources never enter the partition stream. Their tokenizer
+            // still governs the replacement rows, including custom stop words.
             let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
             let params = InvertedIndex::load_build_params(&store, document_granularity).await?;
-            if let Some(reference) = &merge_params {
+            if let Some(reference) = &skipped_params {
                 if !reference.same_tokenization(&params) {
                     return Err(Error::invalid_input(format!(
                         "FTS index {} has inconsistent tokenization across segments",
@@ -2033,7 +2034,7 @@ pub(in crate::index) async fn merge_segments(
                     )));
                 }
             } else {
-                merge_params = Some(params);
+                skipped_params = Some(params);
             }
         }
         progress
@@ -2041,6 +2042,25 @@ pub(in crate::index) async fn merge_segments(
             .await?;
     }
     progress.stage_complete("prepare_fts_segments").await?;
+    // Use the first retained partition for the scan settings. The merge
+    // stream checks subsequent partitions against the same parameters.
+    let mut sources = stream_fts_source_partitions(
+        dataset,
+        &resolved.canonical_path,
+        retained,
+        staged,
+        |_, err| err,
+    );
+    let first = sources.next().await.transpose()?;
+    let retained_params = first.as_ref().map(|(index, _)| index.params());
+    if let (Some(retained), Some(skipped)) = (retained_params, &skipped_params)
+        && !retained.same_tokenization(skipped)
+    {
+        return Err(Error::invalid_input(format!(
+            "FTS index {} has inconsistent tokenization across segments",
+            segments[0].name
+        )));
+    }
     let new_data = if refresh.is_empty() {
         empty_inverted_update_stream(dataset, &resolved)?
     } else {
@@ -2051,17 +2071,20 @@ pub(in crate::index) async fn merge_segments(
             Some(selection),
             true,
             None,
-            merge_params
-                .as_ref()
+            retained_params
+                .or(skipped_params.as_ref())
                 .ok_or_else(|| Error::internal("FTS refresh has no source parameters"))?,
         )
         .await?
     };
     let (new_uuid, new_store) = merge.new_store(dataset)?;
     let new_store = bind_document_columns(dataset, new_store, &segments[0].covering_fields).await?;
-    let created_index = if retained.is_empty() {
-        let params =
-            merge_params.ok_or_else(|| Error::internal("FTS rebuild has no source parameters"))?;
+    let created_index = if let Some(first) = first {
+        let sources = futures::stream::iter([Ok(first)]).chain(sources).boxed();
+        InvertedIndex::merge_source_stream(sources, None, new_data, &new_store, progress).await?
+    } else {
+        let params = skipped_params
+            .ok_or_else(|| Error::internal("FTS rebuild has no source parameters"))?;
         let version = if address_domain {
             INVERTED_ROW_ADDR_DOMAIN_VERSION
         } else {
@@ -2071,15 +2094,6 @@ pub(in crate::index) async fn merge_segments(
             new_data, &new_store, params, progress, version,
         )
         .await?
-    } else {
-        let sources = stream_fts_source_partitions(
-            dataset,
-            &resolved.canonical_path,
-            retained,
-            staged,
-            |_, err| err,
-        );
-        InvertedIndex::merge_source_stream(sources, None, new_data, &new_store, progress).await?
     };
 
     Ok(merge.build_metadata(
