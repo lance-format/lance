@@ -9349,6 +9349,34 @@ def test_native_dataset_execute_uncommitted_without_scanner(tmp_path, monkeypatc
     )
 
 
+@pytest.mark.parametrize("operation", ["execute", "execute_uncommitted"])
+def test_merge_insert_dataset_source_applies_schema(tmp_path, operation):
+    source = lance.write_dataset(
+        pa.table(
+            {
+                "id": pa.array([1, 2], pa.int32()),
+                "value": pa.array([10.0, 20.0], pa.float32()),
+            }
+        ),
+        tmp_path / "source",
+    )
+    target = lance.write_dataset(
+        pa.table({"id": [0, 1], "value": [-1.0, -1.0]}), tmp_path / "target"
+    )
+    builder = (
+        target.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+    )
+    # The source is cast to the requested schema, as for any other input.
+    result = getattr(builder, operation)(source, schema=target.schema)
+    if operation == "execute_uncommitted":
+        target = lance.LanceDataset.commit(target, result[0])
+    assert target.to_table().sort_by("id") == pa.table(
+        {"id": [0, 1, 2], "value": [-1.0, 10.0, 20.0]}
+    )
+
+
 def test_native_dataset_falls_back_for_subclasses(tmp_path):
     class FilteredDataset(lance.LanceDataset):
         def scanner(self, **kwargs):
