@@ -346,9 +346,13 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
     if isinstance(data_obj, hf_datasets.IterableDataset):
         rows = iter(_undecoded_iterable(data_obj))
 
-        def batch_iter(batch_schema):
+        def batch_iter(batch_schema, inferred=False):
             # Callers can supply their own reader to control the batch size.
             while batch := list(itertools.islice(rows, 1000)):
+                if batch_schema is None:
+                    batch = _fill_missing_keys(batch)
+                elif inferred:
+                    _reject_new_keys(batch, batch_schema)
                 yield pa.RecordBatch.from_pylist(batch, schema=batch_schema)
 
         if schema is None and data_obj.features is not None:
@@ -364,7 +368,7 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
                     "IterableDataset without features; pass a schema"
                 )
             schema = first.schema
-            batches = itertools.chain([first], batch_iter(schema))
+            batches = itertools.chain([first], batch_iter(schema, inferred=True))
         else:
             batches = batch_iter(schema)
         return _WriteSource.from_reader(
@@ -374,6 +378,19 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
         f"Unknown HuggingFace dataset type: {type(data_obj)}. "
         "Please provide a single Dataset or DatasetDict."
     )
+
+
+def _reject_new_keys(rows: list[object], schema: pa.Schema) -> None:
+    # Arrow drops keys outside the schema, which was inferred from earlier rows.
+    names = set(schema.names)
+    for row in rows:
+        if isinstance(row, dict) and not names.issuperset(row):
+            new = sorted(set(row) - names)
+            raise ValueError(
+                f"Hugging Face IterableDataset rows gained columns {new} after "
+                "the first 1000 rows, which set the inferred schema; pass a "
+                "schema or declare the dataset's features"
+            )
 
 
 def _undecoded_iterable(data_obj):

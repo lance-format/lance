@@ -115,6 +115,29 @@ def test_iterable_dataset_without_features(tmp_path: Path):
     assert ds.to_table()["double"].to_pylist() == [0, 2, 4]
 
 
+def test_iterable_dataset_without_features_keeps_later_columns(tmp_path: Path):
+    def gen(prefix_rows):
+        for i in range(prefix_rows):
+            yield {"id": i}
+        yield {"id": prefix_rows, "payload": "keep"}
+
+    # A column first seen within the batch that sets the schema is kept.
+    source = datasets.IterableDataset.from_generator(gen, gen_kwargs={"prefix_rows": 1})
+    ds = lance.write_dataset(source, tmp_path / "first.lance")
+    assert ds.to_table().to_pylist() == [
+        {"id": 0, "payload": None},
+        {"id": 1, "payload": "keep"},
+    ]
+
+    # One first seen after it can't join the schema, so the write fails. The
+    # error reaches the caller through the Rust reader as an OSError.
+    source = datasets.IterableDataset.from_generator(
+        gen, gen_kwargs={"prefix_rows": 1000}
+    )
+    with pytest.raises(OSError, match=r"gained columns \['payload'\]"):
+        lance.write_dataset(source, tmp_path / "later.lance")
+
+
 def test_iterable_dataset_with_images(tmp_path: Path):
     images = [np.full((2, 2, 3), i, dtype=np.uint8) for i in range(3)]
     hf_ds = datasets.Dataset.from_dict(
