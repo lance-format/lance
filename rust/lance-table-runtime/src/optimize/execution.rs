@@ -46,6 +46,7 @@ use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::feature_flags::managed_blobs_enabled;
+use lance_table::format::index_seed::SEED_META_KEY_PREFIX;
 use lance_table::format::{Fragment, RowDatasetVersionSequence};
 use lance_table::rowids::RowIdSequence;
 use roaring::RoaringTreemap;
@@ -232,7 +233,12 @@ async fn can_use_binary_copy_current(
             // drops by explicit per-column rules. Anything unrecognized keeps
             // disqualifying the file, so no unknown buffer is ever silently
             // dropped.
-            if file_meta.file_buffers.len() > 1
+            if (file_meta.file_buffers.len() > 1
+                || file_meta
+                    .file_schema
+                    .metadata
+                    .keys()
+                    .any(|key| key.starts_with(SEED_META_KEY_PREFIX)))
                 && let Err(e) = binary_copy::seed_carry::extract_source_seeds(
                     file_meta,
                     &input.scheduler,
