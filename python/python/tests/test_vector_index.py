@@ -6009,3 +6009,27 @@ def test_index_scan_statistics_ivf_partition_bytes(
                 assert ivf.partition_bytes[1] > 0
         else:
             assert ivf.partition_bytes is None
+
+
+def test_hnsw_returns_k_rows_with_many_duplicate_vectors(tmp_path):
+    # Heavy duplication leaves closed clusters in the level-0 graph, which a
+    # search can descend into. It must still return k rows from the partition.
+    rng = np.random.default_rng(0)
+    distinct = rng.standard_normal((20_000 // 60, 6)).astype(np.float32)
+    vectors = distinct[rng.integers(0, len(distinct), 20_000)]
+    table = vec_to_table(data=vectors).append_column(
+        "id", pa.array(range(len(vectors)))
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset = dataset.create_index(
+        "vector", index_type="IVF_HNSW_FLAT", num_partitions=1
+    )
+
+    k = 1000
+    for row in rng.choice(len(vectors), 100, replace=False):
+        ids = dataset.to_table(
+            columns=["id", "_distance"],
+            nearest={"column": "vector", "q": vectors[row], "k": k},
+        )["id"].to_numpy()
+        assert len(ids) == k
+        assert len(np.unique(ids)) == k
