@@ -279,7 +279,9 @@ mod tests {
     use crate::dataset::transaction::{Operation, TransactionBuilder};
     use crate::dataset::{CommitBuilder, WriteParams};
     use crate::index::frag_reuse::build_frag_reuse_index_metadata;
-    use crate::index::vector::{IndexFileVersion, VectorIndexParams};
+    use crate::index::vector::{
+        IndexFileVersion, VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, VectorIndexParams,
+    };
     use crate::index::{
         DatasetIndexExt,
         loading::{DatasetIndexInternalExt, load_all_indices},
@@ -879,38 +881,59 @@ mod tests {
         params
     }
 
+    async fn opt_into_row_addr_domain(dataset: &mut Dataset) {
+        dataset
+            .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "true")])
+            .await
+            .unwrap();
+    }
+
     fn ivf_flat_with(precompute: impl FnOnce(&mut IvfBuildParams)) -> VectorIndexParams {
         let mut ivf = IvfBuildParams::new(1);
         precompute(&mut ivf);
         VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf)
     }
 
-    /// The precomputed inputs don't exist, so a build that got past the
-    /// refusal would fail with a different error.
+    /// Without the row-address-domain opt-in every vector build stores row
+    /// IDs. With it, the legacy writer and precomputed inputs still do. The
+    /// precomputed inputs don't exist, so a build that got past the refusal
+    /// would fail with a different error.
     #[rstest]
-    #[case::legacy_writer(IndexType::IvfPq, legacy_ivf_pq())]
+    #[case::not_opted_in(
+        IndexType::IvfFlat,
+        VectorIndexParams::ivf_flat(1, MetricType::L2),
+        false
+    )]
+    #[case::legacy_writer(IndexType::IvfPq, legacy_ivf_pq(), true)]
     #[case::precomputed_partitions(
         IndexType::IvfFlat,
-        ivf_flat_with(|ivf| ivf.precomputed_partitions_file = Some("memory://missing".into()))
+        ivf_flat_with(|ivf| ivf.precomputed_partitions_file = Some("memory://missing".into())),
+        true
     )]
     #[case::precomputed_shuffle_buffers(
         IndexType::IvfFlat,
         ivf_flat_with(|ivf| {
             ivf.precomputed_shuffle_buffers = Some(("missing".into(), vec!["buffer".into()]))
-        })
+        }),
+        true
     )]
     #[case::precomputed_partition_artifact(
         IndexType::IvfFlat,
         ivf_flat_with(|ivf| {
             ivf.precomputed_partition_artifact_uri = Some("memory://missing".into())
-        })
+        }),
+        true
     )]
     #[tokio::test]
     async fn test_row_id_vector_builds_are_refused_before_training(
         #[case] index_type: IndexType,
         #[case] params: VectorIndexParams,
+        #[case] is_opted_in: bool,
     ) {
         let mut dataset = stable_row_id_dataset("memory://").await;
+        if is_opted_in {
+            opt_into_row_addr_domain(&mut dataset).await;
+        }
         let frag_reuse = empty_frag_reuse_index(&dataset, RoaringBitmap::new()).await;
         commit_new_indices(&mut dataset, vec![frag_reuse])
             .await
@@ -1245,6 +1268,7 @@ mod tests {
     #[tokio::test]
     async fn test_address_vector_index_applies_frag_reuse(#[case] is_built_after_compaction: bool) {
         let mut dataset = stable_row_id_dataset("memory://").await;
+        opt_into_row_addr_domain(&mut dataset).await;
         if !is_built_after_compaction {
             create_ivf_flat(&mut dataset).await;
         }
@@ -1366,6 +1390,7 @@ mod tests {
             addresses
         );
 
+        opt_into_row_addr_domain(&mut dataset).await;
         create_index(
             &mut dataset,
             "vec",

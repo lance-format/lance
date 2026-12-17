@@ -1181,6 +1181,9 @@ def test_defer_index_remap_via_commit_options(
         )
 
 
+VECTOR_ROW_ADDR_DOMAIN = "lance.vector_index.row_addr_domain"
+
+
 def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     tmp_path: Path,
 ):
@@ -1200,12 +1203,18 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
         dataset.optimize.compact_files(**options)
 
     dataset.drop_index("vector_idx")
+    # Vector builds on stable row IDs store row addresses only once opted in.
+    dataset.update_config({VECTOR_ROW_ADDR_DOMAIN: "true"})
     dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
     with pytest.raises(ValueError, match="would store stable row IDs"):
         dataset.create_index("vector", "IVF_PQ", name="legacy_idx", **legacy_ivf_pq)
-    # IVF_FLAT and BTree store row addresses, which the history translates.
+    dataset.delete_config_keys([VECTOR_ROW_ADDR_DOMAIN])
+    with pytest.raises(ValueError, match="would store stable row IDs"):
+        dataset.create_index("vector", "IVF_FLAT", name="row_id_idx", num_partitions=1)
+    # The opted-in IVF_FLAT and BTree store row addresses, which the history
+    # translates.
     query = vectors[2_500]
     # Compaction left no fragment the index was built on, so only an index
     # that applies the history can find the row without a flat fallback.
