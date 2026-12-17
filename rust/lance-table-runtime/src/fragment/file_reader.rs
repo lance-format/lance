@@ -506,13 +506,15 @@ impl FragmentReadContext {
             .storage()
             .resolve_data_file_location(data_file, self.base_paths())
             .await?;
-        let (store_scheduler, reader_priority) = if let Some(base_id) = data_file.base_id {
-            // Reuse one scheduler per base for the scan's lifetime so the
-            // scheduler budget scales with the number of bases, not files. When
-            // there is no scan cache (a one-off read), fall back to a dedicated
-            // scheduler for this file.
+        let (store_scheduler, reader_priority) = if data_file.base_id.is_some() {
+            // Reuse one scheduler per store for the scan's lifetime so the
+            // scheduler budget scales with the stores read, not bases or files.
+            // When there is no scan cache (a one-off read), fall back to a
+            // dedicated scheduler for this file.
             let scheduler = match read_config.base_schedulers.as_ref() {
-                Some(cache) => cache.get_or_create(base_id, object_store.clone()),
+                Some(cache) => {
+                    cache.get_or_create(object_store.clone(), read_config.scan_scheduler.as_ref())
+                }
                 None => ScanScheduler::new(
                     object_store.clone(),
                     SchedulerConfig::max_bandwidth(&object_store),
