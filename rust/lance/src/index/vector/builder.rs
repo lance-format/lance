@@ -3744,11 +3744,10 @@ mod tests {
     fn test_merge_partition_graphs(
         #[case] final_rows: std::ops::Range<u64>,
         #[case] old_rows: std::ops::Range<u64>,
-        // Written before the entry point was counted at every level: each
-        // upper level's offsets fall one row further short.
+        // Written by a version with misaligned level offsets: rebuilt.
         #[values(false, true)] legacy_level_offsets: bool,
     ) {
-        use lance_index::vector::hnsw::builder::{HNSW_METADATA_KEY, HnswBuildParams};
+        use lance_index::vector::hnsw::builder::HnswBuildParams;
 
         let all = random_vectors(0, 600, 0.0, 7);
         let params = HnswBuildParams::default().num_edges(12).ef_construction(40);
@@ -3765,31 +3764,18 @@ mod tests {
             .unwrap()
         };
         let (old_storage, old_graph) = build(old_rows);
-        let mut old_batch = old_graph.to_batch().unwrap();
-        if legacy_level_offsets {
-            assert!(old_graph.max_level() >= 2);
-            let mut metadata = old_graph.metadata();
-            for (level, offset) in metadata.level_offsets.iter_mut().enumerate() {
-                *offset -= level
-                    .saturating_sub(1)
-                    .min(old_graph.max_level() as usize - 1);
-            }
-            let schema = old_batch.schema().as_ref().clone().with_metadata(
-                [(
-                    HNSW_METADATA_KEY.to_owned(),
-                    serde_json::to_string(&metadata).unwrap(),
-                )]
-                .into(),
-            );
-            old_batch =
-                RecordBatch::try_new(Arc::new(schema), old_batch.columns().to_vec()).unwrap();
+        let old_batch = if legacy_level_offsets {
+            let batch = old_graph.to_legacy_batch().unwrap();
             assert!(
-                HNSW::load(old_batch.clone())
+                HNSW::load(batch.clone())
                     .unwrap()
                     .top_level_node()
                     .is_none()
             );
-        }
+            batch
+        } else {
+            old_graph.to_batch().unwrap()
+        };
         let old_graphs = vec![OldPartitionGraph {
             row_ids: old_storage.row_ids().copied().map(Some).collect(),
             graph: old_batch,

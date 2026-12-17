@@ -1606,11 +1606,7 @@ pub(super) fn merge_partition_graphs<S: IvfSubIndex + 'static, Q: Quantization +
             return rebuild(batches);
         }
         if graph.top_level_node().is_none() {
-            log::warn!(
-                "Rebuilding a partition whose old graph of {} nodes cannot be merged into, \
-                 likely written with misaligned level offsets by an older version",
-                graph.len()
-            );
+            log::warn!("Rebuilding a partition whose old graph has misaligned levels");
             return rebuild(batches);
         }
         graphs.push(graph);

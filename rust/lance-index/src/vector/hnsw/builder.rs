@@ -450,13 +450,9 @@ impl HNSW {
         self.inner.entry_point
     }
 
-    /// A node on the top level for a merge into this graph to descend from,
-    /// or `None` if the graph cannot be merged into and must be rebuilt.
-    ///
-    /// Graphs written before the entry point was counted at every level have
-    /// level offsets that stop short of the rows they hold, so every upper
-    /// level is read shifted. Graphs repaired before that fix can keep their
-    /// entry point below the top level.
+    /// A top-level node for a merge to descend from, or `None` if the graph must
+    /// be rebuilt: older versions wrote level offsets short of the rows (#5156)
+    /// or left the entry point below the top level.
     pub fn top_level_node(&self) -> Option<u32> {
         if self.is_empty() {
             return None;
@@ -470,6 +466,34 @@ impl HNSW {
         std::iter::once(self.entry_point())
             .chain(0..self.len() as u32)
             .find(|id| self.node_num_levels(*id) == top)
+    }
+
+    /// This graph serialized the way versions before #5156 was fixed wrote it:
+    /// every upper level's count omits the entry point.
+    #[cfg(any(test, feature = "test-oracle"))]
+    pub fn to_legacy_batch(&self) -> Result<RecordBatch> {
+        let batch = self.to_batch()?;
+        let mut metadata = self.metadata();
+        let mut legacy_offsets = vec![0];
+        for level in 0..self.max_level() as usize {
+            let level_count = metadata.level_offsets[level + 1] - metadata.level_offsets[level];
+            legacy_offsets.push(legacy_offsets[level] + level_count - usize::from(level > 0));
+        }
+        metadata.level_offsets = legacy_offsets;
+        let mut schema_metadata = batch.schema_ref().metadata().clone();
+        schema_metadata.insert(
+            HNSW_METADATA_KEY.to_string(),
+            serde_json::to_string(&metadata)?,
+        );
+        let schema = batch
+            .schema()
+            .as_ref()
+            .clone()
+            .with_metadata(schema_metadata);
+        Ok(RecordBatch::try_new(
+            Arc::new(schema),
+            batch.columns().to_vec(),
+        )?)
     }
 
     /// Number of levels node `id` is a member of, level 0 included.
@@ -4606,21 +4630,9 @@ mod tests {
         .unwrap();
         assert!(builder.max_level() >= 2);
 
-        let batch = builder.to_batch().unwrap();
-        let mut metadata = builder.metadata();
-        let mut legacy_offsets = Vec::with_capacity(metadata.level_offsets.len());
-        legacy_offsets.push(0);
-        for level in 0..builder.max_level() as usize {
-            let level_count = metadata.level_offsets[level + 1] - metadata.level_offsets[level];
-            let legacy_level_count = level_count - usize::from(level > 0);
-            legacy_offsets.push(legacy_offsets.last().unwrap() + legacy_level_count);
-        }
-        metadata.level_offsets = legacy_offsets;
-        assert!(*metadata.level_offsets.last().unwrap() < batch.num_rows());
-
-        let legacy_batch = with_hnsw_metadata(&batch, metadata);
-        let loaded = HNSW::load(legacy_batch).unwrap();
+        let loaded = HNSW::load(builder.to_legacy_batch().unwrap()).unwrap();
         assert!(matches!(loaded.inner.graph, HnswGraph::Loaded(_)));
+        assert!(loaded.top_level_node().is_none());
         let params = HnswQueryParams {
             ef: 50,
             lower_bound: None,
