@@ -160,7 +160,10 @@ impl LanceBlobFile {
         let data = rt()
             .block_on(Some(py), inner.read_up_to(size))?
             .infer_error()?;
-        Ok(PyBytes::new(py, &data))
+        PyBytes::new_with(py, data.len(), |buffer| {
+            buffer.copy_from_slice(&data);
+            Ok(())
+        })
     }
 
     /// Read a blob-local byte range without changing the current cursor.
