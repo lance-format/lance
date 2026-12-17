@@ -451,9 +451,10 @@ fn coerce_operand(expr: &Expr, dtype: &DataType, schema: &dyn ColumnTypes) -> Re
     resolve_operand(&coerce_expr(expr, dtype)?, schema)
 }
 
-/// Like `coerce_operand`, but leaves a string compared with a date or
-/// timestamp column for DataFusion to parse as a date or a nanosecond
-/// timestamp, as it does in a comparison nested in another expression.
+/// Like `coerce_operand`, but leaves a string compared with a date, time or
+/// timestamp column for DataFusion to parse as a date, a time in the column's
+/// unit or a nanosecond timestamp, as it does in a comparison nested in
+/// another expression.
 fn coerce_compared_operand(
     expr: &Expr,
     dtype: &DataType,
@@ -468,7 +469,11 @@ fn coerce_compared_operand(
     );
     let is_temporal = matches!(
         dtype,
-        DataType::Timestamp(..) | DataType::Date32 | DataType::Date64
+        DataType::Timestamp(..)
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
     );
     if is_string && is_temporal {
         Ok(expr.clone())
