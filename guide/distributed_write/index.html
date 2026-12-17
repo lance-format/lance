@@ -36,7 +36,7 @@
     <nav class="ld-topnav" aria-label="Sections">
       <a class="ld-toptab" href="../..">Home</a>
       <a class="ld-toptab" href="../../quickstart/">Getting Started</a>
-      <a class="ld-toptab active" href="../read_and_write/">User Guide</a>
+      <a class="ld-toptab active" href="../spark/">User Guide</a>
       <a class="ld-toptab" href="../../format/">Specification</a>
       <a class="ld-toptab" href="../../examples/python/llm_dataset_creation/">Examples</a>
       <a class="ld-toptab" href="../../integrations/">Integrations</a>
@@ -72,57 +72,217 @@
     </button>
     <aside class="ld-sidenav" id="ld-sidenav" aria-label="Section pages">
         
-        <div class="ld-sidenav__group">
-    <div class="ld-sidenav__label">Core Operations</div>
+          <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">User Guide</div>
       
+    <a href="https://docs.lancedb.com/" target="_blank" rel="noopener">LanceDB <span class="ext">↗</span></a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Apache Spark</div>
+      
+    <a href="../spark/">Welcome</a>
+      
+    <a href="../spark/install/">Install</a>
+      
+    <a href="../spark/config/">Config</a>
+      
+    <a href="../spark/performance/">Performance</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Operations</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DDL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../spark/operations/ddl/create-namespace/">CREATE NAMESPACE</a>
+        
+    <a href="../spark/operations/ddl/drop-namespace/">DROP NAMESPACE</a>
+        
+    <a href="../spark/operations/ddl/show-namespaces/">SHOW NAMESPACES</a>
+        
+    <a href="../spark/operations/ddl/describe-namespace/">DESCRIBE NAMESPACE</a>
+        
+    <a href="../spark/operations/ddl/create-table/">CREATE TABLE</a>
+        
+    <a href="../spark/operations/ddl/show-tables/">SHOW TABLES</a>
+        
+    <a href="../spark/operations/ddl/describe-table/">DESCRIBE TABLE</a>
+        
+    <a href="../spark/operations/ddl/alter-table/">ALTER TABLE</a>
+        
+    <a href="../spark/operations/ddl/set-unenforced-primary-key/">SET UNENFORCED PRIMARY KEY</a>
+        
+    <a href="../spark/operations/ddl/show-tblproperties/">SHOW TBLPROPERTIES</a>
+        
+    <a href="../spark/operations/ddl/drop-table/">DROP TABLE</a>
+        
+    <a href="../spark/operations/ddl/create-index/">CREATE INDEX</a>
+        
+    <a href="../spark/operations/ddl/drop-index/">DROP INDEX</a>
+        
+    <a href="../spark/operations/ddl/refresh-index/">REFRESH INDEX</a>
+        
+    <a href="../spark/operations/ddl/show-indexes/">SHOW INDEXES</a>
+        
+    <a href="../spark/operations/ddl/optimize-index/">OPTIMIZE INDEX</a>
+        
+    <a href="../spark/operations/ddl/create-branch/">CREATE BRANCH</a>
+        
+    <a href="../spark/operations/ddl/drop-branch/">DROP BRANCH</a>
+        
+    <a href="../spark/operations/ddl/show-branches/">SHOW BRANCHES</a>
+        
+    <a href="../spark/operations/ddl/create-tag/">CREATE TAG</a>
+        
+    <a href="../spark/operations/ddl/drop-tag/">DROP TAG</a>
+        
+    <a href="../spark/operations/ddl/show-tags/">SHOW TAGS</a>
+        
+    <a href="../spark/operations/ddl/optimize/">OPTIMIZE</a>
+        
+    <a href="../spark/operations/ddl/vacuum/">VACUUM</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DQL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../spark/operations/dql/select/">SELECT</a>
+        
+    <a href="../spark/operations/dql/fts/">Full-Text Search</a>
+        
+    <a href="../spark/operations/dql/vector-search/">VECTOR_SEARCH</a>
+        
+    <a href="../spark/operations/dql/search/">SEARCH</a>
+        
+    <a href="../spark/operations/dql/hybrid-search/">HYBRID_SEARCH</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DML</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../spark/operations/dml/insert-into/">INSERT INTO</a>
+        
+    <a href="../spark/operations/dml/insert-overwrite/">INSERT OVERWRITE</a>
+        
+    <a href="../spark/operations/dml/update/">UPDATE SET</a>
+        
+    <a href="../spark/operations/dml/delete/">DELETE FROM</a>
+        
+    <a href="../spark/operations/dml/add-columns/">ADD COLUMNS FROM</a>
+        
+    <a href="../spark/operations/dml/update-columns/">UPDATE COLUMNS FROM</a>
+      </div>
+    </details>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Vendors</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../spark/vendors/databricks/">Databricks</a>
+      </div>
+    </details>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">PyLance</div>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Core Operations</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
     <a href="../read_and_write/">Read and Write</a>
-      
+        
     <a href="../data_types/">Data Types</a>
-      
+        
     <a href="../row_ids/">Stable Row IDs and Lineage</a>
-      
+        
     <a href="../blob/">Blob API</a>
-      
+        
     <a href="../json/">JSON Support</a>
-      
+        
     <a href="../data_evolution/">Data Evolution</a>
-      
+        
     <a href="../tags_and_branches/">Tags and Branches</a>
-  </div>
-        <div class="ld-sidenav__group">
-    <div class="ld-sidenav__label">Indexing and Search</div>
+      </div>
+    </details>
       
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Indexing and Search</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
     <a href="../indexing/">Overview</a>
-      
+        
     <a href="../scalar_indexing/">Scalar Indexes</a>
-      
+        
     <a href="../full_text_search/">Full-Text Search</a>
-      
+        
     <a href="../vector_search/">Vector Search</a>
-      
+        
     <a href="../tokenizer/">Tokenizers</a>
-  </div>
-        <div class="ld-sidenav__group">
-    <div class="ld-sidenav__label">Production and Maintenance</div>
+      </div>
+    </details>
       
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Production and Maintenance</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
     <a href="../object_store/">Object Store Configuration</a>
-      
+        
     <a href="../performance/">Performance Guide</a>
-      
+        
     <a href="../observability/">Observability</a>
-      
+        
     <a href="../update_join/">Update Join Strategies</a>
-  </div>
-        <div class="ld-sidenav__group">
-    <div class="ld-sidenav__label">Advanced and Distributed</div>
+      </div>
+    </details>
       
+    <details class="ld-sidenav__sub" open="open">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Advanced and Distributed</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
     <a class="active" href="./">Distributed Write</a>
-      
+        
     <a href="../distributed_indexing/">Distributed Indexing</a>
-      
+        
     <a href="../arrays/">Extension Arrays</a>
-      
+        
     <a href="../migration/">Migration Guide</a>
+      </div>
+    </details>
   </div>
     </aside>
 
@@ -130,6 +290,7 @@
       <div class="ld-crumbs">
         <span>Docs</span>
         <span>/</span><span>User Guide</span>
+        <span>/</span><span>PyLance</span>
         <span>/</span><span>Advanced and Distributed</span>
         <span>/</span><b>Distributed Write</b>
       </div>

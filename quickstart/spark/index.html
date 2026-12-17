@@ -36,7 +36,7 @@
     <nav class="ld-topnav" aria-label="Sections">
       <a class="ld-toptab" href="../..">Home</a>
       <a class="ld-toptab active" href="../">Getting Started</a>
-      <a class="ld-toptab" href="../../guide/read_and_write/">User Guide</a>
+      <a class="ld-toptab" href="../../guide/spark/">User Guide</a>
       <a class="ld-toptab" href="../../format/">Specification</a>
       <a class="ld-toptab" href="../../examples/python/llm_dataset_creation/">Examples</a>
       <a class="ld-toptab" href="../../integrations/">Integrations</a>
@@ -111,14 +111,14 @@
 
       <article class="ld-article">
         <h1 id="getting-started-with-apache-spark">Getting Started with Apache Spark<a class="headerlink" href="#getting-started-with-apache-spark" title="Permanent link">&para;</a></h1>
-<p>The <a href="../../integrations/spark/">Lance Spark connector</a> lets Apache Spark read and write Lance tables, so you can work with your AI data using Spark SQL and DataFrames. In this guide, you'll run Spark on your machine, create a product catalog, query it, search it by vector similarity and by keyword, and modify it. Finally, you'll open the same table from LanceDB.</p>
+<p>The <a href="../../guide/spark/">Lance Spark connector</a> lets Apache Spark read and write Lance tables, so you can work with your AI data using Spark SQL and DataFrames. In this guide, you'll run Spark on your machine, create a product catalog, query it, search it by vector similarity and by keyword, and modify it. Finally, you'll open the same table from LanceDB.</p>
 <p>Each step shows both Spark SQL and PySpark. Pick whichever you prefer.</p>
 <h2 id="install-spark">Install Spark<a class="headerlink" href="#install-spark" title="Permanent link">&para;</a></h2>
 <p>The connector needs Java 17 or later. Install PySpark, which includes the <code>spark-sql</code> shell, along with LanceDB and pandas for the last step:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"pyspark==4.2.*"</span><span class="w"> </span>lancedb<span class="w"> </span>pandas
 </span></code></pre></div>
 <h2 id="start-spark">Start Spark<a class="headerlink" href="#start-spark" title="Permanent link">&para;</a></h2>
-<p>Start Spark with the Lance connector and a Lance catalog named <code>lance</code>. The <code>dir</code> catalog keeps tables in a local directory. For production, the connector also supports catalogs such as Hive, AWS Glue, and REST catalogs; see <a href="../../integrations/spark/config/">Configuration</a>.</p>
+<p>Start Spark with the Lance connector and a Lance catalog named <code>lance</code>. The <code>dir</code> catalog keeps tables in a local directory. For production, the connector also supports catalogs such as Hive, AWS Glue, and REST catalogs; see <a href="../../guide/spark/config/">Configuration</a>.</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="1:2"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">SQL</label><label for="__tabbed_1_2">PySpark</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -292,7 +292,7 @@
 </div>
 </div>
 </div>
-<p><code>VECTOR_SEARCH</code> also takes filters and index tuning options. See <a href="../../integrations/spark/operations/dql/vector-search/">Vector Search</a>.</p>
+<p><code>VECTOR_SEARCH</code> also takes filters and index tuning options. See <a href="../../guide/spark/operations/dql/vector-search/">Vector Search</a>.</p>
 <h2 id="search-by-keyword">Search by Keyword<a class="headerlink" href="#search-by-keyword" title="Permanent link">&para;</a></h2>
 <p>Create a full-text search index on a text column, then search it with <code>lance_match</code>:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="5:2"><input checked="checked" id="__tabbed_5_1" name="__tabbed_5" type="radio" /><input id="__tabbed_5_2" name="__tabbed_5" type="radio" /><div class="tabbed-labels"><label for="__tabbed_5_1">SQL</label><label for="__tabbed_5_2">PySpark</label></div>
@@ -392,7 +392,7 @@
 </span></code></pre></div>
 <h2 id="next-steps">Next Steps<a class="headerlink" href="#next-steps" title="Permanent link">&para;</a></h2>
 <ul>
-<li>Read the <a href="../../integrations/spark/">Spark connector documentation</a> for the full set of supported DDL, DML, and query operations.</li>
+<li>Read the <a href="../../guide/spark/">Spark connector documentation</a> for the full set of supported DDL, DML, and query operations.</li>
 <li>See the <a href="../">LanceDB quickstart</a> to build search into an application.</li>
 <li>See the <a href="../pylance/">PyLance quickstart</a> to work directly with the Lance format.</li>
 </ul>
