@@ -114,7 +114,7 @@ impl<'a> StagedUpdateBuilder<'a> {
             let mut step = self.tx.state.changes.step("update");
             let mut fence_selections = Vec::new();
             for uncommitted in &uncommitted_list {
-                fence_selections.extend(StagedTransaction::committed_deletion_selections(
+                fence_selections.extend(super::committed_deletion_selections(
                     &step,
                     &uncommitted.deletions,
                 )?);
@@ -124,7 +124,7 @@ impl<'a> StagedUpdateBuilder<'a> {
             let mut total_rows_updated = 0u64;
             for uncommitted in uncommitted_list {
                 total_rows_updated += uncommitted.rows_updated;
-                StagedTransaction::stage_deletions(&mut step, uncommitted.deletions)?;
+                super::stage_deletions(&mut step, uncommitted.deletions)?;
                 step.add_fragments(uncommitted.new_fragments)?;
             }
             step.commit()?;
@@ -134,6 +134,11 @@ impl<'a> StagedUpdateBuilder<'a> {
     }
 }
 
+/// Split fragments between rows carrying committed row IDs (`< base_next_row_id`, whose
+/// row IDs and `created_at` versions must be preserved) and local fragments holding newly
+/// appended uncommitted rows (`>= base_next_row_id`, which must omit row lineage so commit
+/// mints fresh IDs). Checking `local_fragment_ids` alone is insufficient because an earlier
+/// staged `update` creates a local fragment whose rows still carry committed row IDs.
 fn build_update_passes(
     job: UpdateJob,
     fragments: &[Fragment],

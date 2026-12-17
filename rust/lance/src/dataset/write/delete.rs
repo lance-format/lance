@@ -133,22 +133,26 @@ impl DeleteBuilder {
         self
     }
 
-    /// Execute the delete operation
-    pub async fn execute(self) -> Result<DeleteResult> {
-        let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
-        let job = DeleteJob {
-            dataset: self.dataset.clone(),
+    fn into_job(self) -> DeleteJob {
+        DeleteJob {
+            dataset: self.dataset,
             filter: self.filter,
             deletion_options: self.deletion_options,
             transaction_properties: self.transaction_properties,
-        };
+        }
+    }
 
+    /// Execute the delete operation
+    pub async fn execute(self) -> Result<DeleteResult> {
+        let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
+        let dataset = self.dataset.clone();
         let config = RetryConfig {
             max_retries: self.conflict_retries,
             retry_timeout: self.retry_timeout,
         };
+        let job = self.into_job();
 
-        let result = execute_with_retry(job, self.dataset, config, &scope.stages()).await?;
+        let result = execute_with_retry(job, dataset, config, &scope.stages()).await?;
         scope.finish();
         Ok(result)
     }
@@ -181,12 +185,7 @@ impl DeleteBuilder {
     /// ```
     pub async fn execute_uncommitted(self) -> Result<UncommittedDelete> {
         let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
-        let job = DeleteJob {
-            dataset: self.dataset,
-            filter: self.filter,
-            deletion_options: self.deletion_options,
-            transaction_properties: self.transaction_properties,
-        };
+        let job = self.into_job();
         let stage = scope.stages().start("execute");
         let data = job.execute_impl().await?;
         stage.complete();
@@ -216,12 +215,7 @@ impl DeleteBuilder {
     /// without wrapping them in a legacy [`Transaction`].
     pub(crate) async fn execute_uncommitted_artifacts(self) -> Result<(DeletionArtifacts, u64)> {
         let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
-        let job = DeleteJob {
-            dataset: self.dataset,
-            filter: self.filter,
-            deletion_options: self.deletion_options,
-            transaction_properties: self.transaction_properties,
-        };
+        let job = self.into_job();
         let stage = scope.stages().start("execute");
         let data = job.execute_impl().await?;
         stage.complete();

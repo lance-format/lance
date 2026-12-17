@@ -369,7 +369,10 @@ impl StagedTransaction {
                                 catalog.as_ref()
                             }
                         };
-                        resolve_top_level_field_id(target.schema(), name)
+                        target
+                            .schema()
+                            .resolve_case_insensitive(name)
+                            .and_then(|path| path.first().map(|field| field.id))
                     })
                     .collect::<Vec<_>>()
             })
@@ -391,9 +394,9 @@ impl StagedTransaction {
             CommitArtifacts::new().with_deletion_files(deletions.external_relative_paths());
         let staged = (|| {
             let mut step = self.state.changes.step("delete");
-            let fence_selections = Self::committed_deletion_selections(&step, &deletions)?;
+            let fence_selections = committed_deletion_selections(&step, &deletions)?;
             step.assert_cells_unchanged(predicate_field_ids, fence_selections)?;
-            Self::stage_deletions(&mut step, deletions)?;
+            stage_deletions(&mut step, deletions)?;
             step.commit()?;
             Ok(num_deleted_rows)
         })();
@@ -409,50 +412,6 @@ impl StagedTransaction {
         DeletionWriteOptions::default()
             .with_read_version(self.base_version())
             .with_explicit_paths_for(self.state.changes.local_fragment_ids())
-    }
-
-    pub(super) fn committed_deletion_selections(
-        step: &StagedStep<'_>,
-        deletions: &DeletionArtifacts,
-    ) -> Result<Vec<RowSelection>> {
-        let mut frag_ids: Vec<u64> = deletions
-            .removed_fragment_ids
-            .iter()
-            .copied()
-            .chain(deletions.updated.iter().map(|entry| entry.fragment_id))
-            .filter(|&frag_id| step.fragment_ref(frag_id).committed().is_some())
-            .collect();
-        frag_ids.sort_unstable();
-        frag_ids.dedup();
-        frag_ids
-            .into_iter()
-            .map(|frag_id| {
-                let fragment_id = u32::try_from(frag_id).map_err(|_| {
-                    Error::invalid_input(format!(
-                        "Committed fragment id {frag_id} exceeds u32 selection range"
-                    ))
-                })?;
-                Ok(RowSelection {
-                    fragment_id,
-                    rows: SelectedRows::Full,
-                })
-            })
-            .collect()
-    }
-
-    pub(super) fn stage_deletions(
-        step: &mut StagedStep<'_>,
-        deletions: DeletionArtifacts,
-    ) -> Result<()> {
-        for frag_id in deletions.removed_fragment_ids {
-            step.remove_fragment(frag_id);
-        }
-        for entry in deletions.updated {
-            if let Some(deletion_file) = entry.deletion_file {
-                step.set_deletion_file(entry.fragment_id, deletion_file)?;
-            }
-        }
-        Ok(())
     }
 
     fn validate_append_params(&self, params: &WriteParams) -> Result<()> {
@@ -557,28 +516,48 @@ fn append_params() -> WriteParams {
     }
 }
 
-pub(super) fn resolve_top_level_field_id(
-    schema: &lance_core::datatypes::Schema,
-    name: &str,
-) -> Option<i32> {
-    if let Some(field) = schema.fields.iter().find(|field| field.name == name) {
-        return Some(field.id);
-    }
-    if let Some(field) = schema
-        .fields
+pub(super) fn committed_deletion_selections(
+    step: &StagedStep<'_>,
+    deletions: &DeletionArtifacts,
+) -> Result<Vec<RowSelection>> {
+    let mut frag_ids: Vec<u64> = deletions
+        .removed_fragment_ids
         .iter()
-        .find(|field| field.name.eq_ignore_ascii_case(name))
-    {
-        return Some(field.id);
+        .copied()
+        .chain(deletions.updated.iter().map(|entry| entry.fragment_id))
+        .filter(|&frag_id| step.fragment_ref(frag_id).committed().is_some())
+        .collect();
+    frag_ids.sort_unstable();
+    frag_ids.dedup();
+    frag_ids
+        .into_iter()
+        .map(|frag_id| {
+            let fragment_id = u32::try_from(frag_id).map_err(|_| {
+                Error::invalid_input(format!(
+                    "Committed fragment id {frag_id} exceeds u32 selection range"
+                ))
+            })?;
+            Ok(RowSelection {
+                fragment_id,
+                rows: SelectedRows::Full,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn stage_deletions(
+    step: &mut StagedStep<'_>,
+    deletions: DeletionArtifacts,
+) -> Result<()> {
+    for frag_id in deletions.removed_fragment_ids {
+        step.remove_fragment(frag_id);
     }
-    let mut field = schema.field_case_insensitive(name)?;
-    while field.parent_id >= 0 {
-        let Some(parent) = schema.field_by_id(field.parent_id) else {
-            break;
-        };
-        field = parent;
+    for entry in deletions.updated {
+        if let Some(deletion_file) = entry.deletion_file {
+            step.set_deletion_file(entry.fragment_id, deletion_file)?;
+        }
     }
-    Some(field.id)
+    Ok(())
 }
 
 #[cfg(test)]

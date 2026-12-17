@@ -793,53 +793,6 @@ async fn test_staged_delete_nested_struct_conflicts_unpacked_and_packed(
     }
 }
 
-#[test]
-fn test_resolve_top_level_field_id_exact_and_nested() {
-    use lance_core::datatypes::{Field as LanceField, Schema as LanceSchema};
-
-    let mut child_x = LanceField::new_arrow("x", DataType::Int32, false).unwrap();
-    child_x.id = 2;
-    child_x.parent_id = 1;
-    let mut struct_s =
-        LanceField::new_arrow("s", DataType::Struct(arrow_schema::Fields::empty()), true).unwrap();
-    struct_s.id = 1;
-    struct_s.parent_id = -1;
-    struct_s.children = vec![child_x];
-
-    let mut dotted = LanceField::new_arrow("a.b", DataType::Int32, false).unwrap();
-    dotted.id = 3;
-    dotted.parent_id = -1;
-
-    let schema = LanceSchema {
-        fields: vec![struct_s, dotted],
-        metadata: HashMap::new(),
-    };
-    assert_eq!(
-        super::super::resolve_top_level_field_id(&schema, "a.b"),
-        Some(3)
-    );
-    assert_eq!(
-        super::super::resolve_top_level_field_id(&schema, "A.B"),
-        Some(3)
-    );
-    assert_eq!(
-        super::super::resolve_top_level_field_id(&schema, "s"),
-        Some(1)
-    );
-    assert_eq!(
-        super::super::resolve_top_level_field_id(&schema, "s.x"),
-        Some(1)
-    );
-    assert_eq!(
-        super::super::resolve_top_level_field_id(&schema, "S.X"),
-        Some(1)
-    );
-    assert_eq!(
-        super::super::resolve_top_level_field_id(&schema, "missing"),
-        None
-    );
-}
-
 #[tokio::test]
 async fn test_staged_update_committed_and_local_rebases_over_concurrent_append() {
     let dir = TempStrDir::default();
