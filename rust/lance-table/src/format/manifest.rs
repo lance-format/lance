@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::prelude::*;
 use lance_core::deepsize::DeepSizeOf;
+use lance_derive::async_trait;
 use lance_file::datatypes::{Fields, FieldsWithMeta};
 use lance_file::version::{ConcreteFileVersion, stable_file_version};
 use lance_file::versions::v1::{
@@ -25,7 +25,7 @@ use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
 use lance_core::cache::LanceCache;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{Projectable, Schema};
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
 use lance_io::utils::read_struct;
@@ -127,8 +127,17 @@ pub struct Manifest {
     encoded_fragments: EncodedFragmentCache,
 }
 
+impl Projectable for Manifest {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+}
+
 // We use the most significant bit to indicate that a transaction is detached
 pub const DETACHED_VERSION_MASK: u64 = 0x8000_0000_0000_0000;
+
+/// Version carried by every uncommitted staged dataset.
+pub const STAGED_VERSION: u64 = u64::MAX;
 
 pub fn is_detached_version(version: u64) -> bool {
     version & DETACHED_VERSION_MASK != 0
@@ -550,6 +559,30 @@ impl Manifest {
         }
     }
 
+    /// The fragment with id `id`. Relies on the fragment list being sorted by
+    /// id.
+    pub fn fragment_by_id(&self, id: u64) -> Option<&Fragment> {
+        self.fragments
+            .binary_search_by_key(&id, |fragment| fragment.id)
+            .ok()
+            .map(|index| &self.fragments[index])
+    }
+
+    /// Returns the fragment with `id`, falling back to a linear scan for legacy
+    /// manifests that are unsorted (Lance <= 0.10) or contain duplicate IDs
+    /// (Lance <= 0.16).
+    ///
+    /// Callers should confirm `id` is present (for example via a fragment
+    /// bitmap) before calling this, because absent IDs trigger a linear scan.
+    pub fn find_present_fragment(&self, id: u64) -> Option<&Fragment> {
+        let fragments = self.fragments.as_slice();
+        let index = fragments.partition_point(|fragment| fragment.id < id);
+        match fragments.get(index) {
+            Some(fragment) if fragment.id == id => Some(fragment),
+            _ => fragments.iter().find(|fragment| fragment.id == id),
+        }
+    }
+
     /// Get the highest field ID that may not be allocated again.
     ///
     /// This is different than [Schema::max_field_id] because it also considers
@@ -918,6 +951,9 @@ pub struct ManifestBuildConfig {
     /// on a table with reusable field ids activates non-reusable field ids in
     /// the same commit, since definitions key on field ids.
     clustering_definitions: Option<Vec<ClusteringDefinition>>,
+    /// Read and landing versions whose complete intervening history was
+    /// checked for schema changes before replaying committed clustering keys.
+    verified_clustering_schema: Option<(u64, u64)>,
     /// Row lineage sequences of the current manifest's fragments that live
     /// outside the manifest, read ahead of the build. An update that rewrites
     /// rows needs the existing row ids and created-at versions to carry each
@@ -925,6 +961,8 @@ pub struct ManifestBuildConfig {
     /// last-updated-at versions; the build cannot read a data file itself. Only
     /// consulted for fragments whose sequences are spilled.
     spilled_row_lineage: Arc<crate::rowids::version::SpilledRowLineage>,
+    /// Physical counts from the replacement files, in transaction order.
+    pub(crate) replacement_rows: Option<Arc<[u64]>>,
 }
 
 impl Default for ManifestBuildConfig {
@@ -937,12 +975,21 @@ impl Default for ManifestBuildConfig {
             disable_transaction_file: false,
             activate_non_reusable_field_ids: false,
             clustering_definitions: None,
+            replacement_rows: None,
+            verified_clustering_schema: None,
             spilled_row_lineage: Default::default(),
         }
     }
 }
 
 impl ManifestBuildConfig {
+    /// File footer row counts in transaction order, loaded by the commit runtime.
+    #[doc(hidden)]
+    pub fn with_replacement_rows(mut self, rows: Vec<u64>) -> Self {
+        self.replacement_rows = Some(rows.into());
+        self
+    }
+
     /// Create a new [`ManifestBuildConfig`] with default settings.
     pub fn new() -> Self {
         Self::default()
@@ -1057,6 +1104,34 @@ impl ManifestBuildConfig {
     /// The desired clustering definitions list for an `UpdateConfig` commit, if provided.
     pub fn clustering_definitions(&self) -> Option<&[ClusteringDefinition]> {
         self.clustering_definitions.as_deref()
+    }
+
+    /// Certify that every commit after `read_version` through `landing_version`
+    /// was checked and none changed the schema. Required when replaying an
+    /// `AddClustering` with committed keys from a reusable-field-ID snapshot.
+    /// Missing history must be rejected before calling this method. The proof
+    /// applies only to this pair of versions and is never persisted.
+    ///
+    /// ```
+    /// use lance_table::format::ManifestBuildConfig;
+    /// // After checking every transaction in versions 8 through 10:
+    /// let config = ManifestBuildConfig::new().with_verified_clustering_schema(7, 10);
+    /// ```
+    pub fn with_verified_clustering_schema(
+        mut self,
+        read_version: u64,
+        landing_version: u64,
+    ) -> Self {
+        self.verified_clustering_schema = Some((read_version, landing_version));
+        self
+    }
+
+    pub(crate) fn has_verified_clustering_schema(
+        &self,
+        read_version: u64,
+        landing_version: u64,
+    ) -> bool {
+        self.verified_clustering_schema == Some((read_version, landing_version))
     }
 
     /// Whether the definitions list names an id the `read` manifest does not
@@ -2562,5 +2637,58 @@ mod tests {
         let disabled = still_migrating.with_use_stable_row_ids(false);
         assert!(!disabled.use_stable_row_ids());
         assert_eq!(disabled.migration_next_row_id(), None);
+    }
+
+    fn manifest_with_fragments(fragments: Vec<Fragment>) -> Manifest {
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new("id", DataType::Int32, false)]);
+        let schema = Schema::try_from(&arrow_schema).unwrap();
+        Manifest::new(
+            schema,
+            Arc::new(fragments),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn test_find_present_fragment_sorted() {
+        let manifest =
+            manifest_with_fragments(vec![Fragment::new(1), Fragment::new(5), Fragment::new(9)]);
+        assert_eq!(manifest.find_present_fragment(1).map(|f| f.id), Some(1));
+        assert_eq!(manifest.find_present_fragment(5).map(|f| f.id), Some(5));
+        assert_eq!(manifest.find_present_fragment(9).map(|f| f.id), Some(9));
+        assert!(manifest.find_present_fragment(0).is_none());
+        assert!(manifest.find_present_fragment(6).is_none());
+    }
+
+    #[test]
+    fn test_find_present_fragment_unsorted() {
+        let manifest =
+            manifest_with_fragments(vec![Fragment::new(10), Fragment::new(2), Fragment::new(7)]);
+        assert_eq!(manifest.find_present_fragment(10).map(|f| f.id), Some(10));
+        assert_eq!(manifest.find_present_fragment(2).map(|f| f.id), Some(2));
+        assert_eq!(manifest.find_present_fragment(7).map(|f| f.id), Some(7));
+        assert!(manifest.find_present_fragment(5).is_none());
+    }
+
+    #[test]
+    fn test_find_present_fragment_duplicate() {
+        let mut first_dup = Fragment::new(4);
+        first_dup.physical_rows = Some(100);
+        let mut second_dup = Fragment::new(4);
+        second_dup.physical_rows = Some(200);
+        let manifest = manifest_with_fragments(vec![
+            Fragment::new(1),
+            first_dup,
+            second_dup,
+            Fragment::new(8),
+        ]);
+        assert_eq!(
+            manifest
+                .find_present_fragment(4)
+                .and_then(|f| f.physical_rows),
+            Some(100)
+        );
+        assert_eq!(manifest.find_present_fragment(8).map(|f| f.id), Some(8));
     }
 }

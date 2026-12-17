@@ -13,7 +13,7 @@ use lance_encoding::encodings::{
     physical::binary::{BinaryValueLocation, PreparedBinaryValue},
 };
 
-use super::FileReader;
+use super::{FileReader, with_file_context};
 
 #[derive(Debug)]
 struct CachedBinaryLocation(Option<BinaryValueLocation>);
@@ -119,7 +119,8 @@ impl FileReader {
                             page_row,
                             &self.core.scheduler,
                         )
-                        .await?;
+                        .await
+                        .map_err(|error| with_file_context(&self.core.path, error))?;
                         Ok::<_, Error>(CachedBinaryLocation(value.map(|value| value.location())))
                     })
                     .await?;
@@ -267,7 +268,15 @@ mod tests {
                 matches!(error.find_root(), Error::CorruptFile { .. }),
                 "{error:?}"
             );
-            assert!(error.to_string().contains("truncated"));
+            assert!(error.to_string().contains("truncated metadata read"));
+            assert_eq!(
+                error
+                    .to_string()
+                    .matches(fs.tmp_path.as_ref().as_ref())
+                    .count(),
+                1,
+                "{error}"
+            );
             let value = reader
                 .try_prepare_binary_value(0, 0)
                 .await

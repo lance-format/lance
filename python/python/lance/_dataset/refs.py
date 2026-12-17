@@ -6,10 +6,10 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, cast
 
 if TYPE_CHECKING:
-    from ..lance import _Dataset
+    from ..lance import TagSnapshot, _Dataset
 
 
 class Tag(TypedDict):
@@ -41,17 +41,20 @@ class Version(TypedDict):
     manifest_size: int | None
 
 
-def _convert_version_timestamp(version: Version) -> Version:
+def _timestamp_from_nanos(ts_nanos: int) -> datetime:
     # TODO: python datetime supports only microsecond precision. When a
     # separate Version object is implemented, expose the precise timestamp
     # (ns) to python. delta() treats this floored value as the microsecond
     # boundary, so passing it back still names this version.
-    ts_nanos = version["timestamp"]
     # replace() keeps the fold that marks the second pass through a repeated
     # local hour, which adding a timedelta would reset.
-    version["timestamp"] = datetime.fromtimestamp(ts_nanos // 1_000_000_000).replace(
+    return datetime.fromtimestamp(ts_nanos // 1_000_000_000).replace(
         microsecond=ts_nanos % 1_000_000_000 // 1_000
     )
+
+
+def _convert_version_timestamp(version: Version) -> Version:
+    version["timestamp"] = _timestamp_from_nanos(cast("int", version["timestamp"]))
     return version
 
 
@@ -66,6 +69,33 @@ class Tags:
 
     def __init__(self, dataset: _Dataset):
         self._ds = dataset
+
+    def observe(self, tag: str) -> TagSnapshot:
+        """Read a tag and retain its generation while deciding whether to promote it.
+
+        Inspect ``contents``, then call ``update(reference)`` on the same observation.
+        An intervening write or deletion raises ValueError at update. Call ``close()``
+        to abandon an observation and release its local file descriptor.
+        Observations are process-local. Native memory, supported Unix filesystems,
+        and native GCS and Azure using the default HTTP transport support them.
+        Other stores raise NotImplementedError.
+        Local writers must use Lance's inode coordination. Cloud updates must fit
+        the configured single PUT threshold (``LANCE_INITIAL_UPLOAD_SIZE``).
+        If a cloud response is lost, the update may already be visible. Read the
+        tag again before deciding whether to promote it.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            release = ds.tags.observe("release")
+            try:
+                if release.contents["version"] == 1:
+                    release.update(2)
+            finally:
+                release.close()
+        """
+        return self._ds.observe_tag(tag)
 
     def get(self, tag: str) -> Tag:
         """

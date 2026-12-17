@@ -188,25 +188,42 @@ impl EncodedU64Array {
             }
         }
     }
+
+    /// Encode nonempty values whose minimum and maximum were already measured.
+    pub(super) fn from_nonempty_with_bounds(
+        values: impl IntoIterator<Item = u64>,
+        min: u64,
+        max: u64,
+    ) -> Self {
+        let range = max - min;
+        if range <= u16::MAX as u64 {
+            let offsets = values
+                .into_iter()
+                .map(|value| (value - min) as u16)
+                .collect();
+            Self::U16 { base: min, offsets }
+        } else if range <= u32::MAX as u64 {
+            let offsets = values
+                .into_iter()
+                .map(|value| (value - min) as u32)
+                .collect();
+            Self::U32 { base: min, offsets }
+        } else {
+            Self::U64(values.into_iter().collect())
+        }
+    }
 }
 
 impl From<Vec<u64>> for EncodedU64Array {
     fn from(values: Vec<u64>) -> Self {
-        let min = values.iter().copied().min().unwrap_or(0);
+        let Some(min) = values.iter().copied().min() else {
+            return Self::U64(Vec::new());
+        };
         let max = values.iter().copied().max().unwrap_or(0);
-        let range = max - min;
-        if values.is_empty() {
-            Self::U64(Vec::new())
-        } else if range <= u16::MAX as u64 {
-            let base = min;
-            let offsets = values.iter().map(|v| (*v - base) as u16).collect();
-            Self::U16 { base, offsets }
-        } else if range <= u32::MAX as u64 {
-            let base = min;
-            let offsets = values.iter().map(|v| (*v - base) as u32).collect();
-            Self::U32 { base, offsets }
-        } else {
+        if max - min > u32::MAX as u64 {
             Self::U64(values)
+        } else {
+            Self::from_nonempty_with_bounds(values.iter().copied(), min, max)
         }
     }
 }

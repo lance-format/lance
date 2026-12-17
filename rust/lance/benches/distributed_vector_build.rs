@@ -2,28 +2,29 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arrow_array::{ArrayRef, FixedSizeListArray, RecordBatch, RecordBatchIterator};
 use arrow_array::{cast::AsArray, types::Float32Type};
 use arrow_schema::{DataType, Field, FieldRef, Schema as ArrowSchema};
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 #[cfg(target_os = "linux")]
 use lance_testing::pprof::{Output, PProfProfiler};
 use serde::Serialize;
-use uuid::Uuid;
 
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance::index::{DatasetIndexExt, vector::VectorIndexParams};
 use lance_arrow::FixedSizeListArrayExt;
-use lance_index::progress::noop_progress;
+use lance_core::utils::tempfile::TempDir;
 use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
 use lance_index::{
-    IndexType,
+    INDEX_AUXILIARY_FILE_NAME, IndexType,
     vector::{ivf::IvfBuildParams, pq::PQBuildParams},
 };
 use lance_linalg::distance::DistanceType;
+use lance_table::format::IndexMetadata;
 use lance_testing::datagen::generate_random_array;
 use tokio::runtime::Runtime;
 
@@ -50,11 +51,9 @@ impl BenchCase {
     }
 }
 
-#[derive(Clone, Debug)]
 struct MergeFixture {
-    index_dir: PathBuf,
-    partial_aux_bytes: u64,
-    partial_dir_count: usize,
+    segments: Vec<IndexMetadata>,
+    aux_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -62,22 +61,10 @@ struct CaseMetadata {
     label: String,
     num_shards: usize,
     num_partitions: usize,
-    partial_dir_count: usize,
-    partial_aux_bytes: u64,
-    partial_aux_bytes_per_shard: u64,
+    aux_bytes: u64,
+    aux_bytes_per_shard: u64,
     total_rows: usize,
     rows_per_shard: usize,
-}
-
-fn dataset_root() -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "lance_bench_distributed_build_{}_{}_{}",
-        NUM_FRAGMENTS, ROWS_PER_FRAGMENT, DIM
-    ))
-}
-
-fn dataset_uri() -> String {
-    format!("file://{}", dataset_root().display())
 }
 
 fn workspace_root() -> PathBuf {
@@ -124,22 +111,6 @@ fn bench_cases() -> [BenchCase; 6] {
     ]
 }
 
-fn fixture_uuid(bench_case: BenchCase) -> Uuid {
-    Uuid::from_u128(
-        0x733a_0000_0000_0000_0000_0000_0000_0000
-            | ((bench_case.num_shards as u128) << 64)
-            | bench_case.num_partitions as u128,
-    )
-}
-
-fn working_uuid(bench_case: BenchCase) -> Uuid {
-    Uuid::from_u128(
-        0x733b_0000_0000_0000_0000_0000_0000_0000
-            | ((bench_case.num_shards as u128) << 64)
-            | bench_case.num_partitions as u128,
-    )
-}
-
 fn create_batches() -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
     let schema = Arc::new(ArrowSchema::new(vec![Field::new(
         "vector",
@@ -169,19 +140,7 @@ fn create_batches() -> (Arc<ArrowSchema>, Vec<RecordBatch>) {
     (schema, batches)
 }
 
-async fn create_or_open_dataset() -> Dataset {
-    let uri = dataset_uri();
-    if let Ok(dataset) = Dataset::open(&uri).await
-        && dataset.get_fragments().len() == NUM_FRAGMENTS
-    {
-        return dataset;
-    }
-
-    let dataset_path = dataset_root();
-    if dataset_path.exists() {
-        fs::remove_dir_all(&dataset_path).unwrap();
-    }
-
+async fn create_dataset(uri: &str) -> Dataset {
     let (schema, batches) = create_batches();
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
     let write_params = WriteParams {
@@ -191,7 +150,7 @@ async fn create_or_open_dataset() -> Dataset {
         ..Default::default()
     };
 
-    let dataset = Dataset::write(reader, &uri, Some(write_params))
+    let dataset = Dataset::write(reader, uri, Some(write_params))
         .await
         .unwrap();
     assert_eq!(dataset.get_fragments().len(), NUM_FRAGMENTS);
@@ -262,101 +221,35 @@ fn contiguous_fragment_groups(dataset: &Dataset, num_shards: usize) -> Vec<Vec<u
         .collect()
 }
 
-async fn build_partial_fixture(dataset: &mut Dataset, bench_case: BenchCase) -> MergeFixture {
-    let fixture_uuid = fixture_uuid(bench_case);
-    let index_dir = dataset_root()
-        .join("_indices")
-        .join(fixture_uuid.to_string());
-
-    if has_partial_dirs(&index_dir) {
-        return MergeFixture {
-            partial_aux_bytes: sum_partial_auxiliary_bytes(&index_dir),
-            partial_dir_count: count_partial_dirs(&index_dir),
-            index_dir,
-        };
-    }
-
-    if index_dir.exists() {
-        fs::remove_dir_all(&index_dir).unwrap();
-    }
-
+async fn build_merge_fixture(dataset: &mut Dataset, bench_case: BenchCase) -> MergeFixture {
     let fragment_groups = contiguous_fragment_groups(dataset, bench_case.num_shards);
     let (ivf_params, pq_params) =
         Box::pin(train_shared_ivf_pq(dataset, bench_case.num_partitions)).await;
     let params = VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params);
 
+    let mut segments = Vec::with_capacity(bench_case.num_shards);
+    let mut aux_bytes = 0;
     for fragments in fragment_groups {
-        let mut builder = dataset.create_index_builder(&["vector"], IndexType::Vector, &params);
-        builder = builder
+        let mut builder = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
             .name("distributed_merge_only".to_string())
-            .fragments(fragments)
-            .index_uuid(fixture_uuid);
-        Box::pin(builder.execute_uncommitted()).await.unwrap();
+            .fragments(fragments);
+        let segment = Box::pin(builder.execute_uncommitted()).await.unwrap();
+        aux_bytes += segment
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|file| file.path == INDEX_AUXILIARY_FILE_NAME)
+            .expect("IVF_PQ segment must contain an auxiliary file")
+            .size_bytes;
+        segments.push(segment);
     }
 
     MergeFixture {
-        partial_aux_bytes: sum_partial_auxiliary_bytes(&index_dir),
-        partial_dir_count: count_partial_dirs(&index_dir),
-        index_dir,
+        segments,
+        aux_bytes,
     }
-}
-
-fn has_partial_dirs(index_dir: &Path) -> bool {
-    fs::read_dir(index_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| {
-            entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                && entry.file_name().to_string_lossy().starts_with("partial_")
-        })
-}
-
-fn count_partial_dirs(index_dir: &Path) -> usize {
-    fs::read_dir(index_dir)
-        .unwrap()
-        .flatten()
-        .filter(|entry| {
-            entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                && entry.file_name().to_string_lossy().starts_with("partial_")
-        })
-        .count()
-}
-
-fn sum_partial_auxiliary_bytes(index_dir: &Path) -> u64 {
-    fs::read_dir(index_dir)
-        .unwrap()
-        .flatten()
-        .filter(|entry| {
-            entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                && entry.file_name().to_string_lossy().starts_with("partial_")
-        })
-        .map(|entry| entry.path().join("auxiliary.idx"))
-        .filter_map(|path| fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .sum()
-}
-
-fn copy_dir_recursive(source: &Path, target: &Path) {
-    fs::create_dir_all(target).unwrap();
-    for entry in fs::read_dir(source).unwrap().flatten() {
-        let source_path = entry.path();
-        let target_path = target.join(entry.file_name());
-        let file_type = entry.file_type().unwrap();
-        if file_type.is_dir() {
-            copy_dir_recursive(&source_path, &target_path);
-        } else {
-            fs::copy(&source_path, &target_path).unwrap();
-        }
-    }
-}
-
-fn prepare_iteration_target(source: &Path, target: &Path) {
-    if target.exists() {
-        fs::remove_dir_all(target).unwrap();
-    }
-    copy_dir_recursive(source, target);
 }
 
 fn write_case_metadata(fixtures: &[(BenchCase, MergeFixture)]) {
@@ -368,10 +261,8 @@ fn write_case_metadata(fixtures: &[(BenchCase, MergeFixture)]) {
             label: bench_case.label(),
             num_shards: bench_case.num_shards,
             num_partitions: bench_case.num_partitions,
-            partial_dir_count: fixture.partial_dir_count,
-            partial_aux_bytes: fixture.partial_aux_bytes,
-            partial_aux_bytes_per_shard: fixture.partial_aux_bytes
-                / fixture.partial_dir_count as u64,
+            aux_bytes: fixture.aux_bytes,
+            aux_bytes_per_shard: fixture.aux_bytes / fixture.segments.len() as u64,
             total_rows: NUM_FRAGMENTS * ROWS_PER_FRAGMENT,
             rows_per_shard: (NUM_FRAGMENTS * ROWS_PER_FRAGMENT) / bench_case.num_shards,
         })
@@ -382,49 +273,41 @@ fn write_case_metadata(fixtures: &[(BenchCase, MergeFixture)]) {
 
 fn bench_distributed_merge_only(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
-    let mut dataset = rt.block_on(create_or_open_dataset());
-    let mut fixtures = Vec::new();
+    let dir = TempDir::default();
+    let mut dataset = rt.block_on(create_dataset(&dir.path_str()));
+    let indices_dir = dir.std_path().join("_indices");
+    let mut fixtures = Vec::with_capacity(bench_cases().len());
 
     for bench_case in bench_cases() {
         fixtures.push((
             bench_case,
-            rt.block_on(build_partial_fixture(&mut dataset, bench_case)),
+            rt.block_on(build_merge_fixture(&mut dataset, bench_case)),
         ));
     }
     write_case_metadata(&fixtures);
 
-    let dataset = Arc::new(dataset);
     let mut group = c.benchmark_group("distributed_merge_only_ivf_pq");
     group.sample_size(10);
 
     for (bench_case, fixture) in fixtures {
-        let target_uuid = working_uuid(bench_case);
-        let target_index_dir_fs = dataset_root()
-            .join("_indices")
-            .join(target_uuid.to_string());
-        let source_index_dir_fs = fixture.index_dir.clone();
-
-        group.throughput(Throughput::Bytes(fixture.partial_aux_bytes));
+        group.throughput(Throughput::Bytes(fixture.aux_bytes));
         group.bench_with_input(
-            BenchmarkId::new("finalize_only", bench_case.label()),
+            BenchmarkId::new("merge_segments", bench_case.label()),
             &bench_case,
             |b, _| {
-                let dataset = dataset.clone();
-                let target_index_dir_fs = target_index_dir_fs.clone();
-                let source_index_dir_fs = source_index_dir_fs.clone();
-                b.iter_batched(
-                    || prepare_iteration_target(&source_index_dir_fs, &target_index_dir_fs),
-                    |_| {
-                        rt.block_on(dataset.merge_index_metadata(
-                            &target_uuid,
-                            IndexType::IvfPq,
-                            None,
-                            noop_progress(),
-                        ))
-                        .unwrap();
-                    },
-                    BatchSize::PerIteration,
-                );
+                b.iter_custom(|iterations| {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iterations {
+                        let segments = fixture.segments.clone();
+                        let start = Instant::now();
+                        let merged = rt
+                            .block_on(dataset.merge_existing_index_segments(segments))
+                            .unwrap();
+                        elapsed += start.elapsed();
+                        fs::remove_dir_all(indices_dir.join(merged.uuid.to_string())).unwrap();
+                    }
+                    elapsed
+                });
             },
         );
     }

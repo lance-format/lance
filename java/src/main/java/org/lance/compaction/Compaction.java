@@ -49,6 +49,9 @@ public class Compaction {
    * The plan executes and commits like the one from {@link #planCompaction(Dataset,
    * CompactionOptions)}.
    *
+   * <p>Groups with {@link CompactionGroup#withOutputProperties(Long, java.util.Map) output
+   * properties} require a Java binding that understands those properties on every executing worker.
+   *
    * <p>The plan is refused before anything is written when a group is empty or not in ascending id
    * order, or names a fragment that is absent from the dataset, named by another group, or listed
    * in {@link CompactionOptions#getExcludedFragmentIds()}. When compaction remaps indices (see
@@ -100,6 +103,7 @@ public class Compaction {
           compactionOptions.getMaxDataFilesPerFragment(),
           compactionOptions.getScope(),
           compactionOptions.getDataCacheBytes(),
+          compactionOptions.getIoBufferSize(),
           groups);
     }
   }
@@ -211,5 +215,6 @@ public class Compaction {
       Optional<Long> maxDataFilesPerFragment,
       Optional<String> scope,
       Optional<Long> dataCacheBytes,
+      Optional<Long> ioBufferSize,
       List<CompactionGroup> groups);
 }

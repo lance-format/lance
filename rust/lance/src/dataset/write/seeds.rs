@@ -42,9 +42,9 @@ use std::collections::{HashMap, HashSet};
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lance_core::Result;
 use lance_core::datatypes::{Field, Schema};
+use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::pbold;
 use lance_index::scalar::zonemap::{ZoneMapSeedVersion, ZoneMapSeedWriter};

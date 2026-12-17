@@ -63,11 +63,13 @@ use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_index::scalar::IndexStore as _;
 use lance_index::scalar::InvertedIndexParams;
-use lance_index::scalar::inverted::query::{FtsQuery, Operator, Tokens, collect_query_tokens};
-use lance_index::scalar::inverted::tokenizer::document_tokenizer::{DocType, LanceTokenizer};
+use lance_index::scalar::inverted::query::{
+    FtsQuery, Operator, Tokens, collect_query_tokens, fuzzy_term_options,
+};
+use lance_index::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use lance_index::scalar::inverted::{DocSet, MemBM25Scorer, Scorer, TokenSet, select_fuzzy_terms};
 use lance_table::format::IndexMetadata;
-use lance_tokenizer::{SimpleTokenizer, TextAnalyzer, TokenStream};
+use lance_tokenizer::TokenStream;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -655,16 +657,6 @@ fn bind_all(exprs: Vec<FtsQueryExpr>, column: &str) -> Vec<FtsQueryExpr> {
         .collect()
 }
 
-/// Auto-fuzziness based on token length:
-/// 0–2 chars → 0, 3–5 chars → 1, 6+ chars → 2.
-pub fn auto_fuzziness(token: &str) -> u32 {
-    match token.chars().count() {
-        0..=2 => 0,
-        3..=5 => 1,
-        _ => 2,
-    }
-}
-
 /// Levenshtein distance using two-row dynamic programming.
 pub fn levenshtein_distance(a: &str, b: &str) -> u32 {
     let a_chars: Vec<char> = a.chars().collect();
@@ -726,16 +718,6 @@ fn fuzzy_automaton(term: &str, max_distance: u32, prefixed_terms: usize) -> Opti
         return None;
     }
     Levenshtein::new_with_limit(term, max_distance, state_limit).ok()
-}
-
-fn char_prefix(term: &str, prefix_length: u32) -> &str {
-    if prefix_length == 0 {
-        return "";
-    }
-    term.char_indices()
-        .nth(prefix_length as usize)
-        .map(|(idx, _)| &term[..idx])
-        .unwrap_or(term)
 }
 
 // Counts dictionary terms whose edit distance `expand_fuzzy_term` computed for
@@ -2541,7 +2523,7 @@ impl FtsMemIndex {
         max_expansions: usize,
     ) -> Vec<(String, u32)> {
         let st = self.state.load_full();
-        self.expand_fuzzy_term(&st.snapshot(), term, max_distance, 0, max_expansions, true)
+        self.expand_fuzzy_term(&st.snapshot(), term, max_distance, "", max_expansions, true)
     }
 
     /// Search for documents using fuzzy matching on each query token.
@@ -2936,13 +2918,14 @@ impl FtsMemIndex {
             |_, sources, limit| {
                 let mut candidates = BTreeSet::new();
                 for &source in sources {
-                    let distance = fuzziness.unwrap_or_else(|| auto_fuzziness(source));
+                    let options =
+                        fuzzy_term_options(source, tokens.token_type(), fuzziness, prefix_length);
                     candidates.extend(
                         self.expand_fuzzy_term(
                             view,
                             source,
-                            distance,
-                            prefix_length,
+                            options.edit_distance,
+                            options.exact_prefix,
                             limit,
                             include_tail,
                         )
@@ -3001,7 +2984,7 @@ impl FtsMemIndex {
         view: &IndexSnapshot<'_>,
         term: &str,
         max_distance: u32,
-        prefix_length: u32,
+        prefix: &str,
         max_expansions: usize,
         include_tail: bool,
     ) -> Vec<(String, u32)> {
@@ -3018,7 +3001,6 @@ impl FtsMemIndex {
         let st = view.state;
         let tail_snap = &view.tail;
         let mut matches: BTreeMap<String, u32> = BTreeMap::new();
-        let prefix = char_prefix(term, prefix_length);
         for entry in st.tail.terms.iter() {
             if !include_tail || !has_visible_chunk(&entry.value().load(), tail_snap.visible_count) {
                 continue;
@@ -3239,20 +3221,14 @@ impl FtsMemIndex {
         query_tokens_to_vec(&self.analyze_for_search(text))
     }
 
-    /// Tokenize like the committed index's `tokenizer_for_match_query`: an
-    /// explicit positive distance uses a bare `SimpleTokenizer` (no stop words
-    /// or stemming); otherwise the index analyzer.
     fn tokenize_fuzzy_query(&self, text: &str, fuzziness: Option<u32>) -> Tokens {
-        if !matches!(fuzziness, Some(distance) if distance > 0) {
-            return self.analyze_for_search(text);
+        if let Some(mut tokenizer) = self
+            .params
+            .match_query_tokenizer_override(self.tokenizer_pool.template.as_ref(), fuzziness)
+        {
+            return collect_query_tokens(text, &mut tokenizer);
         }
-        let mut analyzer = TextAnalyzer::from(SimpleTokenizer::default());
-        let mut stream = analyzer.token_stream(text);
-        let mut tokens = Vec::new();
-        while let Some(token) = stream.next() {
-            tokens.push(token.text.clone());
-        }
-        Tokens::new(tokens, DocType::Text)
+        self.analyze_for_search(text)
     }
 
     fn analyze_for_search(&self, text: &str) -> Tokens {
@@ -5720,7 +5696,7 @@ impl<'a> PostingCursor<'a> {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndex for FtsMemIndex {
     fn columns(&self) -> &[String] {
         std::slice::from_ref(&self.column)
@@ -5826,7 +5802,7 @@ impl From<RankedMatch> for FtsEntry {
 #[derive(Debug, Default)]
 pub struct FtsMemIndexPlugin;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MemIndexPlugin for FtsMemIndexPlugin {
     fn name(&self) -> &str {
         "Inverted"
@@ -6396,8 +6372,10 @@ mod tests {
         assert!(entries.is_empty());
     }
 
-    #[test]
-    fn test_code_analyzer_and_query_uses_position_alternatives() {
+    #[rstest::rstest]
+    #[case::exact(FtsQueryExpr::match_query_with_operator("getUserName", Operator::And))]
+    #[case::fuzzy(FtsQueryExpr::fuzzy_with_distance("getUsrName", 1).with_operator(Operator::And))]
+    fn test_code_analyzer_and_query_uses_position_alternatives(#[case] query: FtsQueryExpr) {
         let schema = create_test_schema();
         let index = FtsMemIndex::with_params(
             1,
@@ -6414,7 +6392,6 @@ mod tests {
         .unwrap();
         index.insert(&batch, 0).unwrap();
 
-        let query = FtsQueryExpr::match_query_with_operator("getUserName", Operator::And);
         let mut rows = index
             .search_query(&query)
             .into_iter()
@@ -7319,18 +7296,6 @@ mod tests {
         assert_eq!(levenshtein_distance("Hello", "hello"), 1);
     }
 
-    #[test]
-    fn test_auto_fuzziness() {
-        assert_eq!(auto_fuzziness(""), 0);
-        assert_eq!(auto_fuzziness("a"), 0);
-        assert_eq!(auto_fuzziness("ab"), 0);
-        assert_eq!(auto_fuzziness("abc"), 1);
-        assert_eq!(auto_fuzziness("abcd"), 1);
-        assert_eq!(auto_fuzziness("abcde"), 1);
-        assert_eq!(auto_fuzziness("abcdef"), 2);
-        assert_eq!(auto_fuzziness("programming"), 2);
-    }
-
     fn create_fuzzy_test_batch(schema: &ArrowSchema) -> RecordBatch {
         RecordBatch::try_new(
             Arc::new(schema.clone()),
@@ -7506,7 +7471,7 @@ mod tests {
         let st = index.state.load_full();
         assert_eq!(st.partitions.len(), 2);
 
-        let prefix = char_prefix(term, prefix_length);
+        let prefix: String = term.chars().take(prefix_length as usize).collect();
         let mut dictionary: BTreeMap<String, u32> = BTreeMap::new();
         let tail_terms = st.tail.terms.iter().map(|entry| entry.key().to_string());
         let partition_terms = st
@@ -7516,7 +7481,7 @@ mod tests {
             .map(|key| key.to_string());
         for key in tail_terms.chain(partition_terms) {
             let distance = levenshtein_distance(term, &key);
-            if key.starts_with(prefix) && distance <= max_distance {
+            if key.starts_with(&prefix) && distance <= max_distance {
                 dictionary.insert(key, distance);
             }
         }
@@ -7528,7 +7493,7 @@ mod tests {
             &st.snapshot(),
             term,
             max_distance,
-            prefix_length,
+            &prefix,
             max_expansions,
             true,
         );
@@ -7544,7 +7509,7 @@ mod tests {
                     .collect_terms()
                     .iter()
                     .filter(|key| {
-                        key.starts_with(prefix) && levenshtein_distance(term, key) <= max_distance
+                        key.starts_with(&prefix) && levenshtein_distance(term, key) <= max_distance
                     })
                     .count()
                     .min(max_expansions)
@@ -7557,7 +7522,7 @@ mod tests {
                 partition
                     .collect_terms()
                     .iter()
-                    .filter(|key| key.starts_with(prefix))
+                    .filter(|key| key.starts_with(&prefix))
                     .count()
             })
             .sum();
@@ -7597,6 +7562,36 @@ mod tests {
 
         let entries = index.search_fuzzy("alpho", None, 50);
         assert!(!entries.is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::typo("title,str,FOZ")]
+    #[case::matching_value("title,str,FOX")]
+    fn test_fuzzy_json_keeps_path_exact_and_analyzes_value(#[case] terms: &str) {
+        let index = FtsMemIndex::with_params(
+            1,
+            "description".to_string(),
+            InvertedIndexParams::default().lance_tokenizer("json".into()),
+        );
+        let batch = arrow_array::record_batch!((
+            "description",
+            Utf8,
+            vec![
+                r#"{"title":"fox"}"#,
+                r#"{"titles":"fox"}"#,
+                r#"{"title":"box"}"#
+            ]
+        ))
+        .unwrap();
+        index.insert(&batch, 0).unwrap();
+
+        let query = FtsQueryExpr::fuzzy_with_options(terms, Some(1), 1, 50);
+        let rows: Vec<_> = index
+            .search_query(&query)
+            .into_iter()
+            .map(|entry| entry.row_position)
+            .collect();
+        assert_eq!(rows, vec![0]);
     }
 
     /// `alpho beta` at distance 1 expands to {alpha, alpho} and {beta, zeta};
@@ -7771,8 +7766,7 @@ mod tests {
     #[test]
     fn test_search_query_fuzzy_prefix_length_uses_char_boundaries() {
         let schema = create_test_schema();
-        // Explicit fuzziness skips the index analyzer, so the stored term must
-        // keep its `é` for the query's raw `é` prefix to reach it.
+        // Keep the multibyte prefix in the analyzed query and indexed vocabulary.
         let index = FtsMemIndex::with_params(
             1,
             "description".to_string(),

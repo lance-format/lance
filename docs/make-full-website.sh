@@ -246,8 +246,8 @@ else
     warn_missing_repo "Lance HuggingFace docs" "$huggingface_repo/docs/src"
 fi
 
-if copy_docs_dir "$spark_repo/docs/src" "$docs_src/integrations/spark"; then
-    python3 - <<'PY' "$docs_src/integrations/spark/operations/ddl/create-index.md"
+if copy_docs_dir "$spark_repo/docs/src" "$docs_src/guide/spark"; then
+    python3 - <<'PY' "$docs_src/guide/spark/operations/ddl/create-index.md"
 from pathlib import Path
 import sys
 
@@ -256,7 +256,6 @@ if path.exists():
     text = path.read_text()
     path.write_text(text.replace('https://lance.org/format/table/index/scalar/fts/#tokenizers', 'https://lance.org/format/index/scalar/fts/#tokenizers'))
 PY
-    integration_entries+=("  - Apache Spark: spark")
 else
     warn_missing_repo "Lance Spark docs" "$spark_repo/docs/src"
 fi
@@ -298,6 +297,7 @@ copy_file_if_exists "$repo_root/CONTRIBUTING.md" "$docs_src/community/project-sp
 copy_file_if_exists "$repo_root/release_process.md" "$docs_src/community/project-specific/lance/release.md"
 copy_file_if_exists "$repo_root/rust/CONTRIBUTING.md" "$docs_src/community/project-specific/lance/rust.md"
 copy_file_if_exists "$repo_root/python/CONTRIBUTING.md" "$docs_src/community/project-specific/lance/python.md"
+copy_file_if_exists "$repo_root/java/CONTRIBUTING.md" "$docs_src/community/project-specific/lance/java.md"
 copy_file_if_exists "$repo_root/docs/CONTRIBUTING.md" "$docs_src/community/project-specific/lance/docs.md"
 
 project_entries=(
@@ -346,5 +346,6 @@ nav:
   - Release: release.md
   - Rust: rust.md
   - Python: python.md
+  - Java: java.md
   - Docs: docs.md
 EOF

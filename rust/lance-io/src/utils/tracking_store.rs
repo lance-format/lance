@@ -579,7 +579,7 @@ impl IoTrackingStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 #[deny(clippy::missing_trait_methods)]
 impl ObjectStore for IoTrackingStore {
     async fn put_opts(
@@ -711,7 +711,7 @@ struct IoTrackingMultipartUpload {
     _guard: StageGuard,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl MultipartUpload for IoTrackingMultipartUpload {
     async fn abort(&mut self) -> OSResult<()> {
         self.target.abort().await

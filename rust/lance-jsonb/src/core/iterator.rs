@@ -39,6 +39,23 @@ impl<'a> ArrayIterator<'a> {
         }
     }
 
+    fn read_next(&mut self) -> Result<JsonbItem<'a>> {
+        let jentry = self.raw_jsonb.read_jentry(self.jentry_offset)?;
+
+        let item_length = jentry.length as usize;
+        let item_range = Range {
+            start: self.item_offset,
+            end: self.item_offset + item_length,
+        };
+        let data = self.raw_jsonb.slice(item_range)?;
+
+        self.index += 1;
+        self.jentry_offset += 4;
+        self.item_offset += item_length;
+
+        jentry_to_jsonb_item(jentry, data)
+    }
+
     /// Moves to `position` without decoding the elements passed over. Their
     /// bounds are still checked, so a truncated value fails as a read would.
     pub(crate) fn skip_to(&mut self, position: usize) -> Result<()> {
@@ -56,6 +73,13 @@ impl<'a> ArrayIterator<'a> {
         Ok(())
     }
 
+    /// The number of elements the container declares that the iterator has
+    /// not consumed yet. A failed read ends the iterator, so this is an upper
+    /// bound on the items still to be yielded, and 0 once it ends.
+    pub(crate) fn declared_remaining(&self) -> usize {
+        self.remaining()
+    }
+
     fn remaining(&self) -> usize {
         self.length - self.index
     }
@@ -68,36 +92,24 @@ impl<'a> Iterator for ArrayIterator<'a> {
         if self.index >= self.length {
             return None;
         }
-        let jentry = match self.raw_jsonb.read_jentry(self.jentry_offset) {
-            Ok(jentry) => jentry,
-            Err(err) => return Some(Err(err)),
-        };
-
-        let item_length = jentry.length as usize;
-        let item_range = Range {
-            start: self.item_offset,
-            end: self.item_offset + item_length,
-        };
-        let data = match self.raw_jsonb.slice(item_range) {
-            Ok(data) => data,
-            Err(err) => return Some(Err(err)),
-        };
-        let item = jentry_to_jsonb_item(jentry, data);
-
-        self.index += 1;
-        self.jentry_offset += 4;
-        self.item_offset += item_length;
-
-        Some(item)
+        // A failed read ends the iterator. The offsets it stopped at would
+        // fail again on every later call, so a caller looping over `next`
+        // would never finish.
+        match self.read_next() {
+            Ok(item) => Some(Ok(item)),
+            Err(err) => {
+                self.index = self.length;
+                Some(Err(err))
+            }
+        }
     }
 
+    /// The declared remainder is an upper bound only: a failed read ends the
+    /// iterator after one more item, so the lower bound is 0.
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.remaining();
-        (remaining, Some(remaining))
+        (0, Some(self.remaining()))
     }
 }
-
-impl ExactSizeIterator for ArrayIterator<'_> {}
 
 pub struct ObjectValueIterator<'a> {
     raw_jsonb: RawJsonb<'a>,
@@ -131,9 +143,21 @@ impl<'a> ObjectValueIterator<'a> {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn len(&self) -> usize {
-        self.length
+    fn read_next(&mut self) -> Result<JsonbItem<'a>> {
+        let jentry = self.raw_jsonb.read_jentry(self.jentry_offset)?;
+
+        let val_length = jentry.length as usize;
+        let val_range = Range {
+            start: self.item_offset,
+            end: self.item_offset + val_length,
+        };
+        let data = self.raw_jsonb.slice(val_range)?;
+
+        self.index += 1;
+        self.jentry_offset += 4;
+        self.item_offset += val_length;
+
+        jentry_to_jsonb_item(jentry, data)
     }
 
     fn remaining(&self) -> usize {
@@ -148,36 +172,24 @@ impl<'a> Iterator for ObjectValueIterator<'a> {
         if self.index >= self.length {
             return None;
         }
-        let jentry = match self.raw_jsonb.read_jentry(self.jentry_offset) {
-            Ok(jentry) => jentry,
-            Err(err) => return Some(Err(err)),
-        };
-
-        let val_length = jentry.length as usize;
-        let val_range = Range {
-            start: self.item_offset,
-            end: self.item_offset + val_length,
-        };
-        let data = match self.raw_jsonb.slice(val_range) {
-            Ok(data) => data,
-            Err(err) => return Some(Err(err)),
-        };
-        let val_item = jentry_to_jsonb_item(jentry, data);
-
-        self.index += 1;
-        self.jentry_offset += 4;
-        self.item_offset += val_length;
-
-        Some(val_item)
+        // A failed read ends the iterator. The offsets it stopped at would
+        // fail again on every later call, so a caller looping over `next`
+        // would never finish.
+        match self.read_next() {
+            Ok(item) => Some(Ok(item)),
+            Err(err) => {
+                self.index = self.length;
+                Some(Err(err))
+            }
+        }
     }
 
+    /// The declared remainder is an upper bound only: a failed read ends the
+    /// iterator after one more item, so the lower bound is 0.
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.remaining();
-        (remaining, Some(remaining))
+        (0, Some(self.remaining()))
     }
 }
-
-impl ExactSizeIterator for ObjectValueIterator<'_> {}
 
 pub struct ObjectIterator<'a> {
     raw_jsonb: RawJsonb<'a>,
@@ -220,6 +232,36 @@ impl<'a> ObjectIterator<'a> {
         })
     }
 
+    fn read_next(&mut self) -> Result<(&'a str, JsonbItem<'a>)> {
+        let key_jentry = self.raw_jsonb.read_jentry(self.key_jentry_offset)?;
+        let val_jentry = self.raw_jsonb.read_jentry(self.val_jentry_offset)?;
+        let key_length = key_jentry.length as usize;
+        let val_length = val_jentry.length as usize;
+
+        let key_range = Range {
+            start: self.key_offset,
+            end: self.key_offset + key_length,
+        };
+        let key_data = self.raw_jsonb.slice(key_range)?;
+        let key = std::str::from_utf8(key_data).map_err(crate::error::Error::from);
+
+        let val_range = Range {
+            start: self.val_offset,
+            end: self.val_offset + val_length,
+        };
+        let val_data = self.raw_jsonb.slice(val_range)?;
+
+        self.index += 1;
+        self.key_jentry_offset += 4;
+        self.val_jentry_offset += 4;
+        self.key_offset += key_length;
+        self.val_offset += val_length;
+
+        let key = key?;
+        let value = jentry_to_jsonb_item(val_jentry, val_data)?;
+        Ok((key, value))
+    }
+
     fn remaining(&self) -> usize {
         self.length - self.index
     }
@@ -232,56 +274,24 @@ impl<'a> Iterator for ObjectIterator<'a> {
         if self.index >= self.length {
             return None;
         }
-
-        let key_jentry = match self.raw_jsonb.read_jentry(self.key_jentry_offset) {
-            Ok(jentry) => jentry,
-            Err(err) => return Some(Err(err)),
-        };
-        let val_jentry = match self.raw_jsonb.read_jentry(self.val_jentry_offset) {
-            Ok(jentry) => jentry,
-            Err(err) => return Some(Err(err)),
-        };
-        let key_length = key_jentry.length as usize;
-        let val_length = val_jentry.length as usize;
-
-        let key_range = Range {
-            start: self.key_offset,
-            end: self.key_offset + key_length,
-        };
-        let key_data = match self.raw_jsonb.slice(key_range) {
-            Ok(data) => data,
-            Err(err) => return Some(Err(err)),
-        };
-        let key = std::str::from_utf8(key_data);
-
-        let val_range = Range {
-            start: self.val_offset,
-            end: self.val_offset + val_length,
-        };
-        let val_data = match self.raw_jsonb.slice(val_range) {
-            Ok(data) => data,
-            Err(err) => return Some(Err(err)),
-        };
-        let item = key
-            .map_err(crate::error::Error::from)
-            .and_then(|key| jentry_to_jsonb_item(val_jentry, val_data).map(|value| (key, value)));
-
-        self.index += 1;
-        self.key_jentry_offset += 4;
-        self.val_jentry_offset += 4;
-        self.key_offset += key_length;
-        self.val_offset += val_length;
-
-        Some(item)
+        // A failed read ends the iterator. The offsets it stopped at would
+        // fail again on every later call, so a caller looping over `next`
+        // would never finish.
+        match self.read_next() {
+            Ok(item) => Some(Ok(item)),
+            Err(err) => {
+                self.index = self.length;
+                Some(Err(err))
+            }
+        }
     }
 
+    /// The declared remainder is an upper bound only: a failed read ends the
+    /// iterator after one more item, so the lower bound is 0.
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.remaining();
-        (remaining, Some(remaining))
+        (0, Some(self.remaining()))
     }
 }
-
-impl ExactSizeIterator for ObjectIterator<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -307,18 +317,18 @@ mod tests {
     }
 
     #[test]
-    fn array_iterator_reports_exact_remaining_items() {
+    fn array_iterator_reports_remaining_items() {
         let jsonb = owned(r#"[1,"two",true,null]"#);
         let mut iter = ArrayIterator::new(jsonb.as_raw()).unwrap().unwrap();
 
-        assert_eq!(iter.len(), 4);
-        assert_eq!(iter.size_hint(), (4, Some(4)));
+        assert_eq!(iter.declared_remaining(), 4);
+        assert_eq!(iter.size_hint(), (0, Some(4)));
         assert_eq!(number_string(iter.next().unwrap().unwrap()), "1");
-        assert_eq!(iter.size_hint(), (3, Some(3)));
+        assert_eq!(iter.size_hint(), (0, Some(3)));
         assert_eq!(string_value(iter.next().unwrap().unwrap()), "two");
-        assert_eq!(iter.size_hint(), (2, Some(2)));
+        assert_eq!(iter.size_hint(), (0, Some(2)));
         assert_eq!(iter.next().unwrap().unwrap(), JsonbItem::Boolean(true));
-        assert_eq!(iter.size_hint(), (1, Some(1)));
+        assert_eq!(iter.size_hint(), (0, Some(1)));
         assert_eq!(iter.next().unwrap().unwrap(), JsonbItem::Null);
         assert_eq!(iter.size_hint(), (0, Some(0)));
         assert!(iter.next().is_none());
@@ -329,7 +339,6 @@ mod tests {
         let jsonb = owned("[]");
         let mut iter = ArrayIterator::new(jsonb.as_raw()).unwrap().unwrap();
 
-        assert_eq!(iter.len(), 0);
         assert_eq!(iter.size_hint(), (0, Some(0)));
         assert!(iter.next().is_none());
     }
@@ -339,24 +348,77 @@ mod tests {
         let jsonb = owned(r#"{"first":1,"second":"two","third":true}"#);
         let mut iter = ObjectIterator::new(jsonb.as_raw()).unwrap().unwrap();
 
-        assert_eq!(iter.len(), 3);
-        assert_eq!(iter.size_hint(), (3, Some(3)));
+        assert_eq!(iter.size_hint(), (0, Some(3)));
 
         let (key, value) = iter.next().unwrap().unwrap();
         assert_eq!(key, "first");
         assert_eq!(number_string(value), "1");
-        assert_eq!(iter.size_hint(), (2, Some(2)));
+        assert_eq!(iter.size_hint(), (0, Some(2)));
 
         let (key, value) = iter.next().unwrap().unwrap();
         assert_eq!(key, "second");
         assert_eq!(string_value(value), "two");
-        assert_eq!(iter.size_hint(), (1, Some(1)));
+        assert_eq!(iter.size_hint(), (0, Some(1)));
 
         let (key, value) = iter.next().unwrap().unwrap();
         assert_eq!(key, "third");
         assert_eq!(value, JsonbItem::Boolean(true));
         assert_eq!(iter.size_hint(), (0, Some(0)));
         assert!(iter.next().is_none());
+    }
+
+    /// A read that fails ends the iterator. The offsets it stopped at would
+    /// fail again on every later call, so a caller looping over `next` would
+    /// never finish.
+    #[test]
+    fn a_failed_read_ends_the_iterator() {
+        // An array of two strings with room for only the first.
+        let array = RawJsonb::new(&[0x80, 0x00, 0x00, 0x02, 0x10, 0x00, 0x00, 0x01]);
+        let mut iter = ArrayIterator::new(array).unwrap().unwrap();
+        assert_eq!(iter.declared_remaining(), 2);
+        assert_eq!(iter.size_hint(), (0, Some(2)));
+        assert_eq!(iter.next(), Some(Err(Error::InvalidJsonb)));
+        assert!(iter.next().is_none());
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+
+        // An object of one entry with neither key nor value payload.
+        let object = RawJsonb::new(&[
+            0x40, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01,
+        ]);
+        let mut values = ObjectValueIterator::new(object).unwrap().unwrap();
+        assert_eq!(values.next(), Some(Err(Error::InvalidJsonb)));
+        assert!(values.next().is_none());
+        assert_eq!(values.size_hint(), (0, Some(0)));
+
+        let mut entries = ObjectIterator::new(object).unwrap().unwrap();
+        assert_eq!(entries.next(), Some(Err(Error::InvalidJsonb)));
+        assert!(entries.next().is_none());
+        assert_eq!(entries.size_hint(), (0, Some(0)));
+
+        // Both object iterators with two declared entries: the declared count
+        // is an upper bound before the failed read too.
+        let object_values = RawJsonb::new(&[
+            0x40, 0x00, 0x00, 0x02, // object header, two entries
+            0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, // key JEntries
+            0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, // value JEntries
+            b'a', b'b', // key payloads; the value payloads are missing
+        ]);
+        let mut values = ObjectValueIterator::new(object_values).unwrap().unwrap();
+        assert_eq!(values.size_hint(), (0, Some(2)));
+        assert!(values.next().unwrap().is_err());
+        assert!(values.next().is_none());
+        assert_eq!(values.size_hint(), (0, Some(0)));
+
+        let object_entries = RawJsonb::new(&[
+            0x40, 0x00, 0x00, 0x02, // object header, two entries
+            0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, // key JEntries
+            0x10, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00, 0x01, // value JEntries
+        ]);
+        let mut entries = ObjectIterator::new(object_entries).unwrap().unwrap();
+        assert_eq!(entries.size_hint(), (0, Some(2)));
+        assert!(entries.next().unwrap().is_err());
+        assert!(entries.next().is_none());
+        assert_eq!(entries.size_hint(), (0, Some(0)));
     }
 
     #[test]
@@ -390,22 +452,20 @@ mod tests {
         let jsonb = owned("{}");
         let mut iter = ObjectIterator::new(jsonb.as_raw()).unwrap().unwrap();
 
-        assert_eq!(iter.len(), 0);
         assert_eq!(iter.size_hint(), (0, Some(0)));
         assert!(iter.next().is_none());
     }
 
     #[test]
-    fn object_value_iterator_reports_exact_remaining_items() {
+    fn object_value_iterator_reports_remaining_items() {
         let jsonb = owned(r#"{"first":1,"second":"two","third":true}"#);
         let mut values = ObjectValueIterator::new(jsonb.as_raw()).unwrap().unwrap();
 
-        assert_eq!(values.len(), 3);
-        assert_eq!(values.size_hint(), (3, Some(3)));
+        assert_eq!(values.size_hint(), (0, Some(3)));
         assert_eq!(number_string(values.next().unwrap().unwrap()), "1");
-        assert_eq!(values.size_hint(), (2, Some(2)));
+        assert_eq!(values.size_hint(), (0, Some(2)));
         assert_eq!(string_value(values.next().unwrap().unwrap()), "two");
-        assert_eq!(values.size_hint(), (1, Some(1)));
+        assert_eq!(values.size_hint(), (0, Some(1)));
         assert_eq!(values.next().unwrap().unwrap(), JsonbItem::Boolean(true));
         assert_eq!(values.size_hint(), (0, Some(0)));
         assert!(values.next().is_none());

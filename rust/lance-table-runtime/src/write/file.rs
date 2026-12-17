@@ -2,18 +2,22 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::num::NonZero;
+use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
 };
-use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::v1::writer::{
     FileWriter as V1FileWriter, ManifestProvider as V1ManifestProvider,
 };
+use lance_file::{reader::FileReader, version::ConcreteFileVersion};
 use lance_file::{
     versions as file_versions,
     writer::{
@@ -21,12 +25,20 @@ use lance_file::{
     },
 };
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::object_writer::WriteResult;
+use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Writer;
+use lance_io::utils::CachedFileSize;
 use lance_table::{
-    feature_flags::managed_blobs_enabled, format::DataFile, io::manifest::ManifestDescribing,
+    feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled},
+    format::DataFile,
+    io::manifest::ManifestDescribing,
 };
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
+use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+
+use tokio::io::AsyncWrite;
 
 use super::bases::{PRIMARY_BASE_ID, TargetBaseInfo, blob_v2_external_base_resolver};
 use super::schema::validate_decimal32_and_decimal64;
@@ -39,7 +51,7 @@ use crate::blob::{
 use crate::fragment::write::generate_random_filename;
 use crate::paths::DATA_DIR;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait GenericWriter: Send {
     /// Write the given batches to the file
     async fn write(&mut self, batches: &[RecordBatch]) -> Result<()>;
@@ -116,7 +128,7 @@ where
     base_id: Option<u32>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl<M> GenericWriter for V1WriterAdapter<M>
 where
     M: V1ManifestProvider + Send + Sync,
@@ -172,10 +184,21 @@ pub(super) struct FilePromotion {
 }
 
 impl FilePromotion {
-    async fn promote(&self) -> Result<()> {
-        self.object_store
-            .copy_if_not_exists_or_same_size(&self.staging_path, &self.final_path)
-            .await?;
+    async fn promote(&self, written: FileWriteResult) -> Result<()> {
+        match self
+            .object_store
+            .copy_if_not_exists(&self.staging_path, &self.final_path)
+            .await
+        {
+            Ok(()) => {}
+            Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            ) => {
+                self.verify_existing_file(written).await?;
+            }
+            Err(error) => return Err(error.into()),
+        }
         self.object_store
             .inner
             .delete(&self.staging_path)
@@ -184,9 +207,148 @@ impl FilePromotion {
         Ok(())
     }
 
+    // The staged mapping and metadata size describe the winner only when the
+    // files differ at most in the serialization order of descriptor maps.
+    async fn verify_existing_file(&self, written: FileWriteResult) -> Result<()> {
+        let size = written.summary().size_bytes;
+        let descriptor_start = size - written.metadata_size_bytes().get();
+        let conflict = || {
+            Error::invalid_input_source(Box::new(object_store::Error::AlreadyExists {
+                path: self.final_path.to_string(),
+                source: format!(
+                    "reserved data file {} differs from staged file {}",
+                    self.final_path, self.staging_path
+                )
+                .into(),
+            }))
+        };
+        if self.object_store.size(&self.final_path).await? != size
+            || !self.range_matches(0..descriptor_start).await?
+        {
+            return Err(conflict());
+        }
+        if self.range_matches(descriptor_start..size).await? {
+            return Ok(());
+        }
+
+        let scheduler = ScanScheduler::new(
+            Arc::new(self.object_store.clone()),
+            SchedulerConfig::max_bandwidth(&self.object_store),
+        );
+        let staged = scheduler
+            .open_file(&self.staging_path, &CachedFileSize::new(size))
+            .await?;
+        let metadata = FileReader::read_all_metadata(&staged).await?;
+        let descriptor = metadata.file_buffers.first().ok_or_else(conflict)?;
+        if descriptor.position != descriptor_start {
+            return Err(conflict());
+        }
+        let descriptor_end = descriptor.position + descriptor.size;
+        if !self.range_matches(descriptor_end..size).await? {
+            return Err(conflict());
+        }
+        let descriptor_range = descriptor_start..descriptor_end;
+        let staged = self
+            .object_store
+            .read_range(&self.staging_path, descriptor_range.clone())
+            .await?;
+        let existing = self
+            .object_store
+            .read_range(&self.final_path, descriptor_range)
+            .await?;
+        if !file_descriptors_match(&staged, &existing) {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    async fn range_matches(&self, range: Range<u64>) -> Result<bool> {
+        const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+        let mut start = range.start;
+        while start < range.end {
+            let end = range.end.min(start.saturating_add(CHUNK_SIZE));
+            let staged = self
+                .object_store
+                .read_range(&self.staging_path, start..end)
+                .await?;
+            let existing = self
+                .object_store
+                .read_range(&self.final_path, start..end)
+                .await?;
+            if staged != existing {
+                return Ok(false);
+            }
+            start = end;
+        }
+        Ok(true)
+    }
+
     async fn abort(&self) {
         let _ = self.object_store.inner.delete(&self.staging_path).await;
     }
+}
+
+#[derive(Clone, Copy)]
+enum DescriptorMessage {
+    File,
+    Schema,
+    Field,
+}
+
+fn file_descriptors_match(staged: &[u8], existing: &[u8]) -> bool {
+    let mut staged_fields = Vec::new();
+    let mut existing_fields = Vec::new();
+    descriptor_fields(staged, DescriptorMessage::File, &mut staged_fields).is_some()
+        && descriptor_fields(existing, DescriptorMessage::File, &mut existing_fields).is_some()
+        && staged_fields == existing_fields
+}
+
+// Keep the original wire bytes, including fields a protobuf decoder would
+// discard. Only contiguous metadata map entries may appear in a different
+// order. The staged writer emits one entry per key.
+fn descriptor_fields<'a>(
+    mut input: &'a [u8],
+    message: DescriptorMessage,
+    fields: &mut Vec<&'a [u8]>,
+) -> Option<()> {
+    use DescriptorMessage::{Field, File, Schema};
+
+    let mut map_start = None;
+    while !input.is_empty() {
+        let before_key = input;
+        let (tag, wire_type) = decode_key(&mut input).ok()?;
+        let before_value = input;
+        skip_field(wire_type, tag, &mut input, DecodeContext::default()).ok()?;
+        let raw_field = &before_key[..before_key.len() - input.len()];
+
+        let is_metadata = matches!((message, tag), (Schema, 5) | (Field, 10));
+        if wire_type == WireType::LengthDelimited && is_metadata {
+            map_start.get_or_insert(fields.len());
+            fields.push(raw_field);
+            continue;
+        }
+        if let Some(start) = map_start.take() {
+            fields[start..].sort_unstable();
+        }
+        let nested = match (wire_type, message, tag) {
+            (WireType::LengthDelimited, File, 1) => Some(Schema),
+            (WireType::LengthDelimited, Schema, 1) => Some(Field),
+            _ => None,
+        };
+        if let Some(nested) = nested {
+            let mut payload = before_value;
+            let size = usize::try_from(decode_varint(&mut payload).ok()?).ok()?;
+            let header = before_key.len() - payload.len();
+            fields.push(&raw_field[..header]);
+            descriptor_fields(payload.get(..size)?, nested, fields)?;
+        } else {
+            fields.push(raw_field);
+        }
+    }
+    if let Some(start) = map_start {
+        fields[start..].sort_unstable();
+    }
+    Some(())
 }
 
 impl V2WriterAdapter {
@@ -234,12 +396,22 @@ impl V2WriterAdapter {
 
     async fn finish_file_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         let result = async {
-            if let Some(pre) = self.preprocessor.as_mut() {
+            let summary = if let Some(pre) = self.preprocessor.as_mut() {
                 pre.finish().await?;
-            }
-            let write_result = self.writer.finish_with_metadata_size().await?;
+                pre.take_ref_summary()
+            } else {
+                None
+            };
+            let write_result = match summary {
+                Some(summary) => {
+                    self.writer
+                        .finish_with_managed_blob_ref_summary(&summary)
+                        .await?
+                }
+                None => self.writer.finish_with_metadata_size().await?,
+            };
             if let Some(promotion) = &self.promotion {
-                promotion.promote().await?;
+                promotion.promote(write_result).await?;
             }
             Ok(write_result)
         }
@@ -264,7 +436,7 @@ impl V2WriterAdapter {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl GenericWriter for V2WriterAdapter {
     async fn write(&mut self, batches: &[RecordBatch]) -> Result<()> {
         for batch in batches {
@@ -324,6 +496,13 @@ impl GenericWriter for V2WriterAdapter {
             .collect::<Vec<_>>();
         let write_result = self.finish_file_with_metadata_size().await?;
         let write_summary = write_result.summary();
+        let num_rows = u32::try_from(write_summary.num_rows).map_err(|_| {
+            Error::internal(format!(
+                "data file has {} rows, exceeding the fragment capacity of {} rows",
+                write_summary.num_rows,
+                u32::MAX
+            ))
+        })?;
         let mut data_file = self
             .data_file
             .take()
@@ -332,13 +511,6 @@ impl GenericWriter for V2WriterAdapter {
         data_file.column_indices = column_indices.into();
         data_file.file_size_bytes = NonZero::new(write_summary.size_bytes).into();
         data_file.file_metadata_size_bytes = Some(write_result.metadata_size_bytes());
-        let num_rows = u32::try_from(write_summary.num_rows).map_err(|_| {
-            Error::internal(format!(
-                "data file has {} rows, exceeding the fragment capacity of {} rows",
-                write_summary.num_rows,
-                u32::MAX
-            ))
-        })?;
         Ok((num_rows, data_file))
     }
 
@@ -465,7 +637,11 @@ where
     );
     let (writer_path, promotion_target) =
         staged_writer_path(data_dir, final_path, preassigned_data_file_name.is_some());
-    let writer = object_store.create(&writer_path).await?;
+    let writer = if promotion_target.is_none() {
+        object_store.create_new_data_file(&writer_path).await?
+    } else {
+        object_store.create(&writer_path).await?
+    };
     let promotion = promotion_target.map(|final_path| FilePromotion {
         object_store: object_store.clone(),
         staging_path: writer_path,
@@ -484,6 +660,86 @@ where
         None,
         promotion,
     )))
+}
+
+// A nested data base can receive External descriptors, but the first batch
+// might instead bind a Managed payload to it. Delay even local temporary file
+// creation until preprocessing has accepted the batch.
+enum DeferredBlobWriter {
+    Opening(BoxFuture<'static, Result<Box<dyn Writer>>>),
+    Open(Box<dyn Writer>),
+    Failed,
+}
+
+impl DeferredBlobWriter {
+    fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<Pin<&mut dyn Writer>>> {
+        if let Self::Opening(open) = self {
+            *self = match ready!(open.as_mut().poll(cx)) {
+                Ok(writer) => Self::Open(writer),
+                Err(error) => {
+                    *self = Self::Failed;
+                    return Poll::Ready(Err(std::io::Error::other(error)));
+                }
+            };
+        }
+        let Self::Open(writer) = self else {
+            return Poll::Ready(Err(std::io::Error::other("Data file creation failed")));
+        };
+        Poll::Ready(Ok(Pin::new(writer.as_mut())))
+    }
+}
+
+impl AsyncWrite for DeferredBlobWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        ready!(self.poll_open(cx))?.poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        ready!(self.poll_open(cx))?.poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        ready!(self.poll_open(cx))?.poll_shutdown(cx)
+    }
+}
+
+#[lance_derive::async_trait]
+impl Writer for DeferredBlobWriter {
+    async fn tell(&mut self) -> Result<usize> {
+        match self {
+            Self::Opening(_) => Ok(0),
+            Self::Open(writer) => writer.tell().await,
+            Self::Failed => Err(Error::io("Data file creation failed")),
+        }
+    }
+    async fn shutdown(&mut self) -> Result<WriteResult> {
+        std::future::poll_fn(|cx| self.poll_open(cx).map_ok(|_| ())).await?;
+        let Self::Open(writer) = self else {
+            unreachable!()
+        };
+        writer.shutdown().await
+    }
+    fn needs_batch_flush(&self) -> bool {
+        matches!(self, Self::Open(writer) if writer.needs_batch_flush())
+    }
+}
+
+pub(super) async fn create_blob_data_writer(
+    store: &ObjectStore,
+    path: &Path,
+    resolver: Option<&ExternalBaseResolver>,
+) -> Result<Box<dyn Writer>> {
+    if resolver.is_some_and(|resolver| !resolver.nested_managed_bases.is_empty()) {
+        let store = store.clone();
+        let path = path.clone();
+        Ok(Box::new(DeferredBlobWriter::Opening(Box::pin(
+            async move { store.create(&path).await },
+        ))))
+    } else {
+        store.create(path).await
+    }
 }
 
 pub(super) async fn open_current_blob_v2_writer<F>(
@@ -527,7 +783,12 @@ where
         final_path,
         preassigned_data_file_name.is_some(),
     );
-    let writer = object_store.create(&writer_path).await?;
+    let writer = create_blob_data_writer(
+        object_store,
+        &writer_path,
+        external_base_resolver.as_deref(),
+    )
+    .await?;
     let promotion = promotion_target.map(|final_path| FilePromotion {
         object_store: object_store.clone(),
         staging_path: writer_path,
@@ -742,19 +1003,44 @@ pub async fn open_update_writer_in_base_with_options(
     // Blob v1 columns are stored as Blob v2 from 2.2 on, as `Dataset::write`
     // does. The promoted children take ids above the table's so the file's
     // schema reuses none of them; the commit assigns the manifest's own.
-    let promoted;
-    let schema = if writes_blob_v2(version)
+    // On unflagged tables, force `lance.blob.managed` to match the committed
+    // table schema so update/column writers cannot stage Managed payloads that
+    // cleanup would miss. On already-flagged tables, inherit the table setting
+    // when omitted while allowing explicit overrides (such as deep-clone
+    // rebinding of existing Managed descriptors after an opt-out).
+    let needs_promotion = writes_blob_v2(version)
         && schema
             .fields_pre_order()
-            .any(|field| field.is_blob() && !field.is_blob_v2())
-    {
+            .any(|field| field.is_blob() && !field.is_blob_v2());
+    let dataset_managed = dataset.schema().metadata.get(MANAGED_BLOBS_META_KEY);
+    let sync_managed_policy = if dataset.manifest.has_managed_blobs() {
+        !schema.metadata.contains_key(MANAGED_BLOBS_META_KEY) && dataset_managed.is_some()
+    } else {
+        schema.metadata.get(MANAGED_BLOBS_META_KEY) != dataset_managed
+    };
+    let adjusted;
+    let schema = if needs_promotion || sync_managed_policy {
         let mut schema = schema.clone();
-        for field in &mut schema.fields {
-            field.promote_blob_v2()?;
+        if needs_promotion {
+            for field in &mut schema.fields {
+                field.promote_blob_v2()?;
+            }
+            schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
         }
-        schema.try_set_field_id(Some(dataset.manifest.max_field_id()))?;
-        promoted = schema;
-        &promoted
+        if sync_managed_policy {
+            match dataset_managed {
+                Some(value) => {
+                    schema
+                        .metadata
+                        .insert(MANAGED_BLOBS_META_KEY.to_string(), value.clone());
+                }
+                None => {
+                    schema.metadata.remove(MANAGED_BLOBS_META_KEY);
+                }
+            }
+        }
+        adjusted = schema;
+        &adjusted
     } else {
         schema
     };
@@ -799,5 +1085,132 @@ pub fn writes_blob_v2(version: ConcreteFileVersion) -> bool {
     match version {
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => false,
         ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::Int32Array;
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_file::format::pb;
+    use prost::Message;
+
+    #[tokio::test]
+    async fn reserved_file_promotion_checks_data_and_allows_descriptor_map_order() {
+        let store = ObjectStore::memory();
+        let staging_path = Path::from("staging");
+        let final_path = Path::from("reserved");
+        let promotion = FilePromotion {
+            object_store: store.clone(),
+            staging_path: staging_path.clone(),
+            final_path: final_path.clone(),
+        };
+        let field = ArrowField::new("id", DataType::Int32, false).with_metadata(
+            [
+                ("codec_a".to_string(), "first".to_string()),
+                ("codec_b".to_string(), "second".to_string()),
+            ]
+            .into(),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1, 2]))])
+                .unwrap();
+        let mut writer = FileWriter::from(
+            file_versions::v2_2::Writer::try_new(
+                store.create(&staging_path).await.unwrap(),
+                Schema::try_from(schema.as_ref()).unwrap(),
+                FileWriterOptions::default(),
+            )
+            .unwrap(),
+        );
+        // Place a payload byte after the first comparison chunk.
+        writer
+            .add_global_buffer(Bytes::from(vec![1; 4 * 1024 * 1024 + 1]))
+            .await
+            .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        let written = writer.finish_with_metadata_size().await.unwrap();
+        let original = store.read_one_all(&staging_path).await.unwrap();
+        promotion.promote(written).await.unwrap();
+        store.put(&staging_path, &original).await.unwrap();
+        promotion.promote(written).await.unwrap();
+
+        let entry = |key: &str, value: &str| {
+            pb::Field {
+                metadata: [(key.to_owned(), value.as_bytes().to_vec())].into(),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+        let first = entry("codec_a", "first");
+        let second = entry("codec_b", "second");
+        let find = |entry: &[u8]| {
+            original
+                .windows(entry.len())
+                .position(|bytes| bytes == entry)
+                .unwrap()
+        };
+        let first_offset = find(&first);
+        let second_offset = find(&second);
+        let (start, first_len, end) = if first_offset < second_offset {
+            assert_eq!(first_offset + first.len(), second_offset);
+            (first_offset, first.len(), second_offset + second.len())
+        } else {
+            assert_eq!(second_offset + second.len(), first_offset);
+            (second_offset, second.len(), first_offset + first.len())
+        };
+        let mut reordered = original.to_vec();
+        reordered[start..end].rotate_left(first_len);
+        store.put(&final_path, &reordered).await.unwrap();
+        store.put(&staging_path, &original).await.unwrap();
+        promotion.promote(written).await.unwrap();
+        assert_eq!(
+            store.read_one_all(&final_path).await.unwrap().as_ref(),
+            reordered
+        );
+
+        let value_offset = first_offset + first.len() - 1;
+        for offset in [4 * 1024 * 1024, value_offset, original.len() - 1] {
+            let mut different = original.to_vec();
+            different[offset] ^= 1;
+            store.put(&final_path, &different).await.unwrap();
+            store.put(&staging_path, &original).await.unwrap();
+            let error = promotion.promote(written).await.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert_eq!(
+                store.read_one_all(&final_path).await.unwrap().as_ref(),
+                different
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_comparison_preserves_unknown_fields_and_varint_encoding() {
+        let descriptor = |field: Vec<u8>| {
+            let mut schema = Vec::new();
+            prost::encoding::bytes::encode(1, &field, &mut schema);
+            let mut descriptor = Vec::new();
+            prost::encoding::bytes::encode(1, &schema, &mut descriptor);
+            descriptor
+        };
+        let staged = descriptor(
+            pb::Field {
+                parent_id: -1,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+        // Prost accepts the shorter int32 representation of -1. The
+        // extra field consumes the five bytes that shortened representation
+        // saved, so decoded equality plus equal length is insufficient.
+        let existing = descriptor(vec![0x20, 0xff, 0xff, 0xff, 0xff, 0x0f, 0xf2, 1, 2, 1, 2]);
+        assert_eq!(staged.len(), existing.len());
+        assert_eq!(
+            pb::FileDescriptor::decode(staged.as_slice()).unwrap(),
+            pb::FileDescriptor::decode(existing.as_slice()).unwrap()
+        );
+        assert!(!file_descriptors_match(&staged, &existing));
     }
 }

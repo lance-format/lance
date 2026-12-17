@@ -218,7 +218,7 @@ pub(super) fn registry_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
+    use lance_derive::async_trait;
     use std::pin::Pin;
 
     use crate::cache::InternalCacheKey;

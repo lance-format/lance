@@ -45,10 +45,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, future::BoxFuture};
 use lance_core::deepsize::{Context as DeepSizeContext, DeepSizeOf};
+use lance_derive::async_trait;
 use object_store::path::Path;
 use tokio::io::AsyncWrite;
 
@@ -306,7 +306,7 @@ impl DiskQuota {
     /// reservation would push total usage past the cap.
     fn try_reserve(&self, n: u64) -> Result<()> {
         self.used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(n).filter(|next| *next <= self.cap_bytes)
             })
             .map(|_| ())
@@ -612,7 +612,7 @@ impl SpillStore for LocalSpillStore {
             let temp_dir = state.ensure_temp_dir()?;
             let idx = state
                 .file_counter
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                     value.checked_add(1)
                 })
                 .map_err(|_| Error::invalid_input("spill file counter overflow"))?;

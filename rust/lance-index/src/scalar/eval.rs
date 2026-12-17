@@ -394,7 +394,7 @@ impl EvaluatedIndexExpr {
         }
     }
 
-    fn is_exact(&self) -> bool {
+    pub(super) fn is_exact(&self) -> bool {
         matches!(self, Self::ExactOwned(..))
     }
 

@@ -132,9 +132,9 @@ fn maxscore_skips_essential_blocks_below_the_floor() {
     assert!(!hits.is_empty());
     for hit in &hits {
         assert!(
-            hit.posting_doc_id < u64::from(block),
+            hit.document < u64::from(block),
             "cold-block doc {} should not enter the heap",
-            hit.posting_doc_id
+            hit.document
         );
     }
     // Only the single-essential path is pinned here. This fixture cannot
@@ -398,10 +398,7 @@ fn maxscore_top2_gap_completes_with_an_optional_clause() {
         wand.maxscore_top2_gap_windows > 0,
         "the top2-gap shortcut must run with a non-empty optional remainder"
     );
-    let got = hits
-        .iter()
-        .map(|hit| hit.posting_doc_id)
-        .collect::<Vec<_>>();
+    let got = hits.iter().map(|hit| hit.document).collect::<Vec<_>>();
     assert_eq!(
         got.len(),
         2,
@@ -552,10 +549,10 @@ fn maxscore_completion_filters_invisible_documents_before_scoring() {
     );
     for hit in &half_hits {
         assert_eq!(
-            hit.posting_doc_id % 2,
+            hit.document % 2,
             1,
             "hidden document {} was returned",
-            hit.posting_doc_id
+            hit.document
         );
     }
 }
@@ -676,8 +673,7 @@ fn maxscore_does_not_skip_past_the_current_window() {
         .unwrap();
     assert_eq!(hits.len(), 10);
     assert!(
-        hits.iter()
-            .all(|hit| hit.posting_doc_id >= u64::from(block)),
+        hits.iter().all(|hit| hit.document >= u64::from(block)),
         "only the optional-overlap block can beat the exclusive floor"
     );
 }
@@ -928,10 +924,7 @@ fn maxscore_matches_an_exhaustive_query_order_fold(
         )
         .unwrap();
 
-    let got = hits
-        .iter()
-        .map(|hit| hit.posting_doc_id)
-        .collect::<Vec<_>>();
+    let got = hits.iter().map(|hit| hit.document).collect::<Vec<_>>();
     assert_eq!(got.len(), limit);
     for doc in &strictly_better {
         assert!(
@@ -996,11 +989,9 @@ fn maxscore_top2_gap_boundary(#[values(2047_u32, 2048_u32, 2049_u32)] gap: u32) 
 
     assert_eq!(hits.len(), 10);
     assert!(
-        hits.iter().all(|hit| hit.posting_doc_id < 32),
+        hits.iter().all(|hit| hit.document < 32),
         "the heavier clause must fill the top ten, got {:?}",
-        hits.iter()
-            .map(|hit| hit.posting_doc_id)
-            .collect::<Vec<_>>()
+        hits.iter().map(|hit| hit.document).collect::<Vec<_>>()
     );
     if gap >= (MAXSCORE_INNER_WINDOW / 2) as u32 {
         assert!(

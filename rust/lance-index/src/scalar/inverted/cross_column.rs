@@ -29,7 +29,7 @@ use super::documents::{
     DocId, DocLengths, DocVisibility, PartitionDocuments, ResidentAddressProjection,
 };
 use super::index::{InvertedPartition, PostingLoadOptions};
-use super::query::{FtsQuery, FtsSearchParams, Operator};
+use super::query::{FtsQuery, FtsSearchParams, FtsStableRowIdFn, FtsStableRowIdResolver, Operator};
 use super::scorer::MemBM25Scorer;
 use super::wand::{
     FLAT_SEARCH_PERCENT_THRESHOLD, FlatDocuments, PostingIterator, WandCursor, WandDocuments,
@@ -693,6 +693,7 @@ async fn load_source_leaves(
 async fn source_visibility(
     documents: &Arc<PartitionDocuments>,
     mask: Arc<RowAddrMask>,
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
 ) -> Result<DocVisibility> {
     let materialize_selected = mask.max_len().is_some_and(|selected| {
         u128::from(selected).saturating_mul(100)
@@ -700,7 +701,11 @@ async fn source_visibility(
     });
     match documents.immediate_visibility(mask.clone(), materialize_selected) {
         Some(visibility) => Ok(visibility),
-        None => documents.visibility(mask, materialize_selected).await,
+        None => {
+            documents
+                .visibility_with_io_stats(mask, materialize_selected, io_stats)
+                .await
+        }
     }
 }
 
@@ -727,10 +732,11 @@ async fn load_masked_cross_column_source_for_leaves(
         return Ok(None);
     }
 
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     let documents = partition.docs.modern().cloned().ok_or_else(|| {
         Error::internal("cross-column FTS source changed from modern to legacy documents")
     })?;
-    let visibility = source_visibility(&documents, mask).await?;
+    let visibility = source_visibility(&documents, mask, io_stats.clone()).await?;
     if visibility.is_empty() {
         return Ok(None);
     }
@@ -752,13 +758,14 @@ async fn load_masked_cross_column_source_for_leaves(
     // Only sources with at least one matching posting need scoring lengths or
     // row-address projection. These independent document columns load once and
     // in parallel.
+    let lengths_io_stats = io_stats.clone();
     let lengths = async {
         match documents.cached_lengths() {
             Some(lengths) => Ok(lengths),
-            None => documents.lengths().await,
+            None => documents.lengths_with_io_stats(lengths_io_stats).await,
         }
     };
-    let projection = documents.address_projection();
+    let projection = documents.address_projection_with_io_stats(io_stats);
     let (lengths, projection) = futures::try_join!(lengths, projection)?;
 
     Ok(Some(LoadedCrossColumnSource {
@@ -793,10 +800,11 @@ async fn load_masked_generator_source(
         return Ok(None);
     }
 
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     let documents = partition.docs.modern().cloned().ok_or_else(|| {
         Error::internal("cross-column FTS source changed from modern to legacy documents")
     })?;
-    let visibility = source_visibility(&documents, mask).await?;
+    let visibility = source_visibility(&documents, mask, io_stats).await?;
     if visibility.is_empty() {
         return Ok(None);
     }
@@ -872,15 +880,18 @@ async fn load_candidate_cross_column_source(
         return Ok(None);
     }
 
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     let documents = partition.docs.modern().cloned().ok_or_else(|| {
         Error::internal("cross-column FTS source changed from modern to legacy documents")
     })?;
-    let projection = documents.address_projection().await?;
+    let projection = documents
+        .address_projection_with_io_stats(io_stats.clone())
+        .await?;
     let selected = projection
         .select_sorted_addresses(candidates.as_slice())
         .await?;
     let candidate_doc_ids = selected.iter().map(DocId::new).collect::<Vec<_>>();
-    let visibility = DocVisibility::Selected(selected);
+    let visibility = DocVisibility::Selected(Arc::new(selected));
     if visibility.is_empty() {
         return Ok(None);
     }
@@ -902,7 +913,7 @@ async fn load_candidate_cross_column_source(
         Some(lengths) => LoadedScoringLengths::Dense(lengths),
         None if documents.prefer_sparse_document_read(candidate_doc_ids.len()) => {
             let resolved = documents
-                .resolve_scoring_documents(&candidate_doc_ids)
+                .resolve_scoring_documents_with_io_stats(&candidate_doc_ids, io_stats)
                 .await?
                 .into_iter()
                 .map(
@@ -915,7 +926,7 @@ async fn load_candidate_cross_column_source(
                 .collect();
             LoadedScoringLengths::Sparse(resolved)
         }
-        None => LoadedScoringLengths::Dense(documents.lengths().await?),
+        None => LoadedScoringLengths::Dense(documents.lengths_with_io_stats(io_stats).await?),
     };
 
     Ok(Some(LoadedCrossColumnSource {
@@ -1045,10 +1056,11 @@ fn collect_local_generator_candidates(
 
 async fn resolve_generator_candidates(
     source: LocalGeneratorCandidates,
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
 ) -> Result<ResolvedGeneratorCandidates> {
     let documents = source
         .documents
-        .resolve_scoring_documents(&source.candidate_docs)
+        .resolve_scoring_documents_with_io_stats(&source.candidate_docs, io_stats)
         .await?
         .into_iter()
         .map(
@@ -1090,7 +1102,7 @@ fn score_generator_candidates(
     for source in sources {
         let mut source_address_owners = HashMap::<u64, u32>::new();
         for leaf in source.leaves {
-            let visibility = DocVisibility::Selected(leaf.candidate_docs.clone());
+            let visibility = DocVisibility::Selected(Arc::new(leaf.candidate_docs.clone()));
             let documents = StagedWandDocuments {
                 num_docs: source.num_docs,
                 visibility: &visibility,
@@ -1182,6 +1194,7 @@ struct SourceDocuments {
     projection: ResidentAddressProjection,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_cross_column_sources(
     sources: Vec<LoadedCrossColumnSource>,
     plan: CompoundScorerPlan,
@@ -1190,6 +1203,7 @@ fn score_cross_column_sources(
     materialized_leaves: Vec<(usize, Vec<ScoredRow>)>,
     limit: usize,
     metrics: Arc<dyn MetricsCollector>,
+    stable_row_id: Option<FtsStableRowIdFn>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     let mut source_documents = Vec::with_capacity(sources.len());
     let mut source_leaves = Vec::with_capacity(sources.len());
@@ -1334,14 +1348,33 @@ fn score_cross_column_sources(
             "cross-column compound FTS scorer did not consume every prepared leaf",
         ));
     }
-    let rows = TopKCollector::new(limit).collect(scorer.as_mut())?;
-    if let Some(row) = rows.iter().find(|row| !plan_bounds.contains(row.score)) {
+    let (addresses, scores): (Vec<u64>, Vec<f32>) = if let Some(stable_row_id) = stable_row_id {
+        let mut collector = TopKCollector::new(limit);
+        collector.collect_filter_map(scorer.as_mut(), |stored| {
+            Ok(stable_row_id(stored)?.map(|id| (id, stored)))
+        })?;
+        collector
+            .into_rows()
+            .into_iter()
+            .map(|row| (row.row_id.1, row.score))
+            .unzip()
+    } else {
+        TopKCollector::new(limit)
+            .collect(scorer.as_mut())?
+            .into_iter()
+            .map(|row| (row.row_id, row.score))
+            .unzip()
+    };
+    if let Some((addr, score)) = addresses
+        .iter()
+        .zip(&scores)
+        .find(|(_, score)| !plan_bounds.contains(**score))
+    {
         return Err(Error::internal(format!(
-            "cross-column compound FTS score {} for row address {} escaped plan bounds {plan_bounds:?}",
-            row.score, row.row_id
+            "cross-column compound FTS score {score} for row address {addr} escaped plan bounds {plan_bounds:?}"
         )));
     }
-    Ok(rows.into_iter().map(|row| (row.row_id, row.score)).unzip())
+    Ok((addresses, scores))
 }
 
 /// Internal cross-crate hook for a bounded compound FTS query over multiple
@@ -1365,6 +1398,38 @@ pub async fn cross_column_compound_search(
     params: &FtsSearchParams,
     prefilter: Arc<dyn PreFilter>,
     metrics: Arc<dyn MetricsCollector>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    cross_column_compound_search_impl(columns, query, params, prefilter, metrics, None).await
+}
+
+/// Use stable row IDs to break score ties before the cross-column cutoff.
+#[doc(hidden)]
+pub async fn cross_column_compound_search_with_stable_row_ids(
+    columns: &[(String, Vec<Arc<InvertedIndex>>)],
+    query: &FtsQuery,
+    params: &FtsSearchParams,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: Arc<dyn MetricsCollector>,
+    stable_row_id: FtsStableRowIdResolver,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    cross_column_compound_search_impl(
+        columns,
+        query,
+        params,
+        prefilter,
+        metrics,
+        Some(stable_row_id),
+    )
+    .await
+}
+
+async fn cross_column_compound_search_impl(
+    columns: &[(String, Vec<Arc<InvertedIndex>>)],
+    query: &FtsQuery,
+    params: &FtsSearchParams,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: Arc<dyn MetricsCollector>,
+    stable_resolver: Option<FtsStableRowIdResolver>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     let mut leaf_queries = Vec::new();
     collect_leaf_queries(query, &mut leaf_queries)?;
@@ -1577,10 +1642,11 @@ pub async fn cross_column_compound_search(
         })
         .await?;
         if let Some(local_candidates) = local_candidates {
+            let io_stats = metrics.io_stats().map(|s| s.recorder());
             let resolved = stream::iter(
                 local_candidates
                     .into_iter()
-                    .map(resolve_generator_candidates),
+                    .map(|source| resolve_generator_candidates(source, io_stats.clone())),
             )
             .buffer_unordered(parallelism)
             .try_collect::<Vec<_>>()
@@ -1602,7 +1668,18 @@ pub async fn cross_column_compound_search(
         None
     };
 
-    let (sources, materialized_leaves) = if let Some(candidates) = staged_candidates {
+    let staged_scope = stable_resolver
+        .as_ref()
+        .filter(|resolver| resolver.needs_fragment_scope())
+        .and(staged_candidates.as_ref())
+        .map(|candidates| {
+            candidates
+                .addresses
+                .iter()
+                .map(|&addr| lance_core::utils::address::RowAddress::from(addr).fragment_id())
+                .collect()
+        });
+    let (mut sources, materialized_leaves) = if let Some(candidates) = staged_candidates {
         if candidates.addresses.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -1661,6 +1738,31 @@ pub async fn cross_column_compound_search(
         (sources, Vec::new())
     };
 
+    let stable_row_id = if let Some(resolver) = stable_resolver {
+        let fragments = if let Some(scope) = staged_scope {
+            scope
+        } else if resolver.needs_fragment_scope() {
+            // Each source is already selected and projected; one pass covers
+            // all query leaves that use it.
+            let (fragments, ready_sources) = spawn_cpu(move || {
+                let mut fragments = RoaringBitmap::new();
+                for source in &sources {
+                    source
+                        .projection
+                        .extend_candidate_fragments(&source.visibility, &mut fragments);
+                }
+                Result::Ok((fragments, sources))
+            })
+            .await?;
+            sources = ready_sources;
+            fragments
+        } else {
+            RoaringBitmap::new()
+        };
+        Some(resolver.prepare(fragments).await?)
+    } else {
+        None
+    };
     spawn_cpu(move || {
         score_cross_column_sources(
             sources,
@@ -1670,6 +1772,7 @@ pub async fn cross_column_compound_search(
             materialized_leaves,
             limit,
             metrics,
+            stable_row_id,
         )
     })
     .await

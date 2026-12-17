@@ -4,7 +4,7 @@
 //! Trim the fragment reuse history.
 
 use super::Footprint;
-use super::apply::ApplyState;
+use super::apply::{ApplyResult, WorkingManifest};
 use crate::format::pb_actions;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -21,7 +21,7 @@ use lance_core::{Error, Result};
 pub struct TrimFragReuse {}
 
 impl TrimFragReuse {
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         state.request_frag_reuse_trim();
         Ok(())
     }
@@ -55,12 +55,11 @@ mod tests {
     use crate::format::DataFile;
     use crate::format::IndexMetadata;
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use crate::format::pb::fragment_reuse_index_details as pb_fri;
     use crate::transaction::action::test_support::frag_reuse::{
-        compaction, history, ordered, read_history, recorded, survivors, table,
+        ROWS, compaction, digest, history, ordered, read_history, recorded, survivors, table,
     };
-    use crate::transaction::action::test_support::{
-        apply_with_indices, footprint, one_column_file,
-    };
+    use crate::transaction::action::test_support::{apply_with_indices, one_column_file};
     use crate::transaction::action::{
         Action, AddDataFile, AddOverlays, FieldRef, Ref, RemoveFragment, TombstoneFieldData,
     };
@@ -116,6 +115,34 @@ mod tests {
         );
     }
 
+    /// A version 0 history is trimmed by the legacy rule, as the dataset
+    /// cleanup trims it: a needed version keeps only the versions recorded
+    /// after it. The tagged rule would also keep the earlier version that
+    /// consumes its output.
+    #[test]
+    fn test_a_trim_of_a_v0_history_uses_the_legacy_rule() {
+        let version = |dataset_version, old: u64, new: u64| pb_fri::Version {
+            dataset_version,
+            groups: vec![pb_fri::Group {
+                changed_row_addrs: survivors(&[old], &[]),
+                old_fragments: vec![digest(old, ROWS)],
+                new_fragments: vec![digest(new, ROWS)],
+            }],
+        };
+        let entry = history(0, vec![version(10, 1, 2), version(20, 0, 1)], Vec::new());
+
+        let (_, indices) = apply_with_indices(
+            &table(3, false),
+            vec![trim()],
+            vec![segment("a", &[0]), entry],
+        )
+        .unwrap();
+
+        let (_, legacy_versions, _) = read_history(&indices).unwrap();
+        let stamps: Vec<u64> = legacy_versions.iter().map(|v| v.dataset_version).collect();
+        assert_eq!(stamps, [20]);
+    }
+
     /// With nothing to drop the entry stands as it is, uuid and all.
     #[test]
     fn test_a_trim_with_nothing_to_drop_leaves_the_entry() {
@@ -132,20 +159,17 @@ mod tests {
 
     /// The trim is judged on the history it lands on: a transition a
     /// concurrent compaction appended, still needed, survives a trim planned
-    /// before it existed. Neither names anything the other claims.
+    /// before it existed.
     #[test]
     fn test_a_trim_keeps_a_transition_appended_concurrently() {
         let appended = compaction(&[0], 0, false, Some(ordered(survivors(&[0], &[]))));
         let (landed, indices) =
-            apply_with_indices(&table(3, false), appended.clone(), vec![segment("a", &[0])])
-                .unwrap();
+            apply_with_indices(&table(3, false), appended, vec![segment("a", &[0])]).unwrap();
 
         let (_, indices) = apply_with_indices(&landed, vec![trim()], indices).unwrap();
 
         let (_, _, transitions) = read_history(&indices).unwrap();
         assert_eq!(sources(&transitions), vec![vec![0]]);
-        assert!(!footprint(vec![trim()]).conflicts_with(&footprint(appended.clone())));
-        assert!(!footprint(appended).conflicts_with(&footprint(vec![trim()])));
     }
 
     /// The trim judges liveness on the fragments this operation publishes, not

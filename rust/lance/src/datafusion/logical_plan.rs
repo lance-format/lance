@@ -4,7 +4,6 @@
 use std::{borrow::Cow, sync::Arc};
 
 use arrow_schema::Schema as ArrowSchema;
-use async_trait::async_trait;
 use datafusion::{
     catalog::Session,
     datasource::TableProvider,
@@ -14,6 +13,7 @@ use datafusion::{
     prelude::Expr,
 };
 use lance_core::datatypes::{OnMissing, OnTypeMismatch};
+use lance_derive::async_trait;
 
 use crate::Dataset;
 

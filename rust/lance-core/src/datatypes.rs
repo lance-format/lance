@@ -17,6 +17,7 @@ use lance_arrow::bfloat16::{BFLOAT16_EXT_NAME, is_bfloat16_field};
 use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY};
 
 mod field;
+mod field_id;
 mod schema;
 
 use crate::{Error, Result};
@@ -25,6 +26,7 @@ pub use field::{
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, NullabilityComparison,
     OnTypeMismatch, SchemaCompareOptions, stamp_field_id,
 };
+pub use field_id::FieldId;
 pub use schema::{
     BlobHandling, FieldRef, NEW_TABLE_FIELD_ID_LIMIT, OnMissing, Projectable, Projection, Schema,
     escape_field_path_for_project, format_field_path, format_field_path_minimal, parse_field_path,

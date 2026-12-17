@@ -84,6 +84,34 @@ impl Updater {
         Box::pin(self.inner.cleanup_unfinished_writer()).await;
     }
 
+    pub(super) fn is_legacy_v1(&self) -> bool {
+        self.inner.is_legacy_v1()
+    }
+
+    pub(super) fn peek_next_deleted_count(&mut self, num_live_rows: u32) -> Result<u32> {
+        self.inner.peek_next_deleted_count(num_live_rows)
+    }
+
+    pub(super) fn estimate_blank_row_bytes(&self, sample_batch: &RecordBatch) -> Result<usize> {
+        self.inner.estimate_blank_row_bytes(sample_batch)
+    }
+
+    pub(super) async fn write_batch_chunk_bounded(
+        &mut self,
+        chunk: RecordBatch,
+        max_restored_bytes: usize,
+    ) -> Result<()> {
+        Box::pin(
+            self.inner
+                .write_batch_chunk_bounded(chunk, max_restored_bytes),
+        )
+        .await
+    }
+
+    pub(super) async fn finish_batch_chunks(&mut self, max_restored_bytes: usize) -> Result<()> {
+        Box::pin(self.inner.finish_batch_chunks(max_restored_bytes)).await
+    }
+
     /// Get the final schema of the fragment after the update.
     ///
     /// This may be None if the schema is not known. This can happen if it was

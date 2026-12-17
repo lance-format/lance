@@ -50,7 +50,7 @@ pub(super) struct ThinningAnchor {
     pub version: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 enum Expiration {
     Never,
     /// Every version matching the version filters.
@@ -59,7 +59,7 @@ enum Expiration {
 }
 
 /// A `KeepOne` rule resolved against the anchor.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 struct ThinningRule {
     per_interval: Duration,
     /// Versions committed before this are thinned by this rule, unless a later
@@ -155,7 +155,7 @@ impl<Handle> ThinningSurvivors<Handle> {
 /// [`Self::with_tagged`] and [`Self::with_branch_held`], because cleanup only
 /// learns them after it must already know which versions are old: [`Self::is_old`]
 /// ignores them so it can pick the branches to clean first.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct VersionExpiry {
     legacy_policy: CleanupPolicy,
     expiration: Expiration,
@@ -235,6 +235,57 @@ impl VersionExpiry {
         })
     }
 
+    pub(super) fn is_tagged(&self, version: u64) -> bool {
+        self.tagged.contains(&version)
+    }
+
+    pub(super) fn needs_thinning(&self) -> bool {
+        !self.thinning.is_empty()
+    }
+
+    // Keep version sets on the coordinator, even for policies selecting an entire history.
+    pub(super) fn for_version(&self, version: u64) -> Self {
+        let p = &self.legacy_policy;
+        let mut scoped = Self {
+            expiration: self.expiration,
+            thinning: self.thinning.clone(),
+            first_unthinned_version: self.first_unthinned_version,
+            read_version: self.read_version,
+            tagged: HashSet::new(),
+            branch_held: HashSet::new(),
+            legacy_policy: CleanupPolicy {
+                before_version: p.before_version,
+                versions: p
+                    .versions
+                    .as_ref()
+                    .map(|versions| versions.get(&version).copied().into_iter().collect()),
+                ..Default::default()
+            },
+        };
+        if self.is_tagged(version) {
+            scoped.tagged.insert(version);
+        }
+        if self.branch_held.contains(&version) {
+            scoped.branch_held.insert(version);
+        }
+        scoped
+    }
+
+    pub(super) fn valid_for(&self, version: u64, read_version: u64) -> bool {
+        self.read_version == read_version
+            && self.first_unthinned_version <= read_version
+            && self
+                .thinning
+                .iter()
+                .all(|rule| !rule.per_interval.is_zero())
+            && self
+                .tagged
+                .iter()
+                .chain(&self.branch_held)
+                .chain(self.legacy_policy.versions.iter().flatten())
+                .all(|&v| v == version)
+    }
+
     pub(super) fn with_tagged(mut self, tagged: HashSet<u64>) -> Self {
         self.tagged = tagged;
         self
@@ -269,6 +320,18 @@ impl VersionExpiry {
     pub(super) fn is_old(&self, version: u64, timestamp: DateTime<Utc>) -> bool {
         self.legacy_policy.matches_version_filters(version)
             && (self.is_hard_expired(timestamp) || self.thinning_rule(version, timestamp).is_some())
+    }
+
+    /// True when a version-only policy decides expiry from the version number
+    /// alone, so the manifest's commit time is not needed.
+    ///
+    /// [`Self::is_expired_by_version`] is stricter: skipping a manifest read
+    /// there also drops the `verified_files` evidence the main sweep collects.
+    /// Here the read only supplies the commit time, so a version-only policy
+    /// can skip it.
+    pub(super) fn is_old_by_version(&self, version: u64) -> bool {
+        matches!(self.expiration, Expiration::All)
+            && self.legacy_policy.matches_version_filters(version)
     }
 
     pub(super) fn classify(&self, version: u64, timestamp: DateTime<Utc>) -> Verdict {
@@ -776,6 +839,51 @@ mod tests {
         )
         .unwrap();
         assert!(!retention.is_expired_by_version(1));
+    }
+
+    #[test]
+    fn branch_source_expiry_needs_no_commit_time_only_for_version_policies() {
+        let expiry = |policy: CleanupPolicy| {
+            VersionExpiry::new(&policy, None, at_hour(0), None, 20).unwrap()
+        };
+
+        let by_version = expiry(CleanupPolicy {
+            before_version: Some(10),
+            ..Default::default()
+        });
+        assert!(by_version.is_old_by_version(9));
+        assert!(!by_version.is_old_by_version(10));
+        assert!(!by_version.is_old_by_version(11));
+
+        let listed = expiry(CleanupPolicy {
+            versions: Some(HashSet::from([3, 4])),
+            ..Default::default()
+        });
+        assert!(listed.is_old_by_version(3));
+        assert!(!listed.is_old_by_version(5));
+
+        // Commit-time policies must still read the manifest.
+        let timed = expiry(CleanupPolicy {
+            before_timestamp: Some(at_hour(100)),
+            ..Default::default()
+        });
+        assert!(!timed.is_old_by_version(3));
+
+        let thinned = VersionExpiry::new(
+            &CleanupPolicy {
+                before_version: Some(10),
+                ..Default::default()
+            },
+            Some(&[keep_one(DAY, 2 * DAY)]),
+            at_hour(0),
+            Some(ThinningAnchor {
+                version: 20,
+                timestamp: at_hour(0),
+            }),
+            20,
+        )
+        .unwrap();
+        assert!(!thinned.is_old_by_version(3));
     }
 
     #[test]

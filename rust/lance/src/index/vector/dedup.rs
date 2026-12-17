@@ -124,9 +124,10 @@ fn pair_schema() -> SchemaRef {
 /// | dot     | `1 − x̂a·x̂b`                                       |
 /// | hamming | number of differing bits                          |
 ///
-/// Cosine renormalizes quantized representations, as exact or refined search
-/// does; unrefined ANN search over quantized cosine indices reports roughly
-/// twice this value. Distances are bit-identical across concurrency, memory
+/// Pairwise cosine renormalizes both reconstructed vectors. Dense scanner
+/// results for IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_PQ, and IVF_HNSW_SQ use the
+/// same cosine distance units. Quantization and reconstruction may lead to
+/// different scores. Distances are bit-identical across concurrency, memory
 /// limits and the scoped [`find_duplicate_pairs_in_partition`] API.
 ///
 /// Output order is deterministic: segments, partitions ascending, then tiles

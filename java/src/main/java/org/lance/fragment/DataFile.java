@@ -103,6 +103,10 @@ public class DataFile implements Serializable {
     return fileMetadataSizeBytes;
   }
 
+  /**
+   * Returns the base ID as unsigned {@code int} bits, if present. Use {@link
+   * Integer#toUnsignedLong(int)} to get its numeric value.
+   */
   public Optional<Integer> getBaseId() {
     return Optional.ofNullable(baseId);
   }

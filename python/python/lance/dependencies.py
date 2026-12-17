@@ -83,24 +83,24 @@ class _LazyModule(ModuleType):
         self.__dict__.update(module.__dict__)
         return module
 
-    def __getattr__(self, attr: Any) -> Any:
+    def __getattr__(self, name: Any) -> Any:
         # have "hasattr('__wrapped__')" return False without triggering import
         # (it's for decorators, not modules, but keeps "make doctest" happy)
-        if attr == "__wrapped__":
+        if name == "__wrapped__":
             raise AttributeError(
-                f"{self._module_name!r} object has no attribute {attr!r}"
+                f"{self._module_name!r} object has no attribute {name!r}"
             )
 
         # accessing the proxy module's attributes triggers import of the real thing
         if self._module_available:
             # import the module and return the requested attribute
             module = self._import()
-            return getattr(module, attr)
+            return getattr(module, name)
 
         # user has not installed the proxied/lazy module
-        elif attr == "__name__":
+        elif name == "__name__":
             return self._module_name
-        elif re.match(r"^__\w+__$", attr) and attr != "__version__":
+        elif re.match(r"^__\w+__$", name) and name != "__version__":
             # allow some minimal introspection on private module
             # attrs to avoid unnecessary error-handling elsewhere
             return None
@@ -108,7 +108,7 @@ class _LazyModule(ModuleType):
             # all other attribute access raises a helpful exception
             pfx = self._mod_pfx.get(self._module_name, "")
             raise ModuleNotFoundError(
-                f"{pfx}{attr} requires {self._module_name!r} module to be installed"
+                f"{pfx}{name} requires {self._module_name!r} module to be installed"
             ) from None
 
 
@@ -163,7 +163,7 @@ if TYPE_CHECKING:
     import numpy
     import pandas
     import polars
-    import torch  # type: ignore[reportMissingImports]
+    import torch
 else:
     # heavy/optional third party libs
     numpy, _NUMPY_AVAILABLE = _lazy_import("numpy")
@@ -236,23 +236,30 @@ def _is_pydantic_base_model_class(obj: Any) -> bool:
     return isinstance(obj, type) and issubclass(obj, BaseModel)
 
 
-def model_to_dict(obj: Any) -> dict[str, Any]:
-    data = obj.model_dump() if hasattr(obj, "model_dump") else obj.dict()
-    return _enum_values(data)
+def _dump_model(obj: Any, *, use_field_names: bool) -> dict[str, Any]:
+    dump = obj.model_dump if hasattr(obj, "model_dump") else obj.dict
+    return dump(by_alias=False) if use_field_names else dump()
 
 
-def _enum_values(value: Any) -> Any:
+def model_to_dict(obj: Any, *, use_field_names: bool = False) -> dict[str, Any]:
+    """Dump a model using its serialization settings or its declared field names."""
+    return _enum_values(_dump_model(obj, use_field_names=use_field_names))
+
+
+def _enum_values(value: Any, preserve_tuples: bool = False) -> Any:
     # Arrow cannot convert Enum members unless they also subclass str or int, and
     # the schema stores an Enum field as the type of its values.
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, dict):
-        return {key: _enum_values(item) for key, item in value.items()}
+        return {key: _enum_values(item, preserve_tuples) for key, item in value.items()}
+    if preserve_tuples and isinstance(value, tuple):
+        return tuple(_enum_values(item, preserve_tuples) for item in value)
     if isinstance(value, (list, tuple)) and value:
         # Skip lists of plain scalars, such as vectors, without walking them.
         if isinstance(value[0], (int, float, str, bytes)):
             return value
-        return [_enum_values(item) for item in value]
+        return [_enum_values(item, preserve_tuples) for item in value]
     return value
 
 
