@@ -198,10 +198,11 @@ impl TableStorage {
         if url.scheme() == "hf" {
             return Ok(false);
         }
-        let prefix = self
+        // A scheme this process cannot open fails only reads of that base.
+        Ok(self
             .store_registry
-            .calculate_object_store_prefix(url.as_str(), self.initial_storage_options())?;
-        Ok(prefix == self.object_store.store_prefix)
+            .calculate_object_store_prefix(url.as_str(), self.initial_storage_options())
+            .is_ok_and(|prefix| prefix == self.object_store.store_prefix))
     }
 
     pub(crate) async fn nested_managed_base_error(

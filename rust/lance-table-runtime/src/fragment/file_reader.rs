@@ -511,14 +511,18 @@ impl FragmentReadContext {
             // scheduler budget scales with the stores read, not bases or files.
             // When there is no scan cache (a one-off read), fall back to a
             // dedicated scheduler for this file.
+            let scan_scheduler = read_config.scan_scheduler.as_ref();
             let scheduler = match read_config.base_schedulers.as_ref() {
-                Some(cache) => {
-                    cache.get_or_create(object_store.clone(), read_config.scan_scheduler.as_ref())
-                }
-                None => ScanScheduler::new(
-                    object_store.clone(),
-                    SchedulerConfig::max_bandwidth(&object_store),
-                ),
+                Some(cache) => cache.get_or_create(object_store.clone(), scan_scheduler),
+                None => match scan_scheduler
+                    .filter(|scheduler| Arc::ptr_eq(scheduler.object_store(), &object_store))
+                {
+                    Some(scheduler) => scheduler.clone(),
+                    None => ScanScheduler::new(
+                        object_store.clone(),
+                        SchedulerConfig::max_bandwidth(&object_store),
+                    ),
+                },
             };
             (scheduler, read_config.reader_priority.unwrap_or(0))
         } else if let Some(scan_scheduler) = read_config.scan_scheduler.as_ref() {

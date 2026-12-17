@@ -1674,17 +1674,19 @@ const PACKED_MAX_READ: u64 = 16 * 1024 * 1024;
 /// read-ahead window of every compaction task in the process, so that together
 /// they stay within the store's I/O parallelism.
 fn packed_read_permits(store: &ObjectStore) -> Arc<Semaphore> {
-    static PERMITS: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> =
+    static PERMITS: LazyLock<Mutex<HashMap<(String, usize), Weak<Semaphore>>>> =
         LazyLock::new(Default::default);
+    let parallelism = store.io_parallelism().max(1);
+    let key = (store.store_prefix.clone(), parallelism);
     let mut permits = PERMITS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(shared) = permits.get(&store.store_prefix).and_then(Weak::upgrade) {
+    if let Some(shared) = permits.get(&key).and_then(Weak::upgrade) {
         return shared;
     }
     permits.retain(|_, shared| shared.strong_count() > 0);
-    let shared = Arc::new(Semaphore::new(store.io_parallelism().max(1)));
-    permits.insert(store.store_prefix.clone(), Arc::downgrade(&shared));
+    let shared = Arc::new(Semaphore::new(parallelism));
+    permits.insert(key, Arc::downgrade(&shared));
     shared
 }
 
@@ -1796,6 +1798,18 @@ async fn prefetch_packed(
 mod tests {
     use super::*;
 
+    use crate::blob::test_util::{RecordingRangeObjectStore, reject_empty_range_store};
+    use crate::blob::{BlobArrayBuilder, blob_field};
+    use arrow_schema::{Field, Schema};
+    use lance_arrow::{
+        BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
+        BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
+    };
+    use rstest::rstest;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::Ordering;
+
     /// Read-ahead windows of concurrent tasks draw on one budget per store.
     #[tokio::test]
     async fn test_packed_reads_share_one_budget_per_store() {
@@ -1815,17 +1829,6 @@ mod tests {
         let fresh = packed_read_permits(&store);
         assert_eq!(fresh.available_permits(), cap);
     }
-    use crate::blob::test_util::{RecordingRangeObjectStore, reject_empty_range_store};
-    use crate::blob::{BlobArrayBuilder, blob_field};
-    use arrow_schema::{Field, Schema};
-    use lance_arrow::{
-        BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
-        BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
-    };
-    use rstest::rstest;
-    #[cfg(unix)]
-    use std::os::unix::fs::FileExt;
-    use std::sync::atomic::Ordering;
 
     #[rstest]
     #[case::exact(4096)]
