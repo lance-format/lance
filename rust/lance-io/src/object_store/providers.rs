@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, RwLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -91,6 +91,32 @@ pub struct ObjectStoreRegistryStats {
     pub active_stores: usize,
 }
 
+/// Minimum number of cached identities before checking for abandoned stores.
+const MIN_PRUNE_THRESHOLD: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ObjectStoreCacheKey {
+    cache_path: String,
+    params: ObjectStoreParams,
+    accessor_id: Option<String>,
+}
+
+impl ObjectStoreCacheKey {
+    fn new(cache_path: String, params: &ObjectStoreParams) -> Self {
+        let mut params = params.clone();
+        // A cache identity must not own a credential provider that can own this registry.
+        let accessor_id = params
+            .storage_options_accessor
+            .take()
+            .map(|accessor| accessor.accessor_id());
+        Self {
+            cache_path,
+            params,
+            accessor_id,
+        }
+    }
+}
+
 /// A registry of object store providers.
 ///
 /// Use [`Self::default()`] to create one with the available default providers.
@@ -110,15 +136,16 @@ pub struct ObjectStoreRegistryStats {
 ///
 /// The registry also caches object stores that are currently in use. It holds
 /// weak references to the object stores, so they are not held onto. If an object
-/// store is no longer in use, it will be removed from the cache on the next
-/// call to either [`Self::active_stores()`] or [`Self::get_store()`].
+/// store is no longer in use, its identity is removed by [`Self::active_stores()`]
+/// or by an amortized sweep while adding stores.
 #[derive(Debug)]
 pub struct ObjectStoreRegistry {
     providers: RwLock<HashMap<String, Arc<dyn ObjectStoreProvider>>>,
     // Cache of object stores currently in use. We use a weak reference so the
     // cache itself doesn't keep them alive if no object store is actually using
     // it.
-    active_stores: RwLock<HashMap<(String, ObjectStoreParams), Weak<ObjectStore>>>,
+    active_stores: RwLock<HashMap<ObjectStoreCacheKey, Weak<ObjectStore>>>,
+    prune_threshold: AtomicUsize,
     // Cache statistics
     hits: AtomicU64,
     misses: AtomicU64,
@@ -133,6 +160,7 @@ impl ObjectStoreRegistry {
         Self {
             providers: RwLock::new(HashMap::new()),
             active_stores: RwLock::new(HashMap::new()),
+            prune_threshold: AtomicUsize::new(MIN_PRUNE_THRESHOLD),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -174,6 +202,10 @@ impl ObjectStoreRegistry {
                 .write()
                 .expect("ObjectStoreRegistry lock poisoned");
             cache_lock.retain(|_, weak| weak.upgrade().is_some());
+            self.prune_threshold.store(
+                cache_lock.len().saturating_mul(2).max(MIN_PRUNE_THRESHOLD),
+                Ordering::Relaxed,
+            );
         }
         output
     }
@@ -290,7 +322,7 @@ impl ObjectStoreRegistry {
         let store_prefix =
             provider.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let cache_path = crate::object_store::metrics_base(&store_prefix, &base_path);
-        let cache_key = (cache_path.clone(), params.clone());
+        let cache_key = ObjectStoreCacheKey::new(cache_path.clone(), params);
 
         // Check if we have a cached store for this base path and params
         {
@@ -330,6 +362,13 @@ impl ObjectStoreRegistry {
         {
             // Insert the store into the cache
             let mut cache_lock = self.active_stores.write().ok().expect_ok()?;
+            if cache_lock.len() >= self.prune_threshold.load(Ordering::Relaxed) {
+                cache_lock.retain(|_, store| store.strong_count() > 0);
+                self.prune_threshold.store(
+                    cache_lock.len().saturating_mul(2).max(MIN_PRUNE_THRESHOLD),
+                    Ordering::Relaxed,
+                );
+            }
             cache_lock.insert(cache_key, Arc::downgrade(&store));
         }
 
@@ -406,6 +445,7 @@ impl Default for ObjectStoreRegistry {
         Self {
             providers: RwLock::new(providers),
             active_stores: RwLock::new(HashMap::new()),
+            prune_threshold: AtomicUsize::new(MIN_PRUNE_THRESHOLD),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -432,8 +472,81 @@ mod tests {
     use object_store::ObjectStore as OSObjectStore;
 
     use crate::object_store::providers::memory::MemoryStoreProvider;
+    use crate::object_store::{StorageOptionsAccessor, StorageOptionsProvider};
     use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
     use rstest::rstest;
+
+    #[derive(Debug)]
+    struct RegistryHoldingOptionsProvider {
+        _registry: Arc<ObjectStoreRegistry>,
+        id: String,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageOptionsProvider for RegistryHoldingOptionsProvider {
+        async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            Ok(None)
+        }
+
+        fn provider_id(&self) -> String {
+            self.id.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cache_does_not_retain_storage_options_provider() {
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let provider = Arc::new(RegistryHoldingOptionsProvider {
+            _registry: registry.clone(),
+            id: "owned-provider".to_string(),
+        });
+        let provider_weak = Arc::downgrade(&provider);
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(
+                provider.clone(),
+            ))),
+            ..Default::default()
+        };
+        let store = registry
+            .get_store(Url::parse("memory://").unwrap(), &params)
+            .await
+            .unwrap();
+
+        drop(store);
+        drop(params);
+        drop(provider);
+
+        assert!(
+            provider_weak.upgrade().is_none(),
+            "an open registry retained a completed store's credential provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cache_bounds_task_unique_identities_without_dropping_live_stores() {
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let url = Url::parse("memory://").unwrap();
+        let live_params = ObjectStoreParams::default();
+        let live_store = registry.get_store(url.clone(), &live_params).await.unwrap();
+
+        for index in 0..1000 {
+            let params = ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(
+                    Arc::new(RegistryHoldingOptionsProvider {
+                        _registry: registry.clone(),
+                        id: format!("task-{index}"),
+                    }),
+                ))),
+                ..Default::default()
+            };
+            registry.get_store(url.clone(), &params).await.unwrap();
+        }
+
+        assert!(registry.active_stores.read().unwrap().len() <= MIN_PRUNE_THRESHOLD + 1);
+        let reused = registry.get_store(url, &live_params).await.unwrap();
+        assert!(Arc::ptr_eq(&live_store, &reused));
+        assert_eq!(registry.active_stores().len(), 1);
+    }
 
     #[derive(Debug)]
     struct DummyProvider;
