@@ -7214,6 +7214,7 @@ def write_dataset(
     if commit_lock:
         params["commit_handler"] = commit_lock
 
+    source = uri if isinstance(uri, LanceDataset) else None
     if isinstance(uri, Path):
         uri = os.fspath(uri)
     elif isinstance(uri, LanceDataset):
@@ -7229,6 +7230,7 @@ def write_dataset(
     ds._namespace_client = namespace_client
     ds._table_id = table_id
     ds._namespace_client_managed_versioning = namespace_client_managed_versioning
+    LanceDataset._inherit_connection(ds, source)
     ds._ds = inner_ds
     ds._uri = inner_ds.uri
     ds._default_scan_options = None
