@@ -4135,7 +4135,7 @@ class LanceDataset(pa.dataset.Dataset):
                    column="vector",
                    q=[1, 2, 3, 4],
                    k=10,
-                )
+                ),
                 filter="my_col != 7",
                 prefilter=True
             )
@@ -4171,7 +4171,7 @@ class LanceDataset(pa.dataset.Dataset):
           of query string "hello world". The results will be ranked by BM25.
         * ``BLOOMFILTER``. This inexact index uses a bloom filter.  It is small
              but can only handle filters with equals and not equals and may require
-             more I/O than a btree or bitmap index```
+             more I/O than a btree or bitmap index.
         * ``FM``. An FM-index for substring search. It answers ``contains``
           filters exactly, including single-character patterns.
 
@@ -4968,8 +4968,9 @@ class LanceDataset(pa.dataset.Dataset):
         column : str
             The column to be indexed.
         index_type : str
-            The type of the index.
-            ``"IVF_PQ, IVF_HNSW_PQ and IVF_HNSW_SQ"`` are supported now.
+            The type of the index. Vector index types are ``"IVF_FLAT"``,
+            ``"IVF_PQ"``, ``"IVF_SQ"``, ``"IVF_RQ"``, ``"IVF_HNSW_FLAT"``,
+            ``"IVF_HNSW_PQ"``, ``"IVF_HNSW_SQ"``, and ``"IVF_HNSW_RQ"``.
         name : str, optional
             The index name. If not provided, it will be generated from the
             column name.
