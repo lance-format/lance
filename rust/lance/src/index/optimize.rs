@@ -3909,7 +3909,7 @@ mod tests {
             merged.fragment_bitmap.as_ref(),
             Some(dataset.fragment_bitmap().as_ref())
         );
-        let published = CommitBuilder::new(Arc::new(dataset.clone()))
+        let mut published = CommitBuilder::new(Arc::new(dataset.clone()))
             .execute(Transaction::new(
                 dataset.version_id(),
                 Operation::CreateIndex {
@@ -3927,6 +3927,21 @@ mod tests {
             let expected: &[i32] = if value_is_null(v) { &[] } else { &[v] };
             assert_srid_index_ids(&published, index_type, &format!("value = {v}"), expected).await;
         }
+
+        // The merge materialized the new addresses but kept the old zone boundaries.
+        // A subsequent worker must be able to carry them into a current-version output.
+        append(&mut published, 8, 8).await;
+        let options = OptimizeOptions::merge(1);
+        let plan = plan_optimize_indices(&published, &options).await.unwrap();
+        let results = execute_plan(&published, &plan).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].segment.dataset_version, published.version_id());
+        let mut driver = Dataset::open(dir.as_str()).await.unwrap();
+        commit_optimize_indices(&mut driver, results, &options)
+            .await
+            .unwrap();
+        let nulls: Vec<_> = (0..158).filter(|&id| value_is_null(id)).collect();
+        assert_srid_index_ids(&driver, index_type, "value IS NULL", &nulls).await;
     }
 
     /// Rows in each fragment [`write_srid_dataset`] writes: enough for a

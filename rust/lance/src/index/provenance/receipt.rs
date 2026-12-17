@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{Snapshot, indexed_data_differs, same_physical_segment, staged_v0};
+use crate::index::frag_reuse_with_stable_row_ids::has_frag_reuse_with_stable_row_ids;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::segment::segment_has_inverted_details;
 use crate::{Dataset, Error, Result};
@@ -242,15 +243,25 @@ fn index_details_hash(details: Option<&prost_types::Any>) -> Option<String> {
     Some(hash)
 }
 
-/// Bind a merge's output to the snapshot against which its inputs were
-/// validated. Its metadata can carry the oldest input's version for row
-/// address provenance, which does not describe when its indexed values held.
+/// A merge can retain an older version for address translation. Even at the
+/// current version, stable-row-ID fragment reuse may require proof of physical
+/// coverage: copied zones can have different boundaries from a fresh build.
 pub(crate) async fn record_written_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {
     if segment.dataset_version >= dataset.manifest.version {
-        return Ok(());
+        if !dataset.manifest.uses_stable_row_ids() || !staged_v0::uses_build_receipt(segment) {
+            return Ok(());
+        }
+        let indices = dataset
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await?;
+        if !has_frag_reuse_with_stable_row_ids(&dataset.manifest, &indices) {
+            return Ok(());
+        }
     }
     record_built_coverage(dataset, segment).await
 }
