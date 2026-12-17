@@ -224,7 +224,7 @@ pub async fn validate_and_resolve_target_bases<S: AsRef<TableSession> + Clone>(
                         .join(", ");
                     return Err(Error::invalid_input(format!(
                         "Ambiguous base reference '{}' matches multiple bases: {}. \
-                         Specify target_bases by explicit base ID instead.",
+                         Reference one of them by a unique name or path, or by base ID.",
                         ref_str, candidates
                     )));
                 }
