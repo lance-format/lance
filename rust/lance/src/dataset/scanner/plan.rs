@@ -67,6 +67,7 @@ use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
 use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_index_field};
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceScanExec, Planner, get_physical_optimizer,
+    project,
 };
 use crate::{Dataset, Error, Result};
 
@@ -1482,11 +1483,22 @@ impl Scanner {
 
         // Aggregate (if set, applies aggregate and returns early)
         if let Some(agg) = &self.aggregate {
-            plan = self.take(plan, self.source_projection()?)?;
             let mode = match target {
                 PlanTarget::AggregateSplit => AggregateMode::Partial,
                 PlanTarget::Native | PlanTarget::External => AggregateMode::Single,
             };
+            let projection = self.source_projection()?;
+            let split_schema = (mode == AggregateMode::Partial && !projection.is_empty())
+                .then(|| projection.to_arrow_schema());
+            plan = self.take(plan, projection)?;
+            // A worker can still carry filter columns after the take. DataFusion
+            // includes column positions in the names of FIRST/LAST state fields,
+            // so bind the keys against the coordinator's input column order.
+            if let Some(schema) = split_schema
+                && plan.schema().fields() != schema.fields()
+            {
+                plan = Arc::new(project(plan, &schema)?);
+            }
             plan = Arc::new(self.aggregate_exec(plan, agg, mode)?);
             if self.decoded_column_widths.is_some() {
                 plan = self.apply_read_widths(plan).await;

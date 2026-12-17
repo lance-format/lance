@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int64Type};
+use arrow_array::types::{Float64Type, Int32Type, Int64Type};
 use arrow_array::{
     FixedSizeListArray, Float32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
     record_batch,
@@ -28,7 +28,7 @@ use datafusion_substrait::substrait::proto::{
     },
     function_argument::ArgType,
     rel::RelType,
-    sort_field::SortKind,
+    sort_field::{SortDirection, SortKind},
 };
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_datafusion::exec::{LanceExecutionOptions, execute_plan};
@@ -181,8 +181,6 @@ fn ordered_agg_measure(
     sort_column_index: i32,
     ascending: bool,
 ) -> Measure {
-    use datafusion_substrait::substrait::proto::sort_field::SortDirection;
-
     let sort_direction = if ascending {
         SortDirection::AscNullsLast
     } else {
@@ -829,7 +827,8 @@ async fn test_distinct_aggregate_splits_from_substrait(
             Boolean,
             [true, false, true, false, true, true, true, false]
         ),
-        ("tag", Int32, [1, 0, 2, 1, 0, 2, 1, 1])
+        ("tag", Int32, [1, 0, 2, 1, 0, 2, 1, 1]),
+        ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7])
     )
     .unwrap();
     let schema = data.schema();
@@ -870,6 +869,23 @@ async fn test_distinct_aggregate_splits_from_substrait(
     pairs.filter = Some(field_ref(2));
     measures.push(pairs);
     names.push("pairs".into());
+    if ordered {
+        // Resolve ties on tag across splits by id. Only FIRST_VALUE is filtered.
+        for name in ["first_value", "last_value"] {
+            let anchor = extensions.len() as u32;
+            extensions.push(agg_extension(anchor, name));
+            let mut measure = ordered_agg_measure(anchor, 4, 3, true);
+            measure.measure.as_mut().unwrap().sorts.push(SortField {
+                expr: Some(field_ref(4)),
+                sort_kind: Some(SortKind::Direction(SortDirection::AscNullsLast as i32)),
+            });
+            if name == "first_value" {
+                measure.filter = Some(field_ref(2));
+            }
+            measures.push(measure);
+            names.push(name.into());
+        }
+    }
     let (keys, groups) = if grouped {
         names.insert(0, "key".to_string());
         (
@@ -920,6 +936,16 @@ async fn test_distinct_aggregate_splits_from_substrait(
     assert_eq!(merged, sort(&expected));
     assert_eq!(merged.num_rows(), if grouped { 2 } else { 1 });
     let last = merged.num_rows() - 1;
+    if ordered {
+        let first_id = merged["first_value"].as_primitive::<Int32Type>();
+        let last_id = merged["last_value"].as_primitive::<Int32Type>();
+        assert_eq!(first_id.value(last), 4);
+        assert_eq!(last_id.value(last), 5);
+        if grouped {
+            assert!(merged["first_value"].is_null(0));
+            assert_eq!(last_id.value(0), 7);
+        }
+    }
     assert_eq!(merged["pairs"].as_primitive::<Int64Type>().value(last), 4);
     assert_eq!(
         merged["unique_count"]
