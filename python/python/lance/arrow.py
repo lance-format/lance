@@ -430,7 +430,7 @@ class EncodedImageArray(ImageArray):
                 ]
                 present = [pixels for pixels in decoded if pixels is not None]
                 if len(present) == len(decoded):
-                    return np.stack(decoded)
+                    return np.stack(present)
                 if not present:
                     raise ValueError(
                         "Cannot infer the image shape because every image is null"
