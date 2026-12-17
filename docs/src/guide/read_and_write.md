@@ -919,6 +919,20 @@ the predicate with any existing measure filter using `AND`. Filtering only
 the measure preserves other aggregates and keeps groups where every price
 is null.
 
+For ordered `ARRAY_AGG` and `STRING_AGG`, omit function options in
+Substrait plans. This also applies to single scans using Python's
+`ScannerBuilder.substrait_aggregate` or Java's
+`ScanOptions.Builder.substraitAggregate`.
+
+If your planner emits `IGNORE_NULLS` for `ARRAY_AGG(tag ORDER BY ts, id)`,
+remove the option and set `Measure.filter` to `is_not_null(tag)`.
+Combine this predicate with any existing measure filter using `AND`.
+Filtering only the measure preserves other aggregates and keeps groups
+where every tag is null.
+
+For `STRING_AGG`, simply remove `IGNORE_NULLS`. The function already
+skips null values.
+
 ### Aggregate scan splits in Java
 
 Use `planAggregateSplits` on a scanner configured with a serialized

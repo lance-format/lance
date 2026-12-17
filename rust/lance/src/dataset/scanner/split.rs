@@ -1181,6 +1181,13 @@ mod tests {
         let joined = string_agg(col("tag"), lit(","));
         let measures = vec![
             tags.clone().order_by(order.clone()).build()?.alias("tags"),
+            array_agg(cast(
+                col("tag"),
+                DataType::new_large_list(DataType::Utf8, true),
+            ))
+            .order_by(order.clone())
+            .build()?
+            .alias("tag_lists"),
             joined
                 .clone()
                 .order_by(order.clone())
@@ -1217,6 +1224,13 @@ mod tests {
             );
             assert_collection_pair(&merged, i, "tags", "joined", tags);
             assert_collection_pair(&merged, i, "kept", "kept_joined", kept);
+            let lists = merged["tag_lists"].as_list::<i32>().value(i);
+            let lists = lists.as_list::<i64>();
+            assert_eq!(lists.len(), tags.len());
+            for (list, tag) in lists.iter().zip(tags) {
+                let list = list.unwrap();
+                assert_eq!(list.as_string::<i32>().iter().collect::<Vec<_>>(), [*tag]);
+            }
             let present = merged["present"].as_list::<i32>();
             let expected = tags
                 .iter()

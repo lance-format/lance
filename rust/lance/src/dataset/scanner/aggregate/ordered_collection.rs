@@ -6,7 +6,10 @@
 use std::sync::Arc;
 
 use arrow::compute::cast;
-use arrow_array::{Array, ArrayRef, cast::AsArray};
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, MapArray, StructArray, cast::AsArray,
+};
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, FieldRef, Schema};
 use datafusion::common::{Result, ScalarValue, exec_err};
 use datafusion::functions_aggregate::{
@@ -18,6 +21,7 @@ use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Expr, Signature};
 use datafusion::physical_plan::aggregates::AggregateMode;
+use lance_arrow::list::ListArrayExt;
 
 use crate::Error;
 
@@ -120,6 +124,73 @@ fn state_inputs(fields: &[FieldRef]) -> Vec<FieldRef> {
     inputs
 }
 
+// DataFusion slices one batch per group. Arrow casts the entire child of a
+// sliced list or map, so narrow each child range before widening its offsets.
+fn cast_group_values(value: &ArrayRef, target: &DataType) -> Result<ArrayRef> {
+    if value.data_type() == target {
+        return Ok(value.clone());
+    }
+    match (value.data_type(), target) {
+        (DataType::List(_) | DataType::LargeList(_), DataType::LargeList(item)) => {
+            let (offsets, values) = if let Some(list) = value.as_list_opt::<i32>() {
+                (
+                    OffsetBuffer::from_lengths(list.offsets().lengths()),
+                    list.trimmed_values(),
+                )
+            } else {
+                let list = value.as_list::<i64>();
+                (list.trimmed_offsets(), list.trimmed_values())
+            };
+            Ok(Arc::new(LargeListArray::try_new(
+                item.clone(),
+                offsets,
+                cast_group_values(&values, item.data_type())?,
+                value.nulls().cloned(),
+            )?))
+        }
+        (DataType::Struct(_), DataType::Struct(fields)) => {
+            let children = value
+                .as_struct()
+                .columns()
+                .iter()
+                .zip(fields)
+                .map(|(column, field)| cast_group_values(column, field.data_type()))
+                .collect::<Result<_>>()?;
+            Ok(Arc::new(StructArray::try_new(
+                fields.clone(),
+                children,
+                value.nulls().cloned(),
+            )?))
+        }
+        (DataType::FixedSizeList(..), DataType::FixedSizeList(item, size)) => {
+            let values = value.as_fixed_size_list().values();
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                item.clone(),
+                *size,
+                cast_group_values(values, item.data_type())?,
+                value.nulls().cloned(),
+                value.len(),
+            )?))
+        }
+        (DataType::Map(..), DataType::Map(field, sorted)) => {
+            let map = value.as_map();
+            let offsets = map.offsets();
+            let start = offsets[0];
+            let len = offsets[map.len()] - start;
+            let entries: ArrayRef = Arc::new(map.entries().slice(start as usize, len as usize));
+            let entries = cast_group_values(&entries, field.data_type())?;
+            Ok(Arc::new(MapArray::try_new(
+                field.clone(),
+                offsets.clone().subtract(start),
+                entries.as_struct().clone(),
+                value.nulls().cloned(),
+                *sorted,
+            )?))
+        }
+        _ => Ok(cast(value, target)?),
+    }
+}
+
 impl AggregateUDFImpl for OrderedCollection {
     fn name(&self) -> &str {
         self.0.name()
@@ -218,7 +289,7 @@ impl Accumulator for CollectionAccumulator {
             return self.inner.update_batch(values);
         }
         let mut columns = values.to_vec();
-        columns[0] = cast(value, self.value_field.data_type())?;
+        columns[0] = cast_group_values(value, self.value_field.data_type())?;
         self.inner.update_batch(&columns)
     }
 
@@ -252,11 +323,75 @@ impl Accumulator for CollectionAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::builder::{
+        FixedSizeListBuilder, LargeListBuilder, ListBuilder, MapBuilder, StringBuilder,
+    };
     use arrow_array::{Int32Array, ListArray, types::Int32Type};
     use arrow_schema::Field;
     use datafusion::functions_aggregate::array_agg::{
         ArrayAggAccumulator, DistinctArrayAggAccumulator,
     };
+
+    #[test]
+    fn grouped_collection_trims_nested_values() -> Result<()> {
+        let mut tags = LargeListBuilder::new(ListBuilder::new(StringBuilder::new()));
+        tags.append_value([Some([Some("before")])]);
+        tags.append_value([Some([Some("tag"), None]), None]);
+        tags.append(true);
+        tags.append_null();
+        tags.append_value([Some([Some("after")])]);
+        let tags = tags.finish();
+
+        // A group slice still references both neighboring groups' children.
+        // Use an accumulator that exposes the cast array before sorting copies it.
+        let group = tags.slice(1, 3);
+        let field = Arc::new(Field::new("tags", tags.data_type().clone(), true));
+        let value_field = state_field(&field);
+        let mut acc = CollectionAccumulator {
+            inner: Box::new(ArrayAggAccumulator::try_new(
+                value_field.data_type(),
+                false,
+            )?),
+            value_field,
+            output: Arc::new(Field::new("a", DataType::List(field), true)),
+            ignore_nulls: false,
+            distinct: false,
+            count: 0,
+        };
+        acc.update_batch(&[Arc::new(group.clone())])?;
+        let ScalarValue::List(state) = &acc.state()?[0] else {
+            panic!("expected a list")
+        };
+        let outer = state.values().as_list::<i64>();
+        let inner = outer.values().as_list::<i64>();
+        assert_eq!(outer.value_offsets(), [0, 2, 2, 2]);
+        assert_eq!(inner.value_offsets(), [0, 2, 2]);
+        assert_eq!(inner.values().len(), 2);
+        assert_eq!(cast(outer, tags.data_type())?.as_ref(), &group);
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_collection_trims_lists_inside_map_entries() -> Result<()> {
+        let tags = FixedSizeListBuilder::new(LargeListBuilder::new(StringBuilder::new()), 1);
+        let mut maps = MapBuilder::new(None, StringBuilder::new(), tags);
+        for tag in ["before", "tag", "after"] {
+            maps.keys().append_value("key");
+            maps.values().values().append_value([Some(tag)]);
+            maps.values().append(true);
+            maps.append(true)?;
+        }
+        let group: ArrayRef = Arc::new(maps.finish().slice(1, 1));
+        let field = Arc::new(Field::new("m", group.data_type().clone(), true));
+        let state = cast_group_values(&group, state_field(&field).data_type())?;
+        let map = state.as_map();
+        assert_eq!(map.value_offsets(), [0, 1]);
+        assert_eq!(map.keys().len(), 1);
+        let lists = map.values().as_fixed_size_list().values().as_list::<i64>();
+        assert_eq!(lists.values().len(), 1);
+        assert_eq!(cast(&state, group.data_type())?.as_ref(), group.as_ref());
+        Ok(())
+    }
 
     #[test]
     fn list_offsets_account_for_slices_nulls_and_distinct_values() -> Result<()> {
