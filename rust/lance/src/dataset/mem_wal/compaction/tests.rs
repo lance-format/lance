@@ -1244,11 +1244,10 @@ async fn test_adoption_keeps_a_btree_index_within_its_segment_bound() {
     assert_indexed_once(&*fixture.base().await, &rows).await;
 }
 
-/// A segment whose only fragment was deleted whole covers no live rows, so it
-/// is the smallest and merges first; the merge must not fail on it, or every
-/// later adoption would try it again.
+/// A segment whose only fragment was deleted whole leaves the index with the
+/// delete, so it neither counts toward the bound nor joins a merge.
 #[tokio::test]
-async fn test_adoption_merges_a_segment_whose_fragment_is_gone() {
+async fn test_a_segment_whose_fragment_is_gone_leaves_the_bound() {
     let fixture = Fixture::new(&[1]).await;
     fixture.index_names().await;
     for id in 10..17 {
@@ -1259,23 +1258,28 @@ async fn test_adoption_merges_a_segment_whose_fragment_is_gone() {
     }
     let mut base = (*fixture.base().await).clone();
     base.delete("id = 10").await.unwrap();
-
-    let sstable = fixture.sstable(1, &[(3, Some("gen1_3"))]).await;
-    let outcome = fixture.compact(vec![sstable]).await.unwrap();
-    let CompactByReferenceOutcome::Committed(stats) = outcome else {
-        panic!("expected a commit, got {outcome:?}");
+    let segments = |base: Arc<Dataset>| async move {
+        base.load_indices_by_name("name_idx").await.unwrap().len()
     };
-    assert_eq!(stats.index_adoption.adopted, 1);
-    assert_eq!(stats.index_adoption.merged_segments, 4);
-    let base = fixture.base().await;
-    assert_eq!(
-        base.load_indices_by_name("name_idx").await.unwrap().len(),
-        5
-    );
-    let mut rows = vec![(1, "base_1".to_string()), (3, "gen1_3".to_string())];
+    assert_eq!(segments(fixture.base().await).await, 7);
+
+    let mut rows = vec![(1, "base_1".to_string())];
     rows.extend((11..17).map(|id| (id, format!("late_{id}"))));
+    for (generation, (merged, after)) in [(1u64, (0, 8)), (2, (4, 5))] {
+        let id = generation as i32 + 1;
+        let name = format!("gen{generation}_{id}");
+        let sstable = fixture.sstable(generation, &[(id, Some(&name))]).await;
+        let outcome = fixture.compact(vec![sstable]).await.unwrap();
+        let CompactByReferenceOutcome::Committed(stats) = outcome else {
+            panic!("expected a commit, got {outcome:?}");
+        };
+        rows.push((id, name));
+        assert_eq!(stats.index_adoption.adopted, 1);
+        assert_eq!(stats.index_adoption.merged_segments, merged, "{generation}");
+        assert_eq!(segments(fixture.base().await).await, after, "{generation}");
+    }
     let rows: Vec<(i32, &str)> = rows.iter().map(|(id, name)| (*id, name.as_str())).collect();
-    assert_indexed_once(&base, &rows).await;
+    assert_indexed_once(&*fixture.base().await, &rows).await;
 }
 
 #[tokio::test]

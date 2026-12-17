@@ -384,8 +384,8 @@ impl<'a> TransactionRebase<'a> {
             }) {
                 return Err(Error::retryable_commit_conflict_source(
                     dataset.manifest.version,
-                    "a segment rebased over a same-name index change covers a fragment \
-                     removed since it was read"
+                    "CreateIndex: a segment rebased over a concurrent CreateIndex of the same \
+                     name covers a fragment removed since it was read"
                         .into(),
                 ));
             }

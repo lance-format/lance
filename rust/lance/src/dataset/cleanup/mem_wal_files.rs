@@ -20,10 +20,7 @@
 //! collector.
 
 use super::locations::{DataFileSink, is_local_scheme, remove_prefix};
-use super::{
-    BaseDataReferences, CleanupFile, CleanupFileKind, CleanupInspection, CleanupTask,
-    ReferencedFiles,
-};
+use super::{BaseDataReferences, CleanupFile, CleanupFileKind, CleanupInspection, CleanupTask};
 use crate::dataset::mem_wal::compaction::is_mem_wal_base;
 use crate::index::loading::load_all_indices;
 use chrono::{DateTime, Utc};
