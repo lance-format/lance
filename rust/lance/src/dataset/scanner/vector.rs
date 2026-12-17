@@ -57,6 +57,7 @@ use crate::index::vector::utils::{
     default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
     validate_distance_type_for,
 };
+use crate::index::vector::vector_segments_are_address_domain;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
 use crate::io::exec::knn::{
@@ -72,6 +73,7 @@ use crate::io::exec::{
 use crate::session::index_caches::QuantizedRefinementOptions;
 use crate::{Error, Result};
 
+use super::minhash::UncoveredRowIdentity;
 use super::source::ScanOptions;
 use super::{DEFAULT_XTR_OVERFETCH, FilterPlan, PlannedFilteredScan, Scanner};
 
@@ -1709,7 +1711,14 @@ impl Scanner {
                 return Ok(PreFilterSource::None);
             }
         }
-        self.prefilter_source(filter_plan, self.get_indexed_frags(indices))
+        // The search consults the prefilter against the identifiers its
+        // segments store.
+        let identity = if vector_segments_are_address_domain(indices.iter())? {
+            UncoveredRowIdentity::RowAddr
+        } else {
+            UncoveredRowIdentity::RowId
+        };
+        self.prefilter_source(filter_plan, self.get_indexed_frags(indices), identity)
             .await
     }
 
@@ -1910,11 +1919,16 @@ impl Scanner {
     /// Create prefilter source from filter plan
     ///
     /// A prefilter is an input to a vector or fts search.  It tells us which rows are eligible
-    /// for the search.  A prefilter is calculated by doing a filtered read of the row id column.
+    /// for the search.  A prefilter is calculated by doing a filtered read of a row identity
+    /// column.
+    ///
+    /// `identity` is the column the consuming index identifies its rows by. A source that
+    /// has to scan projects that column, so the mask reaches the index without a translation.
     pub(super) async fn prefilter_source(
         &self,
         filter_plan: &ExprFilterPlan,
         required_frags: RoaringBitmap,
+        identity: UncoveredRowIdentity,
     ) -> Result<PreFilterSource> {
         if filter_plan.is_empty() {
             let has_full_fragment_coverage = self.fragments.as_ref().is_none_or(|fragments| {
@@ -1955,6 +1969,13 @@ impl Scanner {
             .data_storage_format
             .lance_file_format()
             == lance_file::version::ConcreteFileVersion::V1;
+        // The legacy storage scan keeps identifying its rows by `_rowid`.
+        let identity_projection = match identity {
+            UncoveredRowIdentity::RowAddr if !is_legacy => {
+                self.dataset.empty_projection().with_row_addr()
+            }
+            _ => self.dataset.empty_projection().with_row_id(),
+        };
         // Keep the legacy storage planner's existing direct-mask eligibility.
         if is_legacy && filter_plan.is_exact_index_search() && self.fragments.is_none() {
             let index_query = filter_plan.index_query.as_ref().expect_ok()?;
@@ -2013,7 +2034,7 @@ impl Scanner {
                     let PlannedFilteredScan { plan, .. } = self
                         .filtered_read(
                             &refine,
-                            self.dataset.empty_projection().with_row_id(),
+                            identity_projection.clone(),
                             false,
                             Some(Arc::new(missing_frags)),
                             None,
@@ -2068,7 +2089,7 @@ impl Scanner {
             }
         }
 
-        // If one of our criteria is not met, we need to do a filtered read of just the row id column
+        // If one of our criteria is not met, we need to do a filtered read of just the identity column
         log::trace!(
             "prefilter is a filtered read of {} fragments",
             fragments.len()
@@ -2076,7 +2097,7 @@ impl Scanner {
         let PlannedFilteredScan { plan, .. } = self
             .filtered_read(
                 filter_plan,
-                self.dataset.empty_projection().with_row_id(),
+                identity_projection,
                 false,
                 Some(fragments),
                 None,
@@ -2158,7 +2179,11 @@ mod tests {
             ExprFilterPlan::default()
         };
         let source = scanner
-            .prefilter_source(&filter, fragments.iter().map(|f| f.id as u32).collect())
+            .prefilter_source(
+                &filter,
+                fragments.iter().map(|f| f.id as u32).collect(),
+                UncoveredRowIdentity::RowId,
+            )
             .await
             .unwrap();
         assert_eq!(matches!(source, PreFilterSource::None), no_prefilter);

@@ -70,7 +70,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datagen::{BatchCount, Dimension, RowCount, Seed, array, gen_batch};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions};
@@ -11269,26 +11269,22 @@ async fn test_vector_search_rejects_mixed_identity_domains() {
 /// The nearest row to the query is deleted after both indices were built, so
 /// each still lists it. It sits among live neighbours in its fragment, so only
 /// the deletion mask keeps it out: the scalar index's address mask names it.
+///
+/// In the last case the scalar index misses a fragment the vector index
+/// covers, so the prefilter joins the scalar index's mask with a scan of that
+/// fragment.
 #[rstest]
-#[case::filtered_scan(false)]
-#[case::scalar_index(true)]
+#[case::filtered_scan(false, false)]
+#[case::scalar_index(true, false)]
+#[case::scalar_index_and_scan(true, true)]
 #[tokio::test]
 async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids(
     #[case] has_scalar_index: bool,
+    #[case] has_fragment_without_scalar_index: bool,
 ) {
     const ROWS: usize = 256;
     let dir = TempStrDir::default();
     let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
-    dataset
-        .create_index(
-            &["vector"],
-            IndexType::Vector,
-            None,
-            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
-            false,
-        )
-        .await
-        .unwrap();
     if has_scalar_index {
         dataset
             .create_index(
@@ -11301,15 +11297,38 @@ async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids(
             .await
             .unwrap();
     }
+    if has_fragment_without_scalar_index {
+        // A second copy of the rows that pass the filter below.
+        let copy = batch.slice(ROWS - ROWS / 4, ROWS / 4);
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(copy.clone())], copy.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let last_fragment = dataset.get_fragments().last().unwrap().id() as u64;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
 
-    // Only the last fragment's rows pass, which is exactly where a row id and
+    // Only the last fragments' rows pass, which is exactly where a row id and
     // a row address are furthest apart.
     let predicate = format!("id >= {}", ROWS - ROWS / 4);
     let nearest = ROWS - 1;
     let before_delete = row_ids_matching(&dataset, &predicate).await;
     dataset.delete(&format!("id = {nearest}")).await.unwrap();
     let allowed = row_ids_matching(&dataset, &predicate).await;
-    assert_eq!(allowed.len(), before_delete.len() - 1);
+    let copies = 1 + usize::from(has_fragment_without_scalar_index);
+    assert_eq!(allowed.len(), before_delete.len() - copies);
 
     let mut scan = dataset.scan();
     scan.nearest(
@@ -11321,8 +11340,17 @@ async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids(
     .filter(&predicate)
     .unwrap()
     .prefilter(true)
-    .with_row_id();
+    .with_row_id()
+    .with_row_address();
     let results = scan.try_into_batch().await.unwrap();
+    assert!(
+        results[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .any(|addr| addr >> 32 == last_fragment),
+        "no hit came from the last fragment"
+    );
     let hits = results[ROW_ID]
         .as_primitive::<UInt64Type>()
         .values()
