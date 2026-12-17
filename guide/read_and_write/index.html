@@ -959,6 +959,27 @@ before it selects a candidate. If no row qualifies, the result is null.</p>
 <p>Split plans for these two functions do not support <code>DISTINCT</code> or sort keys
 containing Arrow unions. Ordering the whole scan remains unsupported, and
 result groups can arrive in any order.</p>
+<p><code>ARRAY_AGG</code> and <code>STRING_AGG</code> also require an <code>ORDER BY</code> inside the aggregate.
+For example, <code>STRING_AGG(tag, ',' ORDER BY ts, id)</code> can produce <code>a,b,c</code>
+when one worker reads <code>a</code> and <code>c</code> and another reads <code>b</code> at a timestamp
+between them. Workers send values and sort keys so the coordinator can
+merge individual rows before joining the strings. Include a unique final
+key such as <code>id</code> for a repeatable order. Memory and network usage can grow
+with every row in a group, even with small splits.</p>
+<p><code>ARRAY_AGG(tag ORDER BY ts, id)</code> keeps null elements by default.
+Use <code>IGNORE NULLS</code> in the DataFusion expression to skip them.
+<code>STRING_AGG</code> skips nulls, keeps empty strings and requires a literal
+delimiter. A null delimiter means an empty separator. Both functions
+return null if no values remain. For these ordered functions, Substrait
+plans reject function options. Use a measure's <code>FILTER</code> to exclude rows.</p>
+<p>With <code>DISTINCT</code>, order by the value expression alone. For example,
+<code>STRING_AGG(DISTINCT tag, ',' ORDER BY tag DESC)</code> includes each non-null
+tag once across all workers. The delimiter is part of the query and
+cannot be checked against the worker batch schema.</p>
+<p>Both functions use Arrow lists with 32-bit element offsets internally.
+Split plans reject values containing Arrow unions, run-end encoded arrays,
+zero-width fixed-size binary or zero-length fixed-size lists. Sort keys
+cannot contain Arrow unions.</p>
 <p>Each worker opens the same dataset version and configures the same
 scanner. It sends every batch from <code>execute_aggregate_split</code> to the
 coordinator, which calls <code>merge</code> once for the whole plan. For example,
@@ -979,9 +1000,8 @@ struct to <code>COUNT(DISTINCT ...)</code> counts a non-null struct even when on
 its fields is null. These rules also apply to single-stage scans.</p>
 <p>Use <code>AggregateExpr::builder().count_distinct_columns("shop", "customer", [])</code>
 for two columns. Pass additional columns in the last argument, for example
-<code>["day"]</code> to count distinct triples. Other distinct aggregates take one
-argument. Tuple keys cannot contain Arrow unions, <code>FixedSizeBinary(0)</code>
-or fixed-size lists of length zero.</p>
+<code>["day"]</code> to count distinct triples. Tuple keys cannot contain Arrow
+unions, <code>FixedSizeBinary(0)</code> or fixed-size lists of length zero.</p>
 <p>As in a single scan, <code>DISTINCT</code> compares values after type conversion.
 For example, <code>AVG</code> converts integers to <code>Float64</code>, so two large integers
 above 2^53 can count as one value. <code>AVG(DISTINCT duration)</code> and averages
@@ -1086,6 +1106,17 @@ the same result as <code>IGNORE NULLS</code> and also works for <code>LAST_VALUE
 the predicate with any existing measure filter using <code>AND</code>. Filtering only
 the measure preserves other aggregates and keeps groups where every price
 is null.</p>
+<p>For ordered <code>ARRAY_AGG</code> and <code>STRING_AGG</code>, omit function options in
+Substrait plans. This also applies to single scans using Python's
+<code>ScannerBuilder.substrait_aggregate</code> or Java's
+<code>ScanOptions.Builder.substraitAggregate</code>.</p>
+<p>If your planner emits <code>IGNORE_NULLS</code> for <code>ARRAY_AGG(tag ORDER BY ts, id)</code>,
+remove the option and set <code>Measure.filter</code> to <code>is_not_null(tag)</code>.
+Combine this predicate with any existing measure filter using <code>AND</code>.
+Filtering only the measure preserves other aggregates and keeps groups
+where every tag is null.</p>
+<p>For <code>STRING_AGG</code>, simply remove <code>IGNORE_NULLS</code>. The function already
+skips null values.</p>
 <h3 id="aggregate-scan-splits-in-java">Aggregate scan splits in Java<a class="headerlink" href="#aggregate-scan-splits-in-java" title="Permanent link">&para;</a></h3>
 <p>Use <code>planAggregateSplits</code> on a scanner configured with a serialized
 Substrait aggregate. Omit the aggregate input or read the scanned table
