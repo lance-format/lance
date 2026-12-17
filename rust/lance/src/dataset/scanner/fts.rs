@@ -1424,15 +1424,21 @@ impl Scanner {
                     return Ok(None);
                 };
 
+                // A standalone expanding leaf builds its vocabulary from every
+                // fragment, so unindexed fragments and overlays outside the
+                // scan targets can change its terms. The compound scorer only
+                // sees indexed terms, so either one sends such a tree to the
+                // fallback.
+                let overlay_scope = if expands_vocabulary {
+                    self.dataset.fragments()
+                } else {
+                    target_fragments
+                };
                 let (unindexed_fragments, overlay_plan) = futures::future::try_join(
                     self.dataset.unindexed_fragments(&index.name),
-                    self.fts_overlay_plan(&column, document_granularity, target_fragments),
+                    self.fts_overlay_plan(&column, document_granularity, overlay_scope),
                 )
                 .await?;
-                // A standalone expanding leaf reads every unindexed fragment to
-                // build its vocabulary. The compound scorer only sees indexed
-                // terms, so any unindexed fragment sends such a tree to the
-                // fallback, even one outside the scan targets.
                 let unindexed_fragments = if expands_vocabulary && !self.fast_search {
                     unindexed_fragments
                 } else {
@@ -2565,6 +2571,13 @@ impl Scanner {
             .is_none()
         {
             tail_scan.batch_size_bytes(16 * 1024 * 1024);
+        }
+        if candidate_filter.is_some() {
+            // The scorer sees the whole residual corpus and the candidate filter
+            // picks output rows at emission. Stale rows outside the scan targets
+            // must still be read, or an expanding leaf would choose its terms
+            // without them and change its answer with the fragment selection.
+            tail_scan.fragments = None;
         }
         let mut plan = tail_scan
             .plan_uncovered_rows_scan(

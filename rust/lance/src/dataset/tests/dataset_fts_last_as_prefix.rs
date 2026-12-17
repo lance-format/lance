@@ -5,17 +5,20 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt64Type};
-use arrow_array::{RecordBatch, RecordBatchIterator};
+use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
 use futures::TryStreamExt;
 use lance_core::ROW_ID;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::SCORE_COL;
 use lance_index::scalar::inverted::query::{BooleanQuery, FtsQuery, MatchQuery, Occur, Operator};
+use lance_table::format::overlay::OverlayCoverage;
+use std::sync::Arc;
 
 use crate::Dataset;
 use crate::dataset::scanner::{MetadataRequest, TrackTotalHits};
 use crate::dataset::tests::dataset_index::create_fragmented_fts_index_with_groups;
+use crate::dataset::tests::dataset_overlay_index_masking::commit_overlay;
 use crate::index::DatasetIndexExt;
 
 async fn fts_results(dataset: &Dataset, query: FtsQuery) -> Vec<(u64, f32)> {
@@ -305,4 +308,87 @@ async fn test_fragment_restricted_boolean_expansion_ignores_index_coverage(
         after.push(first_fragment_rows(&dataset, &query, limit).await);
     }
     assert_eq!(before, after);
+}
+
+/// An overlay rewrites indexed rows, so a term it adds is missing from the
+/// index just like a term in an unindexed append. A fragment-restricted
+/// Boolean query must still let that term take an expansion slot.
+#[rstest::rstest]
+#[case::prefix(MatchQuery::new("wal".into()).with_last_as_prefix(true))]
+#[case::fuzzy(MatchQuery::new("walx".into()).with_fuzziness(Some(1)))]
+#[tokio::test]
+async fn test_fragment_restricted_boolean_expansion_sees_other_overlays(
+    #[case] expanding: MatchQuery,
+) {
+    let batch = arrow_array::record_batch!(("body", Utf8, ["lazy wall", "lazy desk"])).unwrap();
+    let schema = batch.schema();
+    let params = crate::dataset::WriteParams {
+        max_rows_per_file: 1,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(params),
+    )
+    .await
+    .unwrap();
+    create_fragmented_fts_index_with_groups(&mut dataset, "body", false, vec![vec![0, 1]]).await;
+    let dataset = commit_overlay(
+        dataset,
+        "walk_overlay",
+        1,
+        &[0],
+        OverlayCoverage::dense([0].into_iter().collect()),
+        vec![Arc::new(StringArray::from(vec!["lazy walk"]))],
+    )
+    .await;
+
+    let query: FtsQuery = BooleanQuery::new([
+        (
+            Occur::Must,
+            MatchQuery::new("lazy".into())
+                .with_column(Some("body".into()))
+                .into(),
+        ),
+        (
+            Occur::Must,
+            expanding
+                .with_column(Some("body".into()))
+                .with_max_expansions(1)
+                .into(),
+        ),
+    ])
+    .into();
+    let FtsQuery::Boolean(boolean) = &query else {
+        unreachable!()
+    };
+    let leaf = boolean.must[1].clone();
+    // `walk` sorts before `wall`, so it takes the only expansion slot and
+    // fragment 0 has no match, as the unrestricted leaf reports.
+    for query in [&query, &leaf] {
+        for limit in [false, true] {
+            let mut scan = dataset.scan();
+            scan.with_row_id()
+                .with_fragments(vec![dataset.get_fragments()[0].metadata().clone()])
+                .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+                .unwrap();
+            if limit {
+                scan.limit(Some(10), None).unwrap();
+            }
+            let batch = scan.try_into_batch().await.unwrap();
+            let rows = batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+            assert!(
+                rows.is_empty(),
+                "limit={limit} rows={rows:?} query={query:?}"
+            );
+        }
+    }
+    let mut scan = dataset.scan();
+    scan.with_row_id()
+        .full_text_search(FullTextSearchQuery::new_query(leaf))
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let rows = batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+    assert_eq!(rows, vec![1 << 32]);
 }
