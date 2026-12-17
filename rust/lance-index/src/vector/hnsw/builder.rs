@@ -616,6 +616,7 @@ impl HNSW {
         // into level 0 first collapses the entry point into a deep local
         // minimum, which costs extra distance computations and measurably
         // hurts recall at low ef (https://github.com/lance-format/lance/issues/5208).
+        let entry = ep.clone();
         let mut ep = ep;
         let mut comparisons = 0;
         for level in (1..self.max_level()).rev() {
@@ -630,7 +631,7 @@ impl HNSW {
             comparisons += level_comparisons;
         }
         let mut visited = visited_generator.generate(storage_len);
-        let (results, beam_comparisons) = beam_search_borrowed(
+        let (mut results, beam_comparisons) = beam_search_borrowed(
             &bottom,
             &ep,
             params,
@@ -640,6 +641,25 @@ impl HNSW {
             &mut visited,
         );
         comparisons += beam_comparisons;
+        // A beam that stops short of `ef` has expanded everything reachable
+        // from `ep`. Level 0 is directed, so that can be a closed cluster; the
+        // build only guarantees that the entry point reaches every node (see
+        // `connect_stranded_level0`). If it was not visited, continue from it
+        // with the same visited set, which scores each remaining node once.
+        if results.len() < params.ef && !visited.contains(entry.id) {
+            let (rest, rest_comparisons) = beam_search_borrowed(
+                &bottom,
+                &entry,
+                params,
+                dist_calc,
+                bitset,
+                prefetch_distance,
+                &mut visited,
+            );
+            comparisons += rest_comparisons;
+            results.extend(rest);
+            results.sort_unstable();
+        }
         (
             results.into_iter().take(k).collect::<Vec<OrderedNode>>(),
             comparisons,
@@ -5379,5 +5399,147 @@ mod tests {
                 assert_eq!(built_res, loaded_res, "{label}: loaded search mismatch");
             }
         }
+    }
+
+    /// A graph in which every node is reachable from the entry point (the
+    /// guarantee of [`connect_stranded_level0`]) but the level-1 descent ends
+    /// inside a closed cluster with no level-0 edge leading out of it.
+    ///
+    /// Node 0 is the entry point at x = 100, nodes 1..=5 form the closed
+    /// cluster at x = 0..=4, and nodes 6..20 are a chain at x = 10..=23.
+    fn closed_cluster_graph() -> (HNSW, FlatFloatStorage) {
+        const N: u32 = 20;
+        let xs = (0..N).flat_map(|id| {
+            let x = match id {
+                0 => 100.0,
+                1..=5 => (id - 1) as f32,
+                _ => (id + 4) as f32,
+            };
+            [x, 0.0]
+        });
+        let values = Float32Array::from(xs.collect::<Vec<_>>());
+        let fsl = FixedSizeListArray::try_new_from_values(values, 2).unwrap();
+        let store = FlatFloatStorage::new(fsl, DistanceType::L2);
+
+        let nodes = (0..N)
+            .map(|id| {
+                let mut node = GraphBuilderNode::new(id, 2);
+                let bottom: Vec<u32> = match id {
+                    0 => vec![1, 6],
+                    1..=5 => (1..=5).filter(|other| *other != id).collect(),
+                    6 => vec![7],
+                    19 => vec![18],
+                    _ => vec![id - 1, id + 1],
+                };
+                node.bottom_neighbors = Arc::new(bottom);
+                node.level_neighbors[0] = node.bottom_neighbors.clone();
+                node.level_neighbors[1] = Arc::new(match id {
+                    0 => vec![1],
+                    1 => vec![0],
+                    _ => vec![],
+                });
+                node
+            })
+            .collect();
+        let params = HnswBuildParams {
+            max_level: 2,
+            m: 4,
+            ef_construction: 10,
+            prefetch_distance: None,
+        };
+        let hnsw = HNSW::from_parts(params, nodes, vec![N as usize, 2], 0);
+        (hnsw, store)
+    }
+
+    fn closed_cluster_search(
+        k: usize,
+        ef: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        prefilter: Arc<dyn PreFilter>,
+    ) -> Vec<u64> {
+        let (hnsw, store) = closed_cluster_graph();
+        let query: ArrayRef = Arc::new(Float32Array::from(vec![0.0, 0.0]));
+        let params = HnswQueryParams {
+            ef,
+            lower_bound,
+            upper_bound,
+            dist_q_c: 0.0,
+            use_acorn: false,
+            rq_graph_scoring: Default::default(),
+        };
+        let row_ids = |hnsw: &HNSW| {
+            let batch = hnsw
+                .search(
+                    query.clone(),
+                    k,
+                    params,
+                    &store,
+                    prefilter.clone(),
+                    &NoOpMetricsCollector,
+                )
+                .unwrap();
+            batch[lance_core::ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec()
+        };
+        // Queries run against the graph as read back from disk.
+        let loaded = HNSW::load(hnsw.to_batch().unwrap()).unwrap();
+        let results = row_ids(&loaded);
+        assert_eq!(results, row_ids(&hnsw), "built and loaded graphs differ");
+        results
+    }
+
+    #[rstest]
+    // The cluster holds fewer than k rows.
+    #[case::underfilled_k(8, 8, (1..=8).collect())]
+    // The cluster holds k rows but cannot fill the beam.
+    #[case::underfilled_beam(3, 16, vec![1, 2, 3])]
+    // Fewer rows exist than were asked for: return each of them once.
+    #[case::fewer_rows_than_k(50, 50, (1..20).chain([0]).collect())]
+    fn test_search_leaves_closed_cluster(
+        #[case] k: usize,
+        #[case] ef: usize,
+        #[case] expected: Vec<u64>,
+    ) {
+        let results = closed_cluster_search(k, ef, None, None, Arc::new(NoFilter));
+        assert_eq!(results, expected);
+    }
+
+    #[rstest]
+    // Squared distances: [9, 169) admits x = 3, 4, 10, 11 and 12.
+    #[case::range(Some(9.0), Some(169.0), vec![4, 5, 6, 7, 8])]
+    // Only rows of the closed cluster are in range: nothing is padded.
+    #[case::range_inside_cluster(None, Some(5.0), vec![1, 2, 3])]
+    fn test_search_leaves_closed_cluster_within_distance_range(
+        #[case] lower_bound: Option<f32>,
+        #[case] upper_bound: Option<f32>,
+        #[case] expected: Vec<u64>,
+    ) {
+        let results = closed_cluster_search(8, 8, lower_bound, upper_bound, Arc::new(NoFilter));
+        assert_eq!(results, expected);
+    }
+
+    #[rstest]
+    // Deletions of rows on both sides of the cluster boundary.
+    #[case::deletions(true, vec![2, 7], vec![1, 3, 4, 5, 6, 8, 9, 10])]
+    // A filter leaving fewer than k rows returns exactly those.
+    #[case::filter_shortage(false, (0..20).filter(|id| ![2, 4, 9, 15].contains(id)).collect(), vec![2, 4, 9, 15])]
+    // A filter dense enough to traverse the graph instead of scanning it.
+    #[case::filter(false, vec![1, 6], vec![2, 3, 4, 5, 7, 8, 9, 10])]
+    fn test_search_leaves_closed_cluster_with_prefilter(
+        #[case] deletions_only: bool,
+        #[case] blocked: Vec<u64>,
+        #[case] expected: Vec<u64>,
+    ) {
+        let prefilter = MaskPreFilter {
+            mask: Arc::new(RowAddrMask::from_block(RowAddrTreeMap::from_iter(blocked))),
+            deletions_only,
+            row_id_scans: AtomicUsize::new(0),
+            prepared: None,
+        };
+        let results = closed_cluster_search(8, 8, None, None, Arc::new(prefilter));
+        assert_eq!(results, expected);
     }
 }

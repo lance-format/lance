@@ -147,6 +147,7 @@ pub use add_overlays::AddOverlays;
 pub use adjust_index_coverage::{AdjustIndexCoverage, AdjustIndexCoverageParts};
 pub use alter_field::AlterField;
 pub use append_frag_reuse_transition::{AppendFragReuseTransition, FragReuseMapping};
+pub(crate) use apply::TOMBSTONED_FIELD;
 pub use apply::{ApplyError, StepOutcome, WorkingManifest};
 pub use assert_cells_unchanged::AssertCellsUnchanged;
 pub use assert_unique_keys::AssertUniqueKeys;

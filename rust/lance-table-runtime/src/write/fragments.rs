@@ -22,7 +22,7 @@ use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
-use lance_table::format::Fragment;
+use lance_table::format::{DataFile, Fragment};
 use object_store::path::Path;
 use tracing::info;
 
@@ -468,6 +468,23 @@ pub async fn cleanup_data_fragments(
     cleanup_fragment_files(object_store, base_dir, target_bases, fragments, None).await;
 }
 
+/// Remove uncommitted data files (for example column-patch files) and their
+/// associated Blob v2 sidecar directories.
+///
+/// Must only be called before commit or after confirmed `NotPublished` failure.
+pub async fn cleanup_data_files(
+    object_store: &ObjectStore,
+    base_dir: &Path,
+    target_bases: Option<&[TargetBaseInfo]>,
+    files: &[DataFile],
+) {
+    let entries: Vec<(&str, Option<u32>)> = files
+        .iter()
+        .map(|file| (file.path.as_str(), file.base_id))
+        .collect();
+    cleanup_written_file_entries(object_store, base_dir, target_bases, &entries).await;
+}
+
 async fn cleanup_fragment_files(
     object_store: &ObjectStore,
     base_dir: &Path,
@@ -475,19 +492,29 @@ async fn cleanup_fragment_files(
     fragments: &[Fragment],
     unfinished_file: Option<(&str, Option<u32>)>,
 ) {
-    let data_dir = base_dir.clone().join(DATA_DIR);
-    let mut skipped_external = 0usize;
     // Deliberately not `referenced_lance_files()`: callers decide which
     // files belong to the failed write. `schema_evolution` passes a live
     // fragment whose `files` it narrowed to the newly written ones while
     // leaving `overlays` untouched, so including overlays here would delete
     // live data.
-    let files = fragments
+    let entries: Vec<(&str, Option<u32>)> = fragments
         .iter()
         .flat_map(|fragment| &fragment.files)
         .map(|file| (file.path.as_str(), file.base_id))
-        .chain(unfinished_file);
-    for (name, base_id) in files {
+        .chain(unfinished_file)
+        .collect();
+    cleanup_written_file_entries(object_store, base_dir, target_bases, &entries).await;
+}
+
+async fn cleanup_written_file_entries(
+    object_store: &ObjectStore,
+    base_dir: &Path,
+    target_bases: Option<&[TargetBaseInfo]>,
+    files: &[(&str, Option<u32>)],
+) {
+    let data_dir = base_dir.clone().join(DATA_DIR);
+    let mut skipped_external = 0usize;
+    for &(name, base_id) in files {
         let (store, file_dir) = if let Some(base_id) = base_id {
             match target_bases.and_then(|bases| bases.iter().find(|b| b.base_id == base_id)) {
                 Some(base_info) => {

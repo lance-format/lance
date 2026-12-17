@@ -4,6 +4,7 @@
 //! Cleanup tests for manifests.
 
 use super::*;
+use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 
 #[tokio::test]
 async fn duplicate_live_column_needs_room_for_temporary_bindings() -> Result<()> {
@@ -84,6 +85,77 @@ async fn vanished_blob_representative(#[values(true, false)] retained: bool) -> 
     } else {
         result?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_parent_preflight_preserves_child_records_and_empty_directories() -> Result<()> {
+    let uri = TempStrDir::default();
+    let mut parent = Dataset::write(some_batch(), uri.as_str(), None).await?;
+    let mut child = parent.create_branch("child", 1, None).await?;
+    child
+        .update_config([
+            ("lance.auto_cleanup.interval", "1"),
+            ("lance.auto_cleanup.retain_versions", "1"),
+        ])
+        .await?;
+    child
+        .append(
+            some_batch(),
+            Some(WriteParams {
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    parent.append(some_batch(), None).await?;
+    parent.tags().create("pin", 1).await?;
+
+    // The external store tracks only the child branch.
+    let state = &child.table_state;
+    let store = Arc::new(IdentifiedStore {
+        branch_base: Some(state.base.clone()),
+        ..Default::default()
+    });
+    let mut locations =
+        state
+            .commit_handler
+            .list_manifest_locations(&state.base, &state.object_store, false);
+    while let Some(loc) = locations.try_next().await? {
+        store
+            .put_if_not_exists(
+                state.base.as_ref(),
+                loc.version,
+                loc.path.as_ref(),
+                state.object_store.size(&loc.path).await?,
+                None,
+            )
+            .await?;
+    }
+    let before = store.rows.lock().unwrap().clone();
+    assert!(before.len() > 1);
+    parent.table_state.commit_handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: store.clone(),
+    });
+    let empty = PathBuf::from(lance_io::local::to_local_path(&child.data_dir())).join("empty");
+    std::fs::create_dir_all(&empty)?;
+    MockClock::set_system_time(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            + Duration::from_secs(60),
+    );
+    let operation = parent
+        .cleanup(CleanupPolicy {
+            clean_referenced_branches: true,
+            ..Default::default()
+        })
+        .with_unverified_min_age(Duration::ZERO);
+    let error = operation.execute().await.unwrap_err();
+    assert!(matches!(error, Error::Cleanup { .. }));
+    assert_contains!(error.to_string(), "tagged version");
+    assert_eq!(*store.rows.lock().unwrap(), before);
+    assert!(empty.is_dir());
     Ok(())
 }
 

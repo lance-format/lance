@@ -64,7 +64,7 @@ async fn reserve_fragments(dataset: &mut Dataset, num_fragments: u32) {
 /// A persisted dataset (mock store, recorded mtimes) with one
 /// committed stable-partition rewrite; returns the map id of its
 /// row map.
-async fn make_tagged(fixture: &MockDatasetFixture) -> (Dataset, String) {
+pub(super) async fn make_tagged(fixture: &MockDatasetFixture) -> (Dataset, String) {
     let data = lance_datagen::gen_batch()
         .col("i", lance_datagen::array::step::<Int32Type>())
         .into_reader_rows(

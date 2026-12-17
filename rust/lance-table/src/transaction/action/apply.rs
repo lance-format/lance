@@ -72,7 +72,7 @@ pub(super) use error::ApplyResult;
 
 /// The field id written into a data file's field list once the file no longer
 /// backs that field. A file whose every slot is tombstoned is dropped.
-pub(super) const TOMBSTONED_FIELD: i32 = -2;
+pub const TOMBSTONED_FIELD: i32 = -2;
 
 /// The largest fragment id a manifest can record: its high-water mark is a
 /// `u32`, so an id past it could be handed out again.
