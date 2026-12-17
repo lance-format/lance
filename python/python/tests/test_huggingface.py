@@ -128,6 +128,56 @@ def test_iterable_dataset_with_images(tmp_path: Path):
     assert ds.to_table().equals(hf_ds.data.table)
 
 
+def test_iterable_dataset_nullable_rows_with_schema(tmp_path: Path):
+    def gen():
+        yield {"value": None}
+        yield {"value": 5}
+
+    schema = pa.schema([("value", pa.int64())])
+    ds = lance.write_dataset(
+        datasets.IterableDataset.from_generator(gen), tmp_path, schema=schema
+    )
+    assert ds.to_table()["value"].to_pylist() == [None, 5]
+
+
+def _resumed(iter_ds, consumed):
+    it = iter(iter_ds)
+    for _ in range(consumed):
+        next(it)
+    iter_ds.load_state_dict(iter_ds.state_dict())
+    return iter_ds
+
+
+def test_iterable_dataset_keeps_iteration_state(tmp_path: Path):
+    # A write starts where iterating the dataset would: after a loaded
+    # checkpoint, and in the order of the selected epoch.
+    def gen():
+        for i in range(10):
+            yield {"id": i}
+
+    features = datasets.Features({"id": datasets.Value("int64")})
+    source = _resumed(datasets.IterableDataset.from_generator(gen, features), 4)
+    ds = lance.write_dataset(source, tmp_path / "gen.lance")
+    assert ds.to_table()["id"].to_pylist() == list(range(4, 10))
+
+    images = [np.full((2, 2, 3), i, dtype=np.uint8) for i in range(10)]
+    hf_ds = datasets.Dataset.from_dict(
+        {"id": list(range(10)), "image": images},
+        features=datasets.Features(
+            {"id": datasets.Value("int64"), "image": datasets.Image()}
+        ),
+    )
+    source = _resumed(hf_ds.to_iterable_dataset(num_shards=2), 4)
+    ds = lance.write_dataset(source, tmp_path / "images.lance")
+    assert ds.to_table().equals(hf_ds.data.table.slice(4))
+
+    shuffled = hf_ds.to_iterable_dataset(num_shards=2).shuffle(seed=1, buffer_size=4)
+    shuffled.set_epoch(1)
+    expected = [row["id"] for row in shuffled]
+    ds = lance.write_dataset(shuffled, tmp_path / "shuffled.lance")
+    assert ds.to_table()["id"].to_pylist() == expected
+
+
 def test_write_hf_dataset_with_indices_mapping(tmp_path: Path):
     # select, filter, shuffle and train_test_split keep the full backing table
     # and record the chosen rows in an indices mapping.

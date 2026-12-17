@@ -344,39 +344,65 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
             "`write_dataset`. "
         )
     if isinstance(data_obj, hf_datasets.IterableDataset):
-        # Iterate in Arrow format: the default Python format decodes features
-        # such as Image into objects that Arrow cannot convert back.
-        # Callers can supply their own reader to control the batch size.
-        tables = iter(data_obj.with_format("arrow").iter(batch_size=1000))
-        if data_obj.features is not None:
-            source_schema = data_obj.features.arrow_schema
-        else:
+        rows = iter(_undecoded_iterable(data_obj))
+
+        def batch_iter(batch_schema):
+            # Callers can supply their own reader to control the batch size.
+            while batch := list(itertools.islice(rows, 1000)):
+                yield pa.RecordBatch.from_pylist(batch, schema=batch_schema)
+
+        if schema is None and data_obj.features is not None:
+            schema = data_obj.features.arrow_schema
+        if schema is None:
             # Generators without declared features, and maps that change the
             # columns, only reveal their schema in the data.
-            first = next(tables, None)
+            batches = batch_iter(None)
+            first = next(batches, None)
             if first is None:
-                if schema is None:
-                    raise ValueError(
-                        "Cannot infer the schema of an empty Hugging Face "
-                        "IterableDataset without features; pass a schema"
-                    )
-                source_schema = schema
-            else:
-                source_schema = first.schema
-                tables = itertools.chain([first], tables)
-
-        def batch_iter():
-            for table in tables:
-                yield from table.combine_chunks().to_batches()
-
-        reader = pa.RecordBatchReader.from_batches(
-            source_schema, _casting_recordbatch_iter(batch_iter(), source_schema)
+                raise ValueError(
+                    "Cannot infer the schema of an empty Hugging Face "
+                    "IterableDataset without features; pass a schema"
+                )
+            schema = first.schema
+            batches = itertools.chain([first], batch_iter(schema))
+        else:
+            batches = batch_iter(schema)
+        return _WriteSource.from_reader(
+            pa.RecordBatchReader.from_batches(schema, batches)
         )
-        return _coerce_source(reader, schema)
     raise TypeError(
         f"Unknown HuggingFace dataset type: {type(data_obj)}. "
         "Please provide a single Dataset or DatasetDict."
     )
+
+
+def _undecoded_iterable(data_obj):
+    """Return ``data_obj`` with media decoding turned off.
+
+    Decoded features such as ``Image`` become objects (``PIL.Image``) that
+    Arrow cannot convert back, so iterate their stored ``{bytes, path}``
+    form instead. The copy keeps the epoch and any checkpoint loaded with
+    ``load_state_dict``, so a resumed write starts where the dataset would.
+    """
+    from datasets.features.features import require_decoding
+
+    features = data_obj.features
+    if features is None or not require_decoding(features):
+        return data_obj
+    undecoded = data_obj.decode(False)
+    undecoded.set_epoch(data_obj.epoch)
+    state = data_obj._starting_state_dict
+    if state is not None:
+        if type(undecoded._ex_iterable) is not type(data_obj._ex_iterable):
+            # The checkpoint was taken through a decoding step that the
+            # undecoded copy does not have, so it cannot be resumed there.
+            raise ValueError(
+                "Cannot write a resumed Hugging Face IterableDataset whose "
+                "media features are decoded in worker threads; call "
+                "decode(False) before load_state_dict"
+            )
+        undecoded.load_state_dict(state)
+    return undecoded
 
 
 def _coerce_reader(
