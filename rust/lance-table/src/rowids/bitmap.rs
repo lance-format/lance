@@ -20,6 +20,31 @@ pub(super) fn count_ones(data: &[u8]) -> usize {
     full + tail
 }
 
+/// Set bits in bit range `[start..end)` of LSB-first `data`.
+#[inline]
+pub(super) fn count_ones_range(data: &[u8], start: usize, end: usize) -> usize {
+    debug_assert!(start <= end);
+    if start == end {
+        return 0;
+    }
+    if end == start + 1 {
+        return usize::from((data[start >> 3] >> (start & 7)) & 1);
+    }
+    let first_byte = start >> 3;
+    let last_byte = (end - 1) >> 3;
+    let head_mask = 0xFFu8 << (start & 7);
+    let tail_mask = 0xFFu8 >> (7 - ((end - 1) & 7));
+    if first_byte == last_byte {
+        return (data[first_byte] & head_mask & tail_mask).count_ones() as usize;
+    }
+    let mut count = (data[first_byte] & head_mask).count_ones() as usize
+        + (data[last_byte] & tail_mask).count_ones() as usize;
+    if first_byte + 1 < last_byte {
+        count += count_ones(&data[first_byte + 1..last_byte]);
+    }
+    count
+}
+
 impl std::fmt::Debug for Bitmap {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "Bitmap {{ data: ")?;
@@ -144,40 +169,7 @@ pub struct BitmapSlice<'a> {
 
 impl BitmapSlice<'_> {
     pub fn count_ones(&self) -> usize {
-        if self.len == 0 {
-            return 0;
-        }
-        let first_byte = self.start / 8;
-        let last_byte = (self.start + self.len - 1) / 8;
-        if first_byte == last_byte {
-            let byte = self.bitmap.data[first_byte];
-            let mut count = 0;
-            for i in self.start % 8..((self.start + self.len - 1) % 8 + 1) {
-                if byte & (1 << i) != 0 {
-                    count += 1;
-                }
-            }
-            count
-        } else {
-            let mut count = 0;
-            // Handle first byte
-            for i in self.start % 8..8 {
-                if self.bitmap.data[first_byte] & (1 << i) != 0 {
-                    count += 1;
-                }
-            }
-
-            // Handle last bytes
-            for i in 0..((self.start + self.len - 1) % 8 + 1) {
-                if self.bitmap.data[last_byte] & (1 << i) != 0 {
-                    count += 1;
-                }
-            }
-
-            // Middle bytes can just use count_ones
-            count += count_ones(&self.bitmap.data[first_byte + 1..last_byte]);
-            count
-        }
+        count_ones_range(&self.bitmap.data, self.start, self.start + self.len)
     }
 
     pub fn count_zeros(&self) -> usize {

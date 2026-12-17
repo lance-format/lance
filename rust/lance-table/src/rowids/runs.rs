@@ -165,6 +165,31 @@ impl HoleRuns {
         Some(offset - self.missing_before(k))
     }
 
+    /// Number of present offsets strictly before `rel_pos` (`0..=self.span`).
+    ///
+    /// Advances `cursor` monotonically for callers scanning ascending positions.
+    pub(super) fn present_before_with_cursor(&self, rel_pos: u32, cursor: &mut usize) -> u32 {
+        debug_assert!(rel_pos <= self.span);
+        let starts = &self.starts;
+        let mut k = *cursor;
+        if k < starts.len() && starts[k] < rel_pos {
+            let mut step = 1usize;
+            while step < starts.len() - k && starts[k + step] < rel_pos {
+                k += step;
+                step <<= 1;
+            }
+            let lo = k + 1;
+            let hi = k.saturating_add(step).min(starts.len());
+            k = lo + starts[lo..hi].partition_point(|&s| s < rel_pos);
+        }
+        *cursor = k;
+        if k > 0 && rel_pos < self.end(k - 1) {
+            self.present_before[k - 1]
+        } else {
+            rel_pos - self.missing_before(k)
+        }
+    }
+
     /// Runs entirely before the present value at `position`.
     fn runs_before_position(&self, position: u32) -> usize {
         self.present_before[..self.starts.len()].partition_point(|&present| present <= position)
@@ -261,6 +286,34 @@ mod tests {
             assert_eq!(runs.position(missing), None, "offset {missing}");
         }
         assert_eq!(runs.offset_at(9), None);
+    }
+
+    #[test]
+    fn test_present_before_with_cursor() {
+        let runs = runs();
+        let mut cursor = 0;
+        let mut expected = 0u32;
+        for pos in 0..=runs.span {
+            assert_eq!(
+                runs.present_before_with_cursor(pos, &mut cursor),
+                expected,
+                "pos {pos}"
+            );
+            if pos < runs.span && runs.position(pos).is_some() {
+                expected += 1;
+            }
+        }
+        // Empty runs (all present) and full-hole runs (none present).
+        let all_present = HoleRuns::try_new(10, vec![], vec![]).unwrap();
+        let mut c = 0;
+        for pos in 0..=10 {
+            assert_eq!(all_present.present_before_with_cursor(pos, &mut c), pos);
+        }
+        let all_holes = HoleRuns::try_new(10, vec![0], vec![10]).unwrap();
+        let mut c = 0;
+        for pos in 0..=10 {
+            assert_eq!(all_holes.present_before_with_cursor(pos, &mut c), 0);
+        }
     }
 
     #[test]
