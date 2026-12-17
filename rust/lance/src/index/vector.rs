@@ -339,16 +339,18 @@ pub(crate) fn vector_build_stores_row_addrs(dataset: &Dataset, params: &VectorIn
         )
 }
 
-/// Dataset config key that opts new vector index segments into the
-/// row-address domain.
+/// Experimental, test-only dataset config key that opts new vector index
+/// segments into the row-address domain.
 ///
-/// Until searching and compacting address-domain vector segments is as fast as
-/// the row-id domain, a vector build on a dataset with stable row ids keeps
-/// storing row ids unless this key is set to `"true"`. Segments already in the
-/// row-address domain keep it whatever the key says: reading, extending and
-/// remapping them does not consult it. The key is temporary and will be
-/// removed once the row-address domain becomes the default.
-pub const VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY: &str = "lance.vector_index.row_addr_domain";
+/// Do not set this outside tests: it is a short-term switch, not a supported
+/// option, and it will be removed without deprecation once the row-address
+/// domain becomes the default. Until searching and compacting address-domain
+/// vector segments is as fast as the row-id domain, a vector build on a dataset
+/// with stable row ids keeps storing row ids unless this key is set to
+/// `"true"`. Segments already in the row-address domain keep it whatever the
+/// key says: reading, extending and remapping them does not consult it.
+pub(crate) const VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY: &str =
+    "lance.vector_index.row_addr_domain";
 
 /// The identity domain a vector build that extends no existing segment
 /// stores: row addresses only when the dataset opts in through

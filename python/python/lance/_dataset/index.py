@@ -144,10 +144,12 @@ class VectorIndexReader:
         returns it as ``_rowaddr``. Any other index stores row IDs, returned
         as ``_rowid``. Every segment of one index agrees on this.
 
-        On a dataset with stable row IDs, a new vector index is built in the
-        row-address domain only when the dataset's
-        ``lance.vector_index.row_addr_domain`` config is ``"true"``; this
-        opt-in is temporary. Without stable row IDs the two domains coincide.
+        On a dataset with stable row IDs, new vector indices are currently
+        built in the row-id domain. Without stable row IDs the two domains
+        coincide. (An experimental, test-only dataset config key,
+        ``lance.vector_index.row_addr_domain``, switches new builds to the
+        row-address domain. It is not a supported option and will be removed
+        without deprecation once the row-address domain becomes the default.)
 
         Returns
         -------
