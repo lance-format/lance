@@ -4400,15 +4400,16 @@ impl Dataset {
                 return Err(PyValueError::new_err("Index has no fields"));
             }
 
-            let schema = self.ds.schema();
-            let field = schema
-                .field_by_id(idx_meta.fields[0])
-                .ok_or_else(|| PyValueError::new_err("Failed to resolve index field"))?;
-            let column_name = &field.name;
+            // A nested column is only found by its full path, not its leaf name.
+            let column = self
+                .ds
+                .schema()
+                .field_path(idx_meta.fields[0])
+                .map_err(|_| PyValueError::new_err("Failed to resolve index field"))?;
 
             let vindex = self
                 .ds
-                .open_vector_index(column_name, &idx_meta.uuid, &NoOpMetricsCollector)
+                .open_vector_index(&column, &idx_meta.uuid, &NoOpMetricsCollector)
                 .await
                 .infer_error()?;
 
