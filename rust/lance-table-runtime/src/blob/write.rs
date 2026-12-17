@@ -1023,8 +1023,7 @@ impl BlobPreprocessor {
         )))
     }
 
-    #[doc(hidden)]
-    pub async fn validate_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+    fn batch_external_uris(batch: &RecordBatch) -> Result<Vec<(String, String)>> {
         let selected_rows = vec![true; batch.num_rows()];
         let mut external_uris = Vec::new();
         for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
@@ -1037,6 +1036,22 @@ impl BlobPreprocessor {
             )?;
         }
 
+        Ok(external_uris)
+    }
+
+    /// Check a batch before assigning a MemWAL generation. Like
+    /// [`Self::for_mem_wal`], this accepts absolute references without a base resolver.
+    #[doc(hidden)]
+    pub fn validate_mem_wal_batch(batch: &RecordBatch) -> Result<()> {
+        for (_, uri) in Self::batch_external_uris(batch)? {
+            normalize_external_absolute_uri(&uri)?;
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn validate_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        let external_uris = Self::batch_external_uris(batch)?;
         if self.external_blob_mode == ExternalBlobMode::Reference {
             let mut validated_uris = HashSet::new();
             for (_, uri) in external_uris {

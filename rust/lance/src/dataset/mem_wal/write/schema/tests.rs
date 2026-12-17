@@ -255,6 +255,24 @@ fn test_conform_follows_a_field_id_through_a_rename() {
 }
 
 #[test]
+fn test_pressure_freeze_validates_blob_using_writer_metadata() {
+    let batch = create_blob_v2_batch(0, &[BlobTestValue::Uri("relative-uri".into())]);
+    let schema = WriterSchema::try_new(&batch.schema(), vec![]).unwrap();
+    let fields = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone().with_metadata(Default::default()))
+        .collect::<Vec<_>>();
+    let unmarked =
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), batch.columns().to_vec()).unwrap();
+    let err = Incoming::Rows(vec![unmarked])
+        .validate_before_freeze(&schema)
+        .unwrap_err();
+    assert!(err.to_string().contains("not a valid absolute URI"));
+}
+
+#[test]
 fn test_build_tombstone_batch_shape() {
     let storage = schema_with_tombstone(&create_test_schema());
     let tomb =
@@ -350,6 +368,11 @@ fn test_build_tombstone_batch_rejects_null_primary_key() {
         error.to_string().contains("non-nullable"),
         "error should name the nullability violation: {error}"
     );
+
+    let schema = WriterSchema::try_new(&create_strict_pk_test_schema(), vec![]).unwrap();
+    let incoming = Incoming::Tombstones(vec![id_only_keys(&[1]), keys]);
+    let error = incoming.validate_before_freeze(&schema).unwrap_err();
+    assert!(error.to_string().contains("non-nullable"));
 }
 
 #[tokio::test]
