@@ -17,12 +17,12 @@
 //! Each matched fragment is priced both ways from its stored column sizes, and
 //! the merge moves only if that is cheaper in total. A tie patches.
 
-use super::PatchedFragments;
+use super::exec::{MergeInsertWriteResult, all_preserving_field_ids};
 use crate::Dataset;
+use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::fragment::FragReadConfig;
-use crate::dataset::transaction::UpdatedFragmentOffsets;
 use crate::dataset::write::{
-    TargetBaseInfo, WriteParams, cleanup_data_fragments, write_fragments_internal,
+    TargetBaseInfo, WriteParams, cleanup_data_fragments, write_fragments_internal_impl,
 };
 use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef};
@@ -36,7 +36,8 @@ use lance_core::datatypes::{Field, Schema, format_field_path_minimal};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_file::version::ConcreteFileVersion;
-use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
+use lance_select::RowAddrTreeMap;
+use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
 use roaring::RoaringTreemap;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -285,6 +286,10 @@ impl RowCompleter {
 /// Like an explicit [`MergeInsertWriteMode::RewriteRows`](super::MergeInsertWriteMode::RewriteRows),
 /// the new fragments carry no index coverage, so an index over the table no
 /// longer covers the moved rows.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Row move path forwards write config, bases, and blob payload inventory"
+)]
 pub(super) async fn move_rows<S>(
     dataset: &Arc<Dataset>,
     source: &ArrowSchema,
@@ -293,7 +298,8 @@ pub(super) async fn move_rows<S>(
     write_version: ConcreteFileVersion,
     write_params: &WriteParams,
     target_bases_info: &Option<Vec<TargetBaseInfo>>,
-) -> Result<PatchedFragments>
+    created_blob_payloads: Option<BlobPayloadInventory>,
+) -> Result<MergeInsertWriteResult>
 where
     S: futures::Stream<Item = datafusion::error::Result<(Vec<ScalarValue>, Vec<RecordBatch>)>>
         + Send
@@ -366,30 +372,38 @@ where
         });
     let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(output, rows));
 
-    let (new_fragments, _) = write_fragments_internal(
+    let (new_fragments, _) = write_fragments_internal_impl(
         write_version,
         Some(dataset.as_ref()),
         dataset.table_state.object_store.clone(),
         &dataset.table_state.base,
         table.clone(),
-        rows,
+        lance_datafusion::utils::from_datafusion_stream(rows),
         write_params.clone(),
         target_bases_info.clone(),
+        None,
+        None,
+        false,
+        false,
+        created_blob_payloads.clone(),
+        None,
     )
     .await?;
 
     let moved = std::mem::take(&mut *moved.lock().unwrap());
-    match apply_deletions(dataset.table_view(), &moved).await {
-        Ok(AppliedDeletions {
-            updated_fragments,
-            removed_fragment_ids,
-        }) => Ok(PatchedFragments {
-            updated_fragments,
-            new_fragments,
-            fields_modified: Vec::new(),
-            matched_offsets: UpdatedFragmentOffsets::default(),
-            removed_fragment_ids,
-            moved_rows: Some(moved),
+    match write_deletions(
+        dataset.table_view(),
+        &moved,
+        &DeletionWriteOptions::default(),
+    )
+    .await
+    {
+        Ok(deletions) => Ok(MergeInsertWriteResult::RewriteRows {
+            deletions,
+            updated_fragments: Vec::new(),
+            inserted_fragments: new_fragments,
+            fields_for_preserving_frag_bitmap: all_preserving_field_ids(dataset.schema()),
+            affected_rows: Some(RowAddrTreeMap::from(moved)),
         }),
         Err(error) => {
             cleanup_data_fragments(
@@ -399,6 +413,9 @@ where
                 &new_fragments,
             )
             .await;
+            if let Some(payloads) = &created_blob_payloads {
+                payloads.delete_all().await;
+            }
             Err(error)
         }
     }
