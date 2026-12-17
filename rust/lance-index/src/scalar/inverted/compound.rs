@@ -5444,8 +5444,12 @@ mod tests {
     use super::super::documents::{
         ordered_row_address_projection_for_test, resident_row_address_projection_for_test,
     };
-    use super::super::index::{PlainPostingList, PostingList};
+    use super::super::encoding::compress_posting_list;
+    use super::super::index::{
+        CompressedPostingList, PlainPostingList, PostingList, PostingTailCodec,
+    };
     use super::super::scorer::Scorer;
+    use super::super::tokenizer::LEGACY_BLOCK_SIZE;
     use super::*;
     use crate::metrics::NoOpMetricsCollector;
     use crate::scalar::inverted::query::MultiMatchQuery;
@@ -8373,5 +8377,103 @@ mod tests {
         assert!(
             BooleanScorer::try_new(vec![valid_should], vec![invalid_must], Vec::new()).is_err()
         );
+    }
+
+    #[test]
+    fn cross_column_must_with_lagging_or_leaf_does_not_fail_shallow_probe() {
+        let mut documents = DocSet::default();
+        for doc_id in 0..600_u64 {
+            documents.append(doc_id, 10);
+        }
+        let mut token_docs = HashMap::new();
+        token_docs.insert("alpha".to_owned(), 257);
+        token_docs.insert("beta".to_owned(), 3);
+        let bm25 = Arc::new(MemBM25Scorer::new(600, 6_000, token_docs));
+
+        // `alpha` sits in `head` at doc 2 with block 0 ending at doc 129 (`2..=129`),
+        // while `beta` produces doc 0 so the OR leaf aligns at doc 0 first.
+        let mut alpha_docs: Vec<u32> = (2..=257).collect();
+        alpha_docs.push(512);
+        let alpha_freqs = vec![1_u32; alpha_docs.len()];
+        let alpha_max = bm25.query_weight("alpha") * 2.2;
+        let alpha_blocks = compress_posting_list(
+            alpha_docs.len(),
+            alpha_docs.iter(),
+            alpha_freqs.iter(),
+            vec![alpha_max; alpha_docs.len()].into_iter(),
+        )
+        .unwrap();
+        let alpha_posting = PostingIterator::with_query_weight(
+            "alpha".to_owned(),
+            0,
+            0,
+            bm25.query_weight("alpha"),
+            PostingList::Compressed(CompressedPostingList::new(
+                alpha_blocks,
+                alpha_max,
+                alpha_docs.len() as u32,
+                PostingTailCodec::VarintDelta,
+                LEGACY_BLOCK_SIZE,
+                None,
+                None,
+            )),
+            alpha_docs.len(),
+        );
+
+        let beta_docs: Vec<u32> = vec![0, 1, 512];
+        let beta_freqs = vec![1_u32; beta_docs.len()];
+        let beta_max = bm25.query_weight("beta") * 2.2;
+        let beta_blocks = compress_posting_list(
+            beta_docs.len(),
+            beta_docs.iter(),
+            beta_freqs.iter(),
+            vec![beta_max; beta_docs.len()].into_iter(),
+        )
+        .unwrap();
+        let beta_posting = PostingIterator::with_query_weight(
+            "beta".to_owned(),
+            1,
+            1,
+            bm25.query_weight("beta"),
+            PostingList::Compressed(CompressedPostingList::new(
+                beta_blocks,
+                beta_max,
+                beta_docs.len() as u32,
+                PostingTailCodec::VarintDelta,
+                LEGACY_BLOCK_SIZE,
+                None,
+                None,
+            )),
+            beta_docs.len(),
+        );
+
+        let params = FtsSearchParams::default();
+        let metrics = NoOpMetricsCollector;
+        let or_cursor = Box::new(WandCursor::new(
+            Operator::Or,
+            vec![alpha_posting, beta_posting],
+            &documents,
+            bm25.clone(),
+            &params,
+            &metrics,
+        ));
+        let mapped_or = Box::new(RowAddressScorer::new(
+            or_cursor,
+            ordered_row_address_projection_for_test((0..600_u64).collect()),
+        ));
+
+        // Cheapest lead matches docs 0 and 1 (propagating a positive top-1 floor
+        // into the conjunction on doc 1), then jumps directly to doc 512 while
+        // `mapped_or` still has `alpha` at head doc 2 whose block ends at 129.
+        let lead = materialized(&[(0, 5.0), (1, 5.0), (512, 6.0)]);
+        let mut conjunction = RequiredConjunctionScorer::try_new(vec![lead, mapped_or]).unwrap();
+
+        let results = TopKCollector::new(1).collect(&mut conjunction).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].row_id, 512);
+        let expected_512: f32 = 6.0
+            + (bm25.query_weight("alpha") * bm25.doc_weight(1, 10)
+                + bm25.query_weight("beta") * bm25.doc_weight(1, 10));
+        assert_eq!(results[0].score.to_bits(), expected_512.to_bits());
     }
 }
