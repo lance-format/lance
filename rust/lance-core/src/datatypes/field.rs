@@ -838,8 +838,10 @@ impl Field {
             unenforced_primary_key_position: self.unenforced_primary_key_position,
             unenforced_clustering_key_position: self.unenforced_clustering_key_position,
         };
-        if path_components.is_empty() {
-            // Project stops here, copy all the remaining children.
+        if path_components.is_empty() || self.logical_type.is_map() {
+            // Project stops here, copy all the remaining children. A map is
+            // read as a whole: the rest of a path through it names keys, such
+            // as `k` in `m['k']`, which the planner writes as `m.k`.
             f.children.clone_from(&self.children)
         } else {
             let first = path_components[0];

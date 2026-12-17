@@ -1626,11 +1626,24 @@ impl Projection {
 
         let fields = self.base.schema().resolve(column).or_else(|| {
             let path = parse_field_path(column).ok()?;
-            let (child, parent) = path.split_last()?;
-            let parent =
-                format_field_path_minimal(&parent.iter().map(String::as_str).collect::<Vec<_>>());
-            let fields = self.base.schema().resolve(parent)?;
+            // The longest prefix of the path that names a field.
+            let (len, fields) = (1..path.len()).rev().find_map(|len| {
+                let prefix = format_field_path_minimal(
+                    &path[..len].iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                Some((len, self.base.schema().resolve(prefix)?))
+            })?;
             let field = fields.last()?;
+            if field.logical_type.is_map() {
+                // The rest of the path is map keys, such as `k` in `m['k']`,
+                // which the planner writes as the path `m.k`. A key is not a
+                // field, so the whole map is read.
+                return Some(fields);
+            }
+            if len + 1 != path.len() {
+                return None;
+            }
+            let child = &path[len];
             if field.is_blob_v2()
                 && self.blob_handling.returns_description(field)
                 && super::BLOB_V2_DESC_LANCE_FIELD
@@ -2205,6 +2218,51 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    /// The planner writes a map lookup such as `m['k']` as the path `m.k`, so
+    /// the rest of a path past a map field is a key, and the whole map is
+    /// selected, both by a projection and by `Schema::project`.
+    #[rstest::rstest]
+    #[case::top_level("m", "m.k")]
+    #[case::past_key("m", "m.k.x")]
+    #[case::in_struct("s.m", "s.m.k")]
+    fn test_map_key_path_projects_map(#[case] map_path: &str, #[case] key_path: &str) {
+        let entries = ArrowField::new(
+            "entries",
+            DataType::Struct(ArrowFields::from(vec![
+                ArrowField::new("key", DataType::Utf8, false),
+                ArrowField::new("value", DataType::Int32, true),
+            ])),
+            false,
+        );
+        let map = ArrowField::new("m", DataType::Map(Arc::new(entries), false), true);
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            map.clone(),
+            ArrowField::new("s", DataType::Struct(ArrowFields::from(vec![map])), true),
+        ]);
+        let schema = Arc::new(Schema::try_from(&schema).unwrap());
+
+        let expected = Projection::empty(schema.clone())
+            .union_column(map_path, OnMissing::Error)
+            .unwrap();
+        let actual = Projection::empty(schema.clone())
+            .union_column(key_path, OnMissing::Error)
+            .unwrap();
+        assert_eq!(actual.to_arrow_schema(), expected.to_arrow_schema());
+        assert_eq!(
+            schema.project(&[key_path]).unwrap(),
+            schema.project(&[map_path]).unwrap()
+        );
+
+        // A path past a struct field still has to name a field.
+        let missing = format!("s.missing.{}", key_path);
+        assert!(
+            Projection::empty(schema)
+                .union_column(&missing, OnMissing::Error)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]
