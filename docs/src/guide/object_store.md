@@ -341,7 +341,6 @@ The following keys can be used as both environment variables or keys in the
 | Key                                                                         | Description                                                                                                                                      |
 |-----------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------|
 | `aws_region` / `region`                                                     | The AWS region the bucket is in. This can be automatically detected when using AWS S3, but must be specified for S3-compatible stores.           |
-| `aws_default_region` / `default_region`                                     | Fallback AWS region used when `aws_region` is not specified.                                                                                     |
 | `aws_profile`                                                               | The AWS shared profile used for credentials. Native S3 also uses its region and endpoint when unset. Defaults to `AWS_PROFILE`.                  |
 | `aws_access_key_id` / `access_key_id`                                       | The AWS access key ID to use.                                                                                                                    |
 | `aws_secret_access_key` / `secret_access_key`                               | The AWS secret access key to use.                                                                                                                |
@@ -359,19 +358,12 @@ The following keys can be used as both environment variables or keys in the
 | `aws_skip_signature` / `skip_signature`                                     | Skip signing requests, useful for anonymous access to public buckets.                                                                            |
 | `aws_disable_tagging` / `disable_tagging`                                   | Ignore object tags on writes when the backing S3-compatible store does not support tagging.                                                      |
 | `aws_disable_bulk_delete` / `disable_bulk_delete`                           | Issue single-object `DELETE` requests instead of bulk `DeleteObjects` (`POST /?delete`), useful for S3-compatible providers that omit `DeleteObjects`. |
-| `aws_imdsv1_fallback` / `imdsv1_fallback`                                   | Allow falling back to EC2 Instance Metadata Service v1 (IMDSv1) when IMDSv2 fails.                                                               |
-| `aws_metadata_endpoint` / `metadata_endpoint`                               | Override the EC2 instance metadata (IMDS) endpoint URL.                                                                                          |
-| `aws_container_credentials_relative_uri` / `container_credentials_relative_uri` | Relative URI for ECS task role credentials (for example `/v2/credentials/abc123`).                                                           |
-| `aws_container_credentials_full_uri` / `container_credentials_full_uri`     | Full URI for container credentials (such as EKS Pod Identity).                                                                                 |
-| `aws_container_authorization_token_file` / `container_authorization_token_file` | Path to the authorization token file used with `aws_container_credentials_full_uri`.                                                        |
-| `aws_web_identity_token_file` / `web_identity_token_file`                   | Path to the OIDC web identity token file for `AssumeRoleWithWebIdentity`.                                                                        |
-| `aws_role_arn` / `role_arn`                                                 | IAM role ARN to assume when exchanging a web identity token.                                                                                     |
-| `aws_role_session_name` / `role_session_name`                               | Session name used when assuming `aws_role_arn`.                                                                                                  |
-| `aws_endpoint_url_sts` / `endpoint_url_sts`                                 | Custom AWS STS endpoint URL used for web identity token exchange.                                                                                |
 | `aws_server_side_encryption` / `server_side_encryption`                     | The server-side encryption algorithm to use. Must be one of `"AES256"`, `"aws:kms"`, `"aws:kms:dsse"`, or `"sse-c"`. Default, `None`.          |
 | `aws_sse_kms_key_id` / `sse_kms_key_id`                                     | The KMS key ID to use for server-side encryption. If set, `aws_server_side_encryption` must be `"aws:kms"` or `"aws:kms:dsse"`.                  |
 | `aws_sse_bucket_key_enabled` / `sse_bucket_key_enabled`                     | Whether to use bucket keys for server-side encryption.                                                                                           |
 | `aws_sse_customer_key_base64` / `sse_customer_key_base64`                   | Base64-encoded 256-bit customer-provided encryption key; requires `aws_server_side_encryption="sse-c"`.                                          |
+
+Native S3 authentication uses Lance's AWS SDK credential chain rather than upstream `object_store`'s IMDS, ECS, or IRSA `storage_options` keys. Configure container, web-identity, and EC2 metadata credentials with the standard AWS SDK environment variables (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, `AWS_ROLE_SESSION_NAME`, `AWS_EC2_METADATA_SERVICE_ENDPOINT`, `AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE`, and `AWS_EC2_METADATA_DISABLED`), and use `aws_provider_scheme` when selecting a specific provider per dataset — see [Credential provider selection](#credential-provider-selection).
 
 With conditional PUT enabled, the native S3 client sends `If-None-Match: *`
 when writing an ordinary V2 dataset data file under a generated name in a
@@ -413,8 +405,8 @@ credentials).
 | Value | Behavior |
 |-------|----------|
 | `token` | Use static access-key credentials. Returns an error if `aws_access_key_id` and `aws_secret_access_key` are not set. |
-| `ecs` | Use the ECS/Pod Identity container credential endpoint. Reads `AWS_CONTAINER_CREDENTIALS_FULL_URI` or `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` from the environment. |
-| `irsa` | Use IRSA (IAM Roles for Service Accounts) web identity token credentials. Reads `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN` from the environment. |
+| `ecs` | Use the ECS/Pod Identity container credential endpoint. Reads `AWS_CONTAINER_CREDENTIALS_FULL_URI` or `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` (and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` or `AWS_CONTAINER_AUTHORIZATION_TOKEN` if set) from the environment. |
+| `irsa` | Use IRSA (IAM Roles for Service Accounts) web identity token credentials. Reads `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, and optionally `AWS_ROLE_SESSION_NAME` from the environment. |
 
 ```python
 import lance
