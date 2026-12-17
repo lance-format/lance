@@ -4120,6 +4120,7 @@ class LanceDataset(pa.dataset.Dataset):
         format_version: Optional[Union[int, str]] = None,
         document_granularity: DocumentGranularity = DocumentGranularity.ROW,
         covering_columns: Optional[list[str]] = None,
+        commit_message: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         """Create a scalar index on a column.
@@ -4234,6 +4235,9 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
+        commit_message : str, optional
+            Optional commit message to store with the transaction metadata.
+            Cannot be used with ``fragment_ids``.
         format_version: int or str, optional
             This is for the ``INVERTED`` / ``FTS`` index. Explicit on-disk FTS
             format version to write when creating a new index. Accepts ``1``,
@@ -4357,6 +4361,9 @@ class LanceDataset(pa.dataset.Dataset):
             This is for the ``INVERTED`` index with the code analyzer. If True,
             code operators such as ``::``, ``->``, and ``!=`` are indexed.
             Other punctuation is still dropped.
+        commit_message : str, optional
+            Optional commit message to store with the transaction metadata.
+            Cannot be used with ``fragment_ids``.
 
         Examples
         --------
@@ -4402,6 +4409,12 @@ class LanceDataset(pa.dataset.Dataset):
             column, index_type, kwargs
         )
 
+        if fragment_ids is not None and commit_message is not None:
+            raise ValueError(
+                "commit_message cannot be set when fragment_ids is provided because "
+                "fragment-level index builds are uncommitted; pass commit_message to "
+                "commit_existing_index_segments instead."
+            )
         if fragment_ids is not None and self._is_segment_native_scalar_index_type(
             logical_index_type
         ):
@@ -4419,7 +4432,16 @@ class LanceDataset(pa.dataset.Dataset):
             kwargs["progress_callback"] = progress_callback
         if format_version is not None:
             kwargs["format_version"] = format_version
-        self._ds.create_index([column], index_type, name, replace, train, None, kwargs)
+        self._ds.create_index(
+            [column],
+            index_type,
+            name,
+            replace,
+            train,
+            None,
+            kwargs,
+            commit_message=commit_message,
+        )
 
     def _create_index_impl(
         self,
@@ -4456,12 +4478,18 @@ class LanceDataset(pa.dataset.Dataset):
         skip_transpose: bool = False,
         rabitq_model: Optional[str] = None,
         require_commit: bool = True,
+        commit_message: Optional[str] = None,
         **kwargs,
     ) -> Index:
         if not require_commit and fragment_ids is None:
             raise ValueError(
                 "create_index_uncommitted requires fragment_ids "
                 "for distributed index build"
+            )
+        if not require_commit and commit_message is not None:
+            raise ValueError(
+                "commit_message cannot be set on create_index_uncommitted; "
+                "pass commit_message to commit_existing_index_segments instead."
             )
 
         # Only support building index for 1 column from the API aspect, however
@@ -4917,7 +4945,14 @@ class LanceDataset(pa.dataset.Dataset):
 
             timers["final_create_index:start"] = time.time()
             index = native_dataset.create_index(
-                column, index_type, name, replace, train, storage_options, kwargs
+                column,
+                index_type,
+                name,
+                replace,
+                train,
+                storage_options,
+                kwargs,
+                commit_message=commit_message,
             )
         timers["final_create_index:end"] = time.time()
         final_create_index_time = (
@@ -4970,6 +5005,7 @@ class LanceDataset(pa.dataset.Dataset):
         kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
+        commit_message: Optional[str] = None,
         **kwargs,
     ) -> LanceDataset:
         """Create index on column.
@@ -5073,6 +5109,9 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
+        commit_message : str, optional
+            Optional commit message to store with the transaction metadata.
+            Cannot be used with ``fragment_ids``.
         target_partition_size: int, optional
             The target partition size. If set, the number of partitions will be computed
             based on the target partition size.
@@ -5250,6 +5289,7 @@ class LanceDataset(pa.dataset.Dataset):
             kmeans_algorithm=kmeans_algorithm,
             skip_transpose=skip_transpose,
             require_commit=True,
+            commit_message=commit_message,
             **kwargs,
         )
         return self
@@ -5410,7 +5450,7 @@ class LanceDataset(pa.dataset.Dataset):
             **kwargs,
         )
 
-    def drop_index(self, name: str):
+    def drop_index(self, name: str, *, commit_message: Optional[str] = None):
         """
         Drops an index from the dataset
 
@@ -5418,8 +5458,15 @@ class LanceDataset(pa.dataset.Dataset):
         name. If you did not specify a name when you created the index then a name was
         generated for you.  You can use the `describe_indices` method to get the names
         of the indices.
+
+        Parameters
+        ----------
+        name: str
+            The name of the index to drop.
+        commit_message: str, optional
+            Optional commit message to store with the transaction metadata.
         """
-        return self._ds.drop_index(name)
+        return self._ds.drop_index(name, commit_message=commit_message)
 
     def prewarm_index(
         self,
@@ -5490,12 +5537,30 @@ class LanceDataset(pa.dataset.Dataset):
         return self._ds.merge_existing_index_segments(segments)
 
     def commit_existing_index_segments(
-        self, index_name: str, column: str, segments: List[Union[IndexSegment, Index]]
+        self,
+        index_name: str,
+        column: str,
+        segments: List[Union[IndexSegment, Index]],
+        *,
+        commit_message: Optional[str] = None,
     ) -> LanceDataset:
         """
         Commit built index segments as one logical index.
+
+        Parameters
+        ----------
+        index_name: str
+            Name of the logical index.
+        column: str
+            Indexed column name.
+        segments: list of IndexSegment or Index
+            Built uncommitted index segments to commit.
+        commit_message: str, optional
+            Optional commit message to store with the transaction metadata.
         """
-        self._ds.commit_existing_index_segments(index_name, column, segments)
+        self._ds.commit_existing_index_segments(
+            index_name, column, segments, commit_message=commit_message
+        )
         return self
 
     def session(self) -> Session:

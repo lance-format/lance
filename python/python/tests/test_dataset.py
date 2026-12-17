@@ -16276,3 +16276,78 @@ def test_schema_evolution_and_merge_commit_message(tmp_path: Path):
     ds.drop_columns(["reader_col"])
     reopened = lance.dataset(tmp_path / "dataset")
     assert reopened.read_transaction(reopened.version).transaction_properties == {}
+
+
+def test_index_commit_message(tmp_path: Path):
+    base = pa.table(
+        {
+            "id": range(16),
+            "vec": pa.FixedSizeListArray.from_arrays(
+                pa.array([float(i) for i in range(16 * 4)], type=pa.float32()), 4
+            ),
+        }
+    )
+    ds = lance.write_dataset(base, tmp_path / "dataset", max_rows_per_file=8)
+
+    ds.create_scalar_index("id", "BTREE", name="id_idx", commit_message="Create btree")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Create btree"
+    }
+
+    ds.create_scalar_index("id", "BTREE", name="id_idx_none", commit_message=None)
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {}
+
+    ds.drop_index("id_idx_none", commit_message="Drop btree")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Drop btree"
+    }
+
+    ds.create_index(
+        "vec",
+        "IVF_FLAT",
+        name="vec_idx",
+        num_partitions=2,
+        commit_message="Create vector index",
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Create vector index"
+    }
+
+    with pytest.raises(ValueError, match="commit_message"):
+        ds.create_index(
+            "vec",
+            "IVF_FLAT",
+            num_partitions=2,
+            fragment_ids=[0],
+            commit_message="Should fail",
+        )
+    with pytest.raises(ValueError, match="commit_message"):
+        ds.create_scalar_index(
+            "id", "BTREE", fragment_ids=[0], commit_message="Should fail"
+        )
+    with pytest.raises(ValueError, match="commit_message"):
+        ds.create_index_uncommitted(
+            "vec",
+            "IVF_FLAT",
+            num_partitions=2,
+            fragment_ids=[0],
+            commit_message="Should fail",
+        )
+
+    segments = [
+        ds.create_index_uncommitted(
+            "id", "ZONEMAP", name="id_zm", fragment_ids=[fragment.fragment_id]
+        )
+        for fragment in ds.get_fragments()
+    ]
+    ds.commit_existing_index_segments(
+        "id_zm", "id", segments, commit_message="Commit index segments"
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Commit index segments"
+    }
