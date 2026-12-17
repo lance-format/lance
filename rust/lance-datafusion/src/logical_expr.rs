@@ -362,11 +362,15 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
                 }))
             } else if let Some(left_type) = resolve_column_type(left.as_ref(), schema) {
                 match right.as_ref() {
-                    Expr::Literal(..) | Expr::Cast(_) => Ok(Expr::BinaryExpr(BinaryExpr {
-                        left: left.clone(),
-                        op: *op,
-                        right: Box::new(coerce(right, &left_type, schema)?),
-                    })),
+                    Expr::Literal(..) | Expr::Cast(_) => match coerce(right, &left_type, schema) {
+                        Ok(right) => Ok(Expr::BinaryExpr(BinaryExpr {
+                            left: left.clone(),
+                            op: *op,
+                            right: Box::new(right),
+                        })),
+                        Err(_) if is_arithmetic(op) => resolve_nested(expr, schema),
+                        Err(error) => Err(error),
+                    },
                     // Let DataFusion coerce other expressions. Recursively resolving them
                     // can narrow literals to an inner column's type before arithmetic promotes
                     // its operands, for example the 0.5 in `float_col = int_col + 0.5`.
@@ -374,11 +378,15 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
                 }
             } else if let Some(right_type) = resolve_column_type(right.as_ref(), schema) {
                 match left.as_ref() {
-                    Expr::Literal(..) | Expr::Cast(_) => Ok(Expr::BinaryExpr(BinaryExpr {
-                        left: Box::new(coerce(left, &right_type, schema)?),
-                        op: *op,
-                        right: right.clone(),
-                    })),
+                    Expr::Literal(..) | Expr::Cast(_) => match coerce(left, &right_type, schema) {
+                        Ok(left) => Ok(Expr::BinaryExpr(BinaryExpr {
+                            left: Box::new(left),
+                            op: *op,
+                            right: right.clone(),
+                        })),
+                        Err(_) if is_arithmetic(op) => resolve_nested(expr, schema),
+                        Err(error) => Err(error),
+                    },
                     _ => resolve_nested(expr, schema),
                 }
             } else {
@@ -507,6 +515,23 @@ fn resolve_operand(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
         }
         _ => resolve_nested(expr, schema),
     }
+}
+
+/// Whether `op` is arithmetic on its operands. A literal operand of
+/// arithmetic on a column is narrowed to the column's type when it converts,
+/// so `int32_col * 2` stays `Int32`. One that does not, such as the `1.5` in
+/// `int32_col * 1.5` or the `300` in `uint8_col + 300`, is left for DataFusion
+/// to promote, as it is in arithmetic nested in another expression.
+fn is_arithmetic(op: &Operator) -> bool {
+    op.is_numerical_operators()
+        || matches!(
+            op,
+            Operator::BitwiseAnd
+                | Operator::BitwiseOr
+                | Operator::BitwiseXor
+                | Operator::BitwiseShiftLeft
+                | Operator::BitwiseShiftRight
+        )
 }
 
 /// Whether `expr` is a comparison `resolve_expr` narrows a literal operand of.
