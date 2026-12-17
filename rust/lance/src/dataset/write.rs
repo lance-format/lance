@@ -2201,11 +2201,30 @@ mod tests {
         assert_eq!(scan_sorted_ids(&reopened).await, vec![0, 1]);
     }
 
+    /// Base IDs, names and paths must each be unique: a name or path shared by
+    /// two bases would make a later `target_base_names_or_paths` append pick
+    /// one of them by hash order.
+    #[rstest]
+    #[case::duplicate_id((1, "base1", "base1"), (1, "base2", "base2"), "Duplicate explicit base ID 1")]
+    #[case::duplicate_name((0, "analytics", "a"), (0, "analytics", "b"), "Duplicate base name 'analytics'")]
+    #[case::duplicate_path((0, "base1", "shared"), (0, "base2", "shared"), "Duplicate base path")]
     #[tokio::test]
-    async fn test_initial_base_ids_reject_duplicate_explicit_ids() {
+    async fn test_initial_bases_reject_duplicates(
+        #[case] first: (u32, &str, &str),
+        #[case] second: (u32, &str, &str),
+        #[case] expected: &str,
+    ) {
         use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
 
-        let test_uri = "shared-memory://duplicate_initial_base_ids";
+        let test_uri = format!("shared-memory://duplicate_initial_bases_{}", second.1);
+        let base = |(id, name, dir): (u32, &str, &str)| {
+            BasePath::new(
+                id,
+                format!("{test_uri}/{dir}"),
+                Some(name.to_string()),
+                true,
+            )
+        };
         let mut data_gen =
             BatchGenerator::new().col(Box::new(IncrementingInt32::new().named("id".to_owned())));
         let error = Dataset::write(
@@ -2213,29 +2232,17 @@ mod tests {
             &format!("{test_uri}/primary"),
             Some(WriteParams {
                 mode: WriteMode::Create,
-                initial_bases: Some(vec![
-                    BasePath::new(
-                        1,
-                        format!("{test_uri}/base1"),
-                        Some("base1".to_string()),
-                        true,
-                    ),
-                    BasePath::new(
-                        1,
-                        format!("{test_uri}/base2"),
-                        Some("base2".to_string()),
-                        true,
-                    ),
-                ]),
+                initial_bases: Some(vec![base(first), base(second)]),
                 ..Default::default()
             }),
         )
         .await
-        .expect_err("duplicate explicit base IDs must be rejected");
+        .expect_err("duplicate initial bases must be rejected");
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(expected), "{error}");
         assert!(
-            error.to_string().contains("Duplicate explicit base ID 1"),
-            "{error}"
+            Dataset::open(&format!("{test_uri}/primary")).await.is_err(),
+            "a rejected create must not leave a dataset behind"
         );
     }
 
