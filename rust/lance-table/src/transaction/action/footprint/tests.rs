@@ -2389,3 +2389,129 @@ fn test_missing_clustering_key_is_invalid_input_not_a_concurrent_change() {
     );
     assert!(error.to_string().contains("999"), "{error}");
 }
+
+fn check_verdict(ours: &Operation, committed: &[Operation]) -> Verdict {
+    let read = table();
+    let mut latest = read.clone();
+    let mut footprints = vec![];
+    for theirs in committed {
+        let theirs = Transaction::new(latest.version, theirs.clone(), None);
+        let footprint = Footprint::of(&theirs, &read);
+        latest = theirs
+            .build_manifest(Some(&latest), vec![], "tx.txn", &default_build_config())
+            .unwrap()
+            .0;
+        footprints.push(footprint);
+    }
+    let window = Window::new(&read, &latest, footprints);
+    Footprint::of(&Transaction::new(read.version, ours.clone(), None), &read).check(&window)
+}
+
+#[test]
+fn test_composite_key_assertions_across_steps() {
+    let append_local = |token: u32| -> Vec<Action> {
+        vec![
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                id: Ref::Local(token),
+                physical_rows: 3,
+                row_id_meta: None,
+                last_updated_at_version_meta: None,
+                created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: true,
+            })),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(token),
+                    DataFile {
+                        column_indices: vec![0, 1].into(),
+                        ..unbound(field_file(&format!("new-{token}"), A))
+                    },
+                    vec![FieldRef::Committed(A), FieldRef::Committed(C)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
+        ]
+    };
+    let keyed_step = |token: u32, hashes: &[u64]| {
+        let mut actions = append_local(token);
+        actions.push(key_assertion(hashes));
+        actions
+    };
+    let merge_merge = Operation::CompositeOperation(CompositeOperation::new(vec![
+        UserStep::new("mi1", keyed_step(0, &[1, 2])),
+        UserStep::new("mi2", keyed_step(1, &[3, 4])),
+    ]));
+
+    // Disjoint concurrent merge_insert commutes when every inserting step asserted the same keys.
+    let disjoint = set(keyed_step(0, &[5, 6]));
+    assert!(matches!(
+        check_verdict(&disjoint, std::slice::from_ref(&merge_merge)),
+        Verdict::Compatible(_)
+    ));
+
+    // Colliding against either step conflicts.
+    let collide_step0 = set(keyed_step(0, &[2, 7]));
+    assert!(matches!(
+        check_verdict(&collide_step0, std::slice::from_ref(&merge_merge)),
+        Verdict::Conflict(_)
+    ));
+    let collide_step1 = set(keyed_step(0, &[4, 8]));
+    assert!(matches!(
+        check_verdict(&collide_step1, &[merge_merge]),
+        Verdict::Conflict(_)
+    ));
+
+    // A composite with an unguarded append step + a guarded merge_insert step cannot claim
+    // disjointness on the inserted keys, so concurrent merge_insert must conflict.
+    let append_then_merge = Operation::CompositeOperation(CompositeOperation::new(vec![
+        UserStep::new("append", append_local(0)),
+        UserStep::new("mi", keyed_step(1, &[3, 4])),
+    ]));
+    assert!(matches!(
+        check_verdict(&disjoint, &[append_then_merge]),
+        Verdict::Conflict(_)
+    ));
+}
+
+#[test]
+fn test_empty_key_assertion_and_key_schema_evolution_conflicts() {
+    // Pure-update / zero-insert step emitting empty AssertUniqueKeys over committed key field A
+    // still allows concurrent empty-key assertion on updates, while conflicting on unasserted append
+    // or schema redefinition of key column A.
+    let empty_key_step = set(vec![key_assertion(&[])]);
+    let concurrent_reencode_c = reencode_c(0);
+    assert!(matches!(
+        check_verdict(&empty_key_step, &[concurrent_reencode_c]),
+        Verdict::Compatible(_)
+    ));
+    assert!(matches!(
+        check_verdict(&empty_key_step, &[append()]),
+        Verdict::Conflict(_)
+    ));
+
+    let alter_key_a = set(vec![Action::AlterField(
+        AlterField::new(FieldRef::Committed(A)).with_nullable(false),
+    )]);
+    let found = conflict(&set(vec![key_assertion(&[1])]), &[alter_key_a]);
+    assert_eq!(
+        found.cause,
+        ConflictCause::Changed(Part::FieldDefinition(A))
+    );
+
+    let drop_and_add_a = set(vec![
+        Action::DropField(DropField::new(FieldRef::Committed(A))),
+        Action::AddField(AddField::new(
+            0,
+            Field::try_from(&ArrowField::new("a", DataType::Int32, true)).unwrap(),
+        )),
+    ]);
+    let found = conflict(&set(vec![key_assertion(&[1])]), &[drop_and_add_a]);
+    assert_eq!(
+        found.cause,
+        ConflictCause::Changed(Part::FieldDefinition(A))
+    );
+}

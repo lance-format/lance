@@ -366,23 +366,16 @@ impl StagedTransaction {
         Ok(())
     }
 
-    async fn stage_append(
+    pub(super) async fn finalize_step<T>(
         &mut self,
-        written: WrittenFragments,
         artifacts: CommitArtifacts,
-    ) -> Result<()> {
-        if written.fragments.is_empty() {
-            return Ok(());
-        }
-        match self
-            .state
-            .changes
-            .stage_appended_fragments(written.fragments)
-        {
-            Ok(_) => {
+        result: Result<T>,
+    ) -> Result<T> {
+        match result {
+            Ok(value) => {
                 self.state.artifacts.extend(artifacts);
                 self.state.staged_dataset = None;
-                Ok(())
+                Ok(value)
             }
             Err(err) => {
                 artifacts
@@ -394,6 +387,23 @@ impl StagedTransaction {
                 Err(err)
             }
         }
+    }
+
+    async fn stage_append(
+        &mut self,
+        written: WrittenFragments,
+        artifacts: CommitArtifacts,
+    ) -> Result<()> {
+        if written.fragments.is_empty() {
+            return Ok(());
+        }
+        let staged = (|| {
+            let mut step = self.state.changes.step("append");
+            step.add_fragments(written.fragments)?;
+            step.commit()?;
+            Ok(())
+        })();
+        self.finalize_step(artifacts, staged).await
     }
 
     /// Set retries, timeout, properties, or a commit handler, then publish.

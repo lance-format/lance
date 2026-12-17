@@ -827,6 +827,12 @@ impl WorkingManifest {
             .uses_stable_row_ids()
             .then_some(current_manifest.next_row_id);
         self.assign_row_ids_to_new_fragments(&mut next_row_id, new_version)?;
+        if self.unvalidated.pins_base_version && current_manifest.version != self.read_version {
+            return Err(ApplyError::rejected(format!(
+                "operation pins read version {} and cannot rebase onto version {}",
+                self.read_version, current_manifest.version
+            )));
+        }
         self.take_row_id_reservation(&mut next_row_id)?;
         self.take_fragment_id_reservation()?;
         let mut fragments = self.build_fragments()?;
@@ -1045,7 +1051,7 @@ impl WorkingManifest {
         Ok((manifest, indices))
     }
 
-    pub(super) fn uses_stable_row_ids(&self) -> bool {
+    pub fn uses_stable_row_ids(&self) -> bool {
         self.current_manifest.uses_stable_row_ids()
     }
 
@@ -1189,8 +1195,46 @@ impl WorkingManifest {
         Arc::clone(&self.spilled_row_lineage)
     }
 
-    pub(super) fn schema(&self) -> &Schema {
+    /// Spilled row lineage loaded ahead of this working manifest.
+    pub(crate) fn spilled_row_lineage_ref(&self) -> &SpilledRowLineage {
+        &self.spilled_row_lineage
+    }
+
+    pub fn schema(&self) -> &Schema {
         &self.schema
+    }
+
+    pub(crate) fn live_fragments(&self) -> Result<Vec<Fragment>> {
+        self.build_fragments().map_err(Error::from)
+    }
+
+    pub(crate) fn local_fragment_ids(&self) -> HashMap<u64, u32> {
+        self.fragment_tokens
+            .iter()
+            .map(|(&token, &id)| (id, token))
+            .collect()
+    }
+
+    pub(crate) fn base_ref_for_id(&self, base_id: u32) -> Ref {
+        if let Some(token) = self
+            .base_tokens
+            .iter()
+            .find_map(|(&token, &allocated)| (allocated == base_id).then_some(token))
+        {
+            return Ref::Local(token);
+        }
+        Ref::Committed(u64::from(base_id))
+    }
+
+    pub(crate) fn field_ref_for_id(&self, field_id: i32) -> FieldRef {
+        if let Some(token) = self
+            .field_tokens
+            .iter()
+            .find_map(|(&token, &allocated)| (allocated == field_id).then_some(token))
+        {
+            return FieldRef::Local(token);
+        }
+        FieldRef::Committed(field_id)
     }
 
     pub(super) fn schema_mut(&mut self) -> &mut Schema {
@@ -1995,49 +2039,129 @@ impl WorkingManifest {
     /// this operation, or twice within one fragment -- is rejected too.
     fn validate_supplied_row_ids(&self) -> ApplyResult<()> {
         let reserved_below = self.read_marks.next_row_id.unwrap_or(0);
-        let mut supplied: Vec<(u64, RoaringTreemap)> = Vec::new();
-        for fragment in self.added_fragments() {
-            // A spilled sequence lives in a file, which this synchronous path
-            // has no way to read; it goes unchecked.
-            let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
-                continue;
-            };
-            let sequence = read_row_ids(data).map_err(ApplyError::rejection)?;
-            let row_ids = sequence.to_treemap();
-            // The treemap collapses repeats, so only a shorter treemap means a
-            // repeat worth paying a second pass to name.
-            let mut seen = RoaringTreemap::new();
-            if row_ids.len() != sequence.len()
-                && let Some(duplicate) = sequence.iter().find(|row_id| !seen.insert(*row_id))
-            {
-                return Err(ApplyError::rejected(format!(
-                    "fragment {} carries row id {duplicate} more than once; a row id names one \
-                     row",
-                    fragment.id
-                )));
-            }
-            for (other, other_row_ids) in &supplied {
-                if let Some(shared) = (&row_ids & other_row_ids).min() {
-                    return Err(ApplyError::rejected(format!(
-                        "fragment {} carries row id {shared}, which fragment {other} also added in \
-                         this operation carries; a row id names one row",
-                        fragment.id
-                    )));
+        let can_reclaim_provisional =
+            self.uses_stable_row_ids() && self.current_manifest.version == self.read_version;
+        let mut provisional_cursor = reserved_below;
+        let mut reclaimable = rangemap::RangeSet::new();
+        let mut live_supplied: Vec<(u64, RoaringTreemap)> = Vec::new();
+
+        for slot in self.added_fragment_order.iter() {
+            match slot {
+                AddedFragment::Removed { fresh_row_ids } => {
+                    if can_reclaim_provisional && *fresh_row_ids > 0 {
+                        let end = advance_row_id_counter(provisional_cursor, *fresh_row_ids)
+                            .map_err(ApplyError::rejection)?;
+                        reclaimable.insert(provisional_cursor..end);
+                        provisional_cursor = end;
+                    }
                 }
-            }
-            let Some(range) = sequence.row_id_range() else {
-                continue;
-            };
-            supplied.push((fragment.id, row_ids));
-            if *range.end() >= reserved_below {
-                return Err(ApplyError::rejected(format!(
-                    "fragment {} is added carrying row id {}, which no commit has reserved as of \
-                     the read version: only ids below {reserved_below} are reserved. Reserve a \
-                     range with ReserveRowIds and read the committed manifest's next_row_id back \
-                     before supplying row ids.",
-                    fragment.id,
-                    range.end()
-                )));
+                AddedFragment::Present(id) => {
+                    let Some(fragment) = self.fragments.get_unmasked(*id) else {
+                        continue;
+                    };
+                    let deleted_offsets = match fragment
+                        .deletion_file
+                        .as_ref()
+                        .and_then(|file| file.inline.as_ref())
+                    {
+                        Some(encoded) => Some(
+                            RoaringBitmap::deserialize_from(&encoded[..]).map_err(|error| {
+                                ApplyError::rejected(format!(
+                                    "failed to decode inline deletion vector for fragment {}: \
+                                     {error}",
+                                    fragment.id
+                                ))
+                            })?,
+                        ),
+                        None => None,
+                    };
+
+                    let supplied_len = if let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta
+                    {
+                        let sequence = read_row_ids(data).map_err(ApplyError::rejection)?;
+                        let all_row_ids = sequence.to_treemap();
+                        // The treemap collapses repeats, so only a shorter treemap means a
+                        // repeat worth paying a second pass to name.
+                        let mut seen = RoaringTreemap::new();
+                        if all_row_ids.len() != sequence.len()
+                            && let Some(duplicate) =
+                                sequence.iter().find(|row_id| !seen.insert(*row_id))
+                        {
+                            return Err(ApplyError::rejected(format!(
+                                "fragment {} carries row id {duplicate} more than once; a row id \
+                                 names one row",
+                                fragment.id
+                            )));
+                        }
+
+                        // Exclude only known-deleted inline offsets from cross-fragment live checks;
+                        // when deletions live externally (None), treat all offsets as potentially live
+                        // so cross-fragment duplicates cannot slip past unchecked.
+                        let live_row_ids = match &deleted_offsets {
+                            Some(bitmap) => {
+                                let mut live = RoaringTreemap::new();
+                                for (offset, row_id) in sequence.iter().enumerate() {
+                                    let is_deleted = u32::try_from(offset)
+                                        .ok()
+                                        .is_some_and(|off| bitmap.contains(off));
+                                    if !is_deleted {
+                                        live.insert(row_id);
+                                    }
+                                }
+                                live
+                            }
+                            None => all_row_ids,
+                        };
+
+                        for (other, other_row_ids) in &live_supplied {
+                            if let Some(shared) = (&live_row_ids & other_row_ids).min() {
+                                return Err(ApplyError::rejected(format!(
+                                    "fragment {} carries row id {shared}, which fragment {other} \
+                                     also added in this operation carries; a row id names one row",
+                                    fragment.id
+                                )));
+                            }
+                        }
+
+                        for row_id in sequence.iter() {
+                            if row_id >= reserved_below && !reclaimable.contains(&row_id) {
+                                return Err(ApplyError::rejected(format!(
+                                    "fragment {} is added carrying row id {row_id}, which no \
+                                     commit has reserved as of the read version: only ids below \
+                                     {reserved_below} are reserved. Reserve a range with \
+                                     ReserveRowIds and read the committed manifest's next_row_id \
+                                     back before supplying row ids.",
+                                    fragment.id
+                                )));
+                            }
+                        }
+
+                        for row_id in live_row_ids.iter() {
+                            remove_row_id(&mut reclaimable, row_id);
+                        }
+                        if !live_row_ids.is_empty() {
+                            live_supplied.push((fragment.id, live_row_ids));
+                        }
+                        sequence.len() as u64
+                    } else {
+                        0
+                    };
+
+                    if can_reclaim_provisional {
+                        let fresh = fresh_row_id_count(fragment)?;
+                        if fresh > 0 {
+                            reclaim_fresh_provisional_ids(
+                                &mut reclaimable,
+                                provisional_cursor,
+                                supplied_len,
+                                fresh,
+                                deleted_offsets.as_ref(),
+                            )?;
+                            provisional_cursor = advance_row_id_counter(provisional_cursor, fresh)
+                                .map_err(ApplyError::rejection)?;
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -2101,6 +2225,43 @@ impl WorkingManifest {
         }
         self.take_row_id_reservation(&mut next_row_id)
     }
+}
+
+fn insert_row_id(set: &mut rangemap::RangeSet<u64>, row_id: u64) {
+    if let Some(next) = row_id.checked_add(1) {
+        set.insert(row_id..next);
+    }
+}
+
+fn remove_row_id(set: &mut rangemap::RangeSet<u64>, row_id: u64) {
+    if let Some(next) = row_id.checked_add(1) {
+        set.remove(row_id..next);
+    }
+}
+
+fn reclaim_fresh_provisional_ids(
+    reclaimable: &mut rangemap::RangeSet<u64>,
+    start: u64,
+    supplied_len: u64,
+    fresh: u64,
+    deleted_offsets: Option<&RoaringBitmap>,
+) -> ApplyResult<()> {
+    // Only inline deletion bitmaps give exact deleted offsets without I/O.
+    // External deletion files leave fresh provisional IDs non-reclaimable.
+    let Some(deleted_offsets) = deleted_offsets else {
+        return Ok(());
+    };
+    let end = advance_row_id_counter(start, fresh).map_err(ApplyError::rejection)?;
+    for offset in deleted_offsets.iter() {
+        let off = u64::from(offset);
+        if off >= supplied_len && off < supplied_len.saturating_add(fresh) {
+            let rid = start + (off - supplied_len);
+            if rid < end {
+                insert_row_id(reclaimable, rid);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reject a fragment that stores no data for a non-nullable field: it would
@@ -5748,5 +5909,300 @@ mod tests {
             ApplyError::Rejected { error, .. }
                 if error.to_string().contains("mixes row-ID and row-address")
         ));
+    }
+
+    #[test]
+    fn test_external_deletion_does_not_make_live_provisional_row_ids_reclaimable() {
+        let config = default_build_config();
+        let base = Arc::new(frag_reuse::table(2, true));
+        let start = base.next_row_id;
+        let working = WorkingManifest::at_read_version(base, Vec::new(), &config).unwrap();
+
+        let step1 = UserStep::new(
+            "append_3",
+            vec![
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(0),
+                    physical_rows: 3,
+                    row_id_meta: None,
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        one_column_file("staged_3.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        );
+        let working = working.apply_step_checked(&step1).unwrap();
+
+        let external_dv = crate::format::DeletionFile {
+            read_version: 1,
+            id: 99,
+            file_type: crate::format::DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: Some("_deletions/staged_external.bin".into()),
+            inline: None,
+        };
+        let step2 = UserStep::new(
+            "external_delete_and_reuse_live_provisional",
+            vec![
+                Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(Ref::Local(0), external_dv, None, true)
+                        .unwrap(),
+                ),
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(1),
+                    physical_rows: 1,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[start + 2][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(1),
+                        one_column_file("staged_reuse.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        );
+        let Err(err) = working.apply_step_checked(&step2) else {
+            panic!("reusing live provisional row id must fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("no commit has reserved as of the read version"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_inline_deletion_reclaims_exact_provisional_row_ids_only() {
+        let config = default_build_config();
+        let base = Arc::new(frag_reuse::table(2, true));
+        let start = base.next_row_id;
+        let working = WorkingManifest::at_read_version(base, Vec::new(), &config).unwrap();
+
+        let step1 = UserStep::new(
+            "append_3",
+            vec![
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(0),
+                    physical_rows: 3,
+                    row_id_meta: None,
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        one_column_file("staged_3.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        );
+        let working = working.apply_step_checked(&step1).unwrap();
+
+        let mut deleted = RoaringBitmap::new();
+        deleted.insert(0);
+        let mut inline_bytes = Vec::new();
+        deleted.serialize_into(&mut inline_bytes).unwrap();
+        let inline_dv = crate::format::DeletionFile {
+            read_version: 1,
+            id: 0,
+            file_type: crate::format::DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: Some(inline_bytes.into()),
+        };
+
+        // Offset 0 (row id `start`) is deleted inline, so `start` can be reused;
+        // offset 2 (`start + 2`) is still live, so reusing it is rejected.
+        let step_live_reject = UserStep::new(
+            "reuse_live",
+            vec![
+                Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        Ref::Local(0),
+                        inline_dv.clone(),
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(1),
+                    physical_rows: 1,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[start + 2][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(1),
+                        one_column_file("bad_reuse.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        );
+        let Err(err) = working.apply_step_checked(&step_live_reject) else {
+            panic!("reusing live provisional row id must fail");
+        };
+        assert!(
+            err.to_string()
+                .contains("no commit has reserved as of the read version"),
+            "{err}"
+        );
+
+        let step_deleted_ok = UserStep::new(
+            "reuse_deleted",
+            vec![
+                Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(Ref::Local(0), inline_dv, None, true)
+                        .unwrap(),
+                ),
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(1),
+                    physical_rows: 1,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[start][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(1),
+                        one_column_file("good_reuse.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        );
+        let working = working.apply_step_checked(&step_deleted_ok).unwrap();
+        let (manifest, _) = working.build_manifest().unwrap();
+        assert_eq!(manifest.next_row_id, start + 3);
+    }
+
+    #[test]
+    fn test_cross_fragment_duplicate_check_still_runs_with_external_deletion_file() {
+        let mut base = frag_reuse::table(2, true);
+        let config = default_build_config();
+        // Reserve row ids 10..20 at the read version so both fragments carry reserved ids.
+        let manifest = apply(&base, vec![Action::ReserveRowIds(ReserveRowIds::new(20))]).unwrap();
+        let base_next = manifest.next_row_id;
+        assert!(base_next >= 20);
+        base = manifest;
+        let working =
+            WorkingManifest::at_read_version(Arc::new(base), Vec::new(), &config).unwrap();
+
+        let external_dv = crate::format::DeletionFile {
+            read_version: 1,
+            id: 77,
+            file_type: crate::format::DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: Some("_deletions/ext.bin".into()),
+            inline: None,
+        };
+        let step = UserStep::new(
+            "duplicate_with_external_dv",
+            vec![
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(0),
+                    physical_rows: 2,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[10, 11][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        one_column_file("a.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(Ref::Local(0), external_dv, None, true)
+                        .unwrap(),
+                ),
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(1),
+                    physical_rows: 2,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[11, 12][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(1),
+                        one_column_file("b.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        );
+        let Err(err) = working.apply_step_checked(&step) else {
+            panic!("cross-fragment duplicate row id must fail");
+        };
+        assert!(err.to_string().contains("carries row id 11"), "{err}");
     }
 }
