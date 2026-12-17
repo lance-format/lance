@@ -1059,6 +1059,7 @@ impl Table {
                 uri,
                 session,
                 prefetched_tail,
+                on_manifest_open,
             )
             .await;
         }
@@ -1080,6 +1081,7 @@ impl Table {
                             uri,
                             session,
                             prefetched_tail,
+                            on_manifest_open,
                         )
                         .await?;
                         Ok(loads::LoadedManifest {
@@ -1102,6 +1104,7 @@ impl Table {
         uri: &str,
         session: &TableSession,
         prefetched_tail: Option<PrefetchedManifestTail>,
+        on_manifest_open: fn(),
     ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
         let has_prefetched_tail = prefetched_tail.is_some();
         let read = ManifestRead::Ordinary(prefetched_tail.map_or(
