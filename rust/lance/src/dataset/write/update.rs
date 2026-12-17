@@ -2380,7 +2380,7 @@ mod tests {
             .as_primitive::<UInt32Type>()
             .values()
             .iter()
-            .cloned()
+            .copied()
             .collect::<Vec<_>>();
         ids.sort();
         assert_eq!(ids, vec![0, 1, 2],);
@@ -2599,17 +2599,17 @@ mod tests {
             orig_row_ids
                 .values()
                 .iter()
-                .cloned()
+                .copied()
                 .collect::<HashSet<_>>(),
             updated_row_ids
                 .values()
                 .iter()
-                .cloned()
+                .copied()
                 .collect::<HashSet<_>>()
         );
         assert_eq!(
-            orig_ids.values().iter().cloned().collect::<HashSet<_>>(),
-            updated_ids.values().iter().cloned().collect::<HashSet<_>>()
+            orig_ids.values().iter().copied().collect::<HashSet<_>>(),
+            updated_ids.values().iter().copied().collect::<HashSet<_>>()
         );
 
         for i in 0..orig_row_ids.len() {

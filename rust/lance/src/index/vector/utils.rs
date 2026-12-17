@@ -1826,7 +1826,7 @@ fn random_ranges(
         let starting_bins = (0..num_bins).choose_multiple(&mut rng, min_sample_size);
         let mut seen = starting_bins
             .iter()
-            .cloned()
+            .copied()
             .collect::<std::collections::HashSet<_>>();
 
         let additional = std::iter::from_fn(move || {

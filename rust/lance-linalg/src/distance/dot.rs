@@ -1649,8 +1649,8 @@ mod tests {
     fn max_error<T: Float + AsPrimitive<f64>>(x: &[f64], y: &[f64]) -> f32 {
         let dot = x
             .iter()
-            .cloned()
-            .zip(y.iter().cloned())
+            .copied()
+            .zip(y.iter().copied())
             .map(|(x, y)| x.abs() * y.abs())
             .sum::<f64>();
         let k = (2 * x.len()).saturating_sub(1) as f64;
