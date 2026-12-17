@@ -10,6 +10,7 @@ use arrow_schema::SchemaRef;
 use datafusion::functions_aggregate::{
     average::Avg,
     count::Count,
+    first_last::{FirstValue, LastValue},
     min_max::{Max, Min},
     sum::Sum,
 };
@@ -104,9 +105,14 @@ impl Scanner {
     ///
     /// As in a single scan, these functions validate an internal `ORDER BY`
     /// but do not sort their inputs. A null sort key does not exclude a row.
-    /// Scanner-level ordering and order-sensitive aggregates such as
-    /// `FIRST_VALUE` are unsupported.
     /// Floating-point sums and means can round differently across splits.
+    ///
+    /// `FIRST_VALUE` and `LAST_VALUE` require an explicit `ORDER BY` and do
+    /// not support `DISTINCT`. Workers send the selected value and its sort
+    /// keys. Tied rows can win in any order, so include a unique final key
+    /// for reproducible results. `IGNORE NULLS` skips null values, not null
+    /// sort keys. Sort keys cannot contain Arrow unions. Ordering the whole
+    /// scan remains unsupported.
     ///
     /// Exact `DISTINCT` counts, sums and means exchange sets of values per group
     /// and measure. Split caps do not bound state size or merge memory. Values
@@ -121,16 +127,16 @@ impl Scanner {
     /// # use futures::{stream, StreamExt, TryStreamExt};
     /// # use lance::{Dataset, Result};
     /// # use lance::dataset::scanner::{AggregateExpr, SplitOptions};
-    /// use lance::deps::datafusion::functions_aggregate::{average::avg, count::count};
+    /// use lance::deps::datafusion::functions_aggregate::{average::avg, first_last::last_value};
     /// use lance::deps::datafusion::logical_expr::{ExprFunctionExt, col};
     /// # async fn example(dataset: &Dataset) -> Result<()> {
     /// let mut scan = dataset.scan();
-    /// let order = col("ts").sort(true, false);
+    /// let order = vec![col("ts").sort(true, false), col("id").sort(true, false)];
     /// scan.filter("price > 0")?.aggregate(AggregateExpr::datafusion(
     ///     vec![col("category")],
     ///     vec![
-    ///         count(col("price")).order_by(vec![order.clone()]).build()?.alias("n"),
-    ///         avg(col("price")).order_by(vec![order]).build()?.alias("mean"),
+    ///         last_value(col("price"), order.clone()).alias("last_price"),
+    ///         avg(col("price")).order_by(order).build()?.alias("mean"),
     ///     ],
     /// ))?;
     /// let plan = scan.plan_aggregate_splits(&SplitOptions::default()).await?;
@@ -214,6 +220,25 @@ impl Scanner {
             // A user-defined function can share a built-in's name without sharing
             // its merge semantics.
             let implementation = function.func.inner();
+            let arity = function.params.args.len();
+            if implementation.is::<FirstValue>() || implementation.is::<LastValue>() {
+                if arity != 1 {
+                    return Err(Error::invalid_input(format!(
+                        "cannot split aggregate {expr}: expected one argument, got {arity}"
+                    )));
+                }
+                if function.params.order_by.is_empty() {
+                    return Err(Error::not_supported(format!(
+                        "cannot split aggregate {expr}: FIRST_VALUE and LAST_VALUE require ORDER BY"
+                    )));
+                }
+                if function.params.distinct {
+                    return Err(Error::not_supported(format!(
+                        "cannot split aggregate {expr}: FIRST_VALUE and LAST_VALUE do not support DISTINCT"
+                    )));
+                }
+                continue;
+            }
             if !(implementation.is::<Count>()
                 || implementation.is::<Sum>()
                 || implementation.is::<Min>()
@@ -221,10 +246,9 @@ impl Scanner {
                 || implementation.is::<Avg>())
             {
                 return Err(Error::not_supported(format!(
-                    "cannot split aggregate {expr}: expected COUNT, SUM, MIN, MAX or AVG"
+                    "cannot split aggregate {expr}: expected COUNT, SUM, MIN, MAX, AVG, or ordered FIRST_VALUE or LAST_VALUE"
                 )));
             }
-            let arity = function.params.args.len();
             if function.params.distinct && arity > 1 && !implementation.is::<Count>() {
                 return Err(Error::invalid_input(format!(
                     "cannot split aggregate {expr}: DISTINCT requires one argument, got {arity}"

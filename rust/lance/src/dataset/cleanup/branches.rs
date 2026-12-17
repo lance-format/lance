@@ -4,7 +4,9 @@
 //! Branch retention and cascaded cleanup.
 
 use super::expiry::VersionExpiry;
-use super::inspection::{is_removed_detached_version, read_listed_manifest};
+use super::inspection::{
+    ManifestBudget, is_removed_detached_version, needs_full_index_metadata, read_listed_manifest,
+};
 use super::locations::remove_prefix;
 use super::{CleanupAction, CleanupInspection, CleanupOperation, CleanupTask, DeleteExecution};
 use crate::Dataset;
@@ -39,6 +41,7 @@ pub(super) fn cascade_branch_task<'a>(
     ignored_manifests: super::ManifestPlan,
     delete_execution: Option<Arc<DeleteExecution>>,
     managed_scan_permits: Option<Arc<Semaphore>>,
+    manifest_budget: Option<Arc<ManifestBudget>>,
 ) -> Result<CleanupTask<'a>> {
     operation.policy.clean_referenced_branches = false;
     operation.policy.error_if_tagged_old_versions = false;
@@ -53,6 +56,7 @@ pub(super) fn cascade_branch_task<'a>(
         false,
         delete_execution,
         managed_scan_permits,
+        manifest_budget,
     )
 }
 
@@ -266,9 +270,10 @@ impl<'a> CleanupTask<'a> {
             location,
             branch_root,
             inspect_lineage,
+            None,
         )
         .await;
-        let (manifest, indexes) = match manifest_and_indexes {
+        let (manifest, indexes, _) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
             Err(error)
                 if !matches!(self.action, CleanupAction::DistributedScan)
@@ -312,10 +317,14 @@ impl<'a> CleanupTask<'a> {
         // parent row maps invisibly.
         let mut branch_parent_map_ids: Vec<String> = Vec::new();
         let mut fri_unresolvable = false;
-        for index in indexes.iter() {
-            if index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
-                && index.index_version != 0
-            {
+        for entry in indexes.iter() {
+            if needs_full_index_metadata(&entry.summary) {
+                let index = entry.metadata.as_ref().ok_or_else(|| {
+                    Error::internal(format!(
+                        "selective index read did not decode fragment reuse entry {}",
+                        entry.summary.uuid
+                    ))
+                })?;
                 match self
                     .branch_frag_reuse_parent_map_ids(
                         branch_root,
@@ -328,7 +337,7 @@ impl<'a> CleanupTask<'a> {
                     Ok(map_ids) => branch_parent_map_ids.extend(map_ids),
                     Err(error) if is_detached_version(manifest.version) && error.is_not_found() => {
                         warn!(target: "lance::dataset::cleanup",
-                            entry_uuid = %index.uuid,
+                            entry_uuid = %entry.summary.uuid,
                             error = %error,
                             "Skipping a fragment reuse index entry of a branch's detached \
                              version whose content is missing"
@@ -336,7 +345,7 @@ impl<'a> CleanupTask<'a> {
                     }
                     Err(error) => {
                         warn!(target: "lance::dataset::cleanup",
-                            entry_uuid = %index.uuid,
+                            entry_uuid = %entry.summary.uuid,
                             error = %error,
                             "Cannot resolve the row-map references of a branch's fragment \
                              reuse index entry; skipping _fri garbage collection for this run"
@@ -401,9 +410,9 @@ impl<'a> CleanupTask<'a> {
                 is_referenced = true;
             }
         }
-        for index in indexes {
-            if parent_base_ids.contains(&index.base_id) {
-                let uuid_str = index.uuid.to_string();
+        for entry in indexes {
+            if parent_base_ids.contains(&entry.summary.base_id) {
+                let uuid_str = entry.summary.uuid.to_string();
                 inspection.referenced_files.index_uuids.insert(uuid_str);
                 is_referenced = true;
             }

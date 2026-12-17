@@ -1245,6 +1245,11 @@ class LanceDataset(pa.dataset.Dataset):
                 builder = builder.full_text_search(full_text_query)
             elif isinstance(full_text_query, dict):
                 builder = builder.full_text_search(**full_text_query)
+            else:
+                raise TypeError(
+                    "full_text_query must be a str, FullTextQuery, or dict; "
+                    f"got {type(full_text_query).__name__}"
+                )
         if nearest is not None:
             if isinstance(nearest, MinHashQuery):
                 builder = builder.minhash_search(nearest)

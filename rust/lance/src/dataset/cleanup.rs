@@ -62,6 +62,7 @@ pub(crate) use deletion::calculate_duration;
 use deletion::{create_delete_limiter, validate_delete_concurrency, validate_delete_rate_limit};
 use expiry::VersionExpiry;
 pub use external_merge::PayloadMergeConfig;
+use inspection::ManifestBudget;
 use managed_blobs::ManagedScanKey;
 use policy::build_cleanup_operation;
 use retention::validate_retention_policy;
@@ -73,7 +74,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{FutureExt, TryStreamExt, stream::FuturesUnordered};
 use lance_core::{
     Error, Result,
-    utils::tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS},
+    utils::{
+        tokio::get_num_compute_intensive_cpus,
+        tracing::{DATASET_CLEANING_EVENT, TRACE_DATASET_EVENTS},
+    },
 };
 use lance_io::object_store::ObjectStore;
 use lance_table::{
@@ -425,6 +429,9 @@ struct CleanupTask<'a> {
     // Shared by every manifest and cascaded branch in this run, including previews.
     tags: Arc<RetentionTags>,
     managed_scan_permits: Arc<Semaphore>,
+    // Bounds the encoded bytes of the manifests `process_manifests` holds decoded
+    // at once, across this run and its cascaded branches, including previews.
+    manifest_budget: Arc<ManifestBudget>,
     delete_execution: Option<Arc<DeleteExecution>>,
     dataset: &'a Dataset,
     policy: CleanupPolicy,
@@ -842,9 +849,11 @@ impl<'a> CleanupTask<'a> {
             include_referenced_branches,
             None,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_ignored_manifests(
         operation: &CleanupOperation<'a>,
         action: CleanupAction,
@@ -853,6 +862,7 @@ impl<'a> CleanupTask<'a> {
         include_referenced_branches: bool,
         mut delete_execution: Option<Arc<DeleteExecution>>,
         managed_scan_permits: Option<Arc<Semaphore>>,
+        manifest_budget: Option<Arc<ManifestBudget>>,
     ) -> Result<Self> {
         if let Some(rules) = &operation.retention_policy {
             validate_retention_policy(rules)?;
@@ -899,6 +909,8 @@ impl<'a> CleanupTask<'a> {
                 .map_err(|_| Error::invalid_input("Unverified minimum age is too large"))?,
             tags: Arc::default(),
             managed_scan_permits,
+            manifest_budget: manifest_budget
+                .unwrap_or_else(|| Arc::new(ManifestBudget::new(get_num_compute_intensive_cpus()))),
             delete_execution,
             dataset: operation.dataset,
             policy: operation.policy.clone(),
@@ -986,6 +998,7 @@ impl<'a> CleanupTask<'a> {
                         self.ignored_manifests.clone(),
                         self.delete_execution.clone(),
                         Some(self.managed_scan_permits.clone()),
+                        Some(self.manifest_budget.clone()),
                     )?;
                     child.inventory = self.inventory.clone();
                     child.discovery_start = self.discovery_start;
@@ -1291,6 +1304,7 @@ pub async fn cleanup_cascade_branch(
         operation,
         CleanupAction::Execute,
         ManifestPlan::default(),
+        None,
         None,
         None,
     )?

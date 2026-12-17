@@ -414,13 +414,14 @@ mod tests {
     use datafusion::functions::core::named_struct;
     use datafusion::functions::math::expr_fn::random;
     use datafusion::functions_aggregate::{
+        array_agg::array_agg,
         average::{avg, avg_distinct},
         count::{count, count_distinct, count_udaf},
-        first_last::first_value,
+        first_last::{first_value, first_value_udaf, last_value, last_value_udaf},
         min_max::{max, min},
         sum::{sum, sum_distinct, sum_udaf},
     };
-    use datafusion::logical_expr::{ExprFunctionExt, cast, col, lit};
+    use datafusion::logical_expr::{ExprFunctionExt, cast, col, expr::NullTreatment, lit};
     use futures::{StreamExt, TryStreamExt, stream};
     use lance_arrow::json::{JsonArray, is_arrow_json_field, is_json_field, json_field};
     use lance_datagen::{Dimension, array, gen_batch};
@@ -839,15 +840,7 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::whole_files(4)]
-    #[case::cut_files(3)]
-    #[case::packed_files(8)]
-    #[tokio::test]
-    async fn distinct_aggregates_merge_values_per_group_and_filter(
-        #[case] cap: u64,
-        #[values(false, true)] grouped: bool,
-    ) {
+    async fn aggregate_split_dataset() -> Dataset {
         // Group A's first 4 fails the filter, the second passes. B has only
         // null values. The scan excludes the deleted 100 and the filtered 200.
         // The first 4 still contributes to COUNT(x) despite its null sort key.
@@ -903,6 +896,51 @@ mod tests {
         .await
         .unwrap();
         dataset.delete("id = 9").await.unwrap();
+        dataset
+    }
+
+    async fn merge_splits_via_ipc(scan: &Scanner, cap: u64) -> RecordBatch {
+        let plan = scan
+            .plan_aggregate_splits(&row_cap(Some(cap)))
+            .await
+            .unwrap();
+        assert_eq!(plan.splits().iter().any(|split| split.len() > 1), cap == 8);
+        assert_eq!(
+            plan.splits().iter().flatten().any(|s| s.row_offset > 0),
+            cap == 3
+        );
+        // Exchange all states through a single Arrow IPC stream, including
+        // multiple batches of the same group and variable-width list fields.
+        let mut writer = StreamWriter::try_new(Vec::new(), &plan.partial_schema()).unwrap();
+        for split in plan.splits().iter().rev() {
+            let mut worker = scan.execute_aggregate_split(split).await.unwrap();
+            while let Some(batch) = worker.try_next().await.unwrap() {
+                assert_eq!(batch.schema(), plan.partial_schema());
+                writer.write(&batch).unwrap();
+            }
+        }
+        let bytes = writer.into_inner().unwrap();
+        let reader = StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
+        let output = plan
+            .merge(stream::iter(reader.map(|b| Ok(b.unwrap()))))
+            .unwrap();
+        concat_batches(
+            &output.schema(),
+            &output.try_collect::<Vec<_>>().await.unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[rstest]
+    #[case::whole_files(4)]
+    #[case::cut_files(3)]
+    #[case::packed_files(8)]
+    #[tokio::test]
+    async fn distinct_aggregates_merge_values_per_group_and_filter(
+        #[case] cap: u64,
+        #[values(false, true)] grouped: bool,
+    ) {
+        let dataset = aggregate_split_dataset().await;
         let pairs = count_udaf().call(vec![col("x"), col("tag")]);
         let ordered = |expr: Expr| {
             expr.order_by(vec![
@@ -980,35 +1018,7 @@ mod tests {
                 ],
             ))
             .unwrap();
-        let plan = scan
-            .plan_aggregate_splits(&row_cap(Some(cap)))
-            .await
-            .unwrap();
-        assert_eq!(plan.splits().iter().any(|split| split.len() > 1), cap == 8);
-        assert_eq!(
-            plan.splits().iter().flatten().any(|s| s.row_offset > 0),
-            cap == 3
-        );
-        // Exchange all states through a single Arrow IPC stream, including
-        // multiple batches of the same group and variable-width list fields.
-        let mut writer = StreamWriter::try_new(Vec::new(), &plan.partial_schema()).unwrap();
-        for split in plan.splits().iter().rev() {
-            let mut worker = scan.execute_aggregate_split(split).await.unwrap();
-            while let Some(batch) = worker.try_next().await.unwrap() {
-                assert_eq!(batch.schema(), plan.partial_schema());
-                writer.write(&batch).unwrap();
-            }
-        }
-        let bytes = writer.into_inner().unwrap();
-        let reader = StreamReader::try_new(std::io::Cursor::new(bytes), None).unwrap();
-        let output = plan
-            .merge(stream::iter(reader.map(|b| Ok(b.unwrap()))))
-            .unwrap();
-        let merged = concat_batches(
-            &output.schema(),
-            &output.try_collect::<Vec<_>>().await.unwrap(),
-        )
-        .unwrap();
+        let merged = merge_splits_via_ipc(&scan, cap).await;
         let single = scan.try_into_batch().await.unwrap();
         if grouped {
             let sort = |batch: &RecordBatch| {
@@ -1067,6 +1077,218 @@ mod tests {
             .unwrap();
             assert_eq!(merged.columns(), expected.columns());
         }
+    }
+
+    #[rstest]
+    #[case::whole_files(4)]
+    #[case::cut_files(3)]
+    #[case::packed_files(8)]
+    #[tokio::test]
+    async fn first_last_merge_candidates_by_key(
+        #[case] cap: u64,
+        #[values(false, true)] grouped: bool,
+    ) -> Result<()> {
+        let dataset = aggregate_split_dataset().await;
+        let keys = vec![col("t").sort(true, false), col("id").sort(true, false)];
+        let reverse = vec![col("t").sort(false, true), col("id").sort(false, true)];
+        let measures = vec![
+            first_value(col("id"), keys.clone()).alias("first_id"),
+            last_value(col("id"), keys.clone()).alias("last_id"),
+            first_value(col("x"), keys.clone()).alias("first_x"),
+            last_value(col("x"), keys.clone()).alias("last_x"),
+            first_value_udaf()
+                .call(vec![col("x")])
+                .order_by(keys.clone())
+                .null_treatment(NullTreatment::IgnoreNulls)
+                .build()?
+                .alias("first_present"),
+            last_value_udaf()
+                .call(vec![col("x")])
+                .order_by(keys.clone())
+                .filter(col("keep"))
+                .build()?
+                .alias("last_kept"),
+            first_value(col("tag"), keys).alias("first_tag"),
+            first_value(col("id"), reverse.clone()).alias("reverse_id"),
+            last_value_udaf()
+                .call(vec![col("x")])
+                .order_by(reverse)
+                .null_treatment(NullTreatment::IgnoreNulls)
+                .build()?
+                .alias("reverse_present"),
+        ];
+        let mut scan = dataset.scan();
+        scan.batch_size(2)
+            .filter("id < 11")?
+            .aggregate(AggregateExpr::datafusion(
+                if grouped { vec![col("k")] } else { vec![] },
+                measures,
+            ))?;
+        let merged = merge_splits_via_ipc(&scan, cap).await;
+        let single = scan.try_into_batch().await?;
+        // A starts with a real null at row 8. Ignoring nulls breaks the tie
+        // between rows 2 and 4 by id. Row 1 wins last despite its null key.
+        if grouped {
+            let sort = |batch: &RecordBatch| {
+                let order = sort_to_indices(&batch["k"], None, None).unwrap();
+                take_record_batch(batch, &order).unwrap()
+            };
+            let merged = sort(&merged);
+            assert_eq!(merged, sort(&single));
+            let expected = record_batch!(
+                ("k", Utf8, [None, Some("A"), Some("B")]),
+                ("first_id", Int32, [7, 8, 3]),
+                ("last_id", Int32, [10, 1, 6]),
+                ("first_x", Int32, [Some(5), None, None]),
+                ("last_x", Int32, [Some(5), Some(4), None]),
+                ("first_present", Int32, [Some(5), Some(2), None]),
+                ("last_kept", Int32, [Some(5), Some(2), None]),
+                ("first_tag", Utf8, [Some("a"), Some("é"), None]),
+                ("reverse_id", Int32, [10, 1, 6]),
+                ("reverse_present", Int32, [Some(5), Some(2), None])
+            )?;
+            assert_eq!(merged.columns(), expected.columns());
+        } else {
+            assert_eq!(merged, single);
+            let expected = record_batch!(
+                ("first_id", Int32, [3]),
+                ("last_id", Int32, [1]),
+                ("first_x", Int32, [None::<i32>]),
+                ("last_x", Int32, [4]),
+                ("first_present", Int32, [2]),
+                ("last_kept", Int32, [2]),
+                ("first_tag", Utf8, [None::<&str>]),
+                ("reverse_id", Int32, [1]),
+                ("reverse_present", Int32, [2])
+            )?;
+            assert_eq!(merged.columns(), expected.columns());
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::pruned("id > 200", true, 0)]
+    #[case::empty_workers("id % 2 = 3", false, 0)]
+    #[case::no_eligible_rows("id >= 20", false, 1)]
+    #[tokio::test]
+    async fn first_last_without_candidates(
+        #[case] filter: &str,
+        #[case] pruned: bool,
+        #[case] expected_groups: usize,
+        #[values(false, true)] grouped: bool,
+    ) -> Result<()> {
+        let dataset = pruned_fragments().await;
+        let mut scan = dataset.scan();
+        let order = vec![col("id").sort(true, false)];
+        let groups = if grouped {
+            vec![col("id").gt(lit(0u64))]
+        } else {
+            vec![]
+        };
+        scan.filter(filter)?.aggregate(AggregateExpr::datafusion(
+            groups,
+            vec![
+                first_value_udaf()
+                    .call(vec![col("id")])
+                    .order_by(order.clone())
+                    .filter(lit(false))
+                    .build()?
+                    .alias("a"),
+                last_value_udaf()
+                    .call(vec![col("id")])
+                    .order_by(order)
+                    .filter(lit(ScalarValue::Boolean(None)))
+                    .build()?
+                    .alias("z"),
+            ],
+        ))?;
+        let plan = scan.plan_aggregate_splits(&SplitOptions::default()).await?;
+        assert_eq!(plan.splits().is_empty(), pruned);
+        let merged = merged_splits(&scan, &plan).await;
+        assert_eq!(merged, scan.try_into_batch().await?);
+        // A group survives when only its aggregate filters discard every row.
+        assert_eq!(merged.num_rows(), if grouped { expected_groups } else { 1 });
+        for name in ["a", "z"] {
+            assert_eq!(merged[name].null_count(), merged.num_rows());
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::global(false)]
+    #[case::grouped(true)]
+    #[tokio::test]
+    async fn first_last_repeated_sort_keys_preserve_names_and_tiebreakers(
+        #[case] grouped: bool,
+    ) -> Result<()> {
+        let data = record_batch!(
+            ("k", Int32, [1, 1, 1, 1]),
+            ("id", Int32, [0, 1, 2, 3]),
+            ("t", Int32, [1, 0, 0, 1])
+        )?;
+        let dataset = dataset_from_batch(data).await;
+        let keys = vec![
+            col("t").sort(true, false),
+            col("t").sort(false, true),
+            col("id").sort(false, true),
+        ];
+        let first = first_value(col("id"), keys.clone());
+        let last = last_value(col("id"), keys);
+        let names = [
+            first.schema_name().to_string(),
+            last.schema_name().to_string(),
+        ];
+        let mut scan = dataset.scan();
+        // Without grouping, the extra filter column shifts the worker's key positions.
+        scan.filter("k = 1")?;
+        scan.aggregate(AggregateExpr::datafusion(
+            if grouped { vec![col("k")] } else { vec![] },
+            vec![first, last],
+        ))?;
+        let single = scan.try_into_batch().await?;
+        let plan = scan.plan_aggregate_splits(&row_cap(Some(2))).await?;
+        let merged = merged_splits(&scan, &plan).await;
+        assert_eq!(merged, single);
+        for (name, id) in names.iter().zip([2, 0]) {
+            assert_eq!(
+                merged[name.as_str()].as_primitive::<Int32Type>().value(0),
+                id
+            );
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::global(false)]
+    #[case::grouped(true)]
+    #[tokio::test]
+    async fn first_last_nested_keys_compare_null_children_across_batches(
+        #[case] grouped: bool,
+    ) -> Result<()> {
+        let data = record_batch!(
+            ("id", Int32, [0, 1]),
+            ("t", Int32, [None, Some(1)]),
+            ("k", Int32, [0, 0])
+        )?;
+        let dataset = dataset_from_batch(data).await;
+        let key = named_struct().call(vec![lit("v"), col("t")]);
+        let keys = vec![key.clone().sort(true, false), col("id").sort(true, false)];
+        let mut scan = dataset.scan();
+        scan.aggregate(AggregateExpr::datafusion(
+            if grouped { vec![col("k")] } else { vec![] },
+            vec![
+                first_value(col("id"), keys.clone()).alias("first"),
+                last_value(col("id"), keys.clone()).alias("last"),
+                last_value(key, keys).alias("payload"),
+            ],
+        ))?;
+        let plan = scan.plan_aggregate_splits(&row_cap(Some(1))).await?;
+        let merged = merged_splits(&scan, &plan).await;
+        assert_eq!(merged, scan.try_into_batch().await?);
+        assert_eq!(merged["first"].as_primitive::<Int32Type>().value(0), 1);
+        assert_eq!(merged["last"].as_primitive::<Int32Type>().value(0), 0);
+        assert!(merged["payload"].as_struct().column(0).is_null(0));
+        Ok(())
     }
 
     #[rstest]
@@ -1699,18 +1921,22 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::distinct(AggregateExpr::builder()
+        .avg("id")
+        .count_distinct("id")
+        .count_distinct_columns("id", "id", [])
+        .build())]
+    #[case::ordered(AggregateExpr::datafusion(vec![], vec![
+        last_value(col("id"), vec![col("id").sort(false, true)]),
+    ]))]
     #[tokio::test]
-    async fn aggregate_split_merge_rejects_final_values_and_propagates_errors() {
+    async fn aggregate_split_merge_rejects_final_values_and_propagates_errors(
+        #[case] aggregate: AggregateExpr,
+    ) {
         let dataset = pruned_fragments().await;
         let mut scan = dataset.scan();
-        scan.aggregate(
-            AggregateExpr::builder()
-                .avg("id")
-                .count_distinct("id")
-                .count_distinct_columns("id", "id", [])
-                .build(),
-        )
-        .unwrap();
+        scan.aggregate(aggregate).unwrap();
         let plan = scan
             .plan_aggregate_splits(&SplitOptions::default())
             .await
@@ -1722,6 +1948,7 @@ mod tests {
             .unwrap();
         let valid = worker.try_next().await.unwrap().unwrap();
         for (input, message) in [
+            (Ok(valid.project(&[0, 1]).unwrap()), "state schema mismatch"),
             (Ok(finalized), "state schema mismatch"),
             (Err(Error::invalid_input("worker failed")), "worker failed"),
         ] {
@@ -1781,8 +2008,17 @@ mod tests {
     #[case::distinct_avg_string(vec![], avg_distinct(lit("text")), "Utf8")]
     #[case::volatile_sort_key(vec![], sum(col("id")).order_by(vec![random().sort(true, false)]).build().unwrap(), "random")]
     #[case::nested_aggregate(vec![], count(lit(1)).order_by(vec![sum(col("id")).sort(true, false)]).build().unwrap(), "AggregateFunction")]
-    #[case::ordered_first(vec![], first_value(col("id"), vec![col("id").sort(false, true)]), "cannot split aggregate")]
-    #[case::first(vec![], first_value(col("id"), vec![]), "cannot split aggregate")]
+    #[case::ordered_array(vec![], array_agg(col("id")).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "cannot split aggregate")]
+    #[case::unordered_first(vec![], first_value(col("id"), vec![]), "require ORDER BY")]
+    #[case::unordered_last(vec![], last_value(col("id"), vec![]), "require ORDER BY")]
+    #[case::distinct_first(vec![], first_value_udaf().call(vec![col("id")]).distinct().order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT")]
+    #[case::distinct_last(vec![], last_value_udaf().call(vec![col("id")]).distinct().order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT")]
+    #[case::union_key(vec![], first_value(col("id"), vec![lit(ScalarValue::Union(
+        Some((0, Box::new(ScalarValue::Int32(Some(1))))),
+        [(0, Arc::new(Field::new("x", DataType::Int32, true)))].into_iter().collect(),
+        arrow_schema::UnionMode::Dense,
+    )).sort(false, true)]), "Arrow unions")]
+    #[case::volatile_last(vec![], last_value(col("id"), vec![(random() + lit(1.)).sort(true, false)]), "random")]
     #[case::unsupported_input(vec![], avg(lit("text")), "cannot split aggregate")]
     #[case::volatile_group(vec![random()], count(lit(1)), "random")]
     #[case::volatile_argument(vec![], sum(random()).alias("total"), "random")]
@@ -1820,8 +2056,12 @@ mod tests {
     #[case::missing_tuple_column(count_udaf().call(vec![col("id"), col("missing")]).distinct().build().unwrap(), "missing")]
     #[case::invalid_filter(sum(col("id")).distinct().filter(col("id")).build().unwrap(), "Boolean FILTER")]
     #[case::malformed_sum(sum_udaf().call(vec![col("id"), lit(1)]).distinct().build().unwrap(), "DISTINCT requires one argument")]
+    #[case::first_no_args(first_value_udaf().call(vec![]).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "expected one argument, got 0")]
+    #[case::last_two_args(last_value_udaf().call(vec![col("id"), lit(1)]).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "expected one argument, got 2")]
+    #[case::missing_first_key(first_value(col("id"), vec![col("missing").sort(true, false)]), "missing")]
+    #[case::invalid_last_filter(last_value_udaf().call(vec![col("id")]).order_by(vec![col("id").sort(true, false)]).filter(col("id")).build().unwrap(), "Boolean FILTER")]
     #[tokio::test]
-    async fn invalid_distinct_aggregate(#[case] expr: Expr, #[case] message: &str) {
+    async fn invalid_aggregate_splits(#[case] expr: Expr, #[case] message: &str) {
         let dataset = pruned_fragments().await;
         let mut scan = dataset.scan();
         scan.aggregate(AggregateExpr::datafusion(vec![col("id")], vec![expr]))
@@ -1969,25 +2209,23 @@ mod tests {
             narrow
         );
         // A column used only by ORDER BY still contributes to the byte cap.
-        aggregate
-            .aggregate(AggregateExpr::datafusion(
-                vec![],
-                vec![
-                    sum(col("id"))
-                        .order_by(vec![col("wide").sort(true, false)])
-                        .build()
-                        .unwrap(),
-                ],
-            ))
-            .unwrap();
-        assert_eq!(
+        let order = vec![col("wide").sort(true, false)];
+        for measure in [
+            sum(col("id")).order_by(order.clone()).build().unwrap(),
+            first_value(col("id"), order),
+        ] {
             aggregate
-                .plan_aggregate_splits(&options)
-                .await
-                .unwrap()
-                .splits(),
-            wide
-        );
+                .aggregate(AggregateExpr::datafusion(vec![], vec![measure]))
+                .unwrap();
+            assert_eq!(
+                aggregate
+                    .plan_aggregate_splits(&options)
+                    .await
+                    .unwrap()
+                    .splits(),
+                wide
+            );
+        }
         aggregate
             .project(&["id"])
             .unwrap()

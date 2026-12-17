@@ -108,6 +108,68 @@ pub(in crate::index::vector) enum VectorInput {
         reader: Arc<dyn ShuffleReader>,
         norm_stats: Option<VectorNormStats>,
     },
+    PreparedGroupedArtifact(PreparedShuffle),
+}
+
+/// A completed shuffle and its private finalization policy, kept together on retry.
+#[derive(Clone)]
+pub(in crate::index::vector) struct PreparedShuffle {
+    pub(super) reader: Arc<dyn ShuffleReader>,
+    pub(super) norm_stats: Option<VectorNormStats>,
+    grouped_artifact: bool,
+}
+
+impl PreparedShuffle {
+    pub(super) fn ordinary(reader: Arc<dyn ShuffleReader>) -> Self {
+        Self::ordinary_with_norm_stats(reader, None)
+    }
+
+    pub(super) fn ordinary_with_norm_stats(
+        reader: Arc<dyn ShuffleReader>,
+        norm_stats: Option<VectorNormStats>,
+    ) -> Self {
+        Self {
+            reader,
+            norm_stats,
+            grouped_artifact: false,
+        }
+    }
+
+    fn artifact(reader: PartitionArtifactShuffleReader) -> Self {
+        let grouped_artifact = reader.has_grouped_partitions();
+        Self {
+            reader: Arc::new(reader),
+            norm_stats: None,
+            grouped_artifact,
+        }
+    }
+
+    pub(super) fn into_input(self) -> VectorInput {
+        if self.grouped_artifact {
+            VectorInput::PreparedGroupedArtifact(self)
+        } else {
+            VectorInput::Prepared {
+                reader: self.reader,
+                norm_stats: self.norm_stats,
+            }
+        }
+    }
+
+    fn fresh_build_limits(
+        &self,
+        mut limits: FreshPartitionBuildLimits,
+    ) -> FreshPartitionBuildLimits {
+        if self.grouped_artifact {
+            // BoundedPartitionStream counts a window's admission entry until
+            // the last result holding its permit is written or dropped. The
+            // window can share Arrow backing allocations across partitions.
+            // Do not lower the CPU-worker or decoded-byte budget, or increase
+            // concurrency on an already-constrained build.
+            const MAX_LIVE_GROUPED_WINDOWS: usize = 2;
+            limits.window_concurrency = limits.window_concurrency.min(MAX_LIVE_GROUPED_WINDOWS);
+        }
+        limits
+    }
 }
 
 /// Explicit models and selected rows, retained by the caller across a retry.
@@ -229,7 +291,9 @@ pub(in crate::index::vector) async fn build_ivf_index<
                 ))
                 && !matches!(
                     vectors,
-                    VectorInput::Prepared { .. } | VectorInput::Shuffled { .. }
+                    VectorInput::Prepared { .. }
+                        | VectorInput::PreparedGroupedArtifact(_)
+                        | VectorInput::Shuffled { .. }
                 ) =>
         {
             SplitShuffleBudget::acquire().await?
@@ -246,8 +310,8 @@ pub(in crate::index::vector) async fn build_ivf_index<
     )
     .boxed()
     .await?;
-    let (reader, shuffled_norm_stats) = match selected {
-        ShuffleInput::Prepared { reader, norm_stats } => (reader, norm_stats),
+    let reader = match selected {
+        ShuffleInput::Prepared(reader) => reader,
         ShuffleInput::Vectors { data, source } => {
             let final_shuffler = if update.merges_all()
                 || (options.shuffler.is_none() && options.optimize_options.is_some())
@@ -288,12 +352,15 @@ pub(in crate::index::vector) async fn build_ivf_index<
                 },
             };
             progress.stage_complete("shuffle").await?;
-            (reader, norm_stats)
+            PreparedShuffle::ordinary_with_norm_stats(reader, norm_stats)
         }
     };
     drop(split_budget);
     let num_vectors_shuffled = (0..ivf.num_partitions()).try_fold(0, |total, partition| {
-        reader.partition_size(partition).map(|size| total + size)
+        reader
+            .reader
+            .partition_size(partition)
+            .map(|size| total + size)
     })?;
     progress
         .stage_start(
@@ -308,7 +375,6 @@ pub(in crate::index::vector) async fn build_ivf_index<
         ivf,
         quantizer,
         reader,
-        shuffled_norm_stats,
         num_vectors_shuffled,
         existing_sources,
         reassign_ids,
@@ -360,7 +426,7 @@ pub(super) async fn prepare_replayable<S: IvfSubIndex + 'static, Q: Quantization
                 "IVF input was consumed; supply a new input stream before retrying",
             ));
         }
-        VectorInput::Prepared { .. } => {
+        VectorInput::Prepared { .. } | VectorInput::PreparedGroupedArtifact(_) => {
             return Err(Error::invalid_input(
                 "automatic IVF updates require raw vectors, not a prepared shuffle",
             ));
@@ -378,10 +444,7 @@ pub(super) async fn prepare_replayable<S: IvfSubIndex + 'static, Q: Quantization
 }
 
 enum ShuffleInput {
-    Prepared {
-        reader: Arc<dyn ShuffleReader>,
-        norm_stats: Option<VectorNormStats>,
-    },
+    Prepared(PreparedShuffle),
     Vectors {
         data: BatchStream,
         /// Preserve the original selection if a setter invalidates the shuffle.
@@ -400,15 +463,19 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
     split_budget: Option<&SplitShuffleBudget>,
 ) -> Result<ShuffleInput> {
     // The update retains exclusions even when its completed shuffle is reused.
-    if let VectorInput::Prepared { reader, norm_stats }
-    | VectorInput::Shuffled {
-        reader, norm_stats, ..
-    } = input
-    {
-        return Ok(ShuffleInput::Prepared {
-            reader: reader.clone(),
-            norm_stats: norm_stats.clone(),
-        });
+    match input {
+        VectorInput::PreparedGroupedArtifact(reader) => {
+            return Ok(ShuffleInput::Prepared(reader.clone()));
+        }
+        VectorInput::Prepared { reader, norm_stats }
+        | VectorInput::Shuffled {
+            reader, norm_stats, ..
+        } => {
+            return Ok(ShuffleInput::Prepared(
+                PreparedShuffle::ordinary_with_norm_stats(reader.clone(), norm_stats.clone()),
+            ));
+        }
+        _ => {}
     }
     let reassign_ids = update.reassign_ids();
     if reassign_ids.is_empty()
@@ -423,10 +490,7 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
             reader: reader.clone(),
             norm_stats: None,
         };
-        return Ok(ShuffleInput::Prepared {
-            reader,
-            norm_stats: None,
-        });
+        return Ok(ShuffleInput::Prepared(PreparedShuffle::ordinary(reader)));
     }
     if let Some(reader) = open_precomputed_partition_artifact(
         options,
@@ -446,16 +510,10 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
             .progress
             .stage_start("shuffle", Some(reader.num_rows() as u64), "rows")
             .await?;
-        let reader: Arc<dyn ShuffleReader> = Arc::new(reader);
-        *input = VectorInput::Prepared {
-            reader: reader.clone(),
-            norm_stats: None,
-        };
+        let reader = PreparedShuffle::artifact(reader);
+        *input = reader.clone().into_input();
         options.progress.stage_complete("shuffle").await?;
-        return Ok(ShuffleInput::Prepared {
-            reader,
-            norm_stats: None,
-        });
+        return Ok(ShuffleInput::Prepared(reader));
     }
     options
         .progress
@@ -494,7 +552,9 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
                 "IVF input recording has not completed",
             ));
         }
-        VectorInput::Prepared { .. } | VectorInput::Shuffled { .. } => {
+        VectorInput::Prepared { .. }
+        | VectorInput::PreparedGroupedArtifact(_)
+        | VectorInput::Shuffled { .. } => {
             return Err(Error::internal("prepared IVF input was not handled"));
         }
     };
@@ -620,8 +680,7 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     options: &BuildOptions<'_, S, Q>,
     ivf: &IvfModel,
     quantizer: &Q,
-    reader: Arc<dyn ShuffleReader>,
-    shuffled_norm_stats: Option<VectorNormStats>,
+    reader: PreparedShuffle,
     num_vectors_shuffled: usize,
     existing_sources: Vec<ExistingIndex>,
     reassign_ids: RoaringTreemap,
@@ -640,7 +699,7 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         .map(|src| src.index.vector_norm_stats().cloned())
         .collect();
     if num_vectors_shuffled > 0 {
-        norm_sources.push(shuffled_norm_stats);
+        norm_sources.push(reader.norm_stats.clone());
     }
     let norm_stats_input = NormStatsMergeInput {
         sources: norm_sources,
@@ -661,8 +720,11 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             None
         },
     );
-    let build_stream = if existing_sources.is_empty() {
-        let limits = fresh_partition_build_limits(S::name() == HNSW::name());
+    let limits = existing_sources.is_empty().then(|| {
+        reader.fresh_build_limits(fresh_partition_build_limits(S::name() == HNSW::name()))
+    });
+    let reader = reader.reader;
+    let build_stream = if let Some(limits) = limits {
         let stream_oversized_flat: Option<OversizedPartitionStreamFn> =
             if S::name() == lance_index::vector::flat::index::FlatIndex::name() {
                 let mut storage_fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
@@ -1788,6 +1850,35 @@ mod tests {
     }
 
     #[test]
+    fn grouped_artifact_build_limits_only_lower_live_window_count() {
+        let standard = PreparedShuffle::ordinary(Arc::new(EmptyReader));
+        let grouped = PreparedShuffle {
+            reader: Arc::new(EmptyReader),
+            norm_stats: None,
+            grouped_artifact: true,
+        };
+        let defaults = fresh_partition_build_limits_for_limit(None, false, 8);
+        let constrained = fresh_partition_build_limits_for_limit(Some(384 * 1024 * 1024), false, 8);
+        assert_eq!(standard.fresh_build_limits(defaults), defaults);
+        assert_eq!(
+            grouped.fresh_build_limits(defaults),
+            FreshPartitionBuildLimits {
+                window_concurrency: 2,
+                ..defaults
+            }
+        );
+        assert_eq!(grouped.fresh_build_limits(constrained), constrained);
+        assert!(matches!(
+            grouped.into_input(),
+            VectorInput::PreparedGroupedArtifact(_)
+        ));
+        assert!(matches!(
+            standard.into_input(),
+            VectorInput::Prepared { .. }
+        ));
+    }
+
+    #[test]
     fn hnsw_build_l2_scope() {
         assert_eq!(
             build_l2::<HNSW, FlatQuantizer>(DistanceType::L2),
@@ -2175,8 +2266,7 @@ mod tests {
             &options,
             &model(),
             &quantizer,
-            reader,
-            norm_stats,
+            PreparedShuffle::ordinary_with_norm_stats(reader, norm_stats),
             3,
             vec![source],
             reassign,
@@ -3450,8 +3540,7 @@ mod tests {
             &options::<FlatIndex>(&dataset, Uuid::new_v4(), ()),
             &model(),
             &FlatQuantizer::new(1, DistanceType::L2),
-            Arc::new(MissingPartition),
-            None,
+            PreparedShuffle::ordinary(Arc::new(MissingPartition)),
             0,
             Vec::new(),
             RoaringTreemap::new(),

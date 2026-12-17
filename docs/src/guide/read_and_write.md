@@ -732,9 +732,23 @@ These functions accept `ORDER BY` inside the aggregate, including with
 `DISTINCT`. For example, `COUNT(price ORDER BY ts)` and `AVG(price ORDER BY ts)`
 both include a non-null price even when `ts` is null. As in a single scan,
 Lance validates the sort keys but does not sort the inputs. Floating-point
-sums and means can still round differently across splits. Ordering the
-whole scan and splitting order-sensitive aggregates such as `FIRST_VALUE`
-remain unsupported.
+sums and means can still round differently across splits.
+
+`FIRST_VALUE` and `LAST_VALUE` require an `ORDER BY` inside the aggregate.
+For example, `FIRST_VALUE(price ORDER BY ts ASC NULLS LAST, id ASC)`
+returns the price at the earliest timestamp. A unique `id` breaks ties.
+Without a unique final key, any row tied for first or last can win.
+Workers send the candidate value and its sort keys, so their batches can
+arrive in any order.
+
+`NULLS LAST` places rows with a null timestamp last. A null price on
+the winning row still yields null. Use `IGNORE NULLS` in the DataFusion
+expression to skip rows with a null price. A measure's `FILTER` applies
+before it selects a candidate. If no row qualifies, the result is null.
+
+Split plans for these two functions do not support `DISTINCT` or sort keys
+containing Arrow unions. Ordering the whole scan remains unsupported, and
+result groups can arrive in any order.
 
 Each worker opens the same dataset version and configures the same
 scanner. It sends every batch from `execute_aggregate_split` to the
@@ -826,6 +840,18 @@ The `MIN` and `MAX` rules apply with or without `DISTINCT`.
   without `GROUP BY`. Averaging two copies of the largest signed 64-bit
   duration returns that same duration without overflowing. The result
   keeps the input unit and truncates fractional units toward zero.
+
+In Substrait plans, omit function options for `FIRST_VALUE` and `LAST_VALUE`
+to use the default `RESPECT NULLS` behavior. This also applies to single
+scans in Java using `ScanOptions.Builder.substraitAggregate`. Lance now
+rejects options it previously ignored, including an explicit `RESPECT_NULLS`.
+
+To skip null prices in `FIRST_VALUE(price ORDER BY ts, id)`, set
+`Measure.filter` to `is_not_null(price)` in the Substrait plan. This gives
+the same result as `IGNORE NULLS` and also works for `LAST_VALUE`. Combine
+the predicate with any existing measure filter using `AND`. Filtering only
+the measure preserves other aggregates and keeps groups where every price
+is null.
 
 ### Count matches while reading a page in Rust
 

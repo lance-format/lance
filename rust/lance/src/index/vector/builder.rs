@@ -642,8 +642,7 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     // fields will be set during build
     ivf: Option<IvfModel>,
     quantizer: Option<Q>,
-    shuffle_reader: Option<Arc<dyn ShuffleReader>>,
-    prepared_norm_stats: Option<VectorNormStats>,
+    shuffle_reader: Option<pipeline::PreparedShuffle>,
     // unindexed input stream attached by callers; consumed during `build`'s
     // shuffle stage so progress is reported. Wrapped in Mutex so the builder
     // remains `Sync` (the boxed dyn Stream is not Sync on its own).
@@ -903,7 +902,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             ivf: None,
             quantizer: None,
             shuffle_reader: None,
-            prepared_norm_stats: None,
             shuffle_data_input: Mutex::new(None),
             ivf_update: None,
             existing_indices: Vec::new(),
@@ -969,7 +967,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             ivf: Some(ivf_index.ivf_model().clone()),
             quantizer: Some(ivf_index.quantizer().try_into()?),
             shuffle_reader: None,
-            prepared_norm_stats: None,
             shuffle_data_input: Mutex::new(None),
             ivf_update: None,
             existing_indices: vec![ExistingIndex::unfiltered(index)],
@@ -1028,10 +1025,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     fn take_input(&self) -> pipeline::VectorInput {
         if let Some(reader) = &self.shuffle_reader {
-            return pipeline::VectorInput::Prepared {
-                reader: reader.clone(),
-                norm_stats: self.prepared_norm_stats.clone(),
-            };
+            return reader.clone().into_input();
         }
         match self.shuffle_data_input.lock().unwrap().take() {
             Some(input) => input,
@@ -1042,8 +1036,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     fn restore_input(&mut self, input: pipeline::VectorInput) {
         match input {
             pipeline::VectorInput::Prepared { reader, norm_stats } => {
+                self.shuffle_reader = Some(pipeline::PreparedShuffle::ordinary_with_norm_stats(
+                    reader, norm_stats,
+                ));
+            }
+            pipeline::VectorInput::PreparedGroupedArtifact(reader) => {
                 self.shuffle_reader = Some(reader);
-                self.prepared_norm_stats = norm_stats;
             }
             input => *self.shuffle_data_input.lock().unwrap() = Some(input),
         }
@@ -1056,7 +1054,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             self.ivf = Some(reference.clone());
         }
         let had_prepared = self.shuffle_reader.take().is_some();
-        self.prepared_norm_stats = None;
         let input = self.shuffle_data_input.get_mut().unwrap();
         *input = match input.take() {
             Some(
@@ -1482,8 +1479,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             // keeps the loss unchanged.
             shuffle_loss: self
                 .shuffle_reader
-                .as_deref()
-                .map(ShuffleReader::total_loss),
+                .as_ref()
+                .map(|shuffle| shuffle.reader.total_loss()),
             write_pipeline_depth: self.merge_write_pipeline_depth,
             norm_stats_input,
         };
