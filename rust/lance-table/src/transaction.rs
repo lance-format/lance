@@ -54,7 +54,7 @@ pub use operation::{
 };
 pub use prepare::{FragReuseUpdate, PreparedIndices};
 pub use row_version::has_writer_placed_lineage;
-pub use staged::StagedChanges;
+pub use staged::{StagedChanges, StagedStep};
 pub use update_map::{
     UpdateMap, UpdateMapEntry, translate_config_updates, translate_schema_metadata_updates,
 };

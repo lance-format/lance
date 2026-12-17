@@ -4722,6 +4722,7 @@ name = "lance-tokenizer"
 version = "17.0.0-beta.2"
 dependencies = [
  "frostem",
+ "icu_properties",
  "icu_segmenter",
  "jieba-rs",
  "lindera",

@@ -329,11 +329,17 @@ impl AddIndexSegment {
     fn resolve_coverage(
         &self,
         fragments: &[Ref],
-        state: &WorkingManifest,
+        state: &mut WorkingManifest,
     ) -> ApplyResult<RoaringBitmap> {
         fragments
             .iter()
             .map(|fragment| {
+                // Physical index segments built over a locally staged fragment embed
+                // provisional fragment IDs (row addresses), so rebasing across a concurrent
+                // commit that shifts local fragment allocation would misaddress rows.
+                if fragment.local().is_some() {
+                    state.note_pins_base_version();
+                }
                 let id = state.resolve_fragment(*fragment)?;
                 u32::try_from(id).map_err(|_| {
                     ApplyError::rejected(format!(

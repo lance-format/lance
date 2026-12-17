@@ -1245,6 +1245,11 @@ class LanceDataset(pa.dataset.Dataset):
                 builder = builder.full_text_search(full_text_query)
             elif isinstance(full_text_query, dict):
                 builder = builder.full_text_search(**full_text_query)
+            else:
+                raise TypeError(
+                    "full_text_query must be a str, FullTextQuery, or dict; "
+                    f"got {type(full_text_query).__name__}"
+                )
         if nearest is not None:
             if isinstance(nearest, MinHashQuery):
                 builder = builder.minhash_search(nearest)
@@ -4135,7 +4140,7 @@ class LanceDataset(pa.dataset.Dataset):
                    column="vector",
                    q=[1, 2, 3, 4],
                    k=10,
-                )
+                ),
                 filter="my_col != 7",
                 prefilter=True
             )
@@ -4171,7 +4176,7 @@ class LanceDataset(pa.dataset.Dataset):
           of query string "hello world". The results will be ranked by BM25.
         * ``BLOOMFILTER``. This inexact index uses a bloom filter.  It is small
              but can only handle filters with equals and not equals and may require
-             more I/O than a btree or bitmap index```
+             more I/O than a btree or bitmap index.
         * ``FM``. An FM-index for substring search. It answers ``contains``
           filters exactly, including single-character patterns.
 
@@ -4968,8 +4973,9 @@ class LanceDataset(pa.dataset.Dataset):
         column : str
             The column to be indexed.
         index_type : str
-            The type of the index.
-            ``"IVF_PQ, IVF_HNSW_PQ and IVF_HNSW_SQ"`` are supported now.
+            The type of the index. Vector index types are ``"IVF_FLAT"``,
+            ``"IVF_PQ"``, ``"IVF_SQ"``, ``"IVF_RQ"``, ``"IVF_HNSW_FLAT"``,
+            ``"IVF_HNSW_PQ"``, ``"IVF_HNSW_SQ"``, and ``"IVF_HNSW_RQ"``.
         name : str, optional
             The index name. If not provided, it will be generated from the
             column name.
@@ -6629,6 +6635,28 @@ class LanceDataset(pa.dataset.Dataset):
             stats_log_interval_ms=stats_log_interval_ms,
             hnsw_params=hnsw_params,
         )
+
+    def mem_wal_shard_snapshots(self) -> List["mem_wal.ShardSnapshot"]:
+        """Return the flushed state of every MemWAL shard of this dataset.
+
+        Each snapshot is read from the shard's latest manifest and lists its
+        SSTables, except those this version of the dataset records as
+        compacted into the base table. Pass them to
+        `LsmScanner.from_snapshots` with this dataset, or use
+        `LsmScanner.latest`, to read the base table plus every flushed row.
+        Rows still in a writer's MemTable are not included.
+
+        Returns
+        -------
+        list of ShardSnapshot
+            One per shard with a manifest, ordered by shard ID. Empty when
+            MemWAL has not been initialized on this dataset.
+        """
+        from .mem_wal import ShardSnapshot
+
+        return [
+            ShardSnapshot._from_raw(raw) for raw in self._ds.mem_wal_shard_snapshots()
+        ]
 
     def mem_wal_index_details(self) -> Optional[Dict[str, Any]]:
         """Return the MemWAL index details, or ``None`` if not initialized.

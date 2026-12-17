@@ -4,6 +4,9 @@
 use std::collections::VecDeque;
 use std::mem;
 
+use icu_properties::CodePointMapData;
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+
 use crate::word_marks::is_mark;
 use crate::{Token, TokenFilter, TokenStream, Tokenizer};
 
@@ -98,66 +101,102 @@ fn is_identifier_text(text: &str) -> bool {
 
 fn split_identifier(text: &str, split_on_numerics: bool, pieces: &mut Vec<(usize, usize)>) {
     pieces.clear();
-    let mut segment_start = None;
-    for (offset, ch) in text.char_indices() {
+    let mut previous: Option<IdentifierChar> = None;
+    let mut start = 0;
+    let mut chars = text.char_indices();
+    while let Some((offset, ch)) = chars.next() {
         if ch == '_' {
-            if let Some(start) = segment_start.take() {
-                split_segment(text, start, offset, split_on_numerics, pieces);
+            if previous.take().is_some() {
+                pieces.push((start, offset));
             }
-        } else if segment_start.is_none() {
-            segment_start = Some(offset);
-        }
-    }
-    if let Some(start) = segment_start {
-        split_segment(text, start, text.len(), split_on_numerics, pieces);
-    }
-}
-
-fn split_segment(
-    text: &str,
-    start: usize,
-    end: usize,
-    split_on_numerics: bool,
-    pieces: &mut Vec<(usize, usize)>,
-) {
-    let mut chars = text[start..end].char_indices();
-    let Some((first, mut prev)) = chars.find(|(_, ch)| !is_mark(*ch)) else {
-        return;
-    };
-    let mut piece_start = start + first;
-    while let Some((offset, cur)) = chars.next() {
-        // A mark belongs to its base character and has no case or digit boundary of its own.
-        if is_mark(cur) {
             continue;
         }
-        if is_boundary(prev, cur, chars.as_str(), split_on_numerics) {
-            pieces.push((piece_start, start + offset));
-            piece_start = start + offset;
+        // A mark belongs to its base character and has no case or digit boundary of its own.
+        if is_mark(ch) {
+            continue;
         }
-        prev = cur;
+        let current = IdentifierChar::from(ch);
+        match previous.replace(current) {
+            None => start = offset,
+            Some(prev) if prev.is_boundary_before(current, chars.as_str(), split_on_numerics) => {
+                pieces.push((start, offset));
+                start = offset;
+            }
+            _ => {}
+        }
     }
-    pieces.push((piece_start, end));
+    if previous.is_some() {
+        pieces.push((start, text.len()));
+    }
 }
 
-fn is_boundary(prev: char, cur: char, rest: &str, split_on_numerics: bool) -> bool {
-    if split_on_numerics && prev.is_ascii_digit() != cur.is_ascii_digit() {
-        return true;
+#[derive(Clone, Copy)]
+enum IdentifierChar {
+    Cased(char),
+    Uncased,
+    Number,
+    Other,
+}
+
+impl From<char> for IdentifierChar {
+    fn from(ch: char) -> Self {
+        if ch.is_ascii_alphabetic() {
+            return Self::Cased(ch);
+        }
+        let category = CodePointMapData::<GeneralCategory>::new().get(ch);
+        if GeneralCategoryGroup::Number.contains(category) {
+            Self::Number
+        } else if GeneralCategoryGroup::CasedLetter.contains(category)
+            || ch.is_lowercase()
+            || ch.is_uppercase()
+        {
+            // Some modifier letters, such as ʰ, also have the Unicode Lowercase property.
+            Self::Cased(ch)
+        } else if GeneralCategoryGroup::Letter.contains(category) {
+            Self::Uncased
+        } else {
+            Self::Other
+        }
     }
+}
+
+impl IdentifierChar {
+    fn is_boundary_before(self, next: Self, rest: &str, split_on_numerics: bool) -> bool {
+        match (self, next) {
+            (Self::Number, Self::Number) => false,
+            (Self::Number, _) | (_, Self::Number) => split_on_numerics,
+            (Self::Cased(_), Self::Uncased) | (Self::Uncased, Self::Cased(_)) => true,
+            (Self::Cased(prev), Self::Cased(cur)) => is_case_boundary(prev, cur, rest),
+            _ => false,
+        }
+    }
+}
+
+fn is_case_boundary(prev: char, cur: char, rest: &str) -> bool {
     if prev.is_lowercase() && cur.is_uppercase() {
         return true;
     }
     if !prev.is_uppercase() || !cur.is_uppercase() {
         return false;
     }
-    let mut following = rest.chars().filter(|ch| !is_mark(*ch));
+    let mut following = rest
+        .chars()
+        .take_while(|ch| *ch != '_')
+        .filter(|ch| !is_mark(*ch));
     let next = following.next();
     if prev.is_ascii_uppercase() && cur.is_ascii_uppercase() {
         // The last capital starts a word in XMLAssert and belongs to the acronym in URLs or IPv6.
         let is_suffix = match next {
-            Some('s') => following
+            Some('s') => following.next().is_none_or(|ch| {
+                ch.is_uppercase()
+                    || matches!(
+                        IdentifierChar::from(ch),
+                        IdentifierChar::Number | IdentifierChar::Uncased
+                    )
+            }),
+            Some('v') => following
                 .next()
-                .is_none_or(|ch| ch.is_uppercase() || ch.is_ascii_digit()),
-            Some('v') => following.next().is_some_and(|ch| ch.is_ascii_digit()),
+                .is_some_and(|ch| matches!(IdentifierChar::from(ch), IdentifierChar::Number)),
             _ => false,
         };
         if is_suffix {
@@ -290,7 +329,15 @@ mod tests {
     #[case::acronym("HTTPA\u{308}pfel", &["HTTP", "A\u{308}pfel"])]
     #[case::number("v2\u{20e3}Alpha", &["v", "2\u{20e3}", "Alpha"])]
     #[case::devanagari("नमस्ते_नाम", &["नमस्ते", "नाम"])]
-    fn test_combining_marks_in_subwords(#[case] input: &str, #[case] expected: &[&str]) {
+    #[case::cased_and_caseless("get日本語Variable", &["get", "日本語", "Variable"])]
+    #[case::combining_mark_at_boundary("भाषाKey", &["भाषा", "Key"])]
+    #[case::caseless_run("日本語ユーザー", &["日本語ユーザー"])]
+    #[case::titlecase("aǅb字", &["aǅb", "字"])]
+    #[case::lowercase_modifier("xʰ名", &["xʰ", "名"])]
+    #[case::arabic_indic_digits("var١٢٣Name", &["var", "١٢٣", "Name"])]
+    #[case::superscript("x²", &["x", "²"])]
+    #[case::fullwidth("ｕｔｆ８", &["ｕｔｆ", "８"])]
+    fn test_unicode_identifier_subwords(#[case] input: &str, #[case] expected: &[&str]) {
         let tokens = collect_tokens(input, false);
         assert_eq!(
             tokens.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
@@ -362,6 +409,9 @@ mod tests {
     #[case::underscore_and_digit("PDFs_UUIDs2", &["PDFs", "PDF", "UUIDs", "UUID", "2"])]
     #[case::adjacent_acronyms("IDsAPIs", &["IDs", "ID", "APIs", "API"])]
     #[case::version("IPv6Address", &["IPv", "6", "Address"])]
+    #[case::fullwidth_version("IPv６Address", &["IPv", "６", "Address"])]
+    #[case::plural_before_number("IDs٤", &["IDs", "ID", "٤"])]
+    #[case::plural_before_caseless("URLs名称", &["URLs", "URL", "名称"])]
     #[case::capitalized_word("XMLAssert", &["XML", "Assert"])]
     #[case::ordinary_plural("Users", &["Users"])]
     fn test_acronym_subwords(#[case] input: &str, #[case] expected: &[&str]) {
@@ -375,10 +425,22 @@ mod tests {
         let mut analyzer = TextAnalyzer::builder(CodeLexTokenizer::new(false))
             .filter(WordDelimiterFilter::new(false, false))
             .build();
-        let mut stream = analyzer.token_stream("IDs2 IPv6");
+        let mut stream = analyzer.token_stream("IDs2 IPv6 IDs４ IPv６ x² go名３段End");
         let mut texts = Vec::new();
         stream.process(&mut |token| texts.push(token.text.clone()));
-        assert_eq!(texts, ["IDs2", "IPv6"]);
+        assert_eq!(
+            texts,
+            [
+                "IDs2",
+                "IPv6",
+                "IDs４",
+                "IPv６",
+                "x²",
+                "go",
+                "名３段",
+                "End"
+            ]
+        );
     }
 
     #[rstest]
