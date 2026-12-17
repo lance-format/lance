@@ -1178,6 +1178,14 @@ table, an explicit transaction can create one BTREE index or drop one index.
 <code>COMMIT</code> publishes the new version and <code>ROLLBACK</code> discards the change.
 Run other writes in a separate transaction. Index DDL on a path takes effect
 immediately.</p>
+<p>Use double quotes around a table name that contains a dot. For example,
+<code>CREATE INDEX by_id ON ns.main."sales.q1" (id) USING BTREE</code>,
+<code>SHOW INDEXES ON ns.main."sales.q1"</code> and
+<code>DROP INDEX by_id ON ns.main."sales.q1"</code> all target the table named
+<code>sales.q1</code> in the attached <code>ns</code> catalog. If a directory table matches but
+cannot be opened, these statements fail instead of selecting another table
+with the same name later in the search path. For a relative directory,
+keep the working directory fixed while using these statements.</p>
 <h3 id="create-index"><code>CREATE INDEX</code><a class="headerlink" href="#create-index" title="Permanent link">&para;</a></h3>
 <p>Vector ANN index:</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-31-1"><a id="__codelineno-31-1" name="__codelineno-31-1" href="#__codelineno-31-1"></a><span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">vec_idx</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="s1">'path/to/dataset.lance'</span><span class="w"> </span><span class="p">(</span><span class="n">vec</span><span class="p">)</span>
