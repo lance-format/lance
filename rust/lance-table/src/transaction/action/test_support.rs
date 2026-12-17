@@ -320,6 +320,8 @@ pub(super) mod frag_reuse {
                     .then(|| RowIdMeta::Inline(write_row_ids(&row_ids.as_slice().into()).into())),
                 last_updated_at_version_meta: stable_row_ids.then(versions),
                 created_at_version_meta: stable_row_ids.then(versions),
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: false,
             },
         )));

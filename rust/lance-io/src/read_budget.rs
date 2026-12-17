@@ -119,7 +119,7 @@ pub struct ReadBudgetStats {
     /// exceed the elapsed time.
     pub waited: std::time::Duration,
     /// Bytes reservations grew by after they were admitted, without waiting:
-    /// what reads loaded or decoded beyond what was reserved for them.
+    /// extra page bytes, decoded output, and intermediate allocations.
     pub grown_bytes: u64,
     /// Bytes admitted over the limit through the overdraft.
     pub overdrawn_bytes: u64,
@@ -762,6 +762,30 @@ impl std::fmt::Debug for Reservation {
 impl Reservation {
     pub fn bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// Reserve additional scratch for work already admitted. Waiting here
+    /// could block the very decoder that must release the parent reservation.
+    /// Both reservations share the same overdraft but can drop independently.
+    ///
+    /// ```
+    /// # use lance_io::read_budget::Reservation;
+    /// # fn example(unit: &Reservation) {
+    /// let scratch = unit.reserve_intermediate(1024);
+    /// assert_eq!(scratch.bytes(), 1024);
+    /// drop(scratch);
+    /// # }
+    /// ```
+    pub fn reserve_intermediate(&self, bytes: u64) -> Self {
+        let reader = &self.reader.0;
+        let mut state = reader.budget.state.lock().unwrap();
+        let mut queue = reader.queue.lock().unwrap();
+        reader
+            .budget
+            .grown_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        self.reader
+            .reserve_locked(&mut state, &mut queue, bytes, self.overdraft)
     }
 
     /// A reservation of `bytes`, such as an output batch decoded from this

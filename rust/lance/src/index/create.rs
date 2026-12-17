@@ -1555,7 +1555,9 @@ mod tests {
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
     use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::covering;
-    use crate::utils::test::{DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount};
+    use crate::utils::test::{
+        DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount, copy_test_data_to_tmp,
+    };
     use arrow::datatypes::{Float32Type, Int32Type, Int64Type};
     use arrow_array::cast::AsArray;
     use arrow_array::{
@@ -2510,6 +2512,7 @@ mod tests {
         #[case] column: &str,
         #[case] expect_conflict: bool,
         #[case] caller_index_uuid: bool,
+        #[values(IndexType::Bitmap, IndexType::ZoneMap)] index_type: IndexType,
     ) {
         let batch = arrow_array::record_batch!(
             ("id", Int32, [1, 2, 3]),
@@ -2551,12 +2554,12 @@ mod tests {
             .await
             .unwrap();
 
-        let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::Bitmap);
+        let params =
+            ScalarIndexParams::for_builtin(BuiltinIndexType::try_from(index_type).unwrap());
         let caller_uuid = caller_index_uuid.then(Uuid::new_v4);
         let dirs_before = index_dir_names(&writer).await;
-        let mut builder =
-            CreateIndexBuilder::new(&mut writer, &["value"], IndexType::Bitmap, &params)
-                .name("value_idx".to_string());
+        let mut builder = CreateIndexBuilder::new(&mut writer, &["value"], index_type, &params)
+            .name("value_idx".to_string());
         if let Some(uuid) = caller_uuid {
             builder = builder.index_uuid(uuid);
         }
@@ -2617,13 +2620,11 @@ mod tests {
                 "value"
             };
             let filter = format!("{indexed_column} = 10 OR {indexed_column} IS NULL");
-            let indexed = concurrent
-                .scan()
-                .filter(&filter)
-                .unwrap()
-                .try_into_batch()
-                .await
-                .unwrap();
+            let mut indexed_scan = concurrent.scan();
+            indexed_scan.filter(&filter).unwrap();
+            let plan = indexed_scan.explain_plan(false).await.unwrap();
+            assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+            let indexed = indexed_scan.try_into_batch().await.unwrap();
             let mut scanner = concurrent.scan();
             scanner.use_scalar_index(false);
             scanner.filter(&filter).unwrap();
@@ -3735,7 +3736,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_range_based_btree_index_create() {
+    async fn test_legacy_range_btree_search() {
+        let dir = copy_test_data_to_tmp("v7.1.0/btree_range.lance").unwrap();
+        let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        let index = crate::index::scalar_logical::open_named_scalar_index(
+            &dataset,
+            "id",
+            "id_idx",
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+
+        // Key 2 ends the first file's short page and starts the second file.
+        let query = SargableQuery::Equals(ScalarValue::Int32(Some(2)));
+        let SearchResult::Exact(matches) =
+            index.search(&query, &NoOpMetricsCollector).await.unwrap()
+        else {
+            panic!("expected an exact BTree result");
+        };
+        let rows = matches.true_rows().row_addrs().unwrap().collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                RowAddress::new_from_parts(0, 2),
+                RowAddress::new_from_parts(1, 0)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_presorted_btree_index_create() {
         use crate::dataset::scanner::ColumnOrdering;
         use futures::TryStreamExt;
 

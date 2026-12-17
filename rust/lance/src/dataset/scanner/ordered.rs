@@ -1396,7 +1396,7 @@ mod tests {
         assert_eq!(dataset.get_fragments().len(), 3);
         let page = BTreeParameters {
             zone_size: page_rows,
-            range_id: None,
+            ..Default::default()
         };
         let index_params = btree().with_params(&page);
         index_segments(&mut dataset, &index_params, segment_fragments).await;
@@ -1555,7 +1555,7 @@ mod tests {
         .unwrap();
         let params = btree().with_params(&BTreeParameters {
             zone_size: Some(4),
-            range_id: None,
+            ..Default::default()
         });
         dataset
             .create_index(
@@ -1681,7 +1681,7 @@ mod tests {
         .unwrap();
         let params = btree().with_params(&BTreeParameters {
             zone_size: Some(512),
-            range_id: None,
+            ..Default::default()
         });
         dataset
             .create_index(
@@ -2678,7 +2678,7 @@ mod tests {
         .unwrap();
         let index_params = btree().with_params(&BTreeParameters {
             zone_size: Some(32),
-            range_id: None,
+            ..Default::default()
         });
         dataset
             .create_index(&["ts"], IndexType::BTree, None, &index_params, false)

@@ -15,12 +15,15 @@ use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
-use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
+use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_version_hint};
 use lance_table::io::deletion::deletion_file_path;
-use lance_table::io::manifest::{read_encoded_manifest, read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::{
+    IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest,
+    read_manifest_indexes_selective,
+};
 use object_store::path::Path;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -134,7 +137,7 @@ fn manifest_references(
 /// One manifest's references that hash to the same shard.
 #[derive(Default)]
 struct ShardFiles {
-    data_paths: Vec<Path>,
+    data_paths: Vec<(Path, u64)>,
     sidecar_owners: Vec<Path>,
     delete_paths: Vec<Path>,
     tx_paths: Vec<Path>,
@@ -149,7 +152,10 @@ impl ShardFiles {
     }
 
     fn merge_into(self, files: &mut ReferencedFiles) {
-        files.data_paths.extend(self.data_paths);
+        for (path, size) in self.data_paths {
+            let known = files.data_paths.entry(path).or_default();
+            *known = (*known).max(size);
+        }
         files.sidecar_owners.extend(self.sidecar_owners);
         files.delete_paths.extend(self.delete_paths);
         files.tx_paths.extend(self.tx_paths);
@@ -177,8 +183,8 @@ impl ShardedFiles {
 }
 
 impl DataFileSink for ShardedFiles {
-    fn data_path(&mut self, path: Path) {
-        self.shard(&path).data_paths.push(path);
+    fn data_path(&mut self, path: Path, size: u64) {
+        self.shard(&path).data_paths.push((path, size));
     }
 
     fn sidecar_owner(&mut self, path: Path) {
@@ -275,20 +281,28 @@ fn union<T: Eq + Hash>(into: &mut HashSet<T>, mut other: HashSet<T>) {
     into.extend(other);
 }
 
+fn union_max(into: &mut HashMap<Path, u64>, mut other: HashMap<Path, u64>) {
+    if into.len() < other.len() {
+        std::mem::swap(into, &mut other);
+    }
+    for (path, size) in other {
+        let known = into.entry(path).or_default();
+        *known = (*known).max(size);
+    }
+}
+
 impl ReferencedFiles {
     fn extend(&mut self, other: Self) {
         let Self {
             data_paths,
             sidecar_owners,
-            managed_blob_paths,
             delete_paths,
             tx_paths,
             index_uuids,
             frag_reuse_map_ids,
         } = other;
-        union(&mut self.data_paths, data_paths);
+        union_max(&mut self.data_paths, data_paths);
         union(&mut self.sidecar_owners, sidecar_owners);
-        union(&mut self.managed_blob_paths, managed_blob_paths);
         union(&mut self.delete_paths, delete_paths);
         union(&mut self.tx_paths, tx_paths);
         union(&mut self.index_uuids, index_uuids);
@@ -296,9 +310,14 @@ impl ReferencedFiles {
     }
 }
 
+/// Entries whose complete metadata cleanup needs later.
+pub(super) fn needs_full_index_metadata(summary: &IndexSummary) -> bool {
+    summary.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME && summary.index_version != 0
+}
+
 /// A manifest read for cleanup, with its share of the manifest budget if one
 /// was requested.
-pub(super) type CleanupManifest<'p> = (Manifest, Vec<IndexMetadata>, Option<SemaphorePermit<'p>>);
+pub(super) type CleanupManifest<'p> = (Manifest, Vec<ManifestIndex>, Option<SemaphorePermit<'p>>);
 
 async fn read_cleanup_manifest<'p>(
     object_store: &ObjectStore,
@@ -306,6 +325,7 @@ async fn read_cleanup_manifest<'p>(
     include_indexes: bool,
     budget: Option<&'p ManifestBudget>,
 ) -> Result<CleanupManifest<'p>> {
+    telemetry::record_manifest_open();
     let encoded = read_encoded_manifest(object_store, &location.path, location.size).await?;
     let (manifest, permit) = match budget {
         Some(budget) => {
@@ -322,7 +342,13 @@ async fn read_cleanup_manifest<'p>(
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
-        read_manifest_indexes(object_store, location, &manifest).await?
+        read_manifest_indexes_selective(
+            object_store,
+            location,
+            &manifest,
+            needs_full_index_metadata,
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -394,6 +420,7 @@ impl<'a> CleanupTask<'a> {
                         self.dataset.table_state.object_store.inner.as_ref(),
                     )
                     .await?;
+                telemetry::record_manifest_open();
                 let manifest = read_manifest(
                     &self.dataset.table_state.object_store,
                     &location.path,
@@ -473,6 +500,9 @@ impl<'a> CleanupTask<'a> {
                 },
             )
             .await?;
+        if self.fast_path {
+            self.scan_column_plan(&inspection).await?;
+        }
         let mut inspection = inspection.into_inner().unwrap();
         recorded.fold_into(&mut inspection)?;
         Ok(inspection)
@@ -528,7 +558,6 @@ impl<'a> CleanupTask<'a> {
     }
 
     /// Processes one manifest and folds its files into `inspection` right away.
-    #[cfg(test)]
     pub(super) async fn process_manifest_file(
         &self,
         location: ManifestLocation,
@@ -569,7 +598,19 @@ impl<'a> CleanupTask<'a> {
         // This is the whole cost on a table that has accumulated versions faster than it
         // cleaned them, where almost every manifest is expired. Retained branch roots
         // must also be read so all of their files join the working set.
-        if self.policy.delete_unverified && expiry.is_expired_by_version(location.version) {
+        //
+        // Unverified deletion waives proof of ownership, never validation of
+        // Managed URIs. A cascade preview must also inspect historical snapshots
+        // independently of the current schema and feature flags.
+        let validate_managed = self.dataset.manifest.has_managed_blobs()
+            || matches!(
+                self.action,
+                super::CleanupAction::CascadePreflight | super::CleanupAction::DistributedScan
+            );
+        if self.policy.delete_unverified
+            && !validate_managed
+            && expiry.is_expired_by_version(location.version)
+        {
             let mut inspection = inspection.lock().unwrap();
             inspection.old_manifests.insert(
                 location.path.clone(),
@@ -595,9 +636,7 @@ impl<'a> CleanupTask<'a> {
         // ignore it then we might delete valid data files thinking they are not
         // referenced.
 
-        let tagged = self
-            .tags
-            .is_tagged(self.dataset.manifest.branch.as_deref(), location.version);
+        let tagged = expiry.is_tagged(location.version);
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
@@ -608,6 +647,11 @@ impl<'a> CleanupTask<'a> {
         .await;
         let (manifest, indexes, _permit) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
+            // A distributed worker cannot distinguish concurrent removal from a
+            // transiently invisible live snapshot. Never certify an empty scan.
+            Err(error) if matches!(self.action, super::CleanupAction::DistributedScan) => {
+                return Err(error);
+            }
             Err(error)
                 if is_removed_detached_version(
                     &location,
@@ -635,7 +679,9 @@ impl<'a> CleanupTask<'a> {
                     "Skipping old manifest removed by concurrent cleanup"
                 );
                 // Its record may still be there if that cleanup stopped early.
-                if let Some(identity) = location.identity {
+                if !self.fast_path
+                    && let Some(identity) = location.identity
+                {
                     inspection
                         .lock()
                         .unwrap()
@@ -650,12 +696,13 @@ impl<'a> CleanupTask<'a> {
         telemetry::record_manifest("read");
         telemetry::record_indexes(indexes.len());
         let manifest = Arc::new(manifest);
-        if tagged
+        if (tagged || matches!(self.action, super::CleanupAction::DistributedScan))
             && (manifest.version != location.version
                 || manifest.branch != self.dataset.manifest.branch)
         {
             return Err(Error::invalid_input(format!(
-                "Tagged manifest {} on {:?} expected version {}, found {:?} version {}",
+                "{} manifest {} on {:?} expected version {}, found {:?} version {}",
+                if tagged { "Tagged" } else { "Planned" },
                 location.path,
                 self.dataset.manifest.branch,
                 location.version,
@@ -667,8 +714,18 @@ impl<'a> CleanupTask<'a> {
         let verdict = expiry.classify(manifest.version, manifest.timestamp());
         let in_working_set = retain_bucket_survivor || verdict.is_retained();
         if manifest.has_managed_blobs() {
-            self.inspect_manifest_blobs(&manifest, &location, in_working_set, inspection)
-                .await?;
+            if self.fast_path {
+                inspection.lock().unwrap().column_plan.add(
+                    &self.dataset.table_state.base,
+                    &manifest,
+                    &location,
+                    in_working_set,
+                    None,
+                )?;
+            } else {
+                self.inspect_manifest_blobs(&manifest, &location, in_working_set, inspection)
+                    .await?;
+            }
         }
         let mut base_data = self.base_data_references(&manifest, in_working_set).await?;
         let skip_local_data_gc = base_data.skip_local_data_gc;
@@ -697,7 +754,7 @@ impl<'a> CleanupTask<'a> {
 
         inspection.skip_local_data_gc |= skip_local_data_gc;
         inspection.retain_external_local_data(local_external_data);
-        Self::process_manifest(version, &indexes, in_working_set, &mut inspection);
+        Self::process_manifest(version, &indexes, in_working_set, &mut inspection)?;
         if !in_working_set {
             inspection.old_manifests.insert(
                 location.path.clone(),
@@ -737,10 +794,10 @@ impl<'a> CleanupTask<'a> {
 
     fn process_manifest(
         version: u64,
-        indexes: &[IndexMetadata],
+        indexes: &[ManifestIndex],
         in_working_set: bool,
         inspection: &mut CleanupInspection,
-    ) {
+    ) -> Result<()> {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
         // file as verified.
         let referenced_files = if in_working_set {
@@ -750,7 +807,7 @@ impl<'a> CleanupTask<'a> {
         };
 
         for index in indexes {
-            let uuid_str = index.uuid.to_string();
+            let uuid_str = index.summary.uuid.to_string();
             referenced_files.index_uuids.insert(uuid_str);
         }
 
@@ -758,19 +815,26 @@ impl<'a> CleanupTask<'a> {
         // (their content is decoded later, once per unique entry). A v0 entry
         // cannot reference row maps, so v0-only datasets record nothing.
         for index in indexes {
-            if index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
-                && index.index_version != 0
-            {
+            if needs_full_index_metadata(&index.summary) {
+                let metadata = index.metadata.as_ref().ok_or_else(|| {
+                    Error::internal(format!(
+                        "selective index read did not decode fragment reuse entry {}",
+                        index.summary.uuid
+                    ))
+                })?;
                 let entry = inspection
                     .frag_reuse_entries
-                    .entry(index.uuid)
-                    .or_insert_with(|| (index.clone(), false));
+                    .entry(index.summary.uuid)
+                    .or_insert_with(|| (metadata.clone(), false));
                 entry.1 |= in_working_set;
                 if !is_detached_version(version) {
-                    inspection.attached_frag_reuse_entries.insert(index.uuid);
+                    inspection
+                        .attached_frag_reuse_entries
+                        .insert(index.summary.uuid);
                 }
             }
         }
+        Ok(())
     }
 
     #[instrument(
@@ -880,7 +944,7 @@ mod tests {
     }
 
     // Enough paths in shard 0 to merge on the CPU pool, a few inline in the others.
-    fn data_paths(prefix: &str) -> HashSet<Path> {
+    fn data_paths(prefix: &str) -> HashMap<Path, u64> {
         let shard_zero = (0..)
             .map(|i| data_path(prefix, i))
             .filter(|path| shard_of(path) == 0)
@@ -888,6 +952,8 @@ mod tests {
         (0..REFERENCE_SHARDS * 4)
             .map(|i| data_path(prefix, i))
             .chain(shard_zero)
+            .enumerate()
+            .map(|(i, path)| (path, i as u64))
             .collect()
     }
 
@@ -896,7 +962,7 @@ mod tests {
         files
             .data_paths
             .into_iter()
-            .for_each(|path| sharded.data_path(path));
+            .for_each(|(path, size)| sharded.data_path(path, size));
         for path in files.delete_paths {
             sharded.shard(&path).delete_paths.push(path);
         }
@@ -942,10 +1008,9 @@ mod tests {
         }
         assert_eq!(
             files.data_paths,
-            HashSet::from([DataFile::resolve_path(
-                Path::from("data"),
-                "nested/a.lance",
-                &store
+            HashMap::from([(
+                DataFile::resolve_path(Path::from("data"), "nested/a.lance", &store),
+                0
             )])
         );
         assert_eq!(
@@ -976,7 +1041,12 @@ mod tests {
             ..Default::default()
         };
         let second = ReferencedFiles {
-            data_paths: a.iter().step_by(2).cloned().chain(b.clone()).collect(),
+            data_paths: a
+                .iter()
+                .step_by(2)
+                .map(|(path, size)| (path.clone(), size + 10))
+                .chain(b.clone())
+                .collect(),
             tx_paths: HashSet::from([Path::from("_transactions/2.txn")]),
             ..Default::default()
         };
@@ -988,13 +1058,16 @@ mod tests {
 
         let existing = Path::from("data/existing.lance");
         let mut files = ReferencedFiles {
-            data_paths: HashSet::from([existing.clone()]),
+            data_paths: HashMap::from([(existing.clone(), 7)]),
             ..Default::default()
         };
         shards.fold_into(&mut files).unwrap();
-        let mut expected = a;
+        let mut expected = a.clone();
+        for (path, size) in a.iter().step_by(2) {
+            expected.insert(path.clone(), size + 10);
+        }
         expected.extend(b);
-        expected.insert(existing);
+        expected.insert(existing, 7);
         assert_eq!(files.data_paths, expected);
         assert_eq!(
             files.delete_paths,
@@ -1037,7 +1110,7 @@ mod tests {
         let path = data_path("a", 0);
         shards.shards[shard_of(&path)].lock().await.take();
         let parts = split(ReferencedFiles {
-            data_paths: HashSet::from([path]),
+            data_paths: HashMap::from([(path, 0)]),
             ..Default::default()
         });
         let lost = lost_shard().to_string();

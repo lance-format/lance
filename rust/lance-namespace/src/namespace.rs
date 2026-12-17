@@ -592,4 +592,20 @@ pub trait LanceNamespace: Send + Sync + std::fmt::Debug {
     /// Implementations should include all configuration that uniquely identifies
     /// the namespace to provide semantic equality.
     fn namespace_id(&self) -> String;
+
+    /// Whether the table's version history is entirely derived from storage.
+    ///
+    /// Return true only if removing a manifest also retires the version and
+    /// there are no independent records referencing files outside that history.
+    /// Clients that cannot establish this (including proxies) should keep the default.
+    ///
+    /// ```
+    /// use lance_namespace::LanceNamespace;
+    /// fn can_retire_by_deleting_manifest(ns: &dyn LanceNamespace) -> bool {
+    ///     ns.versions_derived_from_storage()
+    /// }
+    /// ```
+    fn versions_derived_from_storage(&self) -> bool {
+        false
+    }
 }

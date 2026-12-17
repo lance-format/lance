@@ -7,7 +7,7 @@
 //! a fragment list that disagrees with the schema, a merge that silently dropped
 //! or rewrote data files — before any manifest is written.
 
-use crate::format::{Fragment, Manifest};
+use crate::format::{Fragment, Manifest, validate_packed_struct_drop};
 use crate::io::deletion::relative_deletion_file_path;
 use crate::transaction::action::Action;
 use crate::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
@@ -410,6 +410,8 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
             schema_fragments_valid(Some(manifest), &manifest.schema, fragments)
         }
         Operation::Project { schema, .. } => {
+            // Recheck the actual input files after rebasing over other commits.
+            validate_packed_struct_drop(manifest, schema)?;
             schema_fragments_valid(Some(manifest), schema, manifest.fragments.as_ref())
         }
         Operation::Merge {
@@ -1203,6 +1205,57 @@ mod tests {
     use roaring::RoaringBitmap;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn test_project_drops_child_of_struct_stored_as_separate_columns() {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new(
+                "s",
+                DataType::Struct(
+                    vec![
+                        ArrowField::new("a", DataType::Int32, false),
+                        ArrowField::new("b", DataType::Int32, false),
+                    ]
+                    .into(),
+                ),
+                false,
+            )
+            .with_metadata(HashMap::from([("packed".into(), "true".into())])),
+        ]);
+        let schema = LanceSchema::try_from(&arrow_schema).unwrap();
+        assert!(schema.fields[0].is_packed_struct());
+        let field_ids = schema.fields[0]
+            .children
+            .iter()
+            .map(|child| child.id)
+            .collect();
+        let manifest = Manifest::new(
+            schema,
+            Arc::new(vec![Fragment {
+                files: vec![DataFile::new(
+                    "separate-children.lance",
+                    field_ids,
+                    vec![0, 1],
+                    ConcreteFileVersion::V2_1,
+                    None,
+                    None,
+                )],
+                ..Fragment::new(0)
+            }]),
+            DataStorageFormat::new(ConcreteFileVersion::V2_1),
+            Default::default(),
+        );
+
+        let projected = crate::format::plan_drop_columns(&manifest, &["s.a"]).unwrap();
+        validate_operation(
+            Some(&manifest),
+            &Operation::Project {
+                schema: projected,
+                preserves_nullability: true,
+            },
+        )
+        .unwrap();
+    }
 
     #[test]
     fn test_merge_fragments_valid() {

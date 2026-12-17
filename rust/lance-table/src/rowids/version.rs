@@ -22,6 +22,10 @@ use crate::format::{Fragment, pb};
 use crate::rowids::segment::U64Segment;
 use crate::rowids::{RowIdSequence, read_row_ids};
 
+/// Default row version when a fragment has no recorded `created_at` or
+/// `last_updated_at` metadata.
+pub const DEFAULT_ROW_VERSION: u64 = 1;
+
 /// One fragment's row lineage sequences that live outside the manifest, read
 /// ahead of a commit by the caller.
 ///
@@ -730,7 +734,7 @@ pub fn refresh_row_latest_update_meta_for_full_frag_rewrite_cols(
     } else if let Some(row_id_meta) = fragment.row_id_meta.as_ref() {
         match row_id_meta {
             crate::format::RowIdMeta::Inline(data) => {
-                let sequence = read_row_ids(data).unwrap();
+                let sequence = read_row_ids(data)?;
                 sequence.len()
             }
             // Follow existing behavior: a sequence that is not inline needs IO
@@ -772,7 +776,7 @@ pub fn refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
     } else if let Some(row_id_meta) = fragment.row_id_meta.as_ref() {
         match row_id_meta {
             crate::format::RowIdMeta::Inline(data) => {
-                let sequence = read_row_ids(data).unwrap();
+                let sequence = read_row_ids(data)?;
                 sequence.len()
             }
             // Reading these needs IO, which this synchronous path cannot do.
@@ -789,7 +793,6 @@ pub fn refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
     };
 
     if row_count_u64 > 0 {
-        // Build base version vector from existing meta or previous dataset version
         let mut base_versions: Vec<u64> = Vec::with_capacity(row_count_u64 as usize);
         if let Some(meta) = fragment.last_updated_at_version_meta.as_ref() {
             let base_seq = if matches!(meta, RowDatasetVersionMeta::Column) {
@@ -828,27 +831,7 @@ pub fn refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
             }
         }
 
-        // Compress into runs
-        let mut runs: Vec<RowDatasetVersionRun> = Vec::new();
-        if !base_versions.is_empty() {
-            let mut start = 0usize;
-            let mut curr_ver = base_versions[0];
-            for (idx, &ver) in base_versions.iter().enumerate().skip(1) {
-                if ver != curr_ver {
-                    runs.push(RowDatasetVersionRun {
-                        span: U64Segment::Range(start as u64..idx as u64),
-                        version: curr_ver,
-                    });
-                    start = idx;
-                    curr_ver = ver;
-                }
-            }
-            runs.push(RowDatasetVersionRun {
-                span: U64Segment::Range(start as u64..base_versions.len() as u64),
-                version: curr_ver,
-            });
-        }
-        let new_seq = RowDatasetVersionSequence { runs };
+        let new_seq = RowDatasetVersionSequence::from_versions(&base_versions);
         let new_meta = RowDatasetVersionMeta::from_sequence(&new_seq)?;
         fragment.last_updated_at_version_meta = Some(new_meta);
     }
@@ -974,7 +957,7 @@ mod tests {
             &mut fragment,
             &[ROWS - 1],
             3,
-            1,
+            DEFAULT_ROW_VERSION,
             &Default::default(),
         )
         .unwrap();

@@ -7,7 +7,8 @@ use super::{IndexBinaryReader, IndexFile, IndexReader, IndexStore, IndexWriter};
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
+use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, cache::LanceCache};
@@ -30,6 +31,7 @@ use lance_file::versions::{self, OpenedFileReader};
 use lance_file::writer as current_writer;
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_io::stream::RecordBatchStream;
+use lance_io::traits::Reader;
 use lance_io::utils::CachedFileSize;
 use lance_io::{ReadBatchParams, object_store::ObjectStore};
 use lance_table::format::SelfDescribingFileReader;
@@ -38,10 +40,11 @@ use object_store::path::Path;
 use std::any::Any;
 use std::cmp::min;
 use std::collections::HashMap;
-use std::num::NonZero;
+use std::num::{NonZero, NonZeroU32};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Cache key for the decoded metadata (footer, schema, column metadata) of an
 /// index file.
@@ -133,6 +136,52 @@ pub struct LanceIndexStore {
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
     /// Target per covering read, independent of the file writer's buffer.
     pub(crate) fts_document_batch_bytes: Option<u64>,
+    /// Bounds speculative metadata prefetches to at most one in-flight physical
+    /// request per shared physical `object_store::ObjectStore` (`ObjectStore::inner`)
+    /// so independent cold opens (including `open_index_store(..., None)`) cannot
+    /// stack stalled speculative GETs and exhaust lower-layer concurrency limits.
+    prefetch_permits: Arc<Semaphore>,
+}
+
+type PrefetchPermitEntry = (Weak<dyn object_store::ObjectStore>, Weak<Semaphore>);
+
+fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semaphore> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, Vec<PrefetchPermitEntry>>>> = OnceLock::new();
+    let addr = Arc::as_ptr(inner) as *const () as usize;
+    let mut map = REGISTRY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if map.len() > 64 {
+        map.retain(|_, entries| {
+            entries.retain(|(os, sem)| os.strong_count() > 0 && sem.strong_count() > 0);
+            !entries.is_empty()
+        });
+    }
+
+    let entries = map.entry(addr).or_default();
+    let mut found = None;
+    entries.retain(|(weak_os, weak_sem)| {
+        let Some(live_os) = weak_os.upgrade() else {
+            return false;
+        };
+        let Some(live_sem) = weak_sem.upgrade() else {
+            return false;
+        };
+        if (Arc::as_ptr(&live_os) as *const () as usize) == addr {
+            found = Some(live_sem);
+        }
+        true
+    });
+
+    if let Some(sem) = found {
+        return sem;
+    }
+
+    let sem = Arc::new(Semaphore::new(1));
+    entries.push((Arc::downgrade(inner), Arc::downgrade(&sem)));
+    sem
 }
 
 impl DeepSizeOf for LanceIndexStore {
@@ -208,6 +257,7 @@ impl LanceIndexStore {
             object_store.clone(),
             SchedulerConfig::max_bandwidth(&object_store),
         );
+        let prefetch_permits = prefetch_permits_for(&object_store.inner);
         Self {
             object_store,
             index_dir,
@@ -222,6 +272,7 @@ impl LanceIndexStore {
             write_buffer_size: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
+            prefetch_permits,
         }
     }
 
@@ -624,8 +675,144 @@ impl IndexReader for V1IndexReader {
     }
 }
 
-/// Newtype wrapper to allow implementing IndexReader for CurrentFileReader (a foreign type)
-pub(super) struct CurrentIndexReader(CurrentFileReader);
+/// Newtype wrapper to allow implementing IndexReader for CurrentFileReader (a foreign type),
+/// carrying the precharged whole-file `SmallReader` buffer size when `file_size <= block_size`.
+pub(super) struct CurrentIndexReader(CurrentFileReader, usize);
+
+impl CurrentIndexReader {
+    fn from_reader(reader: CurrentFileReader, object_store: &ObjectStore) -> Self {
+        let file_size = reader.metadata().file_size();
+        let small_reader_retained_bytes = if file_size <= object_store.block_size() as u64 {
+            usize::try_from(file_size).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        Self(reader, small_reader_retained_bytes)
+    }
+}
+
+/// Keeps a speculative prefetch semaphore permit alive for the full lifetime of
+/// any underlying `object_store` I/O task spawned by the isolated prefetch
+/// `ScanScheduler`, even if the caller drops the prefetch future early.
+#[derive(Debug)]
+struct PermitGuardedReader {
+    inner: Arc<dyn Reader>,
+    permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl DeepSizeOf for PermitGuardedReader {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.inner.deep_size_of_children(context)
+    }
+}
+
+#[allow(deprecated)]
+impl Reader for PermitGuardedReader {
+    fn path(&self) -> &Path {
+        self.inner.path()
+    }
+
+    fn block_size(&self) -> usize {
+        self.inner.block_size()
+    }
+
+    fn io_parallelism(&self) -> usize {
+        self.inner.io_parallelism()
+    }
+
+    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+        self.inner.size()
+    }
+
+    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+        self.inner.size_u64()
+    }
+
+    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        let permit = Arc::clone(&self.permit);
+        let fut = self.inner.get_range(range);
+        async move {
+            let _permit = permit;
+            fut.await
+        }
+        .boxed()
+    }
+
+    fn get_range_with_stats(
+        &self,
+        range: Range<usize>,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        let permit = Arc::clone(&self.permit);
+        let fut = self.inner.get_range_with_stats(range, stats);
+        async move {
+            let _permit = permit;
+            fut.await
+        }
+        .boxed()
+    }
+
+    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        let permit = Arc::clone(&self.permit);
+        let fut = self.inner.get_range_u64(range);
+        async move {
+            let _permit = permit;
+            fut.await
+        }
+        .boxed()
+    }
+
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+        self.inner.try_get_range_sync(range)
+    }
+
+    fn get_range_after_sync_miss_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        let permit = Arc::clone(&self.permit);
+        let fut = self.inner.get_range_after_sync_miss_u64(range);
+        async move {
+            let _permit = permit;
+            fut.await
+        }
+        .boxed()
+    }
+
+    fn get_range_with_stats_after_sync_miss_u64(
+        &self,
+        range: Range<u64>,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        let permit = Arc::clone(&self.permit);
+        let fut = self
+            .inner
+            .get_range_with_stats_after_sync_miss_u64(range, stats);
+        async move {
+            let _permit = permit;
+            fut.await
+        }
+        .boxed()
+    }
+
+    fn get_range_with_stats_u64(
+        &self,
+        range: Range<u64>,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+        let permit = Arc::clone(&self.permit);
+        let fut = self.inner.get_range_with_stats_u64(range, stats);
+        async move {
+            let _permit = permit;
+            fut.await
+        }
+        .boxed()
+    }
+
+    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+        self.inner.get_all()
+    }
+}
 
 /// Keep the native reader available to scalar indices that need to inspect the
 /// on-disk encoding before issuing a multi-row read.
@@ -944,7 +1131,7 @@ impl IndexReader for CurrentIndexReader {
         &self,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
     ) -> Option<Arc<dyn IndexReader>> {
-        Some(Arc::new(Self(self.0.with_io_stats(stats))))
+        Some(Arc::new(Self(self.0.with_io_stats(stats), self.1)))
     }
 
     fn metadata_cache(&self) -> Option<WeakLanceCache> {
@@ -1254,7 +1441,8 @@ impl IndexReader for CurrentIndexReader {
         Some(
             std::mem::size_of_val(self)
                 .saturating_add(metadata.deep_size_of())
-                .saturating_add(total_pages.saturating_mul(per_page_overhead)),
+                .saturating_add(total_pages.saturating_mul(per_page_overhead))
+                .saturating_add(self.1),
         )
     }
 }
@@ -1267,6 +1455,143 @@ impl LanceIndexStore {
 
     pub(super) async fn open_bitmap_postings(&self, name: &str) -> Result<OpenedIndexFile> {
         self.open_index_file_inner(name, None, false).await
+    }
+
+    pub(crate) fn might_have_file(&self, name: &str) -> bool {
+        self.file_sizes.is_empty() || self.file_sizes.contains_key(name)
+    }
+
+    pub(crate) fn can_prefetch_index_file(&self, name: &str) -> bool {
+        !self.object_store.is_local()
+            && !self.readers_may_pin_local_files()
+            && !self.has_custom_io_budget
+            && self.io_priority == 0
+            && self.io_parallelism() >= 2
+            && self.might_have_file(name)
+    }
+
+    async fn open_current_with_metadata(
+        &self,
+        file_scheduler: FileScheduler,
+        path: Path,
+        metadata: Arc<CachedFileMetadata>,
+        options: FileReaderOptions,
+    ) -> Result<Arc<CurrentIndexReader>> {
+        let io = Arc::new(
+            LanceEncodingsIo::new(file_scheduler).with_read_chunk_size(options.read_chunk_size),
+        );
+        let reader = CurrentFileReader::try_open_with_file_metadata(
+            io,
+            path,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            metadata,
+            &self.metadata_cache,
+            options,
+        )
+        .await?;
+        Ok(Arc::new(CurrentIndexReader::from_reader(
+            reader,
+            &self.object_store,
+        )))
+    }
+
+    /// Speculatively open a current-format index file's metadata on an isolated
+    /// single-slot `ScanScheduler` bounded by `self.prefetch_permits`, so
+    /// speculative I/O consumes zero slots of `self.scheduler` and holds at most
+    /// one in-flight physical request per store. Legacy V1 files return `Ok(None)`
+    /// immediately to preserve existing lazy opening.
+    pub(crate) async fn prefetch_index_file(
+        &self,
+        name: &str,
+    ) -> Result<Option<Arc<dyn IndexReader>>> {
+        let path = self.index_file_path(name)?;
+        let options = FileReaderOptions::default();
+        let metadata_key = IndexFileMetadataKey { path: &path };
+
+        // Fast path: metadata already cached -> zero I/O, no extra scheduler.
+        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
+            let known_size = CachedFileSize::new(metadata.file_size());
+            let base_file_scheduler = self
+                .scheduler
+                .open_file_with_priority(&path, self.io_priority, &known_size)
+                .await?;
+            let reader = self
+                .open_current_with_metadata(base_file_scheduler, path, metadata, options)
+                .await?;
+            return Ok(Some(reader));
+        }
+
+        // Non-blocking permit: skip speculation if another prefetch (including an
+        // in-flight stalled request from a cancelled load) is already active.
+        let Ok(permit) = self.prefetch_permits.clone().try_acquire_owned() else {
+            return Ok(None);
+        };
+
+        let file_size = if let Some(&size) = self.file_sizes.get(name) {
+            size
+        } else {
+            self.object_store.size(&path).await?
+        };
+        let inner: Arc<dyn Reader> = self
+            .object_store
+            .open_with_size_u64(&path, file_size)
+            .await?
+            .into();
+        let guarded: Arc<dyn Reader> = Arc::new(PermitGuardedReader {
+            inner: inner.clone(),
+            permit: Arc::new(permit),
+        });
+        let prefetch_scheduler = ScanScheduler::new_with_io_parallelism(
+            self.object_store.clone(),
+            SchedulerConfig::max_bandwidth(&self.object_store),
+            NonZeroU32::new(1).expect("1 is non-zero"),
+        );
+        let prefetch_file_scheduler = prefetch_scheduler
+            .open_reader(guarded)
+            .with_priority(self.io_priority);
+        let prefetch_file_scheduler = if let Some(&recorded_size) = self.file_sizes.get(name)
+            && let Some(read_size) = self.validated_metadata_read_size(
+                name,
+                recorded_size,
+                prefetch_file_scheduler.metadata_read_size(),
+                prefetch_file_scheduler.io_buffer_size(),
+            ) {
+            prefetch_file_scheduler.with_metadata_read_size(read_size)?
+        } else {
+            prefetch_file_scheduler
+        };
+
+        match versions::open_self_described_reader(
+            prefetch_file_scheduler,
+            Arc::<DecoderPlugins>::default(),
+            &self.metadata_cache,
+            options.clone(),
+        )
+        .await?
+        {
+            OpenedFileReader::V1 { .. } => Ok(None),
+            OpenedFileReader::Current(reader) => {
+                let metadata = reader.metadata().clone();
+                self.metadata_cache
+                    .insert_with_key(&metadata_key, metadata.clone())
+                    .await;
+                // Drop `reader` / `prefetch_scheduler` before rebinding bare `inner`
+                // onto `self.scheduler` so `SmallReader`'s already-downloaded bytes
+                // are preserved without retaining `PermitGuardedReader` or the
+                // isolated scheduler.
+                drop(reader);
+                drop(prefetch_scheduler);
+                let base_file_scheduler = self
+                    .scheduler
+                    .open_reader(inner)
+                    .with_priority(self.io_priority);
+                let rebound = self
+                    .open_current_with_metadata(base_file_scheduler, path, metadata, options)
+                    .await?;
+                Ok(Some(rebound))
+            }
+        }
     }
 
     async fn open_index_file_inner(
@@ -1302,23 +1627,10 @@ impl LanceIndexStore {
             } else {
                 base_file_scheduler
             };
-            let io = Arc::new(
-                LanceEncodingsIo::new(reader_scheduler)
-                    .with_read_chunk_size(options.read_chunk_size),
-            );
-            let reader = CurrentFileReader::try_open_with_file_metadata(
-                io,
-                path,
-                None,
-                Arc::<DecoderPlugins>::default(),
-                metadata,
-                &self.metadata_cache,
-                options,
-            )
-            .await?;
-            return Ok(OpenedIndexFile::Current(Arc::new(CurrentIndexReader(
-                reader,
-            ))));
+            let reader = self
+                .open_current_with_metadata(reader_scheduler, path, metadata, options)
+                .await?;
+            return Ok(OpenedIndexFile::Current(reader));
         }
 
         let open_file_scheduler = if let Some(&file_size) = self.file_sizes.get(name)
@@ -1362,27 +1674,14 @@ impl LanceIndexStore {
                     // intends to cache this reader across unrelated future queries:
                     // rebuild a zero-I/O handle on the unbound base scheduler so no
                     // per-request recorder is retained.
-                    let io = Arc::new(
-                        LanceEncodingsIo::new(base_file_scheduler)
-                            .with_read_chunk_size(options.read_chunk_size),
-                    );
-                    let unbound = CurrentFileReader::try_open_with_file_metadata(
-                        io,
-                        path,
-                        None,
-                        Arc::<DecoderPlugins>::default(),
-                        metadata,
-                        &self.metadata_cache,
-                        options,
-                    )
-                    .await?;
-                    return Ok(OpenedIndexFile::Current(Arc::new(CurrentIndexReader(
-                        unbound,
-                    ))));
+                    let unbound = self
+                        .open_current_with_metadata(base_file_scheduler, path, metadata, options)
+                        .await?;
+                    return Ok(OpenedIndexFile::Current(unbound));
                 }
-                Ok(OpenedIndexFile::Current(Arc::new(CurrentIndexReader(
-                    reader,
-                ))))
+                Ok(OpenedIndexFile::Current(Arc::new(
+                    CurrentIndexReader::from_reader(reader, &self.object_store),
+                )))
             }
         }
     }
@@ -2283,7 +2582,7 @@ mod tests {
         let batch_size = custom_batch_size.unwrap_or(DEFAULT_BTREE_BATCH_SIZE);
         let params = BTreeParameters {
             zone_size: Some(batch_size),
-            range_id: None,
+            ..Default::default()
         };
         let params = serde_json::to_string(&params).unwrap();
         let btree_plugin = BTreeIndexPlugin;
@@ -3706,7 +4005,7 @@ mod tests {
                 },
             )
             .await?;
-            let reader = CurrentIndexReader(reader);
+            let reader = CurrentIndexReader(reader, 0);
             let split = reader.read_range_stream(0..4, None, 4, 1).await?;
             assert!(split.try_collect::<Vec<_>>().await?.len() > 1);
             Arc::new(reader)

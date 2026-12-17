@@ -29,8 +29,8 @@ use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
 use crate::index::scalar::inverted::{
-    ResolvedFtsField, load_segment_details, load_segment_params, load_segments_with_index_name,
-    resolve_fts_field,
+    ResolvedFtsField, load_fts_tokenizer_params, load_segment_details,
+    load_segments_with_index_name, resolve_fts_field,
 };
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::row_addr_mask::apply_mask;
@@ -308,7 +308,10 @@ impl FlatMatchFilterExec {
                 .await?
                 .tokenizer());
         }
-        Ok(default_text_tokenizer())
+        match load_fts_tokenizer_params(dataset, column, document_granularity, index_name).await? {
+            Some(params) => Ok(params.build()?),
+            None => Ok(default_text_tokenizer()),
+        }
     }
 
     async fn load_tokenizer_from_preset_segments(
@@ -1159,40 +1162,36 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         .await?
                     }
                 };
+                let segments = segments.filter(|segments| !segments.is_empty());
                 let (doc_tokenizer, query_tokenizer, opened_indices, base_scorer) = match segments {
-                    Some(segments) if segments.is_empty() => {
+                    None => {
                         // A residual-only distributed scope must not implicitly
                         // open every committed segment. Read tokenizer metadata
                         // from the pinned snapshot without constructing an index
                         // or borrowing any of its document/term statistics.
-                        let (doc_tokenizer, mut query_tokenizer) =
-                            match load_segments_with_index_name(
-                                &ds,
-                                &column,
-                                document_granularity,
-                                index_name.as_deref(),
-                            )
-                            .await?
-                            {
-                                Some(metadata) => {
-                                    let segment = metadata.first().ok_or_else(|| {
-                                        Error::internal("FTS tokenizer metadata has no segment")
-                                    })?;
-                                    let params = load_segment_params(&ds, segment).await?;
-                                    let tokenizer = params.build()?;
-                                    let query_tokenizer = params
-                                        .match_query_tokenizer_override(
-                                            tokenizer.as_ref(),
-                                            query.fuzziness,
-                                        )
-                                        .unwrap_or_else(|| tokenizer.clone());
-                                    (tokenizer, query_tokenizer)
-                                }
-                                None => {
-                                    let tokenizer = default_text_tokenizer();
-                                    (tokenizer.clone(), tokenizer)
-                                }
-                            };
+                        let (doc_tokenizer, mut query_tokenizer) = match load_fts_tokenizer_params(
+                            &ds,
+                            &column,
+                            document_granularity,
+                            index_name.as_deref(),
+                        )
+                        .await?
+                        {
+                            Some(params) => {
+                                let tokenizer = params.build()?;
+                                let query_tokenizer = params
+                                    .match_query_tokenizer_override(
+                                        tokenizer.as_ref(),
+                                        query.fuzziness,
+                                    )
+                                    .unwrap_or_else(|| tokenizer.clone());
+                                (tokenizer, query_tokenizer)
+                            }
+                            None => {
+                                let tokenizer = default_text_tokenizer();
+                                (tokenizer.clone(), tokenizer)
+                            }
+                        };
                         let query_tokens =
                             try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
                         record_tokenized_query(&tokenized_query, &query_tokens);
@@ -1238,19 +1237,6 @@ impl ExecutionPlan for FlatMatchQueryExec {
                             }
                         };
                         (doc_tokenizer, query_tokenizer, indices, base_scorer)
-                    }
-                    None => {
-                        let doc_tokenizer = default_text_tokenizer();
-                        let mut query_tokenizer = doc_tokenizer.clone();
-                        let query_tokens =
-                            try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
-                        record_tokenized_query(&tokenized_query, &query_tokens);
-                        (
-                            doc_tokenizer,
-                            query_tokenizer,
-                            Vec::new(),
-                            preset_base_scorer.map(|s| (*s).clone()),
-                        )
                     }
                 };
 

@@ -80,6 +80,16 @@ impl ListedFile {
             Some("lance") if top_dir == "data" => {
                 listed(Kind::Data, Ref::DataFile(relative_path.clone()))
             }
+            Some("payload")
+                if top_dir == "_blobs"
+                    && lance_core::utils::blob::validate_managed_payload_path(
+                        relative_path.as_ref(),
+                        Some(true),
+                    )
+                    .is_ok() =>
+            {
+                listed(Kind::Data, Ref::ManagedBlob(relative_path.clone()))
+            }
             Some("blob") => Self::classify_blob(relative_path.clone(), top_dir),
             Some("arrow" | "bin") if top_dir == "_deletions" => {
                 listed(Kind::Deletion, Ref::DeletionFile(relative_path.clone()))
@@ -130,13 +140,12 @@ impl ReferencedFiles {
     pub(super) fn contains(&self, reference: &FileReference) -> bool {
         match reference {
             Ref::Unreferenceable | Ref::StagingManifest { .. } => false,
-            Ref::DataFile(path) => self.data_paths.contains(path),
-            Ref::BlobSidecar { path, data_file } => {
-                self.data_paths.contains(data_file)
-                    || self.sidecar_owners.contains(data_file)
-                    || self.managed_blob_paths.contains(path)
+            Ref::DataFile(path) => self.data_paths.contains_key(path),
+            Ref::BlobSidecar { data_file, .. } => {
+                self.data_paths.contains_key(data_file) || self.sidecar_owners.contains(data_file)
             }
-            Ref::ManagedBlob(path) => self.managed_blob_paths.contains(path),
+            // Individual descriptor references are joined after listing.
+            Ref::ManagedBlob(_) => false,
             Ref::DeletionFile(path) => self.delete_paths.contains(path),
             Ref::TransactionFile(path) => self.tx_paths.contains(path),
             Ref::IndexUuid(uuid) => self.index_uuids.contains(uuid),
@@ -237,7 +246,14 @@ mod tests {
         listed(Kind::Data, Ref::ManagedBlob(path("_blobs/a/b/0001.blob")))
     )]
     #[case::blob_outside_managed_dirs("images/clip.blob", None)]
-    #[case::reserved_blob_payload("_blobs/functions/attempt-1/value.payload", None)]
+    #[case::managed_payload(
+        "_blobs/functions/attempt-1/value.payload",
+        listed(
+            Kind::Data,
+            Ref::ManagedBlob(path("_blobs/functions/attempt-1/value.payload"))
+        )
+    )]
+    #[case::invalid_payload("_blobs/attempt-1/value.payload", None)]
     #[case::deletion_arrow(
         "_deletions/0-1-2.arrow",
         listed(Kind::Deletion, Ref::DeletionFile(path("_deletions/0-1-2.arrow")))
@@ -310,9 +326,8 @@ mod tests {
     /// Manifests that name one file of every kind.
     fn manifests_naming_one_of_each() -> ReferencedFiles {
         ReferencedFiles {
-            data_paths: [path("data/abc.lance")].into(),
+            data_paths: [(path("data/abc.lance"), 0)].into(),
             sidecar_owners: [path("data/nested.lance")].into(),
-            managed_blob_paths: [path("_blobs/a/0001.blob"), path("data/old/0001.blob")].into(),
             delete_paths: [path("_deletions/0-1-2.arrow")].into(),
             tx_paths: [path("_transactions/1-abc.txn")].into(),
             index_uuids: [UUID.to_string()].into(),
@@ -324,8 +339,6 @@ mod tests {
     #[case::data_file("data/abc.lance")]
     #[case::sidecar_by_parent_data_file("data/abc/0001.blob")]
     #[case::sidecar_by_nested_data_file("data/nested/0001.blob")]
-    #[case::sidecar_by_own_path("data/old/0001.blob")]
-    #[case::managed_blob("_blobs/a/0001.blob")]
     #[case::deletion_file("_deletions/0-1-2.arrow")]
     #[case::transaction_file("_transactions/1-abc.txn")]
     #[case::index_file(&format!("_indices/{UUID}/index.idx"))]
@@ -366,7 +379,7 @@ mod tests {
             expected
         );
 
-        retained.data_paths.insert(target.object_path(&data_dir));
+        retained.data_paths.insert(target.object_path(&data_dir), 0);
         assert_eq!(
             Verdict::decide(
                 retained.contains(&file.reference),

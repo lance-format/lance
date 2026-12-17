@@ -335,6 +335,25 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         """
         return super(MergeInsertBuilder, self).data_storage_version(version)
 
+    def commit_message(self, message: str) -> "MergeInsertBuilder":
+        """
+        Set a commit message to store on the merge insert transaction.
+
+        The message is stored in the transaction properties returned by
+        :meth:`~lance.LanceDataset.read_transaction`.
+
+        Parameters
+        ----------
+        message : str
+            Commit message to attach to the transaction.
+
+        Returns
+        -------
+        MergeInsertBuilder
+            The builder instance for method chaining.
+        """
+        return super(MergeInsertBuilder, self).commit_message(message)
+
     def use_index(self, use_index: bool) -> "MergeInsertBuilder":
         """
         Controls whether to use indices for the merge operation.

@@ -93,6 +93,7 @@ All `IVF_*` indexes first partition vectors with an inverted-file (IVF) coarse q
 | `IVF_HNSW_FLAT` | Original vectors plus HNSW graph | Graph navigation within IVF partitions; exact candidate distances | Larger graph and storage overhead |
 | `IVF_HNSW_SQ` | Scalar-quantized vectors plus HNSW graph | Graph search with compressed candidate storage | More build parameters and graph overhead |
 | `IVF_HNSW_PQ` | Product-quantized vectors plus HNSW graph | Graph search with small candidate storage | Quantization and graph tuning both affect recall |
+| `IVF_HNSW_RQ` | RaBitQ-quantized vectors plus HNSW graph | Graph search with compact multi-bit candidate storage | Quantization and graph tuning both affect recall |
 
 **Start with `IVF_RQ` for most vector-search workloads.** It provides compact storage and multi-bit distance estimates without requiring PQ sub-vector configuration. Use `IVF_PQ` when its smaller index footprint or GPU-accelerated training is important, and `IVF_HNSW_*` when graph-based search fits your latency and recall requirements. Validate the choice against measured recall and latency on representative data rather than selecting by index size alone.
 

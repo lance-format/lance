@@ -352,6 +352,24 @@ pub fn ex_dot_kernel(ex_bits: u8) -> Kernel<ExDotKernelFn> {
     ex_dot_dispatch(ex_bits).get()
 }
 
+/// Portable non-FMA scalar `ex_dot` kernel for cross-ISA bit-identical pagination.
+pub fn ex_dot_scalar_kernel(ex_bits: u8) -> Kernel<ExDotKernelFn> {
+    let candidate = match ex_bits {
+        1 => &EX_DOT_U1_SCALAR,
+        2 => &EX_DOT_U2_SCALAR,
+        3 => &EX_DOT_U3_SCALAR,
+        4 => &EX_DOT_U4_SCALAR,
+        5 => &EX_DOT_U5_SCALAR,
+        6 => &EX_DOT_U6_SCALAR,
+        7 => &EX_DOT_U7_SCALAR,
+        8 => &EX_DOT_U8_SCALAR,
+        _ => unreachable!("ex_bits must be in 1..=8, got {ex_bits}"),
+    };
+    candidate
+        .kernel()
+        .expect("scalar ex_dot kernel has no target feature requirements")
+}
+
 macro_rules! scalar_kernels {
     ($($candidate:ident = $name:ident::<$ex_bits:literal>;)*) => {$(
         lance_core::target_kernel! {

@@ -4,13 +4,11 @@
 //! Branch retention and cascaded cleanup.
 
 use super::expiry::VersionExpiry;
-use super::inspection::{ManifestBudget, is_removed_detached_version, read_listed_manifest};
-use super::locations::remove_prefix;
-use super::policy::build_cleanup_operation;
-use super::{
-    CleanupAction, CleanupInspection, CleanupOperation, CleanupRunResult, CleanupTask,
-    DeleteExecution,
+use super::inspection::{
+    ManifestBudget, is_removed_detached_version, needs_full_index_metadata, read_listed_manifest,
 };
+use super::locations::remove_prefix;
+use super::{CleanupAction, CleanupInspection, CleanupOperation, CleanupTask, DeleteExecution};
 use crate::Dataset;
 use futures::TryStreamExt;
 use futures::future::try_join_all;
@@ -29,10 +27,18 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
+pub(super) async fn checkout(dataset: &Dataset, name: &str) -> Result<Dataset> {
+    let table = dataset
+        .table_view()
+        .checkout_branch_with_manifest_observer(name, super::telemetry::record_manifest_open)
+        .await?;
+    Ok(Dataset::from_table(table, dataset.session()))
+}
+
 pub(super) fn cascade_branch_task<'a>(
     mut operation: CleanupOperation<'a>,
     action: CleanupAction,
-    ignored_manifests: HashSet<Path>,
+    ignored_manifests: super::ManifestPlan,
     delete_execution: Option<Arc<DeleteExecution>>,
     managed_scan_permits: Option<Arc<Semaphore>>,
     manifest_budget: Option<Arc<ManifestBudget>>,
@@ -65,11 +71,24 @@ impl<'a> CleanupTask<'a> {
         &self,
         branches: &[(String, u64)],
         expiry: &VersionExpiry,
+        captured: Option<&[ManifestLocation]>,
     ) -> Result<HashSet<u64>> {
-        let source_versions: HashSet<_> = branches.iter().map(|(_, version)| *version).collect();
+        let mut sources: HashMap<_, _> = branches
+            .iter()
+            .map(|(_, version)| (*version, None))
+            .collect();
+        if let Some(locations) = captured
+            && !sources.is_empty()
+        {
+            for location in locations {
+                if let Some(source) = sources.get_mut(&location.version) {
+                    *source = Some(location);
+                }
+            }
+        }
         let state = &self.dataset.table_state;
         Ok(
-            try_join_all(source_versions.into_iter().map(|version| async move {
+            try_join_all(sources.into_iter().map(|(version, source)| async move {
                 // A version-only policy decides expiry from the version number
                 // alone, so the read survives only for its side effects: the
                 // location stat and the manifest read surface a persistent
@@ -81,7 +100,17 @@ impl<'a> CleanupTask<'a> {
                 if !self.policy.clean_referenced_branches && expiry.is_old_by_version(version) {
                     return Ok(Some(version));
                 }
-                let manifest = if version == self.dataset.manifest.version {
+                // Only absence from the captured inventory proves a distributed
+                // source is gone. A failed read must abort before any cascade.
+                let manifest = if captured.is_some() {
+                    let Some(location) = source else {
+                        return Ok(Some(version));
+                    };
+                    super::telemetry::record_manifest_open();
+                    read_manifest(&state.object_store, &location.path, location.size)
+                        .await
+                        .map(Arc::new)
+                } else if version == self.dataset.manifest.version {
                     Ok(self.dataset.manifest.clone())
                 } else {
                     async {
@@ -93,6 +122,7 @@ impl<'a> CleanupTask<'a> {
                                 &state.object_store.inner,
                             )
                             .await?;
+                        super::telemetry::record_manifest_open();
                         read_manifest(&state.object_store, &location.path, location.size)
                             .await
                             .map(Arc::new)
@@ -107,7 +137,7 @@ impl<'a> CleanupTask<'a> {
                             .is_old(manifest.version, manifest.timestamp())
                             .then_some(version))
                     }
-                    Err(error) if error.is_not_found() => Ok(Some(version)),
+                    Err(error) if captured.is_none() && error.is_not_found() => Ok(Some(version)),
                     Err(error) => Err(error),
                 }
             }))
@@ -118,69 +148,6 @@ impl<'a> CleanupTask<'a> {
         )
     }
 
-    pub(super) async fn clean_referenced_branches(
-        &self,
-        referenced_branches: &[(String, u64)],
-    ) -> Result<CleanupRunResult> {
-        let final_result = Mutex::new(CleanupRunResult::default());
-
-        // Group branches by their lineage identifier (BranchIdentifier).
-        // Branches with the same identifier share a lineage and must be cleaned sequentially
-        // to preserve cleanup order. Different lineages can be cleaned concurrently.
-        let mut branches_chains = HashMap::new();
-        for (branch, id) in referenced_branches {
-            branches_chains
-                .entry(*id)
-                .or_insert_with(Vec::new)
-                .push(branch.clone());
-        }
-        let action = self.action;
-        let candidate_file_limit = self.action.candidate_file_limit();
-        let tasks: Vec<_> = branches_chains
-            .values()
-            .map(|branch_chain| {
-                let final_result = &final_result;
-                async move {
-                    for branch in branch_chain {
-                        let branch_dataset = self
-                            .dataset
-                            .checkout_version((branch.as_str(), None))
-                            .await?;
-                        let ignored_manifests =
-                            final_result.lock().unwrap().removed_manifests.clone();
-                        if let Some(operation) = build_cleanup_operation(
-                            &branch_dataset,
-                            branch_dataset.manifest.as_ref(),
-                            true,
-                        )
-                        .await?
-                        {
-                            let result = cascade_branch_task(
-                                operation,
-                                action,
-                                ignored_manifests,
-                                self.delete_execution.clone(),
-                                Some(self.managed_scan_permits.clone()),
-                                Some(self.manifest_budget.clone()),
-                            )?
-                            .run_with_tags(self.tags.clone())
-                            .await?;
-                            final_result
-                                .lock()
-                                .unwrap()
-                                .merge(result, candidate_file_limit);
-                        }
-                    }
-                    Ok::<(), Error>(())
-                }
-            })
-            .collect();
-        try_join_all(tasks).await?;
-        Ok(final_result.into_inner().unwrap())
-    }
-
-    // Retain manifests containing files referenced by descendant branches.
-    // This protects parent branch files that are still needed by child branches.
     pub(super) async fn retain_branch_lineage_files(
         &self,
         inspection: CleanupInspection,
@@ -197,7 +164,10 @@ impl<'a> CleanupTask<'a> {
             let expiring_source = expiring_sources.contains(root_version_number);
             self.manifest_locations(&branch_location.path, Some(branch))
                 .try_filter(|location| {
-                    future::ready(!removed_branch_manifests.contains(&location.path))
+                    future::ready(
+                        !self.ignored_manifests.contains(&location.path)
+                            && !removed_branch_manifests.contains(&location.path),
+                    )
                 })
                 .try_for_each_concurrent(
                     self.dataset.table_state.object_store.io_parallelism(),
@@ -216,6 +186,9 @@ impl<'a> CleanupTask<'a> {
                     },
                 )
                 .await?;
+        }
+        if self.fast_path {
+            self.scan_branch_lineage(&inspection).await?;
         }
         Ok(inspection.into_inner().unwrap())
     }
@@ -284,7 +257,7 @@ impl<'a> CleanupTask<'a> {
             .collect())
     }
 
-    async fn process_branch_referenced_manifests(
+    pub(super) async fn process_branch_referenced_manifests(
         &self,
         branch_root: &Path,
         location: ManifestLocation,
@@ -292,8 +265,6 @@ impl<'a> CleanupTask<'a> {
         inspect_lineage: bool,
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<()> {
-        // Read the index section before a checkout, which may finalize a detached
-        // version and delete the staging copy this location names.
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
@@ -304,7 +275,10 @@ impl<'a> CleanupTask<'a> {
         .await;
         let (manifest, indexes, _) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
-            Err(error) if is_removed_detached_version(&location, branch_root, &error) => {
+            Err(error)
+                if !matches!(self.action, CleanupAction::DistributedScan)
+                    && is_removed_detached_version(&location, branch_root, &error) =>
+            {
                 debug!(target: "lance::dataset::cleanup",
                     manifest_version = location.version,
                     manifest_path = %location.path,
@@ -315,9 +289,22 @@ impl<'a> CleanupTask<'a> {
             Err(error) => return Err(error),
         };
         let manifest = Arc::new(manifest);
-        let managed_referenced = if inspect_lineage && manifest.has_managed_blobs() {
-            self.inspect_manifest_blobs(&manifest, &location, true, inspection)
-                .await?
+        // Even an untagged branch can register a new base inside the parent's
+        // _blobs directory after the fork, independently of source expiry.
+        let managed_referenced = if manifest.has_managed_blobs() {
+            if self.fast_path {
+                inspection.lock().unwrap().column_plan.add(
+                    branch_root,
+                    &manifest,
+                    &location,
+                    true,
+                    inspect_lineage.then_some(referenced_version),
+                )?;
+                false
+            } else {
+                self.inspect_manifest_blobs(&manifest, &location, true, inspection)
+                    .await?
+            }
         } else {
             false
         };
@@ -330,10 +317,14 @@ impl<'a> CleanupTask<'a> {
         // parent row maps invisibly.
         let mut branch_parent_map_ids: Vec<String> = Vec::new();
         let mut fri_unresolvable = false;
-        for index in indexes.iter() {
-            if index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
-                && index.index_version != 0
-            {
+        for entry in indexes.iter() {
+            if needs_full_index_metadata(&entry.summary) {
+                let index = entry.metadata.as_ref().ok_or_else(|| {
+                    Error::internal(format!(
+                        "selective index read did not decode fragment reuse entry {}",
+                        entry.summary.uuid
+                    ))
+                })?;
                 match self
                     .branch_frag_reuse_parent_map_ids(
                         branch_root,
@@ -346,7 +337,7 @@ impl<'a> CleanupTask<'a> {
                     Ok(map_ids) => branch_parent_map_ids.extend(map_ids),
                     Err(error) if is_detached_version(manifest.version) && error.is_not_found() => {
                         warn!(target: "lance::dataset::cleanup",
-                            entry_uuid = %index.uuid,
+                            entry_uuid = %entry.summary.uuid,
                             error = %error,
                             "Skipping a fragment reuse index entry of a branch's detached \
                              version whose content is missing"
@@ -354,7 +345,7 @@ impl<'a> CleanupTask<'a> {
                     }
                     Err(error) => {
                         warn!(target: "lance::dataset::cleanup",
-                            entry_uuid = %index.uuid,
+                            entry_uuid = %entry.summary.uuid,
                             error = %error,
                             "Cannot resolve the row-map references of a branch's fragment \
                              reuse index entry; skipping _fri garbage collection for this run"
@@ -419,9 +410,9 @@ impl<'a> CleanupTask<'a> {
                 is_referenced = true;
             }
         }
-        for index in indexes {
-            if parent_base_ids.contains(&index.base_id) {
-                let uuid_str = index.uuid.to_string();
+        for entry in indexes {
+            if parent_base_ids.contains(&entry.summary.base_id) {
+                let uuid_str = entry.summary.uuid.to_string();
                 inspection.referenced_files.index_uuids.insert(uuid_str);
                 is_referenced = true;
             }

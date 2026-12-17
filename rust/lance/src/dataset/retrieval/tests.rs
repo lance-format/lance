@@ -533,6 +533,63 @@ async fn vector_mode_a_owner_local_refine_handles_deleted_and_null_rows(#[case] 
     }
 }
 
+#[rstest]
+#[case::cosine_underflow(DistanceType::Cosine, 1e-30, 1)]
+#[case::l2_overflow(DistanceType::L2, f32::MAX, 2)]
+#[tokio::test]
+async fn vector_exact_refine_skips_non_finite_distances(
+    #[case] metric: DistanceType,
+    #[case] first_value: f32,
+    #[case] k: usize,
+) {
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        [[first_value, 0.0], [1.0, 0.0]].map(|vector| Some(vector.map(Some))),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter([("vec", Arc::new(vectors) as ArrayRef)]).unwrap();
+    let dataset = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            max_rows_per_group: 1,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let candidates = VectorCandidates {
+        row_ids: vec![0, 1],
+        distances: vec![0.0; 2],
+        query_indices: Some(vec![0; 2]),
+        coordinate_domain: MaskDomain::RowId,
+        score_domain: ScoreDomain::IndexScaledDistance { metric, scale: 1.0 },
+    };
+
+    // The first row would win at k = 1 with a cosine distance of -Inf and
+    // occupy the spare slot at k = 2 with an L2 distance of +Inf.
+    let refined = refine_vector_candidates(
+        &dataset,
+        "vec",
+        metric,
+        &Float32Array::from(vec![1.0, 0.0]),
+        true,
+        candidates,
+        k,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(refined.row_ids, vec![1]);
+    assert_eq!(refined.distances, vec![0.0]);
+    assert_eq!(refined.query_indices, Some(vec![0]));
+}
+
 #[tokio::test]
 async fn vector_stale_overlay_blocked_and_replayed_flat() {
     let mut ds = write_vector_dataset(40, 4, 20, true).await;

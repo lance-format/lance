@@ -392,3 +392,251 @@ async fn caller_runtime_is_used_to_plan_and_execute_the_full_table_join() {
     );
     assert_eq!(runtime.memory_pool.reserved(), 0);
 }
+
+#[tokio::test]
+async fn failed_merge_insert_commit_reclaims_data_and_deletion_files() {
+    use arrow_array::record_batch;
+
+    let dir = TempStrDir::default();
+    let initial = record_batch!(
+        ("id", UInt32, [1, 2, 3, 4]),
+        ("val", UInt32, [10, 20, 30, 40])
+    )
+    .unwrap();
+    let dataset = Arc::new(
+        InsertBuilder::new(dir.as_str())
+            .execute(vec![initial.clone()])
+            .await
+            .unwrap(),
+    );
+
+    let update = record_batch!(("id", UInt32, [1]), ("val", UInt32, [100])).unwrap();
+    let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".into()])
+        .unwrap()
+        .when_matched(crate::dataset::WhenMatched::UpdateAll)
+        .try_build()
+        .unwrap();
+    let provider = job.batches_to_provider(vec![update]).unwrap();
+    let attempt = job
+        .clone_for_retry()
+        .execute_uncommitted_impl(provider.clone(), SourceProviderMode::StableSnapshot, None)
+        .await
+        .unwrap();
+
+    assert_eq!(attempt.artifacts.data_fragments.len(), 1);
+    assert_eq!(attempt.artifacts.deletion_files.len(), 1);
+    let dir_path = std::path::Path::new(dir.as_str());
+    let data_file = dir_path
+        .join("data")
+        .join(&attempt.artifacts.data_fragments[0].files[0].path);
+    let deletion_file = dir_path.join(&attempt.artifacts.deletion_files[0]);
+    assert!(data_file.exists());
+    assert!(deletion_file.exists());
+
+    // Overwrite concurrently so committing the attempt fails with a definitive conflict.
+    InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            mode: crate::dataset::WriteMode::Overwrite,
+            ..Default::default()
+        })
+        .execute(vec![initial])
+        .await
+        .unwrap();
+
+    let wrapper = MergeInsertJobWithProvider {
+        job,
+        provider,
+        source_mode: SourceProviderMode::StableSnapshot,
+        prepared_source: None,
+        attempt_count: Arc::new(AtomicU32::new(1)),
+    };
+    let err = wrapper
+        .commit(dataset, attempt)
+        .await
+        .expect_err("merge_insert commit against overwritten dataset must conflict");
+    assert!(
+        matches!(err, Error::IncompatibleTransaction { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !data_file.exists(),
+        "reclaimed data file should not exist on disk"
+    );
+    assert!(
+        !deletion_file.exists(),
+        "reclaimed deletion file should not exist on disk"
+    );
+}
+
+#[tokio::test]
+async fn failed_in_place_merge_insert_commit_reclaims_column_patch_data_files() {
+    use arrow_array::record_batch;
+
+    let dir = TempStrDir::default();
+    let initial = record_batch!(
+        ("id", UInt32, [1, 2, 3, 4]),
+        ("val", UInt32, [10, 20, 30, 40]),
+        ("extra", UInt32, [100, 200, 300, 400])
+    )
+    .unwrap();
+    let dataset = Arc::new(
+        InsertBuilder::new(dir.as_str())
+            .execute(vec![initial.clone()])
+            .await
+            .unwrap(),
+    );
+
+    let update = record_batch!(("id", UInt32, [1]), ("val", UInt32, [999])).unwrap();
+    let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".into()])
+        .unwrap()
+        .when_matched(crate::dataset::WhenMatched::UpdateAll)
+        .when_not_matched(crate::dataset::WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap();
+    let provider = job.batches_to_provider(vec![update]).unwrap();
+    let attempt = job
+        .clone_for_retry()
+        .execute_uncommitted_impl(provider.clone(), SourceProviderMode::StableSnapshot, None)
+        .await
+        .unwrap();
+
+    assert!(attempt.artifacts.data_fragments.is_empty());
+    assert_eq!(attempt.artifacts.data_files.len(), 1);
+    let dir_path = std::path::Path::new(dir.as_str());
+    let patch_file = dir_path
+        .join("data")
+        .join(&attempt.artifacts.data_files[0].path);
+    assert!(patch_file.exists());
+
+    InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            mode: crate::dataset::WriteMode::Overwrite,
+            ..Default::default()
+        })
+        .execute(vec![initial])
+        .await
+        .unwrap();
+
+    let wrapper = MergeInsertJobWithProvider {
+        job,
+        provider,
+        source_mode: SourceProviderMode::StableSnapshot,
+        prepared_source: None,
+        attempt_count: Arc::new(AtomicU32::new(1)),
+    };
+    let err = wrapper
+        .commit(dataset, attempt)
+        .await
+        .expect_err("in-place merge_insert against overwritten dataset must conflict");
+    assert!(
+        matches!(err, Error::IncompatibleTransaction { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !patch_file.exists(),
+        "reclaimed column-patch data file should not exist on disk"
+    );
+}
+
+#[tokio::test]
+async fn failed_adaptive_move_merge_insert_reclaims_moved_fragments_and_deletion_files() {
+    use arrow_array::record_batch;
+    use lance_index::{IndexType, scalar::ScalarIndexParams};
+
+    let dir = TempStrDir::default();
+    let num_rows = 200u32;
+    let initial = record_batch!(
+        ("id", UInt32, (0..num_rows).collect::<Vec<_>>()),
+        (
+            "val",
+            UInt32,
+            (0..num_rows).map(|v| v * 10).collect::<Vec<_>>()
+        ),
+        (
+            "payload",
+            Utf8,
+            (0..num_rows)
+                .map(|v| format!("row-{v}"))
+                .collect::<Vec<_>>()
+        )
+    )
+    .unwrap();
+    let mut dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: false,
+            ..Default::default()
+        })
+        .execute(vec![initial.clone()])
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+
+    let update = record_batch!(("id", UInt32, [1]), ("val", UInt32, [9999])).unwrap();
+    let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".into()])
+        .unwrap()
+        .when_matched(crate::dataset::WhenMatched::UpdateAll)
+        .when_not_matched(crate::dataset::WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::Auto)
+        .try_build()
+        .unwrap();
+    let provider = job.batches_to_provider(vec![update]).unwrap();
+    let attempt = job
+        .clone_for_retry()
+        .execute_uncommitted_impl(provider.clone(), SourceProviderMode::StableSnapshot, None)
+        .await
+        .unwrap();
+
+    assert_eq!(attempt.artifacts.data_fragments.len(), 1);
+    assert_eq!(attempt.artifacts.deletion_files.len(), 1);
+    let dir_path = std::path::Path::new(dir.as_str());
+    let moved_file = dir_path
+        .join("data")
+        .join(&attempt.artifacts.data_fragments[0].files[0].path);
+    let deletion_file = dir_path.join(&attempt.artifacts.deletion_files[0]);
+    assert!(moved_file.exists());
+    assert!(deletion_file.exists());
+
+    InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            mode: crate::dataset::WriteMode::Overwrite,
+            ..Default::default()
+        })
+        .execute(vec![initial])
+        .await
+        .unwrap();
+
+    let wrapper = MergeInsertJobWithProvider {
+        job,
+        provider,
+        source_mode: SourceProviderMode::StableSnapshot,
+        prepared_source: None,
+        attempt_count: Arc::new(AtomicU32::new(1)),
+    };
+    let err = wrapper
+        .commit(dataset, attempt)
+        .await
+        .expect_err("adaptive move against overwritten dataset must conflict");
+    assert!(
+        matches!(err, Error::IncompatibleTransaction { .. }),
+        "unexpected error: {err:?}"
+    );
+    assert!(
+        !moved_file.exists(),
+        "reclaimed moved fragment file should not exist on disk"
+    );
+    assert!(
+        !deletion_file.exists(),
+        "reclaimed adaptive move deletion file should not exist on disk"
+    );
+}

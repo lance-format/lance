@@ -137,6 +137,10 @@ impl StructuralMetadataIo {
 }
 
 impl EncodingsIo for StructuralMetadataIo {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.inner.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,
