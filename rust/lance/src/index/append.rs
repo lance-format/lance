@@ -48,7 +48,7 @@ use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::rowids::load_row_id_sequences;
 use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
 use crate::index::scalar::merge::{RefreshScope, ScalarMergePlan, exclude_stale_rows};
-use crate::index::scalar::segment_merge::{MergeSources, RowMergeKind};
+use crate::index::scalar::segment_merge::{MergeSources, RowMergeKind, segment_open_error};
 use crate::index::scalar::zonemap;
 use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
@@ -2168,12 +2168,6 @@ async fn merge_indices_impl<'a>(
                 ))
             }
         } else {
-            let open_error = |segment: &IndexMetadata, err: Error| {
-                Error::index(format!(
-                    "Cannot open index '{}' (segment {}) on column '{}': {}",
-                    segment.name, segment.uuid, field_path, err
-                ))
-            };
             let index_type = if old_indices
                 .iter()
                 .all(|idx| super::segment::segment_has_inverted_details(idx))
@@ -2189,7 +2183,7 @@ async fn merge_indices_impl<'a>(
                             &NoOpMetricsCollector,
                         )
                         .await
-                        .map_err(|err| open_error(idx, err))?;
+                        .map_err(|err| segment_open_error(idx, &field_path, err))?;
                     if kind
                         .replace(index.index_type())
                         .is_some_and(|previous| previous != index.index_type())
@@ -2249,7 +2243,7 @@ async fn merge_indices_impl<'a>(
                             &NoOpMetricsCollector,
                         )
                         .await
-                        .map_err(|err| open_error(reference_idx, err))?
+                        .map_err(|err| segment_open_error(reference_idx, &field_path, err))?
                         .update_criteria()
                         .requires_old_data;
                     // On stable-ID tables even a legacy segment outside the merge window
