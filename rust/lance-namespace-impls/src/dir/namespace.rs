@@ -52,6 +52,7 @@ use lance_table::io::commit::ManifestNamingScheme;
 use object_store::path::{Path, PathPart};
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 
+use super::manifest::CreateTableMode;
 use super::marker::{MarkerFileError, put_marker_file_atomic};
 use super::query::{apply_probe_bounds, build_engine_fts_query};
 use super::versions::{ExistingTableVersionResolve, TableDeleteEntry};
@@ -436,42 +437,73 @@ impl LanceNamespace for DirectoryNamespace {
 
         Self::validate_dir_only_properties(request.properties.as_ref(), "create_table")?;
 
+        let create_mode = CreateTableMode::parse(request.mode.as_deref())?;
         let table_name = Self::table_name_from_id(&request.id)?;
         let table_uri = self.table_full_uri(&table_name);
         let status = self.check_table_status(&table_name).await?;
         let (reader, _num_rows) =
             Self::ipc_reader_from_request_data(&request_data, "create_table")?;
 
-        if status.exists && self.table_has_actual_manifests(&table_name).await? {
-            return Err(NamespaceError::TableAlreadyExists {
-                message: table_name,
+        let table_exists = status.exists && self.table_has_actual_manifests(&table_name).await?;
+        if table_exists {
+            match create_mode {
+                CreateTableMode::Create => {
+                    return Err(NamespaceError::TableAlreadyExists {
+                        message: table_name,
+                    }
+                    .into());
+                }
+                CreateTableMode::ExistOk => {
+                    let storage_options = self
+                        .get_storage_options_for_table(
+                            &table_uri,
+                            true,
+                            request.identity.as_deref(),
+                        )
+                        .await?;
+                    return Ok(CreateTableResponse {
+                        location: Some(table_uri),
+                        storage_options,
+                        ..Default::default()
+                    });
+                }
+                CreateTableMode::Overwrite => {}
             }
-            .into());
         }
+        let write_mode = if table_exists {
+            create_mode.write_mode()
+        } else {
+            WriteMode::Create
+        };
 
         let write_result = self
             .write_reader_to_table(
                 &table_uri,
                 None,
                 reader,
-                WriteMode::Create,
+                write_mode,
                 request.storage_options.clone(),
             )
             .await;
-        if let Err(err) = write_result {
-            if self.table_uri_has_actual_manifests(&table_uri).await? {
-                return Err(NamespaceError::TableAlreadyExists {
-                    message: table_name,
+        let dataset = match write_result {
+            Ok(dataset) => dataset,
+            Err(err) => {
+                if matches!(write_mode, WriteMode::Create)
+                    && self.table_uri_has_actual_manifests(&table_uri).await?
+                {
+                    return Err(NamespaceError::TableAlreadyExists {
+                        message: table_name,
+                    }
+                    .into());
                 }
-                .into());
+                return Err(err);
             }
-            return Err(err);
-        }
+        };
         let storage_options = self
             .get_storage_options_for_table(&table_uri, true, request.identity.as_deref())
             .await?;
         Ok(CreateTableResponse {
-            version: Some(1),
+            version: Some(dataset.version().version as i64),
             location: Some(table_uri),
             storage_options,
             properties: request.properties,

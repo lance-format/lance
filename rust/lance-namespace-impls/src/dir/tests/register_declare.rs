@@ -990,6 +990,62 @@ async fn test_create_table_with_manifest_invalid_mode_rejected() {
 }
 
 #[tokio::test]
+async fn test_create_table_v1_mode_honors_mode() {
+    use lance_namespace::models::CreateTableRequest;
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let create = |mode: Option<&str>, data: Vec<u8>| {
+        let mut request = CreateTableRequest::new();
+        request.id = Some(vec!["test_table".to_string()]);
+        request.mode = mode.map(str::to_string);
+        namespace.create_table(request, bytes::Bytes::from(data))
+    };
+    let count_rows = async || {
+        open_dataset(&namespace, "test_table")
+            .await
+            .count_rows(None)
+            .await
+            .unwrap()
+    };
+
+    let response = create(None, create_non_empty_test_ipc_data())
+        .await
+        .unwrap();
+    assert_eq!(response.version, Some(1));
+    assert_eq!(count_rows().await, 2);
+
+    let err = create(Some("create"), create_single_row_test_ipc_data())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+
+    let response = create(Some("exist_ok"), create_single_row_test_ipc_data())
+        .await
+        .unwrap();
+    assert!(response.location.unwrap().ends_with("test_table.lance"));
+    assert_eq!(count_rows().await, 2);
+
+    let response = create(Some("overwrite"), create_single_row_test_ipc_data())
+        .await
+        .unwrap();
+    assert_eq!(response.version, Some(2));
+    assert_eq!(count_rows().await, 1);
+
+    let err = create(Some("append"), create_single_row_test_ipc_data())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Unsupported create_table mode"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn test_merge_insert_into_declared_table_v1_mode_creates_table() {
     use lance_namespace::models::{
         DeclareTableRequest, DescribeTableRequest, ListTablesRequest, MergeInsertIntoTableRequest,

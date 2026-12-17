@@ -143,14 +143,14 @@ impl ObjectType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CreateTableMode {
+pub(crate) enum CreateTableMode {
     Create,
     ExistOk,
     Overwrite,
 }
 
 impl CreateTableMode {
-    fn parse(mode: Option<&str>) -> Result<Self> {
+    pub(crate) fn parse(mode: Option<&str>) -> Result<Self> {
         match mode {
             None => Ok(Self::Create),
             Some(mode) if mode.eq_ignore_ascii_case("create") => Ok(Self::Create),
@@ -171,7 +171,7 @@ impl CreateTableMode {
         }
     }
 
-    fn write_mode(self) -> WriteMode {
+    pub(crate) fn write_mode(self) -> WriteMode {
         match self {
             Self::Overwrite => WriteMode::Overwrite,
             Self::Create | Self::ExistOk => WriteMode::Create,
