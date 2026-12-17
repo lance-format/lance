@@ -5,13 +5,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int32Type, UInt64Type};
+use arrow_array::types::{Int32Type, UInt8Type, UInt32Type, UInt64Type};
 use arrow_array::{
     ArrayRef, BooleanArray, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use chrono::Utc;
 use futures::TryStreamExt;
+use lance_core::datatypes::BlobKind;
 use lance_core::{Error, ROW_ID};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
@@ -383,6 +384,28 @@ impl Fixture {
         names
     }
 
+    /// `(id, descriptor kind, descriptor blob_id)` of every visible row.
+    async fn descriptors(&self) -> Vec<(i32, u8, u32)> {
+        let batch = self
+            .base()
+            .await
+            .scan()
+            .project(&["id", "blob"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let blob = batch["blob"].as_struct();
+        let kinds = blob.column(0).as_primitive::<UInt8Type>();
+        let blob_ids = blob.column(3).as_primitive::<UInt32Type>();
+        let mut rows = (0..batch.num_rows())
+            .map(|i| (ids.value(i), kinds.value(i), blob_ids.value(i)))
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    }
+
     /// `(id, first payload byte, payload length)` of every visible row.
     async fn blobs(&self) -> Vec<(i32, u8, usize)> {
         let base = self.base().await;
@@ -486,6 +509,19 @@ async fn test_adopts_managed_blobs_in_place() {
     );
     assert!(base.manifest().base_paths.contains_key(&generation_id));
     assert_eq!(fixture.blobs().await, expected);
+    // Generation rows now name their base explicitly; the root row does not.
+    let managed = BlobKind::Managed as u8;
+    let with_base = BlobKind::ManagedWithBase as u8;
+    let descriptors = fixture.descriptors().await;
+    assert_eq!(
+        descriptors
+            .iter()
+            .map(|(id, kind, _)| (*id, *kind))
+            .collect::<Vec<_>>(),
+        vec![(1, with_base), (2, with_base), (5, managed)]
+    );
+    assert_eq!(descriptors[0].2, generation_id);
+    assert_eq!(descriptors[1].2, generation_id);
 
     // The generation is covered, so cleanup owns its `_blobs/`, and keeps
     // the payloads the rewritten descriptors still name.
