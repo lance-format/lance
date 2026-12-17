@@ -1303,7 +1303,9 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             .params
             .on
             .iter()
-            .filter_map(|name| self.dataset.schema().field(name).map(|f| f.id))
+            .filter_map(|name| {
+                super::super::resolve_top_level_field_id(self.dataset.schema(), name)
+            })
             .collect();
         let merge_state = Arc::new(Mutex::new(
             MergeState::new(

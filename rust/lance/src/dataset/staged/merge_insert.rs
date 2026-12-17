@@ -10,7 +10,7 @@ use arrow_array::RecordBatch;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use lance_core::{Error, Result};
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_file::version::LanceFileVersion;
+use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_table::transaction::action::{
     Action, RefreshRowVersionMetadata, RowSelection, SelectedRows,
 };
@@ -20,10 +20,11 @@ use lance_table_runtime::commit::{
 
 use super::StagedTransaction;
 use crate::dataset::WriteParams;
+use crate::dataset::write::CommitArtifacts;
 use crate::dataset::write::merge_insert::exec::{MergeInsertOutput, MergeInsertWriteResult};
 use crate::dataset::write::merge_insert::{
     MergeInsertBuilder, MergeInsertParams, MergeInsertWriteMode, MergeStats, SourceDedupeBehavior,
-    WhenMatched, WhenNotMatched, WhenNotMatchedBySource,
+    WhenMatched, WhenNotMatched, WhenNotMatchedBySource, resolve_top_level_field_id,
 };
 
 /// Builder for executing a merge-insert step inside a [`StagedTransaction`].
@@ -155,8 +156,8 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         params: MergeInsertParams,
         output: MergeInsertOutput,
     ) -> Result<MergeStats> {
-        let step_artifacts = output.commit_artifacts();
-        let applied = self.apply_output(params, output).await;
+        let mut step_artifacts = output.commit_artifacts();
+        let applied = self.apply_output(params, output, &mut step_artifacts).await;
         self.tx.finalize_step(step_artifacts, applied).await
     }
 
@@ -164,8 +165,10 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         &mut self,
         params: MergeInsertParams,
         output: MergeInsertOutput,
+        step_artifacts: &mut CommitArtifacts,
     ) -> Result<MergeStats> {
         let stats = output.stats.clone();
+        let write_version = params.write_version(self.builder.dataset());
         let schema = self.builder.dataset().schema();
         let key_filter = if stats.num_inserted_rows > 0 {
             if params.primary_key_field_ids(schema).is_some() {
@@ -186,12 +189,14 @@ impl<'a> StagedMergeInsertBuilder<'a> {
             .on
             .iter()
             .chain(output.condition_target_columns.iter())
-            .filter_map(|name| {
-                schema
-                    .resolve_case_insensitive(name)
-                    .and_then(|path| path.first().map(|field| field.id))
+            .map(|name| {
+                resolve_top_level_field_id(schema, name).ok_or_else(|| {
+                    Error::internal(format!(
+                        "Merge insert referenced unknown top-level column '{name}' for conflict fencing"
+                    ))
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         read_fields_for_fence.sort_unstable();
         read_fields_for_fence.dedup();
 
@@ -209,6 +214,8 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                     read_fields_for_fence,
                     key_filter,
                     stats.num_updated_rows > 0,
+                    write_version,
+                    step_artifacts,
                 )
                 .await?;
             }
@@ -230,20 +237,23 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         Ok(stats)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn apply_row_rewrite(
         &mut self,
-        deletions: lance_table_runtime::write::DeletionArtifacts,
+        mut deletions: lance_table_runtime::write::DeletionArtifacts,
         mut updated_fragments: Vec<lance_table::format::Fragment>,
         inserted_fragments: Vec<lance_table::format::Fragment>,
         read_fields_for_fence: Vec<i32>,
         key_filter: Option<lance_table::format::key_existence::KeyExistenceFilter>,
         has_updates: bool,
+        write_version: ConcreteFileVersion,
+        step_artifacts: &mut CommitArtifacts,
     ) -> Result<()> {
         if deletions.is_empty() && updated_fragments.is_empty() && inserted_fragments.is_empty() {
             return Ok(());
         }
 
-        if self
+        let carry_over_fragments = if self
             .tx
             .state
             .changes
@@ -287,7 +297,22 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                 .state
                 .changes
                 .resolve_created_at_versions(&mut updated_fragments)?;
-        }
+            let local_committed_ids = super::local_committed_fragment_ids(
+                &self.builder.dataset().manifest.fragments,
+                &local_ids,
+                self.tx.base.manifest.next_row_id,
+            )?;
+            super::carry_over_local_committed_fragments(
+                self.builder.dataset(),
+                &local_committed_ids,
+                &mut [&mut deletions],
+                write_version,
+                step_artifacts,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
 
         let fenced_fields = if has_updates {
             // Row-rewrite updates copy unmodified columns from touched fragments into
@@ -311,6 +336,9 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         super::stage_deletions(&mut step, deletions)?;
         step.add_fragments(updated_fragments)?;
         step.add_fragments(inserted_fragments)?;
+        if !carry_over_fragments.is_empty() {
+            step.add_fragments(carry_over_fragments)?;
+        }
         if let Some(key_filter) = key_filter {
             step.assert_unique_keys(key_filter)?;
         }

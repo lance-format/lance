@@ -1898,3 +1898,244 @@ async fn test_staged_merge_insert_uncommitted_updates_and_rebase(
         assert!(lineage[&2].0 > lineage[&99].0);
     }
 }
+
+#[tokio::test]
+async fn test_staged_merge_insert_repeated_partial_rewrite_of_local_committed_rows() {
+    let dir_a = TempStrDir::default();
+    let ds_a = InsertBuilder::new(dir_a.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(
+            true,
+            &[(1, Some("a"), Some(10)), (2, Some("b"), Some(20))],
+        )])
+        .await
+        .unwrap();
+    let before_a = read_lineage_by_id(&ds_a).await;
+
+    // Case A: merge_insert -> partial merge_insert (carry-over) -> partial merge_insert (on carry-over).
+    let mut tx_a = ds_a.begin_experimental_transaction().await.unwrap();
+    tx_a.merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .execute_batches(vec![kv_batch(
+            true,
+            &[(1, Some("a1"), Some(11)), (2, Some("b1"), Some(21))],
+        )])
+        .await
+        .unwrap();
+    tx_a.merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .execute_batches(vec![kv_batch(true, &[(1, Some("a2"), Some(12))])])
+        .await
+        .unwrap();
+    tx_a.merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .execute_batches(vec![kv_batch(true, &[(2, Some("b2"), Some(22))])])
+        .await
+        .unwrap();
+
+    let committed_a = tx_a.commit().await.unwrap();
+    committed_a.validate().await.unwrap();
+    assert_eq!(
+        read_kv_map(&committed_a).await,
+        BTreeMap::from([
+            (1, (Some("a2".into()), Some(12))),
+            (2, (Some("b2".into()), Some(22))),
+        ])
+    );
+    let lineage_a = read_lineage_by_id(&committed_a).await;
+    for id in [1, 2] {
+        assert_eq!(lineage_a[&id].0, before_a[&id].0);
+        assert_eq!(lineage_a[&id].1, before_a[&id].1);
+        assert_eq!(lineage_a[&id].2, committed_a.version_id());
+    }
+
+    // Case B: update -> partial merge_insert RewriteRows on the local fragment.
+    let dir_b = TempStrDir::default();
+    let ds_b = InsertBuilder::new(dir_b.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(
+            true,
+            &[(1, Some("a"), Some(10)), (2, Some("b"), Some(20))],
+        )])
+        .await
+        .unwrap();
+    let before_b = read_lineage_by_id(&ds_b).await;
+
+    let mut tx_b = ds_b.begin_experimental_transaction().await.unwrap();
+    tx_b.update()
+        .unwrap()
+        .set("extra", "extra + 1")
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    tx_b.merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .execute_batches(vec![kv_batch(true, &[(1, Some("a_mi"), Some(100))])])
+        .await
+        .unwrap();
+
+    let committed_b = tx_b.commit().await.unwrap();
+    committed_b.validate().await.unwrap();
+    assert_eq!(
+        read_kv_map(&committed_b).await,
+        BTreeMap::from([
+            (1, (Some("a_mi".into()), Some(100))),
+            (2, (Some("b".into()), Some(21))),
+        ])
+    );
+    let lineage_b = read_lineage_by_id(&committed_b).await;
+    for id in [1, 2] {
+        assert_eq!(lineage_b[&id].0, before_b[&id].0);
+        assert_eq!(lineage_b[&id].1, before_b[&id].1);
+        assert_eq!(lineage_b[&id].2, committed_b.version_id());
+    }
+}
+
+#[tokio::test]
+async fn test_staged_merge_insert_backtick_join_key_fences_concurrent_rewrite() {
+    let backtick_col = "id`tick";
+    let quoted_col = "`id``tick`";
+
+    let make_table_batch = |pk: bool, rows: &[(i32, &str, i32)]| {
+        let mut key_field = ArrowField::new(backtick_col, DataType::Int32, false);
+        if pk {
+            key_field = key_field.with_metadata(HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY.to_string(),
+                "true".to_string(),
+            )]));
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![
+            key_field,
+            ArrowField::new("val", DataType::Utf8, true),
+            ArrowField::new("extra", DataType::Int32, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.2))),
+            ],
+        )
+        .unwrap()
+    };
+
+    let make_source_batch = |rows: &[(i32, &str)]| {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new(backtick_col, DataType::Int32, false),
+            ArrowField::new("val", DataType::Utf8, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+            ],
+        )
+        .unwrap()
+    };
+
+    // Sub-case A: RewriteColumns fences a join key containing a backtick.
+    let dir = TempStrDir::default();
+    let dataset = Arc::new(
+        InsertBuilder::new(dir.as_str())
+            .execute(vec![make_table_batch(false, &[(1, "v0", 10)])])
+            .await
+            .unwrap(),
+    );
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    tx.merge_insert([quoted_col])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .execute_batches(vec![make_source_batch(&[(1, "v1")])])
+        .await
+        .unwrap();
+
+    // Concurrent column rewrite modifies the backtick join key column.
+    let patch_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("val", DataType::Utf8, true),
+        ArrowField::new(backtick_col, DataType::Int32, false),
+    ]));
+    let patch_batch = RecordBatch::try_new(
+        patch_schema,
+        vec![
+            Arc::new(StringArray::from(vec!["v0"])),
+            Arc::new(Int32Array::from(vec![2])),
+        ],
+    )
+    .unwrap();
+    let mut concurrent = MergeInsertBuilder::try_new(dataset, vec!["val".to_string()]).unwrap();
+    concurrent
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns);
+    concurrent
+        .try_build()
+        .unwrap()
+        .execute_reader(arrow_array::RecordBatchIterator::new(
+            [Ok(patch_batch.clone())],
+            patch_batch.schema(),
+        ))
+        .await
+        .unwrap();
+
+    let err = tx
+        .commit_with()
+        .with_max_retries(0)
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(is_conflict_error(&err), "{err}");
+
+    // Sub-case B: Declared primary key containing a backtick still enforces AssertUniqueKeys.
+    let dir_pk = TempStrDir::default();
+    let pk_dataset = InsertBuilder::new(dir_pk.as_str())
+        .execute(vec![make_table_batch(true, &[(1, "v0", 10)])])
+        .await
+        .unwrap();
+    let mut tx_pk = pk_dataset.begin_experimental_transaction().await.unwrap();
+    tx_pk
+        .merge_insert([quoted_col])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .execute_batches(vec![make_table_batch(true, &[(2, "tx", 20)])])
+        .await
+        .unwrap();
+
+    let mut racer = pk_dataset.begin_experimental_transaction().await.unwrap();
+    racer
+        .append(vec![make_table_batch(true, &[(2, "racer", 30)])])
+        .await
+        .unwrap();
+    racer.commit().await.unwrap();
+
+    let pk_err = tx_pk
+        .commit_with()
+        .with_max_retries(0)
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(is_conflict_error(&pk_err), "{pk_err}");
+}

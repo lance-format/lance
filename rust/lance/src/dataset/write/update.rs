@@ -743,13 +743,29 @@ impl UpdateJob {
         self
     }
 
-    pub(in crate::dataset) fn into_fragment_copy(mut self, fragments: Vec<Fragment>) -> Self {
-        self.condition = None;
-        self.updates = Arc::new(HashMap::new());
-        self.fragments = Some(fragments);
-        self.preserve_row_lineage = true;
-        self.write_deletions = false;
-        self
+    pub(in crate::dataset) fn write_version(&self) -> ConcreteFileVersion {
+        self.write_version
+    }
+
+    pub(in crate::dataset) fn fragment_copy(
+        dataset: Arc<Dataset>,
+        fragments: Vec<Fragment>,
+        write_version: ConcreteFileVersion,
+    ) -> Self {
+        Self {
+            dataset,
+            condition: None,
+            updates: Arc::new(HashMap::new()),
+            conflict_retries: 0,
+            retry_timeout: Duration::from_secs(0),
+            write_version,
+            carry_created_at: false,
+            fragments: Some(fragments),
+            preserve_row_lineage: true,
+            write_deletions: false,
+            deletion_options: DeletionWriteOptions::default(),
+            transaction_properties: None,
+        }
     }
 
     /// Execute the update and commit it, retrying on concurrent conflicts.

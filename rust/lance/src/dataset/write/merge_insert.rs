@@ -510,6 +510,30 @@ pub(in crate::dataset) struct MergeInsertParams {
     data_storage_version: Option<PlanFileVersion>,
 }
 
+/// Resolve a top-level column identifier (which may be a literal `field.name` containing dots or
+/// backticks, or a quoted `field_path`) to its field ID without dropping special characters.
+pub(in crate::dataset) fn resolve_top_level_field_id(
+    schema: &lance_core::datatypes::Schema,
+    name: &str,
+) -> Option<i32> {
+    schema
+        .fields
+        .iter()
+        .find(|f| f.name == name)
+        .or_else(|| {
+            schema
+                .fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(name))
+        })
+        .map(|f| f.id)
+        .or_else(|| {
+            schema
+                .resolve_case_insensitive(name)
+                .and_then(|path| path.first().map(|f| f.id))
+        })
+}
+
 impl MergeInsertParams {
     pub(in crate::dataset) fn deletes_only_unmatched_targets(&self) -> bool {
         !self.insert_not_matched
@@ -528,7 +552,7 @@ impl MergeInsertParams {
         let field_ids: Vec<i32> = self
             .on
             .iter()
-            .filter_map(|name| schema.field(name).map(|field| field.id))
+            .filter_map(|name| resolve_top_level_field_id(schema, name))
             .collect();
         let pk_field_ids: Vec<i32> = schema
             .unenforced_primary_key()
@@ -538,7 +562,7 @@ impl MergeInsertParams {
         (!pk_field_ids.is_empty() && field_ids == pk_field_ids).then_some(field_ids)
     }
 
-    fn write_version(&self, dataset: &Dataset) -> ConcreteFileVersion {
+    pub(in crate::dataset) fn write_version(&self, dataset: &Dataset) -> ConcreteFileVersion {
         self.data_storage_version
             .map(|version| version.0)
             .unwrap_or_else(|| dataset.manifest.data_storage_format.lance_file_format())
