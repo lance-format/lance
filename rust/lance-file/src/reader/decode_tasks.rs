@@ -56,7 +56,7 @@ impl DecodeEngine {
                 filter,
                 resources,
             )
-            .await?
+            .await
         }
         .map_err(|error| with_file_context(&self.path, error))?;
         Ok(error_context::map_tasks(tasks, plan, self.path.clone()))
