@@ -165,37 +165,32 @@ impl MessageHandler<TriggerWalFlush> for WalFlushHandler {
             done,
         } = message;
 
-        // A timer tick names no store — resolve it now, at handle time.
-        let (source, end_batch_position) = match source {
+        let result = match source {
+            // A write-path trigger also stands for the crossings coalesced
+            // behind it, which may belong to a newer generation than the
+            // oldest pending store, so it appends through the active store.
             WalFlushSource::NextPending => {
                 self.wal_flusher.release_pending_trigger();
-                match self.resolve_next_pending().await {
-                    Some(resolved) => resolved,
+                let mut last = None;
+                while let Some((source, end_batch_position, active)) =
+                    self.resolve_next_pending().await
+                {
+                    let durable = self.wal_flusher.durable();
+                    let result = self.flush_and_record(source, end_batch_position).await;
+                    let stop = active || result.is_err() || self.wal_flusher.durable() == durable;
+                    last = Some(result);
+                    if stop {
+                        break;
+                    }
+                }
+                match last {
+                    Some(result) => result,
                     // Everything is already durable; the tick has nothing to do.
                     None => return Ok(()),
                 }
             }
-            other => (other, end_batch_position),
+            other => self.flush_and_record(other, end_batch_position).await,
         };
-
-        let result = self.do_flush(source, end_batch_position).await;
-
-        // Propagate the just-appended WAL entry position back into the
-        // writer state so a subsequent MemTable freeze can stamp the
-        // correct `covered_wal_entry_position` into the manifest. Without
-        // this, `replay_after_wal_entry_position` stays at 0 and replay
-        // re-reads already-flushed entries after restart.
-        //
-        // Always update state before signalling the completion cell so any
-        // waiter that reads state immediately after the cell fires sees
-        // the new position.
-        if let (Ok(flush_result), Some(state_lock)) = (&result, &self.memtable_state)
-            && let Some(entry) = &flush_result.entry
-        {
-            let mut state = state_lock.write().await;
-            state.last_flushed_wal_entry_position =
-                state.last_flushed_wal_entry_position.max(entry.position);
-        }
 
         // Notify completion if requested. Carry the typed fence reason through
         // the cell (not just a string) so a waiter rebuilds the right error.
@@ -231,22 +226,31 @@ impl WalFlushHandler {
     /// In WAL-only mode there is a single FIFO pending queue and no memtable
     /// rotation, so the ordering hazard above cannot arise: the tick resolves to
     /// the queue whenever it holds un-appended batches.
-    async fn resolve_next_pending(&self) -> Option<(WalFlushSource, usize)> {
+    ///
+    /// Also reports whether the store is the active one, which a write-path
+    /// trigger appends through.
+    async fn resolve_next_pending(&self) -> Option<(WalFlushSource, usize, bool)> {
         if let Some(state_lock) = self.memtable_state.as_ref() {
             let state = state_lock.read().await;
             let durable = self.wal_flusher.durable();
+            let active = state.memtable.batch_store();
 
             return next_pending_store(
                 state
                     .frozen_memtables
                     .iter()
                     .map(|frozen| frozen.memtable.batch_store()),
-                state.memtable.batch_store(),
+                Arc::clone(&active),
                 durable,
             )
             .map(|store| {
                 let end = store.len();
-                (WalFlushSource::BatchStore { batch_store: store }, end)
+                let is_active = Arc::ptr_eq(&store, &active);
+                (
+                    WalFlushSource::BatchStore { batch_store: store },
+                    end,
+                    is_active,
+                )
             });
         }
 
@@ -263,7 +267,36 @@ impl WalFlushHandler {
                 state: Arc::clone(state),
             },
             end,
+            true,
         ))
+    }
+
+    /// Append `source` through `end_batch_position`, then record the appended
+    /// entry's position in the writer state.
+    async fn flush_and_record(
+        &self,
+        source: WalFlushSource,
+        end_batch_position: usize,
+    ) -> Result<WalFlushResult> {
+        let result = self.do_flush(source, end_batch_position).await;
+
+        // Propagate the just-appended WAL entry position back into the
+        // writer state so a subsequent MemTable freeze can stamp the
+        // correct `covered_wal_entry_position` into the manifest. Without
+        // this, `replay_after_wal_entry_position` stays at 0 and replay
+        // re-reads already-flushed entries after restart.
+        //
+        // The handler updates state before signalling the completion cell so
+        // any waiter that reads state immediately after the cell fires sees
+        // the new position.
+        if let (Ok(flush_result), Some(state_lock)) = (&result, &self.memtable_state)
+            && let Some(entry) = &flush_result.entry
+        {
+            let mut state = state_lock.write().await;
+            state.last_flushed_wal_entry_position =
+                state.last_flushed_wal_entry_position.max(entry.position);
+        }
+        result
     }
 
     /// Unified flush method for both active and frozen memtables and for
