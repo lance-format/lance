@@ -3648,6 +3648,10 @@ class LanceDataset(pa.dataset.Dataset):
             is currently working on this dataset.  Otherwise the dataset could be put
             into a corrupted state.
 
+            Exception: on a table with a MemWAL, objects under ``_blobs/`` that may
+            belong to data not yet compacted into the table are kept regardless of
+            this flag. Compact the MemWAL and run cleanup again to reclaim them.
+
         error_if_tagged_old_versions: bool, default True
             Some versions may have tags associated with them. Tagged versions will
             not be cleaned up, regardless of how old they are. If this argument

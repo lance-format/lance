@@ -1262,6 +1262,10 @@ pub struct CleanupPolicy {
     /// If true, delete files that no manifest references, such as the data,
     /// transaction and deletion files of a failed commit, even if they are recent.
     /// Only safe when no other operation is in progress on the dataset.
+    ///
+    /// Exception: on a table with a MemWAL, objects under `_blobs/` that may
+    /// belong to data not yet compacted into the table are kept regardless of
+    /// this flag. Compact the MemWAL and run cleanup again to reclaim them.
     pub delete_unverified: bool,
     /// If true, return an Error if a tagged version is old
     pub error_if_tagged_old_versions: bool,
