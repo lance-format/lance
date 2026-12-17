@@ -4,7 +4,12 @@
 //! Compaction tests for the blob contract area.
 
 use super::*;
+use std::collections::HashMap;
+
+use crate::BlobArrayBuilder;
 use crate::dataset::blob::test_util::TrackedExternalBlob;
+use lance_core::utils::tempfile::TempDir;
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 #[tokio::test]
 async fn test_compact_blob_columns() {
@@ -1112,9 +1117,6 @@ async fn test_compact_blob_v2_multi_batch() {
 
 #[tokio::test]
 async fn test_compact_blob_v2_packed_sidecars_read_coalesced() {
-    use crate::BlobArrayBuilder;
-    use lance_core::utils::tempfile::TempDir;
-
     let test_dir = TempDir::default();
     let rows = 64;
     let payloads: Vec<Vec<u8>> = (0..rows).map(|row| vec![row as u8; 80 * 1024]).collect();
@@ -1124,10 +1126,14 @@ async fn test_compact_blob_v2_packed_sidecars_read_coalesced() {
     }
     let blob_array: ArrayRef = blob_builder.finish().unwrap();
     let id_array: ArrayRef = Arc::new(Int32Array::from_iter_values(0..rows as i32));
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        crate::blob_field("blob", true),
-    ]));
+    // Managed payloads are kept by reference; this needs file sidecars.
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("id", DataType::Int32, false),
+            crate::blob_field("blob", true),
+        ],
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string())]),
+    ));
     let batch = RecordBatch::try_new(schema.clone(), vec![id_array, blob_array]).unwrap();
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
     let mut dataset = Dataset::write(
@@ -1165,7 +1171,10 @@ async fn test_compact_blob_v2_packed_sidecars_read_coalesced() {
         .into_iter()
         .filter(|request| request.path.as_ref().ends_with(".blob") && request.range.is_some())
         .collect();
-    assert!(sidecar_reads.len() <= 4, "{sidecar_reads:?}");
+    assert!(
+        !sidecar_reads.is_empty() && sidecar_reads.len() <= 4,
+        "{sidecar_reads:?}"
+    );
 
     let mut blob_values = read_blob_bytes_by_index(&Arc::new(dataset), "blob").await;
     blob_values.sort_by_key(|(id, _)| *id);

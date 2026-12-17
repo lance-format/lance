@@ -4,7 +4,11 @@
 //! Compaction tests for the planning contract area.
 
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+
+use crate::BlobArrayBuilder;
+use lance_core::utils::tempfile::TempDir;
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 use lance_table::format::BasePath;
 use lance_table_runtime::optimize::planning::{
@@ -3865,19 +3869,20 @@ async fn test_grouped_budget_report_preserves_fragment_cutoff_before_byte_valida
 
 #[tokio::test]
 async fn test_blob_sidecar_bytes_count_toward_min_bytes_per_file() {
-    use crate::BlobArrayBuilder;
-    use lance_core::utils::tempfile::TempDir;
-
     let test_dir = TempDir::default();
     let payload = vec![7u8; 2 * 1024 * 1024];
     let mut blob_builder = BlobArrayBuilder::new(2);
     blob_builder.push_bytes(&payload).unwrap();
     blob_builder.push_bytes(&payload).unwrap();
     let blob_array: ArrayRef = blob_builder.finish().unwrap();
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        crate::blob_field("blob", true),
-    ]));
+    // Managed payloads are kept by reference; this needs file sidecars.
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("id", DataType::Int32, false),
+            crate::blob_field("blob", true),
+        ],
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string())]),
+    ));
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![Arc::new(Int32Array::from(vec![0, 1])), blob_array],
