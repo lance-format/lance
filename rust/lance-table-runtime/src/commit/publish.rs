@@ -366,6 +366,14 @@ pub async fn write_manifest_file(
         naming_scheme,
         transaction,
         None,
+        || {
+            crate::TableStorage::simple(
+                std::sync::Arc::new(object_store.clone()),
+                base_path.clone(),
+                base_path.to_string(),
+            )
+        },
+        None,
         may_change_schema,
         hooks,
     )
@@ -379,10 +387,12 @@ pub async fn write_manifest_file(
 /// Sets `submitted` only after the manifest has passed local validation.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn write_manifest_file_for_transaction(
+    storage: impl FnOnce() -> crate::TableStorage,
     object_store: &ObjectStore,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     manifest: &mut Manifest,
+    prev_manifest: Option<&Manifest>,
     indices: Option<Vec<IndexMetadata>>,
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
@@ -402,6 +412,8 @@ pub(super) async fn write_manifest_file_for_transaction(
         config,
         naming_scheme,
         transaction,
+        prev_manifest,
+        storage,
         Some((attempted, submitted, initial_publication)),
         may_change_schema,
         hooks,
@@ -419,6 +431,8 @@ async fn publish_manifest(
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
+    prev_manifest: Option<&Manifest>,
+    storage: impl FnOnce() -> crate::TableStorage,
     attempted: Option<(
         &Transaction,
         &mut bool,
@@ -471,7 +485,6 @@ async fn publish_manifest(
             use_stable_row_ids,
             config.disable_transaction_file(),
         )?;
-        apply_frag_reuse_with_stable_row_ids_flag(manifest, indices.as_deref().unwrap_or_default());
         // Here as well as in `build_manifest`: the clone and restore paths reach
         // this write with their index section but without a build, and a clone
         // starts from a masked writer word.
@@ -497,6 +510,9 @@ async fn publish_manifest(
     // After the flag reset, so it judges the flags being published. Here rather
     // than in `build_manifest`, which restore and clone bypass.
     let index_metadata = indices.as_deref().unwrap_or_default();
+    // The final index section determines this compatibility fence even when
+    // the caller supplies the other manifest feature flags.
+    apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata);
     if validate_stable_row_id_fri_shape(
         manifest,
         index_metadata,
@@ -511,6 +527,19 @@ async fn publish_manifest(
         }
     }
     lance_table::feature_flags::validate_data_overlay_files(manifest)?;
+    if !manifest.base_paths.is_empty()
+        && manifest
+            .schema
+            .fields_pre_order()
+            .any(|field| field.is_blob_v2())
+    {
+        Box::pin(crate::blob::managed::validate_commit_bases(
+            storage(),
+            manifest,
+            prev_manifest,
+        ))
+        .await?;
+    }
 
     validate_non_reusable_field_id_flags(manifest).map_err(CommitError::OtherError)?;
     finalize_manifest_storage_version(manifest)?;

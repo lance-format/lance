@@ -3807,7 +3807,7 @@ async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] v
     let err = if via_dataset {
         let attempts = attempts.clone();
         let staged_data_path = staged_data_path.clone();
-        CommitBuilder::new(dataset.clone())
+        let commit = CommitBuilder::new(dataset.clone())
             .with_commit_handler(handler)
             .with_max_retries(3)
             .execute_with_decision(move |current| {
@@ -3830,9 +3830,8 @@ async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] v
                         PreparedCommit::new(tx).with_artifacts(artifacts),
                     ))
                 }
-            })
-            .await
-            .unwrap_err()
+            });
+        Box::pin(commit).await.unwrap_err()
     } else {
         let attempts = attempts.clone();
         let staged_data_path = staged_data_path.clone();

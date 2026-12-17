@@ -301,14 +301,14 @@ async fn version_only_cleanup_does_not_read_branch_source_manifests() {
     // A version-only policy decides expiry from the version number alone, so
     // the source manifest is not read here.
     let expiring_sources = by_version_task
-        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&by_version_task))
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&by_version_task), None)
         .await
         .unwrap();
     assert_eq!(expiring_sources, HashSet::from([1]));
 
     // A commit-time policy needs the manifest's timestamp, so it still reads.
     let error = timed_task
-        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&timed_task))
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&timed_task), None)
         .await
         .unwrap_err();
     assert_contains!(error.to_string(), "branch source manifest read");
@@ -352,7 +352,7 @@ async fn cascading_version_only_cleanup_still_reads_branch_source() {
     // manifest, so a version-only policy keeps the read and the error aborts
     // cleanup before anything is removed.
     let error = task
-        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task))
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task), None)
         .await
         .unwrap_err();
     assert_contains!(error.to_string(), "branch source manifest read");

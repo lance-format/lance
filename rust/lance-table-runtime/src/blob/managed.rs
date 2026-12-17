@@ -1,23 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
-use futures::TryStreamExt;
+use futures::{
+    StreamExt, TryStreamExt,
+    stream::{self, BoxStream},
+};
 use lance_core::{
     Error, ROW_ADDR, Result,
-    datatypes::{BlobV2Layout, Field as LanceField, Schema},
+    datatypes::{BlobHandling, BlobV2Layout, Field as LanceField, Schema},
 };
+use lance_file::blob_ref_summary::{ManagedBlobExtent, ManagedBlobObject};
+use lance_file::version::ConcreteFileVersion;
+use lance_io::object_store::{ObjectStore, canonical_storage_scheme};
 use lance_io::stream::SendableRecordBatchStream;
+use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
+use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;
 use super::{BlobDescriptor, BlobDescriptorArrayBuilder};
-use crate::Table;
 use crate::optimize::budget::ActiveBatchReservation;
+use crate::{FileFragment, FragReadConfig, FragmentReadContext, Table, TableStorage};
 
 #[doc(hidden)]
 pub fn field_contains_blob(field: &LanceField) -> bool {
@@ -54,6 +63,19 @@ pub fn stored_blob_rows<'a>(
     batch: &'a RecordBatch,
     ancestry: &[&LanceField],
 ) -> Result<impl Iterator<Item = Result<(u64, StoredBlob<'a>)>> + Send + use<'a>> {
+    let addresses = batch
+        .column_by_name(ROW_ADDR)
+        .ok_or_else(|| Error::internal("Missing row addresses during Blob descriptor scan"))?
+        .as_primitive::<UInt64Type>();
+    stored_blob_slots(batch, ancestry, addresses.values().iter().copied(), None)
+}
+
+fn stored_blob_slots<'a, I: Iterator<Item = u64> + Send + 'a>(
+    batch: &'a RecordBatch,
+    ancestry: &[&LanceField],
+    addresses: I,
+    physical: Option<(&'a FragmentReadContext, Option<u32>)>,
+) -> Result<impl Iterator<Item = Result<(u64, StoredBlob<'a>)>> + Send + use<'a, I>> {
     let (root, children) = ancestry
         .split_first()
         .ok_or_else(|| Error::internal("Blob leaf has no field ancestry"))?;
@@ -61,12 +83,7 @@ pub fn stored_blob_rows<'a>(
         .column_by_name(&root.name)
         .ok_or_else(|| Error::internal(format!("Missing projected Blob field {}", root.name)))?
         .as_ref();
-    let addresses = batch
-        .column_by_name(ROW_ADDR)
-        .ok_or_else(|| Error::internal("Missing row addresses during Blob descriptor scan"))?
-        .as_primitive::<UInt64Type>();
-    let mut rows: Box<dyn Iterator<Item = (usize, u64)> + Send> =
-        Box::new(addresses.values().iter().copied().enumerate());
+    let mut rows: Box<dyn Iterator<Item = (usize, u64)> + Send> = Box::new(addresses.enumerate());
     for child in children {
         if values.null_count() > 0 {
             let parent = values;
@@ -109,10 +126,414 @@ pub fn stored_blob_rows<'a>(
         Error::internal("Expected a Blob descriptor struct during reference scan")
     })?;
     Ok(rows.filter_map(move |(row, addr)| {
-        StoredBlob::parse(values, row)
-            .transpose()
-            .map(|value| value.map(|blob| (addr, blob)))
+        StoredBlob::parse_with_context(values, row, |id, uri, error| match physical {
+            Some((ctx, file_base)) => reference_error(
+                ctx.storage(),
+                ctx.base_paths(),
+                id.or(file_base),
+                uri,
+                error,
+            ),
+            None => error,
+        })
+        .transpose()
+        .map(|value| value.map(|blob| (addr, blob)))
     }))
+}
+
+// Resolve links in existing ancestors even before the writer creates the leaf.
+pub(super) async fn physical_directory(
+    store: &ObjectStore,
+    path: &Path,
+) -> Result<Option<std::path::PathBuf>> {
+    let mut ancestor = path.clone();
+    loop {
+        if let Some(mut directory) = store.canonicalize_local_path(&ancestor).await? {
+            directory.extend(
+                path.prefix_match(&ancestor)
+                    .unwrap()
+                    .map(|part| part.as_ref().to_owned()),
+            );
+            return Ok(Some(directory));
+        }
+        let Some(parent) = ancestor.parent() else {
+            return Ok(None);
+        };
+        ancestor = parent;
+    }
+}
+
+// Azure prefixes already encode container and account. This equivalence is
+// for overlap detection only and grants no read authority.
+pub fn storage_scheme(scheme: &str) -> &str {
+    match scheme {
+        "az" | "azure" | "abfs" | "abfss" => "az",
+        other => canonical_storage_scheme(other),
+    }
+}
+
+pub async fn nested_base_error(
+    store: &ObjectStore,
+    root: &Path,
+    base: &BasePath,
+    prefix: &str,
+    path: &Path,
+) -> Result<Option<String>> {
+    fn identity(prefix: &str) -> (&str, &str) {
+        let (scheme, location) = prefix.split_once('$').unwrap_or((prefix, ""));
+        (storage_scheme(scheme), location)
+    }
+    let primary = identity(&store.store_prefix);
+    if identity(prefix) != primary {
+        return Ok(None);
+    }
+    let mut nested = path != root && path.prefix_matches(root);
+    if !nested
+        && primary.0 == "file"
+        && path != root
+        && let Some(root) = physical_directory(store, root).await?
+        && let Some(path) = physical_directory(store, path).await?
+    {
+        nested = path != root && path.starts_with(root);
+    }
+    Ok(nested.then(|| {
+        format!(
+            "Managed blob base_id {} ({}) is nested inside table root /{root}",
+            base.id, base.path
+        )
+    }))
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct BlobColumn<'a> {
+    path: &'a str,
+    base_id: Option<u32>,
+    version: (u32, u32),
+    field_id: i32,
+    column_index: Option<i32>,
+}
+
+fn blob_columns(
+    manifest: &Manifest,
+) -> impl Iterator<Item = (&Fragment, &DataFile, BlobColumn<'_>)> {
+    let fields = manifest
+        .schema
+        .fields_pre_order()
+        .filter(|field| field.is_blob_v2())
+        .map(|field| field.id)
+        .collect::<HashSet<_>>();
+    manifest
+        .fragments
+        .iter()
+        .flat_map(|fragment| {
+            fragment
+                .referenced_lance_files()
+                .map(move |file| (fragment, file))
+        })
+        .flat_map(|(fragment, file)| {
+            file.fields
+                .iter()
+                .enumerate()
+                .map(move |(index, &field_id)| {
+                    (
+                        fragment,
+                        file,
+                        BlobColumn {
+                            path: &file.path,
+                            base_id: file.base_id,
+                            version: (file.file_major_version, file.file_minor_version),
+                            field_id,
+                            column_index: file.column_indices.get(index).copied(),
+                        },
+                    )
+                })
+        })
+        .filter(move |(_, _, column)| fields.contains(&column.field_id))
+}
+
+// Prepared files bypass the writer. A kind 5 descriptor can select a base
+// independently of its file, so a new nested binding invalidates every column.
+pub async fn validate_commit_bases(
+    storage: TableStorage,
+    manifest: &Manifest,
+    mut prev_manifest: Option<&Manifest>,
+) -> Result<()> {
+    let mut nested = HashMap::new();
+    for (&id, base) in &manifest.base_paths {
+        if let Some((path, reason)) = storage.nested_managed_base(base).await? {
+            if let Some(prev) = prev_manifest {
+                let unchanged = match prev.base_paths.get(&id) {
+                    Some(old) if old.path == base.path => true,
+                    Some(old) => storage
+                        .nested_managed_base(old)
+                        .await?
+                        .is_some_and(|(old_path, _)| old_path == path),
+                    None => false,
+                };
+                if !unchanged {
+                    prev_manifest = None;
+                }
+            }
+            nested.insert(id, reason);
+        }
+    }
+    if nested.is_empty() {
+        return Ok(());
+    }
+    let mut validated = HashSet::new();
+    if let Some(prev) = prev_manifest {
+        for (_, file, column) in blob_columns(prev) {
+            // Rebinding the file base can point the same relative path at another object.
+            if let Some(id) = file.base_id
+                && prev.base_paths.get(&id) != manifest.base_paths.get(&id)
+            {
+                continue;
+            }
+            validated.insert(column);
+        }
+    }
+    let context = FragmentReadContext::from_manifest(Arc::new(storage), Arc::new(manifest.clone()));
+    for (fragment, file, column) in blob_columns(manifest) {
+        if validated.contains(&column)
+            || !matches!(
+                file.file_version()?,
+                ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+            )
+        {
+            continue;
+        }
+        let mut batches = managed_batches(&context, fragment, file, column.field_id).await?;
+        while let Some(batch) = batches.try_next().await? {
+            for ((base_id, uri), _) in batch {
+                if let Some(reason) = base_id.and_then(|id| nested.get(&id)) {
+                    return Err(Error::invalid_input(format!("{reason}, blob_uri {uri:?}")));
+                }
+                if !manifest.has_managed_blobs() {
+                    return Err(Error::invalid_input(format!(
+                        "Managed blob_uri {uri:?} requires lance.blob.managed=true"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reference_error(
+    storage: &TableStorage,
+    bases: &HashMap<u32, BasePath>,
+    id: Option<u32>,
+    uri: &str,
+    error: Error,
+) -> Error {
+    let binding = match id {
+        None => format!("primary base {}", storage.uri),
+        Some(id) => format!(
+            "base_id {id} ({})",
+            bases.get(&id).map_or("unknown", |base| base.path.as_str())
+        ),
+    };
+    Error::invalid_input(format!(
+        "Table {} {binding}, Managed blob_uri {uri:?}: {error}. Please rewrite the affected references to use the canonical layout before cleanup or deep clone.",
+        storage.uri
+    ))
+}
+
+pub(super) async fn validate_payload_path(
+    checked: &mut HashSet<u32>,
+    storage: &TableStorage,
+    bases: &HashMap<u32, BasePath>,
+    base_id: Option<u32>,
+    uri: &str,
+) -> Result<()> {
+    let result = async {
+        let dataset_root = if let Some(id) = base_id {
+            let base = bases.get(&id).ok_or_else(|| {
+                Error::invalid_input(format!("Managed blob references unknown base_id {id}"))
+            })?;
+            if checked.insert(id)
+                && let Some(reason) = storage.nested_managed_base_error(base).await?
+            {
+                return Err(Error::invalid_input(reason));
+            }
+            base.is_dataset_root
+        } else {
+            true
+        };
+        lance_core::utils::blob::validate_managed_payload_path(uri, Some(dataset_root))
+    }
+    .await;
+    result.map_err(|error| reference_error(storage, bases, base_id, uri, error))
+}
+
+/// Read every physical slot in one descriptor column. Opening the file directly
+/// bypasses fragment deletion vectors and overlay merging. The implicit base
+/// belongs to this file, even when another file covers the same logical rows.
+#[doc(hidden)]
+pub async fn managed_column_references(
+    fragment: &FileFragment,
+    file: &DataFile,
+    field_id: i32,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    let mut references = HashSet::new();
+    let mut batches = managed_column_reference_batches(fragment, file, field_id).await?;
+    while let Some(batch) = batches.try_next().await? {
+        references.extend(batch);
+    }
+    Ok(references)
+}
+
+type ReferenceBatch = HashMap<(Option<u32>, String), u64>;
+
+/// Stream validated references one physical read batch at a time, so cleanup
+/// can spill large columns without first collecting every URI in memory.
+#[doc(hidden)]
+pub async fn managed_column_reference_batches<'a>(
+    fragment: &'a FileFragment,
+    file: &DataFile,
+    field_id: i32,
+) -> Result<BoxStream<'a, Result<HashSet<(Option<u32>, String)>>>> {
+    Ok(managed_column_extents(fragment, file, field_id, None)
+        .await?
+        .map_ok(|batch| batch.into_keys().collect())
+        .boxed())
+}
+
+/// Validate both file-local summaries and decoded descriptors against the snapshot.
+/// Each value is the object size or the largest observed exclusive end.
+#[doc(hidden)]
+pub async fn managed_column_extents<'a>(
+    fragment: &'a FileFragment,
+    file: &DataFile,
+    field_id: i32,
+    summary: Option<std::collections::BTreeMap<ManagedBlobObject, ManagedBlobExtent>>,
+) -> Result<BoxStream<'a, Result<ReferenceBatch>>> {
+    let ctx = fragment.read_context();
+    let batches = if let Some(objects) = summary {
+        let base = file.base_id;
+        stream::iter(objects)
+            .chunks(1024)
+            .map(move |chunk| {
+                let mut batch = ReferenceBatch::new();
+                for (object, extent) in chunk {
+                    let size = batch
+                        .entry((object.base_id.or(base), object.blob_uri))
+                        .or_default();
+                    *size = (*size).max(extent.object_size.unwrap_or(extent.max_end));
+                }
+                Ok(batch)
+            })
+            .boxed()
+    } else {
+        managed_batches(ctx, fragment.metadata(), file, field_id).await?
+    };
+    Ok(stream::try_unfold(
+        (batches, HashSet::new()),
+        move |(mut batches, mut checked)| async move {
+            let Some(batch) = batches.try_next().await? else {
+                return Ok(None);
+            };
+            for (id, uri) in batch.keys() {
+                validate_payload_path(&mut checked, ctx.storage(), ctx.base_paths(), *id, uri)
+                    .await?;
+            }
+            Ok(Some((batch, (batches, checked))))
+        },
+    )
+    .boxed())
+}
+
+async fn managed_batches<'a>(
+    context: &'a FragmentReadContext,
+    fragment: &Fragment,
+    file: &DataFile,
+    field_id: i32,
+) -> Result<BoxStream<'a, Result<ReferenceBatch>>> {
+    let mut projection = context.schema().project_by_ids(&[field_id], true);
+    projection.fields = projection
+        .fields
+        .into_iter()
+        .map(|field| BlobHandling::BlobsDescriptions.unload_if_needed(field))
+        .collect();
+    // The session cache is scoped by URI and path, which can name different
+    // layouts on different stores. Cleanup deduplicates by store separately.
+    let reader = context
+        .without_metadata_cache()
+        .open_reader(
+            fragment,
+            file,
+            Some(&projection),
+            &FragReadConfig::default(),
+            None,
+        )
+        .await?
+        .ok_or_else(|| {
+            Error::invalid_input(format!("Missing Blob field {field_id} in {}", file.path))
+        })?;
+    if reader.is_legacy_blob(field_id) {
+        return Ok(stream::empty().boxed());
+    }
+    let tasks = reader
+        .read_all_tasks(1024, reader.projection().clone())
+        .await?;
+    let base_id = file.base_id;
+    // Drive the producer from the consumer so dropping the stream also cancels decoding.
+    // A single list row can expand to many more descriptors than the reader's row limit.
+    let (mut sender, receiver) = futures::channel::mpsc::channel(0);
+    let producer = async move {
+        use futures::SinkExt;
+        let mut batches = tasks.then(|task| task.task).boxed();
+        while let Some(batch) = batches.try_next().await? {
+            let leaves = blob_leaf_paths(&projection);
+            let [(_, ancestry)] = leaves.as_slice() else {
+                return Err(Error::internal(format!(
+                    "Expected one Blob leaf for field {field_id}"
+                )));
+            };
+            let mut references = ReferenceBatch::new();
+            let mut bytes = 0;
+            for slot in stored_blob_slots(
+                &batch,
+                ancestry,
+                0..batch.num_rows() as u64,
+                Some((context, base_id)),
+            )? {
+                if let (
+                    _,
+                    StoredBlob::Managed {
+                        base_id: id,
+                        uri,
+                        position,
+                        size,
+                    },
+                ) = slot?
+                {
+                    bytes += uri.len() + size_of::<(Option<u32>, String)>();
+                    let end = references
+                        .entry((id.or(base_id), uri.to_owned()))
+                        .or_default();
+                    *end = (*end).max(position + size);
+                    if references.len() >= 1024 || bytes >= 256 * 1024 {
+                        if sender
+                            .send(Ok(std::mem::take(&mut references)))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(());
+                        }
+                        bytes = 0;
+                    }
+                }
+            }
+            if !references.is_empty() && sender.send(Ok(references)).await.is_err() {
+                break;
+            }
+        }
+        Ok::<_, Error>(())
+    };
+    let errors =
+        stream::once(producer).filter_map(|result| std::future::ready(result.err().map(Err)));
+    Ok(stream::select(receiver, errors).boxed())
 }
 
 /// Discover referenced objects from stored descriptors without reading payloads.
@@ -142,6 +563,8 @@ async fn collect_managed_references(
     include_registered_sidecars: bool,
     mut external_base_ids: Option<&mut RoaringBitmap>,
 ) -> Result<HashSet<(Option<u32>, String)>> {
+    let storage = table.state.to_storage();
+    let mut checked = HashSet::new();
     let leaves = blob_leaf_paths(table.schema());
     let mut references = HashSet::new();
     if leaves.is_empty() {
@@ -154,7 +577,18 @@ async fn collect_managed_references(
                 let (addr, blob) = row?;
                 match blob {
                     StoredBlob::Managed { base_id, uri, .. } => {
-                        references.insert((locator.managed_base(base_id, addr)?, uri.to_owned()));
+                        // Ordinary sidecars may live on nested data bases. Validate
+                        // Managed references before merging the two sets.
+                        let id = locator.managed_base(base_id, addr)?;
+                        validate_payload_path(
+                            &mut checked,
+                            &storage,
+                            &table.manifest.base_paths,
+                            id,
+                            uri,
+                        )
+                        .await?;
+                        references.insert((id, uri.to_owned()));
                     }
                     StoredBlob::Packed { blob_id, .. } | StoredBlob::Dedicated { blob_id, .. }
                         if include_registered_sidecars =>
@@ -223,10 +657,12 @@ pub async fn preserve_managed_descriptors(
         field,
         target_base_id,
         None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn preserve_managed_descriptors_with_reservation(
     dataset: &Table,
     field_id: u32,
@@ -235,6 +671,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
     field: &ArrowField,
     target_base_id: Option<u32>,
     batch_reservation: Option<&ActiveBatchReservation>,
+    slots: Option<&super::evacuation::SlotRewrite>,
 ) -> Result<ArrayRef> {
     if values.len() != row_addrs.len() {
         return Err(Error::invalid_input(format!(
@@ -287,6 +724,9 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
     let mut inline_files = Vec::new();
     let mut inline_total_bytes: u64 = 0;
     for (row, row_addr) in row_addrs.iter().copied().enumerate() {
+        if slots.is_some_and(|s| s.deleted(row_addr)) {
+            continue;
+        }
         if let Some(blob @ (StoredBlob::Empty | StoredBlob::Inline { .. })) =
             StoredBlob::parse(values, row)?
         {
@@ -302,10 +742,24 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
         .try_into_stream()
         .await?;
     for (row, row_addr) in row_addrs.iter().copied().enumerate() {
+        if slots.is_some_and(|s| s.deleted(row_addr)) {
+            if field.is_nullable() {
+                builder.push_null()?;
+            } else {
+                builder.push_inline(bytes::Bytes::new())?;
+            }
+            continue;
+        }
         let Some(blob) = StoredBlob::parse(values, row)? else {
             builder.push_null()?;
             continue;
         };
+        if let Some(slots) = slots
+            && let Some(replacement) = slots.replacement(&mut locator, row_addr, blob)?
+        {
+            builder.push(replacement)?;
+            continue;
+        }
         match blob {
             StoredBlob::Managed {
                 base_id,

@@ -23,7 +23,7 @@ use object_store::path::Path;
 
 use crate::reader::{
     BufferDescriptor, CachedFileMetadata, FOOTER_LEN, FileMetadataIndex, FileReader, Footer,
-    RawFileMetadata,
+    RawFileMetadata, with_file_context,
 };
 use crate::version::ConcreteFileVersion;
 use crate::versions;
@@ -292,6 +292,7 @@ impl RawSectionReader {
         opts: RawSectionOpenOptions,
         budget: Option<Arc<dyn RawIoBudget>>,
     ) -> Result<Self> {
+        let named = |e| with_file_context(&path, e);
         let budget_ref = budget.as_deref();
         let file_size = match opts.known_file_size {
             Some(sz) => sz,
@@ -357,7 +358,7 @@ impl RawSectionReader {
                     .into(),
             ));
         }
-        FileReader::validate_footer(&footer, file_size)?;
+        FileReader::validate_footer(&footer, file_size).map_err(named)?;
 
         // Validate that the GBO table lies completely before the 40-byte footer before
         // slicing or issuing any fallback read (validate_footer only checks <= file_size).
@@ -396,7 +397,7 @@ impl RawSectionReader {
                 .as_ref()
                 .expect("probe tail present")
                 .slice(gbo_rel..gbo_rel_end);
-            let decoded = FileReader::do_decode_gbo_table(&gbo_bytes, &footer)?;
+            let decoded = FileReader::do_decode_gbo_table(&gbo_bytes, &footer).map_err(named)?;
             drop(gbo_bytes);
             decoded
         } else {
@@ -413,7 +414,7 @@ impl RawSectionReader {
                 opts.max_concurrency,
             )
             .await?;
-            let decoded = FileReader::do_decode_gbo_table(&gbo_bytes, &footer)?;
+            let decoded = FileReader::do_decode_gbo_table(&gbo_bytes, &footer).map_err(named)?;
             drop(gbo_bytes);
             drop(gbo_lease);
             decoded
@@ -485,7 +486,7 @@ impl RawSectionReader {
             let schema_rel_start = (schema_range.start - tail_offset) as usize;
             let schema_rel_end = (schema_range.end - tail_offset) as usize;
             let schema_bytes = tb.slice(schema_rel_start..schema_rel_end);
-            let decoded = FileReader::decode_schema(schema_bytes, version)?;
+            let decoded = FileReader::decode_schema(schema_bytes, version).map_err(named)?;
 
             let mut eligible: Vec<(u32, usize, usize)> = Vec::new();
             let mut total_retained_bytes: usize = 0;
@@ -528,7 +529,7 @@ impl RawSectionReader {
                 opts.max_concurrency,
             )
             .await?;
-            let decoded = FileReader::decode_schema(schema_bytes, version)?;
+            let decoded = FileReader::decode_schema(schema_bytes, version).map_err(named)?;
             drop(schema_lease);
             decoded
         };
@@ -625,6 +626,7 @@ impl RawSectionReader {
     /// or holding it never pins or double-counts large raw tail global buffers; access tail global
     /// buffers through [`Self::retained_global_buffer`] or [`Self::read_global_buffer`].
     pub async fn read_file_metadata(&self) -> Result<CachedFileMetadata> {
+        let named = |e| with_file_context(&self.path, e);
         let column_metadatas = if self.footer.num_columns == 0 {
             Vec::new()
         } else {
@@ -640,7 +642,8 @@ impl RawSectionReader {
                     .as_ref()
                     .map(|(_, b)| b.as_ref())
                     .unwrap_or(&[]);
-                FileReader::decode_column_metadata_from_parts(col_slice, cmo_bytes, &self.footer)?
+                FileReader::decode_column_metadata_from_parts(col_slice, cmo_bytes, &self.footer)
+                    .map_err(named)?
             } else {
                 let fetch_range = self.footer.column_meta_start..cmo_range.end;
                 let fetch_len = fetch_range.end - fetch_range.start;
@@ -673,7 +676,8 @@ impl RawSectionReader {
                     &fetched[..col_len],
                     cmo_bytes,
                     &self.footer,
-                )?
+                )
+                .map_err(named)?
             }
         };
 
@@ -705,7 +709,7 @@ impl RawSectionReader {
             file_size_bytes: self.file_size,
             retained_global_buffers: BTreeMap::new(),
         };
-        versions::finish_metadata(self.version, raw)
+        versions::finish_metadata(self.version, raw).map_err(named)
     }
 
     /// Build a lightweight [`FileMetadataIndex`] suitable for lazy per-column decoding via
@@ -723,6 +727,7 @@ impl RawSectionReader {
     /// `retained_global_buffers` is intentionally left empty so caching the returned index never
     /// pins large raw tail global buffers.
     pub async fn read_metadata_index(&self) -> Result<FileMetadataIndex> {
+        let named = |e| with_file_context(&self.path, e);
         let (column_metadata_offsets, retained_column_metadata) = if self.footer.num_columns == 0 {
             (Arc::from(Vec::new()), None)
         } else {
@@ -747,7 +752,7 @@ impl RawSectionReader {
                 )
                 .await?
             };
-            let offsets = FileReader::decode_cmo_table(cmo_bytes, &self.footer)?;
+            let offsets = FileReader::decode_cmo_table(cmo_bytes, &self.footer).map_err(named)?;
             (offsets, self.retained_column_metadata.clone())
         };
 
@@ -763,7 +768,7 @@ impl RawSectionReader {
             retained_global_buffers: BTreeMap::new(),
             retained_column_metadata,
         };
-        versions::finish_metadata_index(index)
+        versions::finish_metadata_index(index).map_err(named)
     }
 
     pub fn schema(&self) -> &Arc<Schema> {

@@ -1067,6 +1067,71 @@ def test_code_analyzer_acronym_plurals(tmp_path, preserve_original):
             assert sorted(rows["id"].to_pylist()) == expected, term
 
 
+@pytest.mark.parametrize(
+    "query, expected_ids",
+    [
+        pytest.param(MatchQuery("variable", "code", fuzziness=0), [0], id="cjk-latin"),
+        pytest.param(
+            MatchQuery("x2", "code", operator=FullTextOperator.AND, fuzziness=0),
+            [1],
+            id="superscript",
+        ),
+        pytest.param(
+            MatchQuery("utf8", "code", operator=FullTextOperator.AND, fuzziness=0),
+            [2, 3, 6],
+            id="fullwidth-and",
+        ),
+        pytest.param(PhraseQuery("utf8", "code"), [2, 6], id="fullwidth-phrase"),
+    ],
+)
+def test_code_analyzer_unicode_identifier_boundaries(tmp_path, query, expected_ids):
+    code = ["日本語Variable", "x²", "ｕｔｆ８", "8 utf", None, ""]
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(code)), "code": code}), tmp_path, max_rows_per_file=2
+    )
+    ds.create_scalar_index(
+        "code", "INVERTED", analyzer="code", split_identifiers=True, with_position=True
+    )
+    ds.insert(pa.table({"id": [6], "code": ["ｕｔｆ８"]}))
+    rows = ds.to_table(columns=["id", "_score"], full_text_query=query)
+    assert sorted(rows["id"].to_pylist()) == expected_ids
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"analyzer": "text"}, {"analyzer": "code", "split_identifiers": True}],
+    ids=["text", "code"],
+)
+def test_fts_combining_marks(tmp_path, options):
+    rows = ["naïve_parser", "nai\u0308ve_parser", "नमस्ते", "ते", "தமிழ்", "தமிழ", None, ""]
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(rows)), "text": rows}), tmp_path, max_rows_per_file=2
+    )
+    unindexed = ds.to_table(
+        columns=["id", "_score"], full_text_query=MatchQuery("ते", "text", fuzziness=0)
+    )
+    assert unindexed["id"].to_pylist() == [3]
+    ds.create_scalar_index("text", "INVERTED", with_position=True, **options)
+    ds.insert(pa.table({"id": [8], "text": ["nai\u0308ve_parser"]}))
+
+    for query, expected in [
+        ("naive", [0, 1, 8]),
+        ("नमस्ते", [2]),
+        ("ते", [3]),
+        ("தமிழ்", [4]),
+        ("தமிழ", [5]),
+    ]:
+        result = ds.to_table(
+            columns=["id", "_score"],
+            full_text_query=MatchQuery(query, "text", fuzziness=0),
+        )
+        assert sorted(result["id"].to_pylist()) == expected, query
+    phrase = ds.to_table(
+        columns=["id", "_score"], full_text_query=PhraseQuery("naive parser", "text")
+    )
+    assert sorted(phrase["id"].to_pylist()) == [0, 1, 8]
+
+
 @pytest.mark.parametrize("block_size", [128, 256])
 def test_code_analyzer_does_not_split_identifiers_by_default(tmp_path, block_size):
     table = pa.table({"code": ["GetUserName", "GetUserEmail", "user"]})
@@ -1179,26 +1244,67 @@ def test_code_analyzer_explicit_fuzziness(tmp_path, fully_indexed):
     assert matching_ids(compound) == [4]
 
 
-def test_code_analyzer_operator_search_matches_rust_turbofish(tmp_path):
-    table = pa.table(
-        {
-            "path": ["turbofish.rs", "comparison.rs"],
-            "code": ["value.parse::<usize>()", "value.parse<usize>()"],
-        }
-    )
-    ds = lance.write_dataset(table, tmp_path)
+@pytest.mark.parametrize(
+    "query, code, expected",
+    [
+        pytest.param(
+            MatchQuery("::", "code"),
+            ["value.parse::<usize>()", "value.parse<usize>()"],
+            [0],
+            id="turbofish",
+        ),
+        pytest.param(
+            PhraseQuery("Vec<i32>", "code"),
+            ["Vec<i32>", "HashMap<String, Vec<i32>>", "Vec<Vec<i32>>=v", "Vec<i64>"],
+            [0, 1, 2],
+            id="nested-type",
+        ),
+        pytest.param(
+            MatchQuery(">", "code"),
+            ["Vec<u8>", "Vec<Vec<u8>>", "a -> b"],
+            [0, 1],
+            id="closing-bracket",
+        ),
+        pytest.param(
+            PhraseQuery(">>", "code"),
+            ["x >> y", "x > > y", "x > y", "x > y > z"],
+            [0, 1],
+            id="consecutive-brackets",
+        ),
+        pytest.param(
+            PhraseQuery("a < -1", "code"),
+            ["a<-1", "a < -1", "a - 1 < b"],
+            [0, 1],
+            id="negative-comparison",
+        ),
+        pytest.param(
+            MatchQuery("?.", "code"),
+            ["opt?.value", "opt ? value", "opt.value"],
+            [0],
+            id="optional-chaining",
+        ),
+        pytest.param(
+            MatchQuery("..", "code"),
+            ["a..b", "a..=b", "a...b", "a.b"],
+            [0],
+            id="range",
+        ),
+    ],
+)
+def test_code_analyzer_operator_search(tmp_path, query, code, expected):
+    code = [*code, None, ""]
+    table = pa.table({"id": range(len(code)), "code": code})
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
     ds.create_scalar_index(
         "code",
         index_type="INVERTED",
         analyzer="code",
         index_operators=True,
+        with_position=isinstance(query, PhraseQuery),
     )
 
-    results = ds.to_table(
-        columns=["path"],
-        full_text_query=MatchQuery("::", "code", operator=FullTextOperator.OR),
-    )
-    assert results["path"].to_pylist() == ["turbofish.rs"]
+    results = ds.to_table(columns=["id", "_score"], full_text_query=query)
+    assert sorted(results["id"].to_pylist()) == expected
 
 
 def test_code_analyzer_exact_identifier_survives_grouped_top_k(tmp_path):
@@ -1224,6 +1330,48 @@ def test_code_analyzer_exact_identifier_survives_grouped_top_k(tmp_path):
         limit=1,
     ).to_table()
     assert results["path"].to_pylist() == ["exact.rs"]
+
+
+@pytest.mark.parametrize("is_phrase", [False, True], ids=["and", "phrase"])
+def test_code_analyzer_grouped_top_k_matches_unlimited(tmp_path, is_phrase):
+    # `new` starts an identifier on most rows and `new_dataset` is on few, so
+    # the top 10 are found while the group's frequent member is stepped over.
+    rng = random.Random(0)
+    names = ["new_value", "new_table", "new_index", "load_dataset", "make_data"]
+    texts = [" ".join(rng.choices(names, k=3)) for _ in range(2000)]
+    for row in range(0, 2000, 40):
+        texts[row] += " new_dataset"
+    for row in range(1, 2000, 97):
+        texts[row] = None if row % 2 else ""
+    table = pa.table({"id": range(2000), "code": texts})
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=1000)
+    assert len(ds.get_fragments()) == 2
+    ds.create_scalar_index(
+        "code",
+        "INVERTED",
+        analyzer="code",
+        split_identifiers=True,
+        preserve_original=True,
+        with_position=True,
+    )
+    if is_phrase:
+        query = PhraseQuery("new_dataset", "code")
+    else:
+        query = MatchQuery("new_dataset", "code", operator=FullTextOperator.AND)
+
+    def top(limit):
+        rows = ds.to_table(columns=["id", "_score"], full_text_query=query, limit=limit)
+        hits = zip(rows["_score"].to_pylist(), rows["id"].to_pylist())
+        return sorted(hits, key=lambda hit: (-hit[0], hit[1]))
+
+    unlimited, top_10 = top(None), top(10)
+    assert len(top_10) == 10 < len(unlimited)
+    # Rows tied with the tenth score may be cut either way.
+    cut = top_10[-1][0]
+    assert [hit for hit in top_10 if hit[0] > cut] == [
+        hit for hit in unlimited[:10] if hit[0] > cut
+    ]
+    assert [hit[0] for hit in top_10] == [hit[0] for hit in unlimited[:10]]
 
 
 def test_code_analyzer_flags_require_code_analyzer(tmp_path):
@@ -5063,6 +5211,19 @@ def test_fts_index_cache_hit_miss_stats(tmp_path: Path):
     assert scan_stats.index_cache_misses == 0
 
 
+def test_fts_legacy_ngram_fuzzy_query_combining_mark(tmp_path):
+    source = (
+        Path(__file__).resolve().parents[3]
+        / "test_data/v13.0.0/ngram_with_position/ngram_bigram_with_position.lance"
+    )
+    shutil.copytree(source, tmp_path, dirs_exist_ok=True)
+    ds = lance.dataset(tmp_path)
+    # This historical index splits an explicit fuzzy query into "ab" and "bc".
+    query = MatchQuery("ab\u0308bc", "text", fuzziness=1, operator=FullTextOperator.AND)
+    rows = ds.to_table(columns=["text", "_score"], full_text_query=query)
+    assert sorted(rows["text"].to_pylist()) == ["abcd", "abxd", "axcd", "xbcd"]
+
+
 def test_fts_backward_v0_27_0(tmp_path: Path):
     path = (
         Path(__file__).parent.parent.parent.parent
@@ -5087,6 +5248,13 @@ def test_fts_backward_v0_27_0(tmp_path: Path):
         "frodo was a puppy with a tail",
         "frodo was a happy puppy",
     }
+
+    # The unpartitioned index treats the combining mark as a delimiter after "frodo".
+    legacy = ds.to_table(
+        columns=["text", "_score"],
+        full_text_query=MatchQuery("frodo\u0308x", "text", fuzziness=0),
+    )
+    assert sorted(legacy["text"].to_pylist()) == sorted(results["text"].to_pylist())
 
     # Requiring both disjoint terms advances "happy" past its final document while
     # "tail" remains live. Legacy WAND must terminate without reading the exhausted

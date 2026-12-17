@@ -23,6 +23,13 @@ use std::{ops::Range, time::Duration};
 /// reader's cached metadata, so measuring costs no extra file opens and does not
 /// disturb the global counters.
 pub trait IoStatsRecorder: std::fmt::Debug + Send + Sync {
+    /// Charge scratch space before allocation within an already admitted read.
+    /// Never wait for another admission while holding the read's pages. Drop
+    /// the returned guard with the allocation. Unbudgeted reads return None.
+    fn reserve_intermediate(&self, _bytes: u64) -> Option<Box<dyn std::fmt::Debug + Send + Sync>> {
+        None
+    }
+
     /// Record how many fragments were selected for the operation.
     ///
     /// Selection happens before asynchronous reads begin, so cancellation may

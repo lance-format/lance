@@ -567,14 +567,25 @@ impl ScalarIndexExec {
         indices
     }
 
-    /// Evaluate the same row-id upper bound consumed by a selection-vector prefilter.
-    ///
-    /// This is only used when the physical prefilter input is this node itself.
-    /// Wrapped or data-rechecked inputs must still execute their complete stream.
+    #[cfg(test)]
     pub(crate) fn prefilter_mask_future(
         &self,
         context: &Arc<datafusion::execution::TaskContext>,
     ) -> BoxFuture<'static, Result<RowAddrMask>> {
+        let fut = self.prefilter_mask_with_exactness_future(context);
+        async move { fut.await.map(|(mask, _)| mask) }.boxed()
+    }
+
+    /// Evaluate the row-id upper bound consumed by a selection-vector prefilter,
+    /// also returning whether the resolved mask is an exact candidate set (not
+    /// an upper-bound overestimate).
+    ///
+    /// This is only used when the physical prefilter input is this node itself.
+    /// Wrapped or data-rechecked inputs must still execute their complete stream.
+    pub(crate) fn prefilter_mask_with_exactness_future(
+        &self,
+        context: &Arc<datafusion::execution::TaskContext>,
+    ) -> BoxFuture<'static, Result<(RowAddrMask, bool)>> {
         let expr = self.expr.clone();
         let dataset = self.dataset.clone();
         let plan_metrics = self.metrics.clone();
@@ -583,14 +594,17 @@ impl ScalarIndexExec {
         let metrics =
             IndexMetrics::new(&plan_metrics, 0).with_read_budget(&dataset.session, context);
         async move {
-            let (mask, domain) = {
+            let (mask, domain, is_exact) = {
                 let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
                 let _timer = search_time.timer();
                 match (fragment_scope.as_deref(), segment_uuids.as_deref()) {
                     (Some(fragments), _) if fragments.is_empty() => {
-                        (RowAddrMask::allow_nothing(), MaskDomain::RowAddress)
+                        (RowAddrMask::allow_nothing(), MaskDomain::RowAddress, true)
                     }
-                    (None, None) => expr.evaluate_prefilter(dataset.as_ref(), &metrics).await?,
+                    (None, None) => {
+                        expr.evaluate_prefilter_with_exactness(dataset.as_ref(), &metrics)
+                            .await?
+                    }
                     (fragments, segment_uuids) => {
                         let loader = ScopedScalarIndexLoader::for_expr(
                             &expr,
@@ -598,7 +612,8 @@ impl ScalarIndexExec {
                             fragments,
                             segment_uuids,
                         );
-                        expr.evaluate_prefilter(&loader, &metrics).await?
+                        expr.evaluate_prefilter_with_exactness(&loader, &metrics)
+                            .await?
                     }
                 }
             };
@@ -619,7 +634,8 @@ impl ScalarIndexExec {
             );
             let covered =
                 Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
-            prefilter_upper_to_row_ids(dataset.as_ref(), mask, &covered).await
+            let mask = prefilter_upper_to_row_ids(dataset.as_ref(), mask, &covered).await?;
+            Ok((mask, is_exact))
         }
         .boxed()
     }

@@ -107,19 +107,12 @@ impl ObjectStore {
             Err(error) => return stream::once(std::future::ready(Err(error))).boxed(),
         };
 
-        // Keep one directory iterator and pending directories, rather than collecting
-        // every file in a potentially large dataset into memory.
+        // Keep only the active ancestors. Each iterator resumes after its child.
         stream::try_unfold(
-            (
-                vec![(local_root, root.clone())],
-                None::<(tokio::fs::ReadDir, Path)>,
-            ),
-            |(mut pending, mut current)| async move {
+            (Some((local_root, root.clone())), Vec::<(tokio::fs::ReadDir, Path)>::new()),
+            |(mut pending, mut stack)| async move {
                 loop {
-                    let Some((entries, object_dir)) = &mut current else {
-                        let Some((local_dir, object_dir)) = pending.pop() else {
-                            return Ok(None);
-                        };
+                    if let Some((local_dir, object_dir)) = pending.take() {
                         match tokio::fs::symlink_metadata(&local_dir).await {
                             Ok(metadata) if metadata.is_dir() => {}
                             Ok(_) => continue,
@@ -132,7 +125,11 @@ impl ObjectStore {
                             }
                         }
                         match tokio::fs::read_dir(&local_dir).await {
-                            Ok(entries) => current = Some((entries, object_dir)),
+                            Ok(entries) => {
+                                stack.push((entries, object_dir));
+                                #[cfg(test)]
+                                PEAK_DEPTH.set(PEAK_DEPTH.get().max(stack.len()));
+                            }
                             Err(error) if error.kind() == ErrorKind::NotFound => continue,
                             Err(error) => {
                                 return Err(Error::io(format!(
@@ -143,14 +140,15 @@ impl ObjectStore {
                         }
                         continue;
                     };
+                    let Some((entries, object_dir)) = stack.last_mut() else { return Ok(None); };
                     let entry = match entries.next_entry().await {
                         Ok(Some(entry)) => entry,
                         Ok(None) => {
-                            current = None;
+                            stack.pop();
                             continue;
                         }
                         Err(error) if error.kind() == ErrorKind::NotFound => {
-                            current = None;
+                            stack.pop();
                             continue;
                         }
                         Err(error) => return Err(Error::io(format!(
@@ -178,7 +176,7 @@ impl ObjectStore {
                     )))?;
                     let location = object_dir.clone().join(part);
                     if file_type.is_dir() {
-                        pending.push((entry.path(), location));
+                        pending = Some((entry.path(), location));
                         continue;
                     }
                     let metadata = match entry.metadata().await {
@@ -200,7 +198,7 @@ impl ObjectStore {
                         e_tag: None,
                         version: None,
                     };
-                    return Ok(Some((meta, (pending, current))));
+                    return Ok(Some((meta, (pending, stack))));
                 }
             },
         )
@@ -234,7 +232,38 @@ pub(super) async fn remove_local_staging_file(
 }
 
 #[cfg(test)]
+thread_local! { static PEAK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn wide_local_tree_keeps_only_ancestor_iterators() {
+        let directory = tempfile::tempdir().unwrap();
+        let tree = directory.path().join("tree");
+        for i in 0..512 {
+            let dir = tree.join(i.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("file#1"), []).unwrap();
+        }
+        let uri = url::Url::from_directory_path(directory.path()).unwrap();
+        let (store, root) = ObjectStore::from_uri(uri.as_str()).await.unwrap();
+        super::PEAK_DEPTH.set(0);
+        let files = store
+            .read_local_staging_files(&root)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 512);
+        assert_eq!(super::PEAK_DEPTH.get(), 3);
+        for file in files {
+            std::fs::remove_file(crate::local::to_local_path(&file.location)).unwrap();
+        }
+        crate::local::PEAK_DEPTH.set(0);
+        crate::local::remove_empty_dirs(&root, &Default::default(), &Default::default(), None)
+            .unwrap();
+        assert!(!tree.exists());
+        assert_eq!(crate::local::PEAK_DEPTH.get(), 2);
+    }
     use super::*;
     use futures::TryStreamExt;
     use rstest::rstest;

@@ -284,9 +284,10 @@ pub trait ExternalManifestStore: std::fmt::Debug + Send + Sync {
     }
 
     /// Every committed record with version `> since` (all of them for `None`),
-    /// each a final location carrying its identity. A store that supports
-    /// predecessor conditions must implement this: its conditioned manifests
-    /// are not discoverable by listing the object store. `None` otherwise.
+    /// each a final location. Stores supporting predecessor conditions must
+    /// return their records with identities. Stores exposing a version tag
+    /// resolver must supply the commit window (`Some(since)`). For full
+    /// inventories and unmanaged stores, `None` falls back to listing storage.
     async fn list_versions(
         &self,
         _base_uri: &str,
@@ -619,7 +620,6 @@ impl ExternalManifestCommitHandler {
     }
 
     async fn verify_finalized_manifest_location(
-        &self,
         base_path: &Path,
         location: ManifestLocation,
         object_store: &dyn OSObjectStore,
@@ -658,13 +658,12 @@ impl ExternalManifestCommitHandler {
                 Ok((observed, None))
             }
             ManifestSuffixRead::Fallback => {
-                let observed = self
-                    .verify_finalized_manifest_location(
-                        base_path,
-                        location,
-                        object_store.inner.as_ref(),
-                    )
-                    .await?;
+                let observed = Self::verify_finalized_manifest_location(
+                    base_path,
+                    location,
+                    object_store.inner.as_ref(),
+                )
+                .await?;
                 Ok((observed, None))
             }
         }
@@ -910,14 +909,13 @@ impl CommitHandler for ExternalManifestCommitHandler {
                             )
                             .await;
                     }
-                    return self
-                        .verify_finalized_manifest_location(
-                            base_path,
-                            location,
-                            object_store.inner.as_ref(),
-                        )
-                        .await
-                        .map(|loc| (loc, None));
+                    return Self::verify_finalized_manifest_location(
+                        base_path,
+                        location,
+                        object_store.inner.as_ref(),
+                    )
+                    .await
+                    .map(|loc| (loc, None));
                 }
 
                 let ManifestLocation {
@@ -996,8 +994,7 @@ impl CommitHandler for ExternalManifestCommitHandler {
             return recorded_as_final(location, object_store).await;
         }
         if location.path.extension() == Some(MANIFEST_EXTENSION) {
-            return self
-                .verify_finalized_manifest_location(base_path, location, object_store)
+            return Self::verify_finalized_manifest_location(base_path, location, object_store)
                 .await;
         }
 
@@ -1146,8 +1143,29 @@ impl CommitHandler for ExternalManifestCommitHandler {
                 Some(mut locations) => {
                     locations.retain(|l| l.version > since_version);
                     locations.sort_by_key(|l| std::cmp::Reverse(l.version));
-                    Ok::<_, Error>(futures::stream::iter(locations.into_iter().map(Ok)).boxed())
+                    // A catalog ETag can predate a copy or a V1/V2 migration.
+                    // Keep the newest entry first even when probes finish out of order.
+                    let verified = futures::stream::iter(locations)
+                        .map(move |location| {
+                            let base = base_path.clone();
+                            async move {
+                                if location.identity.is_some() {
+                                    return Ok(location);
+                                }
+                                Self::verify_finalized_manifest_location(
+                                    &base,
+                                    location,
+                                    object_store.inner.as_ref(),
+                                )
+                                .await
+                            }
+                        })
+                        .buffered(object_store.io_parallelism().max(1));
+                    Ok::<_, Error>(verified.boxed())
                 }
+                None if store.version_tag_resolver().is_some() => Err(Error::not_supported_source(
+                    "A managed external store must list registered manifest locations".into(),
+                )),
                 None => Ok(default_list_manifest_locations_since(
                     &base_path,
                     object_store,
