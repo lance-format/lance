@@ -5,14 +5,16 @@
 //!
 //! A MemWAL flushes each generation of a shard as a one-fragment dataset at
 //! `<mem_wal_dir>/<shard>/<random>_gen_<g>/`. Compaction by reference adopts
-//! its data file in place, through a non-root base whose path is the
-//! generation's `data/` directory.
+//! its data file in place, through a base bound to the generation's `data/`
+//! directory, or to the generation itself as a dataset root when it stores
+//! Managed blobs.
 //!
 //! Once the shard's compaction watermark and the catch-up watermark of every
 //! user index cover a generation, its `data/` subtree (data files and their
-//! blob sidecar directories) is owned by base-table cleanup: those files are
-//! removed when no retained manifest references them, under the same age rule
-//! as other unverified files. A generation of a MemWAL directory that is no
+//! blob sidecar directories) and its `_blobs/` subtree (Managed payloads) are
+//! owned by base-table cleanup: those files are removed when no retained
+//! manifest references them, under the same age rule as other unverified
+//! files. A generation of a MemWAL directory that is no
 //! longer the current one is always covered. Everything else in a generation
 //! directory, and the shard WAL and manifests, stays with the MemWAL garbage
 //! collector.
@@ -33,7 +35,7 @@ use lance_table::format::{BasePath, DataFile, IndexMetadata};
 use lance_table::system_index::is_system_index;
 use lance_table::system_index::mem_wal::{
     CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, is_mem_wal_dir_name,
-    load_mem_wal_index_details, mem_wal_dir_name,
+    is_mem_wal_generation_root_base, load_mem_wal_index_details, mem_wal_dir_name,
 };
 use object_store::ObjectMeta;
 use object_store::path::Path;
@@ -45,6 +47,8 @@ use uuid::Uuid;
 
 /// Directory of a MemWAL generation that holds its data files.
 const GENERATION_DATA_DIR: &str = "data";
+/// Directory of a MemWAL generation that holds its Managed payloads.
+const GENERATION_BLOBS_DIR: &str = "_blobs";
 
 /// How a registered base relates to the MemWAL directories of the table.
 #[derive(Debug, PartialEq, Eq)]
@@ -65,10 +69,19 @@ pub(super) fn classify_mem_wal_base(
     base: &BasePath,
 ) -> MemWalBase {
     let looks_like_mem_wal = is_mem_wal_base(base) || base.path.split('/').any(is_mem_wal_dir_name);
-    let relative = (!base.is_dataset_root)
+    // A generation bound at its root holds its data files under `data/`.
+    let root_bound = is_mem_wal_generation_root_base(base);
+    let relative = (!base.is_dataset_root || root_bound)
         .then(|| base.extract_path(registry).ok())
         .flatten()
-        .and_then(|path| path.prefix_match(table_base).map(Path::from_iter));
+        .and_then(|path| path.prefix_match(table_base).map(Path::from_iter))
+        .map(|relative| {
+            if root_bound {
+                relative.child(GENERATION_DATA_DIR)
+            } else {
+                relative
+            }
+        });
     match relative {
         Some(relative)
             if relative
@@ -185,6 +198,27 @@ fn owning_data_file(relative: &Path) -> Option<Path> {
             Path::parse(format!("{}.lance", sidecar_dir.as_ref())).ok()
         }
         _ => None,
+    }
+}
+
+/// Whether `relative` is a Managed payload of a generation:
+/// `<mem_wal_dir>/<shard>/<generation>/_blobs/...`.
+pub(crate) fn is_generation_payload(relative: &Path) -> bool {
+    let parts = relative.parts().collect::<Vec<_>>();
+    let [dir, _, _, blobs, rest @ ..] = parts.as_slice() else {
+        return false;
+    };
+    if !is_mem_wal_dir_name(dir.as_ref()) || blobs.as_ref() != GENERATION_BLOBS_DIR {
+        return false;
+    }
+    let payload = Path::from_iter(std::iter::once(blobs.clone()).chain(rest.iter().cloned()));
+    match payload.extension() {
+        Some("blob") => !rest.is_empty(),
+        Some("payload") => {
+            lance_core::utils::blob::validate_managed_payload_path(payload.as_ref(), Some(true))
+                .is_ok()
+        }
+        _ => false,
     }
 }
 
@@ -331,6 +365,48 @@ impl<'a> CleanupTask<'a> {
             .await?;
         let dir = store.canonicalize_local_path(dir).await?;
         Ok(matches!((root, dir), (Some(root), Some(dir)) if dir.parent() == Some(root.as_path())))
+    }
+
+    /// Old-enough Managed payloads under the `_blobs/` directory of each
+    /// generation that owns one of `generation_data_dirs`, for the payload
+    /// join to delete when no retained snapshot references them.
+    pub(super) fn mem_wal_payloads<'s>(
+        &'s self,
+        generation_data_dirs: &[Path],
+        verification_threshold: DateTime<Utc>,
+    ) -> BoxStream<'s, Result<(CleanupFile, bool)>> {
+        let store = &self.dataset.table_state.object_store;
+        let unmodified_since = (!self.policy.delete_unverified).then_some(verification_threshold);
+        let blob_dirs = generation_data_dirs
+            .iter()
+            .filter_map(|dir| Some(dir.parent()?.join(GENERATION_BLOBS_DIR)))
+            .collect::<Vec<_>>();
+        stream::iter(blob_dirs)
+            .map(move |dir| {
+                store
+                    .read_dir_all(&dir, unmodified_since)
+                    .map(move |result| match result {
+                        Ok(meta) => Ok(Some(meta)),
+                        Err(error) if error.is_not_found() => Ok(None),
+                        Err(error) => Err(error),
+                    })
+            })
+            .flatten()
+            .try_filter_map(move |meta| {
+                future::ready(Ok(meta.and_then(|meta| {
+                    let relative = remove_prefix(&meta.location, &self.dataset.table_state.base);
+                    is_generation_payload(&relative).then_some((
+                        CleanupFile {
+                            path: meta.location,
+                            kind: CleanupFileKind::Data,
+                            unverified: true,
+                            size_bytes: meta.size,
+                        },
+                        false,
+                    ))
+                })))
+            })
+            .boxed()
     }
 
     /// Unreferenced, old-enough files under `generation_data_dirs`. Sidecar

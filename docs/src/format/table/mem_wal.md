@@ -284,8 +284,8 @@ SSTable compaction uses merge-insert semantics so newer rows overwrite older row
 A compactor may rewrite the rows into new base data files, or adopt the SSTable data files by reference as described below.
 Both produce the same rows.
 
-SSTable blob v2 values use only the Inline, Packed, Dedicated, and External descriptor kinds.
-Packed and Dedicated payloads live in sidecars beside the SSTable's data file, so they move with the data file when it is adopted.
+Packed and Dedicated payloads of SSTable blob v2 values live in sidecars beside the SSTable's data file, so they move with the data file when it is adopted.
+An SSTable of a table with Managed blobs stores Managed payloads under its own `_blobs/` (see [MemWAL Generation Bases](blob.md#memwal-generation-bases)).
 
 ### Compaction by Reference
 
@@ -297,6 +297,18 @@ Before adopting an SSTable, the table registers a base path for its `data/` dire
 - `path` is `{table_path}/_{dir_id}_mem_wal/{shard_id}/{random8}_gen_{i}/data`.
 - `is_dataset_root` is false.
 - `remove_when_unreferenced` is true.
+
+When the SSTable stores Managed blobs, the base binds the generation directory itself, so that its Kind 4 descriptors resolve under the generation's `_blobs/`:
+
+- `path` is `{table_path}/_{dir_id}_mem_wal/{shard_id}/{random8}_gen_{i}`.
+- `is_dataset_root` is true, so the data file resolves under its `data/`.
+- `remove_when_unreferenced` is false: a rewrite keeps Kind 5 descriptors that name the base after its data file is gone.
+
+Registering such a base sets the writer feature flag `FLAG_MEM_WAL_GENERATION_ROOT_BASES`.
+
+Each generation gets the binding its own SSTable needs, so a table whose Managed blob setting changed between flushes can hold both.
+`is_dataset_root` tells them apart: a generation base with it set binds the generation directory, and one without binds its `data/` directory.
+A compactor that finds a registered base of the expected name adopts into it only if it binds the expected location in one of these two ways, and only with the root binding when the SSTable stores Managed blobs.
 
 A data file path names a single object in its base's data directory, so each adopted generation has its own base, and `base_paths` gains one entry per adopted generation.
 Its binding never changes while any version references it.
@@ -332,7 +344,6 @@ Bounding each run, for example by the number of primary keys it holds, keeps the
 
 An adopted fragment's rows are new rows.
 Stable row ids are not carried over from the rows they replace, so a table with stable row ids is compacted by rewriting.
-An SSTable whose manifest enables managed blobs is also compacted by rewriting, because its descriptors address payloads in the SSTable's own `_blobs/`.
 
 The adopted files stay in the storage location of the MemWAL directory.
 For example, when MemWAL files live in a single-zone storage class, the adopted base data stays there until a separate step moves it.
@@ -596,10 +607,10 @@ The garbage collector may remove obsolete SSTables after:
 2. Every index a query may rely on has caught up to cover the SSTable's generation, or the SSTable is no longer needed for indexed reads. An index absent from `index_catchup` has *not* caught up, so this condition is not met for it.
 3. No retained base-table version needs the SSTable for time travel or consistency.
 
-When SSTables may be compacted by reference, the garbage collector of SSTables must not delete a generation's `data/` subtree, which holds the data file and its blob sidecars.
+When SSTables may be compacted by reference, the garbage collector of SSTables must not delete a generation's `data/` subtree, which holds the data file and its blob sidecars, or its `_blobs/` subtree, which holds its Managed payloads.
 Compaction by reference may have made those files base-table files.
-Once the generation is covered by `compacted_sstables` and by `index_catchup` for every index, base-table cleanup owns the subtree.
-It deletes the data file and its sidecars when no retained base-table version references them.
+Once the generation is covered by `compacted_sstables` and by `index_catchup` for every index, base-table cleanup owns both subtrees.
+It deletes the data file and its sidecars when no retained base-table version references them, and each Managed payload when no retained base-table version references it (see [Garbage Collection](blob.md#garbage-collection)).
 This holds after the generation's base has been removed from the current manifest: cleanup still finds the generation through the retained or expiring versions that registered its base.
 The rest of the generation directory stays with the SSTable garbage collector.
 

@@ -520,6 +520,18 @@ impl<'a> CleanupTask<'a> {
             )
             .boxed()
         };
+        // Covered MemWAL generations' Managed payloads join like the root's
+        // own `_blobs/`, under the MemWAL age rule.
+        let mem_wal_data_dirs = self.mem_wal_generation_data_dirs(&inspection).await?;
+        let data = if self.fast_path {
+            data
+        } else {
+            stream::select(
+                data,
+                self.mem_wal_payloads(&mem_wal_data_dirs, verification_threshold),
+            )
+            .boxed()
+        };
         // Start the other listings concurrently, but bound the auxiliary
         // lookahead while waiting for the payload barrier.
         let mut data = stream::select(
@@ -563,7 +575,6 @@ impl<'a> CleanupTask<'a> {
         // every retained manifest and still age past the unverified threshold.
         let local_staging_files = self.local_staging_files(verification_threshold).await?;
         // Files of covered MemWAL generations share the auxiliary delete path.
-        let mem_wal_data_dirs = self.mem_wal_generation_data_dirs(&inspection).await?;
         let prunes_mem_wal_dirs = self.action.deletes_files() && state.removes_empty_dirs;
         let emptied_sidecar_dirs = Mutex::new(HashMap::new());
         let mem_wal_files = self.mem_wal_candidates(

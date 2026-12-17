@@ -997,9 +997,11 @@ impl CompactSsTablesByReference {
         mem_wal_details(dataset, &self.dir_id).await
     }
 
-    /// Register a base path for the `data/` directory of every SSTable the
-    /// pass adopts, unless an earlier attempt already did. Returns the base id
-    /// of each SSTable in `loaded`, `None` for one with no row to adopt.
+    /// Register a base path for every SSTable the pass adopts, unless an
+    /// earlier attempt already did: its `data/` directory, or its root as a
+    /// dataset root when it stores Managed blobs, so their descriptors resolve
+    /// under its own `_blobs/`. Returns the base id of each SSTable in
+    /// `loaded`, `None` for one with no row to adopt.
     async fn ensure_bases(
         &self,
         dataset: &mut Dataset,
@@ -1012,26 +1014,32 @@ impl CompactSsTablesByReference {
                 (!sstable.visible().is_empty()).then(|| {
                     (
                         mem_wal_base_name(&self.dir_id, &self.shard_id, &sstable.sstable.path),
-                        format!(
-                            "{}/{}",
-                            sstable.dataset.uri().trim_end_matches('/'),
-                            DATA_DIR
-                        ),
+                        sstable.dataset.uri().trim_end_matches('/').to_string(),
+                        sstable.dataset.manifest().has_managed_blobs(),
                     )
                 })
             })
             .collect::<Vec<_>>();
         let missing = |dataset: &Dataset| -> Result<Vec<BasePath>> {
             let mut missing = Vec::new();
-            for (name, path) in wanted.iter().flatten() {
-                if find_base(dataset, name, path)?.is_none() {
+            for (name, path, managed) in wanted.iter().flatten() {
+                if find_base(dataset, name, path, *managed)?.is_none() {
+                    let bound = if *managed {
+                        path.clone()
+                    } else {
+                        format!("{path}/{DATA_DIR}")
+                    };
+                    let base = BasePath::new(0, bound, Some(name.clone()), *managed);
                     // Removed by the commit that drops its last reference,
                     // once a later pass, rewrite or delete supersedes the
-                    // generation's rows.
-                    missing.push(
-                        BasePath::new(0, path.clone(), Some(name.clone()), false)
-                            .removed_when_unreferenced(),
-                    );
+                    // generation's rows. A rewrite keeps Managed descriptors
+                    // that name the base without a data file there, so a
+                    // generation with Managed blobs keeps its base.
+                    missing.push(if *managed {
+                        base
+                    } else {
+                        base.removed_when_unreferenced()
+                    });
                 }
             }
             Ok(missing)
@@ -1065,9 +1073,11 @@ impl CompactSsTablesByReference {
         wanted
             .iter()
             .map(|wanted| match wanted {
-                Some((name, path)) => find_base(dataset, name, path)?.map(Some).ok_or_else(|| {
-                    Error::internal(format!("base path {name:?} was not registered"))
-                }),
+                Some((name, path, managed)) => find_base(dataset, name, path, *managed)?
+                    .map(Some)
+                    .ok_or_else(|| {
+                        Error::internal(format!("base path {name:?} was not registered"))
+                    }),
                 None => Ok(None),
             })
             .collect()
@@ -1089,11 +1099,6 @@ impl CompactSsTablesByReference {
                 self.shard_id
             ))
         };
-        // Managed blob descriptors address payloads under the SSTable's own
-        // `_blobs/`, which the base cannot resolve.
-        if dataset.manifest().has_managed_blobs() {
-            return Err(unsupported("it stores managed blobs".to_string()));
-        }
         let fragments = dataset.manifest().fragments.as_slice();
         let [fragment] = fragments else {
             return Err(unsupported(format!("it has {} fragments", fragments.len())));
@@ -1194,9 +1199,11 @@ fn check_consecutive(sstables: &[SsTable], watermark: Option<u64>) -> Result<()>
     Ok(())
 }
 
-/// Id of the base path named `name`. `path` is where it must lie; a base of
-/// that name bound elsewhere is an error rather than a place to adopt into.
-fn find_base(dataset: &Dataset, name: &str, path: &str) -> Result<Option<u32>> {
+/// Id of the base path named `name`. It must bind the SSTable at `root` as a
+/// dataset root, or, unless the SSTable stores Managed blobs, which only a
+/// root binding resolves, its `data/` directory. A base of that name bound
+/// elsewhere is an error rather than a place to adopt into.
+fn find_base(dataset: &Dataset, name: &str, root: &str, managed: bool) -> Result<Option<u32>> {
     let Some(base) = dataset
         .manifest()
         .base_paths
@@ -1206,12 +1213,16 @@ fn find_base(dataset: &Dataset, name: &str, path: &str) -> Result<Option<u32>> {
         return Ok(None);
     };
     let bound = base.path.trim_end_matches('/');
-    if base.is_dataset_root || !(bound == path || bound.ends_with(path.trim_start_matches('/'))) {
-        return Err(Error::invalid_input(format!(
-            "base path {name:?} is bound to {bound:?}, not to the SSTable data directory {path:?}"
-        )));
+    let binds = |path: &str| bound == path || bound.ends_with(path.trim_start_matches('/'));
+    let data_dir = format!("{root}/{DATA_DIR}");
+    if (base.is_dataset_root && binds(root))
+        || (!managed && !base.is_dataset_root && binds(&data_dir))
+    {
+        return Ok(Some(base.id));
     }
-    Ok(Some(base.id))
+    Err(Error::invalid_input(format!(
+        "base path {name:?} is bound to {bound:?}, not to the SSTable root {root:?}"
+    )))
 }
 
 fn is_conflict(error: &Error) -> bool {

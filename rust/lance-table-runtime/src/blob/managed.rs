@@ -19,6 +19,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStore, canonical_storage_scheme};
 use lance_io::stream::SendableRecordBatchStream;
 use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
+use lance_table::system_index::mem_wal::{is_mem_wal_dir_name, is_mem_wal_generation_root_base};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 
@@ -185,6 +186,16 @@ pub async fn nested_base_error(
     }
     let primary = identity(&store.store_prefix);
     if identity(prefix) != primary {
+        return Ok(None);
+    }
+    // An adopted MemWAL generation lies outside the table root's own `data/`
+    // and `_blobs/`, so its objects have one address only.
+    if is_mem_wal_generation_root_base(base)
+        && path
+            .prefix_match(root)
+            .and_then(|mut parts| parts.next())
+            .is_some_and(|dir| is_mem_wal_dir_name(dir.as_ref()))
+    {
         return Ok(None);
     }
     let mut nested = path != root && path.prefix_matches(root);

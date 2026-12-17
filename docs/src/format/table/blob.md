@@ -181,12 +181,36 @@ rooted at `T`, base `T/_blobs` is invalid both for `receipt.blob` and for
 `_blobs/<uuid>.blob` written via `target_bases`. Use base `T` with `blob_uri`
 `_blobs/receipt.blob` for the first object.
 
+A [MemWAL generation base](#memwal-generation-bases) is the one exception.
+
 Cleanup must validate Managed paths and base bindings in all participating
 snapshots, including every branch in a cleanup cascade. If any Managed path
 is noncanonical or any Managed reference uses a registered base nested inside
 the owning table root, cleanup must report an error and abort the entire
 operation before deleting anything, even if only an older snapshot contains
 the invalid reference.
+
+#### MemWAL Generation Bases
+
+A MemWAL flushes each generation of a shard as its own dataset under
+`T/<mem_wal_dir>/<shard>/<generation>/`, with Managed payloads under that
+dataset's own `_blobs/`. [Compaction by reference](mem_wal.md) adopts the
+generation's data file in place. When the generation stores Managed blobs, the
+committer registers the generation directory as a base with
+`is_dataset_root = true`, named with the `__mem_wal` prefix, and sets the
+adopted `DataFile.base_id` to it. Kind 4 descriptors in that file then resolve
+under the generation's `_blobs/` without being rewritten. A later rewrite
+preserves them as Kind 5 references to the same base.
+
+Such a base is nested inside `T`, but its objects have a single address: none
+of them lies under `T/data/` or `T/_blobs/`. Writers, committers, and cleanup
+must accept Managed references to a base that binds a dataset root named with
+the `__mem_wal` prefix whose first path component below `T` is a MemWAL
+directory, and must reject every other nested base as above. A table with such
+a base sets the writer feature flag `FLAG_MEM_WAL_GENERATION_ROOT_BASES`. The
+base is not flagged `remove_when_unreferenced`: rewritten descriptors name it
+without any data file there, so it must stay registered while any protected
+snapshot can reference it.
 
 Resolve the base according to the descriptor kind.
 
@@ -344,6 +368,14 @@ preserves the live ranges of a shared pack in place. Force pack evacuation
 (rewrite all surviving ranges into new objects) to purge holes in such packs.
 Remove tags and branches that pin the old data, expire the old snapshots, and
 run cleanup to remove the released objects and files.
+
+Once a MemWAL generation is covered (see [MemWAL](mem_wal.md)), cleanup of
+the owning table also owns the Managed payloads under the generation's
+`_blobs/`: it deletes those that no protected snapshot references, under the
+same age rule as the generation's data files. This reclaims both the payloads
+of a generation adopted by reference once no descriptor names them and those
+of a generation merged by copy. Payloads of a generation that is not covered
+are left to the MemWAL.
 
 Cleanup may delete unreferenced objects only within its own storage namespace
 and under the rules for expired versions and uncommitted objects. An ambiguous

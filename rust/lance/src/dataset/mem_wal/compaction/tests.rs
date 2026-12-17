@@ -5,16 +5,23 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int32Type;
-use arrow_array::{BooleanArray, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::types::{Int32Type, UInt64Type};
+use arrow_array::{
+    ArrayRef, BooleanArray, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
+};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-use lance_core::Error;
+use chrono::Utc;
+use futures::TryStreamExt;
+use lance_core::{Error, ROW_ID};
+use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::mem_wal::{CompactedSsTable, SsTable};
 use lance_index::scalar::ScalarIndexParams;
+use lance_table::feature_flags::{FLAG_MEM_WAL_GENERATION_ROOT_BASES, MANAGED_BLOBS_META_KEY};
 use uuid::Uuid;
 
 use super::*;
+use crate::dataset::cleanup::{CleanupPolicyBuilder, RemovalStats, cleanup_old_versions};
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::mem_wal::util::sstable_uri;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
@@ -284,26 +291,355 @@ async fn test_rejects_stable_row_ids() {
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
 }
 
+const PAYLOAD_BYTES: usize = 100 * 1024;
+
+fn managed_schema(tombstone: bool) -> Arc<ArrowSchema> {
+    let mut fields = vec![
+        base_schema().field(0).clone(),
+        crate::blob_field("blob", true),
+    ];
+    if tombstone {
+        fields.push(Field::new(TOMBSTONE, DataType::Boolean, false));
+    }
+    Arc::new(ArrowSchema::new(fields))
+}
+
+/// Rows `(id, fill)`, each with a payload above the inline cutoff so it is
+/// stored as a Managed object under the dataset's `_blobs/`.
+fn managed_batch(rows: &[(i32, u8)], tombstone: bool) -> RecordBatch {
+    let mut blobs = crate::BlobArrayBuilder::new(rows.len());
+    for (_, fill) in rows {
+        blobs.push_bytes(vec![*fill; PAYLOAD_BYTES]).unwrap();
+    }
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(Int32Array::from(
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        )),
+        blobs.finish().unwrap(),
+    ];
+    if tombstone {
+        columns.push(Arc::new(BooleanArray::from(vec![false; rows.len()])));
+    }
+    RecordBatch::try_new(managed_schema(tombstone), columns).unwrap()
+}
+
+fn v2_2() -> Option<WriteParams> {
+    Some(WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    })
+}
+
+/// A base table holding `(1, 1)` and `(5, 5)` and the SSTable of generation 1
+/// holding `(1, 3)` and `(2, 2)`, both storing Managed blobs.
+async fn managed_fixture() -> (Fixture, SsTable) {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = format!("{}/base", dir.path().to_str().unwrap());
+    let mut base = write(&base_uri, managed_batch(&[(1, 1), (5, 5)], false), v2_2()).await;
+    assert!(base.manifest().has_managed_blobs());
+    base.initialize_mem_wal().execute().await.unwrap();
+    let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+    let fixture = Fixture {
+        _dir: dir,
+        base_uri,
+        dir_id,
+        shard_id: Uuid::new_v4(),
+    };
+    let folder = "abcd0123_gen_1".to_string();
+    let sstable = write(
+        &fixture.sstable_uri(&folder),
+        managed_batch(&[(1, 3), (2, 2)], true),
+        v2_2(),
+    )
+    .await;
+    assert!(sstable.manifest().has_managed_blobs());
+    (fixture, SsTable::unmeasured(1, folder))
+}
+
+impl Fixture {
+    fn sstable_uri(&self, folder: &str) -> String {
+        sstable_uri(&self.base_uri, &self.dir_id, &self.shard_id, folder)
+    }
+
+    /// Object names under `<dir>/_blobs/`, recursively.
+    fn payloads(&self, dir: &str) -> Vec<String> {
+        let root = std::path::Path::new(dir).join("_blobs");
+        let mut names = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    names.push(path.strip_prefix(&root).unwrap().display().to_string());
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
+    /// `(id, first payload byte, payload length)` of every visible row.
+    async fn blobs(&self) -> Vec<(i32, u8, usize)> {
+        let base = self.base().await;
+        let mut scanner = base.scan();
+        scanner.with_row_id().project(&["id"]).unwrap();
+        let batch = scanner.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+        let mut rows = Vec::new();
+        for i in 0..batch.num_rows() {
+            let blob = base.take_blobs(&[row_ids.value(i)], "blob").await.unwrap();
+            let bytes = blob
+                .into_iter()
+                .next()
+                .flatten()
+                .unwrap()
+                .read()
+                .await
+                .unwrap();
+            rows.push((ids.value(i), bytes[0], bytes.len()));
+        }
+        rows.sort();
+        rows
+    }
+
+    async fn clean(&self) -> RemovalStats {
+        let base = self.base().await;
+        cleanup_old_versions(
+            &base,
+            CleanupPolicyBuilder::default()
+                .before_timestamp(Utc::now())
+                .delete_unverified(true)
+                .build(),
+        )
+        .await
+        .unwrap()
+    }
+}
+
 #[tokio::test]
-async fn test_rejects_managed_blobs() {
-    let fixture = Fixture::new(&[1]).await;
-    let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
-    let uri = sstable_uri(
-        &fixture.base_uri,
-        &fixture.dir_id,
-        &fixture.shard_id,
-        "abcd0123_gen_1",
+async fn test_adopts_managed_blobs_in_place() {
+    let (fixture, gen1) = managed_fixture().await;
+    let sstable_dir = fixture.sstable_uri(&gen1.path);
+    let base_payloads = fixture.payloads(&fixture.base_uri);
+    let sstable_payloads = fixture.payloads(&sstable_dir);
+    assert!(!base_payloads.is_empty());
+    assert!(!sstable_payloads.is_empty());
+
+    fixture.compact(vec![gen1]).await.unwrap();
+    let expected = vec![
+        (1, 3, PAYLOAD_BYTES),
+        (2, 2, PAYLOAD_BYTES),
+        (5, 5, PAYLOAD_BYTES),
+    ];
+    assert_eq!(fixture.blobs().await, expected);
+    // No payload was copied: descriptors resolve under the SSTable's `_blobs/`.
+    assert_eq!(fixture.payloads(&fixture.base_uri), base_payloads);
+    let base = fixture.base().await;
+    let generation_bases: Vec<_> = base
+        .manifest()
+        .base_paths
+        .values()
+        .filter(|base| is_mem_wal_base(base))
+        .collect();
+    let [generation] = generation_bases.as_slice() else {
+        panic!("{generation_bases:?}");
+    };
+    assert!(generation.is_dataset_root, "{generation:?}");
+    assert!(!generation.remove_when_unreferenced, "{generation:?}");
+    assert_ne!(
+        base.manifest().writer_feature_flags & FLAG_MEM_WAL_GENERATION_ROOT_BASES,
+        0
     );
-    let mut sstable = Dataset::open(&uri).await.unwrap();
-    sstable
-        .update_schema_metadata([("lance.blob.managed", "true")])
+    assert_eq!(
+        base.manifest().reader_feature_flags & FLAG_MEM_WAL_GENERATION_ROOT_BASES,
+        0
+    );
+
+    // A rewrite moves the rows into the base's own `data/`, and their
+    // descriptors keep naming the generation base.
+    let mut base = (*base).clone();
+    compact_files(&mut base, CompactionOptions::default(), None)
         .await
         .unwrap();
-    assert!(sstable.manifest().has_managed_blobs());
+    let base = fixture.base().await;
+    assert!(
+        base.manifest()
+            .fragments
+            .iter()
+            .all(|fragment| fragment.files.iter().all(|file| file.base_id.is_none()))
+    );
+    assert!(base.manifest().base_paths.contains_key(&generation.id));
+    assert_eq!(fixture.blobs().await, expected);
 
+    // The generation is covered, so cleanup owns its `_blobs/`, and keeps
+    // the payloads the rewritten descriptors still name.
+    fixture.clean().await;
+    assert_eq!(fixture.payloads(&sstable_dir), sstable_payloads);
+    assert_eq!(fixture.blobs().await, expected);
+}
+
+/// A generation flushed before the table enabled Managed blobs keeps the
+/// `data/` binding next to a managed generation's root binding.
+#[tokio::test]
+async fn test_adopts_managed_and_unmanaged_generations_together() {
+    let (fixture, gen1) = managed_fixture().await;
+    let folder2 = "abcd0123_gen_2".to_string();
+    let batch = managed_batch(&[(6, 6)], true);
+    let schema = Arc::new(
+        batch
+            .schema()
+            .as_ref()
+            .clone()
+            .with_metadata(HashMap::from([(
+                MANAGED_BLOBS_META_KEY.to_string(),
+                "false".to_string(),
+            )])),
+    );
+    let batch = RecordBatch::try_new(schema, batch.columns().to_vec()).unwrap();
+    let sstable = write(&fixture.sstable_uri(&folder2), batch, v2_2()).await;
+    assert!(!sstable.manifest().has_managed_blobs());
+
+    fixture
+        .compact(vec![gen1.clone(), SsTable::unmeasured(2, folder2.clone())])
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.blobs().await,
+        vec![
+            (1, 3, PAYLOAD_BYTES),
+            (2, 2, PAYLOAD_BYTES),
+            (5, 5, PAYLOAD_BYTES),
+            (6, 6, PAYLOAD_BYTES),
+        ]
+    );
+    let base = fixture.base().await;
+    let binding = |folder: &str| {
+        let name = mem_wal_base_name(&fixture.dir_id, &fixture.shard_id, folder);
+        base.manifest()
+            .base_paths
+            .values()
+            .find(|base| base.name.as_deref() == Some(name.as_str()))
+            .cloned()
+            .unwrap()
+    };
+    let managed = binding(&gen1.path);
+    assert!(managed.is_dataset_root, "{managed:?}");
+    assert!(managed.path.ends_with(gen1.path.as_str()), "{managed:?}");
+    let unmanaged = binding(&folder2);
+    assert!(!unmanaged.is_dataset_root, "{unmanaged:?}");
+    assert!(
+        unmanaged.path.ends_with(&format!("{folder2}/data")),
+        "{unmanaged:?}"
+    );
+    assert!(unmanaged.remove_when_unreferenced, "{unmanaged:?}");
+}
+
+/// A base bound to a managed SSTable's `data/` directory, as an earlier build
+/// registered it, cannot resolve its Managed blobs and is not adopted into.
+#[tokio::test]
+async fn test_rejects_data_binding_for_managed_sstable() {
+    let (fixture, gen1) = managed_fixture().await;
+    let name = mem_wal_base_name(&fixture.dir_id, &fixture.shard_id, &gen1.path);
+    let base = fixture.base().await;
+    base.add_bases(
+        vec![BasePath::new(
+            0,
+            format!("{}/data", fixture.sstable_uri(&gen1.path)),
+            Some(name),
+            false,
+        )],
+        None,
+    )
+    .await
+    .unwrap();
     let error = fixture.compact(vec![gen1]).await.unwrap_err();
-    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert_eq!(fixture.base_data_files().await, 1);
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn test_cleanup_reclaims_payloads_of_merged_generation() {
+    let (fixture, gen1) = managed_fixture().await;
+    let sstable_dir = fixture.sstable_uri(&gen1.path);
+    let folder2 = "abcd0123_gen_2".to_string();
+    write(
+        &fixture.sstable_uri(&folder2),
+        managed_batch(&[(3, 4)], true),
+        v2_2(),
+    )
+    .await;
+    assert!(!fixture.payloads(&sstable_dir).is_empty());
+
+    // Merge generation 1 by copy, as `merge_insert` does, then mark it compacted.
+    let sstable = Arc::new(Dataset::open(&sstable_dir).await.unwrap());
+    let batches: Vec<RecordBatch> = sstable
+        .scan_blobs_as_logical()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let batches: Vec<RecordBatch> = batches
+        .into_iter()
+        .map(|batch| {
+            let schema = batch.schema();
+            batch
+                .project(&[
+                    schema.index_of("id").unwrap(),
+                    schema.index_of("blob").unwrap(),
+                ])
+                .unwrap()
+        })
+        .collect();
+    let schema = batches[0].schema();
+    let mut job =
+        MergeInsertBuilder::try_new(fixture.base().await, vec!["id".to_string()]).unwrap();
+    job.when_matched(WhenMatched::UpdateAll);
+    job.try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            batches.into_iter().map(Ok),
+            schema,
+        )))
+        .await
+        .unwrap();
+    let base = fixture.base().await;
+    let transaction = Transaction::new(
+        base.manifest().version,
+        Operation::UpdateMemWalState {
+            dir_id: fixture.dir_id.clone(),
+            compacted_sstables: vec![CompactedSsTable::new(fixture.shard_id, 1)],
+        },
+        None,
+    );
+    CommitBuilder::new(base).execute(transaction).await.unwrap();
+    assert_eq!(
+        fixture.blobs().await,
+        vec![
+            (1, 3, PAYLOAD_BYTES),
+            (2, 2, PAYLOAD_BYTES),
+            (5, 5, PAYLOAD_BYTES),
+        ]
+    );
+
+    // Generation 1's own payloads are no longer referenced; generation 2 is
+    // not yet covered, so its payload stays.
+    fixture.clean().await;
+    assert!(fixture.payloads(&sstable_dir).is_empty());
+    assert_eq!(fixture.payloads(&fixture.sstable_uri(&folder2)).len(), 1);
+    assert_eq!(
+        fixture.blobs().await,
+        vec![
+            (1, 3, PAYLOAD_BYTES),
+            (2, 2, PAYLOAD_BYTES),
+            (5, 5, PAYLOAD_BYTES),
+        ]
+    );
 }
 
 #[tokio::test]
