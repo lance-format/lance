@@ -1304,7 +1304,7 @@ async fn test_bases_with_their_own_params_keep_their_own_store() {
     // Credentials vended for the table; base 1 is granted its own.
     let dataset = DatasetBuilder::from_uri(&uri)
         .with_store_params(vended("table"))
-        .with_base_store_params(&base_uri(1), vended("base-1"))
+        .with_base_store_params(base_uri(1), vended("base-1"))
         .with_session(Arc::new(Session::default()))
         .load()
         .await
