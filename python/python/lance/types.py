@@ -62,9 +62,15 @@ def _casting_recordbatch_iter(
         if not isinstance(batch, pa.RecordBatch):
             raise TypeError(f"Expected RecordBatch, got {type(batch)}")
         if batch.schema != schema:
+            table = pa.Table.from_batches([batch])
+            if table.column_names != schema.names and sorted(
+                table.column_names
+            ) == sorted(schema.names):
+                # Table.cast matches fields by position, so line them up by name.
+                table = table.select(schema.names)
             try:
                 # RecordBatch doesn't have a cast method, but table does.
-                cast = pa.Table.from_batches([batch]).cast(schema).to_batches()
+                cast = table.cast(schema).to_batches()
                 # An empty batch can come back as no batches at all.
                 batch = cast[0] if cast else pa.RecordBatch.from_pylist([], schema)
             except pa.lib.ArrowInvalid:
