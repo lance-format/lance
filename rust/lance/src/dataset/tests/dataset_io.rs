@@ -1270,8 +1270,8 @@ async fn test_bases_in_the_primary_store_share_its_client() {
 
 /// A base shares the primary store only with no parameters of its own. A base
 /// that needs different credentials carries its own parameters, so it keeps a
-/// store of its own; a base with none rides the primary's credential provider,
-/// so vended credentials refresh once for all of them.
+/// store of its own; a base with none reads with the primary store's
+/// credentials.
 #[tokio::test]
 async fn test_bases_with_their_own_params_keep_their_own_store() {
     let root = tempfile::tempdir().unwrap();

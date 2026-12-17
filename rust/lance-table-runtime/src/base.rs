@@ -188,8 +188,10 @@ impl TableStorage {
     /// scopes share the provider's client below the wrappers, including
     /// provider-local state such as a GCS AIMD limiter for the bucket. A base
     /// with parameters of its own, explicit or scoped to it, keeps a store of
-    /// its own, wrapped and cached per scope; so does every base of a table
-    /// whose options scope any base.
+    /// its own, wrapped and cached per scope. So does every base of a table
+    /// whose options scope any base, or whose options come from a refreshing
+    /// provider, since the provider may scope options to a base at any refresh;
+    /// such bases share the provider's cached options but not a client.
     fn shares_primary_store(&self, base_path: &BasePath) -> Result<bool> {
         let url = uri_to_url(&base_path.path)?;
         // A Hugging Face store pins the revision its URI resolved to.
