@@ -16,6 +16,7 @@ use lance_core::{Error, ROW_ID};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::mem_wal::{CompactedSsTable, SsTable};
+use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::ScalarIndexParams;
 use lance_table::feature_flags::{FLAG_MEM_WAL_GENERATION_ROOT_BASES, MANAGED_BLOBS_META_KEY};
 use uuid::Uuid;
@@ -26,7 +27,7 @@ use crate::dataset::mem_wal::util::sstable_uri;
 use crate::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched};
-use crate::dataset::{NewColumnTransform, WriteParams};
+use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
 
 fn base_schema() -> Arc<ArrowSchema> {
@@ -856,6 +857,13 @@ async fn test_adopts_compatible_btree_segment() {
         panic!("expected a commit, got {outcome:?}");
     };
     assert_eq!(stats.adopted_index_segments, 1);
+    assert_eq!(
+        stats.index_adoption,
+        IndexAdoptionOutcomes {
+            adopted: 1,
+            ..Default::default()
+        }
+    );
     // The adoption is its own commit, right after the pass's.
     assert_eq!(stats.index_version, Some(stats.version + 1));
 
@@ -958,6 +966,216 @@ async fn test_merges_a_pass_s_btree_segments_into_one() {
             "{name}"
         );
     }
+}
+
+impl Fixture {
+    /// Index `name` as `name_idx`, a MemWAL-maintained index.
+    async fn index_names(&self) {
+        let mut base = (*self.base().await).clone();
+        base.create_index(
+            &["name"],
+            IndexType::BTree,
+            Some("name_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        base.update_mem_wal_maintained_indexes(Some(vec!["name_idx".to_string()]))
+            .await
+            .unwrap();
+    }
+
+    /// Append base rows that no index covers yet, returning that version.
+    async fn append_unindexed(&self, ids: &[i32]) -> Dataset {
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        write(&self.base_uri, base_batch(ids, "late"), Some(params)).await
+    }
+
+    /// Commit a pass over generation 1 holding `rows` without adopting its
+    /// index segments. Returns the plan and the pass's version, from which a
+    /// test adopts them after a concurrent commit.
+    async fn commit_without_adoption(
+        &self,
+        rows: &[(i32, Option<&str>)],
+    ) -> (ByReferenceCompactionPlan, Dataset) {
+        let gen1 = self.sstable(1, rows).await;
+        let plan = plan_for(self, self.base().await, vec![gen1])
+            .adopt_indexes(false)
+            .plan()
+            .await
+            .unwrap()
+            .unwrap();
+        let results = run_tasks(self, &plan).await;
+        let outcome = commit_compaction_by_reference(self.base().await, plan.clone(), results)
+            .await
+            .unwrap();
+        let CompactByReferenceOutcome::Committed(stats) = outcome else {
+            panic!("expected a commit, got {outcome:?}");
+        };
+        assert_eq!(stats.adopted_index_segments, 0);
+        let pass = self
+            .base()
+            .await
+            .checkout_version(stats.version)
+            .await
+            .unwrap();
+        (plan, pass)
+    }
+}
+
+/// Adopt `plan`'s index segments as the pass would have right after it
+/// committed `pass`.
+async fn adopt_late(plan: &ByReferenceCompactionPlan, pass: Dataset) -> IndexAdoptionOutcomes {
+    let mut outcomes = IndexAdoptionOutcomes::default();
+    let adopted: Vec<usize> = (0..plan.sstables.len()).collect();
+    adopt_index_segments(
+        pass,
+        &plan.sstables,
+        &adopted,
+        Duration::from_secs(30),
+        &mut outcomes,
+    )
+    .await
+    .unwrap();
+    outcomes
+}
+
+/// No fragment is in two segments of `name_idx`, and an indexed query for
+/// each name finds exactly its row.
+async fn assert_indexed_once(base: &Dataset, rows: &[(i32, &str)]) {
+    let mut covered = RoaringBitmap::new();
+    for segment in base.load_indices_by_name("name_idx").await.unwrap() {
+        let bitmap = segment.fragment_bitmap.clone().unwrap();
+        assert!(covered.is_disjoint(&bitmap), "{covered:?} and {bitmap:?}");
+        covered |= bitmap;
+    }
+    for (id, name) in rows {
+        let mut scan = base.scan();
+        scan.filter(&format!("name = '{name}'")).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().to_vec(),
+            vec![*id],
+            "{name}"
+        );
+    }
+    assert_eq!(base.count_rows(None).await.unwrap(), rows.len(), "{rows:?}");
+}
+
+#[tokio::test]
+async fn test_adoption_recommits_after_a_disjoint_catch_up() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let before = fixture.append_unindexed(&[5]).await;
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3")), (4, Some("gen1_4"))])
+        .await;
+    // A catch-up planned before the pass indexes only the appended fragment,
+    // and commits a same-name CreateIndex between the pass and its adoption.
+    let mut catch_up = before;
+    catch_up
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let outcomes = adopt_late(&plan, pass).await;
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            adopted: 1,
+            retries: 1,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_idx").await.unwrap().len(),
+        3
+    );
+    assert_indexed_once(
+        &base,
+        &[
+            (1, "base_1"),
+            (2, "base_2"),
+            (3, "gen1_3"),
+            (4, "gen1_4"),
+            (5, "late_5"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_adoption_skips_an_index_the_catch_up_covered() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3")), (4, Some("gen1_4"))])
+        .await;
+    // A catch-up after the pass indexes the adopted fragment itself.
+    let mut catch_up = (*fixture.base().await).clone();
+    catch_up
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let caught_up = catch_up.manifest().version;
+
+    let outcomes = adopt_late(&plan, pass).await;
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            skipped_overlap: 1,
+            retries: 1,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert_eq!(base.manifest().version, caught_up);
+    assert_indexed_once(
+        &base,
+        &[(1, "base_1"), (2, "base_2"), (3, "gen1_3"), (4, "gen1_4")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_adoption_skips_an_index_whose_fragment_is_gone() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let before = fixture.append_unindexed(&[5]).await;
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3")), (4, Some("gen1_4"))])
+        .await;
+    // Deleting every row of the adopted fragment removes it; the Delete alone
+    // does not conflict with the adoption, the catch-up's CreateIndex does.
+    let mut latest = (*fixture.base().await).clone();
+    latest.delete("id IN (3, 4)").await.unwrap();
+    let mut catch_up = before;
+    catch_up
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let outcomes = adopt_late(&plan, pass).await;
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            skipped_stale: 1,
+            retries: 1,
+            ..Default::default()
+        }
+    );
+    assert_indexed_once(
+        &fixture.base().await,
+        &[(1, "base_1"), (2, "base_2"), (5, "late_5")],
+    )
+    .await;
 }
 
 #[tokio::test]

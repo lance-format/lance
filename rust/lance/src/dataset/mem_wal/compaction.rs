@@ -162,6 +162,8 @@ pub struct CompactByReferenceStats {
     /// SSTable index segments adopted into base indexes. The segments a pass
     /// adopts for one index are merged, so each index gains one segment.
     pub adopted_index_segments: usize,
+    /// What became of each index the pass had segments for.
+    pub index_adoption: IndexAdoptionOutcomes,
     /// Base paths removed by the pass's commit: those of earlier adopted
     /// generations whose last reference its deletions dropped, and those an
     /// abandoned plan registered for generations now compacted.
@@ -170,6 +172,25 @@ pub struct CompactByReferenceStats {
     pub attempts: u32,
     /// Wall-clock time of each step of the pass.
     pub timings: CompactByReferenceTimings,
+}
+
+/// Per index, what became of the SSTable segments a pass prepared for it.
+/// A skipped or failed index catches up by append instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexAdoptionOutcomes {
+    /// Indexes that gained the pass's segment.
+    pub adopted: usize,
+    /// Indexes skipped because a concurrent commit already indexed one of the
+    /// adopted fragments.
+    pub skipped_overlap: usize,
+    /// Indexes skipped because the latest version no longer has the index or
+    /// one of the adopted fragments.
+    pub skipped_stale: usize,
+    /// Indexes whose commit failed or still conflicted after the retries, or
+    /// 1 when preparing the segments failed.
+    pub failed: usize,
+    /// Commit attempts after the first.
+    pub retries: u32,
 }
 
 /// Milliseconds a pass spent in each step. Steps that repeat on a commit
@@ -1477,6 +1498,7 @@ async fn commit_plan(
                     join_tasks: plan.tasks.len(),
                     scanned_base_rows,
                     adopted_index_segments: 0,
+                    index_adoption: IndexAdoptionOutcomes::default(),
                     removed_bases,
                     attempts,
                     timings: timings.clone(),
@@ -1494,19 +1516,30 @@ async fn commit_plan(
                 if plan.adopt_indexes {
                     let remaining = retry_timeout.saturating_sub(started.elapsed());
                     let step = Instant::now();
-                    match adopt_index_segments(committed, &plan.sstables, &new_fragments, remaining)
-                        .await
+                    let adopted: Vec<usize> = new_fragments.iter().map(|(i, _)| *i).collect();
+                    let outcomes = &mut stats.index_adoption;
+                    match adopt_index_segments(
+                        committed,
+                        &plan.sstables,
+                        &adopted,
+                        remaining,
+                        outcomes,
+                    )
+                    .await
                     {
                         Ok(Some((count, version))) => {
                             stats.adopted_index_segments = count;
                             stats.index_version = Some(version);
                         }
                         Ok(None) => {}
-                        Err(error) => warn!(
-                            "adopting SSTable index segments failed; indexes will catch \
-                             up by append: {}",
-                            in_step("adopting index segments", error)
-                        ),
+                        Err(error) => {
+                            outcomes.failed = outcomes.failed.max(1);
+                            warn!(
+                                "adopting SSTable index segments failed; indexes will catch \
+                                 up by append: {}",
+                                in_step("adopting index segments", error)
+                            )
+                        }
                     }
                     stats.timings.adopt_indexes_ms = elapsed_ms(step);
                 }
@@ -2153,21 +2186,30 @@ mod roaring_treemap_bytes {
     }
 }
 
+/// Commit attempts of an index adoption after the first. A same-name
+/// `CreateIndex` from a concurrent catch-up is a retryable conflict.
+const MAX_INDEX_ADOPTION_RETRIES: u32 = 3;
+
 /// Adopt each SSTable index segment that is compatible with a base index
 /// segment of the same name -- same type, details, and version -- by remapping
-/// its row addresses to the adopted fragment. Returns the segments committed.
+/// its row addresses to the adopted fragment. `adopted` indexes the SSTables
+/// the pass committed as of `dataset`. Returns the number of SSTable segments
+/// committed and the version that committed them; `outcomes` records what
+/// became of each index.
 ///
 /// Vector segments are never compatible: an SSTable holds a one-partition
 /// IVF model, not the base index's trained centroids.
 async fn adopt_index_segments(
-    dataset: Dataset,
+    mut dataset: Dataset,
     sstables: &[PlannedSsTable],
-    adopted: &[(usize, Fragment)],
+    adopted: &[usize],
     retry_timeout: Duration,
+    outcomes: &mut IndexAdoptionOutcomes,
 ) -> Result<Option<(usize, u64)>> {
+    let started = Instant::now();
     let base_indices = dataset.load_indices().await?;
     let mut new_indices = Vec::new();
-    for (index, _) in adopted {
+    for index in adopted {
         let sstable = &sstables[*index];
         let Some(fragment_id) = sstable
             .base_id
@@ -2234,7 +2276,6 @@ async fn adopt_index_segments(
     if new_indices.is_empty() {
         return Ok(None);
     }
-    let count = new_indices.len();
     // A key probe searches every segment of the index, so one segment per
     // SSTable would make each later pass's base lookup slower by the number
     // of SSTables adopted. Adopt a pass's segments of one index as one.
@@ -2245,37 +2286,102 @@ async fn adopt_index_segments(
             .or_default()
             .push(segment);
     }
-    let mut new_indices = Vec::with_capacity(by_name.len());
-    for (_, segments) in by_name {
-        if segments.len() == 1 {
-            new_indices.extend(segments);
+    // Per index: the SSTable segments it adopts and what it commits.
+    let mut pending: BTreeMap<String, (usize, Vec<IndexMetadata>)> = BTreeMap::new();
+    for (name, segments) in by_name {
+        let count = segments.len();
+        if count == 1 {
+            pending.insert(name, (count, segments));
             continue;
         }
         match dataset
             .merge_existing_index_segments(segments.clone())
             .await
         {
-            Ok(merged) => new_indices.push(merged),
+            Ok(merged) => {
+                pending.insert(name, (count, vec![merged]));
+            }
             Err(error) => {
                 warn!("merging adopted index segments failed; adopting them separately: {error}");
-                new_indices.extend(segments);
+                pending.insert(name, (count, segments));
             }
         }
     }
-    let transaction = Transaction::new(
-        dataset.manifest().version,
-        Operation::CreateIndex {
-            new_indices,
-            removed_indices: vec![],
-        },
-        None,
-    );
-    let committed = CommitBuilder::new(Arc::new(dataset))
-        .with_retry_timeout(retry_timeout)
-        .with_skip_auto_cleanup(true)
-        .execute(transaction)
-        .await?;
-    Ok(Some((count, committed.manifest().version)))
+    loop {
+        // An index adopts all of its segments or none: committing one that
+        // shares a fragment with a segment committed since would index that
+        // fragment's rows twice.
+        let latest_indices = dataset.load_indices().await?;
+        let fragments: RoaringBitmap = dataset
+            .manifest()
+            .fragments
+            .iter()
+            .filter_map(|fragment| u32::try_from(fragment.id).ok())
+            .collect();
+        pending.retain(|name, (_, segments)| {
+            let covered = segments
+                .iter()
+                .filter_map(|segment| segment.fragment_bitmap.as_ref())
+                .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap);
+            let existing: Vec<_> = latest_indices
+                .iter()
+                .filter(|index| index.name == *name)
+                .collect();
+            if existing.is_empty()
+                || existing
+                    .iter()
+                    .any(|index| index.fields != segments[0].fields)
+                || !covered.is_subset(&fragments)
+            {
+                outcomes.skipped_stale += 1;
+                return false;
+            }
+            if existing.iter().any(|index| {
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_none_or(|bitmap| !bitmap.is_disjoint(&covered))
+            }) {
+                outcomes.skipped_overlap += 1;
+                return false;
+            }
+            true
+        });
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        let transaction = Transaction::new(
+            dataset.manifest().version,
+            Operation::CreateIndex {
+                new_indices: pending
+                    .values()
+                    .flat_map(|(_, segments)| segments.iter().cloned())
+                    .collect(),
+                removed_indices: vec![],
+            },
+            None,
+        );
+        let committed = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_retry_timeout(retry_timeout.saturating_sub(started.elapsed()))
+            .with_skip_auto_cleanup(true)
+            .execute(transaction)
+            .await;
+        match committed {
+            Ok(committed) => {
+                outcomes.adopted += pending.len();
+                let count = pending.values().map(|(count, _)| count).sum();
+                return Ok(Some((count, committed.manifest().version)));
+            }
+            Err(error) if is_conflict(&error) && outcomes.retries < MAX_INDEX_ADOPTION_RETRIES => {
+                outcomes.retries += 1;
+                dataset.checkout_latest().await?;
+            }
+            Err(error) => {
+                outcomes.failed += pending.len();
+                return Err(error);
+            }
+        }
+    }
 }
 
 /// Id the commit gave the fragment that adopted `data_file`.

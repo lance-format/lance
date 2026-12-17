@@ -293,7 +293,7 @@ pub use api::{
 pub use compaction::{
     ByReferenceCompactionPlan, ByReferenceCompactionTask, ByReferenceTaskResult,
     ByReferenceTaskStats, CompactByReferenceOutcome, CompactByReferenceStats,
-    CompactByReferenceTimings, CompactSsTablesByReference, KeysSource,
+    CompactByReferenceTimings, CompactSsTablesByReference, IndexAdoptionOutcomes, KeysSource,
     commit_compaction_by_reference,
 };
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};

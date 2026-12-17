@@ -351,6 +351,9 @@ For example, when MemWAL files live in a single-zone storage class, the adopted 
 Index segments inside an adopted SSTable may be added to the base index of the same name when they have the same index type, details, and version.
 Their row addresses are rewritten from fragment 0 of the SSTable to the adopted fragment, and the rewritten segment is written under the base table's `_indices/` with no `base_id`.
 The segments one compaction adopts for an index may be merged into a single segment, written the same way.
+No fragment may be covered by two segments of one index.
+Index maintenance may index the adopted fragments between the `Update` and the `CreateIndex`, and a same-name `CreateIndex` committed in between conflicts with the adoption.
+A compactor that retries the adoption on the latest version must leave out every index that the latest version has dropped, whose segments now cover one of the adopted fragments, or whose adopted fragments the latest version no longer has; such an index catches up through index maintenance.
 SSTable vector segments hold a one-partition IVF model rather than the base index's centroids, so vector indexes catch up through the base table's index maintenance instead.
 
 ## Shard Manifest
