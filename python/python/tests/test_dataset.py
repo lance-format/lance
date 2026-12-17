@@ -9072,6 +9072,21 @@ def test_write_dataset_casts_arrow_input_to_schema(tmp_path: Path, source_kind: 
         )
 
 
+@pytest.mark.parametrize("source_kind", ["table", "reader", "iterable"])
+def test_write_dataset_reorders_columns_to_schema(tmp_path: Path, source_kind: str):
+    table = pa.table({"b": ["x", "y"], "a": pa.array([1, 2], pa.int32())})
+    schema = pa.schema([("a", pa.int64()), ("b", pa.string())])
+    source = {
+        "table": lambda: table,
+        "reader": lambda: table.to_reader(),
+        "iterable": lambda: iter(table.to_batches()),
+    }[source_kind]()
+
+    ds = lance.write_dataset(source, tmp_path, schema=schema)
+    assert ds.schema == schema
+    assert ds.to_table().to_pylist() == [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]
+
+
 def test_write_dataset_casts_empty_batch_to_schema(tmp_path: Path):
     batches = [
         pa.record_batch({"i": pa.array(rows, type=pa.int32())}) for rows in ([], [2])
