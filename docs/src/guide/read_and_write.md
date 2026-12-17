@@ -743,10 +743,8 @@ arrive in any order.
 
 `NULLS LAST` places rows with a null timestamp last. A null price on
 the winning row still yields null. Use `IGNORE NULLS` in the DataFusion
-expression to skip rows with a null price. Substrait plans use the default
-`RESPECT NULLS` and reject function options for these two aggregates.
-A measure's `FILTER` applies before it selects a candidate. If no row
-qualifies, the result is null.
+expression to skip rows with a null price. A measure's `FILTER` applies
+before it selects a candidate. If no row qualifies, the result is null.
 
 Split plans for these two functions do not support `DISTINCT` or sort keys
 containing Arrow unions. Ordering the whole scan remains unsupported, and
@@ -842,6 +840,18 @@ The `MIN` and `MAX` rules apply with or without `DISTINCT`.
   without `GROUP BY`. Averaging two copies of the largest signed 64-bit
   duration returns that same duration without overflowing. The result
   keeps the input unit and truncates fractional units toward zero.
+
+In Substrait plans, omit function options for `FIRST_VALUE` and `LAST_VALUE`
+to use the default `RESPECT NULLS` behavior. This also applies to single
+scans in Java using `ScanOptions.Builder.substraitAggregate`. Lance now
+rejects options it previously ignored, including an explicit `RESPECT_NULLS`.
+
+To skip null prices in `FIRST_VALUE(price ORDER BY ts, id)`, set
+`Measure.filter` to `is_not_null(price)` in the Substrait plan. This gives
+the same result as `IGNORE NULLS` and also works for `LAST_VALUE`. Combine
+the predicate with any existing measure filter using `AND`. Filtering only
+the measure preserves other aggregates and keeps groups where every price
+is null.
 
 ### Count matches while reading a page in Rust
 
