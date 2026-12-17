@@ -1198,7 +1198,7 @@ fn inner_compact_sstables_by_reference<'local>(
     let (committed, stats, compacted_generation) = match outcome {
         CompactByReferenceOutcome::Committed(stats) => {
             let generation = stats.compacted_generation;
-            (true, stats, generation)
+            (true, *stats, generation)
         }
         CompactByReferenceOutcome::Skipped {
             compacted_generation,

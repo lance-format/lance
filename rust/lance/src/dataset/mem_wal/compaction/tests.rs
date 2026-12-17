@@ -1171,11 +1171,8 @@ async fn test_adoption_skips_an_index_whose_fragment_is_gone() {
             ..Default::default()
         }
     );
-    assert_indexed_once(
-        &fixture.base().await,
-        &[(1, "base_1"), (2, "base_2"), (5, "late_5")],
-    )
-    .await;
+    let base = fixture.base().await;
+    assert_indexed_once(&base, &[(1, "base_1"), (2, "base_2"), (5, "late_5")]).await;
 }
 
 #[tokio::test]

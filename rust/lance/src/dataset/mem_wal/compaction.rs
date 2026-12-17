@@ -270,7 +270,7 @@ pub struct ByReferenceTaskStats {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompactByReferenceOutcome {
     /// The pass committed.
-    Committed(CompactByReferenceStats),
+    Committed(Box<CompactByReferenceStats>),
     /// Another compactor already compacted the generations. From
     /// [`CompactSsTablesByReference::execute`] and
     /// [`CompactSsTablesByReference::plan`]: every requested generation. From
@@ -1543,7 +1543,7 @@ async fn commit_plan(
                     }
                     stats.timings.adopt_indexes_ms = elapsed_ms(step);
                 }
-                return Ok(CompactByReferenceOutcome::Committed(stats));
+                return Ok(CompactByReferenceOutcome::Committed(Box::new(stats)));
             }
             Err(error) if is_conflict(&error) && started.elapsed() < retry_timeout => error,
             Err(error) => return Err(in_step("committing the update", error)),
