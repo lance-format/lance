@@ -28,8 +28,8 @@ pub const PRIMARY_BASE_ID: u32 = 0;
 /// chosen, which keeps the result independent of the order the caller lists
 /// the bases in. Existing manifest bindings are reserved for the same reason.
 ///
-/// Base names (when set) and base paths must be unique across `initial_bases`
-/// and `existing_base_paths` so name/path references resolve unambiguously.
+/// A new base may not reuse the name (when set) or the path of another new
+/// base or of an existing one, the same rule `AddBase` applies.
 ///
 /// Automatic IDs start after the highest existing ID, or at 1 when there are
 /// no existing bases, so previously valid requests keep the IDs they received.
@@ -631,9 +631,8 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("Ambiguous base reference"), "{msg}");
         assert!(msg.contains(reference), "{msg}");
-        for candidate in expected_candidates {
-            assert!(msg.contains(candidate), "{msg}");
-        }
+        // Candidates are listed in ID order, whatever order the map yields.
+        assert!(msg.contains(&expected_candidates.join(", ")), "{msg}");
     }
 
     #[tokio::test]
