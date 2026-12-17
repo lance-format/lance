@@ -279,7 +279,15 @@ async fn test_delete_concurrency(#[case] concurrency: Option<usize>, #[case] aut
     if concurrency.is_some() {
         assert!(candidate_count >= window);
     }
-    let expected_duration = delete_latency * candidate_count.div_ceil(window) as u32;
+    // This fixture has no payloads. Manifest deletes start in a fresh window
+    // even if the last descriptor batch did not fill every slot.
+    let manifests = explanation
+        .candidate_files
+        .iter()
+        .filter(|file| file.kind == CleanupFileKind::Manifest)
+        .count();
+    let windows = (candidate_count - manifests).div_ceil(window) + manifests.div_ceil(window);
+    let expected_duration = delete_latency * windows as u32;
     let start = tokio::time::Instant::now();
     let stats = operation.execute().await.unwrap();
     let elapsed = start.elapsed();

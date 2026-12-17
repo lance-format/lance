@@ -16,6 +16,27 @@ pub(super) const METRIC_PHASE_DURATION: &str = "lance_cleanup_phase_duration_sec
 /// Manifests handled by the sweep, labelled by `outcome` (`read` or `skipped`).
 #[cfg(feature = "metrics")]
 pub(super) const METRIC_MANIFESTS: &str = "lance_cleanup_manifests_total";
+/// Managed blob column summary lookups.
+#[cfg(feature = "metrics")]
+pub(super) const METRIC_BLOB_SUMMARIES: &str = "lance_cleanup_blob_ref_summaries_total";
+/// Inventory admission outcomes.
+#[cfg(feature = "metrics")]
+pub(super) const METRIC_INVENTORY: &str = "lance_cleanup_inventory_total";
+/// Bytes written by completed cleanup merges.
+#[cfg(feature = "metrics")]
+pub(super) const METRIC_SPILL_BYTES: &str = "lance_cleanup_spill_bytes_total";
+/// Hash partitions spilled by completed cleanup merges.
+#[cfg(feature = "metrics")]
+pub(super) const METRIC_SPILL_PARTITIONS: &str = "lance_cleanup_spill_partitions_total";
+/// Data and payload files selected for deletion from expired manifests.
+#[cfg(feature = "metrics")]
+pub(super) const METRIC_FAST_PATH_CANDIDATES: &str = "lance_cleanup_fast_path_candidates_total";
+/// Cleanup manifest read attempts.
+#[cfg(feature = "metrics")]
+pub(super) const METRIC_MANIFEST_OPENS: &str = "lance_cleanup_manifest_opens_total";
+/// Blob cleanup skips due to unresolved local references.
+#[cfg(feature = "metrics")]
+pub(super) const METRIC_BLOB_SKIPS: &str = "lance_cleanup_unresolved_local_reference_skips_total";
 /// Index metadata entries decoded while reading manifests.
 #[cfg(feature = "metrics")]
 pub(super) const METRIC_INDEXES: &str = "lance_cleanup_indexes_total";
@@ -57,6 +78,41 @@ pub(super) fn describe_metrics() {
         METRIC_MANIFESTS,
         Unit::Count,
         "Manifests handled by the cleanup sweep, by outcome."
+    );
+    metrics::describe_counter!(
+        METRIC_BLOB_SUMMARIES,
+        Unit::Count,
+        "Managed blob column summary lookups, by outcome."
+    );
+    metrics::describe_counter!(
+        METRIC_INVENTORY,
+        Unit::Count,
+        "Inventory admission outcomes, by outcome."
+    );
+    metrics::describe_counter!(
+        METRIC_SPILL_BYTES,
+        Unit::Bytes,
+        "Bytes written by completed cleanup merges."
+    );
+    metrics::describe_counter!(
+        METRIC_SPILL_PARTITIONS,
+        Unit::Count,
+        "Hash partitions spilled by completed cleanup merges."
+    );
+    metrics::describe_counter!(
+        METRIC_FAST_PATH_CANDIDATES,
+        Unit::Count,
+        "Data and payload files selected for deletion from expired manifests."
+    );
+    metrics::describe_counter!(
+        METRIC_MANIFEST_OPENS,
+        Unit::Count,
+        "Cleanup manifest read attempts."
+    );
+    metrics::describe_counter!(
+        METRIC_BLOB_SKIPS,
+        Unit::Count,
+        "Blob cleanup skips due to unresolved local references."
     );
     metrics::describe_counter!(
         METRIC_INDEXES,
@@ -132,6 +188,45 @@ pub(super) fn record_manifest(outcome: &'static str) {
     metrics::counter!(METRIC_MANIFESTS, "outcome" => outcome).increment(1);
     #[cfg(not(feature = "metrics"))]
     let _ = outcome;
+}
+
+pub(super) fn record_blob_summary(outcome: &'static str) {
+    #[cfg(feature = "metrics")]
+    metrics::counter!(METRIC_BLOB_SUMMARIES, "outcome" => outcome).increment(1);
+    #[cfg(not(feature = "metrics"))]
+    let _ = outcome;
+}
+
+pub(super) fn record_inventory(outcome: &'static str) {
+    #[cfg(feature = "metrics")]
+    metrics::counter!(METRIC_INVENTORY, "outcome" => outcome).increment(1);
+    #[cfg(not(feature = "metrics"))]
+    let _ = outcome;
+}
+
+pub(super) fn record_spill(bytes: u64, partitions: usize) {
+    #[cfg(feature = "metrics")]
+    {
+        metrics::counter!(METRIC_SPILL_BYTES).increment(bytes);
+        metrics::counter!(METRIC_SPILL_PARTITIONS).increment(partitions as u64);
+    }
+    #[cfg(not(feature = "metrics"))]
+    let _ = (bytes, partitions);
+}
+
+pub(super) fn record_fast_path_candidate() {
+    #[cfg(feature = "metrics")]
+    metrics::counter!(METRIC_FAST_PATH_CANDIDATES).increment(1);
+}
+
+pub(super) fn record_manifest_open() {
+    #[cfg(feature = "metrics")]
+    metrics::counter!(METRIC_MANIFEST_OPENS).increment(1);
+}
+
+pub(super) fn record_blob_skip() {
+    #[cfg(feature = "metrics")]
+    metrics::counter!(METRIC_BLOB_SKIPS).increment(1);
 }
 
 pub(super) fn record_indexes(count: usize) {

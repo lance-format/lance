@@ -8,18 +8,29 @@
 //! lowers them without changing null, empty-input, or ordering semantics.
 //! Integration coverage lives in `dataset/tests/dataset_aggregate.rs`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow_schema::{Schema as ArrowSchema, SchemaRef};
+use arrow_row::{RowConverter, SortField};
+use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef, SortOptions};
 use datafusion::common::DFSchema;
-use datafusion::functions_aggregate;
+use datafusion::functions::utils::make_scalar_function;
+use datafusion::functions_aggregate::{
+    self,
+    average::Avg,
+    count::Count,
+    first_last::{FirstValue, LastValue},
+    min_max::{Max, Min},
+    sum::Sum,
+};
 use datafusion::logical_expr::{Expr, col, lit};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
-use datafusion_expr::ExprSchemable;
 use datafusion_expr::execution_props::ExecutionProps;
+use datafusion_expr::expr::{AggregateFunction, Sort};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_physical_expr::aggregate::LoweredAggregateBuilder;
+use datafusion_expr::{AggregateUDF, ExprSchemable, Volatility, create_udf};
+use datafusion_physical_expr::aggregate::{AggregateFunctionExpr, LoweredAggregateBuilder};
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -28,6 +39,9 @@ use lance_datafusion::aggregate::Aggregate;
 use crate::{Error, Result};
 
 use super::Scanner;
+
+mod accumulators;
+mod tuple_count;
 
 /// Aggregate expression from Substrait or DataFusion.
 #[derive(Debug, Clone)]
@@ -44,14 +58,15 @@ impl AggregateExpr {
     /// Create a new builder for aggregate expressions.
     ///
     /// # Example
-    /// ```ignore
+    /// ```
+    /// # use lance::dataset::scanner::AggregateExpr;
     /// let agg = AggregateExpr::builder()
     ///     .group_by("category")
     ///     .count_star().alias("total_count")
+    ///     .count_distinct("customer").alias("customers")
     ///     .sum("amount").alias("total_amount")
     ///     .avg("price")
     ///     .build();
-    /// scanner.aggregate(agg);
     /// ```
     pub fn builder() -> AggregateExprBuilder<false> {
         AggregateExprBuilder::new()
@@ -227,6 +242,77 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
             aggregates: self.aggregates,
         }
     }
+
+    /// Count distinct non-null values per group. See [`AggregateExpr::builder`].
+    pub fn count_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
+        self.distinct(functions_aggregate::count::count_udaf(), [column])
+    }
+
+    /// Count distinct tuples per group, skipping rows with a null in any argument.
+    /// For one column, use [`Self::count_distinct`].
+    ///
+    /// ```
+    /// # use lance::dataset::scanner::AggregateExpr;
+    /// let agg = AggregateExpr::builder()
+    ///     .count_distinct_columns("shop", "customer", []).alias("pairs")
+    ///     .count_distinct_columns("shop", "customer", ["day"]).alias("visits")
+    ///     .build();
+    /// ```
+    pub fn count_distinct_columns<S: Into<String>>(
+        self,
+        first: S,
+        second: S,
+        rest: impl IntoIterator<Item = S>,
+    ) -> AggregateExprBuilder<true> {
+        self.distinct(
+            functions_aggregate::count::count_udaf(),
+            [first, second].into_iter().chain(rest),
+        )
+    }
+
+    /// Sum each distinct non-null value once per group.
+    pub fn sum_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
+        self.distinct(functions_aggregate::sum::sum_udaf(), [column])
+    }
+
+    /// Average the distinct non-null values per group. As in a single scan,
+    /// integer inputs are converted to `Float64` before deduplication.
+    pub fn avg_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
+        self.distinct(functions_aggregate::average::avg_udaf(), [column])
+    }
+
+    /// Add `MIN(DISTINCT column)`. Duplicates do not affect the minimum.
+    pub fn min_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
+        self.distinct(functions_aggregate::min_max::min_udaf(), [column])
+    }
+
+    /// Add `MAX(DISTINCT column)`. Duplicates do not affect the maximum.
+    pub fn max_distinct(self, column: impl Into<String>) -> AggregateExprBuilder<true> {
+        self.distinct(functions_aggregate::min_max::max_udaf(), [column])
+    }
+
+    fn distinct(
+        mut self,
+        function: Arc<AggregateUDF>,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> AggregateExprBuilder<true> {
+        self.aggregates
+            .push(Expr::AggregateFunction(AggregateFunction::new_udf(
+                function,
+                columns
+                    .into_iter()
+                    .map(|column| col(column.into()))
+                    .collect(),
+                true,
+                None,
+                vec![],
+                None,
+            )));
+        AggregateExprBuilder {
+            group_by: self.group_by,
+            aggregates: self.aggregates,
+        }
+    }
 }
 
 impl AggregateExprBuilder<true> {
@@ -249,6 +335,75 @@ impl AggregateExprBuilder<true> {
     }
 }
 
+// COUNT(DISTINCT) collects each group's bytes in a single Arrow array. The
+// union can exceed the 32-bit offset limit even when every split fits.
+fn wide_count_type(input: &DataType) -> Option<DataType> {
+    match input {
+        DataType::Utf8 => Some(DataType::LargeUtf8),
+        DataType::Binary => Some(DataType::LargeBinary),
+        DataType::Dictionary(keys, values) => {
+            wide_count_type(values).map(|wide| DataType::Dictionary(keys.clone(), Box::new(wide)))
+        }
+        _ => None,
+    }
+}
+
+fn contains_union(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Union(..) => true,
+        DataType::Struct(fields) => fields.iter().any(|f| contains_union(f.data_type())),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => contains_union(f.data_type()),
+        DataType::Dictionary(_, values) => contains_union(values),
+        _ => false,
+    }
+}
+
+// DataFusion compares arrays within a batch and ScalarValues across batches.
+// Nested scalars with null children can compare differently. Encode only
+// these keys in Arrow sort order so both comparisons use the same bytes.
+fn nested_sort_key(key: Sort, data_type: DataType, mode: AggregateMode) -> Result<Sort> {
+    // Arrow 59 orders union type IDs before checking child nulls and does
+    // not reverse child values for DESC. Keep the single scan's native key.
+    if contains_union(&data_type) {
+        if mode == AggregateMode::Partial {
+            return Err(Error::not_supported(format!(
+                "FIRST_VALUE and LAST_VALUE split sort keys cannot contain Arrow unions: {data_type}"
+            )));
+        }
+        return Ok(key);
+    }
+    let options = SortOptions {
+        descending: !key.asc,
+        nulls_first: key.nulls_first,
+    };
+    let converter = RowConverter::new(vec![SortField::new_with_options(
+        data_type.clone(),
+        options,
+    )])?;
+    let encode = create_udf(
+        "lance_sort_key",
+        vec![data_type],
+        DataType::Binary,
+        Volatility::Immutable,
+        Arc::new(make_scalar_function(
+            move |arrays| {
+                Ok(Arc::new(
+                    converter.convert_columns(arrays)?.try_into_binary()?,
+                ))
+            },
+            vec![],
+        )),
+    );
+    // Direction and null placement are already encoded in the bytes.
+    Ok(encode.call(vec![key.expr]).sort(true, false))
+}
+
 impl Scanner {
     /// Create an execution plan with aggregation.
     ///
@@ -267,13 +422,12 @@ impl Scanner {
         .boxed()
     }
 
-    pub(super) async fn apply_aggregate(
+    pub(super) fn aggregate_exec(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         agg: &Aggregate,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
-
+        mode: AggregateMode,
+    ) -> Result<AggregateExec> {
         let schema = plan.schema();
         let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
 
@@ -296,19 +450,19 @@ impl Scanner {
         let aggr_results: Vec<(Arc<AggregateFunctionExpr>, Option<Arc<dyn PhysicalExpr>>)> = agg
             .aggregates
             .iter()
-            .map(|expr| self.build_physical_aggregate_expr(expr, &df_schema, &schema))
+            .map(|expr| self.build_physical_aggregate_expr(expr, &df_schema, &schema, mode))
             .collect::<Result<_>>()?;
 
         let (aggr_exprs, filters): (Vec<_>, Vec<_>) = aggr_results.into_iter().unzip();
 
-        Ok(Arc::new(AggregateExec::try_new(
-            AggregateMode::Single,
+        Ok(AggregateExec::try_new(
+            mode,
             PhysicalGroupBy::new_single(group_exprs),
             aggr_exprs,
             filters,
             plan,
             schema,
-        )?) as Arc<dyn ExecutionPlan>)
+        )?)
     }
 
     #[allow(clippy::type_complexity)]
@@ -317,11 +471,9 @@ impl Scanner {
         expr: &Expr,
         df_schema: &DFSchema,
         input_schema: &SchemaRef,
-    ) -> Result<(
-        Arc<datafusion_physical_expr::aggregate::AggregateFunctionExpr>,
-        Option<Arc<dyn PhysicalExpr>>,
-    )> {
-        let coerced_expr = self.coerce_aggregate_expr(expr, df_schema)?;
+        mode: AggregateMode,
+    ) -> Result<(Arc<AggregateFunctionExpr>, Option<Arc<dyn PhysicalExpr>>)> {
+        let mut coerced_expr = self.coerce_aggregate_expr(expr, df_schema, mode)?;
 
         // Name and display the aggregate the way the deprecated
         // `create_aggregate_expr_and_maybe_filter` did, so plans and their
@@ -339,6 +491,55 @@ impl Scanner {
         };
         let execution_props = ExecutionProps::default();
         let planning_ctx = PhysicalPlanningContext::default();
+        // DataFusion 55 can pass ORDER BY keys to the accumulator as extra
+        // arguments. Keep them in the display name and validate them before
+        // dropping them from the physical inputs of these built-ins.
+        let mut inner = &mut coerced_expr;
+        while let Expr::Alias(alias) = inner {
+            inner = &mut alias.expr;
+        }
+        if let Expr::AggregateFunction(agg) = inner
+            && !agg.params.order_by.is_empty()
+        {
+            let func = agg.func.inner();
+            if func.is::<Count>()
+                || func.is::<Avg>()
+                || func.is::<Sum>()
+                || func.is::<Min>()
+                || func.is::<Max>()
+                || func.is::<tuple_count::TupleCount>()
+                || func.is::<accumulators::ScannerAggregate>()
+            {
+                for key in &agg.params.order_by {
+                    create_physical_expr(&key.expr, df_schema, &execution_props, &planning_ctx)?
+                        .data_type(input_schema)?;
+                }
+                agg.params.order_by.clear();
+            } else if func.is::<FirstValue>() || func.is::<LastValue>() {
+                // DataFusion's FIRST/LAST accumulators deduplicate physical keys
+                // in LexOrdering, but the input arrays and state fields keep
+                // duplicates. Keep the first occurrence with its sort options.
+                let mut seen = HashSet::with_capacity(agg.params.order_by.len());
+                let mut keys = Vec::with_capacity(agg.params.order_by.len());
+                for key in agg.params.order_by.drain(..) {
+                    let expr = create_physical_expr(
+                        &key.expr,
+                        df_schema,
+                        &execution_props,
+                        &planning_ctx,
+                    )?;
+                    let data_type = expr.data_type(input_schema)?;
+                    if seen.insert(expr) {
+                        keys.push(if data_type.is_nested() {
+                            nested_sort_key(key, data_type, mode)?
+                        } else {
+                            key
+                        });
+                    }
+                }
+                agg.params.order_by = keys;
+            }
+        }
         let mut builder = LoweredAggregateBuilder::new(
             &coerced_expr,
             df_schema,
@@ -351,8 +552,24 @@ impl Scanner {
             builder = builder.with_name(name);
         }
 
-        // Note: order_by is already embedded in the AggregateFunctionExpr for ordered aggregates
         let lowered = builder.build()?;
+        // Grouped aggregation downcasts its filter directly to a BooleanArray.
+        if let Some(filter) = &lowered.filter {
+            let ty = filter.data_type(input_schema)?;
+            if ty != DataType::Boolean {
+                return Err(Error::invalid_input(format!(
+                    "aggregate {expr} requires a Boolean FILTER, got {ty}"
+                )));
+            }
+        }
+        // Validate distinct and ordered states even when pruning leaves no workers.
+        if mode == AggregateMode::Partial
+            && (lowered.aggregate.is_distinct() || !lowered.aggregate.order_bys().is_empty())
+        {
+            lowered.aggregate.create_accumulator().map_err(|err| {
+                Error::not_supported(format!("cannot split aggregate {expr}: {err}"))
+            })?;
+        }
         Ok((lowered.aggregate, lowered.filter))
     }
 
@@ -363,13 +580,13 @@ impl Scanner {
     /// type signatures in the Substrait consumer, which means DataFusion doesn't know the
     /// expected input types and won't perform automatic coercion. We must explicitly coerce
     /// arguments to the types returned by `func.coerce_types()`.
-    fn coerce_aggregate_expr(&self, expr: &Expr, schema: &DFSchema) -> Result<Expr> {
-        Self::coerce_aggregate_expr_impl(expr, schema)
-    }
-
-    fn coerce_aggregate_expr_impl(expr: &Expr, schema: &DFSchema) -> Result<Expr> {
+    fn coerce_aggregate_expr(
+        &self,
+        expr: &Expr,
+        schema: &DFSchema,
+        mode: AggregateMode,
+    ) -> Result<Expr> {
         use datafusion::logical_expr::Expr;
-        use datafusion::logical_expr::expr::AggregateFunction;
         use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 
         match expr {
@@ -378,6 +595,11 @@ impl Scanner {
                 let args = &agg_func.params.args;
 
                 if args.is_empty() {
+                    if agg_func.params.distinct {
+                        return Err(Error::invalid_input(format!(
+                            "DISTINCT aggregate {expr} requires an argument"
+                        )));
+                    }
                     return Ok(expr.clone());
                 }
 
@@ -394,8 +616,15 @@ impl Scanner {
                     })
                     .collect::<std::result::Result<_, datafusion::common::DataFusionError>>()?;
 
-                let coerced_fields = fields_with_udf(&current_fields, func.as_ref())?;
-                let coerced_args: Vec<Expr> = args
+                let coerced_fields =
+                    fields_with_udf(&current_fields, func.as_ref()).map_err(|err| {
+                        if mode == AggregateMode::Partial {
+                            Error::not_supported(format!("cannot split aggregate {expr}: {err}"))
+                        } else {
+                            err.into()
+                        }
+                    })?;
+                let mut coerced_args: Vec<Expr> = args
                     .iter()
                     .zip(coerced_fields.iter())
                     .map(|(arg, target_field)| {
@@ -409,8 +638,46 @@ impl Scanner {
                     })
                     .collect::<std::result::Result<_, _>>()?;
 
+                let mut function = func.clone();
+                if let [input] = coerced_fields.as_slice() {
+                    let ty = input.data_type();
+                    // DataFusion 55 computes a decimal average by dividing by
+                    // 10^scale. A negative scale makes that divisor zero.
+                    if func.inner().is::<Avg>()
+                        && matches!(
+                            ty,
+                            DataType::Decimal32(_, ..0)
+                                | DataType::Decimal64(_, ..0)
+                                | DataType::Decimal128(_, ..0)
+                                | DataType::Decimal256(_, ..0)
+                        )
+                    {
+                        return Err(Error::not_supported(format!(
+                            "cannot compute {expr} over {ty} with a negative scale"
+                        )));
+                    }
+                    if mode == AggregateMode::Partial
+                        && agg_func.params.distinct
+                        && func.inner().is::<Count>()
+                        && let Some(wide) = wide_count_type(ty)
+                    {
+                        coerced_args[0] = coerced_args[0].clone().cast_to(&wide, schema)?;
+                    }
+                    let grouped = self
+                        .aggregate
+                        .as_ref()
+                        .is_some_and(|agg| !agg.group_by.is_empty());
+                    accumulators::specialize(&mut function, ty, grouped, agg_func.params.distinct);
+                } else if agg_func.params.distinct
+                    && func.inner().is::<Count>()
+                    && coerced_args.len() > 1
+                {
+                    function = Arc::new(AggregateUDF::from(tuple_count::TupleCount::try_new(
+                        &coerced_fields,
+                    )?));
+                }
                 Ok(Expr::AggregateFunction(AggregateFunction::new_udf(
-                    func.clone(),
+                    function,
                     coerced_args,
                     agg_func.params.distinct,
                     agg_func.params.filter.clone(),
@@ -420,7 +687,7 @@ impl Scanner {
             }
             Expr::Alias(alias) => {
                 // Recursively coerce the inner expression and preserve the alias
-                let coerced_inner = Self::coerce_aggregate_expr_impl(&alias.expr, schema)?;
+                let coerced_inner = self.coerce_aggregate_expr(&alias.expr, schema, mode)?;
                 Ok(coerced_inner.alias(&alias.name))
             }
             other => Err(Error::invalid_input(format!(
@@ -428,5 +695,179 @@ impl Scanner {
                 other.variant_name()
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::compute::{sort_to_indices, take_record_batch};
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use arrow_array::{RecordBatchIterator, record_batch};
+    use datafusion::common::ScalarValue;
+    use datafusion::functions_aggregate::{
+        average::avg,
+        count::{count, count_udaf},
+        min_max::{max, min},
+        sum::sum,
+    };
+    use datafusion::logical_expr::{ExprFunctionExt, col, lit};
+
+    use super::AggregateExpr;
+    use crate::dataset::WriteParams;
+    use crate::{Dataset, Error, Result};
+
+    async fn dataset() -> Result<Dataset> {
+        let batch = record_batch!(
+            ("k", Int32, [0, 0, 1, 0, 1, 1]),
+            ("x", Int32, [Some(2), Some(4), None, Some(2), Some(8), None]),
+            (
+                "t",
+                Int32,
+                [Some(6), None, Some(9), Some(1), Some(7), Some(0)]
+            )
+        )?;
+        let schema = batch.schema();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn count_ignores_null_sort_keys_and_preserves_output_names() -> Result<()> {
+        let ds = dataset().await?;
+        let plain = count(col("x"));
+        let ordered = plain
+            .clone()
+            .order_by(vec![col("t").sort(true, false)])
+            .build()?;
+        let names = [
+            plain.schema_name().to_string(),
+            ordered.schema_name().to_string(),
+        ];
+        let batch = ds
+            .scan()
+            .aggregate(AggregateExpr::datafusion(vec![], vec![plain, ordered]))?
+            .try_into_batch()
+            .await?;
+        assert_ne!(names[0], names[1]);
+        for name in names {
+            assert_eq!(batch[name.as_str()].as_primitive::<Int64Type>().value(0), 4);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grouped_scalar_aggregates_only_consume_their_arguments() -> Result<()> {
+        let ds = dataset().await?;
+        let keys = vec![
+            col("t").sort(true, false),
+            (col("x") + lit(1)).sort(false, true),
+        ];
+        let measures = vec![
+            count(col("x")).order_by(keys.clone()).build()?.alias("n"),
+            avg(col("x")).order_by(keys.clone()).build()?.alias("mean"),
+            sum(col("x"))
+                .order_by(keys.clone())
+                .filter(col("t").is_null())
+                .build()?
+                .alias("filtered"),
+            min(col("x")).order_by(keys.clone()).build()?.alias("lo"),
+            max(col("x")).order_by(keys.clone()).build()?.alias("hi"),
+            min(lit(f64::INFINITY)).order_by(keys).build()?.alias("inf"),
+        ];
+        let batch = ds
+            .scan()
+            .aggregate(AggregateExpr::datafusion(vec![col("k")], measures))?
+            .try_into_batch()
+            .await?;
+        let sorted = take_record_batch(&batch, &sort_to_indices(&batch["k"], None, None)?)?;
+        let expected = record_batch!(
+            ("k", Int32, [0, 1]),
+            ("n", Int64, [3, 1]),
+            ("mean", Float64, [8.0 / 3.0, 8.0]),
+            ("filtered", Int64, [Some(4), None]),
+            ("lo", Int32, [2, 8]),
+            ("hi", Int32, [4, 8]),
+            ("inf", Float64, [f64::INFINITY, f64::INFINITY])
+        )?;
+        assert_eq!(sorted.columns(), expected.columns());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn distinct_aggregates_do_not_treat_sort_keys_as_arguments() -> Result<()> {
+        let ds = dataset().await?;
+        let keys = vec![col("x").sort(false, true)];
+        let measures = vec![
+            count(col("x")).distinct().order_by(keys.clone()).build()?,
+            avg(col("x")).distinct().order_by(keys.clone()).build()?,
+            count_udaf()
+                .call(vec![col("x"), col("t")])
+                .distinct()
+                .filter(col("k").eq(lit(0)))
+                .order_by(keys)
+                .build()?,
+        ];
+        let batch = ds
+            .scan()
+            .aggregate(AggregateExpr::datafusion(vec![], measures))?
+            .try_into_batch()
+            .await?;
+        let expected = record_batch!(
+            ("n", Int64, [3]),
+            ("mean", Float64, [14.0 / 3.0]),
+            ("pairs", Int64, [2])
+        )?;
+        assert_eq!(batch.columns(), expected.columns());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn count_validates_discarded_sort_expressions() -> Result<()> {
+        let ds = dataset().await?;
+        let measure = count(lit(1))
+            .order_by(vec![
+                col("t").sort(true, false),
+                sum(col("x")).sort(true, false),
+            ])
+            .build()?;
+        let err = ds
+            .scan()
+            .aggregate(AggregateExpr::datafusion(vec![], vec![measure]))?
+            .create_plan()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. })
+                && err.to_string().contains("AggregateFunction"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ordered_avg_still_rejects_negative_decimal_scales() -> Result<()> {
+        let ds = dataset().await?;
+        let measure = avg(lit(ScalarValue::Decimal128(Some(1), 10, -1)))
+            .order_by(vec![col("t").sort(true, false)])
+            .build()?;
+        let err = ds
+            .scan()
+            .aggregate(AggregateExpr::datafusion(vec![], vec![measure]))?
+            .try_into_batch()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. }) && err.to_string().contains("negative scale"),
+            "{err}"
+        );
+        Ok(())
     }
 }

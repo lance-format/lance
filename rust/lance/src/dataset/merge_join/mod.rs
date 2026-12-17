@@ -20,8 +20,8 @@ use arrow_array::types::{
 };
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericListArray, LargeBinaryArray,
-    MapArray, RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray, UInt64Array,
-    new_null_array,
+    MapArray, PrimitiveArray, RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray,
+    UInt64Array, new_null_array,
 };
 use arrow_buffer::{ArrowNativeType, OffsetBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -65,7 +65,7 @@ use super::Dataset;
 use super::fragment::FileFragment;
 use super::hash_joiner::HashJoiner;
 use super::schema_evolution::{cleanup_new_column_data_files, merge_introduces_required_field};
-use super::transaction::{Operation, Transaction};
+use super::transaction::{Operation, TransactionBuilder};
 use super::update_join::late_materialize::{
     materialize_payloads_allowing_oversized_row, unique_column_name,
 };
@@ -334,23 +334,38 @@ pub(super) async fn merge_dataset(
     stream: Box<dyn RecordBatchReader + Send>,
     left_on: &str,
     right_on: &str,
+    transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
-    merge_dataset_with_options(
+    merge_dataset_with_options_and_properties(
         dataset,
         stream,
         left_on,
         right_on,
         MergeJoinOptions::resolve_default(),
+        transaction_properties,
     )
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn merge_dataset_with_options(
     dataset: &mut Dataset,
     stream: Box<dyn RecordBatchReader + Send>,
     left_on: &str,
     right_on: &str,
     options: MergeJoinOptions,
+) -> Result<()> {
+    merge_dataset_with_options_and_properties(dataset, stream, left_on, right_on, options, None)
+        .await
+}
+
+async fn merge_dataset_with_options_and_properties(
+    dataset: &mut Dataset,
+    stream: Box<dyn RecordBatchReader + Send>,
+    left_on: &str,
+    right_on: &str,
+    options: MergeJoinOptions,
+    transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
     let original_fragments = dataset.get_fragments();
     let (updated_fragments, new_schema) = merge_fragments_with_options(
@@ -364,15 +379,16 @@ pub(super) async fn merge_dataset_with_options(
     .await?;
 
     let preserves_nullability = !merge_introduces_required_field(dataset.schema(), &new_schema);
-    let transaction = Transaction::new(
+    let transaction = TransactionBuilder::new(
         dataset.manifest.version,
         Operation::Merge {
             fragments: updated_fragments,
             schema: new_schema,
             preserves_nullability,
         },
-        None,
-    );
+    )
+    .transaction_properties(transaction_properties.map(Arc::new))
+    .build();
 
     // Once `apply_commit` has been invoked, an error does not prove the commit did not land;
     // leave newly written files for dataset GC rather than risking live-data loss.
@@ -1544,13 +1560,11 @@ fn key_contains_dictionary(data_type: &DataType) -> bool {
     }
 }
 
-/// Compacts a `DictionaryArray<K>` using `O(dict.len())` workspace (never allocating
-/// `O(dict.values().len())`) so a small slice backed by a multi-million-entry dictionary
-/// drops unreferenced values cheaply before `RowConverter`.
-fn compact_dictionary_array<K: ArrowDictionaryKeyType>(
-    dict: &DictionaryArray<K>,
-) -> Result<ArrayRef> {
-    let keys = dict.keys();
+/// Remap keys and return the referenced value indices in first-seen order.
+/// Workspace scales with the selected keys, even for a large backing dictionary.
+pub(super) fn compact_dictionary_keys<K: ArrowDictionaryKeyType>(
+    keys: &PrimitiveArray<K>,
+) -> Result<(PrimitiveArray<K>, UInt64Array)> {
     let mut remap: HashMap<usize, usize> = HashMap::with_capacity(keys.len().min(1024));
     let mut used_value_indices: Vec<u64> = Vec::with_capacity(keys.len().min(1024));
     let mut new_keys = PrimitiveBuilder::<K>::with_capacity(keys.len());
@@ -1574,11 +1588,17 @@ fn compact_dictionary_array<K: ArrowDictionaryKeyType>(
         }
     }
 
-    let take_indices = UInt64Array::from(used_value_indices);
+    Ok((new_keys.finish(), UInt64Array::from(used_value_indices)))
+}
+
+fn compact_dictionary_array<K: ArrowDictionaryKeyType>(
+    dict: &DictionaryArray<K>,
+) -> Result<ArrayRef> {
+    let (new_keys, take_indices) = compact_dictionary_keys(dict.keys())?;
     let compacted_values = take(dict.values().as_ref(), &take_indices, None)?;
     let compacted_values = compact_key_dictionaries(compacted_values)?;
     Ok(Arc::new(DictionaryArray::<K>::try_new(
-        new_keys.finish(),
+        new_keys,
         compacted_values,
     )?))
 }

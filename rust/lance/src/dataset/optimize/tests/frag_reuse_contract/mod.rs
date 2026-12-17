@@ -163,7 +163,6 @@ async fn test_publish_staged_index_after_v0_compaction(
 #[rstest]
 #[case::ordered(HistoryForm::TaggedOrdered)]
 #[case::partition(HistoryForm::TaggedPartition)]
-#[ignore = "https://github.com/lance-format/lance/issues/10623"]
 #[tokio::test]
 async fn test_full_text_search_matches_the_table_through_tagged_fragment_reuse(
     #[case] form: HistoryForm,

@@ -517,7 +517,7 @@ mod tests {
 
     use arrow_array::{
         Array, ArrayRef, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Int8Array,
-        Int32Array, LargeListArray, ListArray, StringArray, StructArray,
+        Int32Array, Int64Array, LargeListArray, ListArray, NullArray, StringArray, StructArray,
         builder::{Int32Builder, MapBuilder, StringBuilder},
         types::Int8Type,
     };
@@ -675,6 +675,28 @@ mod tests {
             ])),
         );
         (values, item_field)
+    }
+
+    fn packed_item_field(values: &ArrayRef) -> Arc<ArrowField> {
+        Arc::new(
+            ArrowField::new("item", values.data_type().clone(), true).with_metadata(HashMap::from(
+                [(PACKED_STRUCT_META_KEY.to_string(), "true".to_string())],
+            )),
+        )
+    }
+
+    /// A struct of `child` and a non-null integer column.
+    fn struct_with_child(child: ArrayRef, validity: Option<Vec<bool>>) -> ArrayRef {
+        let ids = Arc::new(Int32Array::from_iter_values(0..child.len() as i32));
+        let fields = Fields::from(vec![
+            ArrowField::new("child", child.data_type().clone(), true),
+            ArrowField::new("id", DataType::Int32, true),
+        ]);
+        Arc::new(StructArray::new(
+            fields,
+            vec![child, ids],
+            validity.map(null_buffer),
+        ))
     }
 
     fn dictionary_values(num_values: usize) -> (ArrayRef, Arc<ArrowField>) {
@@ -1390,6 +1412,116 @@ mod tests {
         check_round_trip_encoding_of_data(vec![fsl], &fsl_cases, sparse_metadata()).await;
     }
 
+    #[rstest::rstest]
+    #[case::null_leaf(false, false, false)]
+    #[case::valid_leaf(true, false, false)]
+    #[case::inner_list(false, true, false)]
+    #[case::outer_list(false, false, true)]
+    #[tokio::test]
+    async fn compact_arithmetic_layers(
+        #[case] valid_leaf: bool,
+        #[case] inner_list: bool,
+        #[case] outer_list: bool,
+    ) {
+        use pb23::sparse_structural_layer::Layer;
+        use pb23::sparse_validity_set::Meaning;
+        let list = |values: ArrayRef, width: usize| -> ArrayRef {
+            let rows = values.len() / width;
+            // Even null lists have physical children in the input.
+            Arc::new(ListArray::new(
+                Arc::new(ArrowField::new("item", values.data_type().clone(), true)),
+                OffsetBuffer::from_lengths(std::iter::repeat_n(width, rows)),
+                values,
+                Some(null_buffer((0..rows).map(|i| i % 5 != 1))),
+            ))
+        };
+        let leaf: ArrayRef = Arc::new(Int32Array::from_iter(
+            (0..if inner_list { 720 } else { 240 })
+                .map(|i| ((i % 3 == 1) == valid_leaf).then_some(i)),
+        ));
+        let values = if inner_list { list(leaf, 3) } else { leaf };
+        let child = StructArray::from(vec![(
+            Arc::new(ArrowField::new("x", values.data_type().clone(), true)),
+            values,
+        )]);
+        let fsl: ArrayRef = Arc::new(FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", child.data_type().clone(), true)),
+            2,
+            Arc::new(child),
+            Some(null_buffer((0..120).map(|i| i % 3 != 1))),
+        ));
+        let array = if outer_list { list(fsl, 6) } else { fsl };
+        let pages = encode_pages(
+            array.clone(),
+            TestEncoding::StructuralSparse,
+            sparse_metadata(),
+        )
+        .await
+        .unwrap();
+        let PageEncoding::Planar(layout) = &pages[0].description else {
+            panic!()
+        };
+        let Some(pb23::value_plane::Codec::Chunked(chunks)) =
+            &layout.values.as_ref().unwrap().codec
+        else {
+            panic!("expected compact chunks")
+        };
+        // Without an inner List each six slots retain offsets 0 and 5 or 1 and 4.
+        // With one, each surviving list contributes two of its three values.
+        let expected = if inner_list {
+            256
+        } else if outer_list {
+            64
+        } else {
+            80
+        };
+        assert_eq!(chunks.num_items, expected);
+        let layers = &sparse_layout(&pages[0]).layers;
+        let check = |validity: &pb23::SparseValiditySet, meaning: Meaning, step| {
+            assert_eq!(validity.meaning, meaning as i32, "{layers:?}");
+            let Some(metadata::compressive_encoding::Compression::Range(range)) =
+                &validity.positions.as_ref().unwrap().compression
+            else {
+                panic!("{validity:?}")
+            };
+            assert_eq!(range.step, step);
+        };
+        let Some(Layer::FixedSizeList(fsl)) = &layers[usize::from(outer_list)].layer else {
+            panic!("{layers:?}")
+        };
+        check(
+            fsl.validity.as_ref().unwrap(),
+            Meaning::SparseValidityNullPositions,
+            3,
+        );
+        check(
+            validity_layer(layers.last().unwrap()).unwrap(),
+            if valid_leaf {
+                Meaning::SparseValidityValidPositions
+            } else {
+                Meaning::SparseValidityNullPositions
+            },
+            3,
+        );
+        if inner_list || outer_list {
+            let layer = list_layer(sparse_layout(&pages[0]));
+            if outer_list {
+                check(
+                    layer.validity.as_ref().unwrap(),
+                    Meaning::SparseValidityNullPositions,
+                    5,
+                );
+            }
+            assert_eq!(layer.num_child_slots, if inner_list { 384 } else { 96 });
+        }
+        let cases = TestCases::default()
+            .with_encoding(TestEncoding::StructuralSparse)
+            .with_page_sizes(vec![1])
+            .with_range(1..13)
+            .with_indices(vec![0, 2, 5, 17]);
+        check_round_trip_encoding_of_data(vec![array], &cases, sparse_metadata()).await;
+    }
+
     #[tokio::test]
     async fn test_explicit_sparse_list_fixed_size_list_struct_roundtrip() {
         let array = list_fixed_size_list_struct();
@@ -1770,6 +1902,129 @@ mod tests {
             .with_range(0..1)
             .with_indices(vec![0]);
         check_round_trip_encoding_of_data(vec![array], &cases, HashMap::new()).await;
+    }
+
+    #[rstest::rstest]
+    #[case::fixed_width(Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])), "child")]
+    #[case::variable_width(Arc::new(StringArray::from(vec![Some("a"), None, Some("c")])), "child")]
+    #[case::all_null(Arc::new(Int64Array::from(vec![None, None, None])), "child")]
+    #[case::null_type(Arc::new(NullArray::new(3)), "child")]
+    #[case::nested_struct(
+        struct_with_child(
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Some(vec![true, false, true]),
+        ),
+        "child"
+    )]
+    #[case::nested_leaf(
+        struct_with_child(Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])), None),
+        "child.child"
+    )]
+    #[tokio::test]
+    async fn test_sparse_rejects_null_packed_struct_child(
+        #[case] child: ArrayRef,
+        #[case] path: &str,
+        #[values(true, false)] explicit: bool,
+    ) {
+        const STRIDE: usize = 30_000;
+        let values = struct_with_child(child, None);
+        let item_field = packed_item_field(&values);
+        let array = sparse_list_values(3 * STRIDE, STRIDE, values, item_field);
+        let metadata = if explicit {
+            sparse_metadata()
+        } else {
+            HashMap::new()
+        };
+
+        let error = encode_pages(array, TestEncoding::StructuralSparse, metadata)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!(
+                "Packed struct field 'item' has a null in child '{path}'"
+            )),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Dropping the masked null in `required` must not let the visible null in `visible` through.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_sparse_rejects_visible_null_beside_masked_required_child(
+        #[values(true, false)] explicit: bool,
+    ) {
+        const STRIDE: usize = 30_000;
+        let values = Arc::new(StructArray::new(
+            Fields::from(vec![
+                ArrowField::new("required", DataType::Int64, false),
+                ArrowField::new("visible", DataType::Int64, true),
+            ]),
+            vec![
+                Arc::new(Int64Array::from(vec![None, Some(1), Some(3)])),
+                Arc::new(Int64Array::from(vec![None, None, Some(30)])),
+            ],
+            Some(null_buffer(vec![false, true, true])),
+        )) as ArrayRef;
+        let item_field = packed_item_field(&values);
+        let array = sparse_list_values(3 * STRIDE, STRIDE, values, item_field);
+        let metadata = if explicit {
+            sparse_metadata()
+        } else {
+            HashMap::new()
+        };
+
+        let error = encode_pages(array, TestEncoding::StructuralSparse, metadata)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Packed struct field 'item' has a null in child 'visible'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::fixed_width(Arc::new(Int64Array::from(vec![Some(1), None, Some(3), None])))]
+    #[case::variable_width(Arc::new(StringArray::from(vec![Some("a"), None, Some("c"), None])))]
+    #[case::nested_struct(struct_with_child(
+        Arc::new(Int32Array::from(vec![Some(1), None, Some(3), None])),
+        Some(vec![true, false, true, true]),
+    ))]
+    #[tokio::test]
+    async fn test_sparse_packed_struct_keeps_null_children_of_null_structs(
+        #[case] child: ArrayRef,
+    ) {
+        let values = struct_with_child(child, Some(vec![true, false, true, false]));
+        let item_field = packed_item_field(&values);
+        let array = Arc::new(
+            ListArray::try_new(
+                item_field,
+                OffsetBuffer::new(ScalarBuffer::from(vec![0, 2, 2, 3, 4])),
+                values,
+                None,
+            )
+            .unwrap(),
+        ) as ArrayRef;
+
+        let pages = encode_pages(
+            array.clone(),
+            TestEncoding::StructuralSparse,
+            sparse_metadata(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            pages
+                .iter()
+                .all(|page| matches!(page_layout(page), TestLayout::Sparse(_)))
+        );
+        let cases = TestCases::default()
+            .with_encoding(TestEncoding::StructuralSparse)
+            .with_page_sizes(vec![1024 * 1024])
+            .with_range(0..3)
+            .with_indices(vec![0, 2, 3]);
+        check_round_trip_encoding_of_data(vec![array], &cases, sparse_metadata()).await;
     }
 
     #[tokio::test]

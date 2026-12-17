@@ -469,13 +469,39 @@ impl ProjectionPlan {
             })
             .collect::<Vec<_>>();
 
-        Ok(Self {
+        let mut plan = Self::from_physical_projection(physical_projection, exprs);
+        plan.must_add_row_offset = must_add_row_offset;
+        Ok(plan)
+    }
+
+    /// Build a plan from selected field IDs and ordered output expressions.
+    /// Each expression must reference columns available in the physical projection.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use datafusion_common::Column;
+    /// use datafusion::logical_expr::Expr;
+    /// use lance_core::{ROW_ID, datatypes::{Projection, Schema}};
+    /// use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
+    ///
+    /// let physical = Projection::empty(Arc::new(Schema::default())).with_row_id();
+    /// let plan = ProjectionPlan::from_physical_projection(physical, vec![OutputColumn {
+    ///     expr: Expr::Column(Column::from_name(ROW_ID)),
+    ///     name: ROW_ID.to_owned(),
+    /// }]);
+    /// assert!(plan.has_output_cols());
+    /// ```
+    pub fn from_physical_projection(
+        physical_projection: Projection,
+        requested_output_expr: Vec<OutputColumn>,
+    ) -> Self {
+        Self {
             physical_projection,
-            requested_output_expr: exprs,
-            must_add_row_offset,
+            requested_output_expr,
+            must_add_row_offset: false,
             scoring_exprs: HashMap::default(),
             raw_output_exprs: HashMap::default(),
-        })
+        }
     }
 
     pub fn full(base: Arc<dyn Projectable>) -> Result<Self> {
@@ -502,13 +528,10 @@ impl ProjectionPlan {
             })
             .collect();
 
-        Ok(Self {
+        Ok(Self::from_physical_projection(
             physical_projection,
-            must_add_row_offset: false,
             requested_output_expr,
-            scoring_exprs: HashMap::default(),
-            raw_output_exprs: HashMap::default(),
-        })
+        ))
     }
 
     /// Convert the projection to a list of physical expressions

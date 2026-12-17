@@ -1476,6 +1476,13 @@ async fn fsl_miniblock_writer_codecs(
         HashMap::new()
     };
     let mask = sparse.then(|| NullBuffer::from_iter((0..num_rows).map(|row| row % 23 != 1)));
+    let stored_rows = num_rows - mask.as_ref().map_or(0, NullBuffer::null_count);
+    let boundary = mask.as_ref().map_or(chunk_rows, |mask| {
+        (0..num_rows)
+            .filter(|&row| mask.is_valid(row))
+            .nth(chunk_rows)
+            .unwrap()
+    });
     let batch = integer_fsl_batch(integer_fsl_array(dimensions, items, &[mask]), metadata);
     let mut flat = params.clone();
     flat.columns.entry("value".into()).or_default().compression = Some("none".into());
@@ -1534,10 +1541,11 @@ async fn fsl_miniblock_writer_codecs(
     let (value_offset, value_size) = page.buffer_offsets_and_sizes[1];
     let directory = &bytes[directory_offset as usize..(directory_offset + directory_size) as usize];
     let mut cursor = value_offset as usize;
-    let mut remaining_rows = num_rows;
+    assert_eq!(chunked.num_items, stored_rows as u64);
+    let mut remaining_rows = stored_rows;
     let (chunks, trailing) = directory.as_chunks::<4>();
     assert!(trailing.is_empty());
-    assert_eq!(chunks.len(), num_rows.div_ceil(chunk_rows));
+    assert_eq!(chunks.len(), stored_rows.div_ceil(chunk_rows));
     for word in chunks {
         let word = u32::from_le_bytes(*word);
         let chunk_size = (((word >> 4) + 1) * 8) as usize;
@@ -1573,13 +1581,8 @@ async fn fsl_miniblock_writer_codecs(
     assert_reader_selections(
         &reader,
         &batch,
-        chunk_rows.saturating_sub(2).max(1)..chunk_rows + 4,
-        &[
-            1,
-            chunk_rows as u32,
-            chunk_rows as u32 + 1,
-            num_rows as u32 - 1,
-        ],
+        boundary.saturating_sub(2).max(1)..boundary + 4,
+        &[1, boundary as u32, boundary as u32 + 1, num_rows as u32 - 1],
     )
     .await;
 }
@@ -2009,7 +2012,14 @@ async fn integer_fsl_writer_nulls(
                 Compression::InlineBitpacking(_)
             ));
             assert_eq!(values.num_buffers, dimensions.len() as u64 + 1);
-            assert_eq!(values.num_items, if sparse { 0 } else { num_rows as u64 });
+            assert_eq!(
+                values.num_items,
+                if sparse {
+                    visible_rows
+                } else {
+                    num_rows as u64
+                }
+            );
         }
         pb23::value_plane::Codec::Zipped(values) if !chunked => {
             if has_valid_high_bit {

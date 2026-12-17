@@ -151,8 +151,10 @@ pub struct ChunkedValues {
     #[prost(uint64, tag = "4")]
     pub num_buffers: u64,
     /// Number of dense value-plane slots, including visible nulls. A fixed-size
-    /// list in the value plane occupies one slot. Must be zero for sparse
-    /// structure, which supplies the terminal slot count including nulls.
+    /// list in the value plane occupies one slot. For sparse structure, zero
+    /// selects the full terminal slot domain (including nulls), and a positive
+    /// count must equal the number of materialized leaf positions and be strictly
+    /// smaller than the terminal slot count.
     #[prost(uint64, tag = "5")]
     pub num_items: u64,
 }

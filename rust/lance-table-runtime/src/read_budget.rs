@@ -105,19 +105,48 @@ impl DecodedColumnWidths {
                 field.name
             )));
         }
-        self.0
-            .insert(field.id, (WidthProjection::new(field), bytes_per_row));
+        self.insert_projection(WidthProjection::new(field), bytes_per_row);
         Ok(())
+    }
+
+    pub(crate) fn insert_projection(&mut self, projection: WidthProjection, bytes_per_row: f64) {
+        self.0
+            .insert(projection.field_ids[0], (projection, bytes_per_row));
+    }
+
+    /// Returns true when no fields have a width.
+    ///
+    /// ```
+    /// # use lance_table_runtime::read_budget::DecodedColumnWidths;
+    /// assert!(DecodedColumnWidths::default().is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns the bytes per row for this exact field projection, if known.
+    ///
+    /// ```
+    /// # use lance_core::{Result, datatypes::Field};
+    /// # use lance_table_runtime::read_budget::DecodedColumnWidths;
+    /// # fn example(field: &Field) -> Result<()> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// assert_eq!(widths.get(field), None);
+    /// widths.insert(field, 128.0)?;
+    /// assert_eq!(widths.get(field), Some(128.0));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn get(&self, field: &Field) -> Option<f64> {
+        let (projection, width) = self.0.get(&field.id)?;
+        (*projection == WidthProjection::new(field)).then_some(*width)
     }
 
     pub(crate) fn for_projection(&self, schema: &Schema) -> BTreeMap<i32, f64> {
         schema
             .fields
             .iter()
-            .filter_map(|field| {
-                let (projection, width) = self.0.get(&field.id)?;
-                (*projection == WidthProjection::new(field)).then_some((field.id, *width))
-            })
+            .filter_map(|field| self.get(field).map(|width| (field.id, width)))
             .collect()
     }
 }
@@ -865,6 +894,13 @@ impl UnitReservation {
 }
 
 impl IoStatsRecorder for UnitReservation {
+    fn reserve_intermediate(&self, bytes: u64) -> Option<Box<dyn std::fmt::Debug + Send + Sync>> {
+        // Keep all page and output bytes in the parent. A separate charge
+        // survives output transfers and first-batch resizing, and shares
+        // the unit's overdraft even if cancellation drops the unit first.
+        Some(Box::new(self.reservation.reserve_intermediate(bytes)))
+    }
+
     /// Grows the reservation once the unit has requested more than it
     /// reserved for its pages, with their expected decoded size until the
     /// first batch has measured it. Never waits: the requests are already
@@ -960,6 +996,51 @@ mod tests {
         assert_eq!(scan.memory(estimates, 100).round() as u64, 1000 + decoded);
         let _next = scan.admission().reserve(100, estimates).await;
         assert_eq!(budget.reserved_bytes(), 2 * (1000 + decoded));
+    }
+
+    #[tokio::test]
+    async fn intermediate_blocks_read_ahead_until_released() {
+        let budget = Arc::new(ReadMemoryBudget::new(1024));
+        let scan = ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default());
+        let unit = scan.admission().reserve(3, estimate(32, 32, 0)).await;
+        let scratch = unit.reserve_intermediate(1024).unwrap();
+        let batch = small_batch();
+        unit.observe_decoded(&batch);
+        let decoded = batch.get_array_memory_size() as u64;
+        let output = unit.charge_output(decoded);
+        assert_eq!(budget.reserved_bytes(), 32 + decoded + 1024);
+        let next = scan.admission().reserve(3, estimate(32, 32, 0));
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(scratch);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(1), next)
+            .await
+            .unwrap();
+        assert_eq!(budget.reserved_bytes(), 32 + decoded + 64);
+        drop((unit, output, second));
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn intermediate_keeps_overdraft_after_unit_cancellation() {
+        let budget = Arc::new(ReadMemoryBudget::new(1));
+        let scan = ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default());
+        let unit = scan.admission().reserve(1, estimate(2, 0, 0)).await;
+        let scratch = unit.reserve_intermediate(16).unwrap();
+        drop(unit);
+        assert_eq!(budget.reserved_bytes(), 16);
+        let other = budget.reader(QueryId::unique());
+        let next = other.admission().reserve(2);
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(scratch);
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(1), next)
+            .await
+            .unwrap();
+        assert_eq!(budget.reserved_bytes(), 2);
+        drop(admitted);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.waiting_readers(), 0);
     }
 
     fn small_batch() -> RecordBatch {

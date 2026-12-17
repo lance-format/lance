@@ -598,7 +598,10 @@ fn apply_row_id_and_deletes_with_system_columns(
             )?))
         } else {
             // Default to version 1 if sequence not provided
-            Arc::new(UInt64Array::from(vec![1u64; num_rows as usize]))
+            Arc::new(UInt64Array::from(vec![
+                crate::rowids::version::DEFAULT_ROW_VERSION;
+                num_rows as usize
+            ]))
         };
         system_columns.push((ROW_LAST_UPDATED_AT_VERSION_FIELD.clone(), version_arr));
     }
@@ -614,7 +617,10 @@ fn apply_row_id_and_deletes_with_system_columns(
             )?))
         } else {
             // Default to version 1 if sequence not provided
-            Arc::new(UInt64Array::from(vec![1u64; num_rows as usize]))
+            Arc::new(UInt64Array::from(vec![
+                crate::rowids::version::DEFAULT_ROW_VERSION;
+                num_rows as usize
+            ]))
         };
         system_columns.push((ROW_CREATED_AT_VERSION_FIELD.clone(), version_arr));
     }

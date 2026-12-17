@@ -35,6 +35,8 @@ pub use hooks::{CommitHooks, CommitLifecycleHook};
 #[doc(hidden)]
 pub use index::{load_all_indices, load_all_indices_from_metadata};
 #[doc(hidden)]
+pub use lineage::load_last_updated_at_lineage_for_rewrites;
+#[doc(hidden)]
 pub use migration::{
     BadFragmentBitmapError, detect_overlapping_fragments, fix_schema, manifest_needs_migration,
     migrate_fragments,

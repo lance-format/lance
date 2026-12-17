@@ -277,6 +277,13 @@ referenced branches, and `cascade` when it has referenced branches and
 |--------|------|--------|-------------|
 | `lance_cleanup_phase_duration_seconds` | histogram | `phase` | Time spent in one phase, in seconds. A phase that returns early or fails is still recorded. |
 | `lance_cleanup_manifests_total` | counter | `outcome` | Manifests handled by the sweep, with `outcome` `read` or `skipped`. A manifest removed by a concurrent cleanup counts as skipped. |
+| `lance_cleanup_blob_ref_summaries_total` | counter | `outcome` | LBRS lookups per file column, with `outcome` `hit` or `fallback` (descriptor scan). |
+| `lance_cleanup_inventory_total` | counter | `outcome` | Entries admitted to the snapshot (`admitted`) or excluded by timestamp (`excluded`), before path filtering. A snapshot load error counts once as `failed`. Replay does not repeat admission. |
+| `lance_cleanup_spill_bytes_total` | counter | none | Bytes spilled by completed merges, including descriptor queues and intermediate runs. Replaying an existing inventory adds no writes. |
+| `lance_cleanup_spill_partitions_total` | counter | none | Distinct hash partitions spilled per completed payload merge. |
+| `lance_cleanup_fast_path_candidates_total` | counter | none | Data and payload files selected for deletion from expired manifests after reference checks, excluding inventory scans. |
+| `lance_cleanup_manifest_opens_total` | counter | none | Manifest read attempts during cleanup inspection, including branch lineage reads, uncached cascade checkouts and retries of detached manifests. Cache hits are excluded. |
+| `lance_cleanup_unresolved_local_reference_skips_total` | counter | none | Dataset passes skipping managed blob and payload deletion due to unresolved retained local references, including previews. |
 | `lance_cleanup_indexes_total` | counter | none | Index metadata entries decoded while reading manifests. |
 | `lance_cleanup_listed_objects_total` | counter | none | Objects returned by the managed-subtree listings. |
 | `lance_cleanup_candidates_total` | counter | `kind` | Files classified as cleanup candidates. |

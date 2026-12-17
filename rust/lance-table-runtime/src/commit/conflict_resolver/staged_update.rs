@@ -228,7 +228,7 @@ impl TransactionRebase<'_> {
             let parent_version = version.checked_sub(1).ok_or_else(|| {
                 Error::invalid_input("A committed fragment change must have a positive version")
             })?;
-            let parent = read_rebase_parent_manifest(dataset, parent_version)
+            let (parent, _) = read_rebase_parent_manifest(dataset, parent_version)
                 .await
                 .map_err(|error| {
                     Error::retryable_commit_conflict_source(

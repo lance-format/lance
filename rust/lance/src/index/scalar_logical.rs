@@ -111,24 +111,24 @@ impl SegmentFanout {
     }
 
     fn lookup<'a>(
-        &self,
-        open: impl Fn(usize) -> Result<BoxStream<'a, Result<RecordBatch>>>,
+        &'a self,
+        open: impl Fn(usize) -> Result<BoxStream<'a, Result<RecordBatch>>> + Clone + Send + 'a,
     ) -> Result<BoxStream<'a, Result<RecordBatch>>> {
-        let local = self
-            .local
-            .iter()
-            .copied()
-            .map(&open)
-            .collect::<Result<Vec<_>>>()?;
-        let remote = self
-            .remote
-            .iter()
-            .copied()
-            .map(open)
-            .collect::<Result<Vec<_>>>()?;
+        // Opening a segment can allocate a hash table for every probe key.
+        // Limit construction as well as polling, including for remote stores.
+        const MAX_ACTIVE: usize = 16;
+        let lane = |indices: &'a [usize], limit: usize| {
+            let mut indices = indices.iter().copied();
+            // Surface unsupported lookups and key type errors synchronously.
+            let first = indices.next().map(&open).transpose()?;
+            let rest = indices.map(open.clone());
+            Ok::<_, Error>(
+                stream::iter(first.into_iter().map(Ok).chain(rest)).try_flatten_unordered(limit),
+            )
+        };
         Ok(stream::select(
-            stream::iter(local).flatten_unordered(self.local_limit),
-            stream::select_all(remote),
+            lane(&self.local, self.local_limit.min(MAX_ACTIVE))?,
+            lane(&self.remote, MAX_ACTIVE)?,
         )
         .boxed())
     }
@@ -311,7 +311,14 @@ impl ScalarIndex for LogicalScalarIndex {
         } else {
             ROW_ID
         };
-        self.fanout.lookup(|i| {
+        // The planner uses an empty probe to check every segment's support.
+        if keys.is_empty() {
+            for segment in &self.segments {
+                drop(segment.lookup(keys.clone(), metrics)?);
+            }
+            return Ok(stream::empty().boxed());
+        }
+        self.fanout.lookup(move |i| {
             let matches = self.segments[i].lookup(keys.clone(), metrics)?;
             Ok(match &self.coverage {
                 Some(coverage) => coverage.restrict_lookup(i, row_column, matches),
@@ -1048,27 +1055,24 @@ mod tests {
     fn mixed_lookup_holds_local_slots_until_the_child_stream_finishes() {
         use futures::FutureExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let polled = [const { AtomicUsize::new(0) }; 4];
+        let opened = [const { AtomicUsize::new(0) }; 4];
         let plan = SegmentFanout {
             local: vec![0, 1],
             remote: vec![2, 3],
             local_limit: 1,
         };
-        let polled = &polled;
+        let opened = &opened;
         let mut lookup = plan
-            .lookup(|i| {
-                Ok(stream::poll_fn(move |_| {
-                    polled[i].fetch_add(1, Ordering::Relaxed);
-                    std::task::Poll::Pending
-                })
-                .boxed())
+            .lookup(move |i| {
+                opened[i].fetch_add(1, Ordering::Relaxed);
+                Ok(stream::poll_fn(move |_| std::task::Poll::Pending).boxed())
             })
             .unwrap();
         assert!(lookup.next().now_or_never().is_none());
-        assert!(polled[0].load(Ordering::Relaxed) > 0);
-        assert_eq!(polled[1].load(Ordering::Relaxed), 0);
-        assert!(polled[2].load(Ordering::Relaxed) > 0);
-        assert!(polled[3].load(Ordering::Relaxed) > 0);
+        assert!(opened[0].load(Ordering::Relaxed) > 0);
+        assert_eq!(opened[1].load(Ordering::Relaxed), 0);
+        assert!(opened[2].load(Ordering::Relaxed) > 0);
+        assert!(opened[3].load(Ordering::Relaxed) > 0);
     }
 
     #[tokio::test]

@@ -11,11 +11,11 @@ use crate::version::{ConcreteFileVersion, LanceFileVersion};
 use crate::versions;
 use crate::writer::FileWriterOptions;
 use arrow_array::{
-    Array, ArrayRef, Date32Array, Date64Array, DictionaryArray, DurationNanosecondArray,
-    FixedSizeListArray, Float32Array, Int8Array, Int16Array, Int32Array, Int64Array,
-    LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator, StringArray, Time32SecondArray,
-    Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, Date32Array, Date64Array, DictionaryArray,
+    DurationNanosecondArray, FixedSizeListArray, Float32Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator, StringArray,
+    Time32SecondArray, Time64NanosecondArray, TimestampMicrosecondArray, TimestampNanosecondArray,
+    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     builder::{ListBuilder, StringBuilder},
     cast::AsArray,
     types::{Float32Type, Float64Type, Int8Type, Int32Type, UInt32Type},
@@ -306,7 +306,7 @@ async fn test_integer_bitpacking_file_scan_range_take(#[case] sparse: bool) {
     let pages = &reader.metadata().column_infos[0].page_infos;
     assert_eq!(pages.len(), 3);
     let max_chunk_values = (*MAX_MINIBLOCK_VALUES).min(1024);
-    for page in pages.iter() {
+    for (index, page) in pages.iter().enumerate() {
         let PageEncoding::Planar(layout) = &page.encoding else {
             panic!("expected planar pages")
         };
@@ -326,7 +326,16 @@ async fn test_integer_bitpacking_file_scan_range_take(#[case] sparse: bool) {
         let (words, remainder) = file[offset as usize..(offset + size) as usize].as_chunks::<4>();
         assert!(remainder.is_empty());
         let (last, nonfinal) = words.split_last().unwrap();
-        let mut remaining = BATCH_ROWS as u64;
+        let nulls = if sparse {
+            expected
+                .column(0)
+                .slice(index * BATCH_ROWS, BATCH_ROWS)
+                .null_count()
+        } else {
+            0
+        };
+        let mut remaining = (BATCH_ROWS - nulls) as u64;
+        assert_eq!(values.num_items, remaining);
         for word in nonfinal {
             let count = 1_u64 << (u32::from_le_bytes(*word) & 15);
             assert!(
@@ -376,6 +385,77 @@ async fn test_integer_bitpacking_file_scan_range_take(#[case] sparse: bool) {
         concat_batches(&all.schema(), &batches).unwrap(),
         arrow_select::take::take_record_batch(&all, &indices).unwrap()
     );
+}
+
+#[rstest]
+#[case::single_page(ConcreteFileVersion::V2_2, 1)]
+#[case::multiple_pages(ConcreteFileVersion::V2_3, 4)]
+#[tokio::test]
+async fn scattered_take_matches_arrow(#[case] version: ConcreteFileVersion, #[case] pages: usize) {
+    const ROWS: usize = 65_536;
+    const BATCH_SIZE: u32 = 4096;
+    let rows = 0..ROWS as u32;
+    let keys = Int8Array::from_iter_values(rows.clone().map(|i| (i % 3) as i8));
+    let dictionary = DictionaryArray::<Int8Type>::new(
+        keys,
+        Arc::new(StringArray::from(vec!["one", "two", "three"])),
+    );
+    let packed = UInt32Array::from_iter_values(rows.clone());
+    let nullable = UInt32Array::from_iter(rows.clone().map(|i| (i % 7 != 0).then_some(i)));
+    let binary = BinaryArray::from_iter(rows.map(|i| (i % 13 != 0).then_some(i.to_le_bytes())));
+    let batch = RecordBatch::try_from_iter([
+        ("packed", Arc::new(packed) as ArrayRef),
+        ("nullable", Arc::new(nullable) as ArrayRef),
+        ("dictionary", Arc::new(dictionary) as ArrayRef),
+        ("binary", Arc::new(binary) as ArrayRef),
+    ])
+    .unwrap();
+    let fs = FsFixture::default();
+    let page_rows = ROWS / pages;
+    let batches = (0..pages).map(|i| Ok(batch.slice(i * page_rows, page_rows)));
+    write_lance_file(
+        RecordBatchIterator::new(batches, batch.schema()),
+        &fs,
+        version,
+        FileWriterOptions {
+            data_cache_bytes: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    let reader = open_lance_file(&fs, Arc::default(), FileReaderOptions::default()).await;
+    let packed_pages = &reader.metadata().column_infos[0].page_infos;
+    assert_eq!(packed_pages.len(), pages);
+    assert!(matches!(
+        chunked_file_value_compression(&packed_pages[0].encoding),
+        metadata::compressive_encoding::Compression::InlineBitpacking(_)
+            | metadata::compressive_encoding::Compression::IntegerBitpacking(_)
+    ));
+    let all = read_integer_bitpacking_file(&reader, ReadBatchParams::RangeFull).await;
+    assert_eq!(all.columns(), batch.columns());
+    for stride in [100, 10] {
+        let indices = UInt32Array::from_iter_values((0..ROWS as u32).step_by(stride));
+        let tasks = reader
+            .read_tasks(
+                ReadBatchParams::Indices(indices.clone()),
+                BATCH_SIZE,
+                None,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let batches = collect_read_tasks(tasks, 4).await;
+        if stride == 100 {
+            assert_eq!(batches.len(), 1);
+        } else {
+            assert!(batches.len() > indices.len().div_ceil(BATCH_SIZE as usize));
+        }
+        assert!(batches.iter().all(|b| b.num_rows() <= BATCH_SIZE as usize));
+        assert_eq!(
+            concat_batches(&all.schema(), &batches).unwrap(),
+            arrow_select::take::take_record_batch(&all, &indices).unwrap()
+        );
+    }
 }
 
 #[tokio::test]
@@ -928,7 +1008,7 @@ async fn test_list_structure_long_rows(
 }
 
 /// A nullable list of nullable lists whose inner list is long enough to cross chunks.
-fn dense_repetition_index_batch(long_list_len: i32) -> RecordBatch {
+pub(super) fn dense_repetition_index_batch(long_list_len: i32) -> RecordBatch {
     let metadata = HashMap::from([
         (
             STRUCTURAL_ENCODING_META_KEY.to_owned(),
@@ -2327,6 +2407,7 @@ pub(super) async fn collect_read_tasks(
 /// default reader configuration.
 async fn read_file_with_mutated_bytes(
     version: LanceFileVersion,
+    section: &str,
     batch: RecordBatch,
     pattern: &[u8],
     patch_offset: usize,
@@ -2376,7 +2457,7 @@ async fn read_file_with_mutated_bytes(
     )
     .await
     .unwrap();
-    file_reader
+    let result = file_reader
         .read_stream(
             lance_io::ReadBatchParams::RangeFull,
             1024,
@@ -2385,7 +2466,11 @@ async fn read_file_with_mutated_bytes(
         )
         .await?
         .try_collect::<Vec<_>>()
-        .await
+        .await;
+    if let Err(error) = &result {
+        super::error_context_tests::check_decode_errors(file_reader, &fs, section, error).await;
+    }
+    result
 }
 
 #[tokio::test]
@@ -2490,6 +2575,7 @@ async fn test_default_reader_rejects_out_of_bounds_variable_width_offsets(
         .collect::<Vec<u8>>();
     let error = read_file_with_mutated_bytes(
         version,
+        "variable width data block",
         batch,
         &offsets_tail_pattern,
         8,
@@ -2554,6 +2640,7 @@ async fn test_default_reader_rejects_non_monotonic_storage_dictionary_offsets(
         .collect::<Vec<u8>>();
     let error = read_file_with_mutated_bytes(
         version,
+        "variable width data block",
         batch,
         &offsets_tail_pattern,
         4,
@@ -2604,6 +2691,7 @@ async fn test_default_reader_rejects_out_of_bounds_miniblock_offsets(
         .collect::<Vec<u8>>();
     let error = read_file_with_mutated_bytes(
         version,
+        "binary mini-block",
         batch,
         &chunk_offsets_pattern,
         12,

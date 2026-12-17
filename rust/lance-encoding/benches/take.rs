@@ -3,8 +3,11 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch};
-use arrow_schema::{Field, Schema};
+use arrow_array::{
+    ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, StructArray, UInt8Array,
+    UInt32Array,
+};
+use arrow_schema::{DataType, Field, Fields, Schema};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use futures::StreamExt;
 use lance_core::cache::LanceCache;
@@ -191,17 +194,126 @@ fn bench_take(c: &mut Criterion) {
     }
 }
 
+fn bench_transparent_take(c: &mut Criterion) {
+    // End-to-end mini-block take & scan for FSST and PackedStruct using real encoder chunks.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut e2e_group = c.benchmark_group("transparent_take_e2e");
+    let mut take_indices = (0..NUM_TAKES)
+        .map(|index| (index as u64).wrapping_mul(104_729).wrapping_add(8_191) % NUM_ROWS as u64)
+        .collect::<Vec<_>>();
+    take_indices.sort_unstable();
+    take_indices.dedup();
+
+    let fsst_array: ArrayRef = Arc::new(StringArray::from_iter_values((0..NUM_ROWS).map(|i| {
+        format!(
+            "https://storage.example.org/datasets/production/partition-{:04}/record-{:06}.parquet",
+            i % 64,
+            i
+        )
+    })));
+    let fsst_meta = HashMap::from([
+        (
+            "lance-encoding:structural-encoding".to_string(),
+            "miniblock".to_string(),
+        ),
+        (
+            "lance-encoding:dict-divisor".to_string(),
+            "100000".to_string(),
+        ),
+        ("lance-encoding:compression".to_string(), "fsst".to_string()),
+    ]);
+
+    let struct_fields = Fields::from(vec![
+        Arc::new(Field::new("a", DataType::UInt8, false)),
+        Arc::new(Field::new("b", DataType::UInt32, false)),
+        Arc::new(Field::new("c", DataType::Float64, false)),
+    ]);
+    let packed_array: ArrayRef = Arc::new(StructArray::from(vec![
+        (
+            struct_fields[0].clone(),
+            Arc::new(UInt8Array::from_iter_values(
+                (0..NUM_ROWS).map(|i| (i & 0xff) as u8),
+            )) as ArrayRef,
+        ),
+        (
+            struct_fields[1].clone(),
+            Arc::new(UInt32Array::from_iter_values(
+                (0..NUM_ROWS).map(|i| i as u32),
+            )) as ArrayRef,
+        ),
+        (
+            struct_fields[2].clone(),
+            Arc::new(Float64Array::from_iter_values(
+                (0..NUM_ROWS).map(|i| i as f64 * 0.25),
+            )) as ArrayRef,
+        ),
+    ]));
+    let packed_meta = HashMap::from([
+        (
+            "lance-encoding:structural-encoding".to_string(),
+            "miniblock".to_string(),
+        ),
+        ("lance-encoding:packed".to_string(), "true".to_string()),
+    ]);
+
+    for (name, array, field_meta) in [
+        ("utf8_fsst", fsst_array, fsst_meta),
+        ("struct_packed", packed_array, packed_meta),
+    ] {
+        let field = Field::new("value", array.data_type().clone(), false).with_metadata(field_meta);
+        let schema = Arc::new(Schema::new(vec![field]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+        let lance_schema =
+            Arc::new(lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap());
+        let encoded = rt
+            .block_on(encode_batch(
+                &batch,
+                lance_schema,
+                encoding_strategy(common::BenchEncoding::StructuralU32).as_ref(),
+                &EncodingOptions::default(),
+            ))
+            .unwrap();
+
+        e2e_group.throughput(Throughput::Elements(NUM_ROWS as u64));
+        e2e_group.bench_function(format!("scan/{name}"), |bencher| {
+            bencher.iter(|| {
+                let decoded = rt
+                    .block_on(lance_encoding::decoder::decode_batch(
+                        &encoded,
+                        &FilterExpression::no_filter(),
+                        Arc::<DecoderPlugins>::default(),
+                        false,
+                        EncodedBatchLayout::Structural,
+                        Some(Arc::new(LanceCache::no_cache())),
+                    ))
+                    .unwrap();
+                assert_eq!(decoded.num_rows(), NUM_ROWS);
+            })
+        });
+
+        let cache = Arc::new(LanceCache::no_cache());
+        e2e_group.throughput(Throughput::Elements(take_indices.len() as u64));
+        e2e_group.bench_function(format!("take/{name}/cold"), |bencher| {
+            bencher.iter(|| {
+                let decoded = rt.block_on(decode_take(&encoded, &take_indices, cache.clone()));
+                assert_eq!(decoded.num_rows(), take_indices.len());
+            })
+        });
+    }
+    e2e_group.finish();
+}
+
 #[cfg(target_os = "linux")]
 criterion_group!(
     name=benches;
     config = Criterion::default().significance_level(0.1).sample_size(10)
         .with_profiler(lance_testing::pprof::PProfProfiler::new(100, lance_testing::pprof::Output::Flamegraph(None)));
-    targets = bench_take);
+    targets = bench_take, bench_transparent_take);
 
 #[cfg(not(target_os = "linux"))]
 criterion_group!(
     name=benches;
     config = Criterion::default().significance_level(0.1).sample_size(10);
-    targets = bench_take);
+    targets = bench_take, bench_transparent_take);
 
 criterion_main!(benches);

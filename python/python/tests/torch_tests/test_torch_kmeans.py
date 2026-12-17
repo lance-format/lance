@@ -228,6 +228,19 @@ def test_kmeans_transform_cpu_centroids_on_accelerator(metric):
 
 
 @pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_transform_with_inference_centroids(metric):
+    with torch.inference_mode():
+        centroids = torch.eye(2)
+    model = KMeans(2, metric=metric, centroids=centroids, device="cpu")
+    vectors = torch.tensor([[0.0, 1.0], [1.0, 0.0]], requires_grad=True)
+
+    ids = model.transform(vectors)
+    assert ids.tolist() == [1, 0]
+    vectors[ids].sum().backward()
+    assert torch.equal(vectors.grad, torch.ones_like(vectors))
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
 def test_kmeans_transform_masked_vectors(metric):
     # The child values under a null list can still be valid embeddings.
     vectors = pa.FixedSizeListArray.from_arrays(

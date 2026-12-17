@@ -3,7 +3,7 @@
 Lance datasets exchange Apache Arrow batches across the Python (`pylance`), Rust (`lance`), and Java (`org.lance:lance-core`) SDKs. The core read, write, mutation, and maintenance workflows below include examples for all three languages.
 
 For engine-specific workflows, see the [LanceDB documentation](https://docs.lancedb.com/)
-or the [Apache Spark integration guide](../integrations/spark/index.md).
+or the [Apache Spark user guide](spark/index.md).
 
 ## Writing Lance Dataset
 
@@ -721,6 +721,138 @@ not supported. Neither are candidate fragments that share an ID, which
 manifests from Lance 0.16 and earlier can contain. A plan holds at most
 100,000 splits.
 
+### Aggregate scan splits in Rust
+
+Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
+`SUM`, `MIN`, `MAX` and `AVG`, with or without `GROUP BY`. The byte cap
+counts files needed by the group keys, aggregate inputs, sort keys and
+filters. Other scan split restrictions still apply.
+
+These functions accept `ORDER BY` inside the aggregate, including with
+`DISTINCT`. For example, `COUNT(price ORDER BY ts)` and `AVG(price ORDER BY ts)`
+both include a non-null price even when `ts` is null. As in a single scan,
+Lance validates the sort keys but does not sort the inputs. Floating-point
+sums and means can still round differently across splits.
+
+`FIRST_VALUE` and `LAST_VALUE` require an `ORDER BY` inside the aggregate.
+For example, `FIRST_VALUE(price ORDER BY ts ASC NULLS LAST, id ASC)`
+returns the price at the earliest timestamp. A unique `id` breaks ties.
+Without a unique final key, any row tied for first or last can win.
+Workers send the candidate value and its sort keys, so their batches can
+arrive in any order.
+
+`NULLS LAST` places rows with a null timestamp last. A null price on
+the winning row still yields null. Use `IGNORE NULLS` in the DataFusion
+expression to skip rows with a null price. A measure's `FILTER` applies
+before it selects a candidate. If no row qualifies, the result is null.
+
+Split plans for these two functions do not support `DISTINCT` or sort keys
+containing Arrow unions. Ordering the whole scan remains unsupported, and
+result groups can arrive in any order.
+
+Each worker opens the same dataset version and configures the same
+scanner. It sends every batch from `execute_aggregate_split` to the
+coordinator, which calls `merge` once for the whole plan. For example,
+a group with values `[2, 4]` on one worker and `[12]` on another has
+a total of 18 and a mean of 6. The intermediate batches carry the sum
+and count needed to compute that mean.
+
+You can mix ordinary aggregates with `DISTINCT` measures.
+For example, if two workers see `[2, 4, 2]` and `[4, 12]` in one group,
+`SUM(price)` returns 24. The distinct values are `2`, `4` and `12`, so
+`COUNT(DISTINCT price)` returns 3, `SUM(DISTINCT price)` returns 18 and
+`AVG(DISTINCT price)` returns 6. Each measure applies its own filter
+before deduplication.
+
+`COUNT(DISTINCT shop, customer)` counts each pair once per group across
+all workers. A row contributes only if every argument is non-null.
+For example, `COUNT(DISTINCT shop, customer) FILTER (WHERE paid)` counts
+a pair if at least one of its rows has `paid = true`. Passing a single
+struct to `COUNT(DISTINCT ...)` counts a non-null struct even when one of
+its fields is null. These rules also apply to single-stage scans.
+
+Use `AggregateExpr::builder().count_distinct_columns("shop", "customer", [])`
+for two columns. Pass additional columns in the last argument, for example
+`["day"]` to count distinct triples. Other distinct aggregates take one
+argument. Tuple keys cannot contain Arrow unions, `FixedSizeBinary(0)`
+or fixed-size lists of length zero.
+
+As in a single scan, `DISTINCT` compares values after type conversion.
+For example, `AVG` converts integers to `Float64`, so two large integers
+above 2^53 can count as one value. `AVG(DISTINCT duration)` and averages
+of decimals with a negative scale are unsupported.
+
+For distinct counts, sums and means, workers send unique values to
+the coordinator. Memory use and network traffic grow with the number
+and size of distinct values or tuples per group and measure. Split caps
+only limit the input. `MIN` and `MAX` send just the extrema.
+
+```rust
+use futures::{stream, StreamExt, TryStreamExt};
+use lance::dataset::scanner::{AggregateExpr, SplitOptions};
+
+let mut scan = ds.scan();
+scan.filter("price > 0")?.aggregate(
+    AggregateExpr::builder()
+        .group_by("category")
+        .sum("price").alias("total")
+        .avg("price").alias("mean")
+        .count_distinct("price").alias("price_count")
+        .build(),
+)?;
+let plan = scan.plan_aggregate_splits(&SplitOptions::default()).await?;
+
+// Run the workers locally for this example.
+let partials = stream::iter(plan.splits().to_vec())
+    .then(move |split| {
+        let worker = scan.clone();
+        async move { worker.execute_aggregate_split(&split).await }
+    })
+    .try_flatten();
+let mut results = plan.merge(partials)?;
+while let Some(batch) = results.try_next().await? {
+    compute_on_batch(batch);
+}
+```
+
+The engine must deliver each worker batch exactly once and propagate
+worker errors. Batches may arrive in any order. Use the same Lance build
+on all processes because the intermediate Arrow schema is internal.
+If pruning leaves no splits, merge an empty stream. A global `COUNT`
+returns zero, other global aggregates return NULL, and a grouped query
+returns no rows.
+
+### Aggregate results across languages
+
+Single-stage scans in Python, Java and Rust share the following rules
+with distributed scans in Rust. These rules apply with or without
+an aggregate `ORDER BY`. Result schemas are unchanged.
+The `MIN` and `MAX` rules apply with or without `DISTINCT`.
+
+- Grouped floating-point `MIN` and `MAX` use Arrow's total order for NaNs,
+  infinities and signed zeros. For example, `MIN` over a group of positive
+  infinities now returns positive infinity. Earlier versions could return
+  the largest finite value.
+- `MIN` and `MAX` ignore null structs and compare fields in order, with
+  null fields sorting first. Previously, a null field could make the
+  result depend on the order of the input rows.
+- For durations, `AVG` without `DISTINCT` uses a 128-bit sum with or
+  without `GROUP BY`. Averaging two copies of the largest signed 64-bit
+  duration returns that same duration without overflowing. The result
+  keeps the input unit and truncates fractional units toward zero.
+
+In Substrait plans, omit function options for `FIRST_VALUE` and `LAST_VALUE`
+to use the default `RESPECT NULLS` behavior. This also applies to single
+scans in Java using `ScanOptions.Builder.substraitAggregate`. Lance now
+rejects options it previously ignored, including an explicit `RESPECT_NULLS`.
+
+To skip null prices in `FIRST_VALUE(price ORDER BY ts, id)`, set
+`Measure.filter` to `is_not_null(price)` in the Substrait plan. This gives
+the same result as `IGNORE NULLS` and also works for `LAST_VALUE`. Combine
+the predicate with any existing measure filter using `AND`. Filtering only
+the measure preserves other aggregates and keeps groups where every price
+is null.
+
 ### Count matches while reading a page in Rust
 
 Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page
@@ -974,6 +1106,45 @@ index to construct the returned list.
 The lambda rewrite described here applies to row filters. Projection expressions
 using DataFusion's native lambda functions retain their existing behavior; use
 `filter_elements` in projections and updates for the semantics described above.
+
+Use `transform_elements` to derive new values from each struct element:
+
+```python
+labels = "transform_elements(detections, 'upper(label)')"
+table = dataset.to_table(columns={"labels": labels})
+```
+
+The expression is a non-null SQL string literal over the element fields and may
+only call immutable functions. Its result type determines the returned element
+type, including numeric, string, boolean, and struct values. For example:
+
+```sql
+transform_elements(detections, 'confidence * 100')
+transform_elements(
+    filter_elements(detections, 'label = ''car'''),
+    'named_struct(''label'', upper(label), ''confidence'', confidence)'
+)
+```
+
+Element order and list lengths are preserved. NULL lists remain NULL, empty
+lists remain empty, and NULL struct elements remain NULL even for constant
+expressions. Expressions never evaluate backing values under NULL lists or
+NULL elements. Fields below nested NULL structs read as NULL; expressions such
+as `coalesce` may replace those NULL field values. List returns List, LargeList
+returns LargeList, and FixedSizeList returns List. Primitive input elements are
+not supported.
+
+The function works in projections, row filters, and updates:
+
+```python
+dataset.update({
+    "detections": "transform_elements(detections, "
+    "'named_struct(''label'', upper(label), ''confidence'', confidence)')"
+})
+```
+
+`transform_elements` is experimental. It evaluates list values during the scan;
+it does not use a `listelement` index or promise a performance improvement.
 
 ### Random read
 

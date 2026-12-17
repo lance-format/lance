@@ -761,7 +761,7 @@ mod float_miniblocks {
             .enable_all()
             .build()
             .unwrap();
-        // Row 1024 is a chunk boundary for ALP and for Pcodec with eight
+        // Stored row 1024 is a chunk boundary for ALP and for Pcodec with eight
         // Float32 items per row. Scalar Pcodec uses one chunk at these row counts.
         let strategy = (
             1280..=1536usize,
@@ -778,6 +778,18 @@ mod float_miniblocks {
             .run(
                 &strategy,
                 |(num_rows, first_edge_row, nulls_per_eight, offset, seeds)| {
+                    // Sparse chunks omit null rows. Map stored ordinals back to
+                    // input rows so the edge cases still straddle the chunk boundary.
+                    let input_row = |ordinal: usize| {
+                        if is_sparse {
+                            let valid = 8 - nulls_per_eight;
+                            ordinal / valid * 8 + nulls_per_eight + ordinal % valid
+                        } else {
+                            ordinal
+                        }
+                    };
+                    let num_rows = input_row(num_rows - 1) + 1;
+                    let first_edge_row = input_row(first_edge_row);
                     let edge_rows = first_edge_row..first_edge_row + NUM_EDGE_VALUES;
                     // Place a null right after the edge values so the range
                     // and take both read it at every generated null density.
@@ -795,8 +807,16 @@ mod float_miniblocks {
                         });
                         (item_validity, Some(row_validity))
                     };
-                    let ordinary_values =
-                        (0..num_rows * dimension).map(|i| (offset + i % 2048) as f32 * value_step);
+                    // Avoid accidentally creating a small dictionary when sparse
+                    // sampling keeps only one out of every eight input rows.
+                    let ordinary_values = (0..num_rows * dimension).map(|i| {
+                        let index = if is_sparse && dimension == 1 {
+                            i
+                        } else {
+                            i % 2048
+                        };
+                        (offset + index) as f32 * value_step
+                    });
                     let values = float_array(
                         &data_type,
                         dimension,

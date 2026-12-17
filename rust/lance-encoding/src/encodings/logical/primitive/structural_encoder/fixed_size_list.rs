@@ -96,9 +96,8 @@ pub(in crate::encodings::logical::primitive) enum FixedSizeListFallback {
     },
     Sparse {
         flat_is_chunked: bool,
-        num_visible_items: u64,
         arrays: Vec<ArrayRef>,
-        positions: crate::encodings::logical::primitive::sparse::SparsePositionPlan,
+        positions: crate::encodings::logical::primitive::sparse::planar::LeafPositions,
     },
 }
 
@@ -300,7 +299,6 @@ impl FixedSizeListRequest {
                 }
                 FixedSizeListFallback::Sparse {
                     flat_is_chunked,
-                    num_visible_items,
                     arrays,
                     positions,
                 } => {
@@ -313,7 +311,7 @@ impl FixedSizeListRequest {
                             repdef,
                             row_number,
                             None,
-                            num_visible_items,
+                            positions.len(),
                             MiniblockChunkSize::U32,
                             None,
                         )? {

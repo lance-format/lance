@@ -18,7 +18,7 @@ use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use lance::dataset::Dataset as LanceDataset;
 use lance::dataset::mem_wal::scanner::{
-    LsmDataSourceCollector, LsmPointLookupPlanner, LsmVectorSearchPlanner, SsTable,
+    LsmDataSourceCollector, LsmPointLookupPlanner, LsmVectorSearchPlanner,
     parse_filter_expr as parse_lsm_filter_expr,
 };
 use lance::dataset::mem_wal::write::{
@@ -221,6 +221,26 @@ impl PyShardSnapshot {
     #[getter]
     pub fn shard_id(&self) -> String {
         self.inner.shard_id.to_string()
+    }
+
+    #[getter]
+    pub fn spec_id(&self) -> u32 {
+        self.inner.spec_id
+    }
+
+    #[getter]
+    pub fn current_generation(&self) -> u64 {
+        self.inner.current_generation
+    }
+
+    /// The SSTables as `(generation, path)` pairs.
+    #[getter]
+    pub fn sstables(&self) -> Vec<(u64, String)> {
+        self.inner
+            .sstables
+            .iter()
+            .map(|sstable| (sstable.generation, sstable.path.clone()))
+            .collect()
     }
 
     pub fn __repr__(&self) -> String {
@@ -544,7 +564,7 @@ impl PyShardWriter {
                         let writer_snapshot = w
                             .manifest()
                             .await?
-                            .map(shard_snapshot_from_manifest)
+                            .map(ShardSnapshot::from)
                             .unwrap_or_else(|| ShardSnapshot::new(shard_id));
                         Ok((
                             in_memory_memtables,
@@ -724,6 +744,20 @@ impl PyLsmScanner {
         let dir_id = mem_wal_dir_id(&ds)?;
         Ok(Self {
             inner: Some(LsmScanner::new(ds, snapshots, pk_columns).with_mem_wal_dir_id(dir_id)),
+        })
+    }
+
+    /// Create a scanner over the dataset and every SSTable its MemWAL shards
+    /// have flushed, discovered from the shard manifests.
+    #[staticmethod]
+    pub fn latest(py: Python<'_>, dataset: &Bound<'_, PyDataset>) -> PyResult<Self> {
+        let ds = dataset.borrow().ds.clone();
+        get_pk_columns(&ds)?;
+        let scanner = rt()
+            .block_on(Some(py), LsmScanner::latest(ds))?
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(Self {
+            inner: Some(scanner),
         })
     }
 
@@ -1252,22 +1286,6 @@ fn scalar_values_from_pk_value(
         pk_values.push(scalar);
     }
     Ok(pk_values)
-}
-
-fn shard_snapshot_from_manifest(manifest: lance_index::mem_wal::ShardManifest) -> ShardSnapshot {
-    ShardSnapshot {
-        shard_id: manifest.shard_id,
-        spec_id: manifest.shard_spec_id,
-        current_generation: manifest.current_generation,
-        sstables: manifest
-            .sstables
-            .into_iter()
-            .map(|sstable| SsTable {
-                generation: sstable.generation,
-                path: sstable.path,
-            })
-            .collect(),
-    }
 }
 
 fn closed_memtable_stats(stats_before_close: MemTableStats) -> MemTableStats {
