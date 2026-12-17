@@ -255,6 +255,9 @@ pub struct ByReferenceTaskStats {
     pub index_fragments: usize,
     /// Index segments the task's lookup searched.
     pub index_segments: usize,
+    /// Rows of the task's fragments the key column's index covers, looked up
+    /// or scanned: the task scans them when that costs less.
+    pub index_covered_rows: u64,
     /// Looking the batch's keys up in the index and checking the rows found.
     pub index_lookup_ms: u64,
     /// Rows the index matched in the task's fragments, deleted ones included.
@@ -677,13 +680,15 @@ impl ByReferenceCompactionTask {
             .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
             .sum();
         // The index matches -0.0 and 0.0 as one key, the scan by their bytes.
+        // A split the index could not answer more cheaply even with one segment
+        // covering all of it skips loading the index.
         let probe_index = self.key_field_ids.len() == 1
             && !keys.keys.is_empty()
             && dataset
                 .schema()
                 .field_by_id(self.key_field_ids[0])
                 .is_some_and(|field| !field.data_type().is_floating())
-            && (keys.keys.len() as u64).saturating_mul(INDEX_PROBE_RATIO) < split_rows;
+            && index_probe_pays(keys, 1, split_rows);
         let (deleted_rows, scanned_rows) = if probe_index {
             join_through_index(dataset, self.key_field_ids[0], fragments, keys, &mut stats).await?
         } else {
@@ -1678,15 +1683,32 @@ fn split_fragments(fragments: &[Fragment], split_rows: u64) -> Vec<Vec<u64>> {
     splits
 }
 
-/// A join task looks the batch's keys up in the key column's scalar index,
-/// instead of scanning the column, when its fragments hold more than this many
-/// rows per key.
-const INDEX_PROBE_RATIO: u64 = 16;
+/// Cost of looking one key up in one index segment, in units of one key byte
+/// scanned. Calibrated on sustained ingest of three corpora with 8 to 49 byte
+/// string keys and warm index caches: a lookup costs 0.15-0.21 us per key and
+/// segment, a scan about 6 ns per row-format key byte plus 0.1 us per row.
+const INDEX_PROBE_KEY_COST: u64 = 33;
+/// Cost of scanning one row of the key column beyond its key bytes, in the
+/// same units.
+const SCAN_ROW_COST: u64 = 16;
+
+/// Whether looking the batch's keys up in `segments` index segments costs
+/// less than scanning the `covered_rows` rows they cover. The lookup grows
+/// with keys and segments, the scan with rows and key width.
+fn index_probe_pays(keys: &BatchKeys, segments: u64, covered_rows: u64) -> bool {
+    let count = keys.keys.len() as u64;
+    let key_bytes = keys.keys.iter().map(|key| key.len() as u64).sum::<u64>() / count.max(1);
+    count
+        .saturating_mul(segments)
+        .saturating_mul(INDEX_PROBE_KEY_COST)
+        < covered_rows.saturating_mul(SCAN_ROW_COST + key_bytes)
+}
 
 /// [`join_fragments`], answered by the scalar index on the key column for the
 /// fragments its segments cover, and by a scan for the rest: fragments no
 /// segment covers, fragments with an overlay that makes the index stale, and
-/// every fragment when the column has no index that can look keys up.
+/// every fragment when the column has no index that can look keys up or the
+/// lookup would cost more than scanning the rows it covers.
 async fn join_through_index(
     dataset: &Arc<Dataset>,
     key_field_id: i32,
@@ -1744,6 +1766,23 @@ async fn join_through_index(
         return join_fragments(dataset, &pk_ids, scanned, keys, stats).await;
     }
     let covered: RoaringBitmap = indexed.iter().map(|fragment| fragment.id as u32).collect();
+    stats.index_covered_rows = indexed
+        .iter()
+        .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
+        .sum();
+    let searched = segments
+        .iter()
+        .filter(|segment| {
+            segment
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|coverage| coverage.intersection_len(&covered) > 0)
+        })
+        .count();
+    if !index_probe_pays(keys, searched as u64, stats.index_covered_rows) {
+        let all = indexed.into_iter().chain(scanned).collect();
+        return join_fragments(dataset, &pk_ids, all, keys, stats).await;
+    }
 
     let step = Instant::now();
     let metrics = NoOpMetricsCollector;
@@ -1826,7 +1865,7 @@ async fn join_through_index(
         }
     }
     stats.index_fragments = indexed.len();
-    stats.index_segments = segments.len();
+    stats.index_segments = searched;
     stats.index_lookup_ms = elapsed_ms(step);
 
     let (scanned_rows_replaced, scanned_rows) =
