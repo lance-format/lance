@@ -3645,6 +3645,42 @@ impl PrimitiveStructuralEncoder {
         Ok(make_array(builder.build()?))
     }
 
+    /// Removes the nulls that `mask` hides from the children of a struct or fixed-size list.
+    ///
+    /// A child with a visible null keeps all of its nulls. So does a dictionary child, which packed
+    /// structs do not support and whose dictionary can be too empty to hold a key for the null.
+    fn drop_masked_child_nulls(array: &ArrayRef, mask: &NullBuffer) -> Result<ArrayRef> {
+        let (children, mask) = if let Some(array) = array.as_struct_opt() {
+            (array.columns().to_vec(), mask.clone())
+        } else if let Some(array) = array.as_fixed_size_list_opt() {
+            let mask = mask.expand(array.value_length() as usize);
+            (vec![array.values().clone()], mask)
+        } else {
+            return Ok(array.clone());
+        };
+        let children = children
+            .iter()
+            .map(|child| {
+                if child.as_any_dictionary_opt().is_some()
+                    || child.nulls().is_some_and(|nulls| !mask.contains(nulls))
+                {
+                    return Ok(child.to_data());
+                }
+                let child = Self::drop_masked_child_nulls(child, &mask)?.to_data();
+                if child.nulls().is_none() {
+                    return Ok(child);
+                }
+                Ok(child.into_builder().nulls(None).build()?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let array = array
+            .to_data()
+            .into_builder()
+            .child_data(children)
+            .build()?;
+        Ok(make_array(array))
+    }
+
     fn extract_validity(
         mut array: Arc<dyn Array>,
         repdef: &mut RepDefBuilder,
@@ -3658,6 +3694,15 @@ impl PrimitiveStructuralEncoder {
             DataType::Dictionary(_, _) => {
                 array = dict::normalize_dict_nulls(array)?;
                 array = dict::clear_out_of_range_null_keys(array)?;
+                Self::extract_validity_buf(array, repdef, keep_original_array)
+            }
+            // Packed structs do not store child validity. Readers return null children for a null
+            // struct, so drop those nulls and leave only visible ones for the value encoders to
+            // reject.
+            DataType::Struct(_) => {
+                if let Some(validity) = array.nulls().cloned() {
+                    array = Self::drop_masked_child_nulls(&array, &validity)?;
+                }
                 Self::extract_validity_buf(array, repdef, keep_original_array)
             }
             // Extract our validity buf but NOT any child validity bufs. (they will be encoded in

@@ -17,7 +17,7 @@ use object_store::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::blob::{BlobPayloadInventory, prepared_to_logical_blob_schema};
+use crate::blob::prepared_to_logical_blob_schema;
 use crate::paths::DATA_DIR;
 use crate::write::schema::{
     check_write_schema_compatible, convert_stream_to_table_representation,
@@ -25,9 +25,9 @@ use crate::write::schema::{
     validate_external_blob_write_params, validate_format_and_blob_schema,
 };
 use crate::write::{
-    SeedCollector, TargetBaseInfo, WriteMode, WriteParams, WriterOptions,
-    blob_v2_external_base_resolver, open_writer, validate_and_resolve_target_bases_with_primary,
-    validate_row_limits, write_fragments_direct, writes_blob_v2,
+    SeedCollector, TargetBaseInfo, WriteMode, WriteParams, WriterOptions, open_writer,
+    validate_and_resolve_target_bases_with_primary, validate_row_limits, write_fragments_direct,
+    writes_blob_v2,
 };
 use crate::{Table, TableBuilder};
 
@@ -154,9 +154,7 @@ impl<'a> FragmentCreateBuilder<'a> {
                 &prepared.base_path,
             )
             .await?;
-        let created_blob_payloads =
-            writes_blob_v2(prepared.version).then(BlobPayloadInventory::for_write_failure_cleanup);
-        let result = write_fragments_direct(
+        let fragments = write_fragments_direct(
             prepared.version,
             prepared.existing_dataset.as_ref(),
             prepared.object_store,
@@ -168,18 +166,11 @@ impl<'a> FragmentCreateBuilder<'a> {
             SeedCollector::disabled(),
             None,
             None,
-            created_blob_payloads.clone(),
+            None,
             false,
             None,
         )
-        .await;
-        // A successful result hands these payloads to the caller for a later commit.
-        if result.is_err()
-            && let Some(payloads) = created_blob_payloads
-        {
-            payloads.delete_all().await;
-        }
-        let fragments = result?;
+        .await?;
         stage.complete();
         scope.finish();
         Ok(fragments)
@@ -190,9 +181,45 @@ impl<'a> FragmentCreateBuilder<'a> {
         source: impl StreamingWriteSource,
     ) -> Result<PreparedFragmentWrite> {
         let mut params = self.write_params.cloned().unwrap_or_default();
-        let (existing_dataset, version, stream, target_schema) =
+        let (mut existing_dataset, version, stream, target_schema) =
             self.resolve_destination(source, &params).await?;
-        let (stream, schema) = Self::prepare_input(version, stream, target_schema, &params)?;
+        let (stream, mut schema) = Self::prepare_input(version, stream, target_schema, &params)?;
+        let has_blob_v2 = matches!(
+            version,
+            ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+        ) && schema.fields_pre_order().any(|field| field.is_blob_v2());
+        if has_blob_v2 {
+            lance_table::feature_flags::managed_blobs_enabled(&schema)?;
+            if existing_dataset.is_none() {
+                existing_dataset = self.existing_dataset(&params).await?;
+            }
+            if let Some(dataset) = &existing_dataset {
+                if !matches!(params.mode, WriteMode::Overwrite) {
+                    match dataset
+                        .schema()
+                        .metadata
+                        .get(lance_table::feature_flags::MANAGED_BLOBS_META_KEY)
+                    {
+                        Some(value) => {
+                            schema.metadata.insert(
+                                lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                                value.clone(),
+                            );
+                        }
+                        None => {
+                            schema
+                                .metadata
+                                .remove(lance_table::feature_flags::MANAGED_BLOBS_META_KEY);
+                        }
+                    }
+                }
+            } else if matches!(params.mode, WriteMode::Create | WriteMode::Overwrite) {
+                lance_table::feature_flags::enable_managed_blobs_for_new_table(
+                    &mut schema,
+                    version,
+                )?;
+            }
+        }
         params.max_rows_per_group = params.max_rows_per_group.min(params.max_rows_per_file);
         let (object_store, base_path) = self.open_store(&params).await?;
         Ok(PreparedFragmentWrite {
@@ -327,7 +354,13 @@ impl<'a> FragmentCreateBuilder<'a> {
         // The dataset's writer, not a raw file writer: it carries the version's
         // write policies, such as preparing Blob v2 columns for the encoders.
         let external_base_resolver = if writes_blob_v2(version) {
-            blob_v2_external_base_resolver(existing_dataset.as_ref(), &params, &schema).await?
+            crate::write::bases::blob_base_resolver(
+                existing_dataset.as_ref(),
+                &params,
+                &schema,
+                Some((&object_store, &base_path)),
+            )
+            .await?
         } else {
             None
         };

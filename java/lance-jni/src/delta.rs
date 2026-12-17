@@ -185,10 +185,7 @@ fn inner_get_inserted_rows<'local>(
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
     let stream = block_on(delta_guard.inner.get_inserted_rows_with_options(&options))?;
-    let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
-
-    unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
-    Ok(())
+    export_row_stream(stream_addr, stream)
 }
 
 #[unsafe(no_mangle)]
@@ -196,23 +193,26 @@ pub extern "system" fn Java_org_lance_delta_DatasetDelta_nativeGetUpdatedRows<'l
     mut env: JNIEnv<'local>,
     j_delta: JObject<'local>,
     stream_addr: jlong,
+    options: JObject<'local>,
 ) {
-    ok_or_throw_without_return!(env, inner_get_updated_rows(&mut env, j_delta, stream_addr))
+    ok_or_throw_without_return!(
+        env,
+        inner_get_updated_rows(&mut env, j_delta, stream_addr, options)
+    )
 }
 
 fn inner_get_updated_rows<'local>(
     env: &mut JNIEnv,
     j_delta: JObject<'local>,
     stream_addr: jlong,
+    java_options: JObject<'local>,
 ) -> Result<()> {
+    let options = delta_scan_options_from_java(env, &java_options)?;
     let delta_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
-    let stream: DatasetRecordBatchStream = block_on(delta_guard.inner.get_updated_rows())?;
-    let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
-
-    unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
-    Ok(())
+    let stream = block_on(delta_guard.inner.get_updated_rows_with_options(&options))?;
+    export_row_stream(stream_addr, stream)
 }
 
 #[unsafe(no_mangle)]
@@ -235,7 +235,11 @@ fn inner_get_deleted_row_ids<'local>(
     let delta_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDatasetDelta>(&j_delta, NATIVE_DELTA) }?;
 
-    let stream: DatasetRecordBatchStream = block_on(delta_guard.inner.get_deleted_row_ids())?;
+    let stream = block_on(delta_guard.inner.get_deleted_row_ids())?;
+    export_row_stream(stream_addr, stream)
+}
+
+fn export_row_stream(stream_addr: jlong, stream: DatasetRecordBatchStream) -> Result<()> {
     let ffi_stream = to_ffi_arrow_array_stream(widen_stream_for_java(stream), RT.handle().clone())?;
 
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }

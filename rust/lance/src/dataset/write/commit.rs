@@ -491,16 +491,17 @@ impl<'a> CommitBuilder<'a> {
             ));
         };
         dataset.ensure_published()?;
+        let table = self.inner.decision_table().await?;
+        let mut current = dataset.as_ref().clone();
+        (current.table_state, current.manifest, current.refs) = table.into_parts();
         let budget = self.inner.attempt_budget();
-        let template = self.clone();
-        let current = dataset.as_ref().clone();
-        lance_table_runtime::commit::run_decision_loop(
+        Box::pin(lance_table_runtime::commit::run_decision_loop(
             budget,
             current,
             |table| table.manifest.version,
             decide,
             move |table, prepared, max_retries, expected_latest_version| {
-                let mut builder = template.for_dataset(Arc::new(table));
+                let mut builder = self.for_dataset(Arc::new(table));
                 if let Some(max_retries) = max_retries {
                     builder = builder.with_max_retries(max_retries);
                 }
@@ -515,7 +516,7 @@ impl<'a> CommitBuilder<'a> {
             |table, tx| async move {
                 crate::io::commit::check_versions_since_read(&table, &tx, &Default::default()).await
             },
-        )
+        ))
         .await
     }
 

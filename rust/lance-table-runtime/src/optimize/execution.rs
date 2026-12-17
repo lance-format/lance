@@ -112,7 +112,7 @@ async fn prepare_binary_copy<'a>(
         {
             return Ok(false);
         }
-        can_use_binary_copy_current(dataset, options, &mut inputs).await
+        can_use_binary_copy_current(dataset, options, version, &mut inputs).await
     };
     check
         .await
@@ -141,6 +141,7 @@ fn first_binary_copy_version_mismatch(
 async fn can_use_binary_copy_current(
     dataset: &Table,
     options: &CompactionOptions,
+    version: ConcreteFileVersion,
     inputs: &mut BinaryCopyInputs<'_>,
 ) -> Result<bool> {
     let fragments = inputs.fragments;
@@ -172,7 +173,8 @@ async fn can_use_binary_copy_current(
     }
     let ref_fields = &fragments[0].files[0].fields;
     let ref_cols = &fragments[0].files[0].column_indices;
-    let version = dataset.manifest.data_storage_format.lance_file_format();
+    // Nested column layouts differ by file version. This is the write version
+    // chosen for the compaction.
     let (schema_fields, schema_column_indices) =
         lance_file::versions::data_file_columns(version, dataset.schema());
     if ref_fields.as_ref() != schema_fields.as_slice()

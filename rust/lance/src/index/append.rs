@@ -295,6 +295,11 @@ pub async fn tagged_segment_coverage(
                     .map(|bitmap| bitmap & dataset.table_state.fragment_bitmap.as_ref())
                     .unwrap_or_default(),
                 SegmentRemappingPlan::Translate { coverage, .. } => coverage.clone(),
+                SegmentRemappingPlan::V0Merge(_) => {
+                    return Err(Error::internal(
+                        "Found a v0 merge plan in tagged index coverage",
+                    ));
+                }
                 SegmentRemappingPlan::MissingCoverage(_) => {
                     return Err(Error::not_supported(format!(
                         "FRI query coverage is unavailable for staged segment {}",

@@ -35,7 +35,7 @@ use lance_index::vector::v3::subindex::IvfSubIndex;
 use tracing::info;
 
 use super::partition_search::{BatchPartition, PartitionSearchSource, PreparedPartition};
-use super::{IVFIndex, IVFPartitionKey, PartitionEntry};
+use super::{IVFIndex, IVFPartitionKey, PartitionEntry, PqPartitionData, PqPartitionKey};
 use crate::index::PreFilter;
 
 /// `warp` plans the partition reads of IVF searches with WaRP, `off` reads
@@ -191,8 +191,21 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
             if partition_id >= self.ivf.num_partitions() || !seen.insert(partition_id) {
                 continue;
             }
-            let key = IVFPartitionKey::<S, Q>::new(partition_id);
-            match self.index_cache.get_with_key(&key).await {
+            let entry = if Q::quantization_type() == QuantizationType::Product {
+                match self
+                    .index_cache
+                    .get_with_key(&PqPartitionKey::<S>::new(partition_id))
+                    .await
+                {
+                    Some(data) => self.attach_pq_partition(&data).ok(),
+                    None => None,
+                }
+            } else {
+                self.index_cache
+                    .get_with_key(&IVFPartitionKey::<S, Q>::new(partition_id))
+                    .await
+            };
+            match entry {
                 Some(entry) => {
                     metrics.record_index_cache_hit();
                     entries.insert(partition_id, entry);
@@ -216,10 +229,21 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
             metrics.record_part_load();
             // A flat sub-index holds no rows, so this reads nothing.
             let index = self.load_sub_index(partition_id, io_stats.clone()).await?;
-            let entry = Arc::new(PartitionEntry::new(index, storage));
-            self.index_cache
-                .insert_with_key(&IVFPartitionKey::<S, Q>::new(partition_id), entry.clone())
-                .await;
+            let entry = PartitionEntry::new(index, storage);
+            let entry = if Q::quantization_type() == QuantizationType::Product {
+                let data = PqPartitionData::from_entry(entry)?;
+                let entry = self.attach_pq_partition(&data)?;
+                self.index_cache
+                    .insert_with_key(&PqPartitionKey::<S>::new(partition_id), Arc::new(data))
+                    .await;
+                entry
+            } else {
+                let entry = Arc::new(entry);
+                self.index_cache
+                    .insert_with_key(&IVFPartitionKey::<S, Q>::new(partition_id), entry.clone())
+                    .await;
+                entry
+            };
             entries.insert(partition_id, entry);
         }
         Ok(entries)

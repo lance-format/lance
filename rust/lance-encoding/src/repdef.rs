@@ -484,6 +484,24 @@ impl NormalizedStructuralPlan {
         })
     }
 
+    /// Returns the structure of the given top-level rows, as if they were the whole page.
+    pub(crate) fn slice_rows(&self, rows: Range<usize>) -> Self {
+        let mut slots = rows;
+        let layers = self
+            .layers
+            .iter()
+            .map(|layer| {
+                let (layer, child_slots) = layer.slice(slots.clone());
+                slots = child_slots;
+                layer
+            })
+            .collect();
+        Self {
+            layers,
+            dense_all_valid: self.dense_all_valid,
+        }
+    }
+
     fn to_serializer(&self) -> (SerializerContext, Option<u64>) {
         if self.dense_all_valid {
             let def_meaning = self
@@ -664,6 +682,46 @@ impl NormalizedStructuralPlan {
 }
 
 impl RawRepDef {
+    /// Slices this layer and returns the range of slots it covers in the next layer.
+    fn slice(&self, slots: Range<usize>) -> (Self, Range<usize>) {
+        let num_values = slots.len();
+        let slice_validity = |validity: &Option<BooleanBuffer>| {
+            validity
+                .as_ref()
+                .map(|validity| validity.slice(slots.start, num_values))
+        };
+        match self {
+            Self::Validity(desc) => {
+                let layer = Self::Validity(ValidityDesc {
+                    validity: slice_validity(&desc.validity),
+                    num_values,
+                });
+                (layer, slots)
+            }
+            Self::Fsl(desc) => {
+                let layer = Self::Fsl(FslDesc {
+                    validity: slice_validity(&desc.validity),
+                    dimension: desc.dimension,
+                    num_values,
+                });
+                let child_slots = slots.start * desc.dimension..slots.end * desc.dimension;
+                (layer, child_slots)
+            }
+            Self::Offsets(desc) => {
+                let offsets = &desc.offsets[slots.start..=slots.end];
+                let first = offsets[0];
+                let layer = Self::Offsets(OffsetDesc {
+                    offsets: offsets.iter().map(|offset| offset - first).collect(),
+                    validity: slice_validity(&desc.validity),
+                    has_empty_lists: desc.has_empty_lists,
+                    num_values,
+                    num_specials: offsets.windows(2).filter(|w| w[0] == w[1]).count(),
+                });
+                (layer, first as usize..offsets[num_values] as usize)
+            }
+        }
+    }
+
     // Are there any nulls in this layer
     fn has_nulls(&self) -> bool {
         match self {
@@ -3324,7 +3382,73 @@ mod tests {
         SerializedRepDefs, max_visible_level,
     };
 
-    use super::RepDefBuilder;
+    use super::{NormalizedStructuralLayer, NormalizedStructuralPlan, RepDefBuilder};
+
+    /// Slicing rows must give the same structure as building it from sliced arrays.
+    #[test]
+    fn test_slice_rows_matches_sliced_input() {
+        let outer_lengths = [2, 0, 3, 0, 1, 0];
+        let outer_validity = [true, true, true, false, true, true];
+        let inner_lengths = [1, 0, 2, 0, 1, 2];
+        let inner_validity = [true, false, true, true, true, true];
+        let leaf_validity = [true, false, true, false, false, true];
+        let offsets =
+            |lengths: &[usize]| OffsetBuffer::<i32>::from_lengths(lengths.iter().copied());
+        let build = |rows: std::ops::Range<usize>| {
+            let outer = |end: usize| outer_lengths[..end].iter().sum::<usize>();
+            let lists = outer(rows.start)..outer(rows.end);
+            let inner = |end: usize| inner_lengths[..end].iter().sum::<usize>();
+            let structs = inner(lists.start)..inner(lists.end);
+            let mut builder = RepDefBuilder::default();
+            builder.add_offsets(
+                offsets(&outer_lengths[rows.clone()]),
+                Some(NullBuffer::from(outer_validity[rows].to_vec())),
+            );
+            builder.add_offsets(
+                offsets(&inner_lengths[lists.clone()]),
+                Some(NullBuffer::from(inner_validity[lists].to_vec())),
+            );
+            builder.add_fsl(
+                Some(NullBuffer::from(leaf_validity[structs.clone()].to_vec())),
+                2,
+                structs.len(),
+            );
+            builder.add_no_null(structs.len() * 2);
+            RepDefBuilder::normalize(vec![builder])
+        };
+
+        let describe = |plan: &NormalizedStructuralPlan| {
+            let layers = plan.layers().map(|layer| match layer {
+                NormalizedStructuralLayer::List {
+                    offsets,
+                    validity,
+                    num_slots,
+                } => (offsets.to_vec(), validity.cloned(), num_slots),
+                NormalizedStructuralLayer::Validity {
+                    validity,
+                    num_slots,
+                } => (vec![], validity.cloned(), num_slots),
+                NormalizedStructuralLayer::FixedSizeList {
+                    validity,
+                    dimension,
+                    num_slots,
+                } => (vec![dimension as i64], validity.cloned(), num_slots),
+            });
+            let specials = plan.layers.iter().map(|layer| layer.num_specials());
+            layers.zip(specials).collect::<Vec<_>>()
+        };
+
+        let page = build(0..outer_lengths.len());
+        for start in 0..=outer_lengths.len() {
+            for end in start..=outer_lengths.len() {
+                assert_eq!(
+                    describe(&page.slice_rows(start..end)),
+                    describe(&build(start..end)),
+                    "rows {start}..{end}"
+                );
+            }
+        }
+    }
 
     /// `def_meaning` is leaf-first, so only the layers ahead of the first list sit
     /// underneath it.  Counting nullable layers *past* the list makes a decoder treat

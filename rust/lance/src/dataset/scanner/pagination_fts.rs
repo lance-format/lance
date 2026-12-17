@@ -53,7 +53,7 @@ use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
 use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
 
 use super::Scanner;
-use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details};
+use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details, normalize_fts_query};
 use super::metadata::{CountSource, MetadataExecutionError, QueryResult};
 use super::pagination::{CursorState, PageRequest, PageTokenV1, encode_page_token};
 use super::pagination_exec::{encode_len_bytes, pagination_err};
@@ -326,7 +326,13 @@ impl Scanner {
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
     ) -> Result<Option<FtsSearchResults<(u64, f32)>>> {
-        let (column, leaf, is_phrase) = match &resolved_fts.query {
+        let was_unwrapped_boolean = !matches!(
+            &resolved_fts.query,
+            FtsQuery::Match(_) | FtsQuery::Phrase(_)
+        );
+        let mut normalized_query = resolved_fts.query.clone();
+        normalize_fts_query(&mut normalized_query);
+        let (column, leaf, is_phrase) = match &normalized_query {
             FtsQuery::Match(m) if m.boost.is_finite() && m.boost > 0.0 => {
                 let Some(col) = m.column.as_deref() else {
                     return Ok(None);
@@ -423,6 +429,14 @@ impl Scanner {
                 context,
             )
             .await;
+        }
+
+        // Preserve BM25 statistics and cursor continuity for a root Boolean
+        // unwrapped to a single leaf on partial index coverage: Path 3A's mixed
+        // arm uses shared indexed+unindexed corpus stats, whereas Boolean
+        // queries stay on Path 3B's per-arm/hybrid stats domain.
+        if was_unwrapped_boolean {
+            return Ok(None);
         }
 
         let Some(indexed_search) =

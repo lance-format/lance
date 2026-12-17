@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import operator
 from dataclasses import dataclass
 from typing import IO, Any, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -585,18 +586,28 @@ class BlobFile(io.BufferedIOBase):
             return self._raw.readall()
         if size == 0:
             return b""
-        buf = bytearray(size)
-        n = self.readinto(buf)
-        if n == size:
-            return bytes(buf)
-        return bytes(buf[:n])
+
+        size = operator.index(size)
+        first = self.inner._read_up_to(size)
+        if len(first) == size or not first:
+            return first
+
+        chunks = [first]
+        remaining = size - len(first)
+        while remaining:
+            chunk = self.inner._read_up_to(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
 
     def read1(self, size: int = -1) -> bytes:
         if self.closed:
             raise ValueError("read of closed file")
         if size is None or size < 0:
             size = io.DEFAULT_BUFFER_SIZE
-        return self._raw.read(size)
+        return self.inner._read_up_to(size)
 
     def readall(self) -> bytes:
         if self.closed:

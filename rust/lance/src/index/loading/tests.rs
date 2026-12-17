@@ -6,9 +6,12 @@ use crate::index::tests::support::*;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::field_dependencies::input_field_ids;
+use crate::session::Session;
 use crate::utils::test::serializing_cache::SerializingCacheBackend;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_data_to_tmp};
 use all_asserts::assert_ge;
@@ -20,10 +23,14 @@ use lance_core::cache::CacheNamespace;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
 use lance_index::IndexType;
+use lance_index::metrics::LocalMetricsCollector;
 use lance_index::scalar::BuiltinIndexType;
 use lance_index::scalar::ScalarIndexParams;
+use lance_index::vector::bq::RQBuildParams;
+use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
+use lance_index::vector::sq::builder::SQBuildParams;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
 use lance_linalg::distance::DistanceType;
 use rstest::rstest;
@@ -85,6 +92,176 @@ async fn test_cold_ivf_initialization_trace() {
     }
     assert!(opens.next().is_none(), "warm open repeated initialization");
     assert!(output.lines().any(|line| line.contains("prepare_us=")));
+}
+
+#[tokio::test]
+async fn test_vector_index_open_ticket_cleanup() {
+    let opens = VectorIndexOpens::default();
+    let key = InternalCacheKey::from_bytes([1; 16]);
+    let other_key = InternalCacheKey::from_bytes([2; 16]);
+    let owner = opens.ticket(key);
+    let guard = owner.state.lock().await;
+    let waiting = opens.ticket(key);
+    let other = opens.ticket(other_key);
+    assert!(other.state.try_lock().is_ok());
+    assert!(waiting.state.try_lock().is_err());
+
+    // Cancelling a waiting open leaves the owner's ticket active.
+    {
+        let mut blocked = Box::pin(waiting.state.lock());
+        assert!(futures::poll!(&mut blocked).is_pending());
+    }
+    drop(waiting);
+    assert_eq!(opens.0.lock().unwrap()[&key].callers, 1);
+
+    drop(guard);
+    drop(owner);
+    assert!(!opens.0.lock().unwrap().contains_key(&key));
+    drop(other);
+    assert!(opens.0.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case::ivf_rq(VectorIndexParams::ivf_rq(2, 5, DistanceType::Cosine))]
+#[case::ivf_flat(VectorIndexParams::with_ivf_flat_params(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+))]
+#[case::ivf_pq(VectorIndexParams::with_ivf_pq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+    PQBuildParams {
+        num_sub_vectors: 4,
+        num_bits: 4,
+        max_iters: 2,
+        ..Default::default()
+    },
+))]
+#[case::ivf_sq(VectorIndexParams::with_ivf_sq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+    SQBuildParams::default(),
+))]
+#[case::ivf_hnsw_flat(VectorIndexParams::ivf_hnsw(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+    HnswBuildParams::default().max_level(1).num_edges(4).ef_construction(16),
+))]
+#[case::ivf_hnsw_pq(VectorIndexParams::with_ivf_hnsw_pq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+    HnswBuildParams::default().max_level(1).num_edges(4).ef_construction(16),
+    PQBuildParams {
+        num_sub_vectors: 4,
+        num_bits: 4,
+        max_iters: 2,
+        ..Default::default()
+    },
+))]
+#[case::ivf_hnsw_rq(VectorIndexParams::with_ivf_hnsw_rq_params(
+    DistanceType::Cosine,
+    IvfBuildParams::new(2),
+    HnswBuildParams::default().max_level(1).num_edges(4).ef_construction(16),
+    RQBuildParams::new(5),
+))]
+#[case::ivf_hnsw_sq(VectorIndexParams::with_ivf_hnsw_sq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(2),
+    HnswBuildParams::default().max_level(1).num_edges(4).ef_construction(16),
+    SQBuildParams::default(),
+))]
+#[tokio::test]
+async fn test_concurrent_cold_ivf_open_reads_one_index_state(#[case] params: VectorIndexParams) {
+    async fn open_index_from_shared_session(
+        uri: &str,
+        version: u64,
+        index: &IndexMetadata,
+        metric_type: DistanceType,
+        num_opens: usize,
+    ) -> (usize, usize, u64, Vec<usize>) {
+        let session = Arc::new(Session::default());
+        let mut datasets = Vec::with_capacity(num_opens);
+        for _ in 0..num_opens {
+            let dataset = DatasetBuilder::from_uri(uri)
+                .with_version(version)
+                .with_session(session.clone())
+                .load()
+                .await
+                .unwrap();
+            datasets.push(dataset);
+        }
+        let store = &datasets[0].table_state.object_store;
+        assert!(
+            datasets
+                .iter()
+                .all(|dataset| Arc::ptr_eq(store, &dataset.table_state.object_store))
+        );
+        // Count index opens after the per-task dataset handles are ready.
+        store.io_stats_incremental();
+        let barrier = tokio::sync::Barrier::new(num_opens);
+        let metrics = LocalMetricsCollector::default();
+        let partitions = futures::future::join_all(datasets.iter().map(|dataset| {
+            let barrier = &barrier;
+            let metrics = &metrics;
+            async move {
+                barrier.wait().await;
+                let index = dataset
+                    .open_vector_index_from_metadata_for_query("vector", index, metrics)
+                    .await
+                    .unwrap();
+                assert_eq!(index.metric_type(), metric_type);
+                index.total_partitions()
+            }
+        }))
+        .await;
+
+        let stats = store.io_stats_incremental();
+        let dir = datasets[0]
+            .indice_files_dir(index)
+            .unwrap()
+            .join(index.uuid.to_string());
+        let pread_sizes: Vec<_> = stats
+            .requests
+            .iter()
+            .filter(|request| request.path.prefix_matches(&dir))
+            .filter_map(|request| request.range.as_ref())
+            .map(|range| range.end - range.start)
+            .collect();
+        (
+            metrics.index_loads.load(Ordering::Relaxed),
+            pread_sizes.len(),
+            pread_sizes.into_iter().sum(),
+            partitions,
+        )
+    }
+
+    let tmp_dir = TempStrDir::default();
+    let uri = tmp_dir.as_str();
+    let mut dataset = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(64.into()))
+        .into_dataset(uri, FragmentCount::from(2), FragmentRowCount::from(128))
+        .await
+        .unwrap();
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let version = dataset.version().version;
+    let index = dataset.load_indices().await.unwrap()[0].clone();
+
+    let cold = open_index_from_shared_session(uri, version, &index, params.metric_type, 1).await;
+    assert_eq!(cold.0, 1);
+    assert!(cold.1 > 0 && cold.2 > 0);
+
+    let concurrent =
+        open_index_from_shared_session(uri, version, &index, params.metric_type, 9).await;
+    assert_eq!(
+        (concurrent.0, concurrent.1, concurrent.2),
+        (cold.0, cold.1, cold.2),
+        "(physical index loads, index preads, index bytes) must match one cold open"
+    );
+    assert_ne!(cold.3[0], 0);
+    assert_eq!(concurrent.3, vec![cold.3[0]; 9]);
 }
 
 #[tokio::test]

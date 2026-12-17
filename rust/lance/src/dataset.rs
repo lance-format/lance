@@ -4,7 +4,7 @@
 //! Lance Dataset
 //!
 
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
 use chrono::{DateTime, Duration, Utc};
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -227,6 +227,31 @@ fn deep_clone_copy_parallelism(
     } else {
         configured_io_parallelism.min(DEFAULT_MAX_STREAM_COPY_PARALLELISM)
     }
+}
+
+/// Bound concurrent deep-clone copies from `source` to `target`.
+fn deep_clone_copy_parallelism_for_stores(
+    source: &ObjectStore,
+    target: &ObjectStore,
+) -> Result<usize> {
+    // Provider-native copy can fall back to streaming for large objects, so every
+    // non-direct-local transfer stays within the bounded file-copy window.
+    let uses_streaming_copy = !(source.has_direct_local_paths() && target.has_direct_local_paths());
+    let stream_copy_parallelism = match std::env::var("LANCE_DEEP_CLONE_STREAM_CONCURRENCY") {
+        Ok(value) => Some(parse_deep_clone_stream_concurrency(&value)?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(value)) => {
+            return Err(Error::invalid_input(format!(
+                "LANCE_DEEP_CLONE_STREAM_CONCURRENCY must be valid UTF-8 and a positive \
+                 integer, got {value:?}"
+            )));
+        }
+    };
+    Ok(deep_clone_copy_parallelism(
+        source.io_parallelism(),
+        uses_streaming_copy,
+        stream_copy_parallelism,
+    ))
 }
 
 // We default to 6GB for the index cache, since indices are often large but
@@ -1270,16 +1295,26 @@ impl Dataset {
 
     /// Restore the currently checked out version of the dataset as the latest version.
     pub async fn restore(&mut self) -> Result<()> {
+        self.restore_with_transaction_properties(None).await
+    }
+
+    /// Restore the currently checked out version of the dataset as the latest version,
+    /// attaching optional transaction properties to the restore commit.
+    pub async fn restore_with_transaction_properties(
+        &mut self,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         let (latest_manifest, _) = self.latest_manifest().await?;
         let latest_version = latest_manifest.version;
 
-        let transaction = Transaction::new(
+        let transaction = TransactionBuilder::new(
             latest_version,
             Operation::Restore {
                 version: self.manifest.version,
             },
-            None,
-        );
+        )
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
 
         self.apply_commit(transaction, &Default::default(), &Default::default())
             .await?;
@@ -1318,13 +1353,26 @@ impl Dataset {
     /// }
     /// ```
     pub async fn restore_from(&mut self, expected_latest_version: u64) -> Result<()> {
-        let transaction = Transaction::new(
+        self.restore_from_with_transaction_properties(expected_latest_version, None)
+            .await
+    }
+
+    /// Restore the currently checked out version if `expected_latest_version`
+    /// is still the dataset's latest version, attaching optional transaction
+    /// properties to the restore commit.
+    pub async fn restore_from_with_transaction_properties(
+        &mut self,
+        expected_latest_version: u64,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        let transaction = TransactionBuilder::new(
             expected_latest_version,
             Operation::Restore {
                 version: self.manifest.version,
             },
-            None,
-        );
+        )
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
         self.apply_commit_with_expected_latest_version(
             transaction,
             &Default::default(),
@@ -1399,7 +1447,8 @@ impl Dataset {
     ///
     /// # Returns
     ///
-    /// * `RemovalStats` - Statistics about the removal operation
+    /// * `RemovalStats` - Statistics only. To observe warnings about skipped blob
+    ///   deletions, use [`Self::cleanup`] and [`CleanupOperation::execute_with_report`].
     #[instrument(level = "debug", skip(self))]
     pub fn cleanup_with_policy(
         &self,
@@ -1687,16 +1736,15 @@ impl Dataset {
             .await
     }
 
-    /// Take rows with a maximum number of active fragment-reader data reads in the primary base.
+    /// Take rows with a concurrency limit for primary-base data reads and
+    /// deletion-vector loads used to resolve row offsets.
     ///
     /// Current-format primary-base data and overlay files opened through the
     /// fragment reader share one scheduler with this request ceiling, and
-    /// fragment-reader fanout is capped at `min(store_parallelism, io_parallelism)`.
-    /// This does not increase fragment-reader fanout above the store default, so
-    /// actual concurrency may be lower. Legacy v1 files, additional-base
-    /// schedulers, and auxiliary metadata or lineage reads (such as deletion
-    /// vectors and spilled row-ID or row-version sequences) keep their existing
-    /// schedulers. It must be greater than zero.
+    /// fragment-reader fanout and row-offset deletion-vector loads are each
+    /// capped at `min(store_parallelism, io_parallelism)`. Legacy v1 files,
+    /// additional-base data reads, and other auxiliary metadata or lineage
+    /// reads use their own schedulers. The limit must be greater than zero.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -1864,6 +1912,42 @@ impl Dataset {
         self.table_view()
             .to_table()
             .take_blobs_by_addresses(row_addrs, column)
+            .await
+    }
+
+    /// Locate [BlobFile]s from blob v2 descriptors already read from `column`.
+    ///
+    /// The take methods return one blob per row, so they cannot reach the
+    /// items of a list of blobs. Scan such a column as descriptors with
+    /// `with_row_address()`, flatten its items, and pass each one with the
+    /// address of the row that holds it. `column` is the path of the blob
+    /// field itself, such as `images.item`. The result follows
+    /// `descriptions`, with `None` for a null descriptor.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{Array, StructArray};
+    /// # use lance::dataset::Dataset;
+    /// # use lance::Result;
+    /// # async fn example(
+    /// #     dataset: Arc<Dataset>,
+    /// #     items: &StructArray,
+    /// #     row_addrs: &[u64],
+    /// # ) -> Result<()> {
+    /// let blobs = dataset.locate_blobs("images.item", items, row_addrs).await?;
+    /// assert_eq!(blobs.len(), items.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn locate_blobs(
+        self: &Arc<Self>,
+        column: impl AsRef<str>,
+        descriptions: &StructArray,
+        row_addrs: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.table_view()
+            .to_table()
+            .locate_blobs(column, descriptions, row_addrs)
             .await
     }
 
@@ -3627,6 +3711,7 @@ impl Dataset {
     ///
     /// Object-store streaming defaults to at most four concurrent file copies;
     /// `LANCE_DEEP_CLONE_STREAM_CONCURRENCY` overrides that limit for this operation.
+    /// The same bound applies to Managed Blob copies.
     pub async fn deep_clone(
         &mut self,
         target_path: &str,
@@ -3674,28 +3759,12 @@ impl Dataset {
         )
         .await?;
 
-        let configured_io_parallelism = src_ds.table_state.object_store.io_parallelism();
-        // Provider-native copy can fall back to streaming for large objects, so every
-        // non-direct-local transfer stays within the bounded file-copy window.
-        let uses_streaming_copy = !(src_ds.table_state.object_store.has_direct_local_paths()
-            && target_store.has_direct_local_paths());
-        let stream_copy_parallelism = match std::env::var("LANCE_DEEP_CLONE_STREAM_CONCURRENCY") {
-            Ok(value) => Some(parse_deep_clone_stream_concurrency(&value)?),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(value)) => {
-                return Err(Error::invalid_input(format!(
-                    "LANCE_DEEP_CLONE_STREAM_CONCURRENCY must be valid UTF-8 and a positive \
-                     integer, got {value:?}"
-                )));
-            }
-        };
         // Limit the number of concurrently buffered transfers by default while
         // preserving efficient local copies and the operation-specific override.
-        let io_parallelism = deep_clone_copy_parallelism(
-            configured_io_parallelism,
-            uses_streaming_copy,
-            stream_copy_parallelism,
-        );
+        let io_parallelism = deep_clone_copy_parallelism_for_stores(
+            &src_ds.table_state.object_store,
+            &target_store,
+        )?;
         let copy_futures = src_paths
             .iter()
             .map(|(relative_path, source_path, base_id)| {
@@ -3922,7 +3991,26 @@ impl Dataset {
         read_columns: Option<Vec<String>>,
         batch_size: Option<u32>,
     ) -> Result<()> {
-        schema_evolution::add_columns(self, transforms, read_columns, batch_size).await
+        self.add_columns_with_transaction_properties(transforms, read_columns, batch_size, None)
+            .await
+    }
+
+    /// Append new columns to the dataset, attaching optional transaction properties.
+    pub async fn add_columns_with_transaction_properties(
+        &mut self,
+        transforms: NewColumnTransform,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        schema_evolution::add_columns(
+            self,
+            transforms,
+            read_columns,
+            batch_size,
+            transaction_properties,
+        )
+        .await
     }
 
     /// Modify columns in the dataset, changing their name, type, or nullability.
@@ -3934,7 +4022,17 @@ impl Dataset {
     /// it, call [optimize::compact_files()] and then
     /// [cleanup::cleanup_old_versions()] on the dataset.
     pub async fn alter_columns(&mut self, alterations: &[ColumnAlteration]) -> Result<()> {
-        schema_evolution::alter_columns(self, alterations).await
+        self.alter_columns_with_transaction_properties(alterations, None)
+            .await
+    }
+
+    /// Modify columns in the dataset, attaching optional transaction properties.
+    pub async fn alter_columns_with_transaction_properties(
+        &mut self,
+        alterations: &[ColumnAlteration],
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        schema_evolution::alter_columns(self, alterations, transaction_properties).await
     }
 
     /// Remove columns from the dataset.
@@ -3957,8 +4055,18 @@ impl Dataset {
     }
 
     pub async fn drop_columns(&mut self, columns: &[&str]) -> Result<()> {
+        self.drop_columns_with_transaction_properties(columns, None)
+            .await
+    }
+
+    /// Remove columns from the dataset, attaching optional transaction properties.
+    pub async fn drop_columns_with_transaction_properties(
+        &mut self,
+        columns: &[&str],
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         info!(target: TRACE_DATASET_EVENTS, event=DATASET_DROPPING_COLUMN_EVENT, uri = &self.table_state.uri, columns = columns.join(","));
-        schema_evolution::drop_columns(self, columns).await
+        schema_evolution::drop_columns(self, columns, transaction_properties).await
     }
 
     /// Drop columns from the dataset and return updated dataset. Note that this
@@ -3976,8 +4084,9 @@ impl Dataset {
         stream: Box<dyn RecordBatchReader + Send>,
         left_on: &str,
         right_on: &str,
+        transaction_properties: Option<HashMap<String, String>>,
     ) -> Result<()> {
-        merge_join::merge_dataset(self, stream, left_on, right_on).await
+        merge_join::merge_dataset(self, stream, left_on, right_on, transaction_properties).await
     }
 
     /// Merge this dataset with another arrow Table / Dataset, and returns a new version of dataset.
@@ -4006,8 +4115,22 @@ impl Dataset {
         left_on: &str,
         right_on: &str,
     ) -> Result<()> {
+        self.merge_with_transaction_properties(stream, left_on, right_on, None)
+            .await
+    }
+
+    /// Merge another stream of record batches into this dataset, attaching optional
+    /// transaction properties to the merge commit.
+    pub async fn merge_with_transaction_properties(
+        &mut self,
+        stream: impl RecordBatchReader + Send + 'static,
+        left_on: &str,
+        right_on: &str,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         let stream = Box::new(stream);
-        self.merge_impl(stream, left_on, right_on).await
+        self.merge_impl(stream, left_on, right_on, transaction_properties)
+            .await
     }
 
     /// Build independent segments with [`crate::index::CreateIndexBuilder::execute_uncommitted`],

@@ -32,6 +32,7 @@ use lance_core::datatypes::{
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datafusion::exec::ExecutionStatsCallback;
 use lance_datafusion::projection::ProjectionPlan;
+use lance_encoding::decoder::BatchSizeBytesMode;
 use lance_file::reader::FileReaderOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
@@ -335,16 +336,8 @@ impl Scanner {
         &mut self,
         columns: &[(impl AsRef<str>, impl AsRef<str>)],
     ) -> Result<&mut Self> {
-        self.explicit_projection = true;
-        self.projection_plan = ProjectionPlan::from_expressions(self.dataset.clone(), columns)?;
-        if self.legacy_with_row_id {
-            self.projection_plan.include_row_id();
-        }
-        if self.legacy_with_row_addr {
-            self.projection_plan.include_row_addr();
-        }
-        self.apply_blob_handling();
-        Ok(self)
+        let plan = ProjectionPlan::from_expressions(self.dataset.clone(), columns)?;
+        Ok(self.set_projection_plan(plan))
     }
 
     /// Projection by a (possibly partial) schema.
@@ -377,8 +370,13 @@ impl Scanner {
         &mut self,
         projection: &lance_core::datatypes::Schema,
     ) -> Result<&mut Self> {
+        let plan = ProjectionPlan::from_schema(self.dataset.clone(), projection)?;
+        Ok(self.set_projection_plan(plan))
+    }
+
+    pub(in crate::dataset) fn set_projection_plan(&mut self, plan: ProjectionPlan) -> &mut Self {
         self.explicit_projection = true;
-        self.projection_plan = ProjectionPlan::from_schema(self.dataset.clone(), projection)?;
+        self.projection_plan = plan;
         if self.legacy_with_row_id {
             self.projection_plan.include_row_id();
         }
@@ -386,7 +384,7 @@ impl Scanner {
             self.projection_plan.include_row_addr();
         }
         self.apply_blob_handling();
-        Ok(self)
+        self
     }
 
     /// Set whether the SQL filter runs before vector top-k selection (default: false).
@@ -1752,13 +1750,17 @@ impl Scanner {
                 .as_deref()
                 .cloned()
         });
-        let budget = self
+        if let Some(budget) = self
             .batch_size_bytes
             .or_else(|| base.as_ref().and_then(|options| options.batch_size_bytes))
-            .or_else(|| self.automatic_batch_size_bytes());
-        if let Some(budget) = budget {
+        {
             let mut options = base.unwrap_or_default();
             options.batch_size_bytes = Some(budget);
+            Some(options)
+        } else if let Some(budget) = self.automatic_batch_size_bytes() {
+            let mut options = base.unwrap_or_default();
+            options.batch_size_bytes = Some(budget);
+            options.decoder_config.batch_size_bytes_mode = BatchSizeBytesMode::Feedback;
             Some(options)
         } else {
             base
@@ -2096,8 +2098,107 @@ mod tests {
         let mut narrow_scan = cold_ds.scan();
         narrow_scan.project(&["narrow"])?;
         assert_eq!(narrow_scan.automatic_batch_size_bytes(), Some(16 << 20));
+        let auto_opts = narrow_scan.resolved_file_reader_options().unwrap();
+        assert_eq!(auto_opts.batch_size_bytes, Some(16 << 20));
+        assert_eq!(
+            auto_opts.decoder_config.batch_size_bytes_mode,
+            BatchSizeBytesMode::Feedback
+        );
+
+        let mut explicit_scan = cold_ds.scan();
+        explicit_scan.project(&["narrow"])?;
+        explicit_scan.batch_size_bytes(16 << 20);
+        let explicit_opts = explicit_scan.resolved_file_reader_options().unwrap();
+        assert_eq!(explicit_opts.batch_size_bytes, Some(16 << 20));
+        assert_eq!(
+            explicit_opts.decoder_config.batch_size_bytes_mode,
+            BatchSizeBytesMode::Strict
+        );
+
         assert_eq!(narrow_scan.try_into_batch().await?.num_rows(), 512);
         assert_eq!(narrow_scan.automatic_batch_size_bytes(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_3_default_scan_wide_lists_and_explicit_fsst_avoid_single_row_collapse() -> Result<()>
+    {
+        use arrow_array::builder::{Int64Builder, ListBuilder};
+
+        // 1) Wide List<Int64> table (80 cols x 256 rows x 32 ints/row = ~5 MiB total)
+        // scanned with default automatic byte batching (16 MiB target): whole-chunk
+        // repeated_bytes bounds summed across all 80 columns exceed 16 MiB even for 1 row,
+        // so strict pre-decode gating would collapse into 256 single-row batches, while
+        // automatic Feedback mode must keep normal multi-row batching.
+        let num_rows = 256;
+        let items_per_list = 32;
+        let columns: Vec<(String, ArrayRef)> = (0..80)
+            .map(|col| {
+                let mut builder = ListBuilder::new(Int64Builder::new());
+                for row in 0..num_rows {
+                    for item in 0..items_per_list {
+                        builder
+                            .values()
+                            .append_value((col * 100_000 + row * 100 + item) as i64);
+                    }
+                    builder.append(true);
+                }
+                (format!("c{col}"), Arc::new(builder.finish()) as ArrayRef)
+            })
+            .collect();
+        let wide_batch = RecordBatch::try_from_iter(columns)?;
+        let wide_dir = TempStrDir::default();
+        let wide_ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(wide_batch.clone())], wide_batch.schema()),
+            &wide_dir,
+            Some(WriteParams::with_storage_version(LanceFileVersion::V2_3)),
+        )
+        .await?;
+        let cold_wide = DatasetBuilder::from_uri(wide_ds.uri()).load().await?;
+        let default_scan = cold_wide.scan();
+        let resolved = default_scan.resolved_file_reader_options().unwrap();
+        assert_eq!(resolved.batch_size_bytes, Some(16 << 20));
+        assert_eq!(
+            resolved.decoder_config.batch_size_bytes_mode,
+            BatchSizeBytesMode::Feedback
+        );
+        let wide_batches: Vec<RecordBatch> =
+            default_scan.try_into_stream().await?.try_collect().await?;
+        assert!(
+            wide_batches.len() <= 2,
+            "default V2.3 wide-list scan collapsed into {} batches",
+            wide_batches.len()
+        );
+        assert_eq!(
+            arrow_select::concat::concat_batches(&wide_batch.schema(), &wide_batches)?,
+            wide_batch
+        );
+
+        // 2) V2.3 FSST string column scanned with an explicit strict batch_size_bytes
+        // must use range byte bounds instead of falling back to 1 row per batch.
+        let text = "the quick brown fox jumps over the lazy dog repeated text for fsst compression";
+        let strings = StringArray::from_iter_values((0..512).map(|i| format!("{text}-{i:04}")));
+        let fsst_batch = RecordBatch::try_from_iter([("text", Arc::new(strings) as ArrayRef)])?;
+        let fsst_dir = TempStrDir::default();
+        let fsst_ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(fsst_batch.clone())], fsst_batch.schema()),
+            &fsst_dir,
+            Some(WriteParams::with_storage_version(LanceFileVersion::V2_3)),
+        )
+        .await?;
+        let mut strict_scan = fsst_ds.scan();
+        strict_scan.batch_size_bytes(16 << 20);
+        let fsst_batches: Vec<RecordBatch> =
+            strict_scan.try_into_stream().await?.try_collect().await?;
+        assert!(
+            fsst_batches.len() <= 4,
+            "explicit strict batch_size_bytes on V2.3 FSST collapsed into {} batches",
+            fsst_batches.len()
+        );
+        assert_eq!(
+            arrow_select::concat::concat_batches(&fsst_batch.schema(), &fsst_batches)?,
+            fsst_batch
+        );
         Ok(())
     }
 

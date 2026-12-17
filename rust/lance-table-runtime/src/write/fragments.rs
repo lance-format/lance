@@ -22,11 +22,11 @@ use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
-use lance_table::format::Fragment;
+use lance_table::format::{DataFile, Fragment};
 use object_store::path::Path;
 use tracing::info;
 
-use super::bases::blob_v2_external_base_resolver;
+use super::bases::blob_base_resolver;
 use super::dictionary_budget::DictionaryValueBudget;
 use super::file::{GenericWriter, WriterOptions, open_writer};
 use super::schema::{
@@ -125,12 +125,14 @@ where
     // for its byte or dictionary budget the remaining chunks no longer line up
     // with the file boundaries and must be cut at the room left.
     let caps_rows_within_a_file = !matches!(version, ConcreteFileVersion::V1);
+    let local_blob_payloads =
+        (!has_preassigned_file_name).then(BlobPayloadInventory::for_write_failure_cleanup);
     let options = WriterOptions {
         source_store_registry: dataset
             .map(|ds| ds.session().store_registry())
             .unwrap_or_else(|| params.store_registry()),
         preassigned_data_file_name,
-        created_blob_payloads,
+        created_blob_payloads: local_blob_payloads.clone(),
         ..WriterOptions::from_params(&params, external_base_resolver)
     };
     let cleanup_bases = target_bases_info.clone();
@@ -431,8 +433,17 @@ where
                     .map(|(name, id)| (name.as_str(), *id)),
             )
             .await;
+            if let Some(local_blob_payloads) = local_blob_payloads {
+                local_blob_payloads.delete_all().await;
+            }
         }
         return Err(error);
+    }
+
+    if let (Some(caller_payloads), Some(local_payloads)) =
+        (created_blob_payloads, local_blob_payloads)
+    {
+        caller_payloads.extend_from(&local_payloads);
     }
 
     Ok(fragments)
@@ -458,6 +469,23 @@ pub async fn cleanup_data_fragments(
     cleanup_fragment_files(object_store, base_dir, target_bases, fragments, None).await;
 }
 
+/// Remove uncommitted data files (for example column-patch files) and their
+/// associated Blob v2 sidecar directories.
+///
+/// Must only be called before commit or after confirmed `NotPublished` failure.
+pub async fn cleanup_data_files(
+    object_store: &ObjectStore,
+    base_dir: &Path,
+    target_bases: Option<&[TargetBaseInfo]>,
+    files: &[DataFile],
+) {
+    let entries: Vec<(&str, Option<u32>)> = files
+        .iter()
+        .map(|file| (file.path.as_str(), file.base_id))
+        .collect();
+    cleanup_written_file_entries(object_store, base_dir, target_bases, &entries).await;
+}
+
 async fn cleanup_fragment_files(
     object_store: &ObjectStore,
     base_dir: &Path,
@@ -465,19 +493,29 @@ async fn cleanup_fragment_files(
     fragments: &[Fragment],
     unfinished_file: Option<(&str, Option<u32>)>,
 ) {
-    let data_dir = base_dir.clone().join(DATA_DIR);
-    let mut skipped_external = 0usize;
     // Deliberately not `referenced_lance_files()`: callers decide which
     // files belong to the failed write. `schema_evolution` passes a live
     // fragment whose `files` it narrowed to the newly written ones while
     // leaving `overlays` untouched, so including overlays here would delete
     // live data.
-    let files = fragments
+    let entries: Vec<(&str, Option<u32>)> = fragments
         .iter()
         .flat_map(|fragment| &fragment.files)
         .map(|file| (file.path.as_str(), file.base_id))
-        .chain(unfinished_file);
-    for (name, base_id) in files {
+        .chain(unfinished_file)
+        .collect();
+    cleanup_written_file_entries(object_store, base_dir, target_bases, &entries).await;
+}
+
+async fn cleanup_written_file_entries(
+    object_store: &ObjectStore,
+    base_dir: &Path,
+    target_bases: Option<&[TargetBaseInfo]>,
+    files: &[(&str, Option<u32>)],
+) {
+    let data_dir = base_dir.clone().join(DATA_DIR);
+    let mut skipped_external = 0usize;
+    for &(name, base_id) in files {
         let (store, file_dir) = if let Some(base_id) = base_id {
             match target_bases.and_then(|bases| bases.iter().find(|b| b.base_id == base_id)) {
                 Some(base_info) => {
@@ -842,7 +880,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     };
     let external_base_resolver = match version {
         ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            blob_v2_external_base_resolver(dataset, &params, schema).await?
+            blob_base_resolver(dataset, &params, schema, Some((&object_store, base_dir))).await?
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
     };
@@ -933,11 +971,30 @@ mod tests {
                 .with_inline_size_threshold(1)
                 .with_dedicated_size_threshold(NonZeroUsize::new(2).unwrap()),
         );
-        RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![field])),
-            vec![blobs.finish().unwrap()],
-        )
-        .unwrap()
+        let schema = ArrowSchema::new_with_metadata(
+            vec![field],
+            std::collections::HashMap::from([(
+                lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                "false".to_string(),
+            )]),
+        );
+        RecordBatch::try_new(Arc::new(schema), vec![blobs.finish().unwrap()]).unwrap()
+    }
+
+    fn managed_blob_batch(payloads: &[&[u8]]) -> RecordBatch {
+        let mut blobs = BlobArrayBuilder::new(payloads.len());
+        for payload in payloads {
+            blobs.push_bytes(payload).unwrap();
+        }
+        let field = blob_field_with_options(
+            "blob",
+            true,
+            BlobFieldOptions::default()
+                .with_inline_size_threshold(1)
+                .with_dedicated_size_threshold(NonZeroUsize::new(8).unwrap()),
+        );
+        let schema = ArrowSchema::new(vec![field]);
+        RecordBatch::try_new(Arc::new(schema), vec![blobs.finish().unwrap()]).unwrap()
     }
 
     async fn data_file_paths(store: &ObjectStore, dir: &Path) -> BTreeSet<Path> {
@@ -1084,7 +1141,7 @@ mod tests {
                 batch.schema_ref().as_ref().clone().with_metadata(
                     [(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())].into(),
                 );
-            batch.with_schema(Arc::new(schema)).unwrap()
+            RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec()).unwrap()
         };
         let committed_version = if matches!(mode, WriteMode::Append) {
             let table = InsertBuilder::new(uri)
@@ -1167,6 +1224,90 @@ mod tests {
         } else {
             assert!(!table_dir.join("_versions").exists());
         }
+    }
+
+    #[rstest::rstest]
+    #[case::primary(None)]
+    #[case::external_dataset_root(Some(true))]
+    #[case::external_data_dir(Some(false))]
+    #[tokio::test]
+    async fn stream_error_cleans_up_managed_blob_payloads(
+        #[case] external_is_dataset_root: Option<bool>,
+    ) {
+        let committed = managed_blob_batch(&[b"pack", b"committed dedicated"]);
+        let table = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_3),
+                max_rows_per_file: 1,
+                ..Default::default()
+            })
+            .execute(vec![committed])
+            .await
+            .unwrap();
+        let primary_store = table.object_store(None).await.unwrap();
+        let primary_blobs_dir = table.state.base.clone().join(crate::paths::BLOBS_DIR);
+        let committed_blobs = data_file_paths(&primary_store, &primary_blobs_dir).await;
+        assert_eq!(committed_blobs.len(), 2);
+
+        let target = external_is_dataset_root.map(|is_dataset_root| TargetBaseInfo {
+            base_id: 1,
+            object_store: Arc::new(ObjectStore::memory()),
+            base_dir: Path::from("external"),
+            is_dataset_root,
+        });
+        let (write_store, write_blobs_dir) = match &target {
+            Some(base) => (
+                base.object_store.clone(),
+                base.base_dir.clone().join(crate::paths::BLOBS_DIR),
+            ),
+            None => (primary_store.clone(), primary_blobs_dir.clone()),
+        };
+        let before_blobs = data_file_paths(&write_store, &write_blobs_dir).await;
+        let batch = managed_blob_batch(&[b"p1", b"dedicated uncommitted"]);
+        let arrow_schema = batch.schema();
+        let stream = futures::stream::iter([Ok(batch)]).chain(futures::stream::once({
+            let (store, dir, before) = (
+                write_store.clone(),
+                write_blobs_dir.clone(),
+                before_blobs.clone(),
+            );
+            async move {
+                let paths = data_file_paths(&store, &dir).await;
+                assert!(
+                    paths.difference(&before).count() >= 2,
+                    "first batch must have flushed managed _blobs/*.blob payloads before failure"
+                );
+                Err(Error::invalid_input("late batch failed"))
+            }
+        }));
+        let error = write_fragments(
+            ConcreteFileVersion::V2_3,
+            Some(&table),
+            primary_store.clone(),
+            &table.state.base,
+            table.schema().clone(),
+            Box::pin(RecordBatchStreamAdapter::new(arrow_schema, stream)),
+            WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file: 2,
+                ..Default::default()
+            },
+            FragmentWriteOptions {
+                target_bases_info: target.map(|base| vec![base]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("late batch failed"), "{error}");
+        assert_eq!(
+            data_file_paths(&write_store, &write_blobs_dir).await,
+            before_blobs
+        );
+        assert_eq!(
+            data_file_paths(&primary_store, &primary_blobs_dir).await,
+            committed_blobs
+        );
     }
 
     struct FailOnFinish {
