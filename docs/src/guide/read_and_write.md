@@ -726,9 +726,9 @@ manifests from Lance 0.16 and earlier can contain. A plan holds at most
 Use `Scanner::plan_aggregate_splits` for `COUNT(*)`, `COUNT(column)`,
 `SUM`, `MIN`, `MAX` and `AVG`, with or without `GROUP BY`. The byte cap
 counts files needed by the group keys, aggregate inputs and filters.
-Other scan split restrictions still apply. Aggregates with multi-argument
-`DISTINCT` or `ORDER BY` are unsupported. Floating-point sums and means
-can round differently across splits.
+Other scan split restrictions still apply. Aggregates with `ORDER BY`
+are unsupported. Floating-point sums and means can round differently
+across splits.
 
 Each worker opens the same dataset version and configures the same
 scanner. It sends every batch from `execute_aggregate_split` to the
@@ -737,12 +737,25 @@ a group with values `[2, 4]` on one worker and `[12]` on another has
 a total of 18 and a mean of 6. The intermediate batches carry the sum
 and count needed to compute that mean.
 
-You can mix ordinary aggregates with single-argument `DISTINCT` measures.
+You can mix ordinary aggregates with `DISTINCT` measures.
 For example, if two workers see `[2, 4, 2]` and `[4, 12]` in one group,
 `SUM(price)` returns 24. The distinct values are `2`, `4` and `12`, so
 `COUNT(DISTINCT price)` returns 3, `SUM(DISTINCT price)` returns 18 and
 `AVG(DISTINCT price)` returns 6. Each measure applies its own filter
 before deduplication.
+
+`COUNT(DISTINCT shop, customer)` counts each pair once per group across
+all workers. A row contributes only if every argument is non-null.
+For example, `COUNT(DISTINCT shop, customer) FILTER (WHERE paid)` counts
+a pair if at least one of its rows has `paid = true`. Passing a single
+struct to `COUNT(DISTINCT ...)` counts a non-null struct even when one of
+its fields is null. These rules also apply to single-stage scans.
+
+Use `AggregateExpr::builder().count_distinct_columns("shop", "customer", [])`
+for two columns. Pass additional columns in the last argument, for example
+`["day"]` to count distinct triples. Other distinct aggregates take one
+argument. Tuple keys cannot contain Arrow unions, `FixedSizeBinary(0)`
+or fixed-size lists of length zero.
 
 As in a single scan, `DISTINCT` compares values after type conversion.
 For example, `AVG` converts integers to `Float64`, so two large integers
@@ -751,8 +764,8 @@ of decimals with a negative scale are unsupported.
 
 For distinct counts, sums and means, workers send unique values to
 the coordinator. Memory use and network traffic grow with the number
-of distinct values per group and measure. Split caps only limit the
-input. `MIN` and `MAX` send just the extrema.
+and size of distinct values or tuples per group and measure. Split caps
+only limit the input. `MIN` and `MAX` send just the extrema.
 
 ```rust
 use futures::{stream, StreamExt, TryStreamExt};

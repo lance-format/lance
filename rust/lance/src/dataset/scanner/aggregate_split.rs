@@ -97,7 +97,10 @@ impl AggregateSplitPlan {
 impl Scanner {
     /// Plan a distributed [`Self::aggregate`] using the caps and pruning of
     /// [`Self::plan_splits`]. Supports COUNT, SUM, MIN, MAX and AVG with optional
-    /// grouping and single-argument `DISTINCT`. Ordered aggregates are unsupported.
+    /// grouping and `DISTINCT`. `COUNT(DISTINCT a, b, ...)` counts unique tuples
+    /// in which every argument is non-null. Other distinct aggregates take one
+    /// argument. Ordered aggregates are unsupported. Tuple keys cannot contain
+    /// Arrow unions or zero-width fixed-size binary or list types.
     /// Floating-point sums and means can round differently across splits.
     ///
     /// Exact `DISTINCT` counts, sums and means exchange sets of values per group
@@ -212,15 +215,10 @@ impl Scanner {
                 )));
             }
             let arity = function.params.args.len();
-            if function.params.distinct && arity > 1 {
-                let message = format!(
+            if function.params.distinct && arity > 1 && !implementation.is::<Count>() {
+                return Err(Error::invalid_input(format!(
                     "cannot split aggregate {expr}: DISTINCT requires one argument, got {arity}"
-                );
-                return Err(if implementation.is::<Count>() {
-                    Error::not_supported(message)
-                } else {
-                    Error::invalid_input(message)
-                });
+                )));
             }
         }
         Ok(aggregate)

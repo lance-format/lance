@@ -825,7 +825,8 @@ async fn test_distinct_aggregate_splits_from_substrait(#[case] grouped: bool) {
             "keep",
             Boolean,
             [true, false, true, false, true, true, true, false]
-        )
+        ),
+        ("tag", Int32, [1, 0, 2, 1, 0, 2, 1, 1])
     )
     .unwrap();
     let schema = data.schema();
@@ -850,6 +851,15 @@ async fn test_distinct_aggregate_splits_from_substrait(#[case] grouped: bool) {
         measures.push(measure);
         names.push(format!("unique_{name}"));
     }
+    let mut pairs = simple_agg_measure(0, 1);
+    let count = pairs.measure.as_mut().unwrap();
+    count.invocation = AggregationInvocation::Distinct as i32;
+    count.arguments.push(FunctionArgument {
+        arg_type: Some(ArgType::Value(field_ref(3))),
+    });
+    pairs.filter = Some(field_ref(2));
+    measures.push(pairs);
+    names.push("pairs".into());
     let (keys, groups) = if grouped {
         names.insert(0, "key".to_string());
         (
@@ -900,6 +910,7 @@ async fn test_distinct_aggregate_splits_from_substrait(#[case] grouped: bool) {
     assert_eq!(merged, sort(&expected));
     assert_eq!(merged.num_rows(), if grouped { 2 } else { 1 });
     let last = merged.num_rows() - 1;
+    assert_eq!(merged["pairs"].as_primitive::<Int64Type>().value(last), 4);
     assert_eq!(
         merged["unique_count"]
             .as_primitive::<Int64Type>()
@@ -917,6 +928,7 @@ async fn test_distinct_aggregate_splits_from_substrait(#[case] grouped: bool) {
         6.
     );
     if grouped {
+        assert_eq!(merged["pairs"].as_primitive::<Int64Type>().value(0), 0);
         assert_eq!(
             merged["unique_count"].as_primitive::<Int64Type>().value(0),
             0
