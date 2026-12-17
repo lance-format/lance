@@ -41,7 +41,7 @@ use arrow_array::{
     types::{ArrowPrimitiveType, Float16Type, Float32Type, Float64Type},
 };
 use arrow_buffer::MutableBuffer;
-use arrow_schema::{DataType, Schema};
+use arrow_schema::DataType;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::TryFutureExt;
 use futures::{
@@ -52,7 +52,7 @@ use lance_arrow::*;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{
-    Error, ROW_ID_FIELD, Result,
+    Error, Result,
     cache::{CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey, WeakLanceCache},
     utils::parse::parse_env_as_bool,
     utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS},
@@ -63,7 +63,6 @@ use lance_file::{
     format::MAGIC,
     reader::{FileReader as V2Reader, FileReaderOptions as V2ReaderOptions},
     versions as file_versions,
-    versions::v1::writer::{FileWriter as V1FileWriter, FileWriterOptions as V1FileWriterOptions},
     writer::{FileWriter as V2Writer, FileWriterOptions as V2WriterOptions},
 };
 use lance_index::metrics::MetricsCollector;
@@ -97,12 +96,9 @@ use lance_index::{
     vector::{
         Query, VectorIndex,
         hnsw::{HNSW, HNSWIndex, builder::HnswBuildParams},
-        ivf::{
-            IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset,
-            storage::IVF_PARTITION_KEY,
-        },
+        ivf::{IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset},
         pq::{PQBuildParams, ProductQuantizer},
-        quantizer::{Quantization, QuantizationMetadata, Quantizer, QuantizerStorage},
+        quantizer::{Quantization, Quantizer, QuantizerStorage},
         sq::{
             ScalarQuantizer,
             storage::{SQ_METADATA_KEY, ScalarQuantizationMetadata, ScalarQuantizationStorage},
@@ -131,7 +127,6 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::Serialize;
-use serde_json::json;
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
@@ -842,9 +837,7 @@ pub(crate) async fn optimize_vector_indices(
             "optimizing vector index: the first index isn't IVF".to_string(),
         ))?;
     // Only the legacy IVF_PQ writer exists. Reject every other legacy
-    // sub-index before creating any output file: the HNSW partition writer
-    // rejects scalar quantization, so allowing it here would create empty
-    // index and auxiliary writers before failing.
+    // sub-index before creating any output file.
     if !first_idx.sub_index.as_any().is::<PQIndex>() {
         let (sub_index_type, quantization_type) = first_idx.sub_index.sub_index_type();
         // Retraining a released 0.11 HNSW_SQ segment fails while it scans the
@@ -2262,47 +2255,6 @@ pub async fn build_ivf_pq_index(
     Ok(vec![file])
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn build_ivf_hnsw_pq_index(
-    dataset: &Dataset,
-    column: &str,
-    index_name: &str,
-    uuid: Uuid,
-    metric_type: MetricType,
-    ivf_params: &IvfBuildParams,
-    hnsw_params: &HnswBuildParams,
-    pq_params: &PQBuildParams,
-) -> Result<()> {
-    let (ivf_model, pq) = build_ivf_model_and_pq(
-        dataset,
-        column,
-        metric_type,
-        ivf_params,
-        pq_params,
-        lance_index::progress::noop_progress(),
-    )
-    .await?;
-    let stream = scan_index_field_stream(dataset, column).await?;
-    let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
-
-    write_ivf_hnsw_file(
-        dataset,
-        column,
-        index_name,
-        uuid,
-        ivf_model,
-        Quantizer::Product(pq),
-        metric_type,
-        hnsw_params,
-        stream,
-        precomputed_partitions,
-        ivf_params.shuffle_partition_batches,
-        ivf_params.shuffle_partition_concurrency,
-        ivf_params.precomputed_shuffle_buffers.clone(),
-    )
-    .await
-}
-
 struct RemapPageTask {
     offset: usize,
     length: u32,
@@ -2709,132 +2661,6 @@ pub async fn write_ivf_pq_file_from_existing_index(
     writer.write_magics(pos, 0, 1, MAGIC).await?;
     Writer::shutdown(writer.as_mut()).await?;
 
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_ivf_hnsw_file(
-    dataset: &Dataset,
-    column: &str,
-    _index_name: &str,
-    uuid: Uuid,
-    mut ivf: IvfModel,
-    quantizer: Quantizer,
-    distance_type: DistanceType,
-    hnsw_params: &HnswBuildParams,
-    stream: impl RecordBatchStream + Unpin + 'static,
-    precomputed_partitions: Option<HashMap<u64, u32>>,
-    shuffle_partition_batches: usize,
-    shuffle_partition_concurrency: usize,
-    precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
-) -> Result<()> {
-    let object_store = dataset.table_state.object_store.as_ref();
-    let path = dataset
-        .indices_dir()
-        .join(uuid.to_string())
-        .join(INDEX_FILE_NAME);
-    let writer = object_store.create(&path).await?;
-
-    let schema = lance_core::datatypes::Schema::try_from(HNSW::schema().as_ref())?;
-    let mut writer =
-        V1FileWriter::with_object_writer(writer, schema, &V1FileWriterOptions::default())?;
-    writer.add_metadata(
-        INDEX_METADATA_SCHEMA_KEY,
-        json!(IndexMetadata {
-            index_type: format!("IVF_HNSW_{}", quantizer.quantization_type()),
-            distance_type: distance_type.to_string(),
-        })
-        .to_string()
-        .as_str(),
-    );
-
-    let aux_path = dataset
-        .indices_dir()
-        .join(uuid.to_string())
-        .join(INDEX_AUXILIARY_FILE_NAME);
-    let aux_writer = object_store.create(&aux_path).await?;
-    let schema = Schema::new(vec![
-        ROW_ID_FIELD.clone(),
-        arrow_schema::Field::new(
-            quantizer.column(),
-            DataType::FixedSizeList(
-                Arc::new(arrow_schema::Field::new("item", DataType::UInt8, true)),
-                quantizer.code_dim() as i32,
-            ),
-            false,
-        ),
-    ]);
-    let schema = lance_core::datatypes::Schema::try_from(&schema)?;
-    let mut aux_writer =
-        V1FileWriter::with_object_writer(aux_writer, schema, &V1FileWriterOptions::default())?;
-    aux_writer.add_metadata(
-        INDEX_METADATA_SCHEMA_KEY,
-        json!(IndexMetadata {
-            index_type: quantizer.quantization_type().to_string(),
-            distance_type: distance_type.to_string(),
-        })
-        .to_string()
-        .as_str(),
-    );
-
-    // For PQ, we need to store the codebook
-    let quantization_metadata = match &quantizer {
-        Quantizer::Product(pq) => {
-            let codebook_tensor = pb::Tensor::try_from(&pq.codebook)?;
-            let codebook_pos = aux_writer.tell().await?;
-            aux_writer
-                .object_writer
-                .write_protobuf(&codebook_tensor)
-                .await?;
-
-            Some(QuantizationMetadata {
-                codebook_position: Some(codebook_pos),
-                ..Default::default()
-            })
-        }
-        _ => None,
-    };
-
-    aux_writer.add_metadata(
-        quantizer.metadata_key(),
-        quantizer
-            .metadata(quantization_metadata)?
-            .to_string()
-            .as_str(),
-    );
-
-    let start = std::time::Instant::now();
-    let num_partitions = ivf.num_partitions() as u32;
-
-    let (hnsw_metadata, aux_ivf) = builder::build_hnsw_partitions(
-        Arc::new(dataset.clone()),
-        &mut writer,
-        Some(&mut aux_writer),
-        stream,
-        column,
-        &mut ivf,
-        quantizer,
-        distance_type,
-        hnsw_params,
-        0..num_partitions,
-        precomputed_partitions,
-        shuffle_partition_batches,
-        shuffle_partition_concurrency,
-        precomputed_shuffle_buffers,
-    )
-    .await?;
-    info!("Built IVF partitions: {}s", start.elapsed().as_secs_f32());
-
-    // Add the metadata of HNSW partitions
-    let hnsw_metadata_json = json!(hnsw_metadata);
-    writer.add_metadata(IVF_PARTITION_KEY, &hnsw_metadata_json.to_string());
-
-    ivf.write(&mut writer).await?;
-    writer.finish().await?;
-
-    // Write the aux file
-    aux_ivf.write(&mut aux_writer).await?;
-    aux_writer.finish().await?;
     Ok(())
 }
 
