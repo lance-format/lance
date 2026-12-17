@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
@@ -18,9 +19,9 @@ use lance_namespace::models::{
 };
 use lance_table::io::commit::external_manifest::ExternalManifestStore;
 use lance_table::io::commit::{
-    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags,
+    ManifestLocation, ManifestNamingScheme, VersionTagResolver, VersionTags, VersionTimestamps,
 };
-use lance_table::io::manifest::read_manifest;
+use lance_table::io::manifest::{read_manifest, read_manifest_with_size};
 use object_store::path::Path;
 use object_store::{ObjectStore as OSObjectStore, ObjectStoreExt};
 use url::{Position, Url};
@@ -62,6 +63,7 @@ pub struct LanceNamespaceExternalManifestStore {
     /// trait methods receive is resolved against this to derive which branch a
     /// request targets, so a single store serves every branch of the table.
     table_root: Path,
+    pub(crate) caller_option_keys: HashSet<String>,
 }
 
 impl LanceNamespaceExternalManifestStore {
@@ -74,6 +76,7 @@ impl LanceNamespaceExternalManifestStore {
             namespace_client,
             table_id,
             table_root,
+            caller_option_keys: HashSet::new(),
         }
     }
 
@@ -158,6 +161,137 @@ impl LanceNamespaceExternalManifestStore {
             })?);
         }
         Ok(location)
+    }
+
+    async fn check_table_location(
+        &self,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
+        caller_keys: Option<&HashSet<String>>,
+    ) -> Result<()> {
+        let table = self
+            .namespace_client
+            .describe_table(DescribeTableRequest {
+                id: Some(self.table_id.clone()),
+                vend_credentials: Some(true),
+                ..Default::default()
+            })
+            .await?;
+        let location = table.location.ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Namespace returned no location for table {:?}",
+                self.table_id
+            ))
+        })?;
+        let url = uri_to_url(&location)?;
+        let provider = registry.get_provider(url.scheme()).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Cannot verify namespace table location for scheme {}",
+                url.scheme()
+            ))
+        })?;
+        let opened_options = store_params.and_then(ObjectStoreParams::storage_options);
+        let mut storage_options = table.storage_options;
+        if let (Some(keys), Some(opened)) = (caller_keys, opened_options) {
+            for (key, value) in opened {
+                // Explicit handlers can receive an already merged map. Only
+                // restore known client tuning when the origin is unavailable.
+                if keys.contains(key)
+                    || matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "scheduler_error_mode"
+                            | "download_retry_count"
+                            | "client_max_retries"
+                            | "client_retry_timeout"
+                            | "client_backoff_init_ms"
+                            | "client_backoff_max_ms"
+                            | "client_backoff_base"
+                            | "object_store_cache_prune_threshold"
+                    )
+                {
+                    storage_options
+                        .get_or_insert_with(HashMap::new)
+                        .entry(key.clone())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+        }
+        let current = storage_options.as_ref();
+        let empty = HashMap::new();
+        if retention_location(&url) != retention_location(&uri_to_url(table_uri)?)
+            || provider.extract_path(&url)? != self.table_root
+            || !retention_options_match(
+                url.scheme(),
+                opened_options.unwrap_or(&empty),
+                current.unwrap_or(&empty),
+            )
+            || provider.calculate_object_store_prefix(&url, current)? != object_store.store_prefix
+        {
+            return Err(Error::invalid_input(format!(
+                "Namespace table {:?} no longer refers to the opened location",
+                self.table_id
+            )));
+        }
+        Ok(())
+    }
+
+    async fn registered_timestamp(
+        &self,
+        base: &Path,
+        branch: Option<&str>,
+        store: &ObjectStore,
+        record: TableVersion,
+    ) -> Result<(u64, DateTime<Utc>)> {
+        let version = record.version as u64;
+        let mut location = Self::manifest_location(version, record)?;
+        // Outside the table root the path alone cannot tie this object to the
+        // opened table. Confirm it against the branch's exact registration.
+        if !location.path.prefix_matches(&self.table_root) {
+            let exact = self.describe_version(base.as_ref(), version).await?;
+            if exact.version as u64 != version
+                || Path::parse(&exact.manifest_path)? != location.path
+            {
+                return Err(Error::invalid_input(format!(
+                    "Listed manifest {} does not match version {version} for {base}",
+                    location.path
+                )));
+            }
+        }
+        if location.path.extension() != Some("manifest") {
+            return Err(Error::invalid_input(format!(
+                "Expected a committed manifest for version {version} on {base}, got {}",
+                location.path
+            )));
+        }
+        // As-of is read-only. Never run the staged-manifest finalizer. Only a
+        // canonical key can move to its counterpart during a naming migration.
+        let (manifest, size) =
+            match read_manifest_with_size(store, &location.path, location.size).await {
+                Err(e) if e.is_not_found() => {
+                    let alternate = match location.naming_scheme {
+                        ManifestNamingScheme::V1 => ManifestNamingScheme::V2,
+                        ManifestNamingScheme::V2 => ManifestNamingScheme::V1,
+                    };
+                    if location.path != location.naming_scheme.manifest_path(base, version) {
+                        return Err(e);
+                    }
+                    location.path = alternate.manifest_path(base, version);
+                    read_manifest_with_size(store, &location.path, location.size).await?
+                }
+                result => result?,
+            };
+        if manifest.version != version
+            || manifest.branch.as_deref() != branch
+            || location.size.is_some_and(|expected| expected != size)
+        {
+            return Err(Error::invalid_input(format!(
+                "Expected version {version} on branch {branch:?} with size {:?} at {}, found version {} on branch {:?} with size {size}",
+                location.size, location.path, manifest.version, manifest.branch
+            )));
+        }
+        Ok((version, manifest.timestamp()))
     }
 
     async fn tagged_manifest(
@@ -288,6 +422,79 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
         self.namespace_client.versions_derived_from_storage()
     }
 
+    fn registered_timestamps<'a>(
+        &'a self,
+        base: &'a Path,
+        uri: &'a str,
+        store: &'a ObjectStore,
+        registry: Arc<ObjectStoreRegistry>,
+        params: Option<&'a ObjectStoreParams>,
+    ) -> Option<VersionTimestamps<'a>> {
+        if self.versions_derived_from_storage() {
+            return None;
+        }
+        const PAGE_SIZE: usize = 16;
+        let pages = stream::try_unfold(Some((None::<String>, None)), move |cursor| {
+            let registry = registry.clone();
+            async move {
+                let Some((token, mut previous)) = cursor else {
+                    return Ok::<_, Error>(None);
+                };
+                let branch = self.branch_for_base(base.as_ref())?;
+                let request = ListTableVersionsRequest {
+                    id: Some(self.table_id.clone()),
+                    branch: branch.clone(),
+                    descending: Some(true),
+                    limit: Some(PAGE_SIZE as i32),
+                    page_token: token.clone(),
+                    ..Default::default()
+                };
+                let mut page = self.namespace_client.list_table_versions(request).await?;
+                // Validate the binding after each page, including the page
+                // that supplies the selected version.
+                let root = BranchLocation::root_uri(uri, branch.as_deref())?;
+                self.check_table_location(
+                    &root,
+                    store,
+                    &registry,
+                    params,
+                    Some(&self.caller_option_keys),
+                )
+                .await?;
+                let next = page.page_token.filter(|t| !t.is_empty());
+                if next.is_some() && (next == token || page.versions.is_empty()) {
+                    return Err(Error::invalid_input(format!(
+                        "Version page did not advance for {base}"
+                    )));
+                }
+                page.versions.retain(|record| {
+                    !lance_table::format::is_detached_version(record.version as u64)
+                });
+                for record in &page.versions {
+                    if record.version <= 0 || previous.is_some_and(|v| record.version >= v) {
+                        return Err(Error::invalid_input(format!(
+                            "Expected descending version history for {base}, got version {} after {previous:?}",
+                            record.version
+                        )));
+                    }
+                    previous = Some(record.version);
+                }
+                let continuation = next.map(|token| (Some(token), previous));
+                let reads = stream::iter(page.versions)
+                    .map(move |record| {
+                        let branch = branch.clone();
+                        async move {
+                            self.registered_timestamp(base, branch.as_deref(), store, record)
+                                .await
+                        }
+                    })
+                    .buffered(store.io_parallelism().min(PAGE_SIZE));
+                Ok(Some((reads, continuation)))
+            }
+        });
+        Some(pages.try_flatten().boxed())
+    }
+
     async fn resolve_version_tags(
         &self,
         table_uri: &str,
@@ -296,45 +503,8 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
         store_params: Option<&ObjectStoreParams>,
         tags: &mut VersionTags,
     ) -> Result<Vec<(String, ManifestLocation)>> {
-        // Reject a visible relocation before consulting the catalog for retention roots.
-        let table = self
-            .namespace_client
-            .describe_table(DescribeTableRequest {
-                id: Some(self.table_id.clone()),
-                vend_credentials: Some(true),
-                ..Default::default()
-            })
+        self.check_table_location(table_uri, object_store, registry, store_params, None)
             .await?;
-        let location = table.location.ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Namespace returned no location for table {:?}",
-                self.table_id
-            ))
-        })?;
-        let url = uri_to_url(&location)?;
-        let provider = registry.get_provider(url.scheme()).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Cannot verify namespace table location for scheme {}",
-                url.scheme()
-            ))
-        })?;
-        let opened_options = store_params.and_then(ObjectStoreParams::storage_options);
-        let current = table.storage_options.as_ref();
-        let empty = HashMap::new();
-        if retention_location(&url) != retention_location(&uri_to_url(table_uri)?)
-            || provider.extract_path(&url)? != self.table_root
-            || !retention_options_match(
-                url.scheme(),
-                opened_options.unwrap_or(&empty),
-                current.unwrap_or(&empty),
-            )
-            || provider.calculate_object_store_prefix(&url, current)? != object_store.store_prefix
-        {
-            return Err(Error::invalid_input(format!(
-                "Cannot resolve retention tags: table {:?} no longer refers to the opened location",
-                self.table_id
-            )));
-        }
 
         // A storage tag may predate catalog registration. Only a catalog pin
         // requires a corresponding version record.
@@ -461,8 +631,8 @@ impl ExternalManifestStore for LanceNamespaceExternalManifestStore {
         base_uri: &str,
         since: Option<u64>,
     ) -> Result<Option<Vec<ManifestLocation>>> {
-        // Only commit catch-up needs registered history. A full inventory is
-        // also used for storage maintenance, which must still see physical files.
+        // Full inventory must still see physical files for storage maintenance.
+        // Timestamp lookup uses a separate, read-only catalog cursor.
         let Some(since) = since else {
             return Ok(None);
         };
@@ -713,6 +883,8 @@ mod tests {
             Path::parse("data/t.lance").unwrap(),
         )
     }
+
+    mod as_of;
 
     #[derive(Debug)]
     struct History {

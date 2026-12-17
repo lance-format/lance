@@ -961,6 +961,29 @@ impl TableState {
         &self,
         mut matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
     ) -> Result<std::result::Result<Option<u64>, E>> {
+        if let Some(mut timestamps) =
+            self.commit_handler
+                .version_tag_resolver()
+                .and_then(|catalog| {
+                    catalog.registered_timestamps(
+                        &self.base,
+                        &self.uri,
+                        &self.object_store,
+                        self.session.store_registry(),
+                        self.store_params.as_deref(),
+                    )
+                })
+        {
+            while let Some((version, timestamp)) = timestamps.try_next().await? {
+                match matches_timestamp(timestamp) {
+                    Ok(true) => return Ok(Ok(Some(version))),
+                    Ok(false) => (),
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
+            return Ok(Ok(None));
+        }
+
         // Keep the cost of recent lookups within the existing 16-version fast path.
         const RECENT_VERSIONS: usize = 16;
         // External stores can list detached versions alongside branch history.

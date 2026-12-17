@@ -961,6 +961,10 @@ pub enum InitialManifestPublication {
     Published,
 }
 
+/// Registered versions and their manifest timestamps, newest version first.
+#[doc(hidden)]
+pub type VersionTimestamps<'a> = BoxStream<'a, Result<(u64, DateTime<Utc>)>>;
+
 /// Catalog responsible for protecting a table's tagged snapshots.
 #[lance_derive::async_trait]
 pub trait VersionTagResolver: Send + Sync {
@@ -978,6 +982,21 @@ pub trait VersionTagResolver: Send + Sync {
     /// ```
     fn versions_derived_from_storage(&self) -> bool {
         false
+    }
+
+    /// Stream independently registered snapshots in descending version order
+    /// for timestamp lookup. None retains the handler's physical listing.
+    /// This read-only view must never be used as a maintenance inventory.
+    #[doc(hidden)]
+    fn registered_timestamps<'a>(
+        &'a self,
+        _base: &'a Path,
+        _uri: &'a str,
+        _store: &'a ObjectStore,
+        _registry: Arc<ObjectStoreRegistry>,
+        _params: Option<&'a ObjectStoreParams>,
+    ) -> Option<VersionTimestamps<'a>> {
+        None
     }
 
     /// Merge catalog tags into the storage inventory and resolve each pinned
