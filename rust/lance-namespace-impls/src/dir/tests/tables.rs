@@ -617,6 +617,59 @@ async fn test_drop_table() {
     assert!(namespace.table_exists(exists_request).await.is_err());
 }
 
+#[rstest]
+#[case::non_ascii("caf\u{e9}")]
+#[case::bracket("t[1]")]
+#[case::tilde("a~b")]
+#[tokio::test]
+async fn test_table_name_with_path_escaped_characters(
+    #[case] table_name: &str,
+    #[values(false, true)] manifest_enabled: bool,
+) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let id = Some(vec![table_name.to_string()]);
+
+    let mut create_request = CreateTableRequest::new();
+    create_request.id = id.clone();
+    namespace
+        .create_table(
+            create_request,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    assert!(temp_dir.join(format!("{table_name}.lance")).is_dir());
+
+    let mut describe_request = DescribeTableRequest::new();
+    describe_request.id = id.clone();
+    let location = namespace
+        .describe_table(describe_request)
+        .await
+        .unwrap()
+        .location
+        .unwrap();
+    let dataset = Dataset::open(&location).await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+
+    let mut exists_request = TableExistsRequest::new();
+    exists_request.id = id.clone();
+    namespace
+        .table_exists(exists_request.clone())
+        .await
+        .unwrap();
+
+    let mut drop_request = DropTableRequest::new();
+    drop_request.id = id;
+    namespace.drop_table(drop_request).await.unwrap();
+    assert!(namespace.table_exists(exists_request).await.is_err());
+    assert!(!temp_dir.join(format!("{table_name}.lance")).exists());
+}
+
 #[tokio::test]
 async fn test_drop_nonexistent_table() {
     let (namespace, _temp_dir) = create_test_namespace().await;
