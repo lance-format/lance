@@ -14,10 +14,12 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
-use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
+use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_version_hint};
 use lance_table::io::deletion::deletion_file_path;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::{
+    IndexSummary, ManifestIndex, read_manifest, read_manifest_indexes_selective,
+};
 use object_store::path::Path;
 use std::future;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,17 +39,28 @@ pub(super) fn is_removed_detached_version(
         && error.is_not_found()
 }
 
+/// Entries whose complete metadata cleanup needs later.
+pub(super) fn needs_full_index_metadata(summary: &IndexSummary) -> bool {
+    summary.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME && summary.index_version != 0
+}
+
 async fn read_cleanup_manifest(
     object_store: &ObjectStore,
     location: &ManifestLocation,
     include_indexes: bool,
-) -> Result<(Manifest, Vec<IndexMetadata>)> {
+) -> Result<(Manifest, Vec<ManifestIndex>)> {
     telemetry::record_manifest_open();
     let manifest = read_manifest(object_store, &location.path, location.size).await?;
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
-        read_manifest_indexes(object_store, location, &manifest).await?
+        read_manifest_indexes_selective(
+            object_store,
+            location,
+            &manifest,
+            needs_full_index_metadata,
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -63,7 +76,7 @@ pub(super) async fn read_listed_manifest(
     location: ManifestLocation,
     base: &Path,
     include_indexes: bool,
-) -> (ManifestLocation, Result<(Manifest, Vec<IndexMetadata>)>) {
+) -> (ManifestLocation, Result<(Manifest, Vec<ManifestIndex>)>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
     match read_cleanup_manifest(object_store, &location, include_indexes).await {
         Err(error)
@@ -434,7 +447,7 @@ impl<'a> CleanupTask<'a> {
     fn process_manifest(
         &self,
         manifest: &Manifest,
-        indexes: &Vec<IndexMetadata>,
+        indexes: &[ManifestIndex],
         in_working_set: bool,
         mut base_data: BaseDataReferences,
         inspection: &mut MutexGuard<CleanupInspection>,
@@ -484,7 +497,7 @@ impl<'a> CleanupTask<'a> {
         }
 
         for index in indexes {
-            let uuid_str = index.uuid.to_string();
+            let uuid_str = index.summary.uuid.to_string();
             referenced_files.index_uuids.insert(uuid_str);
         }
 
@@ -492,16 +505,22 @@ impl<'a> CleanupTask<'a> {
         // (their content is decoded later, once per unique entry). A v0 entry
         // cannot reference row maps, so v0-only datasets record nothing.
         for index in indexes {
-            if index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
-                && index.index_version != 0
-            {
+            if needs_full_index_metadata(&index.summary) {
+                let metadata = index.metadata.as_ref().ok_or_else(|| {
+                    Error::internal(format!(
+                        "selective index read did not decode fragment reuse entry {}",
+                        index.summary.uuid
+                    ))
+                })?;
                 let entry = inspection
                     .frag_reuse_entries
-                    .entry(index.uuid)
-                    .or_insert_with(|| (index.clone(), false));
+                    .entry(index.summary.uuid)
+                    .or_insert_with(|| (metadata.clone(), false));
                 entry.1 |= in_working_set;
                 if !is_detached_version(manifest.version) {
-                    inspection.attached_frag_reuse_entries.insert(index.uuid);
+                    inspection
+                        .attached_frag_reuse_entries
+                        .insert(index.summary.uuid);
                 }
             }
         }
