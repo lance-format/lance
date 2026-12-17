@@ -93,6 +93,41 @@ def test_iterable_dataset(tmp_path: Path):
     assert ds1.schema == ds2.schema
 
 
+def test_iterable_dataset_without_features(tmp_path: Path):
+    def gen():
+        for i in range(3):
+            yield {"id": i, "vec": [float(i), 1.0]}
+
+    iter_ds = datasets.IterableDataset.from_generator(gen)
+    assert iter_ds.features is None
+
+    ds = lance.write_dataset(iter_ds, tmp_path / "gen.lance")
+    assert ds.to_table().to_pylist() == list(gen())
+
+    # A map that adds a column also leaves the features unknown.
+    mapped = iter_ds.map(lambda row: {"double": row["id"] * 2})
+    assert mapped.features is None
+    schema = pa.schema(
+        [("id", pa.int32()), ("vec", pa.list_(pa.float32(), 2)), ("double", pa.int64())]
+    )
+    ds = lance.write_dataset(mapped, tmp_path / "mapped.lance", schema=schema)
+    assert ds.schema == schema
+    assert ds.to_table()["double"].to_pylist() == [0, 2, 4]
+
+
+def test_iterable_dataset_with_images(tmp_path: Path):
+    images = [np.full((2, 2, 3), i, dtype=np.uint8) for i in range(3)]
+    hf_ds = datasets.Dataset.from_dict(
+        {"image": images + [None]},
+        features=datasets.Features({"image": datasets.Image()}),
+    )
+    iter_ds = hf_ds.to_iterable_dataset()
+
+    ds = lance.write_dataset(iter_ds, tmp_path)
+    assert ds.schema == iter_ds.features.arrow_schema
+    assert ds.to_table().equals(hf_ds.data.table)
+
+
 def test_write_hf_dataset_with_indices_mapping(tmp_path: Path):
     # select, filter, shuffle and train_test_split keep the full backing table
     # and record the chosen rows in an indices mapping.

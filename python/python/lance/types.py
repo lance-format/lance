@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
 from functools import singledispatch
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Optional, Union
@@ -343,17 +344,35 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
             "`write_dataset`. "
         )
     if isinstance(data_obj, hf_datasets.IterableDataset):
-        if schema is None:
-            schema = data_obj.features.arrow_schema
+        # Iterate in Arrow format: the default Python format decodes features
+        # such as Image into objects that Arrow cannot convert back.
+        # Callers can supply their own reader to control the batch size.
+        tables = iter(data_obj.with_format("arrow").iter(batch_size=1000))
+        if data_obj.features is not None:
+            source_schema = data_obj.features.arrow_schema
+        else:
+            # Generators without declared features, and maps that change the
+            # columns, only reveal their schema in the data.
+            first = next(tables, None)
+            if first is None:
+                if schema is None:
+                    raise ValueError(
+                        "Cannot infer the schema of an empty Hugging Face "
+                        "IterableDataset without features; pass a schema"
+                    )
+                source_schema = schema
+            else:
+                source_schema = first.schema
+                tables = itertools.chain([first], tables)
 
         def batch_iter():
-            # Callers can supply their own reader to control the batch size.
-            for dict_batch in data_obj.iter(batch_size=1000):
-                yield pa.RecordBatch.from_pydict(dict_batch, schema=schema)
+            for table in tables:
+                yield from table.combine_chunks().to_batches()
 
-        return _WriteSource.from_reader(
-            pa.RecordBatchReader.from_batches(schema, batch_iter())
+        reader = pa.RecordBatchReader.from_batches(
+            source_schema, _casting_recordbatch_iter(batch_iter(), source_schema)
         )
+        return _coerce_source(reader, schema)
     raise TypeError(
         f"Unknown HuggingFace dataset type: {type(data_obj)}. "
         "Please provide a single Dataset or DatasetDict."
