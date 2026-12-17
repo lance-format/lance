@@ -195,7 +195,9 @@ mod tests {
 
     use super::*;
     use crate::feature_flags::{
-        apply_feature_flags, ensure_can_write_manifest, validate_non_reusable_base_id_flags,
+        FLAG_MEM_WAL_GENERATION_ROOT_BASES, apply_feature_flags, ensure_can_read_manifest,
+        ensure_can_write_manifest, validate_mem_wal_generation_root_base_flags,
+        validate_non_reusable_base_id_flags,
     };
     use crate::format::{BasePath, DataFile, Fragment};
     use crate::system_index::mem_wal::{
@@ -276,6 +278,54 @@ mod tests {
                 new_bases: vec![BasePath::new(0, path.into(), None, false)],
             },
         )
+    }
+
+    /// Binding a MemWAL generation at its root sets the writer-only flag,
+    /// which stays after the base is gone.
+    #[test]
+    fn test_a_generation_root_base_sets_a_sticky_writer_flag() {
+        let manifest = sample_manifest();
+        let name = mem_wal_base_name("d1", &Uuid::new_v4(), "abc_gen_1");
+        let next = commit(
+            &manifest,
+            Operation::UpdateBases {
+                new_bases: vec![
+                    BasePath::new(
+                        0,
+                        "memory://t/_d1_mem_wal/s/abc_gen_1".into(),
+                        Some(name),
+                        true,
+                    )
+                    .removed_when_unreferenced(),
+                ],
+            },
+        )
+        .unwrap();
+        assert_ne!(
+            next.writer_feature_flags & FLAG_MEM_WAL_GENERATION_ROOT_BASES,
+            0
+        );
+        assert_eq!(
+            next.reader_feature_flags & FLAG_MEM_WAL_GENERATION_ROOT_BASES,
+            0
+        );
+        ensure_can_read_manifest(&next).unwrap();
+        ensure_can_write_manifest(&next).unwrap();
+
+        let mut removed = next.clone();
+        removed.base_paths.clear();
+        apply_feature_flags(&mut removed, false, false).unwrap();
+        assert_ne!(
+            removed.writer_feature_flags & FLAG_MEM_WAL_GENERATION_ROOT_BASES,
+            0
+        );
+
+        let mut unflagged = next.clone();
+        unflagged.writer_feature_flags &= !FLAG_MEM_WAL_GENERATION_ROOT_BASES;
+        validate_mem_wal_generation_root_base_flags(&unflagged).unwrap_err();
+        let mut reader = next;
+        reader.reader_feature_flags |= FLAG_MEM_WAL_GENERATION_ROOT_BASES;
+        validate_mem_wal_generation_root_base_flags(&reader).unwrap_err();
     }
 
     #[test]

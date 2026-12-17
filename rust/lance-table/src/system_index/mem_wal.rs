@@ -78,13 +78,20 @@ pub fn mem_wal_base_name(dir_id: &str, shard_id: &Uuid, folder: &str) -> String 
     }
 }
 
-/// Whether `base` was registered for an adopted MemWAL SSTable.
+/// Whether `base` was registered for an adopted MemWAL SSTable, bound either
+/// to its `data/` directory or to the SSTable root.
 pub fn is_mem_wal_base(base: &BasePath) -> bool {
-    !base.is_dataset_root
-        && base.name.as_deref().is_some_and(|name| {
-            name.strip_prefix(MEM_WAL_BASE_NAME_PREFIX)
-                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('_'))
-        })
+    base.name.as_deref().is_some_and(|name| {
+        name.strip_prefix(MEM_WAL_BASE_NAME_PREFIX)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('_'))
+    })
+}
+
+/// Whether `base` binds an adopted MemWAL SSTable at its root, as a dataset
+/// root: its data files resolve under `data/` and its Managed blobs under
+/// `_blobs/`.
+pub fn is_mem_wal_generation_root_base(base: &BasePath) -> bool {
+    base.is_dataset_root && is_mem_wal_base(base)
 }
 
 /// The MemWAL generation a base path was registered for: its `dir_id`, shard
