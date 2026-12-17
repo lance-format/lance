@@ -2444,8 +2444,8 @@ impl BitmapIndexPlugin {
         };
 
         if let Some(old_bitmap) = old_bitmap {
-            let mut bitmap = posting.prepare().into_tree_map()?;
-            bitmap |= &old_bitmap;
+            let mut bitmap = old_bitmap;
+            bitmap |= posting.prepare().into_tree_map()?;
             writer.emit(key, &bitmap).await
         } else {
             let res = writer.emit_builder(key, posting).await;
