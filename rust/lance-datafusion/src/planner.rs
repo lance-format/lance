@@ -4390,6 +4390,75 @@ mod tests {
         assert_eq!(optimize(filter), optimize(typed_filter));
     }
 
+    /// A string compared with a time column is read as a time of the column's
+    /// type, as DataFusion reads it, so the filter matches the SQL one and
+    /// compares the bare column with a literal of its own type.
+    #[rstest]
+    #[case::gt("t > '01:30:00'", [false, false, true, true])]
+    #[case::literal_first("'01:30:00' < t", [false, false, true, true])]
+    #[case::not("NOT (t > '01:30:00')", [true, true, false, false])]
+    #[case::between("t BETWEEN '01:00:00' AND '02:00:00'", [false, true, true, false])]
+    #[case::in_list("t IN ('01:00:00', '03:00:00')", [false, true, false, true])]
+    #[case::distinct_from("t IS DISTINCT FROM '02:00:00'", [true, true, false, true])]
+    fn test_time_string_comparison(
+        #[case] filter: &str,
+        #[case] expected: [bool; 4],
+        #[values(
+            DataType::Time32(TimeUnit::Second),
+            DataType::Time32(TimeUnit::Millisecond),
+            DataType::Time64(TimeUnit::Microsecond),
+            DataType::Time64(TimeUnit::Nanosecond)
+        )]
+        data_type: DataType,
+    ) {
+        let seconds = [0, 3600, 7200, 10800];
+        let times: ArrayRef = match &data_type {
+            DataType::Time32(TimeUnit::Second) => {
+                Arc::new(Time32SecondArray::from(seconds.to_vec()))
+            }
+            DataType::Time32(_) => Arc::new(arrow_array::Time32MillisecondArray::from(
+                seconds.map(|s| s * 1_000).to_vec(),
+            )),
+            DataType::Time64(TimeUnit::Microsecond) => {
+                Arc::new(arrow_array::Time64MicrosecondArray::from(
+                    seconds.map(|s| i64::from(s) * 1_000_000).to_vec(),
+                ))
+            }
+            _ => Arc::new(arrow_array::Time64NanosecondArray::from(
+                seconds.map(|s| i64::from(s) * 1_000_000_000).to_vec(),
+            )),
+        };
+        let batch = RecordBatch::try_from_iter(vec![("t", times)]).unwrap();
+        let planner = Planner::new(batch.schema());
+
+        let expr = planner.parse_filter(filter).unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        // BETWEEN and IN expand to comparisons joined by AND / OR.
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &expr
+            && !matches!(op, Operator::And | Operator::Or)
+        {
+            let (column, literal) = match (left.as_ref(), right.as_ref()) {
+                (Expr::Column(_), Expr::Literal(value, _)) => (left, value),
+                (Expr::Literal(value, _), Expr::Column(_)) => (right, value),
+                _ => panic!("{filter} optimizes to {expr}, not a column compared with a literal"),
+            };
+            assert_eq!(column.as_ref(), &col("t"), "{filter}");
+            assert_eq!(literal.data_type(), data_type, "{filter}");
+        }
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(expected.to_vec()) as &dyn Array,
+            "{filter} on {data_type}"
+        );
+    }
+
     // Only a comparison reads a string as a date or timestamp.
     #[rstest]
     #[case::string_on_integer_column(
