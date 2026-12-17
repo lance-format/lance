@@ -939,10 +939,15 @@ manifests from Lance 0.16 and earlier can contain. A plan holds at most
 <h3 id="aggregate-scan-splits-in-rust">Aggregate scan splits in Rust<a class="headerlink" href="#aggregate-scan-splits-in-rust" title="Permanent link">&para;</a></h3>
 <p>Use <code>Scanner::plan_aggregate_splits</code> for <code>COUNT(*)</code>, <code>COUNT(column)</code>,
 <code>SUM</code>, <code>MIN</code>, <code>MAX</code> and <code>AVG</code>, with or without <code>GROUP BY</code>. The byte cap
-counts files needed by the group keys, aggregate inputs and filters.
-Other scan split restrictions still apply. Aggregates with <code>ORDER BY</code>
-are unsupported. Floating-point sums and means can round differently
-across splits.</p>
+counts files needed by the group keys, aggregate inputs, sort keys and
+filters. Other scan split restrictions still apply.</p>
+<p>These functions accept <code>ORDER BY</code> inside the aggregate, including with
+<code>DISTINCT</code>. For example, <code>COUNT(price ORDER BY ts)</code> and <code>AVG(price ORDER BY ts)</code>
+both include a non-null price even when <code>ts</code> is null. As in a single scan,
+Lance validates the sort keys but does not sort the inputs. Floating-point
+sums and means can still round differently across splits. Ordering the
+whole scan and splitting order-sensitive aggregates such as <code>FIRST_VALUE</code>
+remain unsupported.</p>
 <p>Each worker opens the same dataset version and configures the same
 scanner. It sends every batch from <code>execute_aggregate_split</code> to the
 coordinator, which calls <code>merge</code> once for the whole plan. For example,
@@ -1008,8 +1013,8 @@ returns zero, other global aggregates return NULL, and a grouped query
 returns no rows.</p>
 <h3 id="aggregate-results-across-languages">Aggregate results across languages<a class="headerlink" href="#aggregate-results-across-languages" title="Permanent link">&para;</a></h3>
 <p>Single-stage scans in Python, Java and Rust share the following rules
-with distributed scans in Rust. Result schemas are unchanged. When
-upgrading, check the following cases for aggregates without <code>ORDER BY</code>.
+with distributed scans in Rust. These rules apply with or without
+an aggregate <code>ORDER BY</code>. Result schemas are unchanged.
 The <code>MIN</code> and <code>MAX</code> rules apply with or without <code>DISTINCT</code>.</p>
 <ul>
 <li>Grouped floating-point <code>MIN</code> and <code>MAX</code> use Arrow's total order for NaNs,
