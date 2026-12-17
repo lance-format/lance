@@ -1069,7 +1069,7 @@ async fn assert_indexed_once(base: &Dataset, rows: &[(i32, &str)]) {
 }
 
 #[tokio::test]
-async fn test_adoption_recommits_after_a_disjoint_catch_up() {
+async fn test_adoption_commutes_with_a_disjoint_catch_up() {
     let fixture = Fixture::new(&[1, 2]).await;
     fixture.index_names().await;
     let before = fixture.append_unindexed(&[5]).await;
@@ -1078,6 +1078,7 @@ async fn test_adoption_recommits_after_a_disjoint_catch_up() {
         .await;
     // A catch-up planned before the pass indexes only the appended fragment,
     // and commits a same-name CreateIndex between the pass and its adoption.
+    // The two cover disjoint fragments, so the adoption rebases over it.
     let mut catch_up = before;
     catch_up
         .optimize_indices(&OptimizeOptions::append())
@@ -1089,7 +1090,6 @@ async fn test_adoption_recommits_after_a_disjoint_catch_up() {
         outcomes,
         IndexAdoptionOutcomes {
             adopted: 1,
-            retries: 1,
             ..Default::default()
         }
     );
@@ -1109,6 +1109,105 @@ async fn test_adoption_recommits_after_a_disjoint_catch_up() {
         ],
     )
     .await;
+}
+
+#[tokio::test]
+async fn test_two_adoptions_of_one_index_commute() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let (plan1, pass1) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3"))])
+        .await;
+    let gen2 = fixture.sstable(2, &[(4, Some("gen2_4"))]).await;
+    let plan2 = plan_for(&fixture, fixture.base().await, vec![gen2])
+        .adopt_indexes(false)
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    let results = run_tasks(&fixture, &plan2).await;
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan2.clone(), results)
+        .await
+        .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    let pass2 = fixture
+        .base()
+        .await
+        .checkout_version(stats.version)
+        .await
+        .unwrap();
+
+    // The second pass adopts first; the first pass's adoption, read before
+    // it, rebases over its same-name CreateIndex without a retry.
+    let adopted_once = IndexAdoptionOutcomes {
+        adopted: 1,
+        ..Default::default()
+    };
+    assert_eq!(adopt_late(&plan2, pass2).await, adopted_once);
+    assert_eq!(adopt_late(&plan1, pass1).await, adopted_once);
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_idx").await.unwrap().len(),
+        3
+    );
+    assert_indexed_once(
+        &base,
+        &[(1, "base_1"), (2, "base_2"), (3, "gen1_3"), (4, "gen2_4")],
+    )
+    .await;
+}
+
+/// An adoption races a merge of the index's other segments, in either order.
+async fn adoption_against_a_merge(merge_first: bool) {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let mut merger = fixture.append_unindexed(&[5]).await;
+    merger
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    // Read before the pass: the merge has no unindexed rows to add.
+    let merge = OptimizeOptions::merge(2).index_names(vec!["name_idx".to_string()]);
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3"))])
+        .await;
+    let outcomes = if merge_first {
+        merger.optimize_indices(&merge).await.unwrap();
+        adopt_late(&plan, pass).await
+    } else {
+        let outcomes = adopt_late(&plan, pass).await;
+        merger.optimize_indices(&merge).await.unwrap();
+        outcomes
+    };
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            adopted: 1,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_idx").await.unwrap().len(),
+        2
+    );
+    assert_indexed_once(
+        &base,
+        &[(1, "base_1"), (2, "base_2"), (3, "gen1_3"), (5, "late_5")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_adoption_commutes_with_an_earlier_merge() {
+    adoption_against_a_merge(true).await;
+}
+
+#[tokio::test]
+async fn test_a_merge_commutes_with_an_earlier_adoption() {
+    adoption_against_a_merge(false).await;
 }
 
 #[tokio::test]
@@ -1152,8 +1251,9 @@ async fn test_adoption_skips_an_index_whose_fragment_is_gone() {
     let (plan, pass) = fixture
         .commit_without_adoption(&[(3, Some("gen1_3")), (4, Some("gen1_4"))])
         .await;
-    // Deleting every row of the adopted fragment removes it; the Delete alone
-    // does not conflict with the adoption, the catch-up's CreateIndex does.
+    // Deleting every row of the adopted fragment removes it. The adoption
+    // commutes with the disjoint catch-up but not with a removal of the
+    // fragment it covers, so it retries and finds the fragment gone.
     let mut latest = (*fixture.base().await).clone();
     latest.delete("id IN (3, 4)").await.unwrap();
     let mut catch_up = before;
@@ -1173,6 +1273,36 @@ async fn test_adoption_skips_an_index_whose_fragment_is_gone() {
     );
     let base = fixture.base().await;
     assert_indexed_once(&base, &[(1, "base_1"), (2, "base_2"), (5, "late_5")]).await;
+}
+
+#[tokio::test]
+async fn test_adoption_skips_a_dropped_index() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3"))])
+        .await;
+    // A drop removes the segments without naming what it removes from, so
+    // the adoption retries and finds no index left to extend.
+    let mut latest = (*fixture.base().await).clone();
+    latest.drop_index("name_idx").await.unwrap();
+
+    let outcomes = adopt_late(&plan, pass).await;
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            skipped_stale: 1,
+            retries: 1,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert!(
+        base.load_indices_by_name("name_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]

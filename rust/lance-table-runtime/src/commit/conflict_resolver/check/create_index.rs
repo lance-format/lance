@@ -3,6 +3,7 @@
 
 use super::*;
 use lance_table::format::IndexDetailsType;
+use uuid::Uuid;
 
 impl<'a> TransactionRebase<'a> {
     pub(super) fn check_create_index_txn(
@@ -60,36 +61,6 @@ impl<'a> TransactionRebase<'a> {
                     let other_has_mem_wal = created_indices
                         .iter()
                         .any(|idx| idx.name == MEM_WAL_INDEX_NAME);
-                    let has_regular_name_conflict = new_indices
-                        .iter()
-                        .filter(|idx| {
-                            idx.name != FRAG_REUSE_INDEX_NAME && idx.name != MEM_WAL_INDEX_NAME
-                        })
-                        .any(|new_index| {
-                            created_indices
-                                .iter()
-                                .any(|created_index| created_index.name == new_index.name)
-                        });
-                    // An appended segment has no removed source UUID to identify the
-                    // logical index it extends, so a concurrent same-name removal
-                    // must conflict. Replacement-style maintenance is handled by
-                    // exact source identity below, allowing disjoint segment changes
-                    // under the same logical name to merge.
-                    let has_append_drop_conflict = new_indices.iter().any(|new_index| {
-                        !removed_indices
-                            .iter()
-                            .any(|removed_index| removed_index.name == new_index.name)
-                            && committed_removed_indices
-                                .iter()
-                                .any(|removed_index| removed_index.name == new_index.name)
-                    }) || created_indices.iter().any(|created_index| {
-                        !committed_removed_indices
-                            .iter()
-                            .any(|removed_index| removed_index.name == created_index.name)
-                            && removed_indices
-                                .iter()
-                                .any(|removed_index| removed_index.name == created_index.name)
-                    });
                     // Replacement metadata depends on the exact source segments it
                     // was built from. If either side removed the same UUID, publishing
                     // a replacement would undo a drop or use a stale source identity.
@@ -111,6 +82,7 @@ impl<'a> TransactionRebase<'a> {
                     // In the staged replay a same-name CreateIndex is routine
                     // maintenance of the index the segments extend, no
                     // conflict, unless it changed what the index is.
+                    let mut commuted = false;
                     let name_conflict = if self.staged_replay {
                         new_indices.iter().any(|new_index| {
                             created_indices.iter().any(|created_index| {
@@ -119,7 +91,27 @@ impl<'a> TransactionRebase<'a> {
                             })
                         })
                     } else {
-                        has_regular_name_conflict || has_append_drop_conflict
+                        // Two changes that both add segments of a regular index
+                        // name commute when `same_name_changes_commute` holds;
+                        // otherwise an append conflicts with a same-name removal.
+                        let ours = (new_indices.as_slice(), removed_indices.as_slice());
+                        let theirs = (
+                            created_indices.as_slice(),
+                            committed_removed_indices.as_slice(),
+                        );
+                        changed_names(ours)
+                            .intersection(&changed_names(theirs))
+                            .any(|name| {
+                                let system =
+                                    *name == FRAG_REUSE_INDEX_NAME || *name == MEM_WAL_INDEX_NAME;
+                                if !system && adds(ours, name) && adds(theirs, name) {
+                                    commuted = true;
+                                    !same_name_changes_commute(name, ours, theirs)
+                                } else {
+                                    appends_over_removal(ours, theirs, name)
+                                        || appends_over_removal(theirs, ours, name)
+                                }
+                            })
                     };
                     if (self_has_frag_reuse && other_has_frag_reuse)
                         || (self_has_mem_wal && other_has_mem_wal)
@@ -128,6 +120,7 @@ impl<'a> TransactionRebase<'a> {
                     {
                         Err(self.retryable_conflict_err(other_transaction, other_version))
                     } else {
+                        self.same_name_rebased |= commuted;
                         Ok(())
                     }
                 }
@@ -536,4 +529,91 @@ impl<'a> TransactionRebase<'a> {
             Err(wrong_operation_err(&self.transaction.operation))
         }
     }
+}
+
+/// The index names a `CreateIndex` adds or removes segments of.
+fn changed_names<'a>(
+    (new, removed): (&'a [IndexMetadata], &'a [IndexMetadata]),
+) -> HashSet<&'a str> {
+    new.iter()
+        .chain(removed)
+        .map(|index| index.name.as_str())
+        .collect()
+}
+
+/// Whether two `CreateIndex` changes to the index `name` commute, so the one
+/// rebasing lands without a retry. Both must extend the same logical index
+/// with new segments, cover disjoint fragments, and leave each other's
+/// segments alone: then no fragment ends up in two segments of the index,
+/// whichever lands first. A merge's output covers exactly the segments it
+/// removed, so disjointness against the output holds against its inputs.
+fn same_name_changes_commute(
+    name: &str,
+    (our_new, our_removed): (&[IndexMetadata], &[IndexMetadata]),
+    (their_new, their_removed): (&[IndexMetadata], &[IndexMetadata]),
+) -> bool {
+    let named = |segments: &[IndexMetadata]| -> Vec<IndexMetadata> {
+        segments
+            .iter()
+            .filter(|index| index.name == name)
+            .cloned()
+            .collect()
+    };
+    let (our_new, our_removed) = (named(our_new), named(our_removed));
+    let (their_new, their_removed) = (named(their_new), named(their_removed));
+    // A pure removal (a drop) has no segment to identify the index it
+    // removes from, so it never commutes with a change to the same name.
+    if our_new.is_empty() || their_new.is_empty() {
+        return false;
+    }
+    let same_index = our_new.iter().all(|ours| {
+        their_new.iter().all(|theirs| {
+            same_logical_index(ours, theirs)
+                && ours.index_version == theirs.index_version
+                && ours.index_details == theirs.index_details
+        })
+    });
+    let coverage = |segments: &[IndexMetadata]| -> Option<RoaringBitmap> {
+        segments
+            .iter()
+            .try_fold(RoaringBitmap::new(), |covered, index| {
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .map(|bitmap| covered | bitmap)
+            })
+    };
+    let disjoint = match (coverage(&our_new), coverage(&their_new)) {
+        (Some(ours), Some(theirs)) => ours.is_disjoint(&theirs),
+        _ => false,
+    };
+    let touched = |new: &[IndexMetadata], removed: &[IndexMetadata]| -> HashSet<Uuid> {
+        new.iter().chain(removed).map(|index| index.uuid).collect()
+    };
+    let leaves_alone = our_removed
+        .iter()
+        .all(|index| !touched(&their_new, &their_removed).contains(&index.uuid))
+        && their_removed
+            .iter()
+            .all(|index| !touched(&our_new, &our_removed).contains(&index.uuid));
+    same_index && disjoint && leaves_alone
+}
+
+/// Whether a `CreateIndex` adds segments of the index `name`.
+fn adds((new, _): (&[IndexMetadata], &[IndexMetadata]), name: &str) -> bool {
+    new.iter().any(|index| index.name == name)
+}
+
+/// Whether `appender` adds segments of `name` without removing any while
+/// `remover` removes some. An appended segment has no removed source UUID to
+/// identify the logical index it extends, so a concurrent same-name removal
+/// must conflict.
+fn appends_over_removal(
+    appender: (&[IndexMetadata], &[IndexMetadata]),
+    remover: (&[IndexMetadata], &[IndexMetadata]),
+    name: &str,
+) -> bool {
+    adds(appender, name)
+        && !appender.1.iter().any(|index| index.name == name)
+        && remover.1.iter().any(|index| index.name == name)
 }

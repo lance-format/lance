@@ -68,6 +68,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            same_name_rebased: false,
         };
         let result = rebase.check_txn(&merge, 1);
         assert_eq!(result.is_err(), conflicts, "{result:?}");
@@ -98,6 +99,7 @@ fn test_mem_wal_install_conflicts_with_merge() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
     let result = rebase.check_txn(&install, 1);
     assert!(
@@ -155,6 +157,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     let same_name = Transaction::new(
@@ -223,6 +226,7 @@ fn test_create_index_conflicts_only_on_same_name() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
     let different_name_result = rebase.check_txn(&different_name, 1);
     assert!(
@@ -230,6 +234,112 @@ fn test_create_index_conflicts_only_on_same_name() {
         "Expected compatibility for different-name CreateIndex, got {:?}",
         different_name_result
     );
+}
+
+/// A segment of index `name` covering `fragments`; `None` for no bitmap.
+fn segment(name: &str, fragments: Option<&[u32]>, index_version: i32) -> IndexMetadata {
+    IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: name.to_string(),
+        fields: vec![0],
+        covering_fields: vec![],
+        dataset_version: 1,
+        fragment_bitmap: fragments.map(|ids| ids.iter().copied().collect()),
+        index_details: None,
+        index_version,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    }
+}
+
+/// Rebase `ours` over a committed `theirs`, both `CreateIndex`.
+fn rebase_create_index(
+    ours: (Vec<IndexMetadata>, Vec<IndexMetadata>),
+    theirs: (Vec<IndexMetadata>, Vec<IndexMetadata>),
+) -> Result<()> {
+    let create = |(new_indices, removed_indices): (Vec<IndexMetadata>, Vec<IndexMetadata>)| {
+        Transaction::new(
+            0,
+            Operation::CreateIndex {
+                new_indices,
+                removed_indices,
+            },
+            None,
+        )
+    };
+    let mut rebase = TransactionRebase {
+        row_history: None,
+        transaction: create(ours),
+        initial_fragments: HashMap::new(),
+        modified_fragment_ids: HashSet::new(),
+        affected_rows: None,
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: None,
+        untagged_reuse: None,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+        same_name_rebased: false,
+    };
+    rebase.check_txn(&create(theirs), 1)
+}
+
+#[test]
+fn test_same_name_create_index_commutes_when_disjoint() {
+    let (s1, s2) = (segment("idx", Some(&[1]), 0), segment("idx", Some(&[2]), 0));
+    let merged = segment("idx", Some(&[1, 2]), 0);
+    let append = |fragments: &[u32]| (vec![segment("idx", Some(fragments), 0)], vec![]);
+    let merge = || (vec![merged.clone()], vec![s1.clone(), s2.clone()]);
+    let commutes = |ours, theirs| rebase_create_index(ours, theirs).is_ok();
+
+    // Adoption against adoption, or against a catch-up of other fragments.
+    assert!(commutes(append(&[3]), append(&[4])));
+    // An append against a merge of other segments, in either order.
+    assert!(commutes(append(&[3]), merge()));
+    assert!(commutes(merge(), append(&[3])));
+    // Another index's change never conflicts (vector catch-up against
+    // adoption of a scalar index).
+    assert!(commutes(
+        append(&[3]),
+        (vec![segment("vec", Some(&[3, 4]), 0)], vec![])
+    ));
+
+    let conflicts = |ours, theirs| {
+        matches!(
+            rebase_create_index(ours, theirs),
+            Err(Error::RetryableCommitConflict { .. })
+        )
+    };
+    // Both cover fragment 3: the rows would be indexed twice.
+    assert!(conflicts(append(&[3]), append(&[3, 4])));
+    // A merge's output covers a fragment the append covers.
+    assert!(conflicts(append(&[2]), merge()));
+    // Two merges remove the same segment.
+    assert!(conflicts(
+        merge(),
+        (vec![segment("idx", Some(&[1]), 0)], vec![s1.clone()])
+    ));
+    // An unknown coverage, or a different index version, never commutes.
+    assert!(conflicts(
+        append(&[3]),
+        (vec![segment("idx", None, 0)], vec![])
+    ));
+    assert!(conflicts(
+        append(&[3]),
+        (vec![segment("idx", Some(&[4]), 1)], vec![])
+    ));
+    // An append against a drop of the index.
+    assert!(conflicts(append(&[3]), (vec![], vec![s1.clone()])));
+    assert!(conflicts((vec![], vec![s1.clone()]), append(&[3])));
 }
 
 #[rstest::rstest]
@@ -294,6 +404,7 @@ fn test_create_index_conflicts_with_concurrent_drop(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
     let result = rebase.check_txn(&Transaction::new(0, committed_operation, None), 1);
 
@@ -347,6 +458,7 @@ fn test_concurrent_index_drops_are_compatible() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     let result = rebase.check_txn(&Transaction::new(0, drop_operation, None), 1);
@@ -402,6 +514,7 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     let result = rebase.check_txn(&Transaction::new(0, removal_operation, None), 1);
@@ -488,6 +601,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            same_name_rebased: false,
         };
         let result = rebase.check_txn(&rewrite, 2);
         if expect_conflict {
@@ -589,6 +703,7 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     let result = rebase.check_txn(&rewrite, 2);
@@ -679,6 +794,8 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
             reuse: Default::default(),
 
             staged_replay: false,
+
+            same_name_rebased: false,
         };
         // Disjoint from the rewritten fragment, so this only exercises the
         // stable-row-ids check and not the group-straddling check below it.
@@ -1540,6 +1657,7 @@ fn test_compaction_updates_of_one_shard_conflict() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
     let committed = Transaction::new(0, update(2), None);
 
@@ -1602,6 +1720,7 @@ fn test_compacted_sstables_conflict_lower_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1651,6 +1770,7 @@ fn test_compacted_sstables_conflict_equal_generation_fails() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1701,6 +1821,7 @@ fn test_compacted_sstables_conflict_higher_generation_retryable() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1751,6 +1872,7 @@ fn test_compacted_sstables_different_shards_ok() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1811,6 +1933,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     let result = rebase.check_txn(&committed_txn, 1);
@@ -1846,6 +1969,7 @@ fn test_update_mem_wal_state_vs_create_index_with_compacted_sstables() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     let result_higher = rebase_higher.check_txn(&committed_txn, 1);
@@ -1902,6 +2026,7 @@ fn test_create_index_vs_update_mem_wal_state_rebase() {
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        same_name_rebased: false,
     };
 
     // CreateIndex of MemWalIndex should be compatible with UpdateMemWalState

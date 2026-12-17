@@ -359,6 +359,37 @@ impl<'a> TransactionRebase<'a> {
     ) -> Result<Transaction> {
         // Computed before the operation is borrowed mutably below.
         let self_is_superseded_prune = is_superseded_prune_transaction(&self.transaction);
+        if self.same_name_rebased
+            && let Operation::CreateIndex { new_indices, .. } = &self.transaction.operation
+        {
+            let ids = |fragments: &[Fragment]| -> RoaringBitmap {
+                fragments
+                    .iter()
+                    .filter_map(|fragment| u32::try_from(fragment.id).ok())
+                    .collect()
+            };
+            let live = ids(dataset.fragments());
+            let read = self
+                .read_fragments
+                .as_ref()
+                .map(|read| ids(&read.fragments));
+            if new_indices.iter().any(|index| {
+                index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
+                    let removed = match &read {
+                        Some(read) => read - &live,
+                        None => bitmap - &live,
+                    };
+                    !bitmap.is_disjoint(&removed)
+                })
+            }) {
+                return Err(Error::retryable_commit_conflict_source(
+                    dataset.manifest.version,
+                    "a segment rebased over a same-name index change covers a fragment \
+                     removed since it was read"
+                        .into(),
+                ));
+            }
+        }
         if let Operation::CreateIndex {
             new_indices,
             removed_indices,

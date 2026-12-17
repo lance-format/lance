@@ -104,6 +104,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema,
                     reuse: Default::default(),
                     staged_replay: false,
+                    same_name_rebased: false,
                 })
             }
             Operation::Delete {
@@ -152,6 +153,7 @@ impl<'a> TransactionRebase<'a> {
                         read_schema: None,
                         reuse: Default::default(),
                         staged_replay: false,
+                        same_name_rebased: false,
                     });
                 }
 
@@ -174,6 +176,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    same_name_rebased: false,
                 };
                 if rebase.row_history.is_some() {
                     rebase.validate_row_rewrite(inserted_row_count);
@@ -218,6 +221,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse,
                     staged_replay: false,
+                    same_name_rebased: false,
                 })
             }
             Operation::DataReplacement { replacements, .. } => {
@@ -242,6 +246,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    same_name_rebased: false,
                 })
             }
             Operation::DataOverlay { groups } => {
@@ -266,6 +271,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    same_name_rebased: false,
                 })
             }
             Operation::Merge { fragments, .. } => {
@@ -289,6 +295,7 @@ impl<'a> TransactionRebase<'a> {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    same_name_rebased: false,
                 })
             }
             // An unrecognized operation cannot be rebased: we don't know what it touches.

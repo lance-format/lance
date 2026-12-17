@@ -201,8 +201,18 @@ Updates and deletes are also compatible with index creation. This is because it 
 Those results will be filtered out after the index search. If an update occurs then the old value will be filtered out and the
 new value will be considered part of the unindexed set.
 
-If two CreateIndex operations are committed concurrently then it is allowed. If the indexes have different names this is no
-problem. If the indexes have the same name then the second operation will win and replace the first.
+If two CreateIndex operations are committed concurrently then it is allowed if the indexes have different names. If both
+add segments to an index with the same name, they are compatible when all of these hold, and otherwise a retryable conflict:
+
+- The fragment bitmaps of the segments each adds are disjoint, so no fragment is covered by two segments of the index.
+- Neither removes a segment the other adds or removes.
+- The segments describe the same logical index: the same fields, index type, index version and index details.
+- No fragment covered by a segment it adds was removed since its read version.
+
+This lets index maintenance proceed concurrently: appending segments for different fragments, or appending one while
+another operation merges segments it does not touch. A merge's output covers exactly the fragments of the segments it
+removed. An operation that adds segments to an index conflicts with one that only removes segments of the same name
+(a drop). Concurrent pure removals are compatible.
 
 These operations conflict with index creation:
 
