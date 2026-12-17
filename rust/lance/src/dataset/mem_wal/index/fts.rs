@@ -2269,7 +2269,7 @@ impl FtsMemIndex {
         fn visit(index: &FtsMemIndex, query: &FtsQuery, terms: &mut Vec<String>) -> Result<()> {
             match query {
                 FtsQuery::Match(query) => {
-                    if query.fuzziness != Some(0) {
+                    if query.expands_vocabulary() {
                         return Err(Error::invalid_input(
                             "residual compound FTS only supports exact Match leaves",
                         ));
@@ -2330,7 +2330,7 @@ impl FtsMemIndex {
         ) -> Result<()> {
             match query {
                 FtsQuery::Match(query) => {
-                    if query.fuzziness != Some(0) {
+                    if query.expands_vocabulary() {
                         return Err(Error::invalid_input(
                             "residual compound FTS only supports exact Match leaves",
                         ));

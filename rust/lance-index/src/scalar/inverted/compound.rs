@@ -4204,7 +4204,8 @@ impl LeafQuery {
                 .with_phrase_slop(None)
                 .with_fuzziness(query.fuzziness)
                 .with_max_expansions(query.max_expansions)
-                .with_prefix_length(query.prefix_length),
+                .with_prefix_length(query.prefix_length)
+                .with_last_as_prefix(query.last_as_prefix),
             Self::Phrase(query) => params
                 .clone()
                 .with_limit(None)

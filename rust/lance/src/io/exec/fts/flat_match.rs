@@ -43,7 +43,6 @@ use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
 use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, Operator, Tokens, has_query_token, try_collect_query_tokens,
-    uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
     DocumentGranularity, FlatBm25FuzzyOptions, FlatBm25SearchOptions, FtsIdentityDomain,
@@ -462,7 +461,7 @@ impl FlatMatchFilterExec {
                 "column not set for MatchQuery {}",
                 query.terms
             )))?;
-        if uses_fuzzy_expansion(query.fuzziness) {
+        if query.expands_vocabulary() {
             return Err(DataFusionError::NotImplemented(format!(
                 "Fuzzy MatchQuery is not supported when FTS is used as a post-filter: column={}, fuzziness={:?}",
                 column, query.fuzziness
@@ -1128,6 +1127,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
         // avoids registering a duplicate metric.
         let elapsed_compute = metrics.baseline_metrics.elapsed_compute().clone();
 
+        let is_fuzzy = query.expands_vocabulary();
         let column = query.column.ok_or(DataFusionError::Execution(format!(
             "column not set for MatchQuery {}",
             query.terms
@@ -1149,7 +1149,6 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let stream = stream::once(async move {
             let shared_scorer_producer = shared_scorer_producer;
             let result = async {
-                let is_fuzzy = uses_fuzzy_expansion(query.fuzziness);
                 let segments = match preset_segments {
                     Some(segments) => Some(segments),
                     None => {
@@ -1260,6 +1259,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         fuzziness: query.fuzziness,
                         max_expansions: query.max_expansions,
                         prefix_length: query.prefix_length,
+                        last_as_prefix: query.last_as_prefix,
                         prepared_query: preset_prepared_query,
                     },
                 )
