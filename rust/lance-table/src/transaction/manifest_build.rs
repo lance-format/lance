@@ -5253,6 +5253,7 @@ mod tests {
             file_size_bytes: CachedFileSize::new(1000),
             file_metadata_size_bytes: None,
             base_id: None,
+            managed_base_ids: Vec::new(),
         });
 
         // Add a data file with all fields tombstoned
@@ -5265,6 +5266,7 @@ mod tests {
             file_size_bytes: CachedFileSize::new(500),
             file_metadata_size_bytes: None,
             base_id: None,
+            managed_base_ids: Vec::new(),
         });
 
         // Add a data file with mixed tombstoned and valid fields
@@ -5277,6 +5279,7 @@ mod tests {
             file_size_bytes: CachedFileSize::new(750),
             file_metadata_size_bytes: None,
             base_id: None,
+            managed_base_ids: Vec::new(),
         });
 
         // Add another fully tombstoned file
@@ -5289,6 +5292,7 @@ mod tests {
             file_size_bytes: CachedFileSize::new(250),
             file_metadata_size_bytes: None,
             base_id: None,
+            managed_base_ids: Vec::new(),
         });
 
         let mut fragments = vec![fragment];

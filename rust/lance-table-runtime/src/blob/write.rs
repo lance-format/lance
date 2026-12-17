@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::{Arc, Mutex},
 };
@@ -196,6 +196,9 @@ impl DedicatedUpload {
 /// - Leaves small inline blobs and URI rows unchanged for compatibility.
 pub struct BlobPreprocessor {
     summary: Option<RefSummaryBuilder>,
+    /// Every base a Kind 5 descriptor written so far names. Unlike `summary`,
+    /// never capped or disabled.
+    managed_base_ids: BTreeSet<u32>,
     sidecar_rewrite: Option<Arc<super::SidecarRewrite>>,
     copied_dedicated: HashMap<u32, BlobDescriptor>,
     managed_base: Option<(Option<u32>, Path)>,
@@ -385,6 +388,26 @@ impl BlobWriteSource<'_> {
     }
 }
 
+/// Add the base of every Kind 5 descriptor in a prepared Blob v2 column.
+fn record_managed_base_ids(output: &StructArray, ids: &mut BTreeSet<u32>) -> Result<()> {
+    let (Some(kinds), Some(blob_ids)) = (
+        output.column_by_name("kind"),
+        output.column_by_name("blob_id"),
+    ) else {
+        return Ok(());
+    };
+    let kinds = kinds.as_primitive::<UInt8Type>();
+    let blob_ids = blob_ids.as_primitive::<UInt32Type>();
+    for row in 0..output.len() {
+        if !output.is_null(row)
+            && BlobKind::try_from(kinds.value(row))? == BlobKind::ManagedWithBase
+        {
+            ids.insert(blob_ids.value(row));
+        }
+    }
+    Ok(())
+}
+
 impl BlobPreprocessor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -414,6 +437,7 @@ impl BlobPreprocessor {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             summary: Some(RefSummaryBuilder::new(4096)),
+            managed_base_ids: BTreeSet::new(),
             sidecar_rewrite: None,
             copied_dedicated: HashMap::new(),
             managed_base: None,
@@ -1103,6 +1127,11 @@ impl BlobPreprocessor {
         self.summary.take().map(RefSummaryBuilder::finish)
     }
 
+    /// The bases named by the Kind 5 descriptors written so far, ascending.
+    pub(crate) fn managed_base_ids(&self) -> Vec<u32> {
+        self.managed_base_ids.iter().copied().collect()
+    }
+
     async fn preprocess_field(
         &mut self,
         processor: &BlobPreprocessField,
@@ -1115,6 +1144,11 @@ impl BlobPreprocessor {
         let result = self
             .preprocess_field_inner(processor, array, field, write_sources)
             .await?;
+        if input.is_some()
+            && let Some(output) = result.0.as_struct_opt()
+        {
+            record_managed_base_ids(output, &mut self.managed_base_ids)?;
+        }
         if let (Some(summary), Some(input)) = (&mut self.summary, input) {
             summary.observe(
                 processor.field_id,

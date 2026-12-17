@@ -4,7 +4,8 @@
 //! Removal of base paths flagged `remove_when_unreferenced`.
 //!
 //! A flagged base is removed by the commit whose manifest no longer references
-//! it through any data file, deletion file, or index segment, while the
+//! it through any data file, the Managed blob descriptors a data file lists in
+//! `managed_base_ids`, a deletion file, or an index segment, while the
 //! manifest the commit was built on did. A flagged base that was never
 //! referenced, registered for a MemWAL generation, is removed by any commit
 //! whose MemWAL watermark covers that generation, so a plan that never
@@ -29,11 +30,10 @@ use crate::system_index::mem_wal::{
 fn referenced_base_ids(manifest: &Manifest, indices: &[IndexMetadata]) -> HashSet<u32> {
     let mut ids = HashSet::new();
     for fragment in manifest.fragments.iter() {
-        ids.extend(
-            fragment
-                .referenced_lance_files()
-                .filter_map(|file| file.base_id),
-        );
+        for file in fragment.referenced_lance_files() {
+            ids.extend(file.base_id);
+            ids.extend(file.managed_base_ids.iter().copied());
+        }
         ids.extend(
             fragment
                 .deletion_file

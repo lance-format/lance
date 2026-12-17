@@ -207,10 +207,13 @@ of them lies under `T/data/` or `T/_blobs/`. Writers, committers, and cleanup
 must accept Managed references to a base that binds a dataset root named with
 the `__mem_wal` prefix whose first path component below `T` is a MemWAL
 directory, and must reject every other nested base as above. A table with such
-a base sets the writer feature flag `FLAG_MEM_WAL_GENERATION_ROOT_BASES`. The
-base is not flagged `remove_when_unreferenced`: rewritten descriptors name it
-without any data file there, so it must stay registered while any protected
-snapshot can reference it.
+a base sets the writer feature flag `FLAG_MEM_WAL_GENERATION_ROOT_BASES`.
+
+A rewrite leaves Kind 5 descriptors that name the base in files outside it, so
+the base stays registered after its data file is gone. A data file lists every
+base its Kind 5 descriptors name in
+[`DataFile.managed_base_ids`](index.md#managed-base-references), which
+[base removal](layout.md#base-removal-and-id-allocation) counts as references.
 
 Resolve the base according to the descriptor kind.
 

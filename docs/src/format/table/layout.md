@@ -81,7 +81,7 @@ message BasePath {
 ### Base Removal and ID Allocation
 
 A base path whose `remove_when_unreferenced` is true is removed from `base_paths` by the commit that drops its last reference.
-More precisely, a commit removes such a base when the manifest the commit is built on references it, through the `base_id` of some data file, deletion file, or index segment, and the manifest the commit produces does not.
+More precisely, a commit removes such a base when the manifest the commit is built on references it, through the `base_id` of some data file, deletion file, or index segment, or the `managed_base_ids` of some data file, and the manifest the commit produces does not.
 The rule is evaluated against the manifest the commit is finally applied to, so a commit retried after a conflict evaluates it again.
 A base that has never been referenced is kept, so a base can be registered in one commit and first referenced in a later one.
 A never-referenced flagged base registered for a MemWAL generation -- one whose name has the form described in [compaction by reference](mem_wal.md#compaction-by-reference) -- is removed by any commit whose MemWAL index no longer lets that generation be adopted: the shard's `compacted_sstables` watermark covers the generation, the MemWAL index has a different `dir_id`, or the table has no MemWAL index.

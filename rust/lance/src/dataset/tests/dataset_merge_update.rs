@@ -1193,6 +1193,7 @@ async fn test_datafile_partial_replacement() {
         file_size_bytes: CachedFileSize::unknown(),
         file_metadata_size_bytes: None,
         base_id: None,
+        managed_base_ids: Vec::new(),
     };
 
     let dataset = Dataset::commit(
@@ -1260,6 +1261,7 @@ async fn test_datafile_partial_replacement() {
         file_size_bytes: CachedFileSize::unknown(),
         file_metadata_size_bytes: None,
         base_id: None,
+        managed_base_ids: Vec::new(),
     };
 
     let dataset = Dataset::commit(
@@ -3653,6 +3655,7 @@ async fn test_cross_column_fast_search_blocks_column_local_stale_postings() {
         file_size_bytes: CachedFileSize::unknown(),
         file_metadata_size_bytes: None,
         base_id: None,
+        managed_base_ids: Vec::new(),
     };
     let read_version = dataset.version().version;
     let dataset = Dataset::commit(

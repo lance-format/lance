@@ -819,6 +819,7 @@ mod tests {
                 file_size_bytes: CachedFileSize::new(100),
                 file_metadata_size_bytes: None,
                 base_id: None,
+                managed_base_ids: Vec::new(),
             }],
             overlays: vec![],
             deletion_file: None,

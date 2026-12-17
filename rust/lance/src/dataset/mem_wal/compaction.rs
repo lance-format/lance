@@ -1029,17 +1029,14 @@ impl CompactSsTablesByReference {
                     } else {
                         format!("{path}/{DATA_DIR}")
                     };
-                    let base = BasePath::new(0, bound, Some(name.clone()), *managed);
                     // Removed by the commit that drops its last reference,
                     // once a later pass, rewrite or delete supersedes the
-                    // generation's rows. A rewrite keeps Managed descriptors
-                    // that name the base without a data file there, so a
-                    // generation with Managed blobs keeps its base.
-                    missing.push(if *managed {
-                        base
-                    } else {
-                        base.removed_when_unreferenced()
-                    });
+                    // generation's rows. A rewrite that keeps Managed
+                    // descriptors naming it lists it in `managed_base_ids`.
+                    missing.push(
+                        BasePath::new(0, bound, Some(name.clone()), *managed)
+                            .removed_when_unreferenced(),
+                    );
                 }
             }
             Ok(missing)
@@ -1114,6 +1111,12 @@ impl CompactSsTablesByReference {
                 "its data file is at {:?}",
                 data_file.path
             )));
+        }
+        // These IDs name bases of the SSTable, not of the table.
+        if !data_file.managed_base_ids.is_empty() {
+            return Err(unsupported(
+                "its Managed blobs name registered bases".to_string(),
+            ));
         }
         let base_version = base.manifest().data_storage_format.lance_file_format();
         if data_file.file_version()? != base_version {

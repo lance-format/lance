@@ -451,7 +451,7 @@ async fn test_adopts_managed_blobs_in_place() {
         panic!("{generation_bases:?}");
     };
     assert!(generation.is_dataset_root, "{generation:?}");
-    assert!(!generation.remove_when_unreferenced, "{generation:?}");
+    assert!(generation.remove_when_unreferenced, "{generation:?}");
     assert_ne!(
         base.manifest().writer_feature_flags & FLAG_MEM_WAL_GENERATION_ROOT_BASES,
         0
@@ -461,9 +461,42 @@ async fn test_adopts_managed_blobs_in_place() {
         0
     );
 
-    // A rewrite moves the rows into the base's own `data/`, and their
-    // descriptors keep naming the generation base.
+    let generation_id = generation.id;
+
+    // A rewrite moves the rows into the base's own `data/`. Their descriptors
+    // keep naming the generation base, which the rewritten file lists, so the
+    // commit that drops the adopted data file keeps the base.
     let mut base = (*base).clone();
+    compact_files(&mut base, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    let base = fixture.base().await;
+    let files: Vec<_> = base
+        .manifest()
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter())
+        .collect();
+    assert!(files.iter().all(|file| file.base_id.is_none()), "{files:?}");
+    assert!(
+        files
+            .iter()
+            .any(|file| file.managed_base_ids == vec![generation_id]),
+        "{files:?}"
+    );
+    assert!(base.manifest().base_paths.contains_key(&generation_id));
+    assert_eq!(fixture.blobs().await, expected);
+
+    // The generation is covered, so cleanup owns its `_blobs/`, and keeps
+    // the payloads the rewritten descriptors still name.
+    fixture.clean().await;
+    assert_eq!(fixture.payloads(&sstable_dir), sstable_payloads);
+    assert_eq!(fixture.blobs().await, expected);
+
+    // Once no file lists it, the commit that rewrites the last one removes
+    // the base, and cleanup then reclaims the generation's payloads.
+    let mut base = (*fixture.base().await).clone();
+    base.delete("id IN (1, 2)").await.unwrap();
     compact_files(&mut base, CompactionOptions::default(), None)
         .await
         .unwrap();
@@ -472,16 +505,15 @@ async fn test_adopts_managed_blobs_in_place() {
         base.manifest()
             .fragments
             .iter()
-            .all(|fragment| fragment.files.iter().all(|file| file.base_id.is_none()))
+            .flat_map(|fragment| fragment.files.iter())
+            .all(|file| file.managed_base_ids.is_empty())
     );
-    assert!(base.manifest().base_paths.contains_key(&generation.id));
-    assert_eq!(fixture.blobs().await, expected);
-
-    // The generation is covered, so cleanup owns its `_blobs/`, and keeps
-    // the payloads the rewritten descriptors still name.
+    assert!(!base.manifest().base_paths.contains_key(&generation_id));
+    let remaining = vec![(5, 5, PAYLOAD_BYTES)];
+    assert_eq!(fixture.blobs().await, remaining);
     fixture.clean().await;
-    assert_eq!(fixture.payloads(&sstable_dir), sstable_payloads);
-    assert_eq!(fixture.blobs().await, expected);
+    assert!(fixture.payloads(&sstable_dir).is_empty());
+    assert_eq!(fixture.blobs().await, remaining);
 }
 
 /// A generation flushed before the table enabled Managed blobs keeps the

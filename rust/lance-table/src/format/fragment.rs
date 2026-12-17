@@ -69,6 +69,11 @@ pub struct DataFile {
 
     /// The base path of the datafile, when the datafile is outside the dataset.
     pub base_id: Option<u32>,
+
+    /// The registered bases that this file's Managed blob descriptors name
+    /// explicitly, ascending and deduplicated. Tracks references for base
+    /// removal; readers resolve descriptors through their own base IDs.
+    pub managed_base_ids: Vec<u32>,
 }
 
 impl DeepSizeOf for DataFile {
@@ -76,6 +81,7 @@ impl DeepSizeOf for DataFile {
         self.path.deep_size_of_children(context)
             + self.fields.deep_size_of_children(context)
             + self.column_indices.deep_size_of_children(context)
+            + self.managed_base_ids.deep_size_of_children(context)
     }
 }
 
@@ -83,7 +89,7 @@ impl DeepSizeOf for DataFile {
 impl Serialize for DataFile {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("DataFile", 8)?;
+        let mut s = serializer.serialize_struct("DataFile", 9)?;
         s.serialize_field("path", &self.path)?;
         s.serialize_field("fields", self.fields.as_ref())?;
         s.serialize_field("column_indices", self.column_indices.as_ref())?;
@@ -92,6 +98,7 @@ impl Serialize for DataFile {
         s.serialize_field("file_size_bytes", &self.file_size_bytes)?;
         s.serialize_field("file_metadata_size_bytes", &self.file_metadata_size_bytes)?;
         s.serialize_field("base_id", &self.base_id)?;
+        s.serialize_field("managed_base_ids", &self.managed_base_ids)?;
         s.end()
     }
 }
@@ -112,6 +119,8 @@ impl<'de> Deserialize<'de> for DataFile {
             file_size_bytes: CachedFileSize,
             file_metadata_size_bytes: Option<NonZero<u64>>,
             base_id: Option<u32>,
+            #[serde(default)]
+            managed_base_ids: Vec<u32>,
         }
 
         let helper = DataFileHelper::deserialize(deserializer)?;
@@ -124,6 +133,7 @@ impl<'de> Deserialize<'de> for DataFile {
             file_size_bytes: helper.file_size_bytes,
             file_metadata_size_bytes: helper.file_metadata_size_bytes,
             base_id: helper.base_id,
+            managed_base_ids: helper.managed_base_ids,
         })
     }
 }
@@ -380,6 +390,7 @@ impl From<&DataFile> for pb::DataFile {
             file_size_bytes: df.file_size_bytes.get().map_or(0, |v| v.get()),
             base_id: df.base_id,
             file_metadata_size_bytes: df.file_metadata_size_bytes.map_or(0, NonZero::get),
+            managed_base_ids: df.managed_base_ids.clone(),
         }
     }
 }
@@ -397,6 +408,7 @@ impl TryFrom<pb::DataFile> for DataFile {
             file_size_bytes: CachedFileSize::new(proto.file_size_bytes),
             base_id: proto.base_id,
             file_metadata_size_bytes: NonZero::new(proto.file_metadata_size_bytes),
+            managed_base_ids: proto.managed_base_ids,
         })
     }
 }
@@ -511,6 +523,7 @@ impl DataFileFieldInterner {
             file_size_bytes: CachedFileSize::new(proto.file_size_bytes),
             base_id: proto.base_id,
             file_metadata_size_bytes: NonZero::new(proto.file_metadata_size_bytes),
+            managed_base_ids: proto.managed_base_ids,
         })
     }
 
@@ -1108,6 +1121,7 @@ impl Fragment {
                 file.file_size_bytes = new_file.file_size_bytes.clone();
                 file.file_metadata_size_bytes = new_file.file_metadata_size_bytes;
                 file.base_id = new_file.base_id;
+                file.managed_base_ids = new_file.managed_base_ids.clone();
                 replaced_in_place = true;
             }
             columns_covered.extend(file.covered_field_ids(schema));
@@ -1827,6 +1841,7 @@ mod tests {
             file_size_bytes: Default::default(),
             file_metadata_size_bytes: None,
             base_id: None,
+            managed_base_ids: Vec::new(),
         };
 
         let base_path = Path::from("base");

@@ -205,6 +205,20 @@ The hint is advisory: it lets a reader fetch the last
 footer stays authoritative. Readers must ignore a value larger than the file
 and read any metadata the footer references outside the hinted range.
 
+### Managed Base References
+
+`DataFile.managed_base_ids` lists, once each in ascending order, every
+registered base that a [Kind 5 Managed blob descriptor](blob.md#managed-resolution)
+in the file names. It tracks references and does not resolve them: readers
+ignore it and resolve each descriptor through its own base ID. Writers that
+emit a Kind 5 descriptor must list its base, so that
+[base removal](layout.md#base-removal-and-id-allocation) finds the reference
+from the manifest alone, and must preserve the list when they carry a data file
+into a new fragment. A writer that does not know the field could drop it and
+let a base be removed while descriptors still name it. Bases that can be
+removed this way exist only in tables with the writer feature flag
+`FLAG_MEM_WAL_GENERATION_ROOT_BASES`, which keeps such writers out.
+
 ## Deletion Files
 
 Deletion files (a.k.a. deletion vectors) track deleted rows without rewriting data files.

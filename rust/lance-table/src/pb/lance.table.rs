@@ -247,6 +247,16 @@ pub struct DataFile {
     /// any metadata the footer references outside the hinted range.
     #[prost(uint64, tag = "8")]
     pub file_metadata_size_bytes: u64,
+    /// The registered bases that this file's Managed blob descriptors name
+    /// explicitly (Kind 5), each listed once in ascending order.
+    ///
+    /// It tracks references and does not resolve them: readers ignore it and
+    /// resolve each descriptor through its own base ID. Writers list every base
+    /// a Kind 5 descriptor in the file names, so that base removal can find
+    /// these references from the manifest alone. Requires the writer feature
+    /// flag FLAG_MEM_WAL_GENERATION_ROOT_BASES when it names such a base.
+    #[prost(uint32, repeated, tag = "9")]
+    pub managed_base_ids: ::prost::alloc::vec::Vec<u32>,
 }
 impl ::prost::Name for DataFile {
     const NAME: &'static str = "DataFile";

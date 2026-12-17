@@ -1301,6 +1301,11 @@ impl FromPyObject<'_, '_> for PyLance<DataFile> {
             ob.getattr("file_metadata_size_bytes")?.extract()?;
         let fields: Vec<i32> = ob.getattr("fields")?.extract()?;
         let column_indices: Vec<i32> = ob.getattr("column_indices")?.extract()?;
+        // Objects pickled before the attribute existed have none.
+        let managed_base_ids: Vec<u32> = match ob.getattr_opt("managed_base_ids")? {
+            Some(ids) => ids.extract()?,
+            None => Vec::new(),
+        };
         Ok(Self(DataFile {
             path: ob.getattr("path")?.extract()?,
             fields: fields.into(),
@@ -1310,6 +1315,7 @@ impl FromPyObject<'_, '_> for PyLance<DataFile> {
             file_size_bytes,
             file_metadata_size_bytes: file_metadata_size_bytes.and_then(NonZero::new),
             base_id: ob.getattr("base_id")?.extract()?,
+            managed_base_ids,
         }))
     }
 }
@@ -1335,6 +1341,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&DataFile> {
             file_size_bytes,
             self.0.base_id,
             self.0.file_metadata_size_bytes.map(NonZero::get),
+            self.0.managed_base_ids.clone(),
         ))
     }
 }

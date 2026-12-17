@@ -302,7 +302,7 @@ When the SSTable stores Managed blobs, the base binds the generation directory i
 
 - `path` is `{table_path}/_{dir_id}_mem_wal/{shard_id}/{random8}_gen_{i}`.
 - `is_dataset_root` is true, so the data file resolves under its `data/`.
-- `remove_when_unreferenced` is false: a rewrite keeps Kind 5 descriptors that name the base after its data file is gone.
+- `remove_when_unreferenced` is true. A rewrite keeps Kind 5 descriptors that name the base after its data file is gone; the rewritten files list it in `managed_base_ids`, so it is removed only once no file does.
 
 Registering such a base sets the writer feature flag `FLAG_MEM_WAL_GENERATION_ROOT_BASES`.
 
