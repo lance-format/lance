@@ -769,7 +769,9 @@ impl InvertedIndex {
         store: &dyn IndexStore,
         document_granularity: DocumentGranularity,
     ) -> Result<ScalarIndexParams> {
-        Self::scalar_training_params(Self::load_build_params(store, document_granularity).await?)
+        Self::to_scalar_params(
+            Self::load_inverted_training_params(store, document_granularity).await?,
+        )
     }
 
     /// Read the typed configuration needed to rebuild a segment.
@@ -779,12 +781,12 @@ impl InvertedIndex {
     /// ```
     /// use lance_index::scalar::{IndexStore, inverted::{DocumentGranularity, InvertedIndex}};
     /// # async fn example(store: &dyn IndexStore) -> lance_core::Result<()> {
-    /// let params = InvertedIndex::load_build_params(store, DocumentGranularity::Row).await?;
+    /// let params = InvertedIndex::load_inverted_training_params(store, DocumentGranularity::Row).await?;
     /// assert_eq!(params.get_document_granularity(), DocumentGranularity::Row);
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn load_build_params(
+    pub async fn load_inverted_training_params(
         store: &dyn IndexStore,
         document_granularity: DocumentGranularity,
     ) -> Result<InvertedIndexParams> {
@@ -810,7 +812,7 @@ impl InvertedIndex {
         params.format_version(format_version)
     }
 
-    fn scalar_training_params(params: InvertedIndexParams) -> Result<ScalarIndexParams> {
+    fn to_scalar_params(params: InvertedIndexParams) -> Result<ScalarIndexParams> {
         Ok(ScalarIndexParams {
             index_type: BuiltinIndexType::Inverted.as_str().to_string(),
             params: Some(params.to_training_json()?.to_string()),
@@ -1673,7 +1675,7 @@ impl ScalarIndex for InvertedIndex {
     }
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
-        Self::scalar_training_params(Self::params_for_training(
+        Self::to_scalar_params(Self::params_for_training(
             self.params.clone(),
             self.format_version(),
         ))

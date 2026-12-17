@@ -3,10 +3,21 @@
 
 use super::support::*;
 use super::*;
+use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
 
 #[rstest]
+#[case::explicit(false, None)]
+#[case::explicit_overlay(true, None)]
+#[case::optimize_overlay(true, Some(OptimizeOptions::merge(2)))]
+#[case::distributed_overlay(true, Some(OptimizeOptions::merge(2).max_rows_per_task(Some(2))))]
 #[tokio::test]
-async fn test_merge_list_element_segments(#[values(false, true)] overlay: bool) {
+async fn test_merge_list_element_segments(
+    #[case] overlay: bool,
+    #[case] options: Option<OptimizeOptions>,
+) {
+    let distributed = options
+        .as_ref()
+        .is_some_and(|o| o.max_rows_per_task.is_some());
     let item = DataType::Struct(
         vec![
             Field::new("a", DataType::Int32, true),
@@ -19,9 +30,9 @@ async fn test_merge_list_element_segments(#[values(false, true)] overlay: bool) 
         Field::new("items", DataType::new_list(item, true), true),
     ]));
     let rows = br#"{"id":0,"items":[{"a":1,"b":2},null]}
-                   {"id":1,"items":null}
-                   {"id":2,"items":[]}
                    {"id":3,"items":[{"a":0,"b":2}]}
+                   {"id":2,"items":[]}
+                   {"id":1,"items":null}
                    {"id":4,"items":[{"a":1,"b":2},{"a":1,"b":2}]}
                    {"id":5,"items":[null]}
                    {"id":6,"items":[{"a":1,"b":null}]}
@@ -33,7 +44,7 @@ async fn test_merge_list_element_segments(#[values(false, true)] overlay: bool) 
         reader,
         "memory://",
         Some(WriteParams {
-            max_rows_per_file: 4,
+            max_rows_per_file: if distributed { 2 } else { 4 },
             ..Default::default()
         }),
     )
@@ -44,7 +55,7 @@ async fn test_merge_list_element_segments(#[values(false, true)] overlay: bool) 
     };
     let keys = params(["a", "b"]);
     let mut segments = Vec::new();
-    for fragment in dataset.get_fragments() {
+    for fragment in dataset.get_fragments().into_iter().take(2) {
         segments.push(
             dataset
                 .create_index_builder(&["items"], IndexType::Scalar, &keys)
@@ -61,16 +72,22 @@ async fn test_merge_list_element_segments(#[values(false, true)] overlay: bool) 
         .execute_uncommitted()
         .await
         .unwrap();
+    if options.is_some() {
+        dataset
+            .commit_existing_index_segments("items_idx", "items", segments.clone())
+            .await
+            .unwrap();
+    }
     if overlay {
-        // Swap the lists in rows 0 and 3 after staging the index.
+        // Swap the lists for ids 0 and 3 after staging the index.
         let items = dataset.schema().project(&["items"]).unwrap();
         let replacements = dataset
-            .take(&[3, 0], items.clone())
+            .take(&[1, 0], items.clone())
             .await
             .unwrap()
             .try_with_column(
                 Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
-                Arc::new(arrow_array::UInt64Array::from(vec![0, 3])),
+                Arc::new(arrow_array::UInt64Array::from(vec![0, 1])),
             )
             .unwrap();
         let mut writer = dataset
@@ -96,16 +113,43 @@ async fn test_merge_list_element_segments(#[values(false, true)] overlay: bool) 
         .await
         .unwrap();
     }
-    let merged = dataset
-        .merge_existing_index_segments(segments.clone())
-        .await
-        .unwrap();
-    assert_eq!(merged.dataset_version, dataset.version_id());
+    let version = dataset.version_id();
+    let merged = if let Some(options) = &options {
+        if distributed {
+            let plan = plan_optimize_indices(&dataset, options).await.unwrap();
+            assert_eq!(plan.tasks.len(), 2);
+            assert_eq!(plan.merges.len(), 1);
+            assert_eq!(plan.merges[0].old_segments.len(), 2);
+            let mut built = Vec::with_capacity(plan.tasks.len());
+            for task in &plan.tasks {
+                built.push(task.execute(&dataset).await.unwrap().unwrap());
+            }
+            let result = plan.merges[0]
+                .execute(&dataset, &built)
+                .await
+                .unwrap()
+                .unwrap();
+            commit_optimize_indices(&mut dataset, vec![result], options)
+                .await
+                .unwrap();
+        } else {
+            dataset.optimize_indices(options).await.unwrap();
+        }
+        let mut merged = dataset.load_indices_by_name("items_idx").await.unwrap();
+        assert_eq!(merged.len(), 1);
+        merged.remove(0)
+    } else {
+        dataset
+            .merge_existing_index_segments(segments.clone())
+            .await
+            .unwrap()
+    };
+    assert_eq!(merged.dataset_version, version);
     assert_eq!(merged.fields, segments[0].fields);
     assert_eq!(merged.index_details, segments[0].index_details);
     assert_eq!(
-        merged.fragment_bitmap,
-        Some(RoaringBitmap::from_iter([0, 1]))
+        merged.fragment_bitmap.as_ref(),
+        Some(dataset.fragment_bitmap().as_ref())
     );
     let err = dataset
         .merge_existing_index_segments(vec![segments.remove(0), reversed])
@@ -113,10 +157,12 @@ async fn test_merge_list_element_segments(#[values(false, true)] overlay: bool) 
         .unwrap_err();
     assert!(err.to_string().contains("must share their keys"), "{err}");
 
-    dataset
-        .commit_existing_index_segments("items_idx", "items", vec![merged])
-        .await
-        .unwrap();
+    if options.is_none() {
+        dataset
+            .commit_existing_index_segments("items_idx", "items", vec![merged])
+            .await
+            .unwrap();
+    }
     for single_build in [false, true] {
         if single_build {
             dataset

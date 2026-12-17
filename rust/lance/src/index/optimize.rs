@@ -872,7 +872,12 @@ pub(crate) async fn plan_optimize_indices_or_skip(
                 .any(|fragment| !fragment.overlays.is_empty())
             && let Some(coverage) = plain_fts_merge_source_coverage(dataset, &segments).await?
         {
-            coverage.missing_fragments(dataset)
+            super::scalar::merge::refresh_fragments(
+                dataset,
+                &segments,
+                &coverage.copyable,
+                coverage.missing,
+            )?
         } else {
             dataset.unindexed_fragments(&name).await?
         };

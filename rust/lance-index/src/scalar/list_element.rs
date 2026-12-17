@@ -1514,6 +1514,10 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         Some(0)
     }
 
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
     fn supports_eager_remap(&self) -> bool {
         true
     }

@@ -16,13 +16,12 @@ use lance_index::{
     frag_reuse::CompactFragReuseIndex,
     metrics::NoOpMetricsCollector,
     optimize::OptimizeOptions,
-    progress::{IndexBuildProgress, NoopIndexBuildProgress},
+    progress::IndexBuildProgress,
     scalar::{
         OldIndexDataFilter, ScalarIndex,
         inverted::{InvertedIndex, METADATA_FILE},
         json,
         lance_format::LanceIndexStore,
-        registry::{TrainingCriteria, TrainingOrdering},
         seed::{FragmentSeed, SEED_META_KEY_PREFIX},
         zonemap::ZoneMapIndexVersion,
     },
@@ -46,14 +45,16 @@ use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector
 use super::{IndexSegmentBuilder, loading::DatasetIndexInternalExt};
 use crate::dataset::Dataset;
 use crate::dataset::index::LanceIndexStoreExt;
-use crate::dataset::rowids::translate_addr_treemap_to_row_ids;
+use crate::dataset::rowids::load_row_id_sequences;
 use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
-use crate::index::scalar::merge::{MergeRefresh, block_stale_rows};
+use crate::index::scalar::merge::{RefreshScope, ScalarMergePlan, exclude_stale_rows};
+use crate::index::scalar::segment_merge::{MergeSources, RowMergeKind};
 use crate::index::scalar::zonemap;
 use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
     load_fts_training_data, load_training_data, scan_training_data,
 };
+use crate::index::segment::segment_has_merge_primitive;
 use crate::index::vector::builder::rename_identity_column_to_row_id;
 use crate::index::vector::details::vector_index_details_default;
 
@@ -106,20 +107,68 @@ async fn build_stable_row_id_filter(
     dataset: &Dataset,
     effective_old_frags: &RoaringBitmap,
 ) -> Result<RowAddrTreeMap> {
-    // Stable IDs can move between fragments. Translate each fragment's live rows
-    // before taking the union so a deleted copy cannot contribute its ID.
-    let row_id_maps: Vec<_> = stream::iter(effective_old_frags)
-        .map(|fragment_id| async move {
-            let mut addrs = RowAddrTreeMap::new();
-            addrs.insert_fragment(fragment_id);
-            translate_addr_treemap_to_row_ids(dataset, &addrs).await
-        })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
-        .try_collect()
+    // For stable row IDs we cannot derive fragment ownership from row_id bits.
+    // Instead, we:
+    // 1) keep only fragments still considered "effective" for the old index, and
+    // 2) load their persisted row-id sequences from dataset metadata, then
+    // 3) build one exact allow-list used to retain only still-valid old rows.
+    let retained_frags = dataset
+        .manifest
+        .fragments
+        .iter()
+        .filter(|frag| effective_old_frags.contains(frag.id as u32))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    if retained_frags.is_empty() {
+        return Ok(RowAddrTreeMap::new());
+    }
+
+    let row_id_sequences = load_row_id_sequences(dataset, &retained_frags)
+        .try_collect::<Vec<_>>()
         .await?;
+
+    let frag_by_id: std::collections::HashMap<u32, _> = dataset
+        .get_fragments()
+        .into_iter()
+        .map(|f| (f.id() as u32, f))
+        .collect();
+
+    let mut row_id_maps = Vec::with_capacity(row_id_sequences.len());
+    for (frag_id, seq) in &row_id_sequences {
+        row_id_maps.push(live_row_ids(frag_by_id.get(frag_id), seq).await?);
+    }
     let row_id_map_refs = row_id_maps.iter().collect::<Vec<_>>();
 
+    // Merge all fragment-local row-id sets into one exact membership structure.
     Ok(<RowAddrTreeMap as RowSetOps>::union_all(&row_id_map_refs))
+}
+
+/// The fragment's live row ids: its persisted row-id sequence minus the rows
+/// its deletion vector marks gone. A persisted sequence covers every row the
+/// fragment ever held, so a row whose old copy was deleted (e.g. rewritten by an
+/// update under the same stable row id) would otherwise be retained as a stale
+/// old-index entry.
+async fn live_row_ids(
+    fragment: Option<&crate::dataset::fragment::FileFragment>,
+    seq: &lance_table::rowids::RowIdSequence,
+) -> Result<RowAddrTreeMap> {
+    // Propagate a deletion-vector read failure rather than swallowing it: a
+    // swallowed error would fall through to the "no deletions" branch below,
+    // putting the deleted rows back into the allow-list as stale entries.
+    let deletion_vector = match fragment {
+        Some(f) if f.metadata().deletion_file.is_some() => f.get_deletion_vector().await?,
+        _ => None,
+    };
+    Ok(match deletion_vector {
+        Some(dv) => seq
+            .iter()
+            .enumerate()
+            .filter(|(offset, _)| !dv.contains(*offset as u32))
+            .map(|(_, row_id)| row_id)
+            .collect(),
+        None => RowAddrTreeMap::from(seq),
+    })
 }
 
 /// Build the [`OldIndexDataFilter`] that must be applied to existing index
@@ -342,93 +391,9 @@ pub fn fragment_reuse_affects_segment(
     })
 }
 
-/// Build one [`OldIndexDataFilter`] per segment and return their effective coverage.
-///
-/// `staged` carries the plans of segments the manifest does not list (see
-/// [`tagged_segment_coverage`]); committed merges pass `None`.
-///
-/// See [`build_old_data_filter`] for the meaning of `address_domain`.
-pub async fn build_per_segment_filters(
-    dataset: &Dataset,
-    segments: &[&IndexMetadata],
-    staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
-    address_domain: bool,
-) -> Result<(RoaringBitmap, Vec<Option<OldIndexDataFilter>>)> {
-    let tagged = tagged_segment_coverage(dataset, segments, staged).await?;
-    filters_for_segment_coverage(dataset, segments, tagged.as_ref(), address_domain).await
-}
-
-pub(in crate::index) async fn filters_for_segment_coverage(
-    dataset: &Dataset,
-    segments: &[&IndexMetadata],
-    tagged_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
-    address_domain: bool,
-) -> Result<(RoaringBitmap, Vec<Option<OldIndexDataFilter>>)> {
-    if let Some(coverage) = tagged_coverage {
-        // Translated addresses live in the derived coverage; retired source
-        // fragments never appear in them, so there is nothing to remove.
-        let mut effective_union = RoaringBitmap::new();
-        let mut filters = Vec::with_capacity(segments.len());
-        for segment in segments {
-            let effective = coverage.get(&segment.uuid).cloned().ok_or_else(|| {
-                Error::internal(format!(
-                    "tagged coverage missing for segment {}",
-                    segment.uuid
-                ))
-            })?;
-            effective_union |= &effective;
-            filters.push(
-                build_old_data_filter(dataset, &effective, &RoaringBitmap::new(), address_domain)
-                    .await?,
-            );
-        }
-        return Ok((effective_union, filters));
-    }
-    if dataset.manifest.uses_stable_row_ids() && !address_domain {
-        let mut effective_union = RoaringBitmap::new();
-        let mut filters = Vec::with_capacity(segments.len());
-        for segment in segments {
-            let effective = segment
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "CreateIndex: segment {} is missing fragment coverage",
-                        segment.uuid
-                    ))
-                })?;
-            effective_union |= &effective;
-            filters.push(
-                build_old_data_filter(dataset, &effective, &RoaringBitmap::new(), address_domain)
-                    .await?,
-            );
-        }
-        return Ok((effective_union, filters));
-    }
-
-    let mut effective_union = RoaringBitmap::new();
-    let mut filters = Vec::with_capacity(segments.len());
-    for segment in segments {
-        if segment.fragment_bitmap.is_none() {
-            return Err(Error::invalid_input(format!(
-                "CreateIndex: segment {} is missing fragment coverage",
-                segment.uuid
-            )));
-        }
-        let effective = segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-            .unwrap_or_default();
-        let deleted = segment
-            .deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-            .unwrap_or_default();
-        effective_union |= &effective;
-        filters.push(build_old_data_filter(dataset, &effective, &deleted, address_domain).await?);
-    }
-    Ok((effective_union, filters))
-}
-
 /// Whether a merge's old-data filters, and so the stale rows subtracted from them, key rows by
 /// physical address rather than by stable row id (see [`build_old_data_filter`] and
-/// [`MergeRefresh::training_rows`]). Each plugin specifies the domain of its stored entries.
+/// [`RefreshScope::row_replacements`]). Each plugin specifies the domain of its stored entries.
 fn old_data_address_domain(
     reference_details: Option<&prost_types::Any>,
     reference_index: &dyn ScalarIndex,
@@ -851,21 +816,6 @@ pub(super) fn select_scalar_segments_to_optimize<'a>(
     (!unindexed.is_empty() || selected.len() > 1).then_some(selected)
 }
 
-/// Whether a scalar index can merge multiple segments without rescanning their data.
-fn has_segment_merge_primitive(index_type: IndexType) -> bool {
-    match index_type {
-        IndexType::BTree
-        | IndexType::Bitmap
-        | IndexType::Fm
-        | IndexType::LabelList
-        | IndexType::NGram
-        | IndexType::MinHashLsh => true,
-        #[cfg(feature = "geo")]
-        IndexType::RTree => true,
-        _ => false,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn merge_scalar_indices<'a>(
     dataset: Arc<Dataset>,
@@ -882,8 +832,8 @@ async fn merge_scalar_indices<'a>(
         RoaringBitmap,
         super::scalar::BuiltScalarIndex,
         u64,
-        // Whether the segment was built from source rows rather than merged.
-        bool,
+        // The oldest copied layout, if any.
+        Option<u32>,
     )>,
 > {
     if old_indices.is_empty() {
@@ -1035,45 +985,29 @@ async fn merge_scalar_indices<'a>(
         reference_idx.index_details.as_deref(),
         reference_index.as_ref(),
     );
-    let overlay = MergeRefresh::collect(
+    let overlay = RefreshScope::from_segments(
         &dataset,
         &selected_old_indices,
         tagged_coverage.as_ref(),
         RoaringBitmap::new(),
     )?;
-    let (stale_rows, scan_selection, has_reusable_fragments) =
-        if matches!(index_type, IndexType::ZoneMap | IndexType::BloomFilter) {
-            let refreshed = overlay.fragments();
-            // A carried zone is keyed by its source fragment. Replacing a destination
-            // by its live ID cannot remove zones that still use retired IDs.
-            let can_replace_zones = refreshed.is_empty()
-                || tagged_coverage.is_none()
-                || selected_old_indices.iter().all(|segment| {
-                    segment.fragment_bitmap.as_ref().is_some_and(|stored| {
-                        stored.is_subset(dataset.table_state.fragment_bitmap.as_ref())
-                    })
-                });
-            // Summary indices replace whole fragments, including their exact null maps.
-            let fragments = unindexed
-                .iter()
-                .cloned()
-                .chain(
-                    refreshed
-                        .iter()
-                        .filter_map(|id| dataset.find_fragment(u64::from(id)).cloned()),
-                )
-                .collect();
-            (
-                RowAddrTreeMap::new(),
-                TrainingRows::Fragments(fragments),
-                can_replace_zones && !effective_old_frags.is_subset(&refreshed),
-            )
-        } else {
-            let (stale_rows, selection) = overlay
-                .training_rows(&dataset, unindexed, address_domain)
-                .await?;
-            (stale_rows, selection, !effective_old_frags.is_empty())
-        };
+    let row_merge = RowMergeKind::for_segment(reference_idx);
+    let summary = matches!(index_type, IndexType::ZoneMap | IndexType::BloomFilter);
+    let has_reusable_fragments = if summary {
+        let refreshed = overlay.affected_fragments();
+        // A carried zone is keyed by its source fragment. Replacing a destination
+        // by its live ID cannot remove zones that still use retired IDs.
+        let can_replace_zones = refreshed.is_empty()
+            || tagged_coverage.is_none()
+            || selected_old_indices.iter().all(|segment| {
+                segment.fragment_bitmap.as_ref().is_some_and(|stored| {
+                    stored.is_subset(dataset.table_state.fragment_bitmap.as_ref())
+                })
+            });
+        can_replace_zones && !effective_old_frags.is_subset(&refreshed)
+    } else {
+        !effective_old_frags.is_empty()
+    };
 
     // Everything the merged segment will answer for, all of it live: the
     // fragments a from-scratch rebuild scans and the bitmap it commits.
@@ -1134,7 +1068,7 @@ async fn merge_scalar_indices<'a>(
             zonemap::refresh_overlaps_remapped_zones(
                 reference_index.as_ref(),
                 reuse,
-                &(&base_unindexed_bitmap | overlay.fragments()),
+                &(&base_unindexed_bitmap | overlay.affected_fragments()),
             )
             .await?
         } else {
@@ -1212,16 +1146,12 @@ async fn merge_scalar_indices<'a>(
                     .any(|o| overlay_affects_index(o, &fields, oldest_source, dataset.schema()))
         })
     };
-    // Merge new data into the existing segment(s) without rebuilding from
-    // scratch, when all hold:
-    //   - The output can reuse old data after excluding retired and fully refreshed fragments.
-    //   - `update_criteria` only requires the newly appended data. Indexes that
-    //     need old data must rebuild over `frag_bitmap` so the scanned rows
-    //     exactly match the segment coverage being committed.
-    //   - An N:1 segment merge applies, or only one segment is selected
-    //     and can be updated.
-    // Otherwise (e.g. ≥2 selected segments of a type without an N:1 merge
-    // primitive) the index is rebuilt from scratch over `frag_bitmap`.
+    // Summary indices require compatible zones in addition to plugin support.
+    let can_merge_many = match index_type {
+        IndexType::ZoneMap => zonemap_merges_by_zones,
+        IndexType::BloomFilter => is_bloomfilter_mergeable,
+        _ => row_merge.is_some() && segment_has_merge_primitive(reference_idx),
+    };
     let can_merge_segments = !upgrade
         && has_reusable_fragments
         && !update_criteria.requires_old_data
@@ -1233,33 +1163,50 @@ async fn merge_scalar_indices<'a>(
         && !label_list_requires_rebuild
         && (overlay.is_empty()
             || is_remappable
-            || has_segment_merge_primitive(index_type)
-            || index_type == IndexType::ZoneMap
-            || is_bloomfilter_mergeable)
-        && (has_segment_merge_primitive(index_type)
-            || is_bloomfilter_mergeable
-            || zonemap_merges_by_zones
-            || json_merge_target.is_some()
-            || selected_old_indices.len() == 1);
+            || can_merge_many
+            || index_type == IndexType::ZoneMap)
+        && (can_merge_many || selected_old_indices.len() == 1);
 
     // The committed bitmap names the fragments whose addresses the file
     // holds. A rebuild, and a merge whose pages were translated when their
     // segments were opened, hold live addresses in exactly these fragments.
     let mut frag_bitmap = rebuild_frags.clone();
-    let (created_index, new_dataset_version) = if !can_merge_segments {
-        (
-            rebuild_scalar_segment(
-                dataset.as_ref(),
-                &reference_index,
-                field_path,
-                new_uuid,
-                rebuild_frags.iter().collect(),
-                options.progress.clone(),
-            )
-            .await?,
-            dataset.manifest.version,
+    let mut copied_minor_version = None;
+    let created_index = if !can_merge_segments {
+        rebuild_scalar_segment(
+            dataset.as_ref(),
+            &reference_index,
+            field_path,
+            new_uuid,
+            rebuild_frags.iter().collect(),
+            options.progress.clone(),
         )
+        .await?
+    } else if row_merge.is_some() || can_merge_many {
+        let sources = MergeSources::new(&dataset, &selected_old_indices)?;
+        let plan = if let Some(kind) = row_merge {
+            ScalarMergePlan::rows(
+                &dataset,
+                &sources,
+                &overlay,
+                tagged_coverage.as_ref(),
+                unindexed,
+                kind,
+            )
+            .await?
+        } else {
+            ScalarMergePlan::summary(&dataset, &sources, &overlay, unindexed)?
+        };
+        let output = plan
+            .execute(&dataset, None, new_uuid, options.progress.clone())
+            .await?;
+        if live_claim.is_none() {
+            frag_bitmap = output.coverage;
+        }
+        copied_minor_version = output.copied_minor_version;
+        output.index
     } else {
+        copied_minor_version = Some(merged_minor_version(selected_old_indices.iter().copied()));
         // ZoneMap and BloomFilter updates carry their stored zones forward
         // keyed by the fragments they were built on, retired sources
         // included, so on a tagged history the bitmap stays that provenance
@@ -1276,268 +1223,103 @@ async fn merge_scalar_indices<'a>(
         }
         let new_store = LanceIndexStore::from_dataset_for_new(&dataset, &new_uuid)?;
 
-        // Try a seed-based update before falling back to a full column scan.
-        // Seeds are only available if every unindexed fragment had a seed buffer
-        // written during its data file write, and the plugin validates that the
-        // seeds are compatible with the current index configuration.
-        let index_details =
-            fetch_index_details(dataset.as_ref(), field_path, reference_idx).await?;
-        let details = IndexDetails(index_details.clone());
-        let plugin = details.get_plugin()?;
-        // Only open data files looking for seeds when the plugin confirms this
-        // index type and configuration can actually produce them, and never when
-        // overlaid rows must be read: a seed predates any overlay.
-        let maybe_created =
-            if let (IndexType::ZoneMap, TrainingRows::Fragments(training_fragments)) =
-                (index_type, &scan_selection)
-            {
-                if zonemap_merges_by_zones {
-                    Some(
-                        zonemap::open_and_merge_segments(
-                            dataset.as_ref(),
-                            &selected_old_indices,
-                            reference_idx,
-                            field_path,
-                            training_fragments,
-                            &update_criteria.data_criteria,
-                            plugin.might_use_seeds(&index_details),
-                            &new_store,
-                            options.progress.as_ref(),
-                        )
-                        .await?,
-                    )
-                } else {
+        let created_index = {
+            let (stale_rows, scan_selection) = if summary {
+                (
+                    RowAddrTreeMap::new(),
+                    TrainingRows::Fragments(overlay.fragments_to_scan(&dataset, unindexed)?),
+                )
+            } else {
+                overlay
+                    .row_replacements(&dataset, unindexed, address_domain)
+                    .await?
+            };
+            // Try a seed-based update before falling back to a full column scan.
+            // Seeds are only available if every unindexed fragment had a seed buffer
+            // written during its data file write, and the plugin validates that the
+            // seeds are compatible with the current index configuration.
+            let index_details =
+                fetch_index_details(dataset.as_ref(), field_path, reference_idx).await?;
+            let details = IndexDetails(index_details.clone());
+            let plugin = details.get_plugin()?;
+            // Only open data files looking for seeds when the plugin confirms this
+            // index type and configuration can actually produce them, and never when
+            // overlaid rows must be read: a seed predates any overlay.
+            let maybe_created =
+                if let (IndexType::ZoneMap, TrainingRows::Fragments(fragments_to_scan)) =
+                    (index_type, &scan_selection)
+                {
                     zonemap::update_segment(
                         dataset.as_ref(),
                         &reference_index,
                         reference_idx,
                         field_path,
-                        training_fragments,
+                        fragments_to_scan,
                         &update_criteria.data_criteria,
                         plugin.might_use_seeds(&index_details),
                         &new_store,
                     )
                     .await?
-                }
-            } else if !plugin.might_use_seeds(&index_details) || !overlay.is_empty() {
-                None
-            } else {
-                if let Some(seeds) =
-                    try_harvest_seeds(dataset.as_ref(), unindexed, reference_idx).await?
-                {
-                    plugin
-                        .update_from_seeds(
-                            seeds,
-                            reference_index.clone(),
-                            &index_details,
-                            &new_store,
-                        )
-                        .await?
-                } else {
+                } else if !plugin.might_use_seeds(&index_details) || !overlay.is_empty() {
                     None
-                }
-            };
-
-        let created_index = if let Some(created) = maybe_created {
-            created
-        } else {
-            let has_new_rows = !unindexed.is_empty() || !stale_rows.is_empty();
-            let new_data_stream = load_unindexed_training_data(
-                dataset.as_ref(),
-                field_path,
-                &update_criteria,
-                scan_selection,
-            )
-            .await?;
-            // These merges filter by physical address. Legacy row-ID segments
-            // on stable-row-ID tables are rebuilt above. On other tables row
-            // IDs equal addresses, so deletion vectors still identify the rows
-            // to drop from partially deleted fragments.
-            let merge_filters = if matches!(
-                index_type,
-                IndexType::BTree
-                    | IndexType::Bitmap
-                    | IndexType::Fm
-                    | IndexType::LabelList
-                    | IndexType::NGram
-                    | IndexType::RTree
-                    | IndexType::MinHashLsh
-            ) || json_merge_target.is_some()
-            {
-                let (_, filters) =
-                    build_per_segment_filters(dataset.as_ref(), &selected_old_indices, None, true)
-                        .await?;
-                Some(
-                    filters
-                        .into_iter()
-                        .map(|filter| block_stale_rows(filter, &stale_rows))
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                None
-            };
-
-            match index_type {
-                IndexType::Scalar if json_merge_target.is_some() => {
-                    super::scalar::json::open_and_merge_segments(
-                        dataset.as_ref(),
-                        field_path,
-                        &selected_old_indices,
-                        has_new_rows.then_some(new_data_stream),
-                        &new_store,
-                        merge_filters.as_deref().unwrap_or_default(),
-                        None,
-                    )
-                    .await?
-                }
-                IndexType::BloomFilter if is_bloomfilter_mergeable => {
-                    let mut fragment_filters =
-                        crate::index::scalar::segment_merge::effective_coverage(
-                            dataset.as_ref(),
-                            &selected_old_indices,
-                        )?;
-                    let refreshed = overlay.fragments();
-                    for filter in &mut fragment_filters {
-                        *filter -= &refreshed;
+                } else {
+                    if let Some(seeds) =
+                        try_harvest_seeds(dataset.as_ref(), unindexed, reference_idx).await?
+                    {
+                        plugin
+                            .update_from_seeds(
+                                seeds,
+                                reference_index.clone(),
+                                &index_details,
+                                &new_store,
+                            )
+                            .await?
+                    } else {
+                        None
                     }
-                    crate::index::scalar::bloomfilter::open_and_merge_segments(
-                        dataset.as_ref(),
-                        field_path,
-                        &selected_old_indices,
-                        Some(new_data_stream),
-                        &new_store,
-                        &fragment_filters,
-                        None,
-                    )
-                    .await?
-                }
-                IndexType::BTree => {
-                    crate::index::scalar::btree::open_and_merge_segments(
-                        dataset.as_ref(),
-                        field_path,
-                        &selected_old_indices,
+                };
+
+            if let Some(created) = maybe_created {
+                created
+            } else {
+                let new_data_stream = load_unindexed_training_data(
+                    &dataset,
+                    field_path,
+                    &update_criteria,
+                    scan_selection,
+                )
+                .await?;
+                let filter = build_old_data_filter(
+                    &dataset,
+                    &effective_old_frags,
+                    &deleted_old_frags,
+                    address_domain,
+                )
+                .await?;
+                reference_index
+                    .update(
                         new_data_stream,
                         &new_store,
-                        merge_filters.as_deref().unwrap_or_default(),
-                        None,
+                        exclude_stale_rows(&dataset, filter, &stale_rows),
                     )
                     .await?
-                }
-                IndexType::Bitmap => {
-                    crate::index::scalar::bitmap::open_and_merge_segments(
-                        dataset.as_ref(),
-                        field_path,
-                        &selected_old_indices,
-                        new_data_stream,
-                        &new_store,
-                        merge_filters.as_deref().unwrap_or_default(),
-                        None,
-                    )
-                    .await?
-                }
-                IndexType::Fm => {
-                    crate::index::scalar::fmindex::open_and_merge_segments(
-                        dataset.as_ref(),
-                        field_path,
-                        &selected_old_indices,
-                        Some(new_data_stream),
-                        &new_store,
-                        merge_filters.as_deref().unwrap_or_default(),
-                        None,
-                    )
-                    .await?
-                }
-                IndexType::LabelList => {
-                    label_list::open_and_merge_segments(
-                        dataset.as_ref(),
-                        field_path,
-                        &selected_old_indices,
-                        new_data_stream,
-                        &new_store,
-                        merge_filters.as_deref().unwrap_or_default(),
-                    )
-                    .await?
-                }
-                IndexType::NGram => {
-                    crate::index::scalar::ngram::open_and_merge_segments(
-                        dataset.as_ref(),
-                        &selected_old_indices,
-                        Some(new_data_stream),
-                        &new_store,
-                        merge_filters.as_deref().unwrap_or_default(),
-                        None,
-                    )
-                    .await?
-                }
-                #[cfg(feature = "geo")]
-                IndexType::RTree => {
-                    crate::index::scalar::rtree::open_and_merge_segments(
-                        dataset.as_ref(),
-                        field_path,
-                        &selected_old_indices,
-                        Some(new_data_stream),
-                        &new_store,
-                        merge_filters.as_deref().unwrap_or_default(),
-                        None,
-                    )
-                    .await?
-                }
-                IndexType::MinHashLsh => {
-                    super::scalar::minhash_lsh::open_and_merge_segments(
-                        dataset.as_ref(),
-                        field_path,
-                        &selected_old_indices,
-                        Some(new_data_stream),
-                        &new_store,
-                        merge_filters.as_deref().unwrap_or_default(),
-                        None,
-                    )
-                    .await?
-                }
-                _ => {
-                    // Without an N:1 merge primitive (unlike BTree/Bitmap/NGram
-                    // above), `can_merge_segments` only allows this arm with
-                    // exactly one selected segment, which `update` updates in
-                    // place. A BloomFilter, a JSON index over an address-domain
-                    // target and a list-element index store row addresses, which
-                    // a row-id filter would wrongly prune.
-                    // That is harmless without stable row ids (the two domains
-                    // coincide), and `legacy_domain_mismatch` above already
-                    // forces a full rebuild instead of reaching here for a
-                    // stale row-id-domain segment under stable row ids. So pass
-                    // its own domain through, not a hardcoded one.
-                    let old_data_filter = build_old_data_filter(
-                        dataset.as_ref(),
-                        &effective_old_frags,
-                        &deleted_old_frags,
-                        address_domain,
-                    )
-                    .await?;
-                    let old_data_filter = block_stale_rows(old_data_filter, &stale_rows);
-                    reference_index
-                        .update(new_data_stream, &new_store, old_data_filter)
-                        .await?
-                }
             }
         };
-        let watermark = if pending_unmaterialized_remap {
-            oldest_source
-        } else {
-            dataset.manifest.version
-        };
-        (
-            super::scalar::BuiltScalarIndex::from_created(created_index, &new_store),
-            watermark,
-        )
+        super::scalar::BuiltScalarIndex::from_created(created_index, &new_store)
+    };
+    let new_dataset_version = if can_merge_segments && pending_unmaterialized_remap {
+        oldest_source
+    } else {
+        dataset.manifest.version
     };
 
     Ok(Some((
         new_uuid,
-        selected_old_indices.to_vec(),
+        selected_old_indices,
         frag_bitmap,
         created_index,
         new_dataset_version,
-        !can_merge_segments,
+        copied_minor_version,
     )))
 }
 
@@ -1963,13 +1745,39 @@ async fn merge_indices_impl<'a>(
     } else {
         None
     };
+    let mut fts_segments_to_replace = HashSet::new();
     let (verified_fts_coverage, unindexed_rows, base_unindexed_bitmap) =
         if let Some(verified) = plain_fts_coverage {
-            // Use the execution snapshot's proof for both paths. A distributed
-            // worker may have access to less history than the planner did.
-            let fragments = verified.missing_fragments(&dataset);
+            let refresh = RefreshScope::from_segments(
+                &dataset,
+                old_indices,
+                Some(&verified.copyable),
+                RoaringBitmap::new(),
+            )?;
+            let stale = refresh.affected_fragments();
+            // An overlay-only owner must participate even when append would otherwise
+            // create a delta. A new segment cannot share its fragment with that owner.
+            for index in old_indices {
+                if index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| !bitmap.is_disjoint(&verified.missing))
+                    || verified
+                        .copyable
+                        .get(&index.uuid)
+                        .is_some_and(|bitmap| !bitmap.is_disjoint(&stale))
+                {
+                    fts_segments_to_replace.insert(index.uuid);
+                }
+            }
+            let fragments = dataset
+                .fragments()
+                .iter()
+                .filter(|fragment| verified.missing.contains(fragment.id as u32))
+                .cloned()
+                .collect::<Vec<_>>();
             (
-                Some(verified.copyable),
+                Some((verified.copyable, refresh)),
                 Cow::Owned(fragments),
                 verified.missing,
             )
@@ -1984,24 +1792,7 @@ async fn merge_indices_impl<'a>(
             )
         };
     let unindexed = unindexed_rows.as_ref();
-    // Even append must replace an old segment that still claims a fragment
-    // being rebuilt. Otherwise the two claims overlap in the commit.
-    let mut fts_segments_to_replace: HashSet<_> = if verified_fts_coverage.is_some() {
-        old_indices
-            .iter()
-            .filter(|index| {
-                index
-                    .fragment_bitmap
-                    .as_ref()
-                    .is_some_and(|bitmap| !bitmap.is_disjoint(&base_unindexed_bitmap))
-            })
-            .map(|index| index.uuid)
-            .collect()
-    } else {
-        HashSet::new()
-    };
-
-    let mut built_from_rows = false;
+    let mut copied_minor_version = None;
     let (new_uuid, removed_indices, new_fragment_bitmap, created_index, new_dataset_version) =
         if first_is_vector_index {
             let tagged_coverage =
@@ -2376,73 +2167,6 @@ async fn merge_indices_impl<'a>(
                     new_dataset_version,
                 ))
             }
-        } else if options.num_indices_to_merge == Some(0)
-            && fts_segments_to_replace.is_empty()
-            && let Some(resolved) = &resolved_fts
-            && old_indices
-                .iter()
-                .all(|idx| super::segment::segment_has_inverted_details(idx))
-            // A segment persisted before `INVERTED_ROW_ADDR_DOMAIN_VERSION`
-            // stores row ids. On a stable-row-id dataset those differ from the
-            // addresses a fresh scan yields, so an appended delta would leave
-            // one named index holding both domains. Leave such an index to the
-            // `legacy_domain_mismatch` rebuild below instead.
-            && !(dataset.manifest.uses_stable_row_ids()
-                && old_indices
-                    .iter()
-                    .any(|idx| !idx.results_are_row_addrs()))
-            && let Some(reference) = old_indices.last()
-            && reference
-                .files
-                .as_ref()
-                .is_some_and(|files| files.iter().any(|file| file.path == METADATA_FILE))
-        {
-            // A partitioned FTS segment trains a delta from new rows alone. Its
-            // metadata has the tokenizer and posting format; opening its partitions
-            // (or those of any sibling) would only populate the reader cache.
-            // Legacy segments without partition metadata keep their rebuild path.
-            if unindexed.is_empty() {
-                return Ok(None);
-            }
-            let params = super::scalar::load_scalar_segment_params(&dataset, reference).await?;
-            let fts_params = serde_json::from_str(params.params.as_deref().unwrap_or("{}"))?;
-            // Every Inverted build trains on row addresses. Without stable
-            // row ids the writer uses the legacy version and column name,
-            // since row ids and addresses coincide.
-            let criteria = TrainingCriteria::new(TrainingOrdering::None).with_row_addr();
-            let data = load_fts_training_data(
-                &dataset,
-                resolved,
-                &criteria,
-                Some(TrainingRows::Fragments(unindexed_rows.into_owned())),
-                true,
-                None,
-                &fts_params,
-            )
-            .await?;
-            let new_uuid = Uuid::new_v4();
-            let created_index = super::scalar::build_scalar_index(
-                &dataset,
-                &resolved.canonical_path,
-                new_uuid,
-                &params,
-                true,
-                None,
-                Some((data, criteria)),
-                options.progress.clone(),
-            )
-            .await?;
-            Ok((
-                new_uuid,
-                Vec::new(),
-                base_unindexed_bitmap,
-                (
-                    created_index.index_details,
-                    created_index.index_version,
-                    created_index.files,
-                ),
-                dataset.manifest.version,
-            ))
         } else {
             let open_error = |segment: &IndexMetadata, err: Error| {
                 Error::index(format!(
@@ -2480,7 +2204,7 @@ async fn merge_indices_impl<'a>(
             };
             match index_type {
                 IndexType::Inverted => {
-                    let selected = if upgrade {
+                    let selected = if upgrade || !fts_segments_to_replace.is_empty() {
                         Some(select_segments_to_merge(
                             dataset.as_ref(),
                             old_indices,
@@ -2510,56 +2234,31 @@ async fn merge_indices_impl<'a>(
                         .first()
                         .copied()
                         .unwrap_or(old_indices[old_indices.len() - 1]);
-                    // Extract owned params/criteria in a short scope so the
-                    // single-partition reference handle (and its TokenSet) is
-                    // dropped before any rebuild, declined-merge reopen, or
-                    // streaming merge begins.
-                    let (mut reference_params, mut derived_params, mut update_criteria) = {
-                        let reference_index =
-                            super::scalar::inverted::open_fts_segment_for_reference(
-                                dataset.as_ref(),
-                                &field_path,
-                                reference_idx,
-                                &NoOpMetricsCollector,
-                            )
-                            .await
-                            .map_err(|err| open_error(reference_idx, err))?;
-                        let update_criteria = reference_index.update_criteria();
-                        let reference_params = reference_index
-                            .as_any()
-                            .downcast_ref::<InvertedIndex>()
-                            .ok_or_else(|| {
-                                Error::index("expected inverted index training parameters")
-                            })?
-                            .params()
-                            .clone();
-                        let derived_params = super::scalar::inverted::covering_training_params(
+                    let resolved = resolved_fts.as_ref().ok_or_else(|| {
+                        Error::internal("Inverted index metadata did not resolve an FTS field")
+                    })?;
+                    // Partitioned indices can ingest new rows directly. Only probe the
+                    // reference partition when the file listing cannot establish this.
+                    let requires_old_data =
+                        !reference_idx.files.as_ref().is_some_and(|files| {
+                            files.iter().any(|file| file.path == METADATA_FILE)
+                        }) && super::scalar::inverted::open_fts_segment_for_reference(
                             &dataset,
-                            reference_index.derive_index_params()?,
-                            &reference_idx.covering_fields,
-                        )?;
-                        (reference_params, derived_params, update_criteria)
-                    };
-                    // A segment persisted before `INVERTED_ROW_ADDR_DOMAIN_VERSION`
-                    // stores row ids directly. On a stable-row-id dataset those
-                    // differ from the row addresses a fresh scan now yields, so
-                    // such a segment cannot be merged with (or sit alongside) one
-                    // that stores addresses -- checked across every segment of
-                    // this named index, not just the ones `select_segments_to_merge`
-                    // selected, so a stray legacy segment outside that window still
-                    // forces the full rebuild below instead of silently coexisting
-                    // with the fresh segment it produces. Harmless without stable
-                    // row ids, where the two domains coincide.
+                            &field_path,
+                            reference_idx,
+                            &NoOpMetricsCollector,
+                        )
+                        .await
+                        .map_err(|err| open_error(reference_idx, err))?
+                        .update_criteria()
+                        .requires_old_data;
+                    // On stable-ID tables even a legacy segment outside the merge window
+                    // would leave the index mixing row ids with freshly scanned addresses.
                     let legacy_domain_mismatch = dataset.manifest.uses_stable_row_ids()
                         && old_indices
                             .iter()
                             .any(|segment| !segment.results_are_row_addrs());
-                    if update_criteria.requires_old_data || legacy_domain_mismatch || upgrade {
-                        let resolved = resolved_fts.as_ref().ok_or_else(|| {
-                            Error::internal(
-                                "Inverted index metadata did not resolve an FTS field".to_string(),
-                            )
-                        })?;
+                    if requires_old_data || legacy_domain_mismatch || upgrade {
                         // An upgrade rebuilds these segments over the
                         // fragments they cover; the others read the column.
                         let scope = if upgrade {
@@ -2582,36 +2281,24 @@ async fn merge_indices_impl<'a>(
                         } else {
                             None
                         };
-                        let new_data_stream = load_fts_training_data(
-                            dataset.as_ref(),
-                            resolved,
-                            &update_criteria.data_criteria,
-                            scope.as_ref().map(|scope| {
-                                TrainingRows::Fragments(
-                                    dataset
-                                        .manifest
-                                        .fragments
-                                        .iter()
-                                        .filter(|fragment| scope.contains(fragment.id as u32))
-                                        .cloned()
-                                        .collect(),
-                                )
-                            }),
-                            true,
-                            None,
-                            &reference_params,
-                        )
-                        .await?;
+                        let rows = scope.as_ref().map(|scope| {
+                            TrainingRows::Fragments(
+                                dataset
+                                    .fragments()
+                                    .iter()
+                                    .filter(|fragment| scope.contains(fragment.id as u32))
+                                    .cloned()
+                                    .collect(),
+                            )
+                        });
                         let new_uuid = Uuid::new_v4();
-                        let created_index = super::scalar::build_scalar_index(
-                            dataset.as_ref(),
-                            &resolved.canonical_path,
+                        let created_index = super::scalar::inverted::build_from_rows(
+                            &dataset,
+                            resolved,
+                            reference_idx,
                             new_uuid,
-                            &derived_params,
-                            true,
-                            None,
-                            Some((new_data_stream, update_criteria.data_criteria.clone())),
-                            Arc::new(NoopIndexBuildProgress),
+                            rows,
+                            options.progress.clone(),
                         )
                         .await?;
                         return Ok(Some(IndexMergeResults {
@@ -2632,166 +2319,96 @@ async fn merge_indices_impl<'a>(
                     // claim its live coverage as a whole is left untouched.
                     let selected_uuids: Vec<Uuid> =
                         selected_old_indices.iter().map(|idx| idx.uuid).collect();
-                    let live_claim = match tagged_merge_claim(
-                        dataset.as_ref(),
-                        &old_indices[0].name,
-                        &selected_uuids,
-                        &base_unindexed_bitmap,
-                    )
-                    .await?
-                    {
-                        None => None,
-                        Some(MergeClaim::Admitted(claim)) => Some(claim),
-                        Some(MergeClaim::Declined) => {
-                            if unindexed.is_empty() {
-                                return Ok(None);
-                            }
-                            selected_old_indices.clear();
-                            Some(RoaringBitmap::new())
-                        }
-                    };
-                    // A declined selection reads its params from the last old
-                    // index, exactly as append mode does. The first reference
-                    // handle was already dropped above, and this handle is
-                    // dropped at the end of the block before indexing begins.
-                    if selected_old_indices.is_empty()
-                        && reference_idx.uuid != old_indices[old_indices.len() - 1].uuid
-                    {
-                        let last = old_indices[old_indices.len() - 1];
-                        let index = super::scalar::inverted::open_fts_segment_for_reference(
-                            dataset.as_ref(),
-                            &field_path,
-                            last,
-                            &NoOpMetricsCollector,
-                        )
-                        .await
-                        .map_err(|err| open_error(last, err))?;
-                        update_criteria = index.update_criteria();
-                        reference_params = index
-                            .as_any()
-                            .downcast_ref::<InvertedIndex>()
-                            .ok_or_else(|| {
-                                Error::index("expected inverted index training parameters")
-                            })?
-                            .params()
-                            .clone();
-                        derived_params = super::scalar::inverted::covering_training_params(
-                            &dataset,
-                            index.derive_index_params()?,
-                            &last.covering_fields,
-                        )?;
-                    }
-
-                    // The verified listing already excludes withdrawn fragments and
-                    // those scheduled for a full scan. Tagged sources instead use
-                    // the coverage reached by their address translations.
-                    let live_coverage = if let Some(verified) = verified_fts_coverage {
-                        let mut seen = RoaringBitmap::new();
-                        for index in &selected_old_indices {
-                            let copy = &verified[&index.uuid];
-                            if !seen.is_disjoint(copy) {
-                                return Err(Error::index(format!(
-                                    "Cannot merge FTS segment {}: its verified coverage overlaps another input",
-                                    index.uuid
-                                )));
-                            }
-                            seen |= copy;
-                        }
-                        Some(verified)
+                    let live_claim = if selected_uuids.is_empty() {
+                        None
                     } else {
-                        tagged_segment_coverage(dataset.as_ref(), &selected_old_indices, None)
-                            .await?
-                    };
-                    let overlay = MergeRefresh::collect(
-                        &dataset,
-                        &selected_old_indices,
-                        live_coverage.as_ref(),
-                        RoaringBitmap::new(),
-                    )?;
-                    let (coverage, old_data_filters, selection) = overlay
-                        .row_merge_inputs(
-                            &dataset,
-                            &selected_old_indices,
-                            live_coverage.as_ref(),
-                            unindexed,
-                            // FTS always trains on addresses, but the stored document
-                            // domain determines whether to filter deletion vectors.
-                            super::scalar::shared_segment_domain(
-                                &dataset,
-                                "Inverted",
-                                &selected_old_indices,
-                            )?,
-                        )
-                        .await?;
-                    let resolved = resolved_fts.as_ref().ok_or_else(|| {
-                        Error::internal(
-                            "Inverted index metadata did not resolve an FTS field".to_string(),
-                        )
-                    })?;
-                    let new_data_stream = load_fts_training_data(
-                        &dataset,
-                        resolved,
-                        &update_criteria.data_criteria,
-                        Some(selection),
-                        true,
-                        None,
-                        &reference_params,
-                    )
-                    .await?;
-
-                    let frag_bitmap = base_unindexed_bitmap | live_claim.unwrap_or(coverage);
-                    let new_uuid = Uuid::new_v4();
-                    let old_sources: Vec<_> = selected_old_indices
-                        .iter()
-                        .copied()
-                        .zip(old_data_filters)
-                        .filter(|(_, filter)| {
-                            !filter
-                                .as_ref()
-                                .is_some_and(OldIndexDataFilter::has_empty_allowlist)
-                        })
-                        .collect();
-                    let created_index = if old_sources.is_empty() {
-                        built_from_rows = true;
-                        super::scalar::build_scalar_index(
+                        match tagged_merge_claim(
                             dataset.as_ref(),
-                            &resolved.canonical_path,
-                            new_uuid,
-                            &derived_params,
-                            true,
-                            None,
-                            Some((new_data_stream, update_criteria.data_criteria.clone())),
-                            options.progress.clone(),
+                            &old_indices[0].name,
+                            &selected_uuids,
+                            &base_unindexed_bitmap,
                         )
                         .await?
-                    } else {
-                        let new_store = LanceIndexStore::from_dataset_for_new(&dataset, &new_uuid)?;
-                        let new_store = super::scalar::inverted::bind_document_columns(
+                        {
+                            None => None,
+                            Some(MergeClaim::Admitted(claim)) => Some(claim),
+                            Some(MergeClaim::Declined) => {
+                                selected_old_indices.clear();
+                                None
+                            }
+                        }
+                    };
+
+                    let new_uuid = Uuid::new_v4();
+                    let (coverage, created_index) = if selected_old_indices.is_empty() {
+                        // Append and declined merges both train a delta from the last segment's settings.
+                        if unindexed.is_empty() {
+                            return Ok(None);
+                        }
+                        let built = super::scalar::inverted::build_from_rows(
                             &dataset,
-                            new_store,
-                            &reference_idx.covering_fields,
-                        )
-                        .await?;
-                        let created = InvertedIndex::merge_source_stream(
-                            super::scalar::inverted::stream_fts_source_partitions(
-                                dataset.as_ref(),
-                                &field_path,
-                                old_sources,
-                                None,
-                                open_error,
-                            ),
-                            None,
-                            new_data_stream,
-                            &new_store,
+                            resolved,
+                            old_indices[old_indices.len() - 1],
+                            new_uuid,
+                            Some(TrainingRows::Fragments(unindexed_rows.into_owned())),
                             options.progress.clone(),
                         )
                         .await?;
-                        super::scalar::BuiltScalarIndex::from_created(created, &new_store)
+                        (base_unindexed_bitmap.clone(), built)
+                    } else {
+                        // The verified listing already excludes withdrawn fragments and
+                        // those scheduled for a full scan. Tagged sources instead use
+                        // the coverage reached by their address translations.
+                        let (live_coverage, overlay) = if let Some((verified, refresh)) =
+                            verified_fts_coverage
+                        {
+                            let mut seen = RoaringBitmap::new();
+                            for index in &selected_old_indices {
+                                let copy = &verified[&index.uuid];
+                                if !seen.is_disjoint(copy) {
+                                    return Err(Error::index(format!(
+                                        "Cannot merge FTS segment {}: its verified coverage overlaps another input",
+                                        index.uuid
+                                    )));
+                                }
+                                seen |= copy;
+                            }
+                            (Some(verified), refresh)
+                        } else {
+                            let coverage = tagged_segment_coverage(
+                                dataset.as_ref(),
+                                &selected_old_indices,
+                                None,
+                            )
+                            .await?;
+                            let refresh = RefreshScope::from_segments(
+                                &dataset,
+                                &selected_old_indices,
+                                coverage.as_ref(),
+                                RoaringBitmap::new(),
+                            )?;
+                            (coverage, refresh)
+                        };
+                        let sources = MergeSources::new(&dataset, &selected_old_indices)?;
+                        let output = ScalarMergePlan::rows(
+                            &dataset,
+                            &sources,
+                            &overlay,
+                            live_coverage.as_ref(),
+                            unindexed,
+                            RowMergeKind::Inverted,
+                        )
+                        .await?
+                        .execute(&dataset, None, new_uuid, options.progress.clone())
+                        .await?;
+                        copied_minor_version = output.copied_minor_version;
+                        (output.coverage, output.index)
                     };
-
+                    let frag_bitmap =
+                        live_claim.map_or(coverage, |claim| base_unindexed_bitmap | claim);
                     Ok((
                         new_uuid,
-                        selected_old_indices.to_vec(),
+                        selected_old_indices,
                         frag_bitmap,
                         (
                             created_index.index_details,
@@ -2808,7 +2425,7 @@ async fn merge_indices_impl<'a>(
                         new_fragment_bitmap,
                         created_index,
                         new_dataset_version,
-                        from_rows,
+                        copied,
                     )) = merge_scalar_indices(
                         dataset.clone(),
                         old_indices,
@@ -2822,7 +2439,7 @@ async fn merge_indices_impl<'a>(
                     else {
                         return Ok(None);
                     };
-                    built_from_rows = from_rows;
+                    copied_minor_version = copied;
                     Ok((
                         new_uuid,
                         removed_indices,
@@ -2843,10 +2460,9 @@ async fn merge_indices_impl<'a>(
         }?;
 
     let (new_index_details, new_index_version, files) = created_index;
-    // Old segments are folded in by copying unless the arm rebuilt them; with
-    // none, every row is new.
-    let copied_minor_version = (!built_from_rows && !removed_indices.is_empty())
-        .then(|| merged_minor_version(removed_indices.iter().copied()));
+    if first_is_vector_index && !removed_indices.is_empty() {
+        copied_minor_version = Some(merged_minor_version(removed_indices.iter().copied()));
+    }
     Ok(Some(IndexMergeResults {
         new_uuid,
         removed_indices,

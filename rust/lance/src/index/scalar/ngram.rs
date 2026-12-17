@@ -12,13 +12,13 @@ use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::ngram::NGramIndex;
 use lance_index::scalar::{
     BuiltinIndexType, CreatedIndex, IndexStore, OldIndexDataFilter, RowIdRemapper,
-    ScalarIndexParams, TrainingCriteria, TrainingOrdering,
+    ScalarIndexParams,
 };
 use lance_table::format::{IndexDetailsType, IndexMetadata};
 use prost::Message;
 use uuid::Uuid;
 
-use super::segment_merge::SegmentMerge;
+use super::segment_merge::MergeSources;
 use crate::{
     Dataset, Error, Result, dataset::index::LanceIndexStoreExt,
     index::loading::DatasetIndexInternalExt,
@@ -36,106 +36,53 @@ async fn collect_ngram_segment_stores(
     Ok(stores)
 }
 
-/// Merge one caller-defined group of source NGram segments into a single segment.
-///
-/// Also returns whether the segment was built from the dataset's rows.
-pub(in crate::index) async fn merge_segments(
+/// A v0 remap changes the addresses encoded in NGram's spill files.
+pub(in crate::index) async fn rebuild_segment(
     dataset: &Dataset,
-    segments: Vec<IndexMetadata>,
-    staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
-    refresh: &super::merge::MergeRefresh,
-    requires_rebuild: bool,
-) -> Result<(IndexMetadata, bool)> {
-    let merge = SegmentMerge::new(dataset, "NGram", &segments)?;
+    merge: &MergeSources<'_>,
+    refresh: &super::merge::RefreshScope,
+) -> Result<IndexMetadata> {
+    let segments = merge.segments();
     let field_path = merge.field_path();
     let json_details = segments[0].index_details.as_deref().filter(|details| {
         IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
     });
 
-    let (new_uuid, created_index, fragment_bitmap) = if requires_rebuild {
-        let fragment_bitmap = merge.stored_coverage_union()? | refresh.fragments();
-        let new_uuid = Uuid::new_v4();
-        let params = if let Some(details) = json_details {
-            let details = JsonIndexDetails::decode(details.value.as_slice())?;
-            // NGram has no persisted training parameters. JSON strings
-            // train it as Utf8, including wrappers that predate the type field.
-            if !matches!(
-                JsonTargetDataType::try_from(details.target_data_type),
-                Ok(JsonTargetDataType::Unspecified | JsonTargetDataType::Utf8)
-            ) {
-                return Err(Error::invalid_input(format!(
-                    "Cannot rebuild JSON NGram segment {} for path '{}': unexpected target type {}",
-                    segments[0].uuid, details.path, details.target_data_type,
-                )));
-            }
-            ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
-                "path": details.path,
-                "target_index_type": "ngram",
-                "target_data_type": "Utf8",
-            }))
-        } else {
-            ScalarIndexParams::for_builtin(BuiltinIndexType::NGram)
-        };
-        (
-            new_uuid,
-            super::build_scalar_index(
-                dataset,
-                field_path,
-                new_uuid,
-                &params,
-                true,
-                Some(fragment_bitmap.iter().collect()),
-                None,
-                Arc::new(NoopIndexBuildProgress),
-            )
-            .await?,
-            fragment_bitmap,
-        )
+    let fragment_bitmap = merge.stored_coverage_union()? | refresh.affected_fragments();
+    let new_uuid = Uuid::new_v4();
+    let params = if let Some(details) = json_details {
+        let details = JsonIndexDetails::decode(details.value.as_slice())?;
+        // NGram has no persisted training parameters. JSON strings
+        // train it as Utf8, including wrappers that predate the type field.
+        if !matches!(
+            JsonTargetDataType::try_from(details.target_data_type),
+            Ok(JsonTargetDataType::Unspecified | JsonTargetDataType::Utf8)
+        ) {
+            return Err(Error::invalid_input(format!(
+                "Cannot rebuild JSON NGram segment {} for path '{}': unexpected target type {}",
+                segments[0].uuid, details.path, details.target_data_type,
+            )));
+        }
+        ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+            "path": details.path,
+            "target_index_type": "ngram",
+            "target_data_type": "Utf8",
+        }))
     } else {
-        // `open_and_merge_segments` refuses a row-id-domain segment on a
-        // stable-row-id dataset, and without stable row ids the two domains
-        // coincide, so the filters can always be address-domain.
-        let (fragment_bitmap, old_data_filters, new_data) = merge
-            .staged_row_inputs(
-                dataset,
-                refresh,
-                TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
-            )
-            .await?;
-        let (new_uuid, new_store) = merge.new_store(dataset)?;
-        let created = if json_details.is_some() {
-            super::json::open_and_merge_segments(
-                dataset,
-                field_path,
-                merge.segments(),
-                new_data,
-                &new_store,
-                &old_data_filters,
-                staged,
-            )
-            .await?
-        } else {
-            open_and_merge_segments(
-                dataset,
-                merge.segments(),
-                new_data,
-                &new_store,
-                &old_data_filters,
-                staged,
-            )
-            .await?
-        };
-        (
-            new_uuid,
-            super::BuiltScalarIndex::from_created(created, &new_store),
-            fragment_bitmap,
-        )
+        ScalarIndexParams::for_builtin(BuiltinIndexType::NGram)
     };
-
-    Ok((
-        merge.build_metadata(new_uuid, fragment_bitmap, created_index),
-        requires_rebuild,
-    ))
+    let created_index = super::build_scalar_index(
+        dataset,
+        field_path,
+        new_uuid,
+        &params,
+        true,
+        Some(fragment_bitmap.iter().collect()),
+        None,
+        Arc::new(NoopIndexBuildProgress),
+    )
+    .await?;
+    Ok(merge.build_metadata(new_uuid, fragment_bitmap, created_index, None))
 }
 
 /// Merge the given NGram segments with optional newly appended data into a single
