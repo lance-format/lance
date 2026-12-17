@@ -1,30 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Cleanup of the data files of MemWAL generations.
+//! Cleanup of the data files of MemWAL generations, as a ShardWriter flushes
+//! them and compaction by reference adopts them.
 
 use super::*;
-use crate::dataset::mem_wal::DatasetMemWalExt;
-use crate::dataset::mem_wal::compaction::mem_wal_base_name;
-use lance_index::optimize::OptimizeOptions;
-use lance_table::system_index::mem_wal::{
-    CompactedSsTable, MEM_WAL_INDEX_NAME, MemWalIndexDetails, new_mem_wal_index_meta,
+use crate::dataset::mem_wal::util::shard_base_path;
+use crate::dataset::mem_wal::{
+    CompactByReferenceOutcome, CompactSsTablesByReference, DatasetMemWalExt, ShardWriterConfig,
 };
+use lance_file::version::LanceFileVersion;
+use lance_index::mem_wal::SsTable;
+use lance_index::optimize::OptimizeOptions;
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+use lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 
-const SIDECAR: &str = "10000000000000000000000000000000.blob";
-
-fn ids(ids: std::ops::Range<i32>) -> impl RecordBatchReader + Send + 'static {
-    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
-        "id",
-        DataType::Int32,
-        false,
+fn schema() -> Arc<ArrowSchema> {
+    let id = Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+        "lance-schema:unenforced-primary-key".to_string(),
+        "true".to_string(),
     )]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(Int32Array::from_iter_values(ids))],
+    Arc::new(ArrowSchema::new(vec![id, blob_field("blob", true)]))
+}
+
+/// Rows `ids`, each with a payload the MemWAL packs into a sidecar.
+fn rows(ids: std::ops::Range<i32>) -> RecordBatch {
+    let mut blobs = BlobArrayBuilder::new(ids.len());
+    for id in ids.clone() {
+        blobs.push_bytes(vec![id as u8; 100 * 1024]).unwrap();
+    }
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(ids)),
+            blobs.finish().unwrap(),
+        ],
     )
-    .unwrap();
-    RecordBatchIterator::new([Ok(batch)], schema)
+    .unwrap()
 }
 
 async fn commit(dataset: Dataset, operation: Operation) -> Dataset {
@@ -35,151 +47,145 @@ async fn commit(dataset: Dataset, operation: Operation) -> Dataset {
         .unwrap()
 }
 
-/// A table holding ids `0..10`, with a legacy (`_mem_wal/`) MemWAL.
-async fn table_with_mem_wal(fixture: &MockDatasetFixture) -> Dataset {
-    fixture.create_with_data(ids(0..10)).await.unwrap();
-    let dataset = *fixture.open().await.unwrap();
-    let mem_wal =
-        new_mem_wal_index_meta(dataset.manifest.version, MemWalIndexDetails::default()).unwrap();
-    commit(
-        dataset,
-        Operation::CreateIndex {
-            new_indices: vec![mem_wal],
-            removed_indices: vec![],
-        },
-    )
-    .await
-}
-
-async fn compact(dataset: Dataset, shard: Uuid, generation: u64) -> Dataset {
-    commit(
-        dataset,
-        Operation::UpdateMemWalState {
-            dir_id: String::new(),
-            compacted_sstables: vec![CompactedSsTable::new(shard, generation)],
-        },
-    )
-    .await
-}
-
-/// Files of one flushed generation, relative to the object store.
-struct Generation {
-    folder: String,
-    data_file: Path,
-    sidecar: Path,
-    /// Owned by the MemWAL garbage collector.
-    mem_wal_owned: Vec<Path>,
-}
-
-impl Generation {
-    fn sidecar_dir(&self, fixture: &MockDatasetFixture, shard: Uuid) -> std::path::PathBuf {
-        let key = self
-            .data_file
-            .filename()
-            .unwrap()
-            .strip_suffix(".lance")
-            .unwrap();
-        std::path::Path::new(fixture.tmpdir.as_str())
-            .join("my_db")
-            .join("_mem_wal")
-            .join(shard.to_string())
-            .join(&self.folder)
-            .join("data")
-            .join(key)
-    }
-}
-
-/// Flush `ids` as generation `generation` of `shard` and adopt its data file
-/// in place through a base registered for the generation's `data/` directory,
-/// as compaction by reference does.
-async fn adopt_generation(
-    fixture: &MockDatasetFixture,
-    dataset: Dataset,
-    shard: Uuid,
-    generation: u64,
-    rows: std::ops::Range<i32>,
-) -> (Dataset, Generation) {
-    adopt_generation_with(fixture, dataset, shard, generation, rows, false).await
-}
-
-/// [`adopt_generation`], with the base flagged `remove_when_unreferenced` as
-/// compaction by reference registers it when `removable`.
-async fn adopt_generation_with(
-    fixture: &MockDatasetFixture,
-    dataset: Dataset,
-    shard: Uuid,
-    generation: u64,
-    rows: std::ops::Range<i32>,
-    removable: bool,
-) -> (Dataset, Generation) {
-    let folder = format!("a1b2c3d4_gen_{generation}");
-    let name = mem_wal_base_name("", &shard, &folder);
-    let mut base = BasePath::new(
-        0,
-        format!("{}/_mem_wal/{shard}/{folder}/data", fixture.dataset_path),
-        Some(name.clone()),
-        false,
-    );
-    base.remove_when_unreferenced = removable;
-    let dataset = Arc::new(dataset).add_bases(vec![base], None).await.unwrap();
-    let base_id = dataset
-        .manifest
-        .base_paths
-        .values()
-        .find(|base| base.name.as_deref() == Some(name.as_str()))
-        .unwrap()
-        .id;
-    let dataset = Dataset::write(
-        ids(rows),
+/// A table holding ids `0..10`, with `managed` blobs and a MemWAL.
+async fn table_with_mem_wal(fixture: &MockDatasetFixture, managed: bool) -> Dataset {
+    let batch = rows(0..10);
+    let schema = Arc::new(schema().as_ref().clone().with_metadata(HashMap::from([(
+        MANAGED_BLOBS_META_KEY.to_string(),
+        managed.to_string(),
+    )])));
+    let batch = RecordBatch::try_new(schema.clone(), batch.columns().to_vec()).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
         &fixture.dataset_path,
         Some(WriteParams {
-            mode: WriteMode::Append,
             store_params: Some(fixture.os_params()),
             commit_handler: Some(Arc::new(RenameCommitHandler)),
-            target_bases: Some(vec![base_id]),
+            data_storage_version: Some(LanceFileVersion::V2_2),
             ..Default::default()
         }),
     )
     .await
     .unwrap();
+    assert_eq!(dataset.manifest.has_managed_blobs(), managed);
+    dataset.initialize_mem_wal().execute().await.unwrap();
+    dataset
+}
 
-    let file = &dataset.fragments().last().unwrap().files[0];
-    assert_eq!(file.base_id, Some(base_id));
-    let generation_dir = dataset
-        .table_state
-        .base
-        .clone()
-        .join("_mem_wal")
-        .join(shard.to_string())
-        .join(folder.as_str());
-    let data_dir = generation_dir.clone().join("data");
-    let data_file = data_dir.clone().join(file.path.as_str());
-    let sidecar = data_dir
-        .clone()
-        .join(file.path.strip_suffix(".lance").unwrap())
-        .join(SIDECAR);
-    let mem_wal_owned = vec![
-        generation_dir.clone().join("_versions").join("1.manifest"),
-        generation_dir
-            .clone()
-            .join("_pk_index")
-            .join("page_data.lance"),
-        generation_dir.clone().join("bloom_filter.bin"),
-    ];
-    let store = &dataset.table_state.object_store;
-    for path in mem_wal_owned.iter().chain([&sidecar]) {
-        store.put(path, b"generation").await.unwrap();
-    }
-    assert!(store.exists(&data_file).await.unwrap());
-    (
-        dataset,
-        Generation {
-            folder,
-            data_file,
-            sidecar,
+/// Flush rows `ids` as generation `generation` of `shard` through a
+/// ShardWriter.
+async fn flush(
+    dataset: &Dataset,
+    shard: Uuid,
+    generation: u64,
+    ids: std::ops::Range<i32>,
+) -> SsTable {
+    let config =
+        ShardWriterConfig::new(shard).with_max_wal_flush_interval(Duration::from_millis(5));
+    let writer = dataset.mem_wal_writer(shard, config).await.unwrap();
+    writer.put(vec![rows(ids)]).await.unwrap();
+    let fence = writer.force_freeze_active().await.unwrap();
+    assert_eq!(fence.frozen_generation(), Some(generation));
+    fence.wait().await.unwrap();
+    let manifest = writer.manifest().await.unwrap().unwrap();
+    writer.close().await.unwrap();
+    manifest
+        .sstables
+        .into_iter()
+        .find(|sstable| sstable.generation == generation)
+        .unwrap()
+}
+
+/// Files of one flushed generation, relative to the object store.
+struct Generation {
+    shard: Uuid,
+    data_file: Path,
+    sidecars: Vec<Path>,
+    /// The local directory holding the sidecars.
+    sidecar_dir: std::path::PathBuf,
+    /// Owned by the MemWAL garbage collector.
+    mem_wal_owned: Vec<Path>,
+}
+
+impl Generation {
+    async fn of(
+        fixture: &MockDatasetFixture,
+        dataset: &Dataset,
+        shard: Uuid,
+        sstable: &SsTable,
+    ) -> Self {
+        let details = dataset.mem_wal_index_details().await.unwrap().unwrap();
+        let base = &dataset.table_state.base;
+        let dir = shard_base_path(base, &details.dir_id, &shard).join(sstable.path.as_str());
+        let data_dir = dir.clone().join("data");
+        let files: Vec<Path> = dataset
+            .table_state
+            .object_store
+            .read_dir_all(&dir, None)
+            .map_ok(|meta| meta.location)
+            .try_collect()
+            .await
+            .unwrap();
+        let (data, mem_wal_owned): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|path| path.prefix_matches(&data_dir));
+        let (sidecars, data_files): (Vec<_>, Vec<_>) = data
+            .into_iter()
+            .partition(|path| path.extension() == Some("blob"));
+        let [data_file] = data_files.as_slice() else {
+            panic!("{data_files:?}");
+        };
+        assert!(!sidecars.is_empty());
+        assert!(!mem_wal_owned.is_empty());
+        let sidecar_dir = std::path::Path::new(fixture.tmpdir.as_str())
+            .join("my_db")
+            .join(remove_prefix(&sidecars[0].parent().unwrap(), base).as_ref());
+        Self {
+            shard,
+            data_file: data_file.clone(),
+            sidecars,
+            sidecar_dir,
             mem_wal_owned,
-        },
-    )
+        }
+    }
+}
+
+/// Compact `sstable` of `shard` into the table by reference.
+async fn adopt(
+    fixture: &MockDatasetFixture,
+    dataset: Dataset,
+    shard: Uuid,
+    sstable: SsTable,
+) -> (Dataset, Generation) {
+    let dir_id = dataset
+        .mem_wal_index_details()
+        .await
+        .unwrap()
+        .unwrap()
+        .dir_id;
+    let outcome =
+        CompactSsTablesByReference::new(Arc::new(dataset), dir_id, shard, vec![sstable.clone()])
+            .execute()
+            .await
+            .unwrap();
+    assert!(
+        matches!(outcome, CompactByReferenceOutcome::Committed(_)),
+        "{outcome:?}"
+    );
+    let dataset = *fixture.open().await.unwrap();
+    let generation = Generation::of(fixture, &dataset, shard, &sstable).await;
+    (dataset, generation)
+}
+
+/// Flush rows `ids` as generation 1 of a new shard and adopt it.
+async fn adopt_generation(
+    fixture: &MockDatasetFixture,
+    dataset: Dataset,
+    ids: std::ops::Range<i32>,
+) -> (Dataset, Generation) {
+    let shard = Uuid::new_v4();
+    let sstable = flush(&dataset, shard, 1, ids).await;
+    adopt(fixture, dataset, shard, sstable).await
 }
 
 async fn clean(fixture: &MockDatasetFixture) -> RemovalStats {
@@ -200,35 +206,38 @@ async fn exists(fixture: &MockDatasetFixture, path: &Path) -> bool {
     dataset.table_state.object_store.exists(path).await.unwrap()
 }
 
+/// Assert that each of `paths` exists, or, when not `expected`, that none does.
+async fn all_exist(fixture: &MockDatasetFixture, paths: &[Path], expected: bool) {
+    for path in paths {
+        assert_eq!(exists(fixture, path).await, expected, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn cleanup_owns_covered_generation_data_once_unreferenced() {
     MockClock::set_system_time(Duration::ZERO);
     let fixture = MockDatasetFixture::try_new().unwrap();
-    let dataset = table_with_mem_wal(&fixture).await;
-    let shard = Uuid::new_v4();
-    let (dataset, generation) = adopt_generation(&fixture, dataset, shard, 1, 100..110).await;
-    compact(dataset, shard, 1).await;
+    let dataset = table_with_mem_wal(&fixture, true).await;
+    let (_, generation) = adopt_generation(&fixture, dataset, 100..110).await;
 
     // Covered, but the latest version reads the adopted file.
     MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
     clean(&fixture).await;
     assert!(exists(&fixture, &generation.data_file).await);
-    assert!(exists(&fixture, &generation.sidecar).await);
+    all_exist(&fixture, &generation.sidecars, true).await;
     assert_eq!(fixture.count_rows().await.unwrap(), 20);
 
     // Deleting every adopted row drops the fragment; once the versions that
-    // read it expire, nothing references the file.
+    // read it expire, nothing references the file or its sidecars.
     fixture.delete_data("id >= 100").await.unwrap();
     MockClock::set_system_time(TimeDelta::try_days(20).unwrap().to_std().unwrap());
     let removed = clean(&fixture).await;
 
     assert!(!exists(&fixture, &generation.data_file).await);
-    assert!(!exists(&fixture, &generation.sidecar).await);
-    assert!(!generation.sidecar_dir(&fixture, shard).exists());
+    all_exist(&fixture, &generation.sidecars, false).await;
+    assert!(!generation.sidecar_dir.exists());
     assert_gt!(removed.data_files_removed, 1);
-    for path in &generation.mem_wal_owned {
-        assert!(exists(&fixture, path).await, "{path} must stay");
-    }
+    all_exist(&fixture, &generation.mem_wal_owned, true).await;
     assert_eq!(fixture.count_rows().await.unwrap(), 10);
 }
 
@@ -236,7 +245,7 @@ async fn cleanup_owns_covered_generation_data_once_unreferenced() {
 async fn cleanup_keeps_generation_data_until_indices_catch_up() {
     MockClock::set_system_time(Duration::ZERO);
     let fixture = MockDatasetFixture::try_new().unwrap();
-    let mut dataset = table_with_mem_wal(&fixture).await;
+    let mut dataset = table_with_mem_wal(&fixture, true).await;
     dataset
         .create_index(
             &["id"],
@@ -247,10 +256,9 @@ async fn cleanup_keeps_generation_data_until_indices_catch_up() {
         )
         .await
         .unwrap();
-    let shard = Uuid::new_v4();
-    let (dataset, generation) = adopt_generation(&fixture, dataset, shard, 1, 100..110).await;
-    // The index does not cover the adopted fragment, so it earns no catch-up.
-    let mut dataset = compact(dataset, shard, 1).await;
+    // The index is not maintained, so the generation has no segment to adopt
+    // and the pass earns it no catch-up.
+    let (mut dataset, generation) = adopt_generation(&fixture, dataset, 100..110).await;
     let details = dataset.mem_wal_index_details().await.unwrap().unwrap();
     assert!(
         !details
@@ -263,7 +271,10 @@ async fn cleanup_keeps_generation_data_until_indices_catch_up() {
     let store = dataset.table_state.object_store.clone();
     let data_dir = generation.data_file.parent().unwrap();
     let orphan = data_dir.clone().join("orphan.lance");
-    let orphan_sidecar = data_dir.clone().join("orphan").join(SIDECAR);
+    let orphan_sidecar = data_dir
+        .clone()
+        .join("orphan")
+        .join("10000000000000000000000000000000.blob");
     store.put(&orphan, b"orphan").await.unwrap();
     store.put(&orphan_sidecar, b"orphan").await.unwrap();
 
@@ -283,7 +294,10 @@ async fn cleanup_keeps_generation_data_until_indices_catch_up() {
         .iter()
         .find(|progress| progress.index_name == "id_idx")
         .unwrap();
-    assert_eq!(progress.caught_up_generation_for_shard(&shard), Some(1));
+    assert_eq!(
+        progress.caught_up_generation_for_shard(&generation.shard),
+        Some(1)
+    );
 
     MockClock::set_system_time(TimeDelta::try_days(20).unwrap().to_std().unwrap());
     clean(&fixture).await;
@@ -291,35 +305,35 @@ async fn cleanup_keeps_generation_data_until_indices_catch_up() {
     assert!(!exists(&fixture, &orphan_sidecar).await);
     // Still read by the latest version.
     assert!(exists(&fixture, &generation.data_file).await);
-    assert!(exists(&fixture, &generation.sidecar).await);
+    all_exist(&fixture, &generation.sidecars, true).await;
 }
 
 #[tokio::test]
 async fn cleanup_keeps_generations_past_the_compaction_watermark() {
     MockClock::set_system_time(Duration::ZERO);
     let fixture = MockDatasetFixture::try_new().unwrap();
-    let dataset = table_with_mem_wal(&fixture).await;
+    let dataset = table_with_mem_wal(&fixture, true).await;
     let shard = Uuid::new_v4();
-    let (dataset, first) = adopt_generation(&fixture, dataset, shard, 1, 100..110).await;
-    let (dataset, second) = adopt_generation(&fixture, dataset, shard, 2, 200..210).await;
-    compact(dataset, shard, 1).await;
+    let first = flush(&dataset, shard, 1, 100..110).await;
+    let second = flush(&dataset, shard, 2, 200..210).await;
+    let (dataset, first) = adopt(&fixture, dataset, shard, first).await;
+    let second = Generation::of(&fixture, &dataset, shard, &second).await;
     fixture.delete_data("id >= 100").await.unwrap();
 
     MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
     clean(&fixture).await;
     assert!(!exists(&fixture, &first.data_file).await);
+    all_exist(&fixture, &first.sidecars, false).await;
     assert!(exists(&fixture, &second.data_file).await);
-    assert!(exists(&fixture, &second.sidecar).await);
+    all_exist(&fixture, &second.sidecars, true).await;
 }
 
 #[tokio::test]
 async fn explain_reports_mem_wal_generation_data() {
     MockClock::set_system_time(Duration::ZERO);
     let fixture = MockDatasetFixture::try_new().unwrap();
-    let dataset = table_with_mem_wal(&fixture).await;
-    let shard = Uuid::new_v4();
-    let (dataset, generation) = adopt_generation(&fixture, dataset, shard, 1, 100..110).await;
-    compact(dataset, shard, 1).await;
+    let dataset = table_with_mem_wal(&fixture, true).await;
+    let (_, generation) = adopt_generation(&fixture, dataset, 100..110).await;
     fixture.delete_data("id >= 100").await.unwrap();
 
     MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
@@ -340,7 +354,9 @@ async fn explain_reports_mem_wal_generation_data() {
         .map(|file| file.path.clone())
         .collect::<HashSet<String>>();
     assert!(candidates.contains(&generation.data_file.to_string()));
-    assert!(candidates.contains(&generation.sidecar.to_string()));
+    for sidecar in &generation.sidecars {
+        assert!(candidates.contains(&sidecar.to_string()), "{sidecar}");
+    }
     assert!(exists(&fixture, &generation.data_file).await);
 }
 
@@ -348,11 +364,8 @@ async fn explain_reports_mem_wal_generation_data() {
 async fn cleanup_collects_a_retired_directory_whose_bases_were_removed() {
     MockClock::set_system_time(Duration::ZERO);
     let fixture = MockDatasetFixture::try_new().unwrap();
-    let dataset = table_with_mem_wal(&fixture).await;
-    let shard = Uuid::new_v4();
-    let (dataset, generation) =
-        adopt_generation_with(&fixture, dataset, shard, 1, 100..110, true).await;
-    compact(dataset, shard, 1).await;
+    let dataset = table_with_mem_wal(&fixture, true).await;
+    let (_, generation) = adopt_generation(&fixture, dataset, 100..110).await;
 
     // The delete drops the generation's fragment, and with it the base.
     fixture.delete_data("id >= 100").await.unwrap();
@@ -380,22 +393,20 @@ async fn cleanup_collects_a_retired_directory_whose_bases_were_removed() {
     MockClock::set_system_time(TimeDelta::try_days(10).unwrap().to_std().unwrap());
     clean(&fixture).await;
     assert!(!exists(&fixture, &generation.data_file).await);
-    assert!(!exists(&fixture, &generation.sidecar).await);
-    for path in &generation.mem_wal_owned {
-        assert!(exists(&fixture, path).await, "{path} must stay");
-    }
+    all_exist(&fixture, &generation.sidecars, false).await;
+    all_exist(&fixture, &generation.mem_wal_owned, true).await;
     assert_eq!(fixture.count_rows().await.unwrap(), 10);
 }
 
+/// The table's blobs are not Managed, so a rewrite copies the adopted payloads
+/// into the clone's own `data/` and the clone stops referencing the
+/// generation.
 #[tokio::test]
 async fn cleanup_of_a_shallow_clone_keeps_the_source_generation_data() {
     MockClock::set_system_time(Duration::ZERO);
     let fixture = MockDatasetFixture::try_new().unwrap();
-    let dataset = table_with_mem_wal(&fixture).await;
-    let shard = Uuid::new_v4();
-    let (dataset, generation) =
-        adopt_generation_with(&fixture, dataset, shard, 1, 100..110, true).await;
-    let mut source = compact(dataset, shard, 1).await;
+    let dataset = table_with_mem_wal(&fixture, false).await;
+    let (mut source, generation) = adopt_generation(&fixture, dataset, 100..110).await;
 
     let clone_uri = format!("{}/clone", fixture.tmpdir.as_str());
     let version = source.manifest.version;
@@ -435,7 +446,7 @@ async fn cleanup_of_a_shallow_clone_keeps_the_source_generation_data() {
     .unwrap();
 
     assert!(exists(&fixture, &generation.data_file).await);
-    assert!(exists(&fixture, &generation.sidecar).await);
+    all_exist(&fixture, &generation.sidecars, true).await;
     let source = fixture.open().await.unwrap();
     assert!(
         source

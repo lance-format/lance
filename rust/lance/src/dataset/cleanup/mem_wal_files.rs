@@ -367,21 +367,27 @@ impl<'a> CleanupTask<'a> {
         Ok(matches!((root, dir), (Some(root), Some(dir)) if dir.parent() == Some(root.as_path())))
     }
 
-    /// Old-enough Managed payloads under the `_blobs/` directory of each
-    /// generation that owns one of `generation_data_dirs`, for the payload
-    /// join to delete when no retained snapshot references them.
+    /// Old-enough payloads of each generation that owns one of
+    /// `generation_data_dirs`, for the payload join to delete when no retained
+    /// snapshot references them: Managed payloads under its `_blobs/`, and blob
+    /// sidecars under its `data/` whose data file no retained manifest
+    /// references. A rewrite in a Managed table turns sidecar descriptors into
+    /// Managed references to the same objects, so a sidecar can outlive its
+    /// data file.
     pub(super) fn mem_wal_payloads<'s>(
         &'s self,
         generation_data_dirs: &[Path],
+        inspection: &'s CleanupInspection,
         verification_threshold: DateTime<Utc>,
     ) -> BoxStream<'s, Result<(CleanupFile, bool)>> {
         let store = &self.dataset.table_state.object_store;
         let unmodified_since = (!self.policy.delete_unverified).then_some(verification_threshold);
-        let blob_dirs = generation_data_dirs
+        let dirs = generation_data_dirs
             .iter()
             .filter_map(|dir| Some(dir.parent()?.join(GENERATION_BLOBS_DIR)))
+            .chain(generation_data_dirs.iter().cloned())
             .collect::<Vec<_>>();
-        stream::iter(blob_dirs)
+        stream::iter(dirs)
             .map(move |dir| {
                 store
                     .read_dir_all(&dir, unmodified_since)
@@ -395,11 +401,23 @@ impl<'a> CleanupTask<'a> {
             .try_filter_map(move |meta| {
                 future::ready(Ok(meta.and_then(|meta| {
                     let relative = remove_prefix(&meta.location, &self.dataset.table_state.base);
-                    is_generation_payload(&relative).then_some((
+                    let unverified = if is_generation_payload(&relative) {
+                        true
+                    } else if relative.extension() == Some("blob") {
+                        let owner =
+                            self.unreferenced_owner(&meta, inspection, verification_threshold)?;
+                        !inspection
+                            .verified_files
+                            .mem_wal_data_paths
+                            .contains(&owner)
+                    } else {
+                        return None;
+                    };
+                    Some((
                         CleanupFile {
                             path: meta.location,
                             kind: CleanupFileKind::Data,
-                            unverified: true,
+                            unverified,
                             size_bytes: meta.size,
                         },
                         false,
@@ -446,13 +464,14 @@ impl<'a> CleanupTask<'a> {
             .boxed()
     }
 
-    fn mem_wal_candidate(
+    /// The data file owning `meta`, a file under a generation's `data/`, when
+    /// no retained manifest references it and `meta` is old enough to delete.
+    fn unreferenced_owner(
         &self,
-        meta: ObjectMeta,
+        meta: &ObjectMeta,
         inspection: &CleanupInspection,
         verification_threshold: DateTime<Utc>,
-        emptied_sidecar_dirs: Option<&Mutex<HashMap<Path, HashSet<Path>>>>,
-    ) -> Option<CleanupFile> {
+    ) -> Option<Path> {
         let relative = remove_prefix(&meta.location, &self.dataset.table_state.base);
         let owner = owning_data_file(&relative)?;
         if inspection
@@ -467,17 +486,33 @@ impl<'a> CleanupTask<'a> {
         if !self.policy.delete_unverified && meta.last_modified >= verification_threshold {
             return None;
         }
-        if let Some(emptied) = emptied_sidecar_dirs
-            && relative.extension() == Some("blob")
-            && let Some(sidecar_dir) = meta.location.parent()
-            && let Some(data_dir) = sidecar_dir.parent()
-        {
-            emptied
-                .lock()
-                .unwrap()
-                .entry(data_dir)
-                .or_default()
-                .insert(sidecar_dir);
+        Some(owner)
+    }
+
+    fn mem_wal_candidate(
+        &self,
+        meta: ObjectMeta,
+        inspection: &CleanupInspection,
+        verification_threshold: DateTime<Utc>,
+        emptied_sidecar_dirs: Option<&Mutex<HashMap<Path, HashSet<Path>>>>,
+    ) -> Option<CleanupFile> {
+        let owner = self.unreferenced_owner(&meta, inspection, verification_threshold)?;
+        // Sidecars go through the payload join (`mem_wal_payloads`): a Managed
+        // descriptor can still name one after its data file is gone. Their
+        // directories are pruned afterwards only if the join emptied them.
+        if meta.location.extension() == Some("blob") {
+            if let Some(emptied) = emptied_sidecar_dirs
+                && let Some(sidecar_dir) = meta.location.parent()
+                && let Some(data_dir) = sidecar_dir.parent()
+            {
+                emptied
+                    .lock()
+                    .unwrap()
+                    .entry(data_dir)
+                    .or_default()
+                    .insert(sidecar_dir);
+            }
+            return None;
         }
         Some(CleanupFile {
             path: meta.location,

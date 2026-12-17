@@ -520,15 +520,16 @@ impl<'a> CleanupTask<'a> {
             )
             .boxed()
         };
-        // Covered MemWAL generations' Managed payloads join like the root's
-        // own `_blobs/`, under the MemWAL age rule.
+        // Covered MemWAL generations' payloads, Managed payloads and blob
+        // sidecars alike, join like the root's own, under the MemWAL age rule.
+        // The fast path skips the join and so keeps them.
         let mem_wal_data_dirs = self.mem_wal_generation_data_dirs(&inspection).await?;
         let data = if self.fast_path {
             data
         } else {
             stream::select(
                 data,
-                self.mem_wal_payloads(&mem_wal_data_dirs, verification_threshold),
+                self.mem_wal_payloads(&mem_wal_data_dirs, &inspection, verification_threshold),
             )
             .boxed()
         };
