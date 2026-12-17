@@ -423,17 +423,40 @@ class EncodedImageArray(ImageArray):
 
         if not decoder:
 
-            def pillow_decoder(images) -> "np.ndarray":
+            def pillow_decoder(
+                images,
+            ) -> Union["np.ndarray", pa.FixedShapeTensorArray]:
                 import io
 
                 from PIL import Image
 
-                return np.stack(
-                    [
-                        np.asarray(Image.open(io.BytesIO(img)))
-                        for img in images.to_pylist()
-                    ]
+                decoded = [
+                    None if img is None else np.asarray(Image.open(io.BytesIO(img)))
+                    for img in images.to_pylist()
+                ]
+                present = [pixels for pixels in decoded if pixels is not None]
+                if len(present) == len(decoded):
+                    return np.stack(present)
+                if not present:
+                    raise ValueError(
+                        "Cannot infer the image shape because every image is null"
+                    )
+                # Keep null images null: give them zero pixels of the decoded
+                # shape and mark their slots invalid.
+                filler = np.zeros_like(present[0])
+                pixels = np.ascontiguousarray(
+                    np.stack([filler if p is None else p for p in decoded])
                 )
+                shape = list(pixels.shape[1:])
+                storage = pa.Array.from_buffers(
+                    pa.list_(pa.from_numpy_dtype(pixels.dtype), int(np.prod(shape))),
+                    len(decoded),
+                    [images.is_valid().buffers()[1]],
+                    null_count=len(decoded) - len(present),
+                    children=[pa.array(pixels.reshape(-1))],
+                )
+                tensor_type = pa.fixed_shape_tensor(storage.type.value_type, shape)
+                return pa.ExtensionArray.from_storage(tensor_type, storage)
 
             decoders = [("PIL", pillow_decoder)]
             for libname, decoder_function in decoders:
