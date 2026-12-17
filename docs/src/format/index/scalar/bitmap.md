@@ -22,26 +22,28 @@ The bitmap index consists of a single file `bitmap_page_lookup.lance` that store
 
 ## Promoted Integer Keys
 
-Bitmap supports only promotion from `int32` to `int64`. The promoted
-field must be the sole key of every segment in the index, and no
-segment may declare covering fields. Before promotion, the writer must
-verify each segment's type, version and feature flags and confirm that
-its stored keys are `int32`. If any check fails, the writer must
+A writer may retain a Bitmap index that depends on the promoted field
+only when widening `int32` to `int64`. Every segment in the index must
+have that field as its sole key and declare no covering fields.
+Before promotion, the writer must verify each segment's type, version
+and feature flags and confirm that its stored keys are `int32`. If any
+check fails, the writer must
 [reject the transaction](../../table/schema.md#publishing-a-promotion).
 Promotion leaves the segment files, UUIDs, row sets and coverage unchanged.
 
-Readers follow the usual [index compatibility rules](../index.md#index-compatibility)
-and scan uncovered fragments when a segment is unsupported. For each
+For a key promoted from `int32` to `int64`, readers follow the usual
+[index compatibility rules](../index.md#index-compatibility) and
+scan uncovered fragments when a segment is unsupported. For each
 usable segment, read the type of `keys` from `bitmap_page_lookup.lance`.
 Sign-extend `int32` keys to `int64` and use `int64` keys directly. Reject
 other types. Preserve the null entry and each key's bitmap. Evaluate
 lookups and range bounds in `int64`, including bounds outside the
 `int32` range. Apply the usual coverage and row address rules.
 
-New and rewritten segments, including remapped segments, must store
-`int64` keys. When merging segments, widen keys before grouping equal
-values and combining their row sets. A cached dictionary of widened
-keys is valid only for the promoted type.
+New and rewritten segments for this key, including remapped segments,
+must store `int64` keys. When merging segments, widen keys before
+grouping equal values and combining their row sets. A cached dictionary
+of widened keys is valid only for the promoted type.
 
 ## Accelerated Queries
 

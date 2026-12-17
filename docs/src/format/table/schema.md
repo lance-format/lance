@@ -427,22 +427,24 @@ The table must already use [non-reusable field IDs](#field-id-assignment).
 Before promoting a field, the writer must verify that its logical type
 and the stored type of each live binding match the source type.
 
-The writer must check every segment whose metadata declares the field
+Check every existing index segment whose metadata declares the field
 as a [key or covering field](../index/index.md#covering-field-contracts).
-If the index format defines no rules for this conversion or the writer
-cannot verify that the segment meets them, the writer must reject the
-transaction. Promotion leaves data files and index segments in place.
-Readers can skip scanning fragments covered by an index, so narrowing
-a range bound to the old key type could silently exclude matching rows.
+The writer must reject the transaction unless it can verify that the
+index format permits retaining each such segment across this conversion.
+Currently, only [Bitmap](../index/scalar/bitmap.md#promoted-integer-keys)
+defines how to retain segments, and only for `int32` to `int64`.
+Promotion leaves data files and index segments in place. Readers can
+skip scanning fragments covered by an index, so narrowing a range
+bound to the old key type could silently exclude matching rows.
 
 In one atomic commit, the writer must change the field's logical type to
 the target, add its entry to `Manifest.field_promotions` and set
 `FLAG_TYPE_PROMOTION` in both [feature words](versioning.md#current-feature-flags).
 For the promoted field, only files and segments carried over from the
 preceding snapshot may use the source type. New bindings for this field
-in the same commit must use the target type. A writer that prepared
-data for this field under the old type must not publish it after
-promotion, even if the field ID and file paths are unchanged.
+in the same commit must use the target type. After promotion, a writer
+must not add data or index segments prepared for this field under the
+old type, even if the field ID and file paths are unchanged.
 
 #### Manifest invariants
 
@@ -467,11 +469,8 @@ metadata keys beginning with `ARROW:extension:` or `lance-encoding:` are
 invalid for this field. It must have `unenforced_primary_key` false and
 `unenforced_clustering_key_position` zero. No clustering definition or
 live overlay mapping may reference it. The table must have no MemWAL
-state. An index may declare a promoted field as a key or covering field
-only if its format explicitly supports that use for the given conversion.
-Currently, only [Bitmap](../index/scalar/bitmap.md#promoted-integer-keys)
-supports promotion, and only from `int32` to `int64`. These restrictions
-apply to subsequent commits as well as the promotion itself.
+state. These restrictions apply to subsequent commits as well as the
+promotion itself.
 
 Keep the entry across renames, reordering and rewrites, even after the
 last source file is gone. Remove it when the field is dropped or replaced,
@@ -506,6 +505,22 @@ the required feature bits. Reading an earlier version uses its own schema.
 New and rewritten data for the promoted field must use the target type.
 Copying encoded source pages under a target-type descriptor is invalid.
 Compaction must decode and widen such pages before writing them.
+
+#### Indexing a promoted field
+
+A new index may use the field as a key or covering field under the same
+rules as if the field had been created with the target type. This applies
+in the promotion commit and in later commits. Only segments
+[retained across the promotion](#publishing-a-promotion) may still use
+the source type under their index format's rules.
+
+For new and rewritten segments, use the field's target type when
+computing keys, carried values and statistics, even when a data file
+still stores the source type. Reuse source statistics such as
+[zone write seeds](../index/scalar/zone_write_seeds.md) only if the
+writer can verify that the converted statistics satisfy the index
+format's rules for the target type. Otherwise recompute them from the
+widened values.
 
 ### Blob Identity Namespace
 

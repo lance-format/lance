@@ -844,9 +844,11 @@ modified by preceding actions. Apply the [table's promotion rules](schema.md#pub
 to that state. An earlier `DropIndex` can remove an incompatible index.
 If any segment that depends on the field is incompatible, `PromoteField`
 fails and the writer must reject the entire `CompositeOperation`.
-`PromoteField` never drops or repairs an index. On success, subsequent
-actions see the promoted type.
-The promotion emits no row changes.
+`PromoteField` never drops or repairs an index and emits no row changes.
+
+Subsequent actions see the promoted type. For example, after `DropIndex`
+and `PromoteField`, an `AddIndexSegment` in the same operation can
+publish a [replacement index built for the target type](schema.md#indexing-a-promoted-field).
 
 Validate the entire operation before publishing its manifest. Reject
 any action that introduces a source-typed file or index segment for the
@@ -863,9 +865,11 @@ If the operation also fails validation at the read version, report the
 validation error.
 
 A writer that read the old type must conflict if an intervening promotion
-changes a field whose data, overlays, index keys or coverage it publishes,
-or whose old definition it would reinstall. This includes rewrites marked
-`data_unchanged`. Check intervening versions even when paths and IDs match.
+changes a field whose data, overlays or old definition it would publish.
+The same applies when publishing an index segment or its coverage if
+the segment declares the field as a key or covering field. This includes
+rewrites marked `data_unchanged`. Check intervening versions even when
+paths and IDs match.
 Conversely, a promotion can follow an append if the newly committed files
 also satisfy the source requirements. A concurrent drop, replacement or
 promotion of the same field conflicts. A rename alone preserves identity.
