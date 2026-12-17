@@ -171,6 +171,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unresolved_generation_opens_from_storage() {
+        let session = crate::TableSession::default();
+        let uri = "memory://";
+        let (store, _) = ObjectStore::from_uri(uri).await.unwrap();
+        let mut fixture = fixture();
+        fixture.location.e_tag = None;
+        fixture.location.size = None;
+        fixture.location.naming_scheme = ManifestNamingScheme::V1;
+        let location = &fixture.location;
+        let (send, receive) = oneshot::channel();
+        let mut first = pin!(session.manifest_loads.load(&store, location, uri, None, || async {
+            receive.await.unwrap();
+            Ok(fixture.clone())
+        }));
+        let mut waiter = pin!(session.manifest_loads.load(&store, location, uri, None, pending));
+        assert!(poll!(&mut first).is_pending());
+        assert!(poll!(&mut waiter).is_pending());
+        send.send(()).unwrap();
+        first.await.unwrap();
+
+        // Storage has no object at this path, even though a previous caller's
+        // result is still in the load table.
+        let error = crate::Table::get_manifest(&store, location, uri, &session)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::DatasetNotFound { .. }), "{error}");
+        waiter.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn waiter_takes_over_cancelled_load() {
         let loads = ManifestLoads::default();
         let uri = "memory://";

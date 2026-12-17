@@ -1048,11 +1048,9 @@ impl Table {
         prefetched_tail: Option<PrefetchedManifestTail>,
         on_manifest_open: fn(),
     ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
-        // A prefetched tail without an ETag cannot identify which publication
-        // supplied its bytes. Keep that read local to its caller.
-        if (prefetched_tail.is_some() || session.require_manifest_etag)
-            && manifest_location.e_tag.is_none()
-        {
+        // A version and path can be reused after a table is recreated. Only
+        // share a load when resolution identified the physical generation.
+        if !manifest_location.e_tag.as_deref().is_some_and(strong_etag) {
             return Self::load_and_cache_manifest(
                 object_store,
                 manifest_location,
@@ -1075,14 +1073,14 @@ impl Table {
                 || {
                     let prefetched_tail = prefetched_tail.clone();
                     async move {
-                        let (manifest, indices) = Self::load_and_cache_manifest(
+                        let (manifest, indices) = Box::pin(Self::load_and_cache_manifest(
                             object_store,
                             &mut location,
                             uri,
                             session,
                             prefetched_tail,
                             on_manifest_open,
-                        )
+                        ))
                         .await?;
                         Ok(loads::LoadedManifest {
                             location,
