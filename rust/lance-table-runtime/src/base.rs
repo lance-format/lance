@@ -193,9 +193,19 @@ impl TableStorage {
     /// provider, since the provider may scope options to a base at any refresh;
     /// such bases share the provider's cached options but not a client.
     fn shares_primary_store(&self, base_path: &BasePath) -> Result<bool> {
-        let url = uri_to_url(&base_path.path)?;
+        let mut url = uri_to_url(&base_path.path)?;
         // A Hugging Face store pins the revision its URI resolved to.
         if url.scheme() == "hf" {
+            return Ok(false);
+        }
+        // `s3+ddb` differs from `s3` only in how commits are made; both read
+        // the bucket through the same store.
+        let primary_scheme = self.object_store.scheme();
+        if matches!(
+            (url.scheme(), primary_scheme),
+            ("s3", "s3+ddb") | ("s3+ddb", "s3")
+        ) && url.set_scheme(primary_scheme).is_err()
+        {
             return Ok(false);
         }
         // A scheme this process cannot open fails only reads of that base.
@@ -907,6 +917,39 @@ pub async fn has_any_entry(object_store: &ObjectStore, prefix: &Path) -> Result<
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::same_bucket("s3://bucket/orders", "s3://bucket/gen_1", true)]
+    #[case::ddb_table("s3+ddb://bucket/orders", "s3://bucket/gen_1", true)]
+    #[case::ddb_base("s3://bucket/orders", "s3+ddb://bucket/gen_1", true)]
+    #[case::other_bucket("s3+ddb://bucket/orders", "s3://other/gen_1", false)]
+    #[tokio::test]
+    async fn s3_bases_share_the_primary_store_across_commit_schemes(
+        #[case] table: &str,
+        #[case] base: &str,
+        #[case] shared: bool,
+    ) {
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("region".into(), "us-east-1".into()),
+                    ("aws_access_key_id".into(), "key".into()),
+                    ("aws_secret_access_key".into(), "secret".into()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let (store, root) = ObjectStore::from_uri_and_params(registry.clone(), table, &params)
+            .await
+            .unwrap();
+        let storage = TableStorage::simple(store, root, table)
+            .with_store_registry(registry)
+            .with_store_params(params);
+        let base = BasePath::new(1, base.into(), None, false);
+        assert_eq!(storage.shares_primary_store(&base).unwrap(), shared);
+    }
 
     #[tokio::test]
     async fn explicit_azure_base_ignores_scoped_account_override() {
