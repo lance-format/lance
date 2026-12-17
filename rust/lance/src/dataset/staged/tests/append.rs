@@ -1835,6 +1835,7 @@ async fn test_staged_append_target_base_reclaims_uncommitted_files_on_confirmed_
                 name: Some("registered".to_string()),
                 is_dataset_root: true,
                 path: registered_uri.clone(),
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         })
@@ -2007,6 +2008,7 @@ async fn test_staged_append_failed_step_reclaims_target_base_and_blob_artifacts_
                 name: Some("registered".to_string()),
                 is_dataset_root: true,
                 path: registered_uri.clone(),
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         })
