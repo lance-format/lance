@@ -18,6 +18,7 @@ pub struct CommitArtifacts {
     pub data_fragments: Vec<Fragment>,
     pub target_bases: Option<Vec<TargetBaseInfo>>,
     pub blob_payloads: Option<BlobPayloadInventory>,
+    pub deletion_files: Vec<String>,
     pub minted_index_dirs: Vec<Path>,
     pub reclaim_minted_index_dirs: bool,
 }
@@ -28,6 +29,7 @@ impl std::fmt::Debug for CommitArtifacts {
             .field("data_fragments", &self.data_fragments.len())
             .field("target_bases", &self.target_bases.as_ref().map(|b| b.len()))
             .field("has_blob_payloads", &self.blob_payloads.is_some())
+            .field("deletion_files", &self.deletion_files)
             .field("minted_index_dirs", &self.minted_index_dirs)
             .field("reclaim_minted_index_dirs", &self.reclaim_minted_index_dirs)
             .finish()
@@ -54,6 +56,11 @@ impl CommitArtifacts {
         self
     }
 
+    pub fn with_deletion_files(mut self, deletion_files: Vec<String>) -> Self {
+        self.deletion_files = deletion_files;
+        self
+    }
+
     pub fn with_minted_index_dirs(mut self, dirs: Vec<Path>) -> Self {
         self.minted_index_dirs = dirs;
         self
@@ -70,9 +77,45 @@ impl CommitArtifacts {
 
     pub fn is_empty(&self) -> bool {
         self.data_fragments.is_empty()
-            && self.blob_payloads.is_none()
+            && self.blob_payloads.as_ref().is_none_or(|b| b.is_empty())
+            && self.deletion_files.is_empty()
             && self.minted_index_dirs.is_empty()
             && !self.reclaim_minted_index_dirs
+    }
+
+    /// Merge the artifacts owned by `other` into `self`.
+    pub fn extend(&mut self, other: Self) {
+        self.data_fragments.extend(other.data_fragments);
+        if let Some(other_bases) = other.target_bases {
+            match &mut self.target_bases {
+                Some(bases) => {
+                    for base in other_bases {
+                        if !bases
+                            .iter()
+                            .any(|existing| existing.base_id == base.base_id)
+                        {
+                            bases.push(base);
+                        }
+                    }
+                }
+                None => self.target_bases = Some(other_bases),
+            }
+        }
+        if let Some(other_blobs) = other.blob_payloads
+            && !other_blobs.is_empty()
+        {
+            match &self.blob_payloads {
+                Some(existing) => existing.extend_from(&other_blobs),
+                None => {
+                    let combined = BlobPayloadInventory::default();
+                    combined.extend_from(&other_blobs);
+                    self.blob_payloads = Some(combined);
+                }
+            }
+        }
+        self.deletion_files.extend(other.deletion_files);
+        self.minted_index_dirs.extend(other.minted_index_dirs);
+        self.reclaim_minted_index_dirs |= other.reclaim_minted_index_dirs;
     }
 
     /// Best-effort deletion of all owned uncommitted artifacts.
@@ -91,6 +134,17 @@ impl CommitArtifacts {
         }
         if let Some(payloads) = self.blob_payloads {
             payloads.delete_all().await;
+        }
+        for rel_path in self.deletion_files {
+            let full_path = rel_path
+                .split('/')
+                .filter(|seg| !seg.is_empty())
+                .fold(base_path.clone(), |acc, seg| acc.join(seg));
+            if let Err(error) = object_store.delete(&full_path).await
+                && !error.is_not_found()
+            {
+                log::warn!("Failed to remove uncommitted deletion file '{full_path}': {error}");
+            }
         }
         for directory in self.minted_index_dirs {
             if let Err(error) = object_store.remove_dir_all(directory.clone()).await

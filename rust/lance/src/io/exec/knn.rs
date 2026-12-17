@@ -4798,6 +4798,11 @@ impl MultivectorScoringExec {
             properties,
         })
     }
+
+    /// Returns a reference to the vector query.
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
 }
 
 impl DisplayAs for MultivectorScoringExec {
@@ -7780,6 +7785,15 @@ mod tests {
         assert_eq!(res[&42], 2.0f32 - ((1.0f32 - 0.1f32) + (1.0f32 - 0.2f32)));
         assert_eq!(res[&7], 2.0f32 - ((1.0f32 - 0.3f32) + (1.0f32 - 0.5f32)));
         assert_eq!(res[&99], 2.0f32 - ((1.0f32 - 0.5f32) + (1.0f32 - 0.3f32)));
+
+        let mut bounded_query = query.clone();
+        bounded_query.lower_bound = Some(0.25);
+        bounded_query.upper_bound = Some(0.75);
+        let bounded_plan = MultivectorScoringExec::try_new(vec![], bounded_query.clone()).unwrap();
+        assert_eq!(bounded_plan.query().column, bounded_query.column);
+        assert_eq!(bounded_plan.query().k, bounded_query.k);
+        assert_eq!(bounded_plan.query().lower_bound, Some(0.25));
+        assert_eq!(bounded_plan.query().upper_bound, Some(0.75));
     }
 
     /// A test dataset for testing the nprobes parameter.

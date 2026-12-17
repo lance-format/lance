@@ -65,6 +65,20 @@ impl BlobPayloadInventory {
             .push((object_store.clone(), path.clone()));
     }
 
+    /// Returns `true` when no payloads have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+
+    /// Append all payloads currently recorded in `other` into `self`.
+    pub fn extend_from(&self, other: &Self) {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return;
+        }
+        let entries = other.0.lock().unwrap().clone();
+        self.0.lock().unwrap().extend(entries);
+    }
+
     /// Delete every recorded payload and clear the inventory.
     ///
     /// Failures are logged rather than returned: the payloads are unreferenced
