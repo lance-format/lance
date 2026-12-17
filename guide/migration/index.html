@@ -381,6 +381,15 @@ increments the shared major version number.</p>
   with the original options. Incremental optimization keeps existing postings.</p>
 </li>
 <li>
+<p>With <code>analyzer="code"</code> and <code>split_identifiers=True</code>, a search for
+  <code>variable</code> now matches <code>日本語Variable</code>. Numeric splitting also recognizes
+  Unicode numbers, so an ASCII phrase query for <code>utf8</code> matches <code>ｕｔｆ８</code> with
+  the default ASCII folding. If your data contains affected identifiers,
+  upgrade readers and fully rebuild the index with its original options.
+  Until then, AND and phrase queries can miss older rows even when
+  <code>preserve_original=True</code>. Follow the rebuild examples above.</p>
+</li>
+<li>
 <p>Full-text dataset searches previously treated Python's <code>fuzziness=None</code> and
   Java's <code>Optional.empty()</code> as exact matching. These values now choose the
   edit distance for each analyzed term based on its length. To keep exact

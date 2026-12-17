@@ -372,12 +372,12 @@ combining marks. Other characters delimit identifiers. Punctuation such as
 <tr>
 <td><code>split_identifiers</code></td>
 <td><code>False</code></td>
-<td>Split identifiers such as <code>getUserName</code> into subwords (<code>get</code>, <code>User</code>, <code>Name</code>).</td>
+<td>Split identifiers at underscores, case transitions, and boundaries between cased and uncased letters (for example <code>日本語Variable</code> into <code>日本語</code> and <code>Variable</code>).</td>
 </tr>
 <tr>
 <td><code>split_on_numerics</code></td>
 <td><code>True</code></td>
-<td>Split subwords at letter/number boundaries (for example <code>value42</code> into <code>value</code> and <code>42</code>).</td>
+<td>Split subwords at Unicode letter/number boundaries (for example <code>value42</code> into <code>value</code> and <code>42</code>, or <code>x²</code> into <code>x</code> and <code>²</code> before ASCII folding).</td>
 </tr>
 <tr>
 <td><code>preserve_original</code></td>
