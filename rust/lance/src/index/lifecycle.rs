@@ -551,14 +551,14 @@ impl Dataset {
         )
         .await?;
         let has_remapped_source_coverage = remap.is_some();
-        let remap = remap.unwrap_or_default();
+        let mut remap = remap.unwrap_or_default();
         // Publishing a scalar merge at this snapshot makes query-time overlay masking
         // trust its contents. Check the sources before collapsing their build versions.
         if source_dataset_version < self.manifest.version
             && (!has_remapped_source_coverage || staged.is_some())
         {
-            // Registration at this snapshot proves coverage even if cleanup removed the
-            // build manifest. A tagged group's projection is specific to the input group.
+            // Registration establishes the live fragment mapping even after cleanup
+            // removes the build manifest. Tagged projections are specific to the input group.
             let registered = load_all_indices(self).await?;
             let registered_by_id: HashMap<_, _> = registered.iter().map(|s| (s.uuid, s)).collect();
             let mut unchecked = Vec::new();
@@ -573,7 +573,6 @@ impl Dataset {
                     && entry.local_fragment_aliases == source.local_fragment_aliases
                     && entry.fragment_bitmap == source.fragment_bitmap
                 {
-                    // Registration proves coverage, not optional file metadata hints.
                     continue;
                 }
                 unchecked.push(source);
@@ -601,17 +600,19 @@ impl Dataset {
             }
         }
 
+        // Historical stable-ID updates could claim live fragments with missing postings.
+        // Repair only claims in this merge before advancing the build watermark.
+        if all_inverted {
+            remap.rescan |= self.verify_fts_coverage(&mut source_segments).await?;
+        }
+
         let source_coverage_moved = source_segments
             .iter()
             .zip(&staged_coverage)
             .any(|(segment, staged)| &segment.fragment_bitmap != staged);
 
-        let refresh = scalar::merge::MergeRefresh::collect(
-            self,
-            &source_segments.iter().collect::<Vec<_>>(),
-            None,
-            remap.rescan,
-        )?;
+        let sources: Vec<_> = source_segments.iter().collect();
+        let refresh = scalar::merge::MergeRefresh::collect(self, &sources, None, remap.rescan)?;
         // Copied document files retain their original snapshot binding. Refresh
         // postings and stored columns together so publication can verify both.
         let covered_fts = all_inverted && !expected_covering_fields.is_empty();
@@ -630,6 +631,7 @@ impl Dataset {
             return super::fts_covering::rebuild_segment(
                 self,
                 &source_segments[0],
+                &sources,
                 fragments,
                 progress,
             )

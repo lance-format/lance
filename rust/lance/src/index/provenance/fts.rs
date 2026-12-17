@@ -326,9 +326,13 @@ impl Dataset {
             .cloned()
     }
 
-    /// Apply the proof to query metadata only. Keep the definition and its
-    /// tokenizer even when all fragments move to the residual scan.
-    pub(crate) async fn verify_fts_coverage(&self, segments: &mut [IndexMetadata]) -> Result<()> {
+    /// Restrict claims to verified coverage and return the fragments that need a scan.
+    /// Keep the definition and tokenizer even if no postings can be reused.
+    pub(crate) async fn verify_fts_coverage(
+        &self,
+        segments: &mut [IndexMetadata],
+    ) -> Result<RoaringBitmap> {
+        let mut withdrawn = RoaringBitmap::new();
         if self.manifest.uses_stable_row_ids() {
             for segment in segments {
                 if plain_fts_coverage_requires_verification(segment)
@@ -338,11 +342,12 @@ impl Dataset {
                         .get(&segment.uuid)
                     && let Some(coverage) = &mut segment.fragment_bitmap
                 {
+                    withdrawn |= &*coverage & removed;
                     *coverage -= removed;
                 }
             }
         }
-        Ok(())
+        Ok(withdrawn)
     }
 }
 

@@ -23,7 +23,7 @@ use crate::{Dataset, Error, Result};
 pub(in crate::index) struct MergeRefresh {
     /// Overlay replacements in physical row coordinates.
     rows: RowAddrTreeMap,
-    /// Whole destinations the source filters exclude because their rows have multiple owners.
+    /// Whole live fragments whose entries cannot be safely copied from the sources.
     rescan: RoaringBitmap,
 }
 

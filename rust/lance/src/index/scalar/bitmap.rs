@@ -4,8 +4,7 @@
 use datafusion::execution::SendableRecordBatchStream;
 use lance_index::scalar::bitmap::BitmapIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::{CreatedIndex, OldIndexDataFilter};
-use lance_index::scalar::{TrainingCriteria, TrainingOrdering};
+use lance_index::scalar::{CreatedIndex, OldIndexDataFilter, ScalarIndex};
 use lance_table::format::IndexMetadata;
 
 use super::segment_merge::{SegmentMerge, empty_value_row_id_stream, open_sources};
@@ -36,12 +35,16 @@ pub(in crate::index) async fn merge_segments(
 ) -> Result<IndexMetadata> {
     let merge = SegmentMerge::new(dataset, "Bitmap", &segments)?;
     merge.reject_legacy_segments_on_stable(dataset, "Bitmap")?;
+    let sources = open_sources::<BitmapIndex>(
+        dataset,
+        merge.field_path(),
+        merge.segments(),
+        staged,
+        "Bitmap",
+    )
+    .await?;
     let (fragment_bitmap, old_data_filters, new_data) = merge
-        .staged_row_inputs(
-            dataset,
-            refresh,
-            TrainingCriteria::new(TrainingOrdering::Values).with_row_addr(),
-        )
+        .staged_row_inputs(dataset, refresh, sources[0].update_criteria().data_criteria)
         .await?;
 
     let (new_uuid, new_store) = merge.new_store(dataset)?;
@@ -49,16 +52,8 @@ pub(in crate::index) async fn merge_segments(
         Some(data) => data,
         None => empty_value_row_id_stream(dataset, merge.field_id())?,
     };
-    let created_index = open_and_merge_segments(
-        dataset,
-        merge.field_path(),
-        merge.segments(),
-        new_data,
-        &new_store,
-        &old_data_filters,
-        staged,
-    )
-    .await?;
+    let created_index =
+        BitmapIndex::merge_segments(&sources, new_data, &new_store, &old_data_filters).await?;
 
     Ok(merge.build_metadata(
         new_uuid,

@@ -1699,6 +1699,7 @@ impl OptimizeIndexTask {
                 let segment = super::fts_covering::rebuild_segment(
                     &dataset,
                     &self.reference,
+                    &selected,
                     bitmap,
                     options.progress.clone(),
                 )
