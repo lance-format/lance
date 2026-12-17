@@ -1932,6 +1932,23 @@ def test_tag_get_invalid_name(tmp_path: Path, tag: str):
         ds.tags.get(tag)
 
 
+def test_numpy_integer_version_refs(tmp_path: Path):
+    # Version numbers often come out of NumPy or pandas as NumPy integers.
+    table = pa.table({"a": [1, 2]})
+    base_dir = tmp_path / "test"
+    lance.write_dataset(table, base_dir)
+    ds = lance.write_dataset(table, base_dir, mode="append")
+    v1 = np.int64(1)
+
+    assert lance.dataset(base_dir, version=v1).version == 1
+    assert ds.checkout_version(v1).version == 1
+    ds.tags.create("v1", v1)
+    assert ds.tags.get_version("v1") == 1
+    ds.tags.update("v1", np.uint32(2))
+    assert ds.tags.get_version("v1") == 2
+    assert ds.create_branch("branch", v1).count_rows() == 2
+
+
 def test_tag_order(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"
