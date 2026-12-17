@@ -13,9 +13,70 @@ use lance_index::scalar::inverted::query::{
 };
 use lance_linalg::distance::MetricType;
 use lance_namespace::error::NamespaceError;
-use lance_namespace::models::{QueryTableRequest, QueryTableRequestVector};
+use lance_namespace::models::{
+    AnalyzeTableQueryPlanRequest, QueryTableRequest, QueryTableRequestVector,
+};
 
 use super::DirectoryNamespace;
+
+pub(super) fn query_request_for_analysis(
+    request: AnalyzeTableQueryPlanRequest,
+) -> QueryTableRequest {
+    // List every field so model changes require an explicit mapping.
+    let AnalyzeTableQueryPlanRequest {
+        identity,
+        context,
+        id,
+        branch,
+        bypass_vector_index,
+        columns,
+        distance_type,
+        ef,
+        fast_search,
+        filter,
+        full_text_query,
+        k,
+        lower_bound,
+        maximum_nprobes,
+        minimum_nprobes,
+        nprobes,
+        offset,
+        prefilter,
+        refine_factor,
+        upper_bound,
+        vector,
+        vector_column,
+        version,
+        with_row_id,
+    } = request;
+
+    QueryTableRequest {
+        identity,
+        context,
+        id,
+        branch,
+        bypass_vector_index,
+        columns,
+        distance_type,
+        ef,
+        fast_search,
+        filter,
+        full_text_query,
+        k,
+        lower_bound,
+        maximum_nprobes,
+        minimum_nprobes,
+        nprobes,
+        offset,
+        prefilter,
+        refine_factor,
+        upper_bound,
+        vector,
+        vector_column,
+        version,
+        with_row_id,
+    }
+}
 
 fn apply_probe_bounds(
     scanner: &mut Scanner,

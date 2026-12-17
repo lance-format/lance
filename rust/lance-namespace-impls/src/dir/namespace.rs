@@ -51,6 +51,7 @@ use object_store::path::{Path, PathPart};
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 
 use super::marker::{MarkerFileError, put_marker_file_atomic};
+use super::query::query_request_for_analysis;
 use super::versions::{ExistingTableVersionResolve, TableDeleteEntry};
 use super::{
     DirectoryNamespace, TableDiscoveryMode, build_column_alterations, build_sql_expressions,
@@ -1870,28 +1871,7 @@ impl LanceNamespace for DirectoryNamespace {
             )
             .await?;
 
-        let query = QueryTableRequest {
-            bypass_vector_index: request.bypass_vector_index,
-            columns: request.columns,
-            distance_type: request.distance_type,
-            ef: request.ef,
-            fast_search: request.fast_search,
-            filter: request.filter,
-            full_text_query: request.full_text_query,
-            k: request.k,
-            lower_bound: request.lower_bound,
-            maximum_nprobes: request.maximum_nprobes,
-            minimum_nprobes: request.minimum_nprobes,
-            nprobes: request.nprobes,
-            offset: request.offset,
-            prefilter: request.prefilter,
-            refine_factor: request.refine_factor,
-            upper_bound: request.upper_bound,
-            vector: request.vector,
-            vector_column: request.vector_column,
-            with_row_id: request.with_row_id,
-            ..Default::default()
-        };
+        let query = query_request_for_analysis(request);
         let mut scanner = dataset.scan();
         Self::apply_query_params_to_scanner(&mut scanner, &query)?;
 
