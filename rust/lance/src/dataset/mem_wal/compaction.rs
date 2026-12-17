@@ -70,6 +70,7 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ADDR, Result};
+use lance_index::IndexCriteria;
 use lance_index::mem_wal::{CompactedSsTable, MemWalIndexDetails, SsTable};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::RowAddrTranslator;
@@ -79,6 +80,7 @@ use lance_table::format::key_existence::{
     FilterType, KeyExistenceFilter, extract_key_value_from_batch,
 };
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
+use lance_table::format::overlay::staleness::{collect_overlay_stale_frags, overlaid_fragments};
 use lance_table::format::{BasePath, DataFile, Fragment, IndexMetadata};
 use lance_table::io::deletion::{relative_deletion_file_path, write_deletion_file};
 pub use lance_table::system_index::mem_wal::{
@@ -97,9 +99,12 @@ use super::util::{derived_store_params, sstable_uri};
 use crate::Dataset;
 use crate::dataset::DATA_DIR;
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::fragment::FileFragment;
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode};
 use crate::dataset::write::CommitBuilder;
+use crate::index::scalar::IndexDetails;
+use crate::index::scalar_logical::{load_named_scalar_segments, open_scalar_index_segments};
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
 
 /// Default of [`CompactSsTablesByReference::max_batch_sstables`].
@@ -204,6 +209,7 @@ pub enum KeysSource {
 
 /// Measurements of one join task.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ByReferenceTaskStats {
     pub task_index: usize,
     pub fragments: usize,
@@ -223,6 +229,15 @@ pub struct ByReferenceTaskStats {
     /// Converting key columns and probing the key set.
     pub probe_ms: u64,
     pub batches: u64,
+    /// Fragments whose rows the key column's scalar index found, rather than
+    /// a scan of the key column.
+    pub index_fragments: usize,
+    /// Index segments the task's lookup searched.
+    pub index_segments: usize,
+    /// Looking the batch's keys up in the index and checking the rows found.
+    pub index_lookup_ms: u64,
+    /// Rows the index matched in the task's fragments, deleted ones included.
+    pub index_hits: u64,
     /// The task's wall-clock milliseconds, from start to result.
     pub wall_ms: u64,
     pub start_unix_us: u64,
@@ -366,6 +381,15 @@ impl BatchKeys {
             io_ms: 0,
             build_ms: 0,
         })
+    }
+
+    /// The batch's keys as one column, for a single-column key.
+    fn key_column(&self) -> Result<ArrayRef> {
+        let parser = self.converter.parser();
+        let mut columns = self
+            .converter
+            .convert_rows(self.keys.iter().map(|key| parser.parse(key)))?;
+        Ok(columns.swap_remove(0))
     }
 
     /// The exact key set the commit carries, so that concurrent keyed writers
@@ -574,11 +598,11 @@ impl ByReferenceCompactionTask {
     pub async fn execute(&self, dataset: &Dataset) -> Result<ByReferenceTaskResult> {
         let started = Instant::now();
         let start_unix_us = unix_us();
-        let dataset = if dataset.manifest().version == self.read_version {
+        let dataset = Arc::new(if dataset.manifest().version == self.read_version {
             dataset.clone()
         } else {
             dataset.checkout_version(self.read_version).await?
-        };
+        });
         let checkout_ms = elapsed_ms(started);
         let keys =
             read_batch_keys(&dataset, &self.sstable_uris, &self.key_field_ids, false).await?;
@@ -593,7 +617,11 @@ impl ByReferenceCompactionTask {
         Ok(result)
     }
 
-    async fn join(&self, dataset: &Dataset, keys: &BatchKeys) -> Result<ByReferenceTaskResult> {
+    async fn join(
+        &self,
+        dataset: &Arc<Dataset>,
+        keys: &BatchKeys,
+    ) -> Result<ByReferenceTaskResult> {
         let started = Instant::now();
         let start_unix_us = unix_us();
         let by_id: HashMap<u64, &Fragment> = dataset
@@ -623,8 +651,17 @@ impl ByReferenceCompactionTask {
             start_unix_us,
             ..Default::default()
         };
-        let (deleted_rows, scanned_rows) =
-            join_fragments(dataset, &self.key_field_ids, fragments, keys, &mut stats).await?;
+        let split_rows: u64 = fragments
+            .iter()
+            .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
+            .sum();
+        let probe_index = self.key_field_ids.len() == 1
+            && (keys.keys.len() as u64).saturating_mul(INDEX_PROBE_RATIO) < split_rows;
+        let (deleted_rows, scanned_rows) = if probe_index {
+            join_through_index(dataset, self.key_field_ids[0], fragments, keys, &mut stats).await?
+        } else {
+            join_fragments(dataset, &self.key_field_ids, fragments, keys, &mut stats).await?
+        };
         let join_ms = elapsed_ms(started);
         stats.scanned_rows = scanned_rows;
         stats.deleted_rows = deleted_rows.len();
@@ -1598,6 +1635,153 @@ fn split_fragments(fragments: &[Fragment], split_rows: u64) -> Vec<Vec<u64>> {
         splits.push(current);
     }
     splits
+}
+
+/// A join task looks the batch's keys up in the key column's scalar index,
+/// instead of scanning the column, when its fragments hold more than this many
+/// rows per key.
+const INDEX_PROBE_RATIO: u64 = 16;
+
+/// [`join_fragments`], answered by the scalar index on the key column for the
+/// fragments its segments cover, and by a scan for the rest: fragments no
+/// segment covers, fragments with an overlay that makes the index stale, and
+/// every fragment when the column has no index that can look keys up.
+async fn join_through_index(
+    dataset: &Arc<Dataset>,
+    key_field_id: i32,
+    fragments: Vec<Fragment>,
+    keys: &BatchKeys,
+    stats: &mut ByReferenceTaskStats,
+) -> Result<(RoaringTreemap, u64)> {
+    let pk_ids = [key_field_id];
+    let column = dataset.schema().field_path(key_field_id)?;
+    let Some(metadata) = dataset
+        .load_scalar_index(
+            IndexCriteria::default()
+                .for_column(&column)
+                .supports_exact_equality(),
+        )
+        .await?
+        .filter(|metadata| {
+            metadata
+                .index_details
+                .as_ref()
+                .is_none_or(|details| !IndexDetails(details.clone()).is_vector())
+        })
+    else {
+        return join_fragments(dataset, &pk_ids, fragments, keys, stats).await;
+    };
+    let split: RoaringBitmap = fragments
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect();
+    let segments: Vec<IndexMetadata> = load_named_scalar_segments(dataset, &column, &metadata.name)
+        .await?
+        .into_iter()
+        .filter(|segment| {
+            segment
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|coverage| coverage.intersection_len(&split) > 0)
+        })
+        .collect();
+    let mut covered = RoaringBitmap::new();
+    let mut stale = RoaringBitmap::new();
+    let overlaid = overlaid_fragments(dataset.fragments());
+    for segment in &segments {
+        if let Some(coverage) = &segment.fragment_bitmap {
+            covered |= coverage & &split;
+        }
+        collect_overlay_stale_frags(segment, &overlaid, &mut stale, dataset.schema())?;
+    }
+    covered -= &stale;
+    let (indexed, scanned): (Vec<Fragment>, Vec<Fragment>) =
+        fragments.into_iter().partition(|fragment| {
+            covered.contains(fragment.id as u32) && fragment.physical_rows.is_some()
+        });
+    if indexed.is_empty() {
+        return join_fragments(dataset, &pk_ids, scanned, keys, stats).await;
+    }
+
+    let step = Instant::now();
+    let metrics = NoOpMetricsCollector;
+    let index = open_scalar_index_segments(
+        dataset,
+        &column,
+        &metadata.name,
+        Some(&covered),
+        None,
+        &metrics,
+    )
+    .await?;
+    let key_column = keys.key_column()?;
+    if !index.results_are_row_addresses() {
+        let all = indexed.into_iter().chain(scanned).collect();
+        return join_fragments(dataset, &pk_ids, all, keys, stats).await;
+    }
+    let mut hits: HashMap<u32, RoaringBitmap> = HashMap::new();
+    let mut matches = index.lookup(key_column, &metrics)?;
+    while let Some(batch) = matches.try_next().await? {
+        for &row in batch.column(1).as_primitive::<UInt64Type>().values() {
+            let addr = RowAddress::from(row);
+            if covered.contains(addr.fragment_id()) {
+                stats.index_hits += 1;
+                hits.entry(addr.fragment_id())
+                    .or_default()
+                    .insert(addr.row_offset());
+            }
+        }
+    }
+    drop(matches);
+    let column = &column;
+    let by_id: HashMap<u32, &Fragment> = indexed
+        .iter()
+        .map(|fragment| (fragment.id as u32, fragment))
+        .collect();
+    let checked: Vec<(u32, RoaringBitmap)> = futures::stream::iter(hits)
+        .map(|(id, offsets)| {
+            let fragment = by_id[&id];
+            async move {
+                let rows = fragment.physical_rows.unwrap_or(0) as u64;
+                if offsets
+                    .max()
+                    .is_some_and(|offset| u64::from(offset) >= rows)
+                {
+                    return Err(Error::internal(format!(
+                        "the index on {column} names a row past the end of fragment {id}, \
+                         which has {rows} rows"
+                    )));
+                }
+                let live = match FileFragment::new(dataset.clone(), (*fragment).clone())
+                    .get_deletion_vector()
+                    .await?
+                {
+                    Some(deletions) => offsets
+                        .iter()
+                        .filter(|offset| !deletions.contains(*offset))
+                        .collect(),
+                    None => offsets,
+                };
+                Ok((id, live))
+            }
+        })
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .try_collect()
+        .await?;
+    let mut replaced = RoaringTreemap::new();
+    for (id, offsets) in checked {
+        for offset in offsets {
+            replaced.insert(u64::from(RowAddress::new_from_parts(id, offset)));
+        }
+    }
+    stats.index_fragments = indexed.len();
+    stats.index_segments = segments.len();
+    stats.index_lookup_ms = elapsed_ms(step);
+
+    let (scanned_rows_replaced, scanned_rows) =
+        join_fragments(dataset, &pk_ids, scanned, keys, stats).await?;
+    replaced |= scanned_rows_replaced;
+    Ok((replaced, scanned_rows))
 }
 
 /// Base rows of `fragments`, as `dataset` holds them, whose primary key is a

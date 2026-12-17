@@ -1436,3 +1436,104 @@ async fn test_a_plan_s_base_goes_when_merge_insert_compaction_covers_it() {
         "{outcome:?}"
     );
 }
+
+/// The batch's single task, executed on a fresh handle, and its plan.
+async fn run_one_task(
+    fixture: &Fixture,
+    sstables: Vec<SsTable>,
+) -> (ByReferenceCompactionPlan, ByReferenceTaskResult) {
+    let plan = plan_for(fixture, fixture.base().await, sstables)
+        .split_rows(1 << 20)
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.tasks().len(), 1);
+    let worker = Dataset::open(&fixture.base_uri).await.unwrap();
+    let result = plan.tasks()[0].execute(&worker).await.unwrap();
+    (plan, result)
+}
+
+async fn index_ids(fixture: &Fixture) {
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn test_a_sparse_batch_is_joined_through_the_key_index() {
+    let fixture = Fixture::new(&(1..=200).collect::<Vec<_>>()).await;
+    index_ids(&fixture).await;
+    let mut base = (*fixture.base().await).clone();
+    // The index still lists the deleted row, and no segment covers the
+    // appended fragment.
+    base.delete("id = 5").await.unwrap();
+    base.append(
+        RecordBatchIterator::new(
+            vec![Ok(base_batch(&(201..=260).collect::<Vec<_>>(), "base"))],
+            base_schema(),
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let gen1 = fixture
+        .sstable(
+            1,
+            &[
+                (3, Some("gen1_3")),
+                (5, Some("gen1_5")),
+                (250, Some("gen1_250")),
+                (999, Some("gen1_999")),
+            ],
+        )
+        .await;
+    let (plan, result) = run_one_task(&fixture, vec![gen1]).await;
+    let stats = result.stats();
+    assert_eq!(stats.index_fragments, 1);
+    assert_eq!(stats.index_segments, 1);
+    assert_eq!(stats.index_hits, 2);
+    assert_eq!(stats.scanned_rows, 60);
+    assert_eq!(stats.deleted_rows, 2);
+
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, vec![result])
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CompactByReferenceOutcome::Committed(_)));
+    let expected: Vec<(i32, Option<String>)> = (1..=260)
+        .filter(|id| *id != 5)
+        .chain([5, 999])
+        .map(|id| {
+            let prefix = if [3, 5, 250, 999].contains(&id) {
+                "gen1"
+            } else {
+                "base"
+            };
+            (id, Some(format!("{prefix}_{id}")))
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(fixture.rows().await, expected);
+}
+
+#[tokio::test]
+async fn test_a_dense_batch_scans_the_key_column() {
+    let fixture = Fixture::new(&(1..=20).collect::<Vec<_>>()).await;
+    index_ids(&fixture).await;
+    let gen1 = fixture
+        .sstable(1, &[(2, Some("gen1_2")), (30, Some("gen1_30"))])
+        .await;
+    let (_, result) = run_one_task(&fixture, vec![gen1]).await;
+    let stats = result.stats();
+    assert_eq!(stats.index_fragments, 0);
+    assert_eq!(stats.scanned_rows, 20);
+    assert_eq!(stats.deleted_rows, 1);
+}
