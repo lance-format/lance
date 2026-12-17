@@ -244,14 +244,22 @@ def _is_null_blob_description(description: Any) -> bool:
     return False
 
 
-def _descriptors_at_path(table: pa.Table, path: str) -> list[Optional[Dict[str, Any]]]:
+def _blob_null_mask(table: pa.Table, path: str) -> list[bool]:
     segments = _parse_field_path(path)
-    values = table.column(segments[0]).to_pylist()
+    column = table.column(segments[0])
+    # V2 descriptors use struct validity instead of a position/size sentinel.
+    if (
+        len(segments) == 1
+        and pa.types.is_struct(column.type)
+        and column.type.get_field_index("kind") >= 0
+    ):
+        return column.is_null().to_pylist()
 
+    values = column.to_pylist()
     for segment in segments[1:]:
         values = [value.get(segment) if value is not None else None for value in values]
 
-    return values
+    return [_is_null_blob_description(value) for value in values]
 
 
 def _replace_value_at_path(
@@ -303,11 +311,7 @@ def _fetch_blob_files_for_paths(
 ) -> dict[str, list[Optional[BlobFile]]]:
     blob_files: dict[str, list[Optional[BlobFile]]] = {}
     for path in blob_paths:
-        descriptors = _descriptors_at_path(table, path)
-
-        null_mask = [
-            _is_null_blob_description(descriptor) for descriptor in descriptors
-        ]
+        null_mask = _blob_null_mask(table, path)
 
         non_null_addresses = [
             row_addrs[index] for index, is_null in enumerate(null_mask) if not is_null

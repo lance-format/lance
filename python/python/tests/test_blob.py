@@ -3446,6 +3446,7 @@ def _lazy_blob_values(dataset):
     [
         pytest.param([b"", b"payload", None], False, id="leading_empty"),
         pytest.param([b"", b"", b""], False, id="all_empty"),
+        pytest.param([None, None, None], False, id="all_null"),
         pytest.param(
             [b"payload", b"", None, b"tail", b""],
             False,
@@ -3465,6 +3466,7 @@ def test_blob_v2_lazy_preserves_empty_and_null(tmp_path, values, has_sidecar):
         pa.Table.from_arrays([lance.blob_array(values)], schema=schema),
         dataset_path,
         data_storage_version="2.2",
+        max_rows_per_file=2,
     )
 
     descriptions = dataset.to_table(columns=["blob"]).column("blob").to_pylist()
