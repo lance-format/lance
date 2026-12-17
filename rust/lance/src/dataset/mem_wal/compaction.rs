@@ -655,7 +655,13 @@ impl ByReferenceCompactionTask {
             .iter()
             .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
             .sum();
+        // The index matches -0.0 and 0.0 as one key, the scan by their bytes.
         let probe_index = self.key_field_ids.len() == 1
+            && !keys.keys.is_empty()
+            && dataset
+                .schema()
+                .field_by_id(self.key_field_ids[0])
+                .is_some_and(|field| !field.data_type().is_floating())
             && (keys.keys.len() as u64).saturating_mul(INDEX_PROBE_RATIO) < split_rows;
         let (deleted_rows, scanned_rows) = if probe_index {
             join_through_index(dataset, self.key_field_ids[0], fragments, keys, &mut stats).await?
@@ -1152,7 +1158,9 @@ impl CompactSsTablesByReference {
         // Base IDs in its descriptors would name bases of the SSTable, not of
         // the table, and a Kind 5 descriptor can only name a registered one.
         if !dataset.manifest().base_paths.is_empty() || !data_file.managed_base_ids.is_empty() {
-            return Err(unsupported("it registers base paths".to_string()));
+            return Err(unsupported(
+                "it registers base paths or names them in Managed blobs".to_string(),
+            ));
         }
         let base_version = base.manifest().data_storage_format.lance_file_format();
         if data_file.file_version()? != base_version {
@@ -1702,6 +1710,7 @@ async fn join_through_index(
     if indexed.is_empty() {
         return join_fragments(dataset, &pk_ids, scanned, keys, stats).await;
     }
+    let covered: RoaringBitmap = indexed.iter().map(|fragment| fragment.id as u32).collect();
 
     let step = Instant::now();
     let metrics = NoOpMetricsCollector;
@@ -1715,12 +1724,21 @@ async fn join_through_index(
     )
     .await?;
     let key_column = keys.key_column()?;
-    if !index.results_are_row_addresses() {
-        let all = indexed.into_iter().chain(scanned).collect();
-        return join_fragments(dataset, &pk_ids, all, keys, stats).await;
-    }
+    // Without stable row IDs a row ID is the row's address.
+    let lookup = if index.results_are_row_addresses() || !dataset.manifest().uses_stable_row_ids() {
+        index.lookup(key_column, &metrics)
+    } else {
+        Err(Error::not_supported("the index reports stable row IDs"))
+    };
+    let mut matches = match lookup {
+        Ok(matches) => matches,
+        Err(Error::NotSupported { .. } | Error::InvalidInput { .. }) => {
+            let all = indexed.into_iter().chain(scanned).collect();
+            return join_fragments(dataset, &pk_ids, all, keys, stats).await;
+        }
+        Err(error) => return Err(error),
+    };
     let mut hits: HashMap<u32, RoaringBitmap> = HashMap::new();
-    let mut matches = index.lookup(key_column, &metrics)?;
     while let Some(batch) = matches.try_next().await? {
         for &row in batch.column(1).as_primitive::<UInt64Type>().values() {
             let addr = RowAddress::from(row);
