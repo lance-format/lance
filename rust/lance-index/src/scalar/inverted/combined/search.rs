@@ -589,10 +589,6 @@ mod tests {
         .unwrap();
         assert!(ids.is_empty() && scores.is_empty());
         let stats = metrics.0.snapshot();
-        eprintln!(
-            "dictionary miss: {} bytes, {} requests",
-            stats.bytes_read, stats.requests
-        );
         assert_eq!(
             stats.bytes_read, 0,
             "dictionary miss should not load documents"
