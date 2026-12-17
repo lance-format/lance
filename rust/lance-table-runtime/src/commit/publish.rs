@@ -513,11 +513,7 @@ async fn publish_manifest(
     // The final index section determines this compatibility fence even when
     // the caller supplies the other manifest feature flags.
     apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata);
-    if validate_stable_row_id_fri_shape(
-        manifest,
-        index_metadata,
-        lance_table::feature_flags::frag_reuse_with_stable_row_ids_enabled(),
-    )? {
+    if validate_stable_row_id_fri_shape(manifest, index_metadata)? {
         if let Some(hook) = hooks.index {
             hook.validate_stable_row_id_indices(manifest, index_metadata)?;
         } else if index_metadata.iter().any(|index| !is_system_index(index)) {

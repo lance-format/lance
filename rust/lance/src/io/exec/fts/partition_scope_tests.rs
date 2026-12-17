@@ -2514,10 +2514,9 @@ async fn test_partition_scope_physical_v1_translate_fri() {
     assert_eq!(got_rids, live_rids);
 }
 
-/// Stable-row-ID table with debug-gated FRI (`frag_reuse_with_stable_row_ids_enabled()`):
-/// verifies partition-scoped v4 Match and Phrase search after deferred-remap compaction relocates
-/// physical row addresses match both the whole-segment oracle and live table scan.
-#[cfg(debug_assertions)]
+/// Stable-row-ID table with FRI: verifies partition-scoped v4 Match and Phrase search after
+/// deferred-remap compaction relocates physical row addresses match both the whole-segment oracle
+/// and live table scan.
 #[tokio::test]
 async fn test_partition_scope_stable_row_id_fri_remap() {
     use crate::index::frag_reuse::{ResolvedRemapping, open_row_id_remapping};
