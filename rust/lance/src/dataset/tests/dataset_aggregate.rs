@@ -1075,15 +1075,18 @@ async fn test_first_value_with_order_by_desc() {
     // category 2 has x values: 1, 4, 7 -> first_value(ORDER BY x DESC) = 7
     // category 3 has x values: 2, 5, 8 -> first_value(ORDER BY x DESC) = 8
     let agg_bytes = create_aggregate_rel(
-        vec![ordered_agg_measure(1, 0, 0, false)], // FIRST_VALUE(x) ORDER BY x DESC
-        vec![field_ref(2)],                        // GROUP BY category
+        vec![
+            ordered_agg_measure(1, 0, 0, false), // FIRST_VALUE(x ORDER BY x DESC)
+            ordered_agg_measure(2, 0, 1, true),  // COUNT(x ORDER BY y ASC)
+        ],
+        vec![field_ref(2)], // GROUP BY category
         vec![Grouping {
             #[allow(deprecated)]
             grouping_expressions: vec![],
             expression_references: vec![0],
         }],
-        vec![agg_extension(1, "first_value")],
-        vec![],
+        vec![agg_extension(1, "first_value"), agg_extension(2, "count")],
+        vec!["category".into(), "first_x".into(), "n".into()],
     );
 
     let results = execute_aggregate(&ds, &agg_bytes).await.unwrap();
@@ -1091,6 +1094,7 @@ async fn test_first_value_with_order_by_desc() {
 
     let batch = arrow::compute::concat_batches(&results[0].schema(), &results).unwrap();
     assert_eq!(batch.num_rows(), 3);
+    assert_eq!(batch["n"].as_primitive::<Int64Type>().values(), &[3, 3, 3]);
 
     let categories: Vec<i64> = batch
         .column(0)
