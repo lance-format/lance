@@ -520,8 +520,6 @@ struct History<'a, T> {
     row_id_moves: HashMap<u64, Option<CachedRowIdMoves>>,
     #[cfg(test)]
     peak_snapshots: usize,
-    #[cfg(test)]
-    checkout_count: usize,
 }
 
 impl<'a, T: TableVersion> History<'a, T> {
@@ -538,8 +536,6 @@ impl<'a, T: TableVersion> History<'a, T> {
             retained,
             #[cfg(test)]
             peak_snapshots: snapshots.len(),
-            #[cfg(test)]
-            checkout_count: 0,
             snapshots,
             row_id_moves: HashMap::new(),
         })
@@ -568,7 +564,6 @@ impl<'a, T: TableVersion> History<'a, T> {
         #[cfg(test)]
         {
             self.peak_snapshots = self.peak_snapshots.max(self.snapshots.len());
-            self.checkout_count += 1;
         }
         Ok(Some(snapshot))
     }

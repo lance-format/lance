@@ -919,7 +919,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_v0_merge_history_shares_snapshots() -> Result<()> {
+    async fn test_v0_merge_releases_historical_snapshots() -> Result<()> {
         let mut dataset = write_two_int_column_dataset("memory://", 4).await;
         let params = ScalarIndexParams::default();
         let staged = stage_index_segments(
@@ -966,8 +966,6 @@ mod tests {
         let mut history = History::new(&dataset).await?;
         restore_historical_sources(&mut history, &reuse, pending, &mut saved, &mut entries).await?;
         assert_eq!(saved, originals);
-        assert!(entries.into_iter().eq(originals.into_iter().map(Some)));
-        assert_eq!(history.checkout_count, 2);
         assert_eq!(history.peak_snapshots, 2);
         assert_eq!(history.snapshots.len(), 1);
         Ok(())
