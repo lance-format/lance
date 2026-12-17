@@ -19,11 +19,13 @@ use lance_io::read_budget::{PageReservation, ReadMemoryBudget};
 
 use super::{CachedProjectionPlan, ProjectedFileReader, ReaderProjection, fixed_width};
 use crate::version::ConcreteFileVersion;
+use crate::writer::PAGE_BUFFER_ALIGNMENT;
 
 /// State shared only by the units of this open file, never by a cached plan.
 #[derive(Debug)]
 pub(super) struct UnitPages {
     budget: Arc<ReadMemoryBudget>,
+    file_limit: u64,
     file_io: Arc<dyn EncodingsIo>,
     pages: OnceLock<Option<Arc<Pages>>>,
 }
@@ -32,15 +34,21 @@ impl ProjectedFileReader {
     /// Share small encoded pages across subsequent range reads of one full scan.
     /// Call before cloning the reader for individual units.
     #[doc(hidden)]
-    pub fn enable_unit_pages(&mut self, budget: Arc<ReadMemoryBudget>) {
+    pub fn enable_unit_pages(&mut self, budget: Arc<ReadMemoryBudget>, max_iop_size: u64) {
         if !matches!(
             self.version(),
             ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
         ) {
             return;
         }
+        // Leave room for other files. Keep even a fully coalesced fill below
+        // the split thresholds so reassembly cannot pin both chunks and copies.
+        let file_limit = (budget.unit_bytes() / 8)
+            .min(max_iop_size)
+            .min(self.core.options.read_chunk_size);
         self.unit_pages = Some(Arc::new(UnitPages {
             budget,
+            file_limit,
             file_io: self.core.scheduler.clone(),
             pages: OnceLock::new(),
         }));
@@ -85,9 +93,9 @@ impl UnitPages {
         if plan.scheduler.is_none() || schema.fields.len() != column_indices.len() {
             return None;
         }
-        // Leave room for other open files in the session's shared page allowance.
-        // The coalescing gap controls the cost of a seek, not the size of a page.
-        let file_limit = self.budget.unit_bytes() / 8;
+        // Both formats validate aligned buffer starts. A gap shorter than one
+        // alignment can only be padding, charged here along with the data.
+        let alignment = PAGE_BUFFER_ALIGNMENT as u64;
         let mut ranges = Vec::new();
         let mut bytes = 0u64;
         for (field, &index) in schema.fields.iter().zip(column_indices) {
@@ -104,13 +112,12 @@ impl UnitPages {
                     continue;
                 }
                 let buffers = &page.buffer_offsets_and_sizes;
-                let Some(total) = buffers
-                    .iter()
-                    .try_fold(bytes, |sum, (_, size)| sum.checked_add(*size))
-                else {
+                let Some(total) = buffers.iter().try_fold(bytes, |sum, (_, size)| {
+                    sum.checked_add(size.checked_next_multiple_of(alignment)?)
+                }) else {
                     continue;
                 };
-                if total > file_limit {
+                if total > self.file_limit {
                     continue;
                 }
                 for &(start, size) in buffers.iter().filter(|(_, size)| *size > 0) {
@@ -123,8 +130,9 @@ impl UnitPages {
             return None;
         }
         ranges.sort_unstable_by_key(|r| r.start);
+        let gap = self.file_io.coalesce_gap().min(alignment - 1);
         Some(Arc::new(Pages {
-            file_io: self.file_io.clone(),
+            file_io: self.file_io.with_coalesce_gap(gap)?,
             ranges,
             data: OnceLock::new(),
             bytes,
@@ -182,10 +190,9 @@ impl Pages {
                                 data.len()
                             )));
                         }
-                        // Detach from coalesced reads so gaps cannot stay pinned.
-                        Ok(Arc::new(
-                            data.iter().map(|buf| Bytes::copy_from_slice(buf)).collect(),
-                        ))
+                        // The reservation covers the backing reads including
+                        // padding, so keep their slices without a second copy.
+                        Ok(Arc::new(data))
                     })
                     .map_err(CloneableError::new)
                     .boxed()

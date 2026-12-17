@@ -41,6 +41,7 @@ use lance_encoding::constants::{
     COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
 };
 use lance_encoding::decoder::DecoderConfig;
+use lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT;
 use lance_file::reader::{FileReader, FileReaderOptions, ReadEstimate};
 use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
@@ -4901,7 +4902,7 @@ async fn budgeted_scan_reuses_large_date_pages() {
 
 /// Long runs make the decoded column much larger than its resident page.
 #[tokio::test]
-async fn compressed_narrow_page_charges_only_encoded_bytes_between_units() {
+async fn compressed_narrow_page_charges_only_aligned_buffers_between_units() {
     const ROWS: usize = 65_536;
     let dir = TempStrDir::default();
     let tasks = (0..ROWS).map(|row| (row / 1024) as i32).collect();
@@ -4924,6 +4925,11 @@ async fn compressed_narrow_page_charges_only_encoded_bytes_between_units() {
     let pages = narrow_pages(&ds).await;
     assert_eq!(pages.len(), 1);
     let encoded: u64 = pages[0].buffers.iter().map(|(_, size)| size).sum();
+    let reserved: u64 = pages[0]
+        .buffers
+        .iter()
+        .map(|(_, size)| size.next_multiple_of(DEFAULT_PAGE_BUFFER_ALIGNMENT))
+        .sum();
     let decoded = (ROWS * size_of::<i32>()) as u64;
     assert!(
         encoded > 0 && encoded * 16 <= decoded,
@@ -4958,7 +4964,7 @@ async fn compressed_narrow_page_charges_only_encoded_bytes_between_units() {
             while let Some(actual) = batches.try_next().await.unwrap() {
                 reservation.observe_decoded(&actual);
                 let bytes = actual.get_array_memory_size() as u64;
-                assert!(budget.reserved_bytes() >= encoded + bytes);
+                assert!(budget.reserved_bytes() >= reserved + bytes);
                 assert_eq!(actual, batch.slice(offset, actual.num_rows()));
                 offset += actual.num_rows();
                 last_output = Some((actual, reservation.charge_output(bytes)));
@@ -4968,10 +4974,10 @@ async fn compressed_narrow_page_charges_only_encoded_bytes_between_units() {
             let (output, charge) = last_output.unwrap();
             assert_eq!(
                 budget.reserved_bytes(),
-                encoded + output.get_array_memory_size() as u64
+                reserved + output.get_array_memory_size() as u64
             );
             drop((output, charge));
-            assert_eq!(budget.reserved_bytes(), encoded);
+            assert_eq!(budget.reserved_bytes(), reserved);
         }
         assert_eq!(offset, ROWS);
     })

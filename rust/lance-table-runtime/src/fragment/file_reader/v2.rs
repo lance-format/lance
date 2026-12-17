@@ -545,7 +545,8 @@ impl GenericFileReader for Reader {
     fn observe_widths_across_units(&mut self) {
         self.observe_units = true;
         if let Some(budget) = self.budget.take() {
-            Arc::make_mut(&mut self.reader).enable_unit_pages(budget);
+            Arc::make_mut(&mut self.reader)
+                .enable_unit_pages(budget, self.file_scheduler.max_iop_size());
         }
     }
 
