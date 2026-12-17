@@ -17,7 +17,7 @@ use lance_derive::async_trait;
 use object_store::{MultipartUpload, ObjectStoreExt, PutMode};
 use object_store::{ObjectStore, path::Path};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 use lance_core::{Error, Result};
 use tracing::Instrument;
@@ -124,6 +124,25 @@ pub struct ObjectWriter {
     single_put_mode: PutMode,
     // TODO: use constant size to support R2
     use_constant_size_upload_parts: bool,
+    /// A multipart upload created ahead of the first full part, so its latency
+    /// overlaps the writes that fill that part.
+    early_upload: Option<JoinHandle<UploadResult<Box<dyn MultipartUpload>>>>,
+}
+
+/// Aborts an upload created ahead of need once the object turns out to fit one
+/// PUT, without delaying that PUT.
+fn abort_early_upload(handle: JoinHandle<UploadResult<Box<dyn MultipartUpload>>>) {
+    if let Ok(runtime) = Handle::try_current() {
+        runtime.spawn(async move {
+            if let Ok(Ok(mut upload)) = handle.await
+                && let Err(error) = upload.abort().await
+            {
+                tracing::warn!(error = %error, "Failed to abort an unused multipart upload");
+            }
+        });
+    } else {
+        handle.abort();
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -406,7 +425,56 @@ impl ObjectWriter {
             buffer: Vec::with_capacity(initial_upload_size()),
             single_put_mode: PutMode::Overwrite,
             use_constant_size_upload_parts: object_store.use_constant_size_upload_parts,
+            early_upload: None,
         })
+    }
+
+    fn create_upload(
+        store: Arc<dyn ObjectStore>,
+        path: Arc<Path>,
+        diagnostics: CopyDiagnostics,
+    ) -> BoxFuture<'static, UploadResult<Box<dyn MultipartUpload>>> {
+        let started_at = Instant::now();
+        Box::pin(async move {
+            diagnostics
+                .run(
+                    CopyOperation::CreateMultipart,
+                    store.put_multipart(path.as_ref()),
+                )
+                .await
+                .map_err(|source| {
+                    UploadFailure::new(
+                        format!(
+                            "failed to create multipart upload for {path} after {:?} ({})",
+                            started_at.elapsed(),
+                            upload_settings()
+                        ),
+                        source,
+                    )
+                })
+        })
+    }
+
+    /// Starts creating the multipart upload once the first part is half full.
+    fn maybe_create_upload_early(&mut self) {
+        if self.early_upload.is_some()
+            || self.buffer.len() < self.buffer.capacity() / 2
+            || self.buffer.len() == self.buffer.capacity()
+        {
+            return;
+        }
+        let UploadState::Started(store) = &self.state else {
+            return;
+        };
+        let Ok(runtime) = Handle::try_current() else {
+            return;
+        };
+        self.early_upload = Some(
+            runtime.spawn(
+                Self::create_upload(store.clone(), self.path.clone(), self.diagnostics.clone())
+                    .instrument(tracing::Span::current()),
+            ),
+        );
     }
 
     pub(crate) fn with_single_put_mode(mut self, mode: PutMode) -> Self {
@@ -549,6 +617,11 @@ impl ObjectWriter {
     }
 
     pub async fn abort(&mut self) {
+        if let Some(handle) = self.early_upload.take()
+            && let Ok(Ok(mut upload)) = handle.await
+        {
+            let _ = upload.abort().await;
+        }
         let state = std::mem::replace(&mut self.state, UploadState::Done(WriteResult::default()));
         if let UploadState::InProgress { mut upload, .. } = state {
             let _ = upload.abort().await;
@@ -558,6 +631,9 @@ impl ObjectWriter {
 
 impl Drop for ObjectWriter {
     fn drop(&mut self) {
+        if let Some(handle) = self.early_upload.take() {
+            abort_early_upload(handle);
+        }
         // If there is a multipart upload started but not finished, we should abort it.
         if matches!(self.state, UploadState::InProgress { .. }) {
             // Take ownership of the state.
@@ -608,28 +684,34 @@ impl AsyncWrite for ObjectWriter {
             // Rust needs a little help to borrow self mutably and immutably at the same time
             // through a Pin.
             let mut_self = &mut *self;
+            mut_self.maybe_create_upload_early();
 
             // Instantiate next request, if available.
             if mut_self.buffer.capacity() == mut_self.buffer.len() {
                 match &mut mut_self.state {
                     UploadState::Started(store) => {
-                        let path = mut_self.path.clone();
-                        let store = store.clone();
-                        let started_at = Instant::now();
-                        let diagnostics = mut_self.diagnostics.clone();
-                        let fut = Box::pin(async move {
-                            diagnostics.run(CopyOperation::CreateMultipart, store.put_multipart(path.as_ref())).await.map_err(|source| {
-                                    UploadFailure::new(
-                                        format!(
-                                            "failed to create multipart upload for {path} after {:?} ({})",
-                                            started_at.elapsed(),
-                                            upload_settings()
-                                        ),
-                                        source,
-                                    )
-                                })
-                        });
-                        self.state = UploadState::CreatingUpload(fut);
+                        let fut: BoxFuture<'static, UploadResult<Box<dyn MultipartUpload>>> =
+                            match mut_self.early_upload.take() {
+                                Some(handle) => {
+                                    let path = mut_self.path.clone();
+                                    Box::pin(async move {
+                                        handle.await.unwrap_or_else(|err| {
+                                        Err(UploadFailure::from_task(
+                                            format!(
+                                                "creating the multipart upload for {path} did not complete"
+                                            ),
+                                            err,
+                                        ))
+                                    })
+                                    })
+                                }
+                                None => Self::create_upload(
+                                    store.clone(),
+                                    mut_self.path.clone(),
+                                    mut_self.diagnostics.clone(),
+                                ),
+                            };
+                        mut_self.state = UploadState::CreatingUpload(fut);
                     }
                     UploadState::InProgress {
                         upload,
@@ -726,6 +808,9 @@ impl AsyncWrite for ObjectWriter {
                 | UploadState::PuttingSingle(_)
                 | UploadState::Completing(_) => return Poll::Pending,
                 UploadState::Started(_) => {
+                    if let Some(handle) = mut_self.early_upload.take() {
+                        abort_early_upload(handle);
+                    }
                     // If we didn't start a multipart upload, we can just do a single put.
                     let part = std::mem::take(&mut mut_self.buffer);
                     let path = mut_self.path.clone();
@@ -1195,6 +1280,7 @@ mod tests {
     };
     use rstest::rstest;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::sync::Semaphore;
@@ -1223,6 +1309,9 @@ mod tests {
         /// `(part index, body)` in completion order. The index is recorded
         /// because it, not completion order, determines the assembled object.
         parts: Mutex<Vec<(usize, Vec<u8>)>>,
+        creates: AtomicUsize,
+        aborts: AtomicUsize,
+        single_puts: AtomicUsize,
     }
 
     impl Default for UploadObservations {
@@ -1230,6 +1319,9 @@ mod tests {
             Self {
                 started: Semaphore::new(0),
                 parts: Mutex::new(Vec::new()),
+                creates: AtomicUsize::new(0),
+                aborts: AtomicUsize::new(0),
+                single_puts: AtomicUsize::new(0),
             }
         }
     }
@@ -1291,6 +1383,7 @@ mod tests {
         }
 
         async fn abort(&mut self) -> OSResult<()> {
+            self.observations.aborts.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -1340,6 +1433,7 @@ mod tests {
             _bytes: PutPayload,
             _opts: PutOptions,
         ) -> OSResult<PutResult> {
+            self.observations.single_puts.fetch_add(1, Ordering::SeqCst);
             if self.fail_at == FailAt::SinglePut {
                 Err(rejected("single put"))
             } else {
@@ -1356,6 +1450,7 @@ mod tests {
             _location: &Path,
             _opts: PutMultipartOptions,
         ) -> OSResult<Box<dyn MultipartUpload>> {
+            self.observations.creates.fetch_add(1, Ordering::SeqCst);
             if self.fail_at == FailAt::CreateMultipart {
                 Err(rejected("create multipart"))
             } else {
@@ -1435,6 +1530,131 @@ mod tests {
                 .await
                 .expect_err("upload should have failed"),
         }
+    }
+
+    /// Writes `num_bytes` in small chunks, as an encoder does, so the writer
+    /// sees its first part fill gradually, then shuts down.
+    async fn chunked_upload(
+        fail_at: FailAt,
+        num_bytes: usize,
+    ) -> (io::Result<()>, Arc<UploadObservations>) {
+        let mut store = LanceObjectStore::memory();
+        let mock = FailingUploadStore::new(fail_at);
+        let observations = mock.observations.clone();
+        store.inner = Arc::new(mock);
+        let mut writer = ObjectWriter::new(&store, &Path::from(FAILING_UPLOAD_PATH))
+            .await
+            .unwrap();
+        let data: Vec<u8> = (0..num_bytes).map(|i| (i % 251) as u8).collect();
+        let mut result = Ok(());
+        for chunk in data.chunks(64 * 1024) {
+            if let Err(err) = writer.write_all(chunk).await {
+                result = Err(err);
+                break;
+            }
+        }
+        if result.is_ok() {
+            result = AsyncWriteExt::shutdown(&mut writer).await;
+        }
+        (result, observations)
+    }
+
+    async fn wait_for(counter: &AtomicUsize, expected: usize) {
+        for _ in 0..1000 {
+            if counter.load(Ordering::SeqCst) >= expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), expected);
+    }
+
+    fn assembled(observations: &UploadObservations) -> Vec<u8> {
+        let mut parts = observations.parts.lock().unwrap().clone();
+        parts.sort_by_key(|(idx, _)| *idx);
+        parts.into_iter().flat_map(|(_, body)| body).collect()
+    }
+
+    #[tokio::test]
+    async fn test_object_below_half_a_part_never_creates_an_upload() {
+        let (result, observations) =
+            chunked_upload(FailAt::Nothing, initial_upload_size() / 2 - 1).await;
+        result.unwrap();
+        assert_eq!(observations.single_puts.load(Ordering::SeqCst), 1);
+        assert_eq!(observations.creates.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_object_below_one_part_aborts_the_early_upload() {
+        let (result, observations) =
+            chunked_upload(FailAt::Nothing, initial_upload_size() - 1).await;
+        result.unwrap();
+        assert_eq!(observations.single_puts.load(Ordering::SeqCst), 1);
+        wait_for(&observations.creates, 1).await;
+        wait_for(&observations.aborts, 1).await;
+        assert!(observations.parts.lock().unwrap().is_empty());
+    }
+
+    #[rstest]
+    #[case::exactly_one_part(1, 0, 1)]
+    #[case::one_byte_past_a_part(1, 1, 2)]
+    #[case::two_parts_and_a_tail(2, 4096, 3)]
+    #[tokio::test]
+    async fn test_part_boundaries_reuse_the_early_upload(
+        #[case] full_parts: usize,
+        #[case] tail: usize,
+        #[case] expected_parts: usize,
+    ) {
+        let num_bytes = initial_upload_size() * full_parts + tail;
+        let (result, observations) = chunked_upload(FailAt::Nothing, num_bytes).await;
+        result.unwrap();
+        assert_eq!(observations.single_puts.load(Ordering::SeqCst), 0);
+        assert_eq!(observations.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(observations.aborts.load(Ordering::SeqCst), 0);
+        assert_eq!(observations.parts.lock().unwrap().len(), expected_parts);
+        let expected: Vec<u8> = (0..num_bytes).map(|i| (i % 251) as u8).collect();
+        assert_eq!(assembled(&observations), expected);
+    }
+
+    #[tokio::test]
+    async fn test_failed_early_create_does_not_fail_a_single_put() {
+        let (result, observations) =
+            chunked_upload(FailAt::CreateMultipart, initial_upload_size() - 1).await;
+        result.unwrap();
+        assert_eq!(observations.single_puts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_failed_early_create_fails_a_multipart_upload() {
+        let (result, observations) = chunked_upload(FailAt::CreateMultipart, two_parts()).await;
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("failed to create multipart upload for")
+                && message.contains(FAILING_UPLOAD_PATH)
+                && message.contains("create multipart rejected by test"),
+            "should report the create failure with its context: {message}"
+        );
+        assert_eq!(observations.creates.load(Ordering::SeqCst), 1);
+        assert!(observations.parts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_dropping_a_writer_aborts_its_early_upload() {
+        let mut store = LanceObjectStore::memory();
+        let mock = FailingUploadStore::new(FailAt::Nothing);
+        let observations = mock.observations.clone();
+        store.inner = Arc::new(mock);
+        let mut writer = ObjectWriter::new(&store, &Path::from(FAILING_UPLOAD_PATH))
+            .await
+            .unwrap();
+        for _ in 0..(initial_upload_size() / 2 / 4096 + 1) {
+            writer.write_all(&[7u8; 4096]).await.unwrap();
+        }
+        assert!(writer.early_upload.is_some());
+        drop(writer);
+        wait_for(&observations.creates, 1).await;
+        wait_for(&observations.aborts, 1).await;
+        assert_eq!(observations.single_puts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
