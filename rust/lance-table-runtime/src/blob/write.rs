@@ -1699,13 +1699,10 @@ async fn prefetch_packed(
     let mut readers: HashMap<u32, Arc<dyn Reader>> = HashMap::new();
     let mut parallelism = 1;
     for read in &reads {
-        if !readers.contains_key(&read.source) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = readers.entry(read.source) {
             let source = context.source(read.source)?;
             parallelism = parallelism.max(source.store.io_parallelism());
-            readers.insert(
-                read.source,
-                Arc::from(source.store.open(&source.path).await?),
-            );
+            entry.insert(Arc::from(source.store.open(&source.path).await?));
         }
     }
     let fetched: Vec<(PackedRead, Bytes)> = futures::stream::iter(reads.into_iter().map(|read| {
