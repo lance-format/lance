@@ -321,10 +321,11 @@ impl AccumulationQueue {
     }
 
     /// A borrowed array can share an allocation with other columns, such as an
-    /// IPC message body, so it is charged for the bytes its buffers cover.
+    /// IPC message body, or with sibling slices, so it is charged only for the
+    /// bytes it references.
     fn accounted_bytes(&self, array: &dyn Array) -> u64 {
         match flat_copy_sizes(array) {
-            Some((copied_bytes, _)) if self.keep_original_array => copied_bytes as u64,
+            Some((_, compacted_bytes)) if self.keep_original_array => compacted_bytes as u64,
             _ => array.get_array_memory_size() as u64,
         }
     }
@@ -453,6 +454,27 @@ mod tests {
                 .iter()
                 .all(|array| Arc::ptr_eq(array, &slice))
         );
+    }
+
+    // Slices of one array share its value buffer, so charging each slice the
+    // whole buffer would end the page after a few slices.
+    #[test]
+    fn test_borrowed_string_slices_share_one_value_buffer() {
+        let parent: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..10_000).map(|i| format!("compressme{i}")),
+        ));
+        let mut queue = AccumulationQueue::new(256 * 1024, 0, true);
+        for batch in 0..10 {
+            let slice = parent.slice(batch * 1000, 1000);
+            assert!(
+                queue
+                    .insert_with_pages(slice, (batch * 1000) as u64, 1000)
+                    .is_empty(),
+                "slice {batch} should fit the page budget"
+            );
+        }
+        let (arrays, first_row, rows) = queue.flush().unwrap();
+        assert_eq!((first_row, rows, arrays.len()), (0, 10_000, 10));
     }
 
     #[test]
