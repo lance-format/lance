@@ -82,11 +82,123 @@ use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, Error as OSError, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
 };
 use rand::{SeedableRng, rngs::StdRng};
 use roaring::RoaringBitmap;
 use rstest::rstest;
+
+#[tokio::test]
+async fn store_scoped_file_metadata_is_reused_without_aliasing() {
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+
+    let uri = "shared-memory://metadata-cache-primary/table";
+    let bases = [
+        BasePath::new(
+            1,
+            "shared-memory://metadata-cache-a/table".into(),
+            None,
+            true,
+        ),
+        BasePath::new(
+            2,
+            "shared-memory://metadata-cache-b/table".into(),
+            None,
+            true,
+        ),
+    ];
+    let session = Arc::new(Session::default());
+    let batch =
+        |values: &[i32]| arrow_array::record_batch!(("id", Int32, values.to_vec())).unwrap();
+    let initial = batch(&[10]);
+    let schema = initial.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(initial)], schema),
+        uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            initial_bases: Some(bases.to_vec()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for (base, values) in bases.iter().zip([&[20, 21][..], &[30][..]]) {
+        let dataset_handle = Arc::new(dataset);
+        let mut tx = InsertBuilder::new(dataset_handle.clone())
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                target_bases: Some(vec![base.id]),
+                ..Default::default()
+            })
+            .execute_uncommitted(vec![batch(values)])
+            .await
+            .unwrap();
+        let Operation::Append { fragments } = &mut tx.operation else {
+            panic!("expected an append");
+        };
+        let file = &mut fragments[0].files[0];
+        assert_eq!(file.base_id, Some(base.id));
+        let (store, path) = ObjectStore::from_uri_and_params(
+            session.store_registry(),
+            &base.path,
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+        let directory = path.join("data");
+        store
+            .inner
+            .copy(
+                &directory.clone().join(file.path.as_str()),
+                &directory.join("shared.lance"),
+            )
+            .await
+            .unwrap();
+        file.path = "shared.lance".into();
+        dataset = CommitBuilder::new(dataset_handle)
+            .execute(tx)
+            .await
+            .unwrap();
+    }
+
+    let mut reader = DatasetBuilder::from_uri(uri).with_session(session.clone());
+    for base in &bases {
+        reader = reader.with_base_store_params(&base.path, ObjectStoreParams::default());
+    }
+    let dataset = reader.load().await.unwrap();
+    let fragments = dataset.get_fragments();
+    let read = async |index: usize, expected: &[i32]| {
+        let batch = dataset
+            .scan()
+            .with_fragments(vec![fragments[index].metadata().clone()])
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+            expected,
+        );
+    };
+    read(1, &[20, 21]).await;
+    read(2, &[30]).await;
+
+    for (index, expected_rows) in [(1, 2), (2, 1)] {
+        let fragment = &fragments[index];
+        let data_file = &fragment.metadata().files[0];
+        let (store, path) = dataset.resolve_data_file_location(data_file).await.unwrap();
+        let config = SchedulerConfig::max_bandwidth(&store);
+        let scheduler = ScanScheduler::new(store, config);
+        let file = scheduler
+            .open_file(&path, &data_file.file_size_bytes)
+            .await
+            .unwrap();
+        let metadata = fragment.get_file_metadata(&file).await.unwrap();
+        let cached = fragment.get_file_metadata(&file).await.unwrap();
+        assert_eq!(metadata.num_rows, expected_rows);
+        assert!(Arc::ptr_eq(&metadata, &cached));
+    }
+}
 
 pub(super) fn file_object_store_uri(path: &std::path::Path) -> String {
     let path = path.to_str().unwrap().replace('\\', "/");

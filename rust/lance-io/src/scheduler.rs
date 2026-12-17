@@ -1568,6 +1568,7 @@ impl ScanScheduler {
         let max_iop_size = self.object_store.max_iop_size();
         Ok(FileScheduler {
             reader: reader.into(),
+            has_store_prefix: true,
             block_size,
             has_explicit_block_size: self.object_store.has_explicit_block_size(),
             root: self.clone(),
@@ -1609,7 +1610,9 @@ impl ScanScheduler {
     /// ```
     pub async fn open_file_for_ranges(self: &Arc<Self>, path: &Path) -> Result<FileScheduler> {
         let reader = self.object_store.open(path).await?;
-        Ok(self.open_reader(reader.into()).with_block_size(0))
+        let mut file = self.open_reader(reader.into()).with_block_size(0);
+        file.has_store_prefix = true;
+        Ok(file)
     }
 
     /// Open a [`FileScheduler`] over an already-open [`Reader`].
@@ -1625,6 +1628,7 @@ impl ScanScheduler {
     pub fn open_reader(self: &Arc<Self>, reader: Arc<dyn Reader>) -> FileScheduler {
         FileScheduler {
             reader,
+            has_store_prefix: false,
             block_size: self.object_store.block_size() as u64,
             has_explicit_block_size: self.object_store.has_explicit_block_size(),
             root: self.clone(),
@@ -1933,6 +1937,7 @@ impl Drop for ScanScheduler {
 #[derive(Clone, Debug)]
 pub struct FileScheduler {
     reader: Arc<dyn Reader>,
+    has_store_prefix: bool,
     root: Arc<ScanScheduler>,
     block_size: u64,
     has_explicit_block_size: bool,
@@ -2983,6 +2988,13 @@ impl FileScheduler {
     /// which either aren't IOPS or we don't throttle
     pub fn reader(&self) -> &Arc<dyn Reader> {
         &self.reader
+    }
+
+    /// Store identity for a file opened by this scheduler. A caller-supplied
+    /// reader may come from a different store, so its store identity is unknown.
+    pub fn store_prefix(&self) -> Option<&str> {
+        self.has_store_prefix
+            .then_some(self.root.object_store.store_prefix.as_str())
     }
 
     /// Largest single read this scheduler issues; larger requests are split.
