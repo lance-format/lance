@@ -39,7 +39,7 @@ use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::rowids::place_carried_row_lineage;
 use crate::dataset::utils::CapturedRowIds;
 use crate::dataset::write::merge_insert::inserted_rows::{
-    KeyExistenceFilter, KeyExistenceFilterBuilder, extract_key_value_from_batch,
+    KeyExistenceFilterBuilder, extract_key_value_from_batch,
 };
 use crate::dataset::write::merge_insert::{
     InsertedKeyTracker, MERGE_SOURCE_SENTINEL, SourceDedupeBehavior, canonical_source_schema,
