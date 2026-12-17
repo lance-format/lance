@@ -450,6 +450,28 @@ impl HNSW {
         self.inner.entry_point
     }
 
+    /// A node on the top level for a merge into this graph to descend from,
+    /// or `None` if the graph cannot be merged into and must be rebuilt.
+    ///
+    /// Graphs written before the entry point was counted at every level have
+    /// level offsets that stop short of the rows they hold, so every upper
+    /// level is read shifted. Graphs repaired before that fix can keep their
+    /// entry point below the top level.
+    pub fn top_level_node(&self) -> Option<u32> {
+        if self.is_empty() {
+            return None;
+        }
+        if let HnswGraph::Loaded(graph) = &self.inner.graph
+            && graph.level_count.iter().sum::<usize>() != graph.batch.num_rows()
+        {
+            return None;
+        }
+        let top = self.max_level() as usize;
+        std::iter::once(self.entry_point())
+            .chain(0..self.len() as u32)
+            .find(|id| self.node_num_levels(*id) == top)
+    }
+
     /// Number of levels node `id` is a member of, level 0 included.
     pub(crate) fn node_num_levels(&self, id: u32) -> usize {
         match &self.inner.graph {

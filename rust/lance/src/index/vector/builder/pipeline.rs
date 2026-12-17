@@ -1605,6 +1605,14 @@ pub(super) fn merge_partition_graphs<S: IvfSubIndex + 'static, Q: Quantization +
             );
             return rebuild(batches);
         }
+        if graph.top_level_node().is_none() {
+            log::warn!(
+                "Rebuilding a partition whose old graph of {} nodes cannot be merged into, \
+                 likely written with misaligned level offsets by an older version",
+                graph.len()
+            );
+            return rebuild(batches);
+        }
         graphs.push(graph);
     }
     let old_row_ids: Vec<Vec<Option<u64>>> = old_graphs

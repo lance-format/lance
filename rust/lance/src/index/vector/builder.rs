@@ -3733,6 +3733,8 @@ mod tests {
     #[rstest::rstest]
     // 50 of the old graph's 500 rows moved out and 100 rows moved in.
     #[case::rows_moved(50..600, 0..500)]
+    // 100 rows appended: inserted into the old graph.
+    #[case::rows_added(0..600, 0..500)]
     // Nothing changed: the old graph is reused as is.
     #[case::unchanged(0..500, 0..500)]
     // Most old rows moved out: rebuilt.
@@ -3742,8 +3744,11 @@ mod tests {
     fn test_merge_partition_graphs(
         #[case] final_rows: std::ops::Range<u64>,
         #[case] old_rows: std::ops::Range<u64>,
+        // Written before the entry point was counted at every level: each
+        // upper level's offsets fall one row further short.
+        #[values(false, true)] legacy_level_offsets: bool,
     ) {
-        use lance_index::vector::hnsw::builder::HnswBuildParams;
+        use lance_index::vector::hnsw::builder::{HNSW_METADATA_KEY, HnswBuildParams};
 
         let all = random_vectors(0, 600, 0.0, 7);
         let params = HnswBuildParams::default().num_edges(12).ef_construction(40);
@@ -3760,9 +3765,34 @@ mod tests {
             .unwrap()
         };
         let (old_storage, old_graph) = build(old_rows);
+        let mut old_batch = old_graph.to_batch().unwrap();
+        if legacy_level_offsets {
+            assert!(old_graph.max_level() >= 2);
+            let mut metadata = old_graph.metadata();
+            for (level, offset) in metadata.level_offsets.iter_mut().enumerate() {
+                *offset -= level
+                    .saturating_sub(1)
+                    .min(old_graph.max_level() as usize - 1);
+            }
+            let schema = old_batch.schema().as_ref().clone().with_metadata(
+                [(
+                    HNSW_METADATA_KEY.to_owned(),
+                    serde_json::to_string(&metadata).unwrap(),
+                )]
+                .into(),
+            );
+            old_batch =
+                RecordBatch::try_new(Arc::new(schema), old_batch.columns().to_vec()).unwrap();
+            assert!(
+                HNSW::load(old_batch.clone())
+                    .unwrap()
+                    .top_level_node()
+                    .is_none()
+            );
+        }
         let old_graphs = vec![OldPartitionGraph {
             row_ids: old_storage.row_ids().copied().map(Some).collect(),
-            graph: old_graph.to_batch().unwrap(),
+            graph: old_batch,
         }];
 
         let (storage, graph) = pipeline::merge_partition_graphs::<HNSW, FlatQuantizer>(
@@ -3780,6 +3810,12 @@ mod tests {
         row_ids.sort_unstable();
         assert_eq!(row_ids, final_rows.clone().collect::<Vec<_>>());
         assert_eq!(graph.len(), storage.len());
+        let written = graph.to_batch().unwrap();
+        assert_eq!(
+            graph.metadata().level_offsets.last().copied(),
+            Some(written.num_rows())
+        );
+        assert!(HNSW::load(written).unwrap().top_level_node().is_some());
 
         // Each partition row finds itself.
         let query_params = lance_index::vector::hnsw::builder::HnswQueryParams {
