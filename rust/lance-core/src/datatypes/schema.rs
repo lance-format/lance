@@ -2039,20 +2039,32 @@ pub fn parse_field_path(path: &str) -> Result<Vec<String>> {
 
 /// Format a field path, quoting field names that require escaping.
 ///
-/// Field names are quoted if they contain any character that is not alphanumeric
-/// or underscore, to ensure safe SQL parsing.
+/// Field names are quoted if they contain any character that is not
+/// alphanumeric or underscore, to ensure safe SQL parsing. Names after the
+/// first are also quoted if they start with a digit or are one of the literals
+/// `null`, `true` or `false` (in any case): after a `.`, SQL reads those as a
+/// number or a value rather than a field name.
 ///
 /// For example: ["parent", "child.with.dot"] formats to "parent.`child.with.dot`"
 /// For example: ["meta-data", "user-id"] formats to "`meta-data`.`user-id`"
+/// For example: ["parent", "1st"] formats to "parent.`1st`"
 /// Backticks in field names are escaped by doubling them.
 /// For example: \["field`with`backticks"\] formats to "`field``with``backticks`"
 pub fn format_field_path(fields: &[&str]) -> String {
     fields
         .iter()
-        .map(|field| {
+        .enumerate()
+        .map(|(index, field)| {
             // Quote if the field contains any non-identifier character
-            // (i.e., anything other than alphanumeric or underscore)
-            let needs_quoting = field.chars().any(|c| !c.is_alphanumeric() && c != '_');
+            // (i.e., anything other than alphanumeric or underscore), or if it
+            // follows a `.` and SQL would read it as a number (`s.1st`) or a
+            // literal (`s.null`) instead of a field.
+            let needs_quoting = field.chars().any(|c| !c.is_alphanumeric() && c != '_')
+                || (index > 0
+                    && (field.starts_with(|c: char| c.is_ascii_digit())
+                        || ["null", "true", "false"]
+                            .iter()
+                            .any(|keyword| field.eq_ignore_ascii_case(keyword))));
             if needs_quoting {
                 // Escape backticks by doubling them (PostgreSQL style)
                 let escaped = field.replace('`', "``");
@@ -2398,6 +2410,16 @@ mod tests {
             format_field_path(&["field`with`backticks"]),
             "`field``with``backticks`"
         );
+
+        // After a `.`, SQL reads a name starting with a digit as a number and
+        // a literal keyword as a value.
+        assert_eq!(format_field_path(&["parent", "1st"]), "parent.`1st`");
+        assert_eq!(format_field_path(&["s", "null"]), "s.`null`");
+        assert_eq!(format_field_path(&["s", "TRUE"]), "s.`TRUE`");
+        assert_eq!(format_field_path(&["x1", "_1"]), "x1._1");
+        assert_eq!(format_field_path(&["s", "nullable"]), "s.nullable");
+        // A top-level name is resolved as a column and stays bare.
+        assert_eq!(format_field_path(&["1st"]), "1st");
     }
 
     #[test]
