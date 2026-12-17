@@ -235,3 +235,74 @@ async fn test_exact_total_hits_refuses_prefix_queries() {
         assert!(err.to_string().contains("UnsupportedMetadata"), "{err}");
     }
 }
+
+/// A vocabulary-expanding leaf picks its terms from every fragment, so a
+/// fragment-restricted Boolean query must keep the same answer once the
+/// unindexed tail is indexed.
+#[rstest::rstest]
+#[case::prefix(MatchQuery::new("wal".into()).with_last_as_prefix(true))]
+#[case::fuzzy(MatchQuery::new("walx".into()).with_fuzziness(Some(1)))]
+#[tokio::test]
+async fn test_fragment_restricted_boolean_expansion_ignores_index_coverage(
+    #[case] expanding: MatchQuery,
+) {
+    let initial = arrow_array::record_batch!(("body", Utf8, ["lazy wall"])).unwrap();
+    let schema = initial.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(initial)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    create_fragmented_fts_index_with_groups(&mut dataset, "body", false, vec![vec![0]]).await;
+    let tail = arrow_array::record_batch!(("body", Utf8, ["lazy walk"])).unwrap();
+    let schema = tail.schema();
+    dataset
+        .append(RecordBatchIterator::new([Ok(tail)], schema), None)
+        .await
+        .unwrap();
+
+    let query: FtsQuery = BooleanQuery::new([
+        (
+            Occur::Must,
+            MatchQuery::new("lazy".into())
+                .with_column(Some("body".into()))
+                .into(),
+        ),
+        (
+            Occur::Must,
+            expanding
+                .with_column(Some("body".into()))
+                .with_max_expansions(1)
+                .into(),
+        ),
+    ])
+    .into();
+    async fn first_fragment_rows(dataset: &Dataset, query: &FtsQuery, limit: bool) -> Vec<u64> {
+        let mut scan = dataset.scan();
+        scan.with_row_id()
+            .with_fragments(vec![dataset.get_fragments()[0].metadata().clone()])
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+            .unwrap();
+        if limit {
+            scan.limit(Some(10), None).unwrap();
+        }
+        let batch = scan.try_into_batch().await.unwrap();
+        batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec()
+    }
+
+    let mut before = Vec::new();
+    for limit in [false, true] {
+        before.push(first_fragment_rows(&dataset, &query, limit).await);
+    }
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let mut after = Vec::new();
+    for limit in [false, true] {
+        after.push(first_fragment_rows(&dataset, &query, limit).await);
+    }
+    assert_eq!(before, after);
+}
