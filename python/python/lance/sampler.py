@@ -543,7 +543,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
 
     With a filter, each rank streams every Nth matching row by default.
     Setting ``randomize=True`` shuffles batches within each rank using a
-    bounded reservoir. Each row stays on the same rank across epochs.
+    bounded shuffle buffer. Each row stays on the same rank across epochs.
 
     Set ``materialize_row_ids=True`` to collect the matching row IDs on each
     rank before fetching any batches. With ``randomize=True``, all ranks
@@ -685,30 +685,25 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             return
 
         rng = random.Random(self._seed + self._epoch)
-        heap = []
-        # We want to randomize the incoming sequence.  The normal approach
-        # is to pull the whole thing in memory and run fisher-yates.  We
-        # want to avoid buffering the entire input.  So, as an approximation,
-        # we are using a heap + random number in a style similar to reservoir
-        # sampling.
+        # A full Fisher-Yates shuffle would buffer the whole shard, so keep a
+        # bounded shuffle buffer instead. Each new batch replaces a uniformly
+        # chosen buffered batch, which is emitted. Fixed-range random
+        # priorities do not work here: the buffer fills with high priorities
+        # and later batches pass straight through in scan order.
         #
-        # We will keep up to k batches in the reservoir.  The higher
-        # k the more randomness we will get from the reservoir shuffle
-        # but the more memory we need.
-        #
-        # Picking 256 as a heuristic which should be 32Ki rows with
-        # the default batch size
+        # 256 batches is 32Ki rows with the default batch size. A larger
+        # buffer mixes more but needs more memory.
         k = 256
+        buffer = []
         for batch in shard_scan:
-            priority = rng.randint(0, k * 2 - 1)
-            entry = PrioritizedItem(priority, batch)
-            if len(heap) < k:
-                heappush(heap, entry)
+            if len(buffer) < k:
+                buffer.append(batch)
             else:
-                next_batch = heappushpop(heap, entry)
-                yield next_batch.item
-        for batch in heap:
-            yield batch.item
+                slot = rng.randrange(k)
+                yield buffer[slot]
+                buffer[slot] = batch
+        rng.shuffle(buffer)
+        yield from buffer
 
     def _sample_by_row_id(
         self,
