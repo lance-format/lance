@@ -426,7 +426,7 @@ impl Fixture {
 }
 
 /// `(id, first payload byte, payload length)` of every visible row of `base`.
-async fn blobs_of(base: &Dataset) -> Vec<(i32, u8, usize)> {
+async fn blobs_of(base: &Arc<Dataset>) -> Vec<(i32, u8, usize)> {
     let mut scanner = base.scan();
     scanner.with_row_id().project(&["id"]).unwrap();
     let batch = scanner.try_into_batch().await.unwrap();
@@ -576,7 +576,7 @@ async fn test_adopts_managed_blobs_in_place() {
     .await
     .unwrap();
     assert_eq!(fixture.payloads(&sstable_dir), sstable_payloads);
-    let retained = base.checkout_version(rewritten).await.unwrap();
+    let retained = Arc::new(base.checkout_version(rewritten).await.unwrap());
     assert_eq!(blobs_of(&retained).await, expected);
 
     fixture.clean().await;

@@ -203,7 +203,7 @@ fn owning_data_file(relative: &Path) -> Option<Path> {
 
 /// Whether `relative` is a Managed payload of a generation:
 /// `<mem_wal_dir>/<shard>/<generation>/_blobs/...`.
-pub(crate) fn is_generation_payload(relative: &Path) -> bool {
+pub fn is_generation_payload(relative: &Path) -> bool {
     let parts = relative.parts().collect::<Vec<_>>();
     let [dir, _, _, blobs, rest @ ..] = parts.as_slice() else {
         return false;
