@@ -830,6 +830,48 @@ def test_load_shuffled_vectors(
     assert stats["num_indexed_fragments"] == NUM_FRAGMENTS
 
 
+def test_indices_builder_nested_vector_column(tmpdir):
+    vectors = np.random.default_rng(7).standard_normal((SMALL_NUM_ROWS, DIMENSION))
+    vectors = pa.FixedSizeListArray.from_arrays(
+        vectors.astype(np.float32).reshape(-1), DIMENSION
+    )
+    item = pa.StructArray.from_arrays(
+        [vectors, pa.array(range(SMALL_NUM_ROWS))], names=["vectors", "id"]
+    )
+    ds = lance.write_dataset(
+        pa.table({"item": item}),
+        str(tmpdir / "dataset"),
+        max_rows_per_file=SMALL_ROWS_PER_FRAGMENT,
+    )
+
+    builder = IndicesBuilder(ds, "item.vectors")
+    assert builder.dimension == DIMENSION
+    ivf = builder.train_ivf(
+        4, sample_rate=TRAINING_SAMPLE_RATE, max_iters=TRAINING_MAX_ITERS
+    )
+    pq = builder.train_pq(
+        ivf,
+        NUM_SUBVECTORS,
+        sample_rate=TRAINING_SAMPLE_RATE,
+        max_iters=TRAINING_MAX_ITERS,
+        num_bits=4,
+    )
+    builder.transform_vectors(ivf, pq, str(tmpdir / "transformed"))
+    filenames = builder.shuffle_transformed_vectors(
+        ["transformed"], str(tmpdir), ivf, "sorted"
+    )
+    builder.load_shuffled_vectors(filenames, str(tmpdir), ivf, pq, "item_idx")
+
+    ds = lance.dataset(str(tmpdir / "dataset"))
+    assert ds.stats.index_stats("item_idx")["num_indexed_rows"] == SMALL_NUM_ROWS
+    query = vectors[42].values.to_numpy()
+    result = ds.to_table(
+        columns=["item"],
+        nearest={"column": "item.vectors", "q": query, "k": 1, "refine_factor": 50},
+    )
+    assert result["item"].combine_chunks().field("id").to_pylist() == [42]
+
+
 @pytest.mark.parametrize("stable_row_ids", [False, True])
 @pytest.mark.parametrize("compact", [False, True])
 def test_load_shuffled_vectors_after_append(
