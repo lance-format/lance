@@ -4837,3 +4837,213 @@ async fn test_inherited_query_id_no_leak_and_no_extra_io(#[case] stamped_root: b
     )
     .await;
 }
+
+/// A fragment's small numeric page should not be fetched once per wide-column unit.
+#[rstest]
+#[tokio::test]
+async fn narrow_page_shared_by_budgeted_units(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+) {
+    let dir = TempStrDir::default();
+    let batch = gen_batch()
+        .col("state", array::rand::<Float32Type>())
+        .col("image", array::rand_fixedbin(ByteCount::from(16384), true))
+        .into_batch_rows(512.into())
+        .unwrap();
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            max_rows_per_file: 256,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let ds = open(&dir, Some(8 << 20)).await;
+    assert_eq!(ds.fragments().len(), 2);
+    let sizes = assert_narrow_pages_read_once(&ds, batch, 16).await;
+    assert_eq!(sizes.len(), 2);
+}
+
+/// A page can exceed the cloud seek gap and a column can span multiple pages.
+#[tokio::test]
+async fn budgeted_scan_reuses_large_date_pages() {
+    let dir = TempStrDir::default();
+    let batch = gen_batch()
+        .col("day", array::rand::<arrow_array::types::Date32Type>())
+        .col("payload", array::rand_fsb(96))
+        .into_batch_rows(65_536.into())
+        .unwrap();
+    let chunks = [Ok(batch.slice(0, 32_768)), Ok(batch.slice(32_768, 32_768))];
+    Dataset::write(
+        RecordBatchIterator::new(chunks, batch.schema()),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            max_rows_per_group: 32_768,
+            file_writer_options: Some(FileWriterOptions {
+                data_cache_bytes: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let ds = open(&dir, Some(48 << 20)).await;
+    assert_eq!(ds.fragments().len(), 1);
+    let sizes = assert_narrow_pages_read_once(&ds, batch, 1024).await;
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes.iter().all(|&len| len > 64 * 1024), "{sizes:?}");
+}
+
+/// Long runs make the decoded column much larger than its resident page.
+#[tokio::test]
+async fn compressed_narrow_page_charges_only_encoded_bytes_between_units() {
+    const ROWS: usize = 65_536;
+    let dir = TempStrDir::default();
+    let tasks = (0..ROWS).map(|row| (row / 1024) as i32).collect();
+    let batch = gen_batch()
+        .col("task_index", array::cycle::<Int32Type>(tasks))
+        .col("payload", array::rand_fsb(96))
+        .into_batch_rows((ROWS as u64).into())
+        .unwrap();
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let ds = open(&dir, Some(32 << 20)).await;
+    let pages = narrow_pages(&ds).await;
+    assert_eq!(pages.len(), 1);
+    let encoded: u64 = pages[0].buffers.iter().map(|(_, size)| size).sum();
+    let decoded = (ROWS * size_of::<i32>()) as u64;
+    assert!(
+        encoded > 0 && encoded * 16 <= decoded,
+        "{encoded} vs {decoded}"
+    );
+
+    let budget = ds.session.read_budget().unwrap();
+    let scan = ScanBudget::new(budget.reader(QueryId::unique()), Default::default());
+    let mut reader = ds
+        .get_fragment(0)
+        .unwrap()
+        .open(ds.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    let ranges = [0..ROWS as u64];
+    reader.observe_widths_for_full_read(&ranges);
+    let units = plan_units(&reader, &ranges, 1024, &scan).await.unwrap();
+    assert!(units.len() > 1);
+
+    // Drain one unit at a time so no read-ahead obscures the page charge.
+    let (_, io) = with_io_stats(&ds, async {
+        let mut offset = 0;
+        for mut unit in units {
+            let reservation = scan.admission().reserve_unit(&mut unit).await;
+            let mut batches = reader
+                .with_io_stats(reservation.clone())
+                .read_ranges(unit.ranges.into(), 1024)
+                .await
+                .unwrap()
+                .buffered(1);
+            let mut last_output = None;
+            while let Some(actual) = batches.try_next().await.unwrap() {
+                reservation.observe_decoded(&actual);
+                let bytes = actual.get_array_memory_size() as u64;
+                assert!(budget.reserved_bytes() >= encoded + bytes);
+                assert_eq!(actual, batch.slice(offset, actual.num_rows()));
+                offset += actual.num_rows();
+                last_output = Some((actual, reservation.charge_output(bytes)));
+            }
+            drop(batches);
+            drop(reservation);
+            let (output, charge) = last_output.unwrap();
+            assert_eq!(
+                budget.reserved_bytes(),
+                encoded + output.get_array_memory_size() as u64
+            );
+            drop((output, charge));
+            assert_eq!(budget.reserved_bytes(), encoded);
+        }
+        assert_eq!(offset, ROWS);
+    })
+    .await;
+    pages[0].assert_read_once(&io);
+    assert!(budget.stats().peak_reserved_bytes <= budget.limit());
+    drop(reader);
+    assert_released_eventually(&ds).await;
+}
+
+struct NarrowPage {
+    path: object_store::path::Path,
+    buffers: Arc<[(u64, u64)]>,
+}
+
+impl NarrowPage {
+    // Distinct units can request disjoint slices of the same buffer.
+    fn assert_read_once(&self, io: &IoStats) {
+        for &(offset, size) in self.buffers.iter().filter(|(_, size)| *size > 0) {
+            let page = offset..offset + size;
+            let overlapping = io
+                .requests
+                .iter()
+                .filter(|req| {
+                    req.path == self.path
+                        && req
+                            .range
+                            .as_ref()
+                            .is_some_and(|r| r.start < page.end && r.end > page.start)
+                })
+                .count();
+            assert_eq!(overlapping, 1, "{} {page:?} {io:?}", self.path);
+        }
+    }
+}
+
+async fn narrow_pages(ds: &Dataset) -> Vec<NarrowPage> {
+    let store = &ds.table_state.object_store;
+    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
+    let mut pages = Vec::new();
+    for fragment in ds.fragments().iter() {
+        let data = &fragment.files[0];
+        let path = ds.data_dir().join(data.path.as_str());
+        let file = scheduler
+            .open_file(&path, &data.file_size_bytes)
+            .await
+            .unwrap();
+        let metadata = FileReader::read_all_metadata(&file).await.unwrap();
+        for page in metadata.column_infos[0].page_infos.iter() {
+            pages.push(NarrowPage {
+                path: path.clone(),
+                buffers: page.buffer_offsets_and_sizes.clone(),
+            });
+        }
+    }
+    pages
+}
+
+async fn assert_narrow_pages_read_once(
+    ds: &Dataset,
+    batch: RecordBatch,
+    batch_size: usize,
+) -> Vec<u64> {
+    let pages = narrow_pages(ds).await;
+    let (actual, io) = with_io_stats(ds, ds.scan().batch_size(batch_size).try_into_batch()).await;
+    assert_eq!(actual.unwrap(), batch);
+    for page in &pages {
+        page.assert_read_once(&io);
+    }
+    assert_released_eventually(ds).await;
+    pages
+        .into_iter()
+        .map(|page| page.buffers.iter().map(|(_, size)| *size).max().unwrap())
+        .collect()
+}
