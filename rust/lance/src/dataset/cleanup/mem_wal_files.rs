@@ -77,7 +77,7 @@ pub(super) fn classify_mem_wal_base(
         .and_then(|path| path.prefix_match(table_base).map(Path::from_iter))
         .map(|relative| {
             if root_bound {
-                relative.child(GENERATION_DATA_DIR)
+                relative.join(GENERATION_DATA_DIR)
             } else {
                 relative
             }

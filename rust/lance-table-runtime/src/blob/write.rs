@@ -1674,8 +1674,8 @@ const PACKED_MAX_READ: u64 = 16 * 1024 * 1024;
 /// read-ahead window of every compaction task in the process, so that together
 /// they stay within the store's I/O parallelism.
 fn packed_read_permits(store: &ObjectStore) -> Arc<Semaphore> {
-    static PERMITS: LazyLock<Mutex<HashMap<(String, usize), Weak<Semaphore>>>> =
-        LazyLock::new(Default::default);
+    type Budgets = HashMap<(String, usize), Weak<Semaphore>>;
+    static PERMITS: LazyLock<Mutex<Budgets>> = LazyLock::new(Default::default);
     let parallelism = store.io_parallelism().max(1);
     let key = (store.store_prefix.clone(), parallelism);
     let mut permits = PERMITS
