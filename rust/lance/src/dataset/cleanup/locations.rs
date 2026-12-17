@@ -115,10 +115,27 @@ fn directory_identity(path: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
+/// Where [`BaseDataReferences::record_data_file`] records the paths a data file keeps.
+pub(super) trait DataFileSink {
+    fn data_path(&mut self, path: Path, size: u64);
+    fn sidecar_owner(&mut self, path: Path);
+}
+
+impl DataFileSink for ReferencedFiles {
+    fn data_path(&mut self, path: Path, size: u64) {
+        let known = self.data_paths.entry(path).or_default();
+        *known = (*known).max(size);
+    }
+
+    fn sidecar_owner(&mut self, path: Path) {
+        self.sidecar_owners.insert(path);
+    }
+}
+
 impl BaseDataReferences {
     pub(super) fn record_data_file(
         &self,
-        referenced: &mut ReferencedFiles,
+        referenced: &mut impl DataFileSink,
         file: &DataFile,
         directory: &Path,
         listing_store: &ObjectStore,
@@ -148,15 +165,12 @@ impl BaseDataReferences {
         };
         let path = path_in_listing(&file.path)?;
         let size = file.file_size_bytes.get().map_or(0, |n| n.get());
-        let known = referenced.data_paths.entry(path).or_default();
-        *known = (*known).max(size);
+        referenced.data_path(path, size);
         if file.path.contains('/') {
             // Sidecars use the data file's basename under the base data
             // directory, including when the Lance file is in a subdirectory.
             let stem = data_file_key_from_path(&file.path);
-            referenced
-                .sidecar_owners
-                .insert(path_in_listing(&format!("{stem}.lance"))?);
+            referenced.sidecar_owner(path_in_listing(&format!("{stem}.lance"))?);
         }
         Ok(())
     }
