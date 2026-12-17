@@ -1335,6 +1335,7 @@ class PyFullTextQuery:
         prefix_length: int = 0,
         document_granularity: Optional[str] = None,
         json_path: Optional[str] = None,
+        last_as_prefix: bool = False,
     ) -> PyFullTextQuery: ...
     @staticmethod
     def phrase_query(

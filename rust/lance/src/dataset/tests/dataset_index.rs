@@ -2549,6 +2549,100 @@ async fn test_fuzzy_and_budget_preserves_exact_groups_across_index_coverage() {
 }
 
 #[tokio::test]
+async fn test_match_last_as_prefix_across_index_coverage() {
+    let indexed = arrow_array::record_batch!((
+        "body",
+        Utf8,
+        [
+            "lazy walrus",
+            "lazy cat",
+            "wall street",
+            "lazy wallaby",
+            "quick fox"
+        ]
+    ))
+    .unwrap();
+    let batch_reader = |batch: RecordBatch| {
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)].into_iter(), schema)
+    };
+    let mut dataset = Dataset::write(batch_reader(indexed), "memory://", None)
+        .await
+        .unwrap();
+    create_fragmented_fts_index(&mut dataset, "body", false).await;
+    // The tail stays unindexed until the index is optimized, so the first pass
+    // finds `walnut` only through flat search.
+    let tail = arrow_array::record_batch!(("body", Utf8, ["lazy walnut", "walnut"])).unwrap();
+    dataset.append(batch_reader(tail), None).await.unwrap();
+
+    let query = |operator| -> FtsQuery {
+        MatchQuery::new("lazy wal".into())
+            .with_column(Some("body".into()))
+            .with_operator(operator)
+            .with_last_as_prefix(true)
+            .into()
+    };
+    let mut previous = Vec::new();
+    for full in [false, true] {
+        if full {
+            dataset
+                .optimize_indices(&OptimizeOptions::default())
+                .await
+                .unwrap();
+        }
+        let plan = compound_fts_plan(&dataset, query(Operator::And), 10).await;
+        assert_eq!(plan.contains("FlatMatchQuery"), !full, "{plan}");
+
+        let and_hits = compound_fts_results(&dataset, query(Operator::And), Some(10)).await;
+        let mut rows = and_hits.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+        rows.sort_unstable();
+        assert_eq!(rows, vec![0, 3, (1 << 32)]);
+
+        let or_hits = compound_fts_results(&dataset, query(Operator::Or), Some(10)).await;
+        let mut rows = or_hits.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+        rows.sort_unstable();
+        assert_eq!(rows, vec![0, 1, 2, 3, (1 << 32), (1 << 32) + 1]);
+
+        // Without the flag `wal` is an exact term that no row contains.
+        let exact: FtsQuery = MatchQuery::new("lazy wal".into())
+            .with_column(Some("body".into()))
+            .with_operator(Operator::And)
+            .into();
+        assert!(
+            compound_fts_results(&dataset, exact, Some(10))
+                .await
+                .is_empty()
+        );
+
+        let hits = [and_hits, or_hits].concat();
+        if previous.is_empty() {
+            previous = hits;
+        } else {
+            assert_scored_rows_close("last_as_prefix", &hits, &previous);
+        }
+    }
+
+    // The flag also applies inside a compound query.
+    let nested: FtsQuery = BooleanQuery::new([
+        (Occur::Must, query(Operator::Or)),
+        (
+            Occur::MustNot,
+            MatchQuery::new("street".into())
+                .with_column(Some("body".into()))
+                .into(),
+        ),
+    ])
+    .into();
+    let mut rows = compound_fts_results(&dataset, nested, Some(10))
+        .await
+        .into_iter()
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(rows, vec![0, 1, 3, (1 << 32), (1 << 32) + 1]);
+}
+
+#[tokio::test]
 async fn test_multimatch_fields_have_independent_fuzzy_expansion_budgets() {
     let batch = arrow_array::record_batch!(
         ("title", Utf8, ["alpha", "nothing"]),

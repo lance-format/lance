@@ -40,7 +40,7 @@ use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
     CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery, Operator, PhraseQuery,
-    fill_fts_query_column, uses_fuzzy_expansion,
+    fill_fts_query_column,
 };
 use lance_index::scalar::inverted::{
     CombinedFieldsBM25Scorer, DocumentGranularity, FtsIdentityDomain, INVERTED_INDEX_VERSION_V2,
@@ -1280,7 +1280,7 @@ impl Scanner {
         let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
         let is_fuzzy = matches!(
             leaf,
-            FtsQuery::Match(query) if uses_fuzzy_expansion(query.fuzziness)
+            FtsQuery::Match(query) if query.expands_vocabulary()
         );
         let relevant_unindexed = if is_fuzzy {
             all_unindexed
@@ -2235,7 +2235,7 @@ impl Scanner {
             return Ok(Arc::new(EmptyExec::new(output_schema)));
         }
 
-        let is_fuzzy = uses_fuzzy_expansion(query.fuzziness);
+        let is_fuzzy = query.expands_vocabulary();
         let (match_plan, flat_match_plan, shared_scorer) = match &index {
             Some(index) => {
                 let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
