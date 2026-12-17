@@ -23,6 +23,12 @@
 //!   retention period.
 //! * Local object-store staging files - Files ending in `#<digits>` left by
 //!   interrupted writes are deleted after the unverified-file retention period.
+//! * MemWAL SSTable data files - Once the compaction watermark and every user
+//!   index's catch-up watermark cover a generation, the data files and blob
+//!   sidecars under its `data/` directory belong to the base table. They are
+//!   deleted after the unverified-file retention period once no retained
+//!   manifest references them. The rest of the generation directory is left
+//!   to the MemWAL garbage collector.
 //!
 //! It is also difficult to distinguish between a data/tx/idx file which was
 //! leftover from an abandoned transaction and a data file which is part
@@ -51,7 +57,9 @@ mod inventory;
 pub use inventory::{InventoryEntry, InventoryStream};
 mod locations;
 pub(super) use locations::is_local_scheme;
+mod mem_wal_files;
 pub(super) use managed_blobs::payload_key;
+pub(super) use mem_wal_files::{is_generation_payload, is_generation_sidecar};
 mod managed_blobs;
 mod policy;
 pub mod retention;
@@ -106,6 +114,9 @@ struct ReferencedFiles {
     /// fragment-reuse-index entries. Resolved from
     /// [`CleanupInspection::frag_reuse_entries`] before deletion decisions.
     frag_reuse_map_ids: HashSet<String>,
+    /// Data files adopted from MemWAL generations, relative to the table root
+    /// (`<mem_wal_dir>/<shard>/<generation>/data/<file>.lance`).
+    mem_wal_data_paths: HashSet<Path>,
 }
 
 #[derive(Default)]
@@ -114,6 +125,12 @@ struct BaseDataReferences {
     bases_with_different_path_encoding: HashMap<u32, Arc<ObjectStore>>,
     local_external_data: Vec<((String, u32), LocalExternalData)>,
     skip_local_data_gc: bool,
+    /// MemWAL generation data directories, relative to the table root, by base ID.
+    mem_wal_dirs: HashMap<u32, Path>,
+    /// MemWAL directories under the table root that this manifest's bases name.
+    mem_wal_dir_names: HashSet<String>,
+    /// A retained MemWAL base could not be mapped under the table root.
+    skip_mem_wal_gc: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -483,6 +500,12 @@ struct CleanupInspection {
     skip_empty_dir_prune: bool,
     /// A retained local base reference could not be mapped to a physical path.
     skip_local_data_gc: bool,
+    /// A retained MemWAL base could not be mapped under the table root, so
+    /// files under MemWAL directories cannot be proven unreferenced.
+    skip_mem_wal_gc: bool,
+    /// MemWAL directories under the table root named by a base of any
+    /// inspected manifest, including bases the current manifest removed.
+    mem_wal_dir_names: HashSet<String>,
     /// Retained files in external local directories may be symlink aliases.
     local_external_data: HashMap<(String, u32), LocalExternalData>,
     /// Track tagged old versions in case we want to raise a `CleanupError`.

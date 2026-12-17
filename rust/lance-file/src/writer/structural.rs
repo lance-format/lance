@@ -751,6 +751,21 @@ impl EncodingPipeline {
         self.options.validate()
     }
 
+    /// The depth `write_batch` defers to, per
+    /// [`FileWriterOptions::encode_ahead_batches`], or `None` to write each
+    /// batch before the next.
+    pub(crate) fn encode_ahead(&self) -> Option<usize> {
+        let depth = self
+            .options
+            .encode_ahead_batches
+            .filter(|depth| *depth > 0)?;
+        let schema = self.schema.as_ref()?;
+        let has_blobs = schema
+            .fields_pre_order()
+            .any(|field| field.is_blob() || field.is_blob_v2());
+        (!has_blobs).then_some(depth)
+    }
+
     pub fn encoding_options(&self, schema: &Schema) -> EncodingOptions {
         let cache_bytes_per_column = if let Some(data_cache_bytes) = self.options.data_cache_bytes {
             let cache_owners = schema

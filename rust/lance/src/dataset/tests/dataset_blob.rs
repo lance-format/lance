@@ -4882,11 +4882,12 @@ async fn test_take_blob_v2_from_non_default_base_inline_reuses_store() {
         }
     }
 
+    // The additional base lies in the primary's store, so reads reuse it.
     let stats = registry.stats();
     assert_eq!(
         stats.hits + stats.misses - attempts_before,
-        1,
-        "repeated blob reads must resolve the additional base store once"
+        0,
+        "blob reads from a base in the primary store must not resolve a store"
     );
 }
 
@@ -5524,6 +5525,7 @@ async fn test_blob_v2_external_mapped_to_registered_base(
                     name: Some("external".to_string()),
                     path: base_uri,
                     is_dataset_root: false,
+                    remove_when_unreferenced: false,
                 }]),
                 ..Default::default()
             }),
@@ -6681,6 +6683,7 @@ async fn scan_blobs_as_logical_keeps_escaped_external_names() {
                 .unwrap()
                 .to_string(),
             is_dataset_root: false,
+            remove_when_unreferenced: false,
         }],
     )
     .await;

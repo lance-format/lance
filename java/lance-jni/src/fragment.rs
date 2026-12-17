@@ -801,7 +801,7 @@ fn inner_add_columns_by_reader<'local>(
 
 const DATA_FILE_CLASS: &str = "org/lance/fragment/DataFile";
 const DATA_FILE_CONSTRUCTOR_SIG: &str =
-    "(Ljava/lang/String;[I[IIILjava/lang/Long;Ljava/lang/Integer;Ljava/lang/Long;)V";
+    "(Ljava/lang/String;[I[IIILjava/lang/Long;Ljava/lang/Integer;Ljava/lang/Long;[I)V";
 const DELETE_FILE_CLASS: &str = "org/lance/fragment/DeletionFile";
 const DELETE_FILE_CONSTRUCTOR_SIG: &str = "(JJLjava/lang/Long;Lorg/lance/fragment/DeletionFileType;Ljava/lang/Integer;[BLjava/lang/String;)V";
 const DELETE_FILE_TYPE_CLASS: &str = "org/lance/fragment/DeletionFileType";
@@ -864,6 +864,13 @@ impl IntoJava for &DataFile {
             Some(size) => JLance(size.get() as i64).into_java(env)?,
             None => JObject::null(),
         };
+        let managed_base_ids = JLance(
+            self.managed_base_ids
+                .iter()
+                .map(|&id| id as i32)
+                .collect::<Vec<_>>(),
+        )
+        .into_java(env)?;
         Ok(env.new_object(
             DATA_FILE_CLASS,
             DATA_FILE_CONSTRUCTOR_SIG,
@@ -876,6 +883,7 @@ impl IntoJava for &DataFile {
                 JValueGen::Object(&file_size_bytes),
                 JValueGen::Object(&base_id),
                 JValueGen::Object(&file_metadata_size_bytes),
+                JValueGen::Object(&managed_base_ids),
             ],
         )?)
     }
@@ -1211,6 +1219,10 @@ impl FromJObjectWithEnv<DataFile> for JObject<'_> {
         let file_size_bytes =
             file_size_bytes.map_or(Default::default(), |r| CachedFileSize::new(r as u64));
         let base_id = get_base_id(env, self)?;
+        let managed_base_ids = env
+            .call_method(self, "getManagedBaseIds", "()[I", &[])?
+            .l()?;
+        let managed_base_ids: Vec<i32> = JIntArray::from(managed_base_ids).extract_object(env)?;
         let file_metadata_size_bytes: Option<i64> = env
             .call_method(self, "getFileMetadataSizeBytes", "()Ljava/lang/Long;", &[])?
             .l()?
@@ -1225,6 +1237,7 @@ impl FromJObjectWithEnv<DataFile> for JObject<'_> {
             file_metadata_size_bytes: file_metadata_size_bytes
                 .and_then(|size| NonZero::new(size as u64)),
             base_id,
+            managed_base_ids: managed_base_ids.into_iter().map(|id| id as u32).collect(),
         })
     }
 }

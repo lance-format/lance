@@ -120,8 +120,11 @@ impl Writer {
 
     /// Schedule one record batch for writing.
     pub async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        self.flush_pending().await?;
         self.ensure_initialized(batch)?;
+        if let Some(depth) = self.encoding.encode_ahead() {
+            return self.write_batch_deferred(batch, depth).await;
+        }
+        self.flush_pending().await?;
         self.encoding.write_batch(batch, &mut self.sink).await
     }
 
@@ -340,8 +343,13 @@ impl Writer {
     }
 
     /// Return the current object-writer position.
+    ///
+    /// With [`FileWriterOptions::encode_ahead_batches`] set, the position
+    /// covers only the batches already written, not those still encoding.
     pub async fn tell(&mut self) -> Result<u64> {
-        self.flush_pending().await?;
+        if self.encoding.encode_ahead().is_none() {
+            self.flush_pending().await?;
+        }
         self.sink.tell().await
     }
 

@@ -19,6 +19,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStore, canonical_storage_scheme};
 use lance_io::stream::SendableRecordBatchStream;
 use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
+use lance_table::system_index::mem_wal::{is_mem_wal_dir_name, is_mem_wal_generation_root_base};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 
@@ -185,6 +186,16 @@ pub async fn nested_base_error(
     }
     let primary = identity(&store.store_prefix);
     if identity(prefix) != primary {
+        return Ok(None);
+    }
+    // An adopted MemWAL generation lies outside the table root's own `data/`
+    // and `_blobs/`, so its objects have one address only.
+    if is_mem_wal_generation_root_base(base)
+        && path
+            .prefix_match(root)
+            .and_then(|mut parts| parts.next())
+            .is_some_and(|dir| is_mem_wal_dir_name(dir.as_ref()))
+    {
         return Ok(None);
     }
     let mut nested = path != root && path.prefix_matches(root);
@@ -861,4 +872,71 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
         }
     }
     Ok(builder.finish()?.into_parts().1)
+}
+
+#[cfg(test)]
+mod tests {
+    use lance_table::system_index::mem_wal::mem_wal_base_name;
+    use uuid::Uuid;
+
+    use super::*;
+
+    /// Only a MemWAL generation bound at its root under a MemWAL directory of
+    /// the table may nest inside the table root.
+    #[tokio::test]
+    async fn test_nested_base_carve_out_covers_only_mem_wal_generation_roots() {
+        let store = ObjectStore::memory();
+        let root = Path::from("table");
+        let generation = mem_wal_base_name("d1", &Uuid::new_v4(), "abcd0123_gen_1");
+        let cases = [
+            // An adopted generation at its root.
+            (
+                "table/_d1_mem_wal/shard/abcd0123_gen_1",
+                Some(generation.as_str()),
+                true,
+                false,
+            ),
+            // The same generation bound to `data/` is an ordinary nested base.
+            (
+                "table/_d1_mem_wal/shard/abcd0123_gen_1",
+                Some(generation.as_str()),
+                false,
+                true,
+            ),
+            // A generation name outside a MemWAL directory.
+            (
+                "table/data/abcd0123_gen_1",
+                Some(generation.as_str()),
+                true,
+                true,
+            ),
+            // Any other base nested in the table root.
+            ("table/other", Some("other"), true, true),
+            ("table/other", None, true, true),
+            // Bases outside the table root are not nested.
+            (
+                "elsewhere/_d1_mem_wal/shard/abcd0123_gen_1",
+                Some(generation.as_str()),
+                true,
+                false,
+            ),
+            ("table", None, true, false),
+        ];
+        for (path, name, is_root, nested) in cases {
+            let base = BasePath::new(
+                7,
+                format!("memory:///{path}"),
+                name.map(str::to_string),
+                is_root,
+            );
+            let error = nested_base_error(&store, &root, &base, "memory", &Path::from(path))
+                .await
+                .unwrap();
+            assert_eq!(
+                error.is_some(),
+                nested,
+                "{path} {name:?} {is_root}: {error:?}"
+            );
+        }
+    }
 }

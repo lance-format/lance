@@ -208,8 +208,10 @@ pub(super) async fn commit_new_dataset_with_publication(
             // The on-disk index section can share its key with a replacement branch.
             source.view().ensure_branch_exists().await?;
         }
-        let new_base_id =
-            lance_table::format::BasePath::unused_id(source_manifest.base_paths.keys().copied())?;
+        let new_base_id = lance_table::format::BasePath::next_id(
+            source_manifest.max_allocated_base_id,
+            source_manifest.base_paths.keys().copied(),
+        )?;
         let mut updated_indices = Vec::with_capacity(indices.len());
         for mut index in indices {
             if lance_table::system_index::frag_reuse::metadata::is_tagged(&index) {

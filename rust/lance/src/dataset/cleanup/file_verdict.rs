@@ -332,6 +332,7 @@ mod tests {
             tx_paths: [path("_transactions/1-abc.txn")].into(),
             index_uuids: [UUID.to_string()].into(),
             frag_reuse_map_ids: ["map-1".to_string()].into(),
+            mem_wal_data_paths: Default::default(),
         }
     }
 

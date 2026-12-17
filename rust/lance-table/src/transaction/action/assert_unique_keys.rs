@@ -156,7 +156,7 @@ mod tests {
                 key_fields,
                 KeyExistenceFilter {
                     field_ids: Vec::new(),
-                    filter: FilterType::ExactSet(hashes.iter().copied().collect()),
+                    filter: FilterType::Xxh64Set(hashes.iter().copied().collect()),
                 },
             )
             .unwrap(),
@@ -205,7 +205,7 @@ mod tests {
             vec![],
             KeyExistenceFilter {
                 field_ids: Vec::new(),
-                filter: FilterType::ExactSet([1].into_iter().collect()),
+                filter: FilterType::Xxh64Set([1].into_iter().collect()),
             },
         )
         .unwrap_err();

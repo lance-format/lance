@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::format::index_seed::ROWS_PER_ZONE_DEFAULT;
 use crate::format::{IndexMetadata, Manifest};
+use crate::system_index::mem_wal::is_mem_wal_generation_root_base;
 use lance_core::{
     Error, Result,
     datatypes::{Schema, first_decimal32_or_decimal64_field},
@@ -199,8 +200,20 @@ pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
 /// ([`INDEX_MINOR_VERSIONS_KEY`]), never cleared. Writer-only: writers that do
 /// not record minor versions would drop or misstate them.
 pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
+/// Base IDs are allocated from a persistent high-water mark
+/// (`max_allocated_base_id`) and are never reused, and a base flagged
+/// `remove_when_unreferenced` is removed by the commit that drops its last
+/// reference. Set by the first such removal, never cleared. Writer-only: an
+/// older writer could bind a removed base's ID to another location.
+pub const FLAG_NON_REUSABLE_BASE_IDS: u64 = 1 << 26;
+/// Some base binds an adopted MemWAL SSTable at its root as a dataset root, so
+/// Managed blobs of its data files resolve under the SSTable's own `_blobs/`.
+/// Set by the commit that registers the first such base, never cleared.
+/// Writer-only: an older writer would remove the base while descriptors that
+/// name it remain, or abort cleanup on a base nested in the table root.
+pub const FLAG_MEM_WAL_GENERATION_ROOT_BASES: u64 = 1 << 27;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 26;
+pub const FLAG_UNKNOWN: u64 = 1 << 28;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -238,6 +251,12 @@ const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS < FLAG_UNKNOWN);
 // Same fence for this bit: v16.0.0-beta.10 refuses bit 24 and up.
 const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS >= 1 << 24);
 const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
+// Same fence for this bit: builds before it refuse bit 26 and up.
+const _: () = assert!(FLAG_NON_REUSABLE_BASE_IDS >= 1 << 26);
+const _: () = assert!(FLAG_NON_REUSABLE_BASE_IDS < FLAG_UNKNOWN);
+// Same fence for this bit: builds before it refuse bit 27 and up.
+const _: () = assert!(FLAG_MEM_WAL_GENERATION_ROOT_BASES >= 1 << 27);
+const _: () = assert!(FLAG_MEM_WAL_GENERATION_ROOT_BASES < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -248,7 +267,9 @@ pub(crate) const STICKY_READER_FLAGS: u64 = STICKY_PAIRED_FLAGS;
 pub(crate) const STICKY_WRITER_FLAGS: u64 = STICKY_PAIRED_FLAGS
     | FLAG_NON_REUSABLE_FIELD_IDS
     | FLAG_DELETION_FILE_PATHS
-    | FLAG_INDEX_MINOR_VERSIONS;
+    | FLAG_INDEX_MINOR_VERSIONS
+    | FLAG_NON_REUSABLE_BASE_IDS
+    | FLAG_MEM_WAL_GENERATION_ROOT_BASES;
 pub(crate) const COVERING_FLAGS: u64 =
     FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
 
@@ -619,6 +640,17 @@ pub fn apply_feature_flags(
     let object_metadata = manifest.writer_feature_flags & FLAG_OBJECT_METADATA;
     let deletion_file_paths_writer = manifest.writer_feature_flags & FLAG_DELETION_FILE_PATHS;
     let index_minor_versions = manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS;
+    let mem_wal_generation_root_bases = (manifest.writer_feature_flags
+        & FLAG_MEM_WAL_GENERATION_ROOT_BASES)
+        | if manifest
+            .base_paths
+            .values()
+            .any(is_mem_wal_generation_root_base)
+        {
+            FLAG_MEM_WAL_GENERATION_ROOT_BASES
+        } else {
+            0
+        };
     let sticky_paired_flags = validated_sticky_paired_flags(manifest)?;
     let local_fragment_aliases = manifest.reader_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES;
     let non_reusable_field_ids = manifest.max_allocated_field_id.is_some();
@@ -626,6 +658,7 @@ pub fn apply_feature_flags(
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
     }
     validate_non_reusable_field_id_flags(manifest)?;
+    let non_reusable_base_ids = manifest.max_allocated_base_id.is_some();
     // Reset flags
     manifest.reader_feature_flags = 0;
     manifest.writer_feature_flags = 0;
@@ -717,6 +750,10 @@ pub fn apply_feature_flags(
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
     }
 
+    if non_reusable_base_ids {
+        manifest.writer_feature_flags |= FLAG_NON_REUSABLE_BASE_IDS;
+    }
+
     // Clustering definitions, the allocation high-water mark, and object
     // references or generic metadata on fragments all need a writer that
     // preserves them. Readers may ignore them, so this is a writer-only bit.
@@ -737,6 +774,7 @@ pub fn apply_feature_flags(
     manifest.writer_feature_flags |= local_fragment_aliases;
     manifest.writer_feature_flags |= row_addr_indices;
     manifest.writer_feature_flags |= index_minor_versions;
+    manifest.writer_feature_flags |= mem_wal_generation_root_bases;
     manifest.reader_feature_flags |= sticky_paired_flags;
     manifest.writer_feature_flags |= sticky_paired_flags;
 
@@ -861,10 +899,16 @@ pub fn apply_index_minor_versions(
 pub fn inherit_sticky_feature_flags(destination: &mut Manifest, source: &Manifest) -> Result<()> {
     let sticky_flags = validated_sticky_paired_flags(source)?;
     validate_non_reusable_field_id_flags(source)?;
+    validate_non_reusable_base_id_flags(source)?;
+    validate_mem_wal_generation_root_base_flags(source)?;
     destination.reader_feature_flags |= sticky_flags;
     destination.writer_feature_flags |= sticky_flags
         | (source.writer_feature_flags
-            & (FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS | FLAG_INDEX_MINOR_VERSIONS));
+            & (FLAG_NON_REUSABLE_FIELD_IDS
+                | FLAG_DELETION_FILE_PATHS
+                | FLAG_INDEX_MINOR_VERSIONS
+                | FLAG_NON_REUSABLE_BASE_IDS
+                | FLAG_MEM_WAL_GENERATION_ROOT_BASES));
     Ok(())
 }
 
@@ -1009,6 +1053,7 @@ pub fn can_write_dataset(writer_flags: u64) -> bool {
 pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
     validate_paired_feature_flags(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
+    validate_non_reusable_base_id_flags(manifest)?;
     if !can_read_dataset(manifest.reader_feature_flags) {
         return Err(Error::not_supported_source(
             format!(
@@ -1027,6 +1072,8 @@ pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
 pub fn ensure_can_write_manifest(manifest: &Manifest) -> Result<()> {
     validate_paired_feature_flags(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
+    validate_non_reusable_base_id_flags(manifest)?;
+    validate_mem_wal_generation_root_base_flags(manifest)?;
     if !can_write_dataset(manifest.writer_feature_flags) {
         return Err(Error::not_supported_source(
             format!(
@@ -1174,6 +1221,52 @@ pub fn validate_non_reusable_field_id_flags(manifest: &Manifest) -> Result<()> {
         return Err(Error::corrupt_file_named(
             "manifest",
             "Manifest has a non-reusable-field-ID reader feature flag, but non-reusable field IDs only require writer support",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a manifest that binds a MemWAL generation at its root without the
+/// writer flag, or that sets the flag's reader bit: readers are unaffected.
+pub fn validate_mem_wal_generation_root_base_flags(manifest: &Manifest) -> Result<()> {
+    if manifest.reader_feature_flags & FLAG_MEM_WAL_GENERATION_ROOT_BASES != 0 {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            "Manifest has a MemWAL generation root base reader feature flag, but these bases only require writer support",
+        ));
+    }
+    if manifest.writer_feature_flags & FLAG_MEM_WAL_GENERATION_ROOT_BASES == 0
+        && manifest
+            .base_paths
+            .values()
+            .any(is_mem_wal_generation_root_base)
+    {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            "Manifest binds a MemWAL generation at its root without the writer feature flag",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a manifest whose non-reusable-base-ID marker and writer flag disagree.
+///
+/// Like field IDs, base IDs do not change read semantics, so a reader bit is
+/// invalid.
+pub fn validate_non_reusable_base_id_flags(manifest: &Manifest) -> Result<()> {
+    let activated = manifest.max_allocated_base_id.is_some();
+    let reader = manifest.reader_feature_flags & FLAG_NON_REUSABLE_BASE_IDS != 0;
+    let writer = manifest.writer_feature_flags & FLAG_NON_REUSABLE_BASE_IDS != 0;
+    if activated != writer {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            "Manifest non-reusable-base-ID high-water mark and writer feature flag disagree",
+        ));
+    }
+    if reader {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            "Manifest has a non-reusable-base-ID reader feature flag, but non-reusable base IDs only require writer support",
         ));
     }
     Ok(())
@@ -1498,7 +1591,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 26);
+        assert_eq!(FLAG_UNKNOWN, 1 << 28);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1732,7 +1825,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert_eq!(FLAG_UNKNOWN, 1 << 26);
+        assert_eq!(FLAG_UNKNOWN, 1 << 28);
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -2639,7 +2732,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 26);
+        assert_eq!(FLAG_UNKNOWN, 1 << 28);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

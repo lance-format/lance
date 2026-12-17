@@ -254,6 +254,7 @@ pub async fn create_multi_base_blob_v2_fixture(
                     name: Some("blob_base".to_string()),
                     path: base_uri,
                     is_dataset_root,
+                    remove_when_unreferenced: false,
                 }]),
                 target_bases: Some(vec![1]),
                 max_rows_per_file: 1,

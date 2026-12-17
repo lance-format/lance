@@ -201,8 +201,18 @@ Updates and deletes are also compatible with index creation. This is because it 
 Those results will be filtered out after the index search. If an update occurs then the old value will be filtered out and the
 new value will be considered part of the unindexed set.
 
-If two CreateIndex operations are committed concurrently then it is allowed. If the indexes have different names this is no
-problem. If the indexes have the same name then the second operation will win and replace the first.
+If two CreateIndex operations are committed concurrently then it is allowed if the indexes have different names. If both
+add segments to an index with the same name, they are compatible when all of these hold, and otherwise a retryable conflict:
+
+- The fragment bitmaps of the segments each adds are disjoint, so no fragment is covered by two segments of the index.
+- Neither removes a segment the other adds or removes.
+- The segments describe the same logical index: the same fields, index type, index version and index details.
+- No fragment covered by a segment it adds was removed since its read version.
+
+This lets index maintenance proceed concurrently: appending segments for different fragments, or appending one while
+another operation merges segments it does not touch. A merge's output covers exactly the fragments of the segments it
+removed. An operation that adds segments to an index conflicts with one that only removes segments of the same name
+(a drop). Concurrent pure removals are compatible.
 
 These operations conflict with index creation:
 
@@ -637,6 +647,10 @@ Adds new base paths to the table, enabling reference to data files in additional
 An UpdateBases operation only modifies the base paths. As a result, it only conflicts with other
 UpdateBases operations and even then only conflicts if the two operations have base paths with the
 same id, name, or path.
+
+A new base with id 0 takes the smallest unused id, or, once `max_allocated_base_id` is set, the
+next id above it (see [Base Removal and ID Allocation](layout.md#base-removal-and-id-allocation)).
+Removing a base is not an operation: any commit that drops a flagged base's last reference removes it.
 
 ## Action-Based Transactions (Transaction V2)
 

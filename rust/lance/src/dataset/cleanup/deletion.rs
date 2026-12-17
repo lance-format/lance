@@ -520,6 +520,26 @@ impl<'a> CleanupTask<'a> {
             )
             .boxed()
         };
+        // Covered MemWAL generations' payloads, Managed payloads and blob
+        // sidecars alike, join like the root's own, under the MemWAL age rule.
+        // The fast path skips the join and so keeps them.
+        let mem_wal_data_dirs = self.mem_wal_generation_data_dirs(&inspection).await?;
+        let prunes_mem_wal_dirs = self.action.deletes_files() && state.removes_empty_dirs;
+        let emptied_sidecar_dirs = Mutex::new(HashMap::new());
+        let data = if self.fast_path {
+            data
+        } else {
+            stream::select(
+                data,
+                self.mem_wal_payloads(
+                    &mem_wal_data_dirs,
+                    &inspection,
+                    verification_threshold,
+                    prunes_mem_wal_dirs.then_some(&emptied_sidecar_dirs),
+                ),
+            )
+            .boxed()
+        };
         // Start the other listings concurrently, but bound the auxiliary
         // lookahead while waiting for the payload barrier.
         let mut data = stream::select(
@@ -562,6 +582,9 @@ impl<'a> CleanupTask<'a> {
         // Scan without the retained-manifest cutoff: an orphan can be newer than
         // every retained manifest and still age past the unverified threshold.
         let local_staging_files = self.local_staging_files(verification_threshold).await?;
+        // Files of covered MemWAL generations share the auxiliary delete path.
+        let mem_wal_files =
+            self.mem_wal_candidates(mem_wal_data_dirs, &inspection, verification_threshold);
         let old_manifests = inspection.old_manifests.clone();
         let manifest_files = stream::iter(old_manifests)
             .map(|(path, expired)| async move {
@@ -590,6 +613,7 @@ impl<'a> CleanupTask<'a> {
             .chain(stream::iter(lookahead.into_iter().map(Ok)))
             .chain(unreferenced_files.map_ok(|(file, _)| file))
             .chain(local_staging_files)
+            .chain(mem_wal_files)
             .boxed();
         for (step, all_files) in [
             (DeleteStep::Payloads, payloads),
@@ -605,6 +629,24 @@ impl<'a> CleanupTask<'a> {
                 .await?
             {
                 return Ok(state.cleanup_result.into_inner().unwrap());
+            }
+        }
+        if prunes_mem_wal_dirs {
+            let emptied_sidecar_dirs: HashMap<Path, HashSet<Path>> =
+                emptied_sidecar_dirs.into_inner().map_err(|error| {
+                    Error::internal(format!(
+                        "Failed to read MemWAL sidecar directories: {error}"
+                    ))
+                })?;
+            let store = &self.dataset.table_state.object_store;
+            for (data_dir, sidecar_dirs) in emptied_sidecar_dirs {
+                if let Some(execution) = &self.delete_execution {
+                    execution.check().await?;
+                }
+                // A directory that still holds files is left in place.
+                if let Err(error) = store.prune_empty_children(data_dir, sidecar_dirs).await {
+                    warn!(target: "lance::dataset::cleanup", %error, "Failed to prune empty MemWAL sidecar directories");
+                }
             }
         }
         self.forget_versions(&state, &inspection).await?;

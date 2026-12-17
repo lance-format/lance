@@ -26,7 +26,8 @@ use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
 use pyo3::exceptions::{
-    PyAttributeError, PyOverflowError, PyRuntimeError, PyStopIteration, PyTypeError,
+    PyAttributeError, PyNotImplementedError, PyOverflowError, PyRuntimeError, PyStopIteration,
+    PyTypeError,
 };
 use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
@@ -134,6 +135,7 @@ pub mod optimize;
 pub mod optimize_indices;
 mod replayable;
 pub(crate) mod sql;
+pub mod sstable_compaction;
 pub mod stats;
 pub(crate) mod write;
 
@@ -238,6 +240,7 @@ fn writer_config_from_kwargs(
     durable_write: Option<bool>,
     max_wal_buffer_size: Option<usize>,
     max_wal_flush_interval_ms: Option<u64>,
+    wal_compression: Option<String>,
     max_memtable_size: Option<usize>,
     max_memtable_rows: Option<usize>,
     max_memtable_batches: Option<usize>,
@@ -261,6 +264,19 @@ fn writer_config_from_kwargs(
     }
     if let Some(v) = max_wal_flush_interval_ms {
         config = config.with_max_wal_flush_interval(Duration::from_millis(v));
+        any = true;
+    }
+    if let Some(name) = wal_compression {
+        let compression = match name.as_str() {
+            "zstd" => Some(lance::dataset::mem_wal::WalCompression::Zstd),
+            "none" => None,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "wal_compression must be 'zstd' or 'none', got '{other}'"
+                )));
+            }
+        };
+        config = config.with_wal_compression(compression);
         any = true;
     }
     if let Some(v) = max_memtable_size {
@@ -4486,6 +4502,7 @@ impl Dataset {
         durable_write=None,
         max_wal_buffer_size=None,
         max_wal_flush_interval_ms=None,
+        wal_compression=None,
         max_memtable_size=None,
         max_memtable_rows=None,
         max_memtable_batches=None,
@@ -4506,6 +4523,7 @@ impl Dataset {
         durable_write: Option<bool>,
         max_wal_buffer_size: Option<usize>,
         max_wal_flush_interval_ms: Option<u64>,
+        wal_compression: Option<String>,
         max_memtable_size: Option<usize>,
         max_memtable_rows: Option<usize>,
         max_memtable_batches: Option<usize>,
@@ -4540,6 +4558,7 @@ impl Dataset {
             durable_write,
             max_wal_buffer_size,
             max_wal_flush_interval_ms,
+            wal_compression,
             max_memtable_size,
             max_memtable_rows,
             max_memtable_batches,
@@ -4644,6 +4663,51 @@ impl Dataset {
         Ok(Some(dict))
     }
 
+    /// Compact the oldest batch of a shard's SSTables into this table by
+    /// reference, in one commit.
+    ///
+    /// `sstables` lists `(generation, path)` pairs, `path` being the SSTable's
+    /// folder under the shard directory. Returns a dict with `status`
+    /// (`"committed"` or `"skipped"`) and, when committed, the pass's stats.
+    #[pyo3(signature=(dir_id, shard_id, sstables, *, adopt_indexes=true, max_batch_sstables=None, max_batch_keys=None, max_batch_key_bytes=None, split_rows=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn compact_sstables_by_reference<'py>(
+        &mut self,
+        py: Python<'py>,
+        dir_id: String,
+        shard_id: String,
+        sstables: Vec<(u64, String)>,
+        adopt_indexes: bool,
+        max_batch_sstables: Option<usize>,
+        max_batch_keys: Option<u64>,
+        max_batch_key_bytes: Option<u64>,
+        split_rows: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let builder = sstable_compaction::by_reference_builder(
+            self.ds.clone(),
+            dir_id,
+            &shard_id,
+            sstables,
+            sstable_compaction::ByReferenceOptions {
+                adopt_indexes: Some(adopt_indexes),
+                max_batch_sstables,
+                max_batch_keys,
+                max_batch_key_bytes,
+                split_rows,
+            },
+        )?;
+        let mut ds = self.ds.as_ref().clone();
+        let (outcome, ds) = rt()
+            .block_on(Some(py), async move {
+                let outcome = builder.execute().await?;
+                ds.checkout_latest().await?;
+                Ok::<_, lance::Error>((outcome, ds))
+            })?
+            .map_err(sstable_compaction::by_reference_error)?;
+        self.ds = Arc::new(ds);
+        sstable_compaction::outcome_to_dict(py, outcome)
+    }
+
     /// Get a ShardWriter for the specified shard.
     ///
     /// `initialize_mem_wal()` must be called before using this method.
@@ -4654,6 +4718,7 @@ impl Dataset {
         durable_write=None,
         max_wal_buffer_size=None,
         max_wal_flush_interval_ms=None,
+        wal_compression=None,
         max_memtable_size=None,
         max_memtable_rows=None,
         max_memtable_batches=None,
@@ -4670,6 +4735,7 @@ impl Dataset {
         durable_write: Option<bool>,
         max_wal_buffer_size: Option<usize>,
         max_wal_flush_interval_ms: Option<u64>,
+        wal_compression: Option<String>,
         max_memtable_size: Option<usize>,
         max_memtable_rows: Option<usize>,
         max_memtable_batches: Option<usize>,
@@ -4688,6 +4754,7 @@ impl Dataset {
             durable_write,
             max_wal_buffer_size,
             max_wal_flush_interval_ms,
+            wal_compression,
             max_memtable_size,
             max_memtable_rows,
             max_memtable_batches,

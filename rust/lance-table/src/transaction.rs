@@ -29,6 +29,7 @@
 //! ```
 
 pub mod action;
+mod base_removal;
 mod builder;
 mod conflicts;
 mod index_maintenance;

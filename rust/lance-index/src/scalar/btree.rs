@@ -3205,7 +3205,6 @@ async fn write_btree_index(
         );
         batch_idx += 1;
     }
-    let pages_file = sub_index_file.finish().await?;
     let record_batch = btree_stats_as_batch(encoded_batches, &value_type)?;
     let mut file_schema = record_batch.schema().as_ref().clone();
     file_schema
@@ -3231,7 +3230,9 @@ async fn write_btree_index(
         }
     };
     btree_index_file.write_record_batch(record_batch).await?;
-    let lookup_file = btree_index_file.finish().await?;
+    // The lookup needs only the page statistics, so both files upload at once.
+    let (pages_file, lookup_file) =
+        futures::try_join!(sub_index_file.finish(), btree_index_file.finish())?;
     Ok(vec![pages_file, lookup_file])
 }
 

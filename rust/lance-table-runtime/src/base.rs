@@ -153,7 +153,9 @@ impl TableStorage {
         )? {
             let default_params = self.store_params.as_deref().cloned().unwrap_or_default();
             let scoped = default_params.scoped_to_base(Some(base_path.id));
-            if base_path.path == self.uri && matches!(scoped, Cow::Borrowed(_)) {
+            if matches!(scoped, Cow::Borrowed(_))
+                && (base_path.path == self.uri || self.shares_primary_store(base_path)?)
+            {
                 return Ok(BaseBinding::Primary);
             }
             return Ok(BaseBinding::Open(Box::new(scoped.into_owned())));
@@ -171,6 +173,46 @@ impl TableStorage {
              `allow_external_blob_outside_bases=true` for trusted legacy tables.",
             base_path.path, self.uri
         )))
+    }
+
+    /// Whether a same-authority base with no base-specific parameters lies in
+    /// the primary store: the same bucket, container or file system, by the
+    /// store identity the registry caches stores under. Such a base reads
+    /// through the primary store, so any number of bases share one client,
+    /// credential provider and connection pool, and every wrapper of this
+    /// handle sees their requests. A table that keeps one base per MemWAL
+    /// generation would otherwise build all of these once per base.
+    ///
+    /// Such a base has exactly the primary store's isolation. Each wrapper scope
+    /// keeps its own wrapped primary store, but, as for the primary store, the
+    /// scopes share the provider's client below the wrappers, including
+    /// provider-local state such as a GCS AIMD limiter for the bucket. A base
+    /// with parameters of its own, explicit or scoped to it, keeps a store of
+    /// its own, wrapped and cached per scope. So does every base of a table
+    /// whose options scope any base, or whose options come from a refreshing
+    /// provider, since the provider may scope options to a base at any refresh;
+    /// such bases share the provider's cached options but not a client.
+    fn shares_primary_store(&self, base_path: &BasePath) -> Result<bool> {
+        let mut url = uri_to_url(&base_path.path)?;
+        // A Hugging Face store pins the revision its URI resolved to.
+        if url.scheme() == "hf" {
+            return Ok(false);
+        }
+        // `s3+ddb` differs from `s3` only in how commits are made; both read
+        // the bucket through the same store.
+        let primary_scheme = self.object_store.scheme();
+        if matches!(
+            (url.scheme(), primary_scheme),
+            ("s3", "s3+ddb") | ("s3+ddb", "s3")
+        ) && url.set_scheme(primary_scheme).is_err()
+        {
+            return Ok(false);
+        }
+        // A scheme this process cannot open fails only reads of that base.
+        Ok(self
+            .store_registry
+            .calculate_object_store_prefix(url.as_str(), self.initial_storage_options())
+            .is_ok_and(|prefix| prefix == self.object_store.store_prefix))
     }
 
     pub(crate) async fn nested_managed_base_error(
@@ -485,8 +527,8 @@ pub(crate) fn deletion_base<'a>(
     }
 }
 pub(crate) enum BaseBinding {
-    /// Same storage authority as the primary dataset with no base-specific
-    /// override: reuse `TableState::object_store` directly.
+    /// In the primary dataset's store with no base-specific override: reuse
+    /// `TableState::object_store` directly.
     Primary,
     /// Open an object store for this base using the resolved params.
     /// Cross-store bases never inherit primary credentials.
@@ -875,6 +917,39 @@ pub async fn has_any_entry(object_store: &ObjectStore, prefix: &Path) -> Result<
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::same_bucket("s3://bucket/orders", "s3://bucket/gen_1", true)]
+    #[case::ddb_table("s3+ddb://bucket/orders", "s3://bucket/gen_1", true)]
+    #[case::ddb_base("s3://bucket/orders", "s3+ddb://bucket/gen_1", true)]
+    #[case::other_bucket("s3+ddb://bucket/orders", "s3://other/gen_1", false)]
+    #[tokio::test]
+    async fn s3_bases_share_the_primary_store_across_commit_schemes(
+        #[case] table: &str,
+        #[case] base: &str,
+        #[case] shared: bool,
+    ) {
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("region".into(), "us-east-1".into()),
+                    ("aws_access_key_id".into(), "key".into()),
+                    ("aws_secret_access_key".into(), "secret".into()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let (store, root) = ObjectStore::from_uri_and_params(registry.clone(), table, &params)
+            .await
+            .unwrap();
+        let storage = TableStorage::simple(store, root, table)
+            .with_store_registry(registry)
+            .with_store_params(params);
+        let base = BasePath::new(1, base.into(), None, false);
+        assert_eq!(storage.shares_primary_store(&base).unwrap(), shared);
+    }
 
     #[tokio::test]
     async fn explicit_azure_base_ignores_scoped_account_override() {

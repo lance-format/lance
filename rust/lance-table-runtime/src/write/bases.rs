@@ -227,8 +227,16 @@ pub async fn validate_and_resolve_target_bases_with_primary<S: AsRef<TableSessio
                 "Cannot specify target_all_bases together with target_bases or target_base_names_or_paths.",
             ));
         }
+        // A base registered for an adopted MemWAL generation is that
+        // generation's directory, not a place for new writes.
         let mut ids: Vec<u32> = existing_base_paths
-            .map(|bases| bases.keys().copied().collect())
+            .map(|bases| {
+                bases
+                    .values()
+                    .filter(|base| !base.remove_when_unreferenced)
+                    .map(|base| base.id)
+                    .collect()
+            })
             .unwrap_or_default();
         // CREATE mode registers initial_bases in the same write; assign their
         // ids here (reserving explicit ids before automatic ones) so they join

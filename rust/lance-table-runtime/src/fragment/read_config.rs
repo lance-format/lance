@@ -14,8 +14,10 @@ use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 /// scheduler for their base's object store. Without this cache every opened
 /// base file builds its own scheduler, so the scheduler back-pressure budget
 /// scales with the number of files opened and can exhaust memory. Sharing one
-/// scheduler per base for the lifetime of a scan bounds that budget by the
-/// number of bases instead.
+/// scheduler per object store for the lifetime of a scan bounds that budget,
+/// and the requests in flight, by the number of stores the scan reads, however
+/// many bases share a store. A base in the scan's own store reads through the
+/// scan's scheduler.
 ///
 /// The cache lives on [`FragReadConfig`], so it shares the scan's lifetime and
 /// its `io_buffer_size` — matching the primary scheduler threaded in through
@@ -24,7 +26,8 @@ use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 pub struct BaseSchedulers {
     /// `None` sizes each scheduler for the max bandwidth of its base's store.
     io_buffer_size: Option<u64>,
-    schedulers: Arc<std::sync::Mutex<HashMap<u32, Arc<ScanScheduler>>>>,
+    /// Keyed by the address of the store, which its scheduler keeps alive.
+    schedulers: Arc<std::sync::Mutex<HashMap<usize, Arc<ScanScheduler>>>>,
 }
 
 impl std::fmt::Debug for BaseSchedulers {
@@ -55,16 +58,22 @@ impl BaseSchedulers {
         }
     }
 
-    /// Return the scheduler for `base_id`, building it once from `object_store`
-    /// and reusing it for every later file read from the same base.
+    /// Return the scheduler for `object_store`: the scan's own scheduler when it
+    /// reads the same store, otherwise one built once and reused for every later
+    /// file read from that store.
     pub(super) fn get_or_create(
         &self,
-        base_id: u32,
         object_store: Arc<ObjectStore>,
+        scan_scheduler: Option<&Arc<ScanScheduler>>,
     ) -> Arc<ScanScheduler> {
+        if let Some(scan_scheduler) =
+            scan_scheduler.filter(|scheduler| Arc::ptr_eq(scheduler.object_store(), &object_store))
+        {
+            return scan_scheduler.clone();
+        }
         let mut schedulers = self.schedulers.lock().unwrap();
         schedulers
-            .entry(base_id)
+            .entry(Arc::as_ptr(&object_store) as usize)
             .or_insert_with(|| {
                 let config = match self.io_buffer_size {
                     Some(io_buffer_size) => SchedulerConfig::new(io_buffer_size),
@@ -75,7 +84,7 @@ impl BaseSchedulers {
             .clone()
     }
 
-    /// Number of distinct bases a scheduler has been built for.
+    /// Number of distinct stores a scheduler has been built for.
     #[doc(hidden)]
     pub fn num_cached_bases(&self) -> usize {
         self.schedulers.lock().unwrap().len()
@@ -213,33 +222,46 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_base_schedulers_shares_one_per_base() {
+    async fn test_base_schedulers_shares_one_per_store() {
         let cache = BaseSchedulers::new(4 * 1024 * 1024);
         let store = Arc::new(ObjectStore::local());
 
-        // Repeated resolutions of the same base reuse one scheduler, so opening
-        // many files from a base does not multiply scheduler budgets.
-        let first = cache.get_or_create(1, store.clone());
-        let second = cache.get_or_create(1, store.clone());
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "same base must reuse one scheduler"
-        );
+        // Files of any number of bases in one store share one scheduler, so
+        // the scan's budget and requests in flight do not grow with the bases.
+        let first = cache.get_or_create(store.clone(), None);
+        for _ in 0..240 {
+            let again = cache.get_or_create(store.clone(), None);
+            assert!(
+                Arc::ptr_eq(&first, &again),
+                "bases in one store must share one scheduler"
+            );
+        }
+        assert_eq!(cache.num_cached_bases(), 1);
 
-        // A different base gets its own scheduler.
-        let other = cache.get_or_create(2, store.clone());
+        // A different store gets its own scheduler.
+        let other_store = Arc::new(ObjectStore::local());
+        let other = cache.get_or_create(other_store.clone(), None);
         assert!(
             !Arc::ptr_eq(&first, &other),
-            "different bases must not share a scheduler"
+            "different stores must not share a scheduler"
         );
 
         // Clones of the cache (as threaded per fragment) share the same map.
         let cloned = cache.clone();
-        let via_clone = cloned.get_or_create(1, store);
+        let via_clone = cloned.get_or_create(store, None);
         assert!(
             Arc::ptr_eq(&first, &via_clone),
             "cache clones must share the per-scan scheduler map"
         );
         assert_eq!(cache.num_cached_bases(), 2);
+
+        // A base in the scan's own store reads through the scan's scheduler.
+        let scan = ScanScheduler::new(other_store.clone(), SchedulerConfig::new(1024));
+        let fresh = BaseSchedulers::new(4 * 1024 * 1024);
+        assert!(Arc::ptr_eq(
+            &fresh.get_or_create(other_store, Some(&scan)),
+            &scan
+        ));
+        assert_eq!(fresh.num_cached_bases(), 0);
     }
 }

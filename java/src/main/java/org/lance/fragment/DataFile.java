@@ -30,6 +30,7 @@ public class DataFile implements Serializable {
   private final Long fileSizeBytes;
   private final Integer baseId;
   private final Long fileMetadataSizeBytes;
+  private final int[] managedBaseIds;
 
   public DataFile(
       String path,
@@ -47,10 +48,16 @@ public class DataFile implements Serializable {
         fileMinorVersion,
         fileSizeBytes,
         baseId,
-        null);
+        null,
+        new int[0]);
   }
 
-  private DataFile(
+  /**
+   * Creates a data file description with every field, including the metadata size hint and the
+   * bases its Managed blob descriptors name. Callers that rebuild a {@code DataFile} from another
+   * one must pass {@link #getManagedBaseIds()} through.
+   */
+  public DataFile(
       String path,
       int[] fields,
       int[] columnIndices,
@@ -58,7 +65,8 @@ public class DataFile implements Serializable {
       int fileMinorVersion,
       Long fileSizeBytes,
       Integer baseId,
-      Long fileMetadataSizeBytes) {
+      Long fileMetadataSizeBytes,
+      int[] managedBaseIds) {
     this.path = path;
     this.fields = fields;
     this.columnIndices = columnIndices;
@@ -67,6 +75,7 @@ public class DataFile implements Serializable {
     this.fileSizeBytes = fileSizeBytes;
     this.baseId = baseId;
     this.fileMetadataSizeBytes = fileMetadataSizeBytes;
+    this.managedBaseIds = managedBaseIds;
   }
 
   public String getPath() {
@@ -111,6 +120,15 @@ public class DataFile implements Serializable {
     return Optional.ofNullable(baseId);
   }
 
+  /**
+   * Returns the registered bases, as unsigned {@code int} bits, that this file's Managed blob
+   * descriptors name explicitly. Lance uses them to track base references; keep them when passing
+   * the file back to a commit.
+   */
+  public int[] getManagedBaseIds() {
+    return managedBaseIds == null ? new int[0] : managedBaseIds;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) return true;
@@ -123,7 +141,8 @@ public class DataFile implements Serializable {
         && Arrays.equals(columnIndices, that.columnIndices)
         && Objects.equals(fileSizeBytes, that.fileSizeBytes)
         && Objects.equals(baseId, that.baseId)
-        && Objects.equals(fileMetadataSizeBytes, that.fileMetadataSizeBytes);
+        && Objects.equals(fileMetadataSizeBytes, that.fileMetadataSizeBytes)
+        && Arrays.equals(getManagedBaseIds(), that.getManagedBaseIds());
   }
 
   @Override
@@ -133,6 +152,7 @@ public class DataFile implements Serializable {
             path, fileMajorVersion, fileMinorVersion, fileSizeBytes, baseId, fileMetadataSizeBytes);
     result = 31 * result + Arrays.hashCode(fields);
     result = 31 * result + Arrays.hashCode(columnIndices);
+    result = 31 * result + Arrays.hashCode(getManagedBaseIds());
     return result;
   }
 
@@ -147,6 +167,7 @@ public class DataFile implements Serializable {
         .add("fileSizeBytes", fileSizeBytes)
         .add("baseId", baseId)
         .add("fileMetadataSizeBytes", fileMetadataSizeBytes)
+        .add("managedBaseIds", getManagedBaseIds())
         .toString();
   }
 }

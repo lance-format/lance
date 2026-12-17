@@ -6565,6 +6565,7 @@ class LanceDataset(pa.dataset.Dataset):
         durable_write: Optional[bool] = None,
         max_wal_buffer_size: Optional[int] = None,
         max_wal_flush_interval_ms: Optional[int] = None,
+        wal_compression: Optional[str] = None,
         max_memtable_size: Optional[int] = None,
         max_memtable_rows: Optional[int] = None,
         max_memtable_batches: Optional[int] = None,
@@ -6634,6 +6635,7 @@ class LanceDataset(pa.dataset.Dataset):
             durable_write=durable_write,
             max_wal_buffer_size=max_wal_buffer_size,
             max_wal_flush_interval_ms=max_wal_flush_interval_ms,
+            wal_compression=wal_compression,
             max_memtable_size=max_memtable_size,
             max_memtable_rows=max_memtable_rows,
             max_memtable_batches=max_memtable_batches,
@@ -6680,6 +6682,100 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.mem_wal_index_details()
 
+    def compact_sstables_by_reference(
+        self,
+        dir_id: str,
+        shard_id: str,
+        sstables: List[Tuple[int, str]],
+        *,
+        adopt_indexes: bool = True,
+        max_batch_sstables: Optional[int] = None,
+        max_batch_keys: Optional[int] = None,
+        max_batch_key_bytes: Optional[int] = None,
+        split_rows: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Compact the oldest batch of a shard's SSTables into this table by
+        reference, in one commit.
+
+        Each SSTable's data file joins the table where it lies, as a new
+        fragment, instead of being rewritten. Rows whose primary key a newer
+        generation holds, and tombstones, are hidden with deletion vectors, and
+        table rows holding an incoming key are deleted. The commit also records
+        the shard as compacted through the batch's newest generation.
+
+        A batch takes the oldest requested SSTables while their primary keys
+        fit the batch limits, so its keys always fit one worker's memory; call
+        again while ``remaining_sstables`` is positive. To split a batch's
+        join across workers, use
+        :py:class:`lance.optimize.SsTableCompactionByReference`.
+
+        Parameters
+        ----------
+        dir_id : str
+            The MemWAL's ``dir_id``, from :meth:`mem_wal_index_details`.
+        shard_id : str
+            The shard's UUID.
+        sstables : list of (int, str)
+            ``(generation, path)`` of each SSTable, ``path`` being its folder
+            under the shard directory. Generations already compacted are
+            skipped; the rest must follow the shard's compaction watermark
+            without gaps.
+        adopt_indexes : bool, default True
+            Add compatible scalar index segments of the SSTables to the
+            table's indexes. Other indexes catch up through
+            :meth:`optimize.optimize_indices`.
+        max_batch_sstables : int, optional
+            Most SSTables a batch takes. Default 32.
+        max_batch_keys : int, optional
+            Most primary keys a batch takes, counted as the SSTables' rows. An
+            SSTable over the limit alone is a batch of its own. Default 2**22.
+        max_batch_key_bytes : int, optional
+            Most bytes of encoded primary keys a batch takes. Default 256 MiB.
+        split_rows : int, optional
+            Table rows per join task. Default 8,000,000.
+
+        Returns
+        -------
+        dict
+            ``status`` is ``"committed"`` or ``"skipped"``. A committed pass
+            also reports ``version``, ``index_version`` (the version of the
+            separate commit that adopted SSTable index segments, or ``None``),
+            ``compacted_generation``, ``batch_sstables``,
+            ``remaining_sstables``, ``batch_keys``,
+            ``adopted_fragments``, ``adopted_rows``, ``deleted_base_rows``,
+            ``deleted_sstable_rows``, ``join_tasks``, ``scanned_base_rows``,
+            ``adopted_index_segments``,
+            ``removed_bases`` (base paths of earlier adopted generations the
+            pass's commit removed because it dropped their last reference),
+            ``attempts``, and ``timings_ms``, the milliseconds spent in
+            ``read_keys``, ``register_bases``, ``lookup``, ``commit`` and
+            ``adopt_indexes``.
+
+        Raises
+        ------
+        NotImplementedError
+            When the pass cannot be done by reference, for example on a table
+            with stable row ids. Compact with ``merge_insert`` instead.
+
+        Examples
+        --------
+        >>> stats = ds.compact_sstables_by_reference(  # doctest: +SKIP
+        ...     ds.mem_wal_index_details()["dir_id"],
+        ...     shard_id,
+        ...     [(1, "a1b2c3d4_gen_1"), (2, "e5f6a7b8_gen_2")],
+        ... )
+        """
+        return self._ds.compact_sstables_by_reference(
+            dir_id,
+            shard_id,
+            sstables,
+            adopt_indexes=adopt_indexes,
+            max_batch_sstables=max_batch_sstables,
+            max_batch_keys=max_batch_keys,
+            max_batch_key_bytes=max_batch_key_bytes,
+            split_rows=split_rows,
+        )
+
     def mem_wal_writer(
         self,
         shard_id: str,
@@ -6687,6 +6783,7 @@ class LanceDataset(pa.dataset.Dataset):
         durable_write: Optional[bool] = None,
         max_wal_buffer_size: Optional[int] = None,
         max_wal_flush_interval_ms: Optional[int] = None,
+        wal_compression: Optional[str] = None,
         max_memtable_size: Optional[int] = None,
         max_memtable_rows: Optional[int] = None,
         max_memtable_batches: Optional[int] = None,
@@ -6713,6 +6810,8 @@ class LanceDataset(pa.dataset.Dataset):
             Maximum WAL buffer size in bytes (default: 10 MB).
         max_wal_flush_interval_ms : int, optional
             Maximum WAL flush interval in milliseconds (default: 100).
+        wal_compression : str, optional
+            WAL entry compression: ``"zstd"`` (default) or ``"none"``.
         max_memtable_size : int, optional
             Maximum MemTable size in bytes (default: 256 MB).
         max_memtable_rows : int, optional
@@ -6772,6 +6871,7 @@ class LanceDataset(pa.dataset.Dataset):
                 ("durable_write", durable_write),
                 ("max_wal_buffer_size", max_wal_buffer_size),
                 ("max_wal_flush_interval_ms", max_wal_flush_interval_ms),
+                ("wal_compression", wal_compression),
                 ("max_memtable_size", max_memtable_size),
                 ("max_memtable_rows", max_memtable_rows),
                 ("max_memtable_batches", max_memtable_batches),

@@ -1193,6 +1193,7 @@ async fn test_datafile_partial_replacement() {
         file_size_bytes: CachedFileSize::unknown(),
         file_metadata_size_bytes: None,
         base_id: None,
+        managed_base_ids: Vec::new(),
     };
 
     let dataset = Dataset::commit(
@@ -1260,6 +1261,7 @@ async fn test_datafile_partial_replacement() {
         file_size_bytes: CachedFileSize::unknown(),
         file_metadata_size_bytes: None,
         base_id: None,
+        managed_base_ids: Vec::new(),
     };
 
     let dataset = Dataset::commit(
@@ -3653,6 +3655,7 @@ async fn test_cross_column_fast_search_blocks_column_local_stale_postings() {
         file_size_bytes: CachedFileSize::unknown(),
         file_metadata_size_bytes: None,
         base_id: None,
+        managed_base_ids: Vec::new(),
     };
     let read_version = dataset.version().version;
     let dataset = Dataset::commit(
@@ -4513,12 +4516,14 @@ async fn multi_base_fixture(indexed: bool) -> MultiBaseFixture {
                     name: Some("base1".to_string()),
                     is_dataset_root: true,
                     path: format!("file://{}", base1_dir.display()),
+                    remove_when_unreferenced: false,
                 },
                 BasePath {
                     id: 2,
                     name: Some("base2".to_string()),
                     is_dataset_root: false,
                     path: format!("file://{}", base2_dir.display()),
+                    remove_when_unreferenced: false,
                 },
             ]),
             target_bases: Some(vec![1]),
@@ -4880,12 +4885,14 @@ async fn test_merge_insert_round_robin_target_bases() {
                     name: Some("base1".to_string()),
                     is_dataset_root: true,
                     path: format!("file://{}", base1_dir.display()),
+                    remove_when_unreferenced: false,
                 },
                 BasePath {
                     id: 2,
                     name: Some("base2".to_string()),
                     is_dataset_root: false,
                     path: format!("file://{}", base2_dir.display()),
+                    remove_when_unreferenced: false,
                 },
             ]),
             ..Default::default()

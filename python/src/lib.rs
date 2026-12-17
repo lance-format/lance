@@ -52,6 +52,10 @@ use dataset::optimize_indices::{
     PyIndexSegmentResult, PyOptimizeIndexMerge, PyOptimizeIndexTask, PyOptimizeIndices,
     PyOptimizeIndicesPlan,
 };
+use dataset::sstable_compaction::{
+    PyByReferenceCompactionPlan, PyByReferenceCompactionTask, PyByReferenceTaskResult,
+    PySsTableCompactionByReference,
+};
 use dataset::write::write_dataset;
 use env_logger::{Builder, Env};
 use file::{
@@ -325,6 +329,10 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCompactionPlan>()?;
     m.add_class::<PyRewriteResult>()?;
     m.add_class::<PyCompactionMetrics>()?;
+    m.add_class::<PySsTableCompactionByReference>()?;
+    m.add_class::<PyByReferenceCompactionPlan>()?;
+    m.add_class::<PyByReferenceCompactionTask>()?;
+    m.add_class::<PyByReferenceTaskResult>()?;
     m.add_class::<PyOptimizeIndices>()?;
     m.add_class::<PyOptimizeIndicesPlan>()?;
     m.add_class::<PyOptimizeIndexTask>()?;

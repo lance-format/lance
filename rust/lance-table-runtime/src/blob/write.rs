@@ -2,18 +2,20 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     future::{Future, ready},
     ops::Range,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
-use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, StructArray};
+use arrow_array::{
+    Array, ArrayRef, GenericListArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, StructArray,
+};
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use bytes::Bytes;
@@ -22,6 +24,7 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::{FieldExt, list::ListArrayExt, r#struct::StructArrayExt};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use object_store::path::Path;
+use tokio::sync::Semaphore;
 
 use super::BlobWriteSources;
 use super::external::{
@@ -256,6 +259,9 @@ async fn collect_dedicated_uploads(
 /// - Leaves small inline blobs and URI rows unchanged for compatibility.
 pub struct BlobPreprocessor {
     summary: Option<RefSummaryBuilder>,
+    /// Every base a Kind 5 descriptor written so far names. Unlike `summary`,
+    /// never capped or disabled.
+    managed_base_ids: BTreeSet<u32>,
     sidecar_rewrite: Option<Arc<super::SidecarRewrite>>,
     copied_dedicated: HashMap<u32, BlobDescriptor>,
     managed_base: Option<(Option<u32>, Path)>,
@@ -445,6 +451,26 @@ impl BlobWriteSource<'_> {
     }
 }
 
+/// Add the base of every Kind 5 descriptor in a prepared Blob v2 column.
+fn record_managed_base_ids(output: &StructArray, ids: &mut BTreeSet<u32>) -> Result<()> {
+    let (Some(kinds), Some(blob_ids)) = (
+        output.column_by_name("kind"),
+        output.column_by_name("blob_id"),
+    ) else {
+        return Ok(());
+    };
+    let kinds = kinds.as_primitive::<UInt8Type>();
+    let blob_ids = blob_ids.as_primitive::<UInt32Type>();
+    for row in 0..output.len() {
+        if !output.is_null(row)
+            && BlobKind::try_from(kinds.value(row))? == BlobKind::ManagedWithBase
+        {
+            ids.insert(blob_ids.value(row));
+        }
+    }
+    Ok(())
+}
+
 impl BlobPreprocessor {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -474,6 +500,7 @@ impl BlobPreprocessor {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             summary: Some(RefSummaryBuilder::new(4096)),
+            managed_base_ids: BTreeSet::new(),
             sidecar_rewrite: None,
             copied_dedicated: HashMap::new(),
             managed_base: None,
@@ -920,7 +947,13 @@ impl BlobPreprocessor {
             .expect("validated uri")
             .as_string::<i32>();
         let mut output = self.blob_writer_with_metadata(field, writer_metadata.clone())?;
+        let mut prefetched = HashMap::new();
+        let mut window_end = 0;
         for row in 0..values.len() {
+            if row == window_end {
+                (window_end, prefetched) =
+                    prefetch_packed(&context, values, kinds, ids, positions, sizes, row).await?;
+            }
             if values.is_null(row) {
                 output.push_null()?;
                 continue;
@@ -941,7 +974,10 @@ impl BlobPreprocessor {
                         continue;
                     }
                     let source = context.source(ids.value(row))?;
-                    let descriptor = if kind == BlobKind::Packed {
+                    let descriptor = if let Some(payload) = prefetched.remove(&row) {
+                        self.write_packed(pack_file_threshold, BlobWriteSource::Bytes(&payload))
+                            .await?
+                    } else if kind == BlobKind::Packed {
                         let source = BlobReaderSource {
                             reader: source.store.open(&source.path).await?,
                             start: positions.value(row),
@@ -1154,6 +1190,11 @@ impl BlobPreprocessor {
         self.summary.take().map(RefSummaryBuilder::finish)
     }
 
+    /// The bases named by the Kind 5 descriptors written so far, ascending.
+    pub(crate) fn managed_base_ids(&self) -> Vec<u32> {
+        self.managed_base_ids.iter().copied().collect()
+    }
+
     async fn preprocess_field(
         &mut self,
         processor: &BlobPreprocessField,
@@ -1166,6 +1207,11 @@ impl BlobPreprocessor {
         let result = self
             .preprocess_field_inner(processor, array, field, write_sources)
             .await?;
+        if input.is_some()
+            && let Some(output) = result.0.as_struct_opt()
+        {
+            record_managed_base_ids(output, &mut self.managed_base_ids)?;
+        }
         if let (Some(summary), Some(input)) = (&mut self.summary, input) {
             summary.observe(
                 processor.field_id,
@@ -1679,9 +1725,143 @@ impl BlobPreprocessor {
     }
 }
 
+/// Packed payloads that compaction reads ahead per window, in bytes.
+const PACKED_PREFETCH_BYTES: u64 = 64 * 1024 * 1024;
+/// Packed payloads above this size stream on their own instead.
+const PACKED_PREFETCH_MAX_BLOB: u64 = 8 * 1024 * 1024;
+/// Gap between two ranges of one source that one read still spans.
+const PACKED_COALESCE_GAP: u64 = 64 * 1024;
+/// Largest coalesced read.
+const PACKED_MAX_READ: u64 = 16 * 1024 * 1024;
+
+/// Permits for the packed sidecar reads in flight on one store, shared by every
+/// read-ahead window of every compaction task in the process, so that together
+/// they stay within the store's I/O parallelism.
+fn packed_read_permits(store: &ObjectStore) -> Arc<Semaphore> {
+    type Budgets = HashMap<(String, usize), Weak<Semaphore>>;
+    static PERMITS: LazyLock<Mutex<Budgets>> = LazyLock::new(Default::default);
+    let parallelism = store.io_parallelism().max(1);
+    let key = (store.store_prefix.clone(), parallelism);
+    let mut permits = PERMITS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(shared) = permits.get(&key).and_then(Weak::upgrade) {
+        return shared;
+    }
+    permits.retain(|_, shared| shared.strong_count() > 0);
+    let shared = Arc::new(Semaphore::new(parallelism));
+    permits.insert(key, Arc::downgrade(&shared));
+    shared
+}
+
+/// One coalesced read of a source object: its range and the rows it holds,
+/// as (row, position, size).
+struct PackedRead {
+    source: u32,
+    range: Range<u64>,
+    rows: Vec<(usize, u64, u64)>,
+}
+
+/// Read ahead the packed payloads of the rows from `start`, up to
+/// [`PACKED_PREFETCH_BYTES`]: nearby ranges of one source are coalesced and
+/// the reads run concurrently. Returns the end of the window and the payload
+/// of each prefetched row. Payloads over [`PACKED_PREFETCH_MAX_BLOB`] are left
+/// to stream.
+async fn prefetch_packed(
+    context: &super::SidecarRewrite,
+    values: &StructArray,
+    kinds: &PrimitiveArray<UInt8Type>,
+    ids: &PrimitiveArray<UInt32Type>,
+    positions: &PrimitiveArray<UInt64Type>,
+    sizes: &PrimitiveArray<UInt64Type>,
+    start: usize,
+) -> Result<(usize, HashMap<usize, Bytes>)> {
+    let packed = BlobKind::Packed as u8;
+    let mut rows = Vec::new();
+    let mut budget = 0u64;
+    let mut end = start;
+    while end < values.len() {
+        let size = sizes.value(end);
+        if !values.is_null(end)
+            && kinds.value(end) == packed
+            && size > 0
+            && size <= PACKED_PREFETCH_MAX_BLOB
+        {
+            if budget > 0 && budget + size > PACKED_PREFETCH_BYTES {
+                break;
+            }
+            budget += size;
+            rows.push((end, ids.value(end), positions.value(end), size));
+        }
+        end += 1;
+    }
+    rows.sort_by_key(|(_, source, position, _)| (*source, *position));
+    let mut reads: Vec<PackedRead> = Vec::new();
+    for (row, source, position, size) in rows {
+        let row_end = position + size;
+        match reads.last_mut() {
+            Some(read)
+                if read.source == source
+                    && position <= read.range.end + PACKED_COALESCE_GAP
+                    && row_end.max(read.range.end) - read.range.start <= PACKED_MAX_READ =>
+            {
+                read.range.end = read.range.end.max(row_end);
+                read.rows.push((row, position, size));
+            }
+            _ => reads.push(PackedRead {
+                source,
+                range: position..row_end,
+                rows: vec![(row, position, size)],
+            }),
+        }
+    }
+    let mut readers: HashMap<u32, (Arc<dyn Reader>, Arc<Semaphore>)> = HashMap::new();
+    let mut parallelism = 1;
+    for read in &reads {
+        if let std::collections::hash_map::Entry::Vacant(entry) = readers.entry(read.source) {
+            let source = context.source(read.source)?;
+            parallelism = parallelism.max(source.store.io_parallelism());
+            entry.insert((
+                Arc::from(source.store.open(&source.path).await?),
+                packed_read_permits(&source.store),
+            ));
+        }
+    }
+    let fetched: Vec<(PackedRead, Bytes)> = futures::stream::iter(reads.into_iter().map(|read| {
+        let (reader, permits) = readers[&read.source].clone();
+        async move {
+            let _permit = permits
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::internal("packed blob read permits closed"))?;
+            let bytes = reader.get_range_u64(read.range.clone()).await?;
+            Ok::<_, Error>((read, bytes))
+        }
+    }))
+    .buffer_unordered(parallelism)
+    .try_collect()
+    .await?;
+    let mut payloads = HashMap::new();
+    for (read, bytes) in fetched {
+        if bytes.len() as u64 != read.range.end - read.range.start {
+            return Err(Error::io(format!(
+                "Short read of a packed blob range: {} of {} bytes",
+                bytes.len(),
+                read.range.end - read.range.start
+            )));
+        }
+        for (row, position, size) in read.rows {
+            let offset = (position - read.range.start) as usize;
+            payloads.insert(row, bytes.slice(offset..offset + size as usize));
+        }
+    }
+    Ok((end, payloads))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::blob::test_util::{RecordingRangeObjectStore, reject_empty_range_store};
     use crate::blob::{BlobArrayBuilder, blob_field};
     use arrow_schema::{Field, Schema};
@@ -1880,6 +2060,26 @@ mod tests {
             error.to_string().contains("first blob upload failed"),
             "{error}"
         );
+    }
+
+    /// Read-ahead windows of concurrent tasks draw on one budget per store.
+    #[tokio::test]
+    async fn test_packed_reads_share_one_budget_per_store() {
+        // A prefix of its own, so other tests' reads cannot hold its permits.
+        let mut store = ObjectStore::memory();
+        store.store_prefix = "memory$packed-read-permits-test".to_string();
+        let cap = store.io_parallelism().max(1);
+        let first = packed_read_permits(&store);
+        let second = packed_read_permits(&store);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.available_permits(), cap);
+        let held = first.clone().acquire_many_owned(cap as u32).await.unwrap();
+        assert!(second.clone().try_acquire_owned().is_err());
+        drop(held);
+        assert_eq!(second.available_permits(), cap);
+        drop((first, second));
+        let fresh = packed_read_permits(&store);
+        assert_eq!(fresh.available_permits(), cap);
     }
 
     #[rstest]

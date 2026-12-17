@@ -13,6 +13,7 @@ use lance_io::object_store::ObjectStoreParams;
 use uuid::Uuid;
 
 use super::backpressure::BackpressureController;
+use crate::dataset::mem_wal::WalCompression;
 use crate::dataset::mem_wal::index::{MemIndexPlugin, MemIndexRegistry};
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
@@ -60,6 +61,10 @@ pub struct ShardWriterConfig {
     /// Default: 100ms
     pub max_wal_flush_interval: Option<Duration>,
 
+    /// Compression for WAL entry bodies; `None` writes them uncompressed.
+    /// Default: `Some(WalCompression::Zstd)`.
+    pub wal_compression: Option<WalCompression>,
+
     /// Times a failed WAL PUT is retried (same position, exponential backoff)
     /// before the writer self-fences. On exhaustion the writer is poisoned
     /// (`Error::writer_poisoned`) and must be reopened to replay. Absorbs
@@ -106,6 +111,16 @@ pub struct ShardWriterConfig {
     ///
     /// Default: 1GB
     pub max_unflushed_memtable_bytes: usize,
+
+    /// Maximum frozen memtables flushed at the same time.
+    ///
+    /// Concurrent flushes write their data, index, and filter files in
+    /// parallel, and each commits the shard manifest after the generation
+    /// before it, so generations still commit in order. Values below 1 count
+    /// as 1, which flushes one memtable at a time.
+    ///
+    /// Default: 4
+    pub max_concurrent_memtable_flushes: usize,
 
     /// Interval for logging warnings when writes are blocked by backpressure.
     ///
@@ -239,6 +254,7 @@ impl Default for ShardWriterConfig {
             durable_write: true,
             max_wal_buffer_size: 10 * 1024 * 1024, // 10MB
             max_wal_flush_interval: Some(Duration::from_millis(100)), // 100ms
+            wal_compression: Some(WalCompression::Zstd),
             max_wal_persist_retries: 3,
             wal_persist_retry_base_delay: Duration::from_millis(50),
             max_memtable_size: 256 * 1024 * 1024, // 256MB
@@ -246,6 +262,7 @@ impl Default for ShardWriterConfig {
             max_memtable_batches: 8_000,          // 8k batches
             manifest_scan_batch_size: 2,
             max_unflushed_memtable_bytes: 1024 * 1024 * 1024, // 1GB
+            max_concurrent_memtable_flushes: 4,
             backpressure_log_interval: Duration::from_secs(30),
             stats_log_interval: Some(Duration::from_secs(60)), // 1 minute
             frozen_memtable_grace: Duration::ZERO,
@@ -295,6 +312,12 @@ impl ShardWriterConfig {
         self
     }
 
+    /// Set the compression for WAL entry bodies.
+    pub fn with_wal_compression(mut self, compression: Option<WalCompression>) -> Self {
+        self.wal_compression = compression;
+        self
+    }
+
     /// Set the number of WAL persistence retries before the writer self-fences.
     /// See [`ShardWriterConfig::max_wal_persist_retries`].
     pub fn with_max_wal_persist_retries(mut self, retries: usize) -> Self {
@@ -310,6 +333,12 @@ impl ShardWriterConfig {
     }
 
     /// Set maximum MemTable size.
+    /// Set the maximum number of frozen memtables flushed at the same time.
+    pub fn with_max_concurrent_memtable_flushes(mut self, max_concurrent: usize) -> Self {
+        self.max_concurrent_memtable_flushes = max_concurrent;
+        self
+    }
+
     pub fn with_max_memtable_size(mut self, size: usize) -> Self {
         self.max_memtable_size = size;
         self

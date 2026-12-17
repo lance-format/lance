@@ -4,7 +4,11 @@
 //! Compaction tests for the planning contract area.
 
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+
+use crate::BlobArrayBuilder;
+use lance_core::utils::tempfile::TempDir;
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 use lance_table::format::BasePath;
 use lance_table_runtime::optimize::planning::{
@@ -85,6 +89,7 @@ fn merge_candidate_byte_threshold(
     let metrics = FragmentMetrics {
         physical_rows: 10,
         num_deletions: 0,
+        sidecar_bytes: 0,
     };
     assert_eq!(
         planner
@@ -3860,4 +3865,54 @@ async fn test_grouped_budget_report_preserves_fragment_cutoff_before_byte_valida
     .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }));
     assert!(error.to_string().contains("no size recorded"), "{error}");
+}
+
+#[tokio::test]
+async fn test_blob_sidecar_bytes_count_toward_min_bytes_per_file() {
+    let test_dir = TempDir::default();
+    let payload = vec![7u8; 2 * 1024 * 1024];
+    let mut blob_builder = BlobArrayBuilder::new(2);
+    blob_builder.push_bytes(&payload).unwrap();
+    blob_builder.push_bytes(&payload).unwrap();
+    let blob_array: ArrayRef = blob_builder.finish().unwrap();
+    // Managed payloads are kept by reference; this needs file sidecars.
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("id", DataType::Int32, false),
+            crate::blob_field("blob", true),
+        ],
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string())]),
+    ));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0, 1])), blob_array],
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &test_dir.path_str(),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    // Each main file holds only a descriptor; its sidecar holds 2 MiB.
+    let options = |min_bytes_per_file| CompactionOptions {
+        target_rows_per_fragment: 1024,
+        min_bytes_per_file: Some(min_bytes_per_file),
+        ..Default::default()
+    };
+    let plan = plan_compaction(&dataset, &options(1024 * 1024))
+        .await
+        .unwrap();
+    assert_eq!(plan.num_tasks(), 0);
+    let plan = plan_compaction(&dataset, &options(64 * 1024 * 1024))
+        .await
+        .unwrap();
+    assert_eq!(plan.num_tasks(), 1);
 }

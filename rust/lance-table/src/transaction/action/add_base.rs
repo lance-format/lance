@@ -133,6 +133,29 @@ mod tests {
         );
     }
 
+    /// A base removed after its last reference went keeps its id reserved:
+    /// minting continues above `max_allocated_base_id`, not above the
+    /// highest id still bound.
+    #[test]
+    fn test_add_base_mints_above_a_removed_base_id() {
+        let mut manifest = unbacked_manifest();
+        manifest
+            .base_paths
+            .insert(1, BasePath::new(1, "s3://bucket/kept".into(), None, false));
+        manifest.max_allocated_base_id = Some(4);
+        manifest.writer_feature_flags |= crate::feature_flags::FLAG_NON_REUSABLE_BASE_IDS;
+        let next = apply(
+            &manifest,
+            vec![Action::AddBase(AddBase::new(
+                0,
+                BasePath::new(0, "s3://bucket/a".into(), None, false),
+            ))],
+        )
+        .unwrap();
+        assert_eq!(next.base_paths[&5].path, "s3://bucket/a");
+        assert_eq!(next.max_allocated_base_id, Some(5));
+    }
+
     /// The name is an optional alias, so leaving it unset is not a name two
     /// bases can share. `Operation::UpdateBases` guards its name comparison
     /// with `is_some()` for the same reason.

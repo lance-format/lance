@@ -117,6 +117,10 @@ pub struct TransactionRebase<'a> {
     /// settle it at commit time. A same-name CreateIndex that changed what
     /// the index is (its fields or type) still conflicts.
     staged_replay: bool,
+    /// Set when this CreateIndex commuted with a same-name CreateIndex. The
+    /// finish then refuses it if one of its new segments covers a fragment
+    /// removed since the read, which a retry would leave out of its coverage.
+    same_name_rebased: bool,
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements

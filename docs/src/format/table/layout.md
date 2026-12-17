@@ -72,10 +72,43 @@ message BasePath {
   optional string name = 2;
   bool is_dataset_root = 3;
   string path = 4;
+  bool remove_when_unreferenced = 5;
 }
 ```
 
 </details>
+
+### Base Removal and ID Allocation
+
+A base path whose `remove_when_unreferenced` is true is removed from `base_paths` by the commit that drops its last reference.
+More precisely, a commit removes such a base when the manifest the commit is built on references it, through the `base_id` of some data file, deletion file, or index segment, or the `managed_base_ids` of some data file, and the manifest the commit produces does not.
+The rule is evaluated against the manifest the commit is finally applied to, so a commit retried after a conflict evaluates it again.
+A base that has never been referenced is kept, so a base can be registered in one commit and first referenced in a later one.
+A never-referenced flagged base registered for a MemWAL generation -- one whose name has the form described in [compaction by reference](mem_wal.md#compaction-by-reference) -- is removed by any commit whose MemWAL index no longer lets that generation be adopted: the shard's `compacted_sstables` watermark covers the generation, the MemWAL index has a different `dir_id`, or the table has no MemWAL index.
+This removes the bases of a compaction that registered them and then never committed, or whose generations were compacted another way.
+Only [compaction by reference](mem_wal.md#compaction-by-reference) sets the flag, on the base it registers for each adopted MemWAL generation.
+A base registered any other way, including the bases of a shallow clone and of multi-base placement, is never removed.
+A flagged base belongs to the files it was registered for: writers must not place new data files, deletion files, index files, or blob payloads in it, and automatic multi-base placement skips it.
+
+A base ID is never bound to a second location.
+The first commit that removes a base sets `Manifest.max_allocated_base_id` and the writer flag `FLAG_NON_REUSABLE_BASE_IDS`, which then stay set, including across clone and restore.
+While they are set:
+
+- A new base takes an ID above `max_allocated_base_id`, and the commit raises `max_allocated_base_id` to cover every base ID it binds. A shallow clone binds the source root above the source's mark.
+- `max_allocated_base_id` never decreases. Restoring a version from before a removal keeps the larger of the two marks.
+- A commit that would reference a base ID absent from its `base_paths` is rejected as a retryable conflict. This catches a commit rebased past the removal of a base it references.
+
+Before the first removal, a new base takes the smallest ID no base path uses; no ID can have been freed.
+
+Compatibility:
+
+- Removal changes only `base_paths`. A reader resolves each ID within its own manifest, so readers are unaffected, and every retained version still resolves the bases it references.
+- After the first removal, writers that do not know `FLAG_NON_REUSABLE_BASE_IDS` refuse to write the table. Without that refusal they could bind a removed base's ID to a new location, or leave a base unremoved.
+- A table gets the flag only by removing a flagged base, and only compaction by reference flags bases. Other tables are unchanged.
+
+Cleanup may delete a removed base's files once no retained version references them.
+For a base under the table root, such as a MemWAL generation's `data/` directory, cleanup applies the rules of the [MemWAL garbage collector](mem_wal.md#garbage-collector).
+Cleanup never deletes files under a base outside the table root, such as a shallow clone's source.
 
 ### File Metadata Base References
 

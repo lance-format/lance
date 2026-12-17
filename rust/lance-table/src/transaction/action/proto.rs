@@ -383,7 +383,7 @@ mod tests {
                     vec![FieldRef::Committed(1), FieldRef::Local(3)],
                     KeyExistenceFilter {
                         field_ids: Vec::new(),
-                        filter: FilterType::ExactSet([7u64, 9].into_iter().collect()),
+                        filter: FilterType::Xxh64Set([7u64, 9].into_iter().collect()),
                     },
                 )
                 .unwrap(),

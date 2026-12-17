@@ -175,7 +175,14 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
                 commit_stage.complete();
                 return Ok(result);
             }
-            Err(Error::RetryableCommitConflict { .. }) => {
+            Err(error @ Error::RetryableCommitConflict { .. }) => {
+                crate::commit::conflict_log::record(serde_json::json!({
+                    "event": "attempt_lost",
+                    "attempt": backoff.attempt() + 1,
+                    "elapsed_s": start.elapsed().as_secs_f64(),
+                    "retry_timeout_s": config.retry_timeout.as_secs_f64(),
+                    "error": error.to_string(),
+                }));
                 // Check whether we have exhausted our retries *before* we sleep.
                 if backoff.attempt() >= config.max_retries {
                     break;
@@ -191,7 +198,13 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
                     backoff = backoff.with_unit((start.elapsed().as_millis() * 11 / 10) as u32);
                 }
 
-                let sleep_fut = tokio::time::sleep(backoff.next_backoff());
+                let sleep = backoff.next_backoff();
+                crate::commit::conflict_log::record(serde_json::json!({
+                    "event": "backoff",
+                    "attempt": backoff.attempt(),
+                    "sleep_s": sleep.as_secs_f64(),
+                }));
+                let sleep_fut = tokio::time::sleep(sleep);
                 let sleep_fut =
                     maybe_timeout(backoff.attempt(), start, config.retry_timeout, sleep_fut);
                 sleep_fut.await?;

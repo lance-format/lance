@@ -3,6 +3,7 @@
 
 //! Storage locations and physical identity of local base paths.
 
+use super::mem_wal_files::{MemWalBase, classify_mem_wal_base};
 use super::{
     BaseDataReferences, CleanupInspection, CleanupTask, LocalExternalData, ReferencedFiles,
 };
@@ -119,6 +120,7 @@ fn directory_identity(path: &std::path::Path) -> Option<std::path::PathBuf> {
 pub(super) trait DataFileSink {
     fn data_path(&mut self, path: Path, size: u64);
     fn sidecar_owner(&mut self, path: Path);
+    fn mem_wal_data_path(&mut self, path: Path);
 }
 
 impl DataFileSink for ReferencedFiles {
@@ -129,6 +131,10 @@ impl DataFileSink for ReferencedFiles {
 
     fn sidecar_owner(&mut self, path: Path) {
         self.sidecar_owners.insert(path);
+    }
+
+    fn mem_wal_data_path(&mut self, path: Path) {
+        self.mem_wal_data_paths.insert(path);
     }
 }
 
@@ -224,6 +230,16 @@ impl<'a> CleanupTask<'a> {
             .with_manifest_view(Arc::clone(manifest));
         let mut external_local_dirs = HashMap::new();
         for (&id, base) in &manifest.base_paths {
+            match classify_mem_wal_base(registry.clone(), &self.dataset.table_state.base, base) {
+                MemWalBase::Dir(dir) => {
+                    references.mem_wal_dirs.insert(id, dir);
+                    references
+                        .mem_wal_dir_names
+                        .extend(self.mem_wal_dir_of(base));
+                }
+                MemWalBase::Unresolved => references.skip_mem_wal_gc |= retained,
+                MemWalBase::Unrelated => {}
+            }
             if local_owner && !used_bases.contains(id) {
                 continue;
             }

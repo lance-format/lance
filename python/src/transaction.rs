@@ -486,7 +486,7 @@ pub struct PyInsertedRowsFilter {
 impl PyInsertedRowsFilter {
     fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
         let (num_bits, number_of_items, probability) = match &self.inner.filter {
-            FilterType::ExactSet(_) => (None, None, None),
+            FilterType::ExactSet(_) | FilterType::Xxh64Set(_) => (None, None, None),
             FilterType::Bloom {
                 num_bits,
                 number_of_items,
@@ -541,10 +541,15 @@ impl PyInsertedRowsFilter {
         self.inner.field_ids.clone()
     }
 
-    /// ``exact`` or ``bloom``.
+    /// ``exact-xxh64``, ``exact`` or ``bloom``.
+    ///
+    /// ``exact-xxh64`` sets hold XXH64 hashes and compare with any other
+    /// filter. ``exact`` sets hold hashes of an unrecorded algorithm and are
+    /// treated as intersecting every other filter.
     #[getter]
     fn kind(&self) -> &'static str {
         match &self.inner.filter {
+            FilterType::Xxh64Set(_) => "exact-xxh64",
             FilterType::ExactSet(_) => "exact",
             FilterType::Bloom { .. } => "bloom",
         }
@@ -555,7 +560,7 @@ impl PyInsertedRowsFilter {
     #[getter]
     fn payload(&self) -> Vec<u8> {
         match &self.inner.filter {
-            FilterType::ExactSet(hashes) => {
+            FilterType::ExactSet(hashes) | FilterType::Xxh64Set(hashes) => {
                 let mut hashes: Vec<u64> = hashes.iter().copied().collect();
                 hashes.sort_unstable();
                 let mut bytes = Vec::with_capacity(hashes.len() * 8);
@@ -572,7 +577,7 @@ impl PyInsertedRowsFilter {
     #[getter]
     fn number_of_items(&self) -> Option<u64> {
         match &self.inner.filter {
-            FilterType::ExactSet(_) => None,
+            FilterType::ExactSet(_) | FilterType::Xxh64Set(_) => None,
             FilterType::Bloom {
                 number_of_items, ..
             } => Some(*number_of_items),
@@ -584,7 +589,7 @@ impl PyInsertedRowsFilter {
     #[getter]
     fn probability(&self) -> Option<f64> {
         match &self.inner.filter {
-            FilterType::ExactSet(_) => None,
+            FilterType::ExactSet(_) | FilterType::Xxh64Set(_) => None,
             FilterType::Bloom { probability, .. } => Some(*probability),
         }
     }
@@ -634,7 +639,7 @@ fn build_inserted_rows_filter(
     probability: Option<f64>,
 ) -> PyResult<KeyExistenceFilter> {
     let filter = match kind {
-        "exact" => {
+        "exact" | "exact-xxh64" => {
             if !payload.len().is_multiple_of(8) {
                 return Err(PyValueError::new_err(format!(
                     "exact inserted_rows_filter payload length must be a multiple of 8, got {}",
@@ -645,7 +650,11 @@ fn build_inserted_rows_filter(
             for chunk in payload.as_chunks::<8>().0 {
                 hashes.insert(u64::from_le_bytes(*chunk));
             }
-            FilterType::ExactSet(hashes)
+            if kind == "exact" {
+                FilterType::ExactSet(hashes)
+            } else {
+                FilterType::Xxh64Set(hashes)
+            }
         }
         "bloom" => {
             if payload.is_empty() {
@@ -678,7 +687,7 @@ fn build_inserted_rows_filter(
         }
         other => {
             return Err(PyValueError::new_err(format!(
-                "inserted_rows_filter kind must be 'exact' or 'bloom', got {other}"
+                "inserted_rows_filter kind must be 'exact-xxh64', 'exact' or 'bloom', got {other}"
             )));
         }
     };

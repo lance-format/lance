@@ -3,6 +3,7 @@
 
 use super::*;
 use lance_datagen::ArrayGeneratorExt;
+use lance_table::format::key_existence::FilterType;
 
 #[rstest::rstest]
 #[case::more_output_rows(WhenMatched::UpdateAll, true, false)]
@@ -1077,6 +1078,89 @@ async fn test_transaction_inserted_rows_filter_roundtrip(
         panic!("Expected Operation::Update");
     };
     assert_eq!(inserted_rows_filter, &expected);
+}
+
+/// Every merge_insert write path either records its inserted keys exactly or
+/// claims none: the full-schema write, the indexed job, the update-only
+/// patch and the delete of unmatched targets.
+#[rstest::rstest]
+#[case::scan_insert(false, WhenMatched::UpdateAll, true, false, Some(1))]
+#[case::indexed_insert(true, WhenMatched::UpdateAll, true, false, Some(1))]
+#[case::scan_update_only(false, WhenMatched::UpdateAll, false, false, None)]
+#[case::indexed_update_only(true, WhenMatched::UpdateAll, false, false, None)]
+#[case::delete_unmatched_targets(false, WhenMatched::DoNothing, false, true, None)]
+#[tokio::test]
+async fn test_inserted_rows_filter_kind_on_each_write_path(
+    #[case] use_index: bool,
+    #[case] matched: WhenMatched,
+    #[case] insert: bool,
+    #[case] delete_by_source: bool,
+    #[case] exact_keys: Option<usize>,
+) {
+    let key = Field::new("id", DataType::UInt32, false).with_metadata(HashMap::from([(
+        lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY.to_owned(),
+        "true".to_owned(),
+    )]));
+    let schema = Arc::new(Schema::new(vec![
+        key,
+        Field::new("value", DataType::UInt32, false),
+    ]));
+    let batch = |ids: Vec<u32>| {
+        let values = vec![7; ids.len()];
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from(ids)),
+                Arc::new(UInt32Array::from(values)),
+            ],
+        )
+        .unwrap()
+    };
+    let mut dataset = InsertBuilder::new("memory://")
+        .execute(vec![batch(vec![0, 1, 2])])
+        .await
+        .unwrap();
+    if use_index {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let mut builder = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()]).unwrap();
+    builder.when_matched(matched).when_not_matched(if insert {
+        WhenNotMatched::InsertAll
+    } else {
+        WhenNotMatched::DoNothing
+    });
+    if delete_by_source {
+        builder.when_not_matched_by_source(WhenNotMatchedBySource::Delete);
+    }
+    let staged = builder
+        .try_build()
+        .unwrap()
+        .execute_uncommitted_batches(vec![batch(vec![1, 3])])
+        .await
+        .unwrap();
+    match (exact_keys, &staged.inserted_rows_filter) {
+        (Some(keys), Some(filter)) => match &filter.filter {
+            FilterType::Xxh64Set(hashes) => assert_eq!(hashes.len(), keys),
+            other => panic!("expected an exact key set, got {other:?}"),
+        },
+        (Some(_), None) => panic!("expected an exact key set, got no filter"),
+        // Claiming no key is either no filter or an empty Bloom filter, which
+        // readers never take as proof that nothing was inserted.
+        (None, None) => {}
+        (None, Some(filter)) => match &filter.filter {
+            FilterType::Bloom { bitmap, .. } => assert!(bitmap.iter().all(|&byte| byte == 0)),
+            other => panic!("expected no claimed key, got {other:?}"),
+        },
+    }
 }
 
 /// Test that two merge insert operations on the same existing key conflict.

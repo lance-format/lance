@@ -44,6 +44,7 @@
 //! when the manifest carries no MemWAL or another one.
 
 mod api;
+pub mod compaction;
 mod hnsw;
 pub mod index;
 mod manifest;
@@ -289,6 +290,12 @@ pub use api::{
     DatasetMemWalExt, InitializeMemWalBuilder, validate_maintained_indexes,
     validate_maintained_indexes_with,
 };
+pub use compaction::{
+    ByReferenceCompactionPlan, ByReferenceCompactionTask, ByReferenceTaskResult,
+    ByReferenceTaskStats, CompactByReferenceOutcome, CompactByReferenceStats,
+    CompactByReferenceTimings, CompactSsTablesByReference, IndexAdoptionOutcomes, KeysSource,
+    commit_compaction_by_reference,
+};
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};
 pub use manifest::ShardManifestStore;
 pub use memtable::scanner::MemTableScanner;
@@ -298,8 +305,8 @@ pub use sharding::{
     evaluate_sharding_spec_with_source_columns,
 };
 pub use wal::{
-    BatchDurableWatcher, WalAppendResult, WalAppender, WalEntry, WalEntryData, WalFlushFailure,
-    WalFlushResult, WalFlusher, WalReadEntry, WalTailer, fence_shard,
+    BatchDurableWatcher, WalAppendResult, WalAppender, WalCompression, WalEntry, WalEntryData,
+    WalFlushFailure, WalFlushResult, WalFlusher, WalReadEntry, WalTailer, fence_shard,
 };
 pub use write::FreezeFence;
 pub use write::ShardWriter;

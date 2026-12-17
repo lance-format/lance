@@ -1,0 +1,2325 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int32Type, UInt8Type, UInt32Type, UInt64Type};
+use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use chrono::Utc;
+use futures::TryStreamExt;
+use lance_core::datatypes::BlobKind;
+use lance_core::{Error, ROW_ID};
+use lance_file::version::LanceFileVersion;
+use lance_index::IndexType;
+use lance_index::mem_wal::{CompactedSsTable, SsTable};
+use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
+use lance_table::feature_flags::{FLAG_MEM_WAL_GENERATION_ROOT_BASES, MANAGED_BLOBS_META_KEY};
+use uuid::Uuid;
+
+use super::*;
+use crate::dataset::cleanup::{CleanupPolicyBuilder, RemovalStats, cleanup_old_versions};
+use crate::dataset::mem_wal::util::sstable_uri;
+use crate::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched};
+use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
+use crate::index::{CreateIndexBuilder, DatasetIndexExt};
+
+fn base_schema() -> Arc<ArrowSchema> {
+    let id = Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+        "lance-schema:unenforced-primary-key".to_string(),
+        "true".to_string(),
+    )]));
+    Arc::new(ArrowSchema::new(vec![
+        id,
+        Field::new("name", DataType::Utf8, true),
+    ]))
+}
+
+fn base_batch(ids: &[i32], prefix: &str) -> RecordBatch {
+    RecordBatch::try_new(
+        base_schema(),
+        vec![
+            Arc::new(Int32Array::from(ids.to_vec())),
+            Arc::new(StringArray::from(
+                ids.iter()
+                    .map(|id| format!("{prefix}_{id}"))
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+/// A write applied through a [`ShardWriter`]: a put of rows or a delete of keys.
+enum Op {
+    Put(RecordBatch),
+    Delete(RecordBatch),
+}
+
+/// `rows` in order, as puts of `(id, Some(name))` and deletes of `(id, None)`.
+fn ops(rows: &[(i32, Option<&str>)]) -> Vec<Op> {
+    rows.chunk_by(|a, b| a.1.is_some() == b.1.is_some())
+        .map(|run| {
+            let ids: ArrayRef = Arc::new(Int32Array::from(
+                run.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            ));
+            if run[0].1.is_some() {
+                let names: ArrayRef = Arc::new(StringArray::from(
+                    run.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+                ));
+                Op::Put(RecordBatch::try_new(base_schema(), vec![ids, names]).unwrap())
+            } else {
+                let keys = Arc::new(ArrowSchema::new(vec![base_schema().field(0).clone()]));
+                Op::Delete(RecordBatch::try_new(keys, vec![ids]).unwrap())
+            }
+        })
+        .collect()
+}
+
+/// Apply `ops` to shard `shard_id` of `base` through a [`ShardWriter`] and
+/// flush them as the shard's next generation, `generation`. Tests read the
+/// SSTable the MemWAL itself writes, not one built to resemble it.
+async fn flush(base: &Dataset, shard_id: Uuid, generation: u64, ops: Vec<Op>) -> SsTable {
+    let config =
+        ShardWriterConfig::new(shard_id).with_max_wal_flush_interval(Duration::from_millis(5));
+    let writer = base.mem_wal_writer(shard_id, config).await.unwrap();
+    for op in ops {
+        match op {
+            Op::Put(batch) => writer.put(vec![batch]).await.unwrap(),
+            Op::Delete(keys) => writer.delete(vec![keys]).await.unwrap(),
+        };
+    }
+    let fence = writer.force_freeze_active().await.unwrap();
+    assert_eq!(fence.frozen_generation(), Some(generation));
+    fence.wait().await.unwrap();
+    let manifest = writer.manifest().await.unwrap().unwrap();
+    writer.close().await.unwrap();
+    let flushed = manifest
+        .sstables
+        .iter()
+        .find(|sstable| sstable.generation == generation)
+        .unwrap();
+    // Unmeasured, so batching follows the key counts the tests state.
+    SsTable::unmeasured(generation, flushed.path.clone())
+}
+
+async fn write(uri: &str, batch: RecordBatch, params: Option<WriteParams>) -> Dataset {
+    let schema = batch.schema();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    Dataset::write(reader, uri, params).await.unwrap()
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    base_uri: String,
+    dir_id: String,
+    shard_id: Uuid,
+}
+
+impl Fixture {
+    async fn new(base_ids: &[i32]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", dir.path().to_str().unwrap());
+        let mut base = write(&base_uri, base_batch(base_ids, "base"), None).await;
+        base.initialize_mem_wal().execute().await.unwrap();
+        let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+        Self {
+            _dir: dir,
+            base_uri,
+            dir_id,
+            shard_id: Uuid::new_v4(),
+        }
+    }
+
+    /// Flush `rows` as generation `generation` of the fixture's shard.
+    async fn sstable(&self, generation: u64, rows: &[(i32, Option<&str>)]) -> SsTable {
+        let base = self.base().await;
+        flush(&base, self.shard_id, generation, ops(rows)).await
+    }
+
+    async fn base(&self) -> Arc<Dataset> {
+        Arc::new(Dataset::open(&self.base_uri).await.unwrap())
+    }
+
+    async fn compact(&self, sstables: Vec<SsTable>) -> Result<CompactByReferenceOutcome> {
+        CompactSsTablesByReference::new(self.base().await, &self.dir_id, self.shard_id, sstables)
+            .execute()
+            .await
+    }
+
+    async fn rows(&self) -> Vec<(i32, Option<String>)> {
+        let batch = self.base().await.scan().try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let names = batch["name"].as_string::<i32>();
+        let mut rows: Vec<_> = (0..batch.num_rows())
+            .map(|i| {
+                (
+                    ids.value(i),
+                    names.is_valid(i).then(|| names.value(i).to_string()),
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    async fn base_data_files(&self) -> usize {
+        std::fs::read_dir(format!("{}/data", self.base_uri))
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+}
+
+fn named(rows: &[(i32, &str)]) -> Vec<(i32, Option<String>)> {
+    rows.iter()
+        .map(|(id, name)| (*id, Some(name.to_string())))
+        .collect()
+}
+
+#[tokio::test]
+async fn test_adopts_sstables_with_upserts_and_deletes() {
+    let fixture = Fixture::new(&[1, 2, 3, 4, 5]).await;
+    let gen1 = fixture
+        .sstable(
+            1,
+            &[
+                (1, Some("gen1_1")),
+                (2, Some("gen1_2")),
+                (3, None),
+                (6, Some("gen1_6")),
+            ],
+        )
+        .await;
+    let gen2 = fixture
+        .sstable(2, &[(2, Some("gen2_2")), (6, None), (7, Some("gen2_7"))])
+        .await;
+    let data_files_before = fixture.base_data_files().await;
+
+    let outcome = fixture.compact(vec![gen2, gen1]).await.unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.compacted_generation, 2);
+    assert_eq!(stats.adopted_fragments, 2);
+    // gen1 keeps 1; gen2 keeps 2 and 7. 2 and 6 of gen1 are superseded, and
+    // both tombstones are hidden.
+    assert_eq!(stats.adopted_rows, 3);
+    assert_eq!(stats.deleted_sstable_rows, 4);
+    // Base rows 1, 2, and 3 are replaced or deleted.
+    assert_eq!(stats.deleted_base_rows, 3);
+
+    assert_eq!(
+        fixture.rows().await,
+        named(&[
+            (1, "gen1_1"),
+            (2, "gen2_2"),
+            (4, "base_4"),
+            (5, "base_5"),
+            (7, "gen2_7"),
+        ])
+    );
+    // No row was rewritten into the base's own data directory.
+    assert_eq!(fixture.base_data_files().await, data_files_before);
+
+    let base = fixture.base().await;
+    let adopted: Vec<_> = base
+        .manifest()
+        .fragments
+        .iter()
+        .filter(|fragment| fragment.files[0].base_id.is_some())
+        .collect();
+    assert_eq!(adopted.len(), 2);
+    for fragment in adopted {
+        let file = &fragment.files[0];
+        let base_path = &base.manifest().base_paths[&file.base_id.unwrap()];
+        assert!(is_mem_wal_base(base_path), "{base_path:?}");
+        assert!(
+            base_path.path.ends_with("/data")
+                && base_path.path.contains(&fixture.shard_id.to_string()),
+            "{base_path:?}"
+        );
+        assert!(!file.path.contains('/'), "{}", file.path);
+        // `_tombstone` is hidden from the base.
+        assert_eq!(file.fields.last(), Some(&TOMBSTONE_FIELD_ID));
+    }
+    let details = base.mem_wal_index_details().await.unwrap().unwrap();
+    assert_eq!(
+        details.compacted_sstables,
+        vec![CompactedSsTable::new(fixture.shard_id, 2)]
+    );
+}
+
+#[tokio::test]
+async fn test_skips_generations_already_compacted() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(1, Some("gen1_1"))]).await;
+    fixture.compact(vec![gen1.clone()]).await.unwrap();
+    let rows = fixture.rows().await;
+
+    let outcome = fixture.compact(vec![gen1]).await.unwrap();
+    assert_eq!(
+        outcome,
+        CompactByReferenceOutcome::Skipped {
+            compacted_generation: 1
+        }
+    );
+    assert_eq!(fixture.rows().await, rows);
+}
+
+#[tokio::test]
+async fn test_second_pass_replaces_adopted_rows() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
+    fixture.compact(vec![gen1]).await.unwrap();
+    let gen2 = fixture.sstable(2, &[(2, Some("gen2_2")), (1, None)]).await;
+    fixture.compact(vec![gen2]).await.unwrap();
+    assert_eq!(fixture.rows().await, named(&[(2, "gen2_2")]));
+}
+
+#[tokio::test]
+async fn test_rejects_generation_gap() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(1, Some("gen1_1"))]).await;
+    fixture.sstable(2, &[(1, Some("gen2_1"))]).await;
+    let gen3 = fixture.sstable(3, &[(1, Some("gen3_1"))]).await;
+    let error = fixture.compact(vec![gen1, gen3]).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn test_rejects_stable_row_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = format!("{}/base", dir.path().to_str().unwrap());
+    let params = WriteParams {
+        enable_stable_row_ids: true,
+        ..Default::default()
+    };
+    let mut base = write(&base_uri, base_batch(&[1], "base"), Some(params)).await;
+    base.initialize_mem_wal().execute().await.unwrap();
+    let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+    let error = CompactSsTablesByReference::new(
+        Arc::new(base),
+        dir_id,
+        Uuid::new_v4(),
+        vec![SsTable::unmeasured(1, "abcd0123_gen_1".to_string())],
+    )
+    .execute()
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+}
+
+const PAYLOAD_BYTES: usize = 100 * 1024;
+
+fn managed_schema() -> Arc<ArrowSchema> {
+    Arc::new(ArrowSchema::new(vec![
+        base_schema().field(0).clone(),
+        crate::blob_field("blob", true),
+    ]))
+}
+
+/// Rows `(id, fill)`, each with a payload above the inline cutoff and below the
+/// dedicated one, so a table write stores it as a Managed object under
+/// `_blobs/` and a MemWAL flush packs it into a sidecar under `data/`.
+fn managed_batch(rows: &[(i32, u8)]) -> RecordBatch {
+    let mut blobs = crate::BlobArrayBuilder::new(rows.len());
+    for (_, fill) in rows {
+        blobs.push_bytes(vec![*fill; PAYLOAD_BYTES]).unwrap();
+    }
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int32Array::from(
+            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        )),
+        blobs.finish().unwrap(),
+    ];
+    RecordBatch::try_new(managed_schema(), columns).unwrap()
+}
+
+fn v2_2() -> Option<WriteParams> {
+    Some(WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    })
+}
+
+/// A base table holding `(1, 1)` and `(5, 5)` with `managed` blobs, and a
+/// MemWAL on it.
+async fn blob_fixture(managed: bool) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = format!("{}/base", dir.path().to_str().unwrap());
+    let batch = managed_batch(&[(1, 1), (5, 5)]);
+    let schema = Arc::new(
+        managed_schema()
+            .as_ref()
+            .clone()
+            .with_metadata(HashMap::from([(
+                MANAGED_BLOBS_META_KEY.to_string(),
+                managed.to_string(),
+            )])),
+    );
+    let batch = RecordBatch::try_new(schema, batch.columns().to_vec()).unwrap();
+    let mut base = write(&base_uri, batch, v2_2()).await;
+    assert_eq!(base.manifest().has_managed_blobs(), managed);
+    base.initialize_mem_wal().execute().await.unwrap();
+    let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+    Fixture {
+        _dir: dir,
+        base_uri,
+        dir_id,
+        shard_id: Uuid::new_v4(),
+    }
+}
+
+impl Fixture {
+    /// Flush `rows` of `(id, fill)` as generation `generation`.
+    async fn blob_sstable(&self, generation: u64, rows: &[(i32, u8)]) -> SsTable {
+        let base = self.base().await;
+        flush(
+            &base,
+            self.shard_id,
+            generation,
+            vec![Op::Put(managed_batch(rows))],
+        )
+        .await
+    }
+}
+
+/// A Managed base table holding `(1, 1)` and `(5, 5)` and the generation 1
+/// the MemWAL flushed for `(1, 3)` and `(2, 2)`.
+async fn managed_fixture() -> (Fixture, SsTable) {
+    let fixture = blob_fixture(true).await;
+    let gen1 = fixture.blob_sstable(1, &[(1, 3), (2, 2)]).await;
+    let sstable = Dataset::open(&fixture.sstable_uri(&gen1.path))
+        .await
+        .unwrap();
+    assert!(sstable.manifest().has_managed_blobs());
+    // The MemWAL packs payloads beside the data file, never under `_blobs/`.
+    let payloads = fixture.payloads(&fixture.sstable_uri(&gen1.path));
+    assert!(!payloads.is_empty());
+    assert!(
+        payloads.iter().all(|name| name.starts_with("data/")),
+        "{payloads:?}"
+    );
+    (fixture, gen1)
+}
+
+impl Fixture {
+    fn sstable_uri(&self, folder: &str) -> String {
+        sstable_uri(&self.base_uri, &self.dir_id, &self.shard_id, folder)
+    }
+
+    /// Blob payload objects under `dir`, relative to it: everything under
+    /// `_blobs/`, and the `.blob` sidecars under `data/`.
+    fn payloads(&self, dir: &str) -> Vec<String> {
+        let root = std::path::Path::new(dir);
+        let mut names = Vec::new();
+        let mut pending = vec![root.join("_blobs"), root.join("data")];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                let name = path.strip_prefix(root).unwrap().display().to_string();
+                if name.starts_with("_blobs/") || name.ends_with(".blob") {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
+    /// `(id, descriptor kind, descriptor blob_id)` of every visible row.
+    async fn descriptors(&self) -> Vec<(i32, u8, u32)> {
+        let batch = self
+            .base()
+            .await
+            .scan()
+            .project(&["id", "blob"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let blob = batch["blob"].as_struct();
+        let kinds = blob.column(0).as_primitive::<UInt8Type>();
+        let blob_ids = blob.column(3).as_primitive::<UInt32Type>();
+        let mut rows = (0..batch.num_rows())
+            .map(|i| (ids.value(i), kinds.value(i), blob_ids.value(i)))
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    }
+
+    /// `(id, first payload byte, payload length)` of every visible row.
+    async fn blobs(&self) -> Vec<(i32, u8, usize)> {
+        blobs_of(&self.base().await).await
+    }
+
+    async fn clean(&self) -> RemovalStats {
+        let base = self.base().await;
+        cleanup_old_versions(
+            &base,
+            CleanupPolicyBuilder::default()
+                .before_timestamp(Utc::now())
+                .delete_unverified(true)
+                .build(),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+/// `(id, first payload byte, payload length)` of every visible row of `base`.
+async fn blobs_of(base: &Arc<Dataset>) -> Vec<(i32, u8, usize)> {
+    let mut scanner = base.scan();
+    scanner.with_row_id().project(&["id"]).unwrap();
+    let batch = scanner.try_into_batch().await.unwrap();
+    let ids = batch["id"].as_primitive::<Int32Type>();
+    let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+    let mut rows = Vec::new();
+    for i in 0..batch.num_rows() {
+        let blob = base.take_blobs(&[row_ids.value(i)], "blob").await.unwrap();
+        let bytes = blob
+            .into_iter()
+            .next()
+            .flatten()
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        rows.push((ids.value(i), bytes[0], bytes.len()));
+    }
+    rows.sort();
+    rows
+}
+
+/// The MemWAL packs payloads into sidecars beside the data file, and a rewrite
+/// turns their descriptors into Managed references to the same sidecars. The
+/// sidecars must then outlive the adopted data file: cleanup after the rewrite
+/// once deleted them with it.
+#[tokio::test]
+async fn test_rewrite_and_cleanup_keep_adopted_blob_sidecars() {
+    let (fixture, gen1) = managed_fixture().await;
+    let sstable_dir = fixture.sstable_uri(&gen1.path);
+    let base_payloads = fixture.payloads(&fixture.base_uri);
+    let sstable_payloads = fixture.payloads(&sstable_dir);
+    assert!(!base_payloads.is_empty());
+    assert!(!sstable_payloads.is_empty());
+
+    fixture.compact(vec![gen1]).await.unwrap();
+    let expected = vec![
+        (1, 3, PAYLOAD_BYTES),
+        (2, 2, PAYLOAD_BYTES),
+        (5, 5, PAYLOAD_BYTES),
+    ];
+    assert_eq!(fixture.blobs().await, expected);
+    // No payload was copied: descriptors resolve to the SSTable's sidecars.
+    assert_eq!(fixture.payloads(&fixture.base_uri), base_payloads);
+    let base = fixture.base().await;
+    let generation_bases: Vec<_> = base
+        .manifest()
+        .base_paths
+        .values()
+        .filter(|base| is_mem_wal_base(base))
+        .collect();
+    let [generation] = generation_bases.as_slice() else {
+        panic!("{generation_bases:?}");
+    };
+    assert!(generation.is_dataset_root, "{generation:?}");
+    assert!(generation.remove_when_unreferenced, "{generation:?}");
+    assert_ne!(
+        base.manifest().writer_feature_flags & FLAG_MEM_WAL_GENERATION_ROOT_BASES,
+        0
+    );
+    assert_eq!(
+        base.manifest().reader_feature_flags & FLAG_MEM_WAL_GENERATION_ROOT_BASES,
+        0
+    );
+
+    let generation_id = generation.id;
+    let packed = BlobKind::Packed as u8;
+    let managed = BlobKind::Managed as u8;
+    let kinds = |descriptors: Vec<(i32, u8, u32)>| {
+        descriptors
+            .iter()
+            .map(|(id, kind, _)| (*id, *kind))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        kinds(fixture.descriptors().await),
+        vec![(1, packed), (2, packed), (5, managed)]
+    );
+
+    // A rewrite moves the rows into the base's own `data/`. Their descriptors
+    // keep naming the generation base, which the rewritten file lists, so the
+    // commit that drops the adopted data file keeps the base.
+    let mut base = (*base).clone();
+    compact_files(&mut base, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    let base = fixture.base().await;
+    let files: Vec<_> = base
+        .manifest()
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter())
+        .collect();
+    assert!(files.iter().all(|file| file.base_id.is_none()), "{files:?}");
+    assert!(
+        files
+            .iter()
+            .any(|file| file.managed_base_ids == vec![generation_id]),
+        "{files:?}"
+    );
+    assert!(base.manifest().base_paths.contains_key(&generation_id));
+    assert_eq!(fixture.blobs().await, expected);
+    // Generation rows now name their base explicitly; the root row does not.
+    let with_base = BlobKind::ManagedWithBase as u8;
+    let descriptors = fixture.descriptors().await;
+    assert_eq!(
+        kinds(descriptors.clone()),
+        vec![(1, with_base), (2, with_base), (5, managed)]
+    );
+    assert_eq!(descriptors[0].2, generation_id);
+    assert_eq!(descriptors[1].2, generation_id);
+
+    // Cleanup of every older version leaves the adopted data file
+    // unreferenced, and keeps the sidecars the rewritten descriptors name.
+    fixture.clean().await;
+    assert_eq!(fixture.payloads(&sstable_dir), sstable_payloads);
+    assert_eq!(fixture.blobs().await, expected);
+    let rewritten = fixture.base().await.version().version;
+
+    // Once no file lists it, the commit that rewrites the last one removes
+    // the base, and cleanup then reclaims the generation's payloads.
+    let mut base = (*fixture.base().await).clone();
+    base.delete("id IN (1, 2)").await.unwrap();
+    compact_files(&mut base, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    let base = fixture.base().await;
+    assert!(
+        base.manifest()
+            .fragments
+            .iter()
+            .flat_map(|fragment| fragment.files.iter())
+            .all(|file| file.managed_base_ids.is_empty())
+    );
+    assert!(!base.manifest().base_paths.contains_key(&generation_id));
+    let remaining = vec![(5, 5, PAYLOAD_BYTES)];
+    assert_eq!(fixture.blobs().await, remaining);
+
+    // A retained older version still names the base through its kind 5
+    // descriptors, so cleanup of every other version keeps the payloads.
+    let latest = base.version().version;
+    let others: Vec<u64> = base
+        .versions()
+        .await
+        .unwrap()
+        .iter()
+        .map(|version| version.version)
+        .filter(|version| *version != rewritten && *version != latest)
+        .collect();
+    assert!(!others.is_empty());
+    cleanup_old_versions(
+        &base,
+        CleanupPolicyBuilder::default()
+            .versions(others)
+            .unwrap()
+            .delete_unverified(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.payloads(&sstable_dir), sstable_payloads);
+    let retained = Arc::new(base.checkout_version(rewritten).await.unwrap());
+    assert_eq!(blobs_of(&retained).await, expected);
+
+    fixture.clean().await;
+    assert!(fixture.payloads(&sstable_dir).is_empty());
+    assert_eq!(fixture.blobs().await, remaining);
+}
+
+/// A generation flushed before the table enabled Managed blobs keeps the
+/// `data/` binding next to a managed generation's root binding.
+#[tokio::test]
+async fn test_adopts_managed_and_unmanaged_generations_together() {
+    let fixture = blob_fixture(false).await;
+    let gen1 = fixture.blob_sstable(1, &[(1, 3), (2, 2)]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.update_schema_metadata([(MANAGED_BLOBS_META_KEY, "true")])
+        .await
+        .unwrap();
+    assert!(base.manifest().has_managed_blobs());
+    let gen2 = fixture.blob_sstable(2, &[(6, 6)]).await;
+    for (sstable, managed) in [(&gen1, false), (&gen2, true)] {
+        let dataset = Dataset::open(&fixture.sstable_uri(&sstable.path))
+            .await
+            .unwrap();
+        assert_eq!(dataset.manifest().has_managed_blobs(), managed);
+    }
+
+    fixture
+        .compact(vec![gen1.clone(), gen2.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.blobs().await,
+        vec![
+            (1, 3, PAYLOAD_BYTES),
+            (2, 2, PAYLOAD_BYTES),
+            (5, 5, PAYLOAD_BYTES),
+            (6, 6, PAYLOAD_BYTES),
+        ]
+    );
+    let base = fixture.base().await;
+    let binding = |folder: &str| {
+        let name = mem_wal_base_name(&fixture.dir_id, &fixture.shard_id, folder);
+        base.manifest()
+            .base_paths
+            .values()
+            .find(|base| base.name.as_deref() == Some(name.as_str()))
+            .cloned()
+            .unwrap()
+    };
+    let managed = binding(&gen2.path);
+    assert!(managed.is_dataset_root, "{managed:?}");
+    assert!(managed.path.ends_with(gen2.path.as_str()), "{managed:?}");
+    let unmanaged = binding(&gen1.path);
+    assert!(!unmanaged.is_dataset_root, "{unmanaged:?}");
+    assert!(
+        unmanaged.path.ends_with(&format!("{}/data", gen1.path)),
+        "{unmanaged:?}"
+    );
+    assert!(unmanaged.remove_when_unreferenced, "{unmanaged:?}");
+}
+
+/// A base bound to a managed SSTable's `data/` directory, as an earlier build
+/// registered it, cannot resolve its Managed blobs and is not adopted into.
+#[tokio::test]
+async fn test_rejects_data_binding_for_managed_sstable() {
+    let (fixture, gen1) = managed_fixture().await;
+    let name = mem_wal_base_name(&fixture.dir_id, &fixture.shard_id, &gen1.path);
+    let base = fixture.base().await;
+    base.add_bases(
+        vec![BasePath::new(
+            0,
+            format!("{}/data", fixture.sstable_uri(&gen1.path)),
+            Some(name),
+            false,
+        )],
+        None,
+    )
+    .await
+    .unwrap();
+    let error = fixture.compact(vec![gen1]).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn test_cleanup_reclaims_payloads_of_merged_generation() {
+    let (fixture, gen1) = managed_fixture().await;
+    let sstable_dir = fixture.sstable_uri(&gen1.path);
+    let gen2 = fixture.blob_sstable(2, &[(3, 4)]).await;
+    let gen2_dir = fixture.sstable_uri(&gen2.path);
+    let gen2_payloads = fixture.payloads(&gen2_dir);
+    assert!(!gen2_payloads.is_empty());
+
+    // Merge generation 1 by copy, as `merge_insert` does, then mark it compacted.
+    let sstable = Arc::new(Dataset::open(&sstable_dir).await.unwrap());
+    let batches: Vec<RecordBatch> = sstable
+        .scan_blobs_as_logical()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let batches: Vec<RecordBatch> = batches
+        .into_iter()
+        .map(|batch| {
+            let schema = batch.schema();
+            batch
+                .project(&[
+                    schema.index_of("id").unwrap(),
+                    schema.index_of("blob").unwrap(),
+                ])
+                .unwrap()
+        })
+        .collect();
+    let schema = batches[0].schema();
+    let mut job =
+        MergeInsertBuilder::try_new(fixture.base().await, vec!["id".to_string()]).unwrap();
+    job.when_matched(WhenMatched::UpdateAll);
+    job.try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            batches.into_iter().map(Ok),
+            schema,
+        )))
+        .await
+        .unwrap();
+    let base = fixture.base().await;
+    let transaction = Transaction::new(
+        base.manifest().version,
+        Operation::UpdateMemWalState {
+            dir_id: fixture.dir_id.clone(),
+            compacted_sstables: vec![CompactedSsTable::new(fixture.shard_id, 1)],
+        },
+        None,
+    );
+    CommitBuilder::new(base).execute(transaction).await.unwrap();
+    assert_eq!(
+        fixture.blobs().await,
+        vec![
+            (1, 3, PAYLOAD_BYTES),
+            (2, 2, PAYLOAD_BYTES),
+            (5, 5, PAYLOAD_BYTES),
+        ]
+    );
+
+    // Generation 1's sidecars are no longer referenced; generation 2 is not
+    // yet covered, so its sidecar stays.
+    fixture.clean().await;
+    assert!(fixture.payloads(&sstable_dir).is_empty());
+    assert_eq!(fixture.payloads(&gen2_dir), gen2_payloads);
+    assert_eq!(
+        fixture.blobs().await,
+        vec![
+            (1, 3, PAYLOAD_BYTES),
+            (2, 2, PAYLOAD_BYTES),
+            (5, 5, PAYLOAD_BYTES),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_column_added_after_flush_reads_null() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
+    // The new column takes the next field id, the one `_tombstone` has in the
+    // SSTable, so it must not read the tombstone flags.
+    let mut base = (*fixture.base().await).clone();
+    let added = ArrowSchema::new(vec![Field::new("score", DataType::Int32, true)]);
+    base.add_columns(NewColumnTransform::AllNulls(Arc::new(added)), None, None)
+        .await
+        .unwrap();
+
+    fixture.compact(vec![gen1]).await.unwrap();
+    let batch = fixture
+        .base()
+        .await
+        .scan()
+        .filter("id = 2")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch["score"].null_count(), 1);
+}
+
+#[tokio::test]
+async fn test_adopts_compatible_btree_segment() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["name"],
+        IndexType::BTree,
+        Some("name_idx".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    // The writer builds the generation's segment when it flushes.
+    base.update_mem_wal_maintained_indexes(Some(vec!["name_idx".to_string()]))
+        .await
+        .unwrap();
+
+    let gen1 = fixture
+        .sstable(1, &[(3, Some("gen1_3")), (4, Some("gen1_4"))])
+        .await;
+
+    let outcome = fixture.compact(vec![gen1]).await.unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.adopted_index_segments, 1);
+    assert_eq!(
+        stats.index_adoption,
+        IndexAdoptionOutcomes {
+            adopted: 1,
+            ..Default::default()
+        }
+    );
+    // The adoption is its own commit, right after the pass's.
+    assert_eq!(stats.index_version, Some(stats.version + 1));
+
+    let base = fixture.base().await;
+    assert_eq!(base.version().version, stats.version + 1);
+    let segments: Vec<_> = base
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|index| index.name == "name_idx")
+        .cloned()
+        .collect();
+    assert_eq!(segments.len(), 2);
+    let covered: RoaringBitmap = segments
+        .iter()
+        .filter_map(|segment| segment.fragment_bitmap.clone())
+        .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap);
+    let all: RoaringBitmap = base
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect();
+    assert_eq!(covered, all);
+
+    let batch = base
+        .scan()
+        .filter("name = 'gen1_4'")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        batch["id"].as_primitive::<Int32Type>().values().to_vec(),
+        vec![4]
+    );
+}
+
+#[tokio::test]
+async fn test_merges_a_pass_s_btree_segments_into_one() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["name"],
+        IndexType::BTree,
+        Some("name_idx".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    // The writer builds the generation's segment when it flushes.
+    base.update_mem_wal_maintained_indexes(Some(vec!["name_idx".to_string()]))
+        .await
+        .unwrap();
+
+    let mut sstables = Vec::new();
+    for (generation, rows) in [
+        (1, vec![(3, Some("gen1_3")), (4, Some("gen1_4"))]),
+        (2, vec![(5, Some("gen2_5")), (6, Some("gen2_6"))]),
+    ] {
+        sstables.push(fixture.sstable(generation, &rows).await);
+    }
+
+    let outcome = fixture.compact(sstables).await.unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.adopted_fragments, 2);
+    assert_eq!(stats.adopted_index_segments, 2);
+
+    // The base segment plus one segment for the whole pass.
+    let base = fixture.base().await;
+    let segments = base.load_indices_by_name("name_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    let covered: RoaringBitmap = segments
+        .iter()
+        .filter_map(|segment| segment.fragment_bitmap.clone())
+        .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap);
+    let all: RoaringBitmap = base
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect();
+    assert_eq!(covered, all);
+
+    for (name, id) in [("gen1_4", 4), ("gen2_5", 5), ("base_1", 1)] {
+        let batch = base
+            .scan()
+            .filter(&format!("name = '{name}'"))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().to_vec(),
+            vec![id],
+            "{name}"
+        );
+    }
+}
+
+impl Fixture {
+    /// Index `name` as `name_idx`, a MemWAL-maintained index.
+    async fn index_names(&self) {
+        let mut base = (*self.base().await).clone();
+        base.create_index(
+            &["name"],
+            IndexType::BTree,
+            Some("name_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        base.update_mem_wal_maintained_indexes(Some(vec!["name_idx".to_string()]))
+            .await
+            .unwrap();
+    }
+
+    /// Append base rows that no index covers yet, returning that version.
+    async fn append_unindexed(&self, ids: &[i32]) -> Dataset {
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        write(&self.base_uri, base_batch(ids, "late"), Some(params)).await
+    }
+
+    /// Commit a pass over generation 1 holding `rows` without adopting its
+    /// index segments. Returns the plan and the pass's version, from which a
+    /// test adopts them after a concurrent commit.
+    async fn commit_without_adoption(
+        &self,
+        rows: &[(i32, Option<&str>)],
+    ) -> (ByReferenceCompactionPlan, Dataset) {
+        let gen1 = self.sstable(1, rows).await;
+        let plan = plan_for(self, self.base().await, vec![gen1])
+            .adopt_indexes(false)
+            .plan()
+            .await
+            .unwrap()
+            .unwrap();
+        let results = run_tasks(self, &plan).await;
+        let outcome = commit_compaction_by_reference(self.base().await, plan.clone(), results)
+            .await
+            .unwrap();
+        let CompactByReferenceOutcome::Committed(stats) = outcome else {
+            panic!("expected a commit, got {outcome:?}");
+        };
+        assert_eq!(stats.adopted_index_segments, 0);
+        let pass = self
+            .base()
+            .await
+            .checkout_version(stats.version)
+            .await
+            .unwrap();
+        (plan, pass)
+    }
+}
+
+/// Adopt `plan`'s index segments as the pass would have right after it
+/// committed `pass`.
+async fn adopt_late(plan: &ByReferenceCompactionPlan, pass: Dataset) -> IndexAdoptionOutcomes {
+    let mut outcomes = IndexAdoptionOutcomes::default();
+    let adopted: Vec<usize> = (0..plan.sstables.len()).collect();
+    adopt_index_segments(
+        pass,
+        &plan.sstables,
+        &adopted,
+        Duration::from_secs(30),
+        &mut outcomes,
+    )
+    .await
+    .unwrap();
+    outcomes
+}
+
+/// No fragment is in two segments of `name_idx`, and an indexed query for
+/// each name finds exactly its row.
+async fn assert_indexed_once(base: &Dataset, rows: &[(i32, &str)]) {
+    let mut covered = RoaringBitmap::new();
+    for segment in base.load_indices_by_name("name_idx").await.unwrap() {
+        let bitmap = segment.fragment_bitmap.clone().unwrap();
+        assert!(covered.is_disjoint(&bitmap), "{covered:?} and {bitmap:?}");
+        covered |= bitmap;
+    }
+    for (id, name) in rows {
+        let mut scan = base.scan();
+        scan.filter(&format!("name = '{name}'")).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().to_vec(),
+            vec![*id],
+            "{name}"
+        );
+    }
+    assert_eq!(base.count_rows(None).await.unwrap(), rows.len(), "{rows:?}");
+}
+
+#[tokio::test]
+async fn test_adoption_commutes_with_a_disjoint_catch_up() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let before = fixture.append_unindexed(&[5]).await;
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3")), (4, Some("gen1_4"))])
+        .await;
+    // A catch-up planned before the pass indexes only the appended fragment,
+    // and commits a same-name CreateIndex between the pass and its adoption.
+    // The two cover disjoint fragments, so the adoption rebases over it.
+    let mut catch_up = before;
+    catch_up
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let outcomes = adopt_late(&plan, pass).await;
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            adopted: 1,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_idx").await.unwrap().len(),
+        3
+    );
+    assert_indexed_once(
+        &base,
+        &[
+            (1, "base_1"),
+            (2, "base_2"),
+            (3, "gen1_3"),
+            (4, "gen1_4"),
+            (5, "late_5"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_two_adoptions_of_one_index_commute() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let (plan1, pass1) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3"))])
+        .await;
+    let gen2 = fixture.sstable(2, &[(4, Some("gen2_4"))]).await;
+    let plan2 = plan_for(&fixture, fixture.base().await, vec![gen2])
+        .adopt_indexes(false)
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    let results = run_tasks(&fixture, &plan2).await;
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan2.clone(), results)
+        .await
+        .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    let pass2 = fixture
+        .base()
+        .await
+        .checkout_version(stats.version)
+        .await
+        .unwrap();
+
+    // The second pass adopts first; the first pass's adoption, read before
+    // it, rebases over its same-name CreateIndex without a retry.
+    let adopted_once = IndexAdoptionOutcomes {
+        adopted: 1,
+        ..Default::default()
+    };
+    assert_eq!(adopt_late(&plan2, pass2).await, adopted_once);
+    assert_eq!(adopt_late(&plan1, pass1).await, adopted_once);
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_idx").await.unwrap().len(),
+        3
+    );
+    assert_indexed_once(
+        &base,
+        &[(1, "base_1"), (2, "base_2"), (3, "gen1_3"), (4, "gen2_4")],
+    )
+    .await;
+}
+
+/// An adoption races a merge of the index's other segments, in either order.
+async fn adoption_against_a_merge(merge_first: bool) {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let mut merger = fixture.append_unindexed(&[5]).await;
+    merger
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    // Read before the pass: the merge has no unindexed rows to add.
+    let merge = OptimizeOptions::merge(2).index_names(vec!["name_idx".to_string()]);
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3"))])
+        .await;
+    let outcomes = if merge_first {
+        merger.optimize_indices(&merge).await.unwrap();
+        adopt_late(&plan, pass).await
+    } else {
+        let outcomes = adopt_late(&plan, pass).await;
+        merger.optimize_indices(&merge).await.unwrap();
+        outcomes
+    };
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            adopted: 1,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_idx").await.unwrap().len(),
+        2
+    );
+    assert_indexed_once(
+        &base,
+        &[(1, "base_1"), (2, "base_2"), (3, "gen1_3"), (5, "late_5")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_adoption_commutes_with_an_earlier_merge() {
+    adoption_against_a_merge(true).await;
+}
+
+#[tokio::test]
+async fn test_a_merge_commutes_with_an_earlier_adoption() {
+    adoption_against_a_merge(false).await;
+}
+
+#[tokio::test]
+async fn test_adoption_keeps_a_btree_index_within_its_segment_bound() {
+    let fixture = Fixture::new(&[1]).await;
+    fixture.index_names().await;
+    let mut rows = vec![(1, "base_1".to_string())];
+    for generation in 1..=8u64 {
+        let id = generation as i32 + 1;
+        let name = format!("gen{generation}_{id}");
+        let sstable = fixture.sstable(generation, &[(id, Some(&name))]).await;
+        let outcome = fixture.compact(vec![sstable]).await.unwrap();
+        let CompactByReferenceOutcome::Committed(stats) = outcome else {
+            panic!("expected a commit, got {outcome:?}");
+        };
+        rows.push((id, name));
+        // The eighth pass would make nine segments, so it merges with the
+        // four smallest.
+        let (merged, segments) = if generation == 8 {
+            (4, 5)
+        } else {
+            (0, generation as usize + 1)
+        };
+        assert_eq!(stats.index_adoption.adopted, 1);
+        assert_eq!(stats.index_adoption.merged_segments, merged, "{generation}");
+        let base = fixture.base().await;
+        assert_eq!(
+            base.load_indices_by_name("name_idx").await.unwrap().len(),
+            segments,
+            "{generation}"
+        );
+    }
+    let rows: Vec<(i32, &str)> = rows.iter().map(|(id, name)| (*id, name.as_str())).collect();
+    assert_indexed_once(&*fixture.base().await, &rows).await;
+}
+
+/// A segment whose only fragment was deleted whole leaves the index with the
+/// delete, so it neither counts toward the bound nor joins a merge.
+#[tokio::test]
+async fn test_a_segment_whose_fragment_is_gone_leaves_the_bound() {
+    let fixture = Fixture::new(&[1]).await;
+    fixture.index_names().await;
+    for id in 10..17 {
+        let mut late = fixture.append_unindexed(&[id]).await;
+        late.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    let mut base = (*fixture.base().await).clone();
+    base.delete("id = 10").await.unwrap();
+    let segments = |base: Arc<Dataset>| async move {
+        base.load_indices_by_name("name_idx").await.unwrap().len()
+    };
+    assert_eq!(segments(fixture.base().await).await, 7);
+
+    let mut rows = vec![(1, "base_1".to_string())];
+    rows.extend((11..17).map(|id| (id, format!("late_{id}"))));
+    for (generation, (merged, after)) in [(1u64, (0, 8)), (2, (4, 5))] {
+        let id = generation as i32 + 1;
+        let name = format!("gen{generation}_{id}");
+        let sstable = fixture.sstable(generation, &[(id, Some(&name))]).await;
+        let outcome = fixture.compact(vec![sstable]).await.unwrap();
+        let CompactByReferenceOutcome::Committed(stats) = outcome else {
+            panic!("expected a commit, got {outcome:?}");
+        };
+        rows.push((id, name));
+        assert_eq!(stats.index_adoption.adopted, 1);
+        assert_eq!(stats.index_adoption.merged_segments, merged, "{generation}");
+        assert_eq!(segments(fixture.base().await).await, after, "{generation}");
+    }
+    let rows: Vec<(i32, &str)> = rows.iter().map(|(id, name)| (*id, name.as_str())).collect();
+    assert_indexed_once(&*fixture.base().await, &rows).await;
+}
+
+#[tokio::test]
+async fn test_adoption_appends_when_its_merge_loses_a_race() {
+    let fixture = Fixture::new(&[1]).await;
+    fixture.index_names().await;
+    let mut rows = vec![(1, "base_1".to_string())];
+    for id in 10..17 {
+        let mut late = fixture.append_unindexed(&[id]).await;
+        late.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        rows.push((id, format!("late_{id}")));
+    }
+    let mut merger = (*fixture.base().await).clone();
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3"))])
+        .await;
+    rows.push((3, "gen1_3".to_string()));
+    // The adoption reads eight segments and would merge four of them with
+    // its own. A merge of all eight lands first, so the adoption conflicts
+    // and retries as a plain append.
+    merger
+        .optimize_indices(&OptimizeOptions::merge(8).index_names(vec!["name_idx".to_string()]))
+        .await
+        .unwrap();
+
+    let outcomes = adopt_late(&plan, pass).await;
+    assert_eq!(outcomes.adopted, 1);
+    assert_eq!(outcomes.retries, 1);
+    assert_eq!(outcomes.merged_segments, 0);
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_idx").await.unwrap().len(),
+        2
+    );
+    let rows: Vec<(i32, &str)> = rows.iter().map(|(id, name)| (*id, name.as_str())).collect();
+    assert_indexed_once(&base, &rows).await;
+}
+
+/// A table whose `name` column has a B-tree and a full-text index, both
+/// maintained, with three full-text segments: the base rows', and one each for
+/// rows 5 and 6.
+async fn text_fixture() -> Fixture {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["name"],
+        IndexType::BTree,
+        Some("name_idx".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    base.create_index(
+        &["name"],
+        IndexType::Inverted,
+        Some("name_fts".to_string()),
+        &InvertedIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    base.update_mem_wal_maintained_indexes(Some(vec![
+        "name_idx".to_string(),
+        "name_fts".to_string(),
+    ]))
+    .await
+    .unwrap();
+    for id in [5, 6] {
+        let mut late = fixture.append_unindexed(&[id]).await;
+        late.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    fixture
+}
+
+/// Rebuild `segments` of `name_fts` into one by tokenizing their fragments
+/// again, as a maintenance host consolidates small full-text segments.
+async fn consolidate_fts(dataset: &Dataset, segments: Vec<IndexMetadata>) -> Transaction {
+    let fragments: Vec<u32> = segments
+        .iter()
+        .flat_map(|segment| segment.fragment_bitmap.clone().unwrap())
+        .collect();
+    let mut builder = dataset.clone();
+    let rebuilt = CreateIndexBuilder::new(
+        &mut builder,
+        &["name"],
+        IndexType::Inverted,
+        &InvertedIndexParams::default(),
+    )
+    .name("name_fts".to_string())
+    .replace(true)
+    .fragments(fragments)
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    Transaction::new(
+        dataset.manifest().version,
+        Operation::CreateIndex {
+            new_indices: vec![rebuilt],
+            removed_indices: segments,
+        },
+        None,
+    )
+}
+
+/// No fragment is in two segments of `name_fts`, and a full-text query for
+/// each row's id token finds exactly that row.
+async fn assert_text_indexed_once(base: &Dataset, ids: &[i32]) {
+    let mut covered = RoaringBitmap::new();
+    for segment in base.load_indices_by_name("name_fts").await.unwrap() {
+        let bitmap = segment.fragment_bitmap.clone().unwrap();
+        assert!(covered.is_disjoint(&bitmap), "{covered:?} and {bitmap:?}");
+        covered |= bitmap;
+    }
+    let fragments: RoaringBitmap = base
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.id() as u32)
+        .collect();
+    assert!(
+        fragments.is_subset(&covered),
+        "{fragments:?} and {covered:?}"
+    );
+    for id in ids {
+        let query = FullTextSearchQuery::new(id.to_string())
+            .with_column("name".to_string())
+            .unwrap();
+        let batch = base
+            .scan()
+            .full_text_search(query)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().to_vec(),
+            vec![*id],
+            "{id}"
+        );
+    }
+}
+
+/// Consolidating the small full-text segments and adopting a pass's segments
+/// commute in either order: they touch disjoint fragments and different
+/// segments of the index.
+#[rstest::rstest]
+#[case::consolidation_first(true)]
+#[case::adoption_first(false)]
+#[tokio::test]
+async fn test_fts_consolidation_commutes_with_adoption(#[case] consolidation_first: bool) {
+    let fixture = text_fixture().await;
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3"))])
+        .await;
+    let small: Vec<IndexMetadata> = pass
+        .load_indices_by_name("name_fts")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|segment| !segment.fragment_bitmap.as_ref().unwrap().contains(0))
+        .collect();
+    assert_eq!(small.len(), 2);
+    let consolidation = consolidate_fts(&pass, small).await;
+    let commit = |transaction| {
+        let pass = pass.clone();
+        async move {
+            CommitBuilder::new(Arc::new(pass))
+                .execute(transaction)
+                .await
+                .unwrap()
+        }
+    };
+
+    let outcomes = if consolidation_first {
+        commit(consolidation).await;
+        adopt_late(&plan, pass.clone()).await
+    } else {
+        let outcomes = adopt_late(&plan, pass.clone()).await;
+        commit(consolidation).await;
+        outcomes
+    };
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            adopted: 2,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_fts").await.unwrap().len(),
+        3
+    );
+    assert_text_indexed_once(&base, &[1, 2, 3, 5, 6]).await;
+    assert_indexed_once(
+        &base,
+        &[
+            (1, "base_1"),
+            (2, "base_2"),
+            (3, "gen1_3"),
+            (5, "late_5"),
+            (6, "late_6"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_adoption_skips_an_index_the_catch_up_covered() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3")), (4, Some("gen1_4"))])
+        .await;
+    // A catch-up after the pass indexes the adopted fragment itself.
+    let mut catch_up = (*fixture.base().await).clone();
+    catch_up
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let caught_up = catch_up.manifest().version;
+
+    let outcomes = adopt_late(&plan, pass).await;
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            skipped_overlap: 1,
+            retries: 1,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert_eq!(base.manifest().version, caught_up);
+    assert_indexed_once(
+        &base,
+        &[(1, "base_1"), (2, "base_2"), (3, "gen1_3"), (4, "gen1_4")],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_adoption_skips_an_index_whose_fragment_is_gone() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let before = fixture.append_unindexed(&[5]).await;
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3")), (4, Some("gen1_4"))])
+        .await;
+    // Deleting every row of the adopted fragment removes it. The adoption
+    // commutes with the disjoint catch-up but not with a removal of the
+    // fragment it covers, so it retries and finds the fragment gone.
+    let mut latest = (*fixture.base().await).clone();
+    latest.delete("id IN (3, 4)").await.unwrap();
+    let mut catch_up = before;
+    catch_up
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let outcomes = adopt_late(&plan, pass).await;
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            skipped_stale: 1,
+            retries: 1,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert_indexed_once(&base, &[(1, "base_1"), (2, "base_2"), (5, "late_5")]).await;
+}
+
+#[tokio::test]
+async fn test_adoption_skips_a_dropped_index() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3"))])
+        .await;
+    // A drop removes the segments without naming what it removes from, so
+    // the adoption retries and finds no index left to extend.
+    let mut latest = (*fixture.base().await).clone();
+    latest.drop_index("name_idx").await.unwrap();
+
+    let outcomes = adopt_late(&plan, pass).await;
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            skipped_stale: 1,
+            retries: 1,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert!(
+        base.load_indices_by_name("name_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn test_table_without_primary_key_adopts_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = format!("{}/base", dir.path().to_str().unwrap());
+    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "v",
+        DataType::Int32,
+        true,
+    )]));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))]).unwrap();
+    let mut base = write(&base_uri, batch.clone(), None).await;
+    base.initialize_mem_wal().execute().await.unwrap();
+    let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+    let shard_id = Uuid::new_v4();
+    let gen1 = flush(&base, shard_id, 1, vec![Op::Put(batch)]).await;
+
+    let outcome = CompactSsTablesByReference::new(Arc::new(base), dir_id, shard_id, vec![gen1])
+        .execute()
+        .await
+        .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.adopted_rows, 1);
+    assert_eq!(stats.deleted_base_rows, 0);
+    let base = Dataset::open(&base_uri).await.unwrap();
+    assert_eq!(base.count_rows(None).await.unwrap(), 2);
+}
+
+/// The id of the base registered for generation `sstable`, if it is still
+/// registered.
+fn generation_base(fixture: &Fixture, base: &Dataset, sstable: &SsTable) -> Option<u32> {
+    let name = mem_wal_base_name(&fixture.dir_id, &fixture.shard_id, &sstable.path);
+    base.manifest()
+        .base_paths
+        .values()
+        .find(|base| base.name.as_deref() == Some(name.as_str()))
+        .map(|base| base.id)
+}
+
+#[tokio::test]
+async fn test_superseding_a_generation_removes_its_base() {
+    let fixture = Fixture::new(&[1]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["name"],
+        IndexType::BTree,
+        Some("name_idx".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    // The writer builds the generation's segment when it flushes.
+    base.update_mem_wal_maintained_indexes(Some(vec!["name_idx".to_string()]))
+        .await
+        .unwrap();
+    let gen1 = fixture
+        .sstable(1, &[(2, Some("gen1_2")), (3, Some("gen1_3"))])
+        .await;
+    let CompactByReferenceOutcome::Committed(stats) =
+        fixture.compact(vec![gen1.clone()]).await.unwrap()
+    else {
+        panic!("expected a commit");
+    };
+    assert_eq!(stats.adopted_index_segments, 1);
+    let base = fixture.base().await;
+    let gen1_base = generation_base(&fixture, &base, &gen1).unwrap();
+    assert!(base.manifest().base_paths[&gen1_base].remove_when_unreferenced);
+    // Adopted and merged segments live under the table's own `_indices/`, so
+    // the data file is the generation base's only reference.
+    for segment in base.load_indices_by_name("name_idx").await.unwrap() {
+        assert_eq!(segment.base_id, None);
+    }
+    let adopted_version = base.manifest().version;
+
+    // Generation 2 replaces key 2 and deletes key 3, superseding every row
+    // generation 1 contributed, so its fragment and base go.
+    let gen2 = fixture.sstable(2, &[(2, Some("gen2_2")), (3, None)]).await;
+    let CompactByReferenceOutcome::Committed(stats) =
+        fixture.compact(vec![gen2.clone()]).await.unwrap()
+    else {
+        panic!("expected a commit");
+    };
+    assert_eq!(stats.removed_bases, 1);
+    let base = fixture.base().await;
+    assert_eq!(generation_base(&fixture, &base, &gen1), None);
+    let gen2_base = generation_base(&fixture, &base, &gen2).unwrap();
+    assert!(base.manifest().max_allocated_base_id >= Some(gen2_base));
+    assert_ne!(
+        base.manifest().writer_feature_flags
+            & lance_table::feature_flags::FLAG_NON_REUSABLE_BASE_IDS,
+        0
+    );
+    assert_eq!(fixture.rows().await, named(&[(1, "base_1"), (2, "gen2_2")]));
+
+    // The version that adopted generation 1 still reads it through its own base.
+    let old = base.checkout_version(adopted_version).await.unwrap();
+    assert_eq!(old.count_rows(None).await.unwrap(), 3);
+
+    // A later generation never takes the removed generation's id.
+    let gen3 = fixture.sstable(3, &[(4, Some("gen3_4"))]).await;
+    fixture.compact(vec![gen3.clone()]).await.unwrap();
+    let base = fixture.base().await;
+    let gen3_base = generation_base(&fixture, &base, &gen3).unwrap();
+    assert!(gen3_base > gen1_base.max(gen2_base), "{gen3_base}");
+}
+
+#[tokio::test]
+async fn test_rewriting_adopted_fragments_removes_their_bases() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
+    fixture.compact(vec![gen1.clone()]).await.unwrap();
+    let gen2 = fixture.sstable(2, &[(3, Some("gen2_3"))]).await;
+    fixture.compact(vec![gen2.clone()]).await.unwrap();
+    let mut base = (*fixture.base().await).clone();
+    assert_eq!(base.manifest().base_paths.len(), 2);
+    let adopted_version = base.manifest().version;
+
+    let metrics = compact_files(&mut base, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(metrics.fragments_removed, 3);
+    assert!(base.manifest().base_paths.is_empty());
+    assert!(base.manifest().max_allocated_base_id.is_some());
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "base_1"), (2, "gen1_2"), (3, "gen2_3")])
+    );
+    // Earlier versions keep their bases and read the adopted files.
+    let old = base.checkout_version(adopted_version).await.unwrap();
+    assert_eq!(old.count_rows(None).await.unwrap(), 3);
+    assert!(generation_base(&fixture, &old, &gen1).is_some());
+}
+
+#[tokio::test]
+async fn test_a_backlog_compacts_in_bounded_batches() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let gen1 = fixture
+        .sstable(1, &[(1, Some("gen1_1")), (3, Some("gen1_3"))])
+        .await;
+    let gen2 = fixture
+        .sstable(2, &[(2, Some("gen2_2")), (4, Some("gen2_4"))])
+        .await;
+    let gen3 = fixture.sstable(3, &[(3, None), (5, Some("gen3_5"))]).await;
+    let outcomes = CompactSsTablesByReference::new(
+        fixture.base().await,
+        &fixture.dir_id,
+        fixture.shard_id,
+        vec![gen1, gen2, gen3],
+    )
+    // Each generation holds 2 keys, so a batch takes one.
+    .max_batch_keys(3)
+    .execute_all()
+    .await
+    .unwrap();
+    let batches: Vec<_> = outcomes
+        .iter()
+        .map(|outcome| match outcome {
+            CompactByReferenceOutcome::Committed(stats) => (
+                stats.compacted_generation,
+                stats.batch_sstables,
+                stats.batch_keys,
+                stats.remaining_sstables,
+            ),
+            other => panic!("expected a commit, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(batches, vec![(1, 1, 2, 2), (2, 1, 2, 1), (3, 1, 2, 0)]);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "gen1_1"), (2, "gen2_2"), (4, "gen2_4"), (5, "gen3_5")])
+    );
+}
+
+#[tokio::test]
+async fn test_measured_key_bytes_bound_a_batch_of_unmeasured_sstables() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture
+        .sstable(1, &[(1, Some("gen1_1")), (2, Some("gen1_2"))])
+        .await;
+    let gen2 = fixture
+        .sstable(2, &[(3, Some("gen2_3")), (4, Some("gen2_4"))])
+        .await;
+    // A non-null Int32 key encodes to 5 bytes, so 2 rows take 10.
+    let outcome = CompactSsTablesByReference::new(
+        fixture.base().await,
+        &fixture.dir_id,
+        fixture.shard_id,
+        vec![gen1, gen2],
+    )
+    .max_batch_key_bytes(15)
+    .execute()
+    .await
+    .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(
+        (
+            stats.compacted_generation,
+            stats.batch_sstables,
+            stats.remaining_sstables
+        ),
+        (1, 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn test_distributed_plan_tasks_and_commit() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    for ids in [[3, 4], [5, 6], [7, 8]] {
+        base.append(
+            RecordBatchIterator::new(vec![Ok(base_batch(&ids, "base"))], base_schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let gen1 = fixture
+        .sstable(1, &[(2, Some("gen1_2")), (5, None), (8, Some("gen1_8"))])
+        .await;
+    let plan = CompactSsTablesByReference::new(
+        fixture.base().await,
+        &fixture.dir_id,
+        fixture.shard_id,
+        vec![gen1],
+    )
+    .split_rows(4)
+    .plan()
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(plan.tasks().len(), 2);
+    assert_eq!(plan.batch_keys(), 3);
+    // Plans, tasks and results cross processes as JSON.
+    let plan: ByReferenceCompactionPlan =
+        serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+    let worker = Dataset::open(&fixture.base_uri).await.unwrap();
+    let mut results = Vec::new();
+    for task in plan.tasks() {
+        let task: ByReferenceCompactionTask =
+            serde_json::from_str(&serde_json::to_string(task).unwrap()).unwrap();
+        let result = task.execute(&worker).await.unwrap();
+        results.push(serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap());
+    }
+    // One process may run every task, sharing one read of the keys.
+    let mut shared = plan.execute_tasks(&worker, plan.tasks(), 2).await.unwrap();
+    shared.sort_by_key(|result| result.task_index);
+    assert_eq!(
+        shared
+            .iter()
+            .map(|result| (result.task_index, result.deleted_rows.clone()))
+            .collect::<Vec<_>>(),
+        results
+            .iter()
+            .map(|result: &ByReferenceTaskResult| (result.task_index, result.deleted_rows.clone()))
+            .collect::<Vec<_>>()
+    );
+    let missing =
+        commit_compaction_by_reference(fixture.base().await, plan.clone(), results[..1].to_vec())
+            .await
+            .unwrap_err();
+    assert!(matches!(missing, Error::InvalidInput { .. }), "{missing}");
+
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, results)
+        .await
+        .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!((stats.join_tasks, stats.deleted_base_rows), (2, 3));
+    assert_eq!(stats.scanned_base_rows, 8);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[
+            (1, "base_1"),
+            (2, "gen1_2"),
+            (3, "base_3"),
+            (4, "base_4"),
+            (6, "base_6"),
+            (7, "base_7"),
+            (8, "gen1_8"),
+        ])
+    );
+    // The commit carries the batch's keys as an exact set.
+    let transaction = fixture
+        .base()
+        .await
+        .read_transaction_by_version(stats.version)
+        .await
+        .unwrap()
+        .unwrap();
+    let Operation::Update {
+        inserted_rows_filter: Some(filter),
+        ..
+    } = transaction.operation
+    else {
+        panic!("expected an update with a key filter");
+    };
+    assert!(matches!(&filter.filter, FilterType::Xxh64Set(hashes) if hashes.len() == 3));
+}
+
+fn plan_for(
+    fixture: &Fixture,
+    base: Arc<Dataset>,
+    sstables: Vec<SsTable>,
+) -> CompactSsTablesByReference {
+    CompactSsTablesByReference::new(base, &fixture.dir_id, fixture.shard_id, sstables)
+}
+
+#[tokio::test]
+async fn test_passes_of_two_shards_commit_without_conflict() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let gen1 = fixture
+        .sstable(1, &[(1, Some("a_1")), (3, Some("a_3"))])
+        .await;
+    let other = Uuid::new_v4();
+    let base = fixture.base().await;
+    let other_gen1 = flush(&base, other, 1, ops(&[(2, Some("b_2")), (4, Some("b_4"))])).await;
+    let first = plan_for(&fixture, fixture.base().await, vec![gen1])
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    let second = CompactSsTablesByReference::new(
+        fixture.base().await,
+        &fixture.dir_id,
+        other,
+        vec![other_gen1],
+    )
+    .plan()
+    .await
+    .unwrap()
+    .unwrap();
+    for plan in [first, second] {
+        let results = run_tasks(&fixture, &plan).await;
+        let outcome = commit_compaction_by_reference(fixture.base().await, plan, results)
+            .await
+            .unwrap();
+        let CompactByReferenceOutcome::Committed(stats) = outcome else {
+            panic!("expected a commit, got {outcome:?}");
+        };
+        // Disjoint exact key sets: the second rebases over the first.
+        assert_eq!(stats.attempts, 1);
+    }
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "a_1"), (2, "b_2"), (3, "a_3"), (4, "b_4")])
+    );
+}
+
+async fn run_tasks(
+    fixture: &Fixture,
+    plan: &ByReferenceCompactionPlan,
+) -> Vec<ByReferenceTaskResult> {
+    let worker = fixture.base().await;
+    let mut results = Vec::new();
+    for task in plan.tasks() {
+        results.push(task.execute(&worker).await.unwrap());
+    }
+    results
+}
+
+/// Plan generation 1 holding `rows`, run its tasks, and return the plan and
+/// results to commit after a concurrent change.
+async fn planned(
+    fixture: &Fixture,
+    rows: &[(i32, Option<&str>)],
+) -> (
+    SsTable,
+    ByReferenceCompactionPlan,
+    Vec<ByReferenceTaskResult>,
+) {
+    let gen1 = fixture.sstable(1, rows).await;
+    let plan = plan_for(fixture, fixture.base().await, vec![gen1.clone()])
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    let results = run_tasks(fixture, &plan).await;
+    (gen1, plan, results)
+}
+
+#[tokio::test]
+async fn test_a_concurrent_keyed_insert_of_a_batch_key_is_a_retryable_conflict() {
+    let fixture = Fixture::new(&[1]).await;
+    let (gen1, plan, results) = planned(&fixture, &[(2, Some("gen1_2"))]).await;
+    // A keyed upsert inserts key 2 after the plan.
+    let (merged, _) = MergeInsertBuilder::try_new(fixture.base().await, vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            vec![Ok(base_batch(&[2], "upsert"))],
+            base_schema(),
+        ))
+        .await
+        .unwrap();
+    assert!(merged.manifest().version > plan.read_version());
+
+    let error = commit_compaction_by_reference(fixture.base().await, plan, results)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "base_1"), (2, "upsert_2")])
+    );
+
+    // Planned again, the pass replaces the upserted row.
+    fixture.compact(vec![gen1]).await.unwrap();
+    assert_eq!(fixture.rows().await, named(&[(1, "base_1"), (2, "gen1_2")]));
+}
+
+#[tokio::test]
+async fn test_fragments_added_after_the_plan_are_joined_before_retrying() {
+    let fixture = Fixture::new(&[1]).await;
+    let (_, plan, results) = planned(&fixture, &[(1, Some("gen1_1")), (2, Some("gen1_2"))]).await;
+    // An unkeyed append adds a row holding key 2 after the plan.
+    let mut base = (*fixture.base().await).clone();
+    base.append(
+        RecordBatchIterator::new(vec![Ok(base_batch(&[2, 3], "late"))], base_schema()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, results)
+        .await
+        .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.attempts, 2);
+    // The plan's task scanned the one base row; the retry joined only the
+    // appended fragment.
+    assert_eq!(stats.scanned_base_rows, 3);
+    assert_eq!(stats.deleted_base_rows, 2);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "gen1_1"), (2, "gen1_2"), (3, "late_3")])
+    );
+}
+
+#[tokio::test]
+async fn test_fragments_rewritten_after_the_plan_are_joined_again() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.append(
+        RecordBatchIterator::new(vec![Ok(base_batch(&[3, 4], "base"))], base_schema()),
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, plan, results) = planned(&fixture, &[(2, Some("gen1_2")), (3, None)]).await;
+    // Compaction of small fragments moves the rows the plan found.
+    let mut base = (*fixture.base().await).clone();
+    let metrics = compact_files(&mut base, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(metrics.fragments_removed, 2);
+
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, results)
+        .await
+        .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.attempts, 2);
+    assert_eq!(stats.deleted_base_rows, 2);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "base_1"), (2, "gen1_2"), (4, "base_4")])
+    );
+}
+
+#[tokio::test]
+async fn test_an_abandoned_plan_s_base_goes_when_another_batch_covers_it() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
+    let abandoned = plan_for(&fixture, fixture.base().await, vec![gen1.clone()])
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    let abandoned_results = run_tasks(&fixture, &abandoned).await;
+    assert!(generation_base(&fixture, fixture.base().await.as_ref(), &gen1).is_some());
+
+    // Generation 2 supersedes every row of generation 1, so a batch of both
+    // adopts nothing from generation 1 and never references its base.
+    let gen2 = fixture.sstable(2, &[(2, Some("gen2_2"))]).await;
+    fixture.compact(vec![gen1.clone(), gen2]).await.unwrap();
+    let base = fixture.base().await;
+    assert_eq!(generation_base(&fixture, &base, &gen1), None);
+    assert_eq!(fixture.rows().await, named(&[(1, "base_1"), (2, "gen2_2")]));
+
+    let outcome = commit_compaction_by_reference(base, abandoned, abandoned_results)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            CompactByReferenceOutcome::Skipped {
+                compacted_generation: 2
+            }
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_plan_s_base_goes_when_merge_insert_compaction_covers_it() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture.sstable(1, &[(2, Some("gen1_2"))]).await;
+    let plan = plan_for(&fixture, fixture.base().await, vec![gen1.clone()])
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    let results = run_tasks(&fixture, &plan).await;
+    assert!(generation_base(&fixture, fixture.base().await.as_ref(), &gen1).is_some());
+
+    // The shard switches to merge-insert compaction, which advances the
+    // watermark without referencing the generation's base.
+    let base = fixture.base().await;
+    let transaction = Transaction::new(
+        base.manifest().version,
+        Operation::UpdateMemWalState {
+            dir_id: fixture.dir_id.clone(),
+            compacted_sstables: vec![CompactedSsTable::new(fixture.shard_id, 1)],
+        },
+        None,
+    );
+    let base = CommitBuilder::new(base).execute(transaction).await.unwrap();
+    assert_eq!(generation_base(&fixture, &base, &gen1), None);
+
+    let outcome = commit_compaction_by_reference(Arc::new(base), plan, results)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            CompactByReferenceOutcome::Skipped {
+                compacted_generation: 1
+            }
+        ),
+        "{outcome:?}"
+    );
+}
+
+/// The batch's single task, executed on a fresh handle, and its plan.
+async fn run_one_task(
+    fixture: &Fixture,
+    sstables: Vec<SsTable>,
+) -> (ByReferenceCompactionPlan, ByReferenceTaskResult) {
+    let plan = plan_for(fixture, fixture.base().await, sstables)
+        .split_rows(1 << 20)
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.tasks().len(), 1);
+    let worker = Dataset::open(&fixture.base_uri).await.unwrap();
+    let result = plan.tasks()[0].execute(&worker).await.unwrap();
+    (plan, result)
+}
+
+async fn index_ids(fixture: &Fixture) {
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn test_a_sparse_batch_is_joined_through_the_key_index() {
+    let fixture = Fixture::new(&(1..=200).collect::<Vec<_>>()).await;
+    index_ids(&fixture).await;
+    let mut base = (*fixture.base().await).clone();
+    // The index still lists the deleted row, and no segment covers the
+    // appended fragment.
+    base.delete("id = 5").await.unwrap();
+    base.append(
+        RecordBatchIterator::new(
+            vec![Ok(base_batch(&(201..=260).collect::<Vec<_>>(), "base"))],
+            base_schema(),
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let gen1 = fixture
+        .sstable(
+            1,
+            &[
+                (3, Some("gen1_3")),
+                (5, Some("gen1_5")),
+                (250, Some("gen1_250")),
+                (999, Some("gen1_999")),
+            ],
+        )
+        .await;
+    let (plan, result) = run_one_task(&fixture, vec![gen1]).await;
+    let stats = result.stats();
+    assert_eq!(stats.index_fragments, 1);
+    assert_eq!(stats.index_segments, 1);
+    assert_eq!(stats.index_covered_rows, 200);
+    assert_eq!(stats.index_hits, 2);
+    assert_eq!(stats.scanned_rows, 60);
+    assert_eq!(stats.deleted_rows, 2);
+
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, vec![result])
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CompactByReferenceOutcome::Committed(_)));
+    let expected: Vec<(i32, Option<String>)> = (1..=260)
+        .filter(|id| *id != 5)
+        .chain([5, 999])
+        .map(|id| {
+            let prefix = if [3, 5, 250, 999].contains(&id) {
+                "gen1"
+            } else {
+                "base"
+            };
+            (id, Some(format!("{prefix}_{id}")))
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(fixture.rows().await, expected);
+}
+
+#[tokio::test]
+async fn test_a_dense_batch_scans_the_key_column() {
+    let fixture = Fixture::new(&(1..=20).collect::<Vec<_>>()).await;
+    index_ids(&fixture).await;
+    fixture
+        .append_unindexed(&(21..=40).collect::<Vec<_>>())
+        .await;
+    // 14 keys cost more to look up than the 20 rows the index covers cost to
+    // scan.
+    let values: Vec<(i32, String)> = (2..=14)
+        .chain([50])
+        .map(|id| (id, format!("gen1_{id}")))
+        .collect();
+    let rows: Vec<(i32, Option<&str>)> = values
+        .iter()
+        .map(|(id, value)| (*id, Some(value.as_str())))
+        .collect();
+    let gen1 = fixture.sstable(1, &rows).await;
+    let (_, result) = run_one_task(&fixture, vec![gen1]).await;
+    let stats = result.stats();
+    assert_eq!(stats.index_fragments, 0);
+    assert_eq!(stats.index_covered_rows, 20);
+    assert_eq!(stats.scanned_rows, 40);
+    assert_eq!(stats.deleted_rows, 13);
+}
+
+/// The sparse batch's task and the rows after its commit, joined through the
+/// key index when `indexed`, by a scan otherwise.
+async fn sparse_batch(indexed: bool) -> (ByReferenceTaskResult, Vec<(i32, Option<String>)>) {
+    let fixture = Fixture::new(&(1..=200).collect::<Vec<_>>()).await;
+    if indexed {
+        index_ids(&fixture).await;
+    }
+    let mut base = (*fixture.base().await).clone();
+    base.delete("id = 5 OR id = 7").await.unwrap();
+    base.append(
+        RecordBatchIterator::new(
+            vec![Ok(base_batch(&(201..=260).collect::<Vec<_>>(), "base"))],
+            base_schema(),
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let gen1 = fixture
+        .sstable(
+            1,
+            &[
+                (1, Some("gen1_1")),
+                (5, Some("gen1_5")),
+                (7, None),
+                (120, Some("gen1_120")),
+                (200, None),
+                (250, Some("gen1_250")),
+                (999, Some("gen1_999")),
+            ],
+        )
+        .await;
+    let (plan, result) = run_one_task(&fixture, vec![gen1]).await;
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, vec![result.clone()])
+        .await
+        .unwrap();
+    assert!(matches!(outcome, CompactByReferenceOutcome::Committed(_)));
+    (result, fixture.rows().await)
+}
+
+#[tokio::test]
+async fn test_the_index_and_the_scan_replace_the_same_rows() {
+    let (probed, probed_rows) = sparse_batch(true).await;
+    let (scanned, scanned_rows) = sparse_batch(false).await;
+    assert_eq!(probed.stats().index_fragments, 1);
+    assert_eq!(scanned.stats().index_fragments, 0);
+    assert_eq!(probed.deleted_rows, scanned.deleted_rows);
+    assert_eq!(probed.stats().deleted_rows, 4);
+    assert_eq!(probed_rows, scanned_rows);
+}
+
+#[tokio::test]
+async fn test_the_index_probe_pays_by_keys_segments_and_covered_rows() {
+    let fixture = Fixture::new(&[1]).await;
+    let base = fixture.base().await;
+    let id = base.schema().field("id").unwrap().id;
+    let mut keys = BatchKeys::new(&base, &[id]).unwrap();
+    for key in 0..100u32 {
+        keys.keys.insert(key.to_be_bytes().into());
+    }
+    // 100 four-byte keys: a lookup per segment costs 3,300, a scan 20 per row.
+    assert!(index_probe_pays(&keys, 1, 1_000));
+    assert!(!index_probe_pays(&keys, 1, 165));
+    assert!(index_probe_pays(&keys, 4, 10_000));
+    assert!(!index_probe_pays(&keys, 64, 10_000));
+}

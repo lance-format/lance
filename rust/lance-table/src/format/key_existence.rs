@@ -3,8 +3,9 @@
 
 //! Key existence tracking for merge insert conflict detection.
 //!
-//! A merge insert records the join keys it inserted into a bloom filter, which
-//! is carried in the transaction so a concurrent commit can detect whether it
+//! A merge insert records the join keys it inserted, as an exact set of key
+//! hashes or, past [`EXACT_KEY_SET_MAX_KEYS`], a bloom filter. The filter is
+//! carried in the transaction so a concurrent commit can detect whether it
 //! inserted any of the same keys. The filter is serialized into the transaction
 //! protobuf, so it lives at the table layer next to [`crate::format::pb`].
 
@@ -22,11 +23,17 @@ use arrow_array::{
 use arrow_schema::{DataType, TimeUnit};
 use lance_core::Result;
 use lance_core::deepsize::DeepSizeOf;
-use lance_core::utils::bloomfilter::sbbf::{Sbbf, SbbfBuilder};
+use lance_core::utils::bloomfilter::sbbf::{Sbbf, SbbfBuilder, hash_bytes};
 
 // Default bloom filter config: 8192 items @ 0.00057 fpp -> 16KiB filter
 pub const BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS: u64 = 8192;
 pub const BLOOM_FILTER_DEFAULT_PROBABILITY: f64 = 0.00057;
+/// Default of the most distinct key hashes a builder records exactly, about
+/// 32 MiB of hashes. Two Bloom filters can only be compared block by block,
+/// and once each holds a few thousand keys almost every block pair overlaps,
+/// so disjoint writers would conflict. It matches the default key bound of a
+/// MemWAL compaction batch, so a compaction commit stays exact.
+pub const EXACT_KEY_SET_MAX_KEYS: usize = 1 << 22;
 
 /// Key value for conflict detection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -58,17 +65,28 @@ impl KeyValue {
         }
     }
 
+    /// The hash of [`FilterType::ExactSet`], from the standard library's
+    /// `DefaultHasher`, whose algorithm may change between Rust releases.
     pub fn hash_value(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.to_bytes().hash(&mut hasher);
         hasher.finish()
     }
+
+    /// The hash of [`FilterType::Xxh64Set`]: XXH64 with seed 0 over
+    /// [`Self::to_bytes`], the hash a Bloom filter over the same key uses.
+    pub fn xxh64(&self) -> u64 {
+        hash_bytes(&self.to_bytes())
+    }
 }
 
-/// Builder for KeyExistenceFilter using Split Block Bloom Filter.
+/// Builder for KeyExistenceFilter: exact key hashes up to
+/// [`EXACT_KEY_SET_MAX_KEYS`], with a Split Block Bloom Filter kept alongside.
 #[derive(Debug, Clone)]
 pub struct KeyExistenceFilterBuilder {
     sbbf: Sbbf,
+    hashes: Option<HashSet<u64>>,
+    exact_limit: usize,
     field_ids: Vec<i32>,
     item_count: usize,
 }
@@ -82,13 +100,31 @@ impl KeyExistenceFilterBuilder {
             .expect("Failed to build SBBF");
         Self {
             sbbf,
+            hashes: Some(HashSet::new()),
+            exact_limit: EXACT_KEY_SET_MAX_KEYS,
             field_ids,
             item_count: 0,
         }
     }
 
+    /// Record at most `exact_limit` distinct keys exactly before falling back
+    /// to the Bloom filter. Default [`EXACT_KEY_SET_MAX_KEYS`].
+    pub fn with_exact_limit(mut self, exact_limit: usize) -> Self {
+        self.exact_limit = exact_limit;
+        if self.hashes.as_ref().is_some_and(|h| h.len() > exact_limit) {
+            self.hashes = None;
+        }
+        self
+    }
+
     pub fn insert(&mut self, key: KeyValue) -> Result<()> {
         self.sbbf.insert(&key.to_bytes()[..]);
+        if let Some(hashes) = &mut self.hashes {
+            hashes.insert(key.xxh64());
+            if hashes.len() > self.exact_limit {
+                self.hashes = None;
+            }
+        }
         self.item_count += 1;
         Ok(())
     }
@@ -119,7 +155,22 @@ impl KeyExistenceFilterBuilder {
         self.item_count == 0
     }
 
+    /// An exact set of key hashes while the distinct keys fit in
+    /// [`EXACT_KEY_SET_MAX_KEYS`], otherwise the Bloom filter. A builder with no
+    /// keys yields an empty Bloom filter: readers do not trust an empty exact
+    /// set to prove that nothing was inserted, since older protobufs decode a
+    /// missing payload as one.
     pub fn build(&self) -> KeyExistenceFilter {
+        match &self.hashes {
+            Some(hashes) if !hashes.is_empty() => KeyExistenceFilter {
+                field_ids: self.field_ids.clone(),
+                filter: FilterType::Xxh64Set(hashes.clone()),
+            },
+            _ => self.build_bloom(),
+        }
+    }
+
+    pub fn build_bloom(&self) -> KeyExistenceFilter {
         KeyExistenceFilter {
             field_ids: self.field_ids.clone(),
             filter: FilterType::Bloom {
@@ -134,24 +185,20 @@ impl KeyExistenceFilterBuilder {
 
 impl From<&KeyExistenceFilterBuilder> for pb_actions::KeyExistenceFilter {
     fn from(builder: &KeyExistenceFilterBuilder) -> Self {
-        Self {
-            field_ids: builder.field_ids.clone(),
-            data: Some(pb_actions::key_existence_filter::Data::Bloom(
-                pb_actions::BloomFilter {
-                    bitmap: builder.sbbf.to_bytes(),
-                    num_bits: (builder.sbbf.size_bytes() as u32) * 8,
-                    number_of_items: BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS,
-                    probability: BLOOM_FILTER_DEFAULT_PROBABILITY,
-                },
-            )),
-        }
+        Self::from(&builder.build())
     }
 }
 
 /// Filter type for key existence data.
 #[derive(Debug, Clone, DeepSizeOf, PartialEq)]
 pub enum FilterType {
+    /// Key hashes from [`KeyValue::hash_value`], whose algorithm is not
+    /// specified, so two writers may disagree on a key's hash. Every
+    /// comparison with another filter therefore reports an intersection.
     ExactSet(HashSet<u64>),
+    /// Key hashes from [`KeyValue::xxh64`], comparable across writers and
+    /// with a Bloom filter, which hashes keys the same way.
+    Xxh64Set(HashSet<u64>),
     Bloom {
         bitmap: Vec<u8>,
         num_bits: u32,
@@ -170,6 +217,7 @@ pub struct KeyExistenceFilter {
 
 enum ParsedKeyExistenceFilter<'a> {
     ExactSet(&'a HashSet<u64>),
+    Xxh64Set(&'a HashSet<u64>),
     Bloom(Sbbf),
 }
 
@@ -177,6 +225,7 @@ impl ParsedKeyExistenceFilter<'_> {
     fn might_contain(&self, key: &KeyValue) -> bool {
         match self {
             Self::ExactSet(hashes) => hashes.contains(&key.hash_value()),
+            Self::Xxh64Set(hashes) => hashes.contains(&key.xxh64()),
             Self::Bloom(sbbf) => sbbf.check(&key.to_bytes()[..]),
         }
     }
@@ -184,7 +233,7 @@ impl ParsedKeyExistenceFilter<'_> {
 
 impl KeyExistenceFilter {
     pub fn from_bloom_filter(bloom: &KeyExistenceFilterBuilder) -> Self {
-        bloom.build()
+        bloom.build_bloom()
     }
 
     /// Validate the filter data before exposing it through the Python bridge.
@@ -195,6 +244,7 @@ impl KeyExistenceFilter {
     fn parse(&self) -> Result<ParsedKeyExistenceFilter<'_>> {
         match &self.filter {
             FilterType::ExactSet(hashes) => Ok(ParsedKeyExistenceFilter::ExactSet(hashes)),
+            FilterType::Xxh64Set(hashes) => Ok(ParsedKeyExistenceFilter::Xxh64Set(hashes)),
             FilterType::Bloom { bitmap, .. } => {
                 // `Sbbf::new` also rejects empty bitsets, but check here first to
                 // report a message specific to the inserted_rows_filter payload.
@@ -214,16 +264,23 @@ impl KeyExistenceFilter {
     }
 
     /// Check if two filters intersect. Returns (has_intersection, might_be_false_positive).
-    /// Errors if bloom filter configs don't match.
+    /// Errors if bloom filter configs don't match, or a bloom bitmap is invalid.
+    ///
+    /// Never reports two filters disjoint when they share a key: a filter whose
+    /// hashes cannot be compared with the other's reports an intersection.
     pub fn intersects(&self, other: &Self) -> Result<(bool, bool)> {
         match (&self.filter, &other.filter) {
-            (FilterType::ExactSet(a), FilterType::ExactSet(b)) => {
-                Ok((a.iter().any(|h| b.contains(h)), false))
+            (FilterType::ExactSet(_), _) | (_, FilterType::ExactSet(_)) => Ok((true, true)),
+            (FilterType::Xxh64Set(a), FilterType::Xxh64Set(b)) => {
+                let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                Ok((small.iter().any(|h| large.contains(h)), false))
             }
-            (FilterType::ExactSet(_), FilterType::Bloom { .. })
-            | (FilterType::Bloom { .. }, FilterType::ExactSet(_)) => {
-                // Can't compare different hash schemes, assume intersection
-                Ok((true, true))
+            (FilterType::Xxh64Set(hashes), FilterType::Bloom { bitmap, .. })
+            | (FilterType::Bloom { bitmap, .. }, FilterType::Xxh64Set(hashes)) => {
+                let sbbf = Sbbf::new(bitmap)
+                    .map_err(|e| lance_core::Error::invalid_input(e.to_string()))?;
+                let has = hashes.iter().any(|hash| sbbf.check_hash(*hash));
+                Ok((has, has))
             }
             (
                 FilterType::Bloom {
@@ -334,6 +391,16 @@ impl From<&KeyExistenceFilter> for pb_actions::KeyExistenceFilter {
                 data: Some(pb_actions::key_existence_filter::Data::Exact(
                     pb_actions::ExactKeySetFilter {
                         key_hashes: hashes.iter().copied().collect(),
+                        hash_algorithm: pb_actions::KeyHashAlgorithm::Unspecified as i32,
+                    },
+                )),
+            },
+            FilterType::Xxh64Set(hashes) => Self {
+                field_ids: filter.field_ids.clone(),
+                data: Some(pb_actions::key_existence_filter::Data::Exact(
+                    pb_actions::ExactKeySetFilter {
+                        key_hashes: hashes.iter().copied().collect(),
+                        hash_algorithm: pb_actions::KeyHashAlgorithm::Xxh64 as i32,
                     },
                 )),
             },
@@ -363,7 +430,14 @@ impl TryFrom<&pb_actions::KeyExistenceFilter> for KeyExistenceFilter {
     fn try_from(message: &pb_actions::KeyExistenceFilter) -> Result<Self> {
         let filter = match message.data.as_ref() {
             Some(pb_actions::key_existence_filter::Data::Exact(exact)) => {
-                FilterType::ExactSet(exact.key_hashes.iter().copied().collect())
+                let hashes = exact.key_hashes.iter().copied().collect();
+                // An unrecorded or unknown algorithm leaves the set comparable
+                // with nothing.
+                if exact.hash_algorithm == pb_actions::KeyHashAlgorithm::Xxh64 as i32 {
+                    FilterType::Xxh64Set(hashes)
+                } else {
+                    FilterType::ExactSet(hashes)
+                }
             }
             Some(pb_actions::key_existence_filter::Data::Bloom(b)) => {
                 // Use defaults for backwards compatibility
@@ -1267,5 +1341,163 @@ mod tests {
         assert_eq!(a.intersects(&b).unwrap(), (false, false));
         let shared = filter((1_000_000..1_000_500).chain([17]));
         assert!(shared.intersects(&a).unwrap().0);
+    }
+
+    fn built(keys: impl IntoIterator<Item = i64>) -> KeyExistenceFilterBuilder {
+        let mut builder = KeyExistenceFilterBuilder::new(vec![0]);
+        for key in keys {
+            builder.insert(KeyValue::Int64(key)).unwrap();
+        }
+        builder
+    }
+
+    /// A compaction-sized merge inserts far more keys than the 8,192 the Bloom
+    /// filter is sized for; its block test then overlaps for any two writers.
+    #[test]
+    fn test_large_disjoint_inserts_do_not_intersect() {
+        let a = built(0..100_000);
+        let b = built(1_000_000..1_100_000);
+        assert!(matches!(a.build().filter, FilterType::Xxh64Set(_)));
+        assert_eq!(a.build().intersects(&b.build()).unwrap(), (false, false));
+        assert!(a.build_bloom().intersects(&b.build_bloom()).unwrap().0);
+
+        let shared = built((1_000_000..1_100_000).chain([99_999]));
+        assert_eq!(
+            shared.build().intersects(&a.build()).unwrap(),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn test_builder_falls_back_to_bloom_past_the_exact_limit() {
+        let limited = |keys: std::ops::Range<i64>| {
+            let mut builder = KeyExistenceFilterBuilder::new(vec![0]).with_exact_limit(4);
+            for key in keys {
+                builder.insert(KeyValue::Int64(key)).unwrap();
+            }
+            builder
+        };
+        assert!(matches!(
+            limited(0..4).build().filter,
+            FilterType::Xxh64Set(ref hashes) if hashes.len() == 4
+        ));
+        let over = limited(0..5).build();
+        assert!(matches!(over.filter, FilterType::Bloom { .. }));
+        assert!(over.might_contain(&KeyValue::Int64(4)).unwrap());
+        // Lowering the limit below what the builder holds falls back too.
+        assert!(matches!(
+            built(0..5).with_exact_limit(4).build().filter,
+            FilterType::Bloom { .. }
+        ));
+        assert_eq!(
+            KeyExistenceFilterBuilder::new(vec![0]).exact_limit,
+            EXACT_KEY_SET_MAX_KEYS
+        );
+    }
+
+    #[test]
+    fn test_empty_builder_yields_an_empty_bloom_filter() {
+        let FilterType::Bloom { bitmap, .. } = built([]).build().filter else {
+            panic!("expected a bloom filter");
+        };
+        assert!(bitmap.iter().all(|&byte| byte == 0));
+    }
+
+    /// An exact set is probed against a Bloom filter key by key, which finds
+    /// every shared key and only rarely reports a key the filter never held.
+    #[test]
+    fn test_exact_set_against_a_bloom_filter() {
+        let exact = built(0..1_000).build();
+        let disjoint = built(10_000..11_000).build_bloom();
+        assert_eq!(exact.intersects(&disjoint).unwrap(), (false, false));
+        assert_eq!(disjoint.intersects(&exact).unwrap(), (false, false));
+        let shared = built([500]).build_bloom();
+        assert_eq!(exact.intersects(&shared).unwrap(), (true, true));
+    }
+
+    /// Hashes of an unrecorded algorithm may disagree with any other writer's,
+    /// and filters of different sizes cannot be compared block by block, so
+    /// either always reports an intersection.
+    #[test]
+    fn test_mismatched_filters_never_report_disjoint() {
+        let unspecified = KeyExistenceFilter {
+            field_ids: vec![0],
+            filter: FilterType::ExactSet([KeyValue::Int64(1).hash_value()].into_iter().collect()),
+        };
+        for other in [
+            built([2]).build(),
+            built([2]).build_bloom(),
+            unspecified.clone(),
+        ] {
+            assert_eq!(unspecified.intersects(&other).unwrap(), (true, true));
+            assert_eq!(other.intersects(&unspecified).unwrap(), (true, true));
+        }
+        let bloom = built([2]).build_bloom();
+
+        let FilterType::Bloom { bitmap, .. } = &bloom.filter else {
+            unreachable!()
+        };
+        let resized = KeyExistenceFilter {
+            field_ids: vec![0],
+            filter: FilterType::Bloom {
+                bitmap: [bitmap.as_slice(), bitmap.as_slice()].concat(),
+                num_bits: (bitmap.len() * 16) as u32,
+                number_of_items: BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS * 2,
+                probability: BLOOM_FILTER_DEFAULT_PROBABILITY,
+            },
+        };
+        assert!(bloom.intersects(&resized).is_err());
+    }
+
+    /// The key hash is XXH64 with seed 0, fixed by the format rather than by
+    /// the Rust release that wrote it.
+    #[test]
+    fn test_exact_set_hash_is_xxh64() {
+        assert_eq!(KeyValue::Int64(1).xxh64(), 0x9f29_cb17_a2a4_9995);
+        assert_eq!(
+            KeyValue::String("a".to_string()).xxh64(),
+            0xd24e_c4f1_a98c_6e5b
+        );
+    }
+
+    /// A set whose protobuf records no hash algorithm, or one this reader does
+    /// not know, is read as comparable with nothing.
+    #[test]
+    fn test_exact_set_without_a_known_algorithm_decodes_as_unspecified() {
+        for hash_algorithm in [0, 7] {
+            let message = pb_actions::KeyExistenceFilter {
+                field_ids: vec![0],
+                data: Some(pb_actions::key_existence_filter::Data::Exact(
+                    pb_actions::ExactKeySetFilter {
+                        key_hashes: vec![1, 2],
+                        hash_algorithm,
+                    },
+                )),
+            };
+            let decoded = KeyExistenceFilter::try_from(&message).unwrap();
+            assert!(matches!(decoded.filter, FilterType::ExactSet(_)));
+            assert_eq!(
+                decoded.intersects(&built([9]).build()).unwrap(),
+                (true, true)
+            );
+        }
+    }
+
+    #[test]
+    fn test_exact_filter_round_trips_through_protobuf() {
+        let filter = built([3, 5, 8]).build();
+        let message = pb_actions::KeyExistenceFilter::from(&built([3, 5, 8]));
+        let Some(pb_actions::key_existence_filter::Data::Exact(exact)) = &message.data else {
+            panic!("expected an exact set");
+        };
+        assert_eq!(
+            exact.hash_algorithm,
+            pb_actions::KeyHashAlgorithm::Xxh64 as i32
+        );
+        let decoded = KeyExistenceFilter::try_from(&message).unwrap();
+        assert_eq!(decoded.filter, filter.filter);
+        assert_eq!(decoded.field_ids, filter.field_ids);
+        assert!(decoded.might_contain(&KeyValue::Int64(5)).unwrap());
+        assert!(!decoded.might_contain(&KeyValue::Int64(4)).unwrap());
     }
 }

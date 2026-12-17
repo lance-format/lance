@@ -993,8 +993,10 @@ async fn test_terminal_sstable_failure_is_sticky_and_replay_recovers_later_gener
     .await
     .unwrap();
     let schema = create_test_schema();
+    // Flush one generation at a time so the injected failure hits generation 2.
     let config = ShardWriterConfig {
         store_params: Some(params),
+        max_concurrent_memtable_flushes: 1,
         ..freeze_fence_test_config(Uuid::new_v4())
     };
     let writer = ShardWriter::open(
@@ -1052,6 +1054,10 @@ async fn test_terminal_sstable_failure_is_sticky_and_replay_recovers_later_gener
         .await
         .unwrap()
         .unwrap();
+    // A flush uploads its data file and sidecars together, so the failed
+    // attempt may have started more than one SSTable write.
+    let attempts_after_failure = controls.sstable_attempts();
+    assert!(attempts_after_failure > attempts_before);
     let after = writer
         .manifest_store
         .refresh_latest()
@@ -1081,7 +1087,7 @@ async fn test_terminal_sstable_failure_is_sticky_and_replay_recovers_later_gener
         assert_eq!(error.fence_reason(), Some(FenceReason::PersistenceFailure));
         assert!(error.to_string().contains("injected SSTable write failure"));
     }
-    assert_eq!(controls.sstable_attempts(), attempts_before + 1);
+    assert_eq!(controls.sstable_attempts(), attempts_after_failure);
     assert_eq!(writer.memtable_stats().await.unwrap().frozen_count, 2);
 
     // Watchers have retired, but close must still report the typed failure

@@ -4,7 +4,12 @@
 //! Compaction tests for the blob contract area.
 
 use super::*;
+use std::collections::HashMap;
+
+use crate::BlobArrayBuilder;
 use crate::dataset::blob::test_util::TrackedExternalBlob;
+use lance_core::utils::tempfile::TempDir;
+use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 
 #[tokio::test]
 async fn test_compact_blob_columns() {
@@ -169,6 +174,7 @@ async fn test_compact_blob_v2_preserves_external_references() {
                 name: Some("external".to_string()),
                 path: base_uri,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         }),
@@ -545,6 +551,7 @@ async fn test_compact_blob_v2_external_and_data_blob_mixed() {
                 name: Some("external".to_string()),
                 path: base_uri,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         }),
@@ -698,6 +705,7 @@ async fn test_compact_blob_v2_external_and_null_mixed() {
                 name: Some("external".to_string()),
                 path: base_uri,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         }),
@@ -785,6 +793,7 @@ async fn test_compact_blob_v2_all_null_and_all_external_fragments() {
                 name: Some("external".to_string()),
                 path: base_uri,
                 is_dataset_root: false,
+                remove_when_unreferenced: false,
             }]),
             ..Default::default()
         }),
@@ -1104,4 +1113,75 @@ async fn test_compact_blob_v2_multi_batch() {
             (5, Some(b"batch-1-row-3".to_vec()))
         ]
     );
+}
+
+#[tokio::test]
+async fn test_compact_blob_v2_packed_sidecars_read_coalesced() {
+    let test_dir = TempDir::default();
+    let rows = 64;
+    let payloads: Vec<Vec<u8>> = (0..rows).map(|row| vec![row as u8; 80 * 1024]).collect();
+    let mut blob_builder = BlobArrayBuilder::new(rows);
+    for payload in &payloads {
+        blob_builder.push_bytes(payload).unwrap();
+    }
+    let blob_array: ArrayRef = blob_builder.finish().unwrap();
+    let id_array: ArrayRef = Arc::new(Int32Array::from_iter_values(0..rows as i32));
+    // Managed payloads are kept by reference; this needs file sidecars.
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("id", DataType::Int32, false),
+            crate::blob_field("blob", true),
+        ],
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string())]),
+    ));
+    let batch = RecordBatch::try_new(schema.clone(), vec![id_array, blob_array]).unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        &test_dir.path_str(),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 16,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 4);
+
+    let store = dataset.object_store(None).await.unwrap();
+    store.io_stats_incremental();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 1024 * 1024,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 1);
+
+    // Each source fragment's packed payloads are contiguous in one sidecar, so
+    // the copy reads each sidecar once instead of once per blob.
+    let sidecar_reads: Vec<_> = store
+        .io_stats_incremental()
+        .requests
+        .into_iter()
+        .filter(|request| request.path.as_ref().ends_with(".blob") && request.range.is_some())
+        .collect();
+    assert!(
+        !sidecar_reads.is_empty() && sidecar_reads.len() <= 4,
+        "{sidecar_reads:?}"
+    );
+
+    let mut blob_values = read_blob_bytes_by_index(&Arc::new(dataset), "blob").await;
+    blob_values.sort_by_key(|(id, _)| *id);
+    let expected: Vec<_> = payloads
+        .into_iter()
+        .enumerate()
+        .map(|(row, payload)| (row as i32, Some(payload)))
+        .collect();
+    assert_eq!(blob_values, expected);
 }

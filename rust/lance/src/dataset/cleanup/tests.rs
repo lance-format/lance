@@ -104,6 +104,8 @@ tokio::task_local! {
 
 mod manifests;
 
+mod mem_wal_generations;
+
 mod retention;
 
 #[cfg(unix)]

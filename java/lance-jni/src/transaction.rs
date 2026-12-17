@@ -380,12 +380,17 @@ fn key_existence_filter_into_java<'a>(
 ) -> Result<JObject<'a>> {
     let field_ids = JLance(filter.field_ids.clone()).into_java(env)?;
     match &filter.filter {
-        FilterType::ExactSet(hashes) => {
+        FilterType::ExactSet(hashes) | FilterType::Xxh64Set(hashes) => {
+            let factory = if matches!(filter.filter, FilterType::Xxh64Set(_)) {
+                "exactXxh64"
+            } else {
+                "exact"
+            };
             let hashes = JLance(hashes.iter().map(|hash| *hash as i64).collect::<Vec<_>>())
                 .into_java(env)?;
             env.call_static_method(
                 "org/lance/operation/KeyExistenceFilter",
-                "exact",
+                factory,
                 "([I[J)Lorg/lance/operation/KeyExistenceFilter;",
                 &[JValue::Object(&field_ids), JValue::Object(&hashes)],
             )?
@@ -440,7 +445,7 @@ fn key_existence_filter_from_java(
         .l()?;
     let filter_type = env.get_string_from_method(&filter_type, "name")?;
     let filter = match filter_type.as_str() {
-        "EXACT" => {
+        "EXACT" | "EXACT_XXH64" => {
             let hashes = env
                 .call_method(object, "getExactKeyHashes", "()[J", &[])?
                 .l()?;
@@ -448,7 +453,12 @@ fn key_existence_filter_from_java(
             let len = env.get_array_length(&hashes)?;
             let mut values = vec![0_i64; len as usize];
             env.get_long_array_region(&hashes, 0, &mut values)?;
-            FilterType::ExactSet(values.into_iter().map(|value| value as u64).collect())
+            let hashes = values.into_iter().map(|value| value as u64).collect();
+            if filter_type == "EXACT" {
+                FilterType::ExactSet(hashes)
+            } else {
+                FilterType::Xxh64Set(hashes)
+            }
         }
         "BLOOM" => {
             let bitmap = env.get_vec_u8_from_method(object, "getBloomBitmap")?;

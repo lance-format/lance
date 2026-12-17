@@ -883,9 +883,8 @@ fn compress_bulk<T: OffsetSizeTrait>(
     }
 
     // Worst-case expansion is 2 bytes per input byte (every byte escaped), plus 1 byte of
-    // speculative lookahead on the final symbol write.
-    let needed_out = strs
-        .len()
+    // speculative lookahead on the final symbol write. Only the bytes the offsets span are read.
+    let needed_out = (offsets[offsets.len() - 1].as_usize() - offsets[0].as_usize())
         .checked_mul(2)
         .and_then(|n| n.checked_add(2))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "FSST input size overflow"))?;
@@ -1464,47 +1463,82 @@ pub fn compress_into<T: OffsetSizeTrait>(
     in_buf: &[u8],
     in_offsets_buf: &[T],
 ) -> io::Result<(Vec<u8>, Vec<T>)> {
-    if symbol_table.len() != FSST_SYMBOL_TABLE_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "the symbol table buffer for FSST encoder must have size {}",
-                FSST_SYMBOL_TABLE_SIZE
-            ),
-        ));
+    match TrainedCompressor::train(symbol_table, in_buf, in_offsets_buf)? {
+        Some(compressor) => compressor.compress_range(in_buf, in_offsets_buf),
+        None if in_offsets_buf.len() <= 1 => {
+            Ok((Vec::new(), vec![T::zero(); in_offsets_buf.len()]))
+        }
+        None => Ok((in_buf.to_vec(), in_offsets_buf.to_vec())),
+    }
+}
+
+/// A symbol table trained on one input, as [`compress_into`] trains it.
+///
+/// Values compress independently under a trained table, so compressing consecutive
+/// value ranges and concatenating the outputs (shifting each range's offsets by the
+/// bytes before it) reproduces [`compress_into`]'s output exactly. Ranges can
+/// therefore be compressed in parallel.
+pub struct TrainedCompressor {
+    st: Box<SymbolTable>,
+}
+
+impl TrainedCompressor {
+    /// Trains a table on `in_buf` and exports it to `symbol_table`.
+    ///
+    /// Returns `None` for an input too small to train on, which [`compress_into`]
+    /// stores uncompressed; `symbol_table` then marks the data as uncompressed.
+    pub fn train<T: OffsetSizeTrait>(
+        symbol_table: &mut [u8],
+        in_buf: &[u8],
+        in_offsets_buf: &[T],
+    ) -> io::Result<Option<Self>> {
+        if symbol_table.len() != FSST_SYMBOL_TABLE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the symbol table buffer for FSST encoder must have size {}",
+                    FSST_SYMBOL_TABLE_SIZE
+                ),
+            ));
+        }
+
+        validate_offsets(in_offsets_buf, in_buf.len())?;
+
+        if in_offsets_buf.len() <= 1 || in_buf.len() < FSST_LEAST_INPUT_SIZE {
+            export_symbol_table(None, false, symbol_table);
+            return Ok(None);
+        }
+
+        let mut rng = SmallRng::seed_from_u64(0x4653_5354_2026_0001 ^ (in_buf.len() as u64));
+        let st = if in_buf.len() <= FSST_SAMPLETARGET {
+            build_symbol_table(in_buf, in_offsets_buf)?
+        } else {
+            let (sample, sample_offsets) = make_sample(in_buf, in_offsets_buf, &mut rng);
+            build_symbol_table(&sample, &sample_offsets)?
+        };
+        export_symbol_table(Some(&st), true, symbol_table);
+        Ok(Some(Self { st }))
     }
 
-    validate_offsets(in_offsets_buf, in_buf.len())?;
-
-    if in_offsets_buf.len() <= 1 {
-        export_symbol_table(None, false, symbol_table);
-        return Ok((Vec::new(), vec![T::zero(); in_offsets_buf.len()]));
+    /// Compresses the values that `offsets` delimit in `in_buf`. The returned
+    /// offsets start at zero.
+    pub fn compress_range<T: OffsetSizeTrait>(
+        &self,
+        in_buf: &[u8],
+        offsets: &[T],
+    ) -> io::Result<(Vec<u8>, Vec<T>)> {
+        validate_offsets(offsets, in_buf.len())?;
+        let mut out_buf = Vec::new();
+        let mut out_offsets_buf = Vec::new();
+        compress_bulk(
+            &self.st,
+            in_buf,
+            offsets,
+            &mut out_buf,
+            &mut out_offsets_buf,
+        )?;
+        Ok((out_buf, out_offsets_buf))
     }
-
-    if in_buf.len() < FSST_LEAST_INPUT_SIZE {
-        export_symbol_table(None, false, symbol_table);
-        return Ok((in_buf.to_vec(), in_offsets_buf.to_vec()));
-    }
-
-    let mut rng = SmallRng::seed_from_u64(0x4653_5354_2026_0001 ^ (in_buf.len() as u64));
-    let st = if in_buf.len() <= FSST_SAMPLETARGET {
-        build_symbol_table(in_buf, in_offsets_buf)?
-    } else {
-        let (sample, sample_offsets) = make_sample(in_buf, in_offsets_buf, &mut rng);
-        build_symbol_table(&sample, &sample_offsets)?
-    };
-    export_symbol_table(Some(&st), true, symbol_table);
-
-    let mut out_buf = Vec::with_capacity(in_buf.len().saturating_mul(2).saturating_add(2));
-    let mut out_offsets_buf = Vec::with_capacity(in_offsets_buf.len());
-    compress_bulk(
-        &st,
-        in_buf,
-        in_offsets_buf,
-        &mut out_buf,
-        &mut out_offsets_buf,
-    )?;
-    Ok((out_buf, out_offsets_buf))
 }
 
 /// This is the public API for the FSST compression, when the in_buf is less than FSST_LEAST_INPUT_SIZE, we put the FSST_MAGIC header and then copy the input to the output
@@ -2442,6 +2476,46 @@ But exactly how the acquaintance and friendship came about, we cannot say.";
         assert_eq!(out_offsets[0], 0);
         assert_eq!(*out.last().unwrap(), b'Z');
         assert_eq!(out_offsets[1], i32::try_from(out.len()).unwrap());
+    }
+
+    #[test]
+    fn compressed_ranges_concatenate_to_the_whole_input() {
+        let strings: Vec<String> = (0..4000)
+            .map(|i| format!("passage {i} about topic {} with some shared words", i % 37))
+            .collect();
+        let arr = StringArray::from(strings.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+        let offsets = arr.value_offsets();
+        let mut whole_table = [0u8; FSST_SYMBOL_TABLE_SIZE];
+        let (whole, whole_offsets) =
+            compress_into(&mut whole_table, arr.value_data(), offsets).unwrap();
+
+        let mut range_table = [0u8; FSST_SYMBOL_TABLE_SIZE];
+        let compressor = TrainedCompressor::train(&mut range_table, arr.value_data(), offsets)
+            .unwrap()
+            .expect("the input is large enough to train on");
+        assert_eq!(whole_table, range_table);
+
+        let mut stitched = Vec::new();
+        let mut stitched_offsets = vec![0i32];
+        for bounds in [0..1, 1..1234, 1234..3999, 3999..4000] {
+            let (part, part_offsets) = compressor
+                .compress_range(arr.value_data(), &offsets[bounds.start..=bounds.end])
+                .unwrap();
+            let base = i32::try_from(stitched.len()).unwrap();
+            stitched.extend_from_slice(&part);
+            stitched_offsets.extend(part_offsets[1..].iter().map(|offset| offset + base));
+        }
+        assert_eq!(stitched, whole);
+        assert_eq!(stitched_offsets, whole_offsets);
+    }
+
+    #[test]
+    fn small_inputs_do_not_train() {
+        let mut symbol_table = [0u8; FSST_SYMBOL_TABLE_SIZE];
+        let compressor = TrainedCompressor::train(&mut symbol_table, b"tiny", &[0i32, 4]).unwrap();
+        assert!(compressor.is_none());
+        let decoder = FsstDecompressor::try_new(&symbol_table).unwrap();
+        assert!(!decoder.decoder_switch_on);
     }
 
     #[test]

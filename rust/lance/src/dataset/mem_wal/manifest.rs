@@ -223,8 +223,24 @@ impl ShardManifestStore {
     }
 
     /// Scan storage for the latest manifest, touching no local state.
+    ///
+    /// The hinted version is read while the scan checks past it, so a hint
+    /// that is still the latest costs one round trip after the hint itself.
     async fn scan_latest(&self) -> Result<Option<ShardManifest>> {
-        let version = self.find_latest_version().await?;
+        if let Some(hint) = self.read_version_hint().await.filter(|hint| *hint > 0) {
+            let (hinted, latest) =
+                futures::join!(self.read_version_if_exists(hint), self.scan_forward(hint));
+            if let Some(hinted) = hinted? {
+                let latest = latest?;
+                if latest == hint {
+                    return Ok(Some(hinted));
+                }
+                return self.read_version(latest).await.map(Some);
+            }
+        }
+        let version = self
+            .scan_forward(self.latest_listed_version().await?)
+            .await?;
         if version == 0 {
             return Ok(None);
         }
@@ -234,15 +250,29 @@ impl ShardManifestStore {
 
     /// Read a specific manifest version.
     pub async fn read_version(&self, version: u64) -> Result<ShardManifest> {
+        self.read_version_if_exists(version).await?.ok_or_else(|| {
+            Error::io(format!(
+                "Failed to read manifest version {} for shard {}: not found",
+                version, self.shard_id
+            ))
+        })
+    }
+
+    /// Read a specific manifest version, or `None` when it does not exist.
+    async fn read_version_if_exists(&self, version: u64) -> Result<Option<ShardManifest>> {
         let filename = manifest_filename(version);
         let path = self.manifest_dir.clone().join(filename.as_str());
 
-        let data = self.object_store.read_object(&path).await.map_err(|e| {
-            Error::io(format!(
-                "Failed to read manifest version {} for shard {}: {}",
-                version, self.shard_id, e
-            ))
-        })?;
+        let data = match self.object_store.read_object(&path).await {
+            Ok(data) => data,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => {
+                return Err(Error::io(format!(
+                    "Failed to read manifest version {} for shard {}: {}",
+                    version, self.shard_id, e
+                )));
+            }
+        };
 
         let bytes = data
             .bytes()
@@ -252,7 +282,7 @@ impl ShardManifestStore {
         let pb_manifest = pb::ShardManifest::decode(bytes)
             .map_err(|e| Error::io(format!("Failed to decode manifest protobuf: {}", e)))?;
 
-        ShardManifest::try_from(pb_manifest)
+        ShardManifest::try_from(pb_manifest).map(Some)
     }
 
     /// Write an initial manifest for a newly-created shard.
@@ -388,12 +418,21 @@ impl ShardManifestStore {
     /// hint is missing or unreadable or its version was pruned, then scans
     /// forward with HEAD requests until a version is not found.
     async fn find_latest_version(&self) -> Result<u64> {
-        let mut latest_found = match self.read_version_hint().await {
+        let start = match self.read_version_hint().await {
             Some(hint) if hint > 0 && self.version_exists(hint).await? => hint,
-            _ => self.list_versions().await?.last().copied().unwrap_or(0),
+            _ => self.latest_listed_version().await?,
         };
+        self.scan_forward(start).await
+    }
 
-        // Parallel scan forward with batches of HEAD requests
+    /// The newest version a listing shows, or 0 when there is none.
+    async fn latest_listed_version(&self) -> Result<u64> {
+        Ok(self.list_versions().await?.last().copied().unwrap_or(0))
+    }
+
+    /// The latest version at or after `latest_found`, which is known to exist
+    /// or is 0, found with parallel batches of HEAD requests.
+    async fn scan_forward(&self, mut latest_found: u64) -> Result<u64> {
         let batch_size = self.manifest_scan_batch_size;
         loop {
             let mut futures = FuturesUnordered::new();
@@ -850,6 +889,7 @@ mod tests {
     use super::*;
     use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
 
     async fn create_local_store() -> (Arc<ObjectStore>, Path, TempDir) {
@@ -1418,6 +1458,41 @@ mod tests {
         let mut proxied = store.clone();
         proxied.inner = Arc::new(ProxyObjectStore::new(store.inner.clone(), policy));
         Arc::new(proxied)
+    }
+
+    /// A hint that still names the latest version costs one read of it: the
+    /// version is fetched while the scan checks past it, not checked first.
+    /// A hint behind the latest still reaches it.
+    #[tokio::test]
+    async fn a_current_hint_reads_the_latest_version_once() {
+        let (store, base_path, _temp_dir) = create_local_store().await;
+        let shard_id = Uuid::new_v4();
+        let writer = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2);
+        write_versions(&writer, shard_id, 3).await;
+
+        let latest =
+            shard_manifest_path(&base_path, "", &shard_id).join(manifest_filename(3).as_str());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+        policy.lock().unwrap().set_before_policy(
+            "count_latest_reads",
+            Arc::new(move |called: &str, path: &Path| {
+                if called == "get_opts" && *path == latest {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }),
+        );
+        let mut proxied = store.as_ref().clone();
+        proxied.inner = Arc::new(ProxyObjectStore::new(store.inner.clone(), policy));
+        let reader = ShardManifestStore::new(Arc::new(proxied), &base_path, "", shard_id, 2);
+        assert_eq!(reader.refresh_latest().await.unwrap().unwrap().version, 3);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        write_hint(&store, &base_path, &shard_id, 1).await;
+        let reader = ShardManifestStore::new(store, &base_path, "", shard_id, 2);
+        assert_eq!(reader.refresh_latest().await.unwrap().unwrap().version, 3);
     }
 
     /// Once old versions are pruned, the latest is still found with no hint

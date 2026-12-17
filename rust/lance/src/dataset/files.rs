@@ -910,6 +910,7 @@ mod tests {
             file_size_bytes: CachedFileSize::unknown(),
             file_metadata_size_bytes: None,
             base_id,
+            managed_base_ids: Vec::new(),
         };
 
         let fragment = Fragment {
@@ -1007,6 +1008,7 @@ mod tests {
                 file_size_bytes: CachedFileSize::unknown(),
                 file_metadata_size_bytes: None,
                 base_id: None,
+                managed_base_ids: Vec::new(),
             }],
             deletion_file: Some(DeletionFile {
                 read_version: 1,

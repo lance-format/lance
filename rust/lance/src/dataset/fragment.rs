@@ -6758,6 +6758,7 @@ pub(crate) mod tests {
             file_size_bytes: CachedFileSize::unknown(),
             file_metadata_size_bytes: None,
             base_id: None,
+            managed_base_ids: Vec::new(),
         };
 
         let full_struct = file_versions::reader_projection_from_column_names(

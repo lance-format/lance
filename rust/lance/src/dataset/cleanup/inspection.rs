@@ -109,6 +109,7 @@ fn manifest_references(
     let primary_data_dir = Path::from("data");
     for fragment in manifest.fragments.iter() {
         for file in fragment.referenced_lance_files() {
+            base_data.record_mem_wal_data_file(&mut files, file, store);
             let directory = match file.base_id {
                 None => Some(&primary_data_dir),
                 Some(id) => base_data.directories.get(&id),
@@ -141,6 +142,7 @@ struct ShardFiles {
     sidecar_owners: Vec<Path>,
     delete_paths: Vec<Path>,
     tx_paths: Vec<Path>,
+    mem_wal_data_paths: Vec<Path>,
 }
 
 impl ShardFiles {
@@ -149,6 +151,7 @@ impl ShardFiles {
             + self.sidecar_owners.len()
             + self.delete_paths.len()
             + self.tx_paths.len()
+            + self.mem_wal_data_paths.len()
     }
 
     fn merge_into(self, files: &mut ReferencedFiles) {
@@ -159,6 +162,7 @@ impl ShardFiles {
         files.sidecar_owners.extend(self.sidecar_owners);
         files.delete_paths.extend(self.delete_paths);
         files.tx_paths.extend(self.tx_paths);
+        files.mem_wal_data_paths.extend(self.mem_wal_data_paths);
     }
 }
 
@@ -189,6 +193,10 @@ impl DataFileSink for ShardedFiles {
 
     fn sidecar_owner(&mut self, path: Path) {
         self.shard(&path).sidecar_owners.push(path);
+    }
+
+    fn mem_wal_data_path(&mut self, path: Path) {
+        self.shard(&path).mem_wal_data_paths.push(path);
     }
 }
 
@@ -300,6 +308,7 @@ impl ReferencedFiles {
             tx_paths,
             index_uuids,
             frag_reuse_map_ids,
+            mem_wal_data_paths,
         } = other;
         union_max(&mut self.data_paths, data_paths);
         union(&mut self.sidecar_owners, sidecar_owners);
@@ -307,6 +316,7 @@ impl ReferencedFiles {
         union(&mut self.tx_paths, tx_paths);
         union(&mut self.index_uuids, index_uuids);
         union(&mut self.frag_reuse_map_ids, frag_reuse_map_ids);
+        union(&mut self.mem_wal_data_paths, mem_wal_data_paths);
     }
 }
 
@@ -729,6 +739,8 @@ impl<'a> CleanupTask<'a> {
         }
         let mut base_data = self.base_data_references(&manifest, in_working_set).await?;
         let skip_local_data_gc = base_data.skip_local_data_gc;
+        let skip_mem_wal_gc = base_data.skip_mem_wal_gc;
+        let mem_wal_dir_names = std::mem::take(&mut base_data.mem_wal_dir_names);
         let local_external_data = std::mem::take(&mut base_data.local_external_data);
         let version = manifest.version;
         let commit_ts = manifest.timestamp();
@@ -753,6 +765,8 @@ impl<'a> CleanupTask<'a> {
         }
 
         inspection.skip_local_data_gc |= skip_local_data_gc;
+        inspection.skip_mem_wal_gc |= skip_mem_wal_gc;
+        inspection.mem_wal_dir_names.extend(mem_wal_dir_names);
         inspection.retain_external_local_data(local_external_data);
         Self::process_manifest(version, &indexes, in_working_set, &mut inspection)?;
         if !in_working_set {

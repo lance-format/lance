@@ -1406,6 +1406,11 @@ impl SchedulerConfig {
 }
 
 impl ScanScheduler {
+    /// The object store this scheduler reads from.
+    pub fn object_store(&self) -> &Arc<ObjectStore> {
+        &self.object_store
+    }
+
     /// Create a new scheduler with the given I/O capacity
     ///
     /// # Arguments

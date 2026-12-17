@@ -280,6 +280,9 @@ class DataFile:
         The size of the data file in bytes, if available.
     file_metadata_size_bytes : Optional[int]
         The size of the data file's metadata suffix in bytes, if available.
+    managed_base_ids : List[int]
+        The registered bases that this file's Managed blob descriptors name
+        explicitly. Preserve it when passing the file back to a commit.
     """
 
     _path: str
@@ -290,6 +293,7 @@ class DataFile:
     file_size_bytes: Optional[int] = None
     base_id: Optional[int] = None
     file_metadata_size_bytes: Optional[int] = None
+    managed_base_ids: List[int] = field(default_factory=list)
 
     def __init__(
         self,
@@ -301,6 +305,7 @@ class DataFile:
         file_size_bytes: Optional[int] = None,
         base_id: Optional[int] = None,
         file_metadata_size_bytes: Optional[int] = None,
+        managed_base_ids: Optional[List[int]] = None,
     ):
         # TODO: only we eliminate the path method, we can remove this
         self._path = path
@@ -311,6 +316,7 @@ class DataFile:
         self.file_size_bytes = file_size_bytes
         self.base_id = base_id
         self.file_metadata_size_bytes = file_metadata_size_bytes
+        self.managed_base_ids = managed_base_ids or []
 
     def __repr__(self):
         # pretend we have a 'path' attribute

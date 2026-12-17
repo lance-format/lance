@@ -15,6 +15,7 @@ mod publish;
 mod transaction;
 mod transactions;
 
+pub mod conflict_log;
 #[doc(hidden)]
 pub mod conflict_resolver;
 #[doc(hidden)]

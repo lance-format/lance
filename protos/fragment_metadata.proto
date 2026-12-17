@@ -208,6 +208,17 @@ message DataFile {
    * any metadata the footer references outside the hinted range.
    */
   uint64 file_metadata_size_bytes = 8;
+
+  /* The registered bases that this file's Managed blob descriptors name
+   * explicitly (Kind 5), each listed once in ascending order.
+   *
+   * It tracks references and does not resolve them: readers ignore it and
+   * resolve each descriptor through its own base ID. Writers list every base
+   * a Kind 5 descriptor in the file names, so that base removal can find
+   * these references from the manifest alone. Requires the writer feature
+   * flag FLAG_MEM_WAL_GENERATION_ROOT_BASES when it names such a base.
+   */
+  repeated uint32 managed_base_ids = 9;
 } // DataFile
 
 /* An overlay file supplies new values for a subset of (row offset, field) cells

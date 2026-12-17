@@ -509,6 +509,12 @@ impl GenericWriter for V2WriterAdapter {
             .ok_or_else(|| Error::internal("current writer was already finished"))?;
         data_file.fields = field_ids.into();
         data_file.column_indices = column_indices.into();
+        // Base removal counts these, as it cannot read descriptors at commit.
+        data_file.managed_base_ids = self
+            .preprocessor
+            .as_ref()
+            .map(BlobPreprocessor::managed_base_ids)
+            .unwrap_or_default();
         data_file.file_size_bytes = NonZero::new(write_summary.size_bytes).into();
         data_file.file_metadata_size_bytes = Some(write_result.metadata_size_bytes());
         Ok((num_rows, data_file))

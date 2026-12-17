@@ -8152,8 +8152,8 @@ mod tests {
         }
 
         /// Fragment reads planned for one scan carry the same base scheduler
-        /// cache, so files on another base (a shallow clone) share one
-        /// scheduler instead of building one per opened file
+        /// cache, so files on another base (a shallow clone) share the scan's
+        /// scheduler instead of building one per opened file or base
         #[tokio::test]
         async fn scoped_fragments_share_one_scheduler_per_base() {
             let fixture = take_fixture(false).await;
@@ -8210,7 +8210,9 @@ mod tests {
                     .await
                     .unwrap();
             }
-            assert_eq!(base_schedulers.num_cached_bases(), 1);
+            // The source base lies in the clone's store, so its files read
+            // through the scan's own scheduler.
+            assert_eq!(base_schedulers.num_cached_bases(), 0);
         }
 
         /// Output preserves the input's row order, duplicates, and payload

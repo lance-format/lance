@@ -1132,15 +1132,19 @@ async fn test_shallow_clone_reuses_base_object_store() {
         stores.iter().all(|store| Arc::ptr_eq(store, &stores[0])),
         "concurrent resolutions must share one store"
     );
+    assert!(
+        Arc::ptr_eq(&stores[0], &fresh.object_store(None).await.unwrap()),
+        "a base in the primary store must read through the primary store"
+    );
     assert_eq!(
         registry_attempts(&fresh) - attempts_before,
-        1,
-        "concurrent resolutions must resolve the store exactly once"
+        0,
+        "a base in the primary store must not resolve a store of its own"
     );
 
     // A caller can derive wrapper-scoped datasets by applying the same shared
-    // wrapper to a cached dataset. Each derived dataset must retain one base
-    // store for its own lifetime without sharing it with another scope.
+    // wrapper to a cached dataset. A base in the primary store follows the
+    // primary store of its own scope.
     let shared_wrapper = Arc::new(CountingObjectStoreWrapper::default());
     let scope_a =
         fresh.with_object_store_wrappers([shared_wrapper.clone() as Arc<dyn WrappingObjectStore>]);
@@ -1164,12 +1168,16 @@ async fn test_shallow_clone_reuses_base_object_store() {
     );
     assert!(
         !Arc::ptr_eq(&scope_a_first, &scope_b_first),
-        "separate wrapper scopes must not share a stateful base store"
+        "separate wrapper scopes must not share a wrapped base store"
     );
-    assert!(
-        !Arc::ptr_eq(&scope_a_first.inner, &scope_b_first.inner),
-        "separate wrapper scopes must not share provider-local layers"
-    );
+    assert!(Arc::ptr_eq(
+        &scope_a_first,
+        &scope_a.object_store(None).await.unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &scope_b_first,
+        &scope_b.object_store(None).await.unwrap()
+    ));
     assert_eq!(
         registry_attempts(&fresh) - attempts_before,
         0,
@@ -1177,12 +1185,156 @@ async fn test_shallow_clone_reuses_base_object_store() {
     );
     assert_eq!(
         shared_wrapper.wraps() - wraps_before,
-        2,
-        "each wrapper scope must build its base store exactly once"
+        0,
+        "a base in the primary store must not wrap a store of its own"
     );
 
     let read = cloned.scan().try_into_batch().await.unwrap();
     assert_eq!(read.num_rows(), 64);
+}
+
+/// Bases in the primary store share its client, credential provider and
+/// connection pool: a table that keeps one base per MemWAL generation must not
+/// build them once per base. The handle's wrapper sees every base request.
+#[tokio::test]
+async fn test_bases_in_the_primary_store_share_its_client() {
+    let root = tempfile::tempdir().unwrap();
+    let uri = file_object_store_uri(&root.path().join("table"));
+    let bases = (1..=240u32)
+        .map(|id| {
+            let path = file_object_store_uri(&root.path().join(format!("g{id}")));
+            BasePath::new(id, path, Some(format!("g{id}")), false)
+        })
+        .collect::<Vec<_>>();
+    for (target, mode) in [(1, WriteMode::Create), (2, WriteMode::Append)] {
+        let reader = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(10), BatchCount::from(1));
+        Dataset::write(
+            reader,
+            &uri,
+            Some(WriteParams {
+                mode,
+                initial_bases: (mode == WriteMode::Create).then(|| bases.clone()),
+                target_bases: Some(vec![target]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    let tracker = Arc::new(IOTracker::default());
+    let dataset = DatasetBuilder::from_uri(&uri)
+        .with_store_params(ObjectStoreParams {
+            object_store_wrapper: Some(tracker.clone()),
+            ..Default::default()
+        })
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let primary = dataset.object_store(None).await.unwrap();
+    let attempts_before = registry_attempts(&dataset);
+    let stores = futures::future::try_join_all((1..=240).map(|id| dataset.object_store(Some(id))))
+        .await
+        .unwrap();
+    assert!(
+        stores.iter().all(|store| Arc::ptr_eq(store, &primary)),
+        "every base in the primary store must read through the primary store"
+    );
+    assert_eq!(registry_attempts(&dataset) - attempts_before, 0);
+
+    let checkout = dataset.checkout_version(1).await.unwrap();
+    for handle in [dataset.clone(), checkout] {
+        let store = handle.object_store(Some(2)).await.unwrap();
+        assert!(
+            Arc::ptr_eq(&store.inner, &primary.inner),
+            "handle clones and checkouts must share the primary client"
+        );
+    }
+
+    let _ = tracker.incremental_stats();
+    let rows = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows.num_rows(), 20);
+    let requests = tracker.incremental_stats().requests;
+    for base in ["/g1/", "/g2/"] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| format!("/{}", request.path).contains(base)),
+            "the wrapper must see the reads of base {base}: {requests:?}"
+        );
+    }
+}
+
+/// A base shares the primary store only with no parameters of its own. A base
+/// that needs different credentials carries its own parameters, so it keeps a
+/// store of its own; a base with none reads with the primary store's
+/// credentials.
+#[tokio::test]
+async fn test_bases_with_their_own_params_keep_their_own_store() {
+    let root = tempfile::tempdir().unwrap();
+    let uri = file_object_store_uri(&root.path().join("table"));
+    let base_uri = |id: u32| file_object_store_uri(&root.path().join(format!("g{id}")));
+    let bases = (1..=2u32)
+        .map(|id| BasePath::new(id, base_uri(id), Some(format!("g{id}")), false))
+        .collect::<Vec<_>>();
+    let reader = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(10), BatchCount::from(1));
+    Dataset::write(
+        reader,
+        &uri,
+        Some(WriteParams {
+            initial_bases: Some(bases),
+            target_bases: Some(vec![1]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let vended = |token: &str| ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            HashMap::from([("session_token".to_string(), token.to_string())]),
+        ))),
+        ..Default::default()
+    };
+
+    // Credentials vended for the table; base 1 is granted its own.
+    let dataset = DatasetBuilder::from_uri(&uri)
+        .with_store_params(vended("table"))
+        .with_base_store_params(base_uri(1), vended("base-1"))
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let primary = dataset.object_store(None).await.unwrap();
+    let own = dataset.object_store(Some(1)).await.unwrap();
+    assert!(!Arc::ptr_eq(&own, &primary));
+    assert!(!Arc::ptr_eq(&own.inner, &primary.inner));
+    assert!(Arc::ptr_eq(
+        &dataset.object_store(Some(2)).await.unwrap(),
+        &primary
+    ));
+    let rows = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows.num_rows(), 10);
+
+    // Options scoped to a base keep it apart too.
+    let dataset = DatasetBuilder::from_uri(&uri)
+        .with_storage_options(HashMap::from([(
+            "base_1.session_token".to_string(),
+            "base-1".to_string(),
+        )]))
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let primary = dataset.object_store(None).await.unwrap();
+    assert!(!Arc::ptr_eq(
+        &dataset.object_store(Some(1)).await.unwrap(),
+        &primary
+    ));
 }
 
 #[tokio::test]
@@ -1271,26 +1423,26 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
             ..Default::default()
         }),
     );
+    // Without source bindings the base lies in the primary store and reads
+    // through it, so it resolves no store of its own.
+    let resolutions = usize::from(has_source_bindings) as u64;
     let attempts_before = registry_attempts(&rebound);
     let rebound_store = rebound.object_store(Some(base_id)).await.unwrap();
     assert_eq!(
         registry_attempts(&rebound) - attempts_before,
-        1,
+        resolutions,
         "changed store params must invalidate the dataset's base store cache"
     );
-    assert_eq!(
+    assert!(
         Arc::ptr_eq(&store, &rebound_store),
-        has_source_bindings,
         "explicit source bindings must take precedence over changed dataset defaults"
     );
-    assert_eq!(
-        rebound_store.block_size(),
-        if has_source_bindings {
-            store.block_size()
-        } else {
-            32 * 1024
-        }
-    );
+    if !has_source_bindings {
+        assert!(Arc::ptr_eq(
+            &rebound_store,
+            &rebound.object_store(None).await.unwrap()
+        ));
+    }
 
     cloned.delete("id = 0").await.unwrap();
     let attempts_before = registry_attempts(&cloned);
@@ -1321,7 +1473,7 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
     with_extra.object_store(Some(base_id)).await.unwrap();
     assert_eq!(
         registry_attempts(&with_extra) - attempts_before,
-        1,
+        resolutions,
         "base_paths changes must reset the cache and re-resolve the store"
     );
 }

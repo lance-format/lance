@@ -1072,8 +1072,9 @@ impl DefaultCompactionPlanner {
                 |bytes| bytes as u64,
             );
             // Worth compacting only with neighbors, to make a larger fragment.
+            // Blob payloads count: merging a fragment rewrites its sidecars.
             fragment_file_bytes(fragment, schema_field_ids)
-                .is_none_or(|bytes| bytes < min_bytes_per_file)
+                .is_none_or(|bytes| bytes + metrics.sidecar_bytes < min_bytes_per_file)
                 .then_some(CompactionCandidacy::CompactWithNeighbors)
         } else {
             None
@@ -2243,6 +2244,8 @@ pub struct FragmentMetrics {
     pub physical_rows: usize,
     /// The number of rows that have been deleted
     pub num_deletions: usize,
+    /// Bytes of the blob sidecars next to the fragment's data files
+    pub sidecar_bytes: u64,
 }
 
 impl FragmentMetrics {
@@ -2285,17 +2288,47 @@ pub fn describe_held(ids: &BTreeSet<u64>) -> String {
 async fn collect_metrics(fragment: &FileFragment) -> Result<FragmentMetrics> {
     let physical_rows = fragment.physical_rows();
     let num_deletions = fragment.count_deletions();
-    let (physical_rows, num_deletions) =
-        futures::future::try_join(physical_rows, num_deletions).await?;
+    let (physical_rows, num_deletions, sidecar_bytes) =
+        futures::future::try_join3(physical_rows, num_deletions, sidecar_bytes(fragment)).await?;
     Ok(FragmentMetrics {
         physical_rows,
         num_deletions,
+        sidecar_bytes,
     })
+}
+
+/// Bytes of the blob sidecars next to `fragment`'s data files, listed from
+/// each file's sidecar directory. Zero, without listing, when the table has no
+/// blob v2 column.
+async fn sidecar_bytes(fragment: &FileFragment) -> Result<u64> {
+    let table = fragment.table();
+    if !table
+        .schema()
+        .fields_pre_order()
+        .any(|field| field.is_blob_v2())
+    {
+        return Ok(0);
+    }
+    let mut bytes = 0;
+    for file in &fragment.metadata().files {
+        let (store, path) = table.view().resolve_data_file_location(file).await?;
+        let Some(dir) = path.as_ref().strip_suffix(".lance") else {
+            continue;
+        };
+        let dir = object_store::path::Path::parse(dir)?;
+        bytes += store
+            .list(Some(dir))
+            .try_fold(0u64, |total, meta| async move {
+                Ok::<_, Error>(total + meta.size)
+            })
+            .await?;
+    }
+    Ok(bytes)
 }
 
 /// Read the main-file size when it reliably indicates whether merging can help.
 /// Multi-file, deleted, overlaid, and obsolete-column layouts return unknown.
-/// Blob sidecars are excluded because the byte cap applies to the main file.
+/// Blob sidecars are not included; [`FragmentMetrics::sidecar_bytes`] holds them.
 #[doc(hidden)]
 pub fn fragment_file_bytes(fragment: &Fragment, schema_field_ids: &HashSet<i32>) -> Option<u64> {
     if fragment.files.len() != 1

@@ -92,11 +92,29 @@ pub(in crate::dataset) async fn managed_paths(
     let prefixes = directories
         .each_ref()
         .map(|dir| owner_store.object_key(dir));
+    // Covered MemWAL generations' payloads and sidecars are joined like the
+    // root's own: a rewrite leaves Managed references to them.
+    let root_key = owner_store.object_key(base);
+    let generation_payload = |relative: &str| {
+        Path::parse(relative.trim_start_matches('/')).is_ok_and(|relative| {
+            crate::dataset::cleanup::is_generation_payload(&relative)
+                || crate::dataset::cleanup::is_generation_sidecar(&relative)
+        })
+    };
     let in_scope = |key: &str| {
         prefixes.iter().any(|prefix| {
             key.strip_prefix(prefix.as_ref())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        })
+        }) || {
+            // A table at the store root has an empty key prefix.
+            let relative = if root_key.is_empty() {
+                Some(key)
+            } else {
+                key.strip_prefix(root_key.as_ref())
+                    .and_then(|rest| rest.strip_prefix('/'))
+            };
+            relative.is_some_and(generation_payload)
+        }
     };
     let mut paths = Vec::with_capacity(references.len());
     let mut resolution_by_base = HashMap::new();
@@ -138,6 +156,11 @@ pub(in crate::dataset) async fn managed_paths(
                             let physical = std::path::Path::new(&key);
                             if physical.starts_with(root.join("_blobs"))
                                 || physical.starts_with(root.join("data"))
+                                || physical
+                                    .strip_prefix(root)
+                                    .ok()
+                                    .and_then(|relative| relative.to_str())
+                                    .is_some_and(generation_payload)
                             {
                                 paths.push((Some(key), path, size));
                                 continue;
