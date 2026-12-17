@@ -1226,6 +1226,52 @@ def test_index_with_nans(tmp_path, index_file_version):
     validate_vector_index(dataset, "vector", sample_size=16)
 
 
+def test_validate_vector_index_dot_metric(tmp_path):
+    # The dot distance of a vector to itself is 1 - |v|^2, so an exact index
+    # must still pass the in-sample check.
+    tbl = create_table(nvec=256, ndim=16)
+    dataset = lance.write_dataset(tbl, tmp_path)
+    dataset = dataset.create_index(
+        "vector", index_type="IVF_FLAT", num_partitions=1, metric="dot"
+    )
+    validate_vector_index(dataset, "vector")
+
+
+def test_validate_vector_index_float16_dot_metric(tmp_path):
+    # The engine computes a float16 dot distance in float32, so the reference
+    # must not round |v|^2 to float16.
+    vectors = np.random.default_rng(12914).normal(size=(32, 16)).astype(np.float16)
+    array = pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), 16)
+    dataset = lance.write_dataset(pa.table({"vector": array}), tmp_path)
+    dataset = dataset.create_index(
+        "vector", index_type="IVF_FLAT", num_partitions=1, metric="dot"
+    )
+    validate_vector_index(dataset, "vector")
+
+
+def test_validate_vector_index_multiple_metrics(tmp_path):
+    # With an L2 and a dot index on the column, the query must use the index
+    # whose metric the check expects.
+    vectors = np.random.default_rng(12913).normal(size=(32, 16)).astype(np.float32)
+    array = pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), 16)
+    dataset = lance.write_dataset(pa.table({"vector": array}), tmp_path)
+    dataset.create_index(
+        "vector", "IVF_FLAT", name="z_l2", metric="l2", num_partitions=1
+    )
+    dataset = dataset.create_index(
+        "vector", "IVF_FLAT", name="a_dot", metric="dot", num_partitions=1
+    )
+    validate_vector_index(dataset, "vector")
+
+
+def test_validate_vector_index_null_vectors(tmp_path):
+    # Null vectors are not indexed, so they are skipped like NaN vectors.
+    tbl = create_table(nvec=256, ndim=16, nullify=True)
+    dataset = lance.write_dataset(tbl, tmp_path)
+    dataset = dataset.create_index("vector", index_type="IVF_FLAT", num_partitions=1)
+    validate_vector_index(dataset, "vector")
+
+
 @pytest.mark.parametrize(
     "index_file_version", [IndexFileVersion.V3, IndexFileVersion.LEGACY]
 )
