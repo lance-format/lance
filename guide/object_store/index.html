@@ -346,6 +346,7 @@ storage option:</p>
 </div>
 </div>
 <h2 id="general-configuration">General Configuration<a class="headerlink" href="#general-configuration" title="Permanent link">&para;</a></h2>
+<p>Lance's native S3, GCS, and Azure backends are built on Apache Arrow <a href="https://docs.rs/object_store/latest/object_store/"><code>object_store</code></a> and forward recognized <a href="https://docs.rs/object_store/latest/object_store/client/enum.ClientConfigKey.html"><code>ClientConfigKey</code></a> and provider-specific configuration keys from <code>storage_options</code> and environment variables (unknown keys are ignored by the <code>object_store</code> parser).</p>
 <p>These options apply to all object stores.</p>
 <table>
 <thead>
@@ -360,6 +361,14 @@ storage option:</p>
 <td>Allow non-TLS, i.e. non-HTTPS connections. Default, <code>False</code>.</td>
 </tr>
 <tr>
+<td><code>allow_invalid_certificates</code></td>
+<td>Skip certificate validation on https connections. Default, <code>False</code>. Warning: This is insecure and should only be used for testing.</td>
+</tr>
+<tr>
+<td><code>disable_system_certificates</code></td>
+<td>Disable certificate validation using the operating system's certificate facilities. Default, <code>False</code>.</td>
+</tr>
+<tr>
 <td><code>block_size</code></td>
 <td>Gap in bytes below which two reads of one file are merged into a single request. Default, <code>4096</code> for local files and <code>65536</code> for object stores. Larger values cut the request count of scattered reads (for example a <code>take</code> of rows spread across a file) at the cost of reading the bytes in between.</td>
 </tr>
@@ -368,16 +377,56 @@ storage option:</p>
 <td>Number of times to retry a download. Default, <code>3</code>. This limit is applied when the HTTP request succeeds but the response is not fully downloaded, typically due to a violation of <code>timeout</code>. Streaming reads share this budget across request and body failures.</td>
 </tr>
 <tr>
-<td><code>allow_invalid_certificates</code></td>
-<td>Skip certificate validation on https connections. Default, <code>False</code>. Warning: This is insecure and should only be used for testing.</td>
-</tr>
-<tr>
 <td><code>connect_timeout</code></td>
 <td>Timeout for only the connect phase of a Client. Default, <code>5s</code>.</td>
 </tr>
 <tr>
+<td><code>read_timeout</code></td>
+<td>Timeout applied to each read operation, resetting after a successful read. Useful for detecting stalled connections when response size is unknown beforehand.</td>
+</tr>
+<tr>
 <td><code>timeout</code></td>
 <td>Timeout for the entire request, from connection until the response body has finished. Default, <code>30s</code>. This applies to each individual request, so on a large write it must cover one complete multipart part upload; raise it alongside <code>LANCE_INITIAL_UPLOAD_SIZE</code>.</td>
+</tr>
+<tr>
+<td><code>default_content_type</code></td>
+<td>Default HTTP <code>Content-Type</code> header used for uploads.</td>
+</tr>
+<tr>
+<td><code>http1_only</code></td>
+<td>Only use HTTP/1 connections.</td>
+</tr>
+<tr>
+<td><code>http2_only</code></td>
+<td>Only use HTTP/2 connections.</td>
+</tr>
+<tr>
+<td><code>http2_keep_alive_interval</code></td>
+<td>Interval at which HTTP/2 ping frames are sent to keep a connection alive.</td>
+</tr>
+<tr>
+<td><code>http2_keep_alive_timeout</code></td>
+<td>Timeout for receiving an acknowledgement of an HTTP/2 keep-alive ping.</td>
+</tr>
+<tr>
+<td><code>http2_keep_alive_while_idle</code></td>
+<td>Enable HTTP/2 keep-alive pings for idle connections.</td>
+</tr>
+<tr>
+<td><code>http2_max_frame_size</code></td>
+<td>Maximum HTTP/2 frame size to use.</td>
+</tr>
+<tr>
+<td><code>pool_idle_timeout</code></td>
+<td>Length of time an idle connection is kept alive in the connection pool.</td>
+</tr>
+<tr>
+<td><code>pool_max_idle_per_host</code></td>
+<td>Maximum number of idle connections maintained per host.</td>
+</tr>
+<tr>
+<td><code>randomize_addresses</code></td>
+<td>Randomize the order of addresses yielded by DNS resolution to spread connections across servers.</td>
 </tr>
 <tr>
 <td><code>user_agent</code></td>
@@ -389,7 +438,7 @@ storage option:</p>
 </tr>
 <tr>
 <td><code>proxy_ca_certificate</code></td>
-<td>PEM-formatted CA certificate for proxy connections</td>
+<td>PEM-formatted CA certificate for proxy connections.</td>
 </tr>
 <tr>
 <td><code>proxy_excludes</code></td>
@@ -646,7 +695,7 @@ passed as parameters to the <code>storage_options</code> parameter:</p>
 <code>AWS_PROFILE</code> environment variable. An explicit <code>aws_profile</code> takes precedence
 over the environment variable.</p>
 <p>The following keys can be used as both environment variables or keys in the
-<code>storage_options</code> parameter:</p>
+<code>storage_options</code> parameter (see <a href="https://docs.rs/object_store/latest/object_store/aws/enum.AmazonS3ConfigKey.html"><code>AmazonS3ConfigKey</code></a> for the full upstream reference, including encryption keys; general HTTP client options in <a href="#general-configuration">General Configuration</a> can also be prefixed with <code>aws_</code>):</p>
 <table>
 <thead>
 <tr>
@@ -672,39 +721,80 @@ over the environment variable.</p>
 <td>The AWS secret access key to use.</td>
 </tr>
 <tr>
-<td><code>aws_session_token</code> / <code>session_token</code></td>
+<td><code>aws_session_token</code> / <code>aws_token</code> / <code>session_token</code> / <code>token</code></td>
 <td>The AWS session token to use.</td>
 </tr>
 <tr>
-<td><code>aws_endpoint</code> / <code>endpoint</code></td>
+<td><code>aws_endpoint</code> / <code>aws_endpoint_url</code> / <code>endpoint</code> / <code>endpoint_url</code></td>
 <td>The endpoint to use for S3-compatible stores.</td>
+</tr>
+<tr>
+<td><code>aws_endpoint_url_s3</code></td>
+<td>Service-specific S3 endpoint URL; takes precedence over <code>aws_endpoint</code> when set.</td>
 </tr>
 <tr>
 <td><code>aws_conditional_put</code> / <code>conditional_put</code></td>
 <td>Set to <code>etag</code> (default) to require <code>If-Match</code> for tag retargets and metadata replacements, or <code>disabled</code> for unconditional updates. The native S3 client also applies this setting to conditional creates.</td>
 </tr>
 <tr>
+<td><code>aws_copy_if_not_exists</code> / <code>copy_if_not_exists</code></td>
+<td>Strategy used to perform atomic <code>copy_if_not_exists</code> operations (for example <code>multipart</code>, <code>header:&lt;name&gt;:&lt;value&gt;</code>, or <code>header-with-status:&lt;name&gt;:&lt;value&gt;:&lt;status&gt;</code>).</td>
+</tr>
+<tr>
 <td><code>aws_virtual_hosted_style_request</code> / <code>virtual_hosted_style_request</code></td>
 <td>Whether to use virtual hosted-style requests, where bucket name is part of the endpoint. Meant to be used with <code>aws_endpoint</code>. Default, <code>False</code>.</td>
+</tr>
+<tr>
+<td><code>aws_use_dualstack_endpoint</code> / <code>use_dualstack_endpoint</code></td>
+<td>Whether to use AWS dual-stack (IPv4/IPv6) endpoints. Default, <code>False</code>.</td>
 </tr>
 <tr>
 <td><code>aws_s3_express</code> / <code>s3_express</code></td>
 <td>Whether to use S3 Express One Zone endpoints. Default, <code>False</code>. See more details below.</td>
 </tr>
 <tr>
-<td><code>aws_server_side_encryption</code></td>
-<td>The server-side encryption algorithm to use. Must be one of <code>"AES256"</code>, <code>"aws:kms"</code>, or <code>"aws:kms:dsse"</code>. Default, <code>None</code>.</td>
+<td><code>aws_request_payer</code> / <code>request_payer</code></td>
+<td>Set to <code>true</code> to enable S3 Requester Pays (<code>x-amz-request-payer: requester</code>).</td>
 </tr>
 <tr>
-<td><code>aws_sse_kms_key_id</code></td>
+<td><code>aws_unsigned_payload</code> / <code>unsigned_payload</code></td>
+<td>Avoid computing the payload checksum when calculating SigV4 signatures (<code>UNSIGNED-PAYLOAD</code>).</td>
+</tr>
+<tr>
+<td><code>aws_checksum_algorithm</code> / <code>checksum_algorithm</code></td>
+<td>Checksum algorithm to include in S3 upload requests (for example <code>sha256</code>).</td>
+</tr>
+<tr>
+<td><code>aws_skip_signature</code> / <code>skip_signature</code></td>
+<td>Skip signing requests, useful for anonymous access to public buckets.</td>
+</tr>
+<tr>
+<td><code>aws_disable_tagging</code> / <code>disable_tagging</code></td>
+<td>Ignore object tags on writes when the backing S3-compatible store does not support tagging.</td>
+</tr>
+<tr>
+<td><code>aws_disable_bulk_delete</code> / <code>disable_bulk_delete</code></td>
+<td>Issue single-object <code>DELETE</code> requests instead of bulk <code>DeleteObjects</code> (<code>POST /?delete</code>), useful for S3-compatible providers that omit <code>DeleteObjects</code>.</td>
+</tr>
+<tr>
+<td><code>aws_server_side_encryption</code> / <code>server_side_encryption</code></td>
+<td>The server-side encryption algorithm to use. Must be one of <code>"AES256"</code>, <code>"aws:kms"</code>, <code>"aws:kms:dsse"</code>, or <code>"sse-c"</code>. Default, <code>None</code>.</td>
+</tr>
+<tr>
+<td><code>aws_sse_kms_key_id</code> / <code>sse_kms_key_id</code></td>
 <td>The KMS key ID to use for server-side encryption. If set, <code>aws_server_side_encryption</code> must be <code>"aws:kms"</code> or <code>"aws:kms:dsse"</code>.</td>
 </tr>
 <tr>
-<td><code>aws_sse_bucket_key_enabled</code></td>
+<td><code>aws_sse_bucket_key_enabled</code> / <code>sse_bucket_key_enabled</code></td>
 <td>Whether to use bucket keys for server-side encryption.</td>
+</tr>
+<tr>
+<td><code>aws_sse_customer_key_base64</code> / <code>sse_customer_key_base64</code></td>
+<td>Base64-encoded 256-bit customer-provided encryption key; requires <code>aws_server_side_encryption="sse-c"</code>.</td>
 </tr>
 </tbody>
 </table>
+<p>Native S3 authentication uses Lance's AWS SDK credential chain rather than upstream <code>object_store</code>'s IMDS, ECS, or IRSA <code>storage_options</code> keys. Configure container, web-identity, and EC2 metadata credentials with the standard AWS SDK environment variables (<code>AWS_CONTAINER_CREDENTIALS_RELATIVE_URI</code>, <code>AWS_CONTAINER_CREDENTIALS_FULL_URI</code>, <code>AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE</code>, <code>AWS_CONTAINER_AUTHORIZATION_TOKEN</code>, <code>AWS_WEB_IDENTITY_TOKEN_FILE</code>, <code>AWS_ROLE_ARN</code>, <code>AWS_ROLE_SESSION_NAME</code>, <code>AWS_EC2_METADATA_SERVICE_ENDPOINT</code>, <code>AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE</code>, and <code>AWS_EC2_METADATA_DISABLED</code>), and use <code>aws_provider_scheme</code> when selecting a specific provider per dataset — see <a href="#credential-provider-selection">Credential provider selection</a>.</p>
 <p>With conditional PUT enabled, the native S3 client sends <code>If-None-Match: *</code>
 when writing an ordinary V2 dataset data file under a generated name in a
 single PUT. On a store that honors this precondition, the request fails if
@@ -747,11 +837,11 @@ credentials).</p>
 </tr>
 <tr>
 <td><code>ecs</code></td>
-<td>Use the ECS/Pod Identity container credential endpoint. Reads <code>AWS_CONTAINER_CREDENTIALS_FULL_URI</code> or <code>AWS_CONTAINER_CREDENTIALS_RELATIVE_URI</code> from the environment.</td>
+<td>Use the ECS/Pod Identity container credential endpoint. Reads <code>AWS_CONTAINER_CREDENTIALS_FULL_URI</code> or <code>AWS_CONTAINER_CREDENTIALS_RELATIVE_URI</code> (and <code>AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE</code> or <code>AWS_CONTAINER_AUTHORIZATION_TOKEN</code> if set) from the environment.</td>
 </tr>
 <tr>
 <td><code>irsa</code></td>
-<td>Use IRSA (IAM Roles for Service Accounts) web identity token credentials. Reads <code>AWS_WEB_IDENTITY_TOKEN_FILE</code> and <code>AWS_ROLE_ARN</code> from the environment.</td>
+<td>Use IRSA (IAM Roles for Service Accounts) web identity token credentials. Reads <code>AWS_WEB_IDENTITY_TOKEN_FILE</code>, <code>AWS_ROLE_ARN</code>, and optionally <code>AWS_ROLE_SESSION_NAME</code> from the environment.</td>
 </tr>
 </tbody>
 </table>
@@ -889,7 +979,7 @@ maximum throughput significantly. However, if you wish to use HTTP/2 for some re
 you can set the environment variable <code>HTTP1_ONLY</code> to <code>false</code>.</p>
 </div>
 <p>The following keys can be used as both environment variables or keys in the
-<code>storage_options</code> parameter:</p>
+<code>storage_options</code> parameter (see <a href="https://docs.rs/object_store/latest/object_store/gcp/enum.GoogleConfigKey.html"><code>GoogleConfigKey</code></a> for the full upstream reference; general HTTP client options in <a href="#general-configuration">General Configuration</a> can also be prefixed with <code>google_</code>):</p>
 <table>
 <thead>
 <tr>
@@ -899,7 +989,7 @@ you can set the environment variable <code>HTTP1_ONLY</code> to <code>false</cod
 </thead>
 <tbody>
 <tr>
-<td><code>google_service_account</code> / <code>service_account</code></td>
+<td><code>google_service_account</code> / <code>google_service_account_path</code> / <code>service_account</code> / <code>service_account_path</code></td>
 <td>Path to the service account JSON file.</td>
 </tr>
 <tr>
@@ -909,6 +999,22 @@ you can set the environment variable <code>HTTP1_ONLY</code> to <code>false</cod
 <tr>
 <td><code>google_application_credentials</code> / <code>application_credentials</code></td>
 <td>Path to the application credentials.</td>
+</tr>
+<tr>
+<td><code>google_bearer_token</code> / <code>bearer_token</code></td>
+<td>Explicit static OAuth bearer token (not refreshed automatically).</td>
+</tr>
+<tr>
+<td><code>google_base_url</code> / <code>base_url</code></td>
+<td>Override the base URL used for GCS API requests (useful for emulators or Private Service Connect endpoints).</td>
+</tr>
+<tr>
+<td><code>google_skip_signature</code> / <code>skip_signature</code></td>
+<td>Skip request signing, useful for anonymous access to public buckets.</td>
+</tr>
+<tr>
+<td><code>google_disable_bulk_delete</code> / <code>disable_bulk_delete</code></td>
+<td>Disable JSON batch delete requests (<code>POST /batch/storage/v1</code>) and delete objects individually instead.</td>
 </tr>
 </tbody>
 </table>
@@ -1008,7 +1114,7 @@ the account name and key in the <code>storage_options</code> parameter:</p>
 </span><span id="__span-22-11"><a id="__codelineno-22-11" name="__codelineno-22-11" href="#__codelineno-22-11"></a><span class="p">)</span>
 </span></code></pre></div>
 <p><code>get_token</code> returns a short-lived bearer token that is not refreshed automatically by <code>storage_options</code>. For long-running workloads, fetch a fresh token before it expires and reopen the dataset.</p>
-<p>These keys can be used as both environment variables or keys in the <code>storage_options</code> parameter:</p>
+<p>These keys can be used as both environment variables or keys in the <code>storage_options</code> parameter (see <a href="https://docs.rs/object_store/latest/object_store/azure/enum.AzureConfigKey.html"><code>AzureConfigKey</code></a> for the full upstream reference; general HTTP client options in <a href="#general-configuration">General Configuration</a> can also be prefixed with <code>azure_</code>):</p>
 <table>
 <thead>
 <tr>
@@ -1022,20 +1128,24 @@ the account name and key in the <code>storage_options</code> parameter:</p>
 <td>The name of the azure storage account.</td>
 </tr>
 <tr>
-<td><code>azure_storage_account_key</code> / <code>account_key</code></td>
+<td><code>azure_storage_account_key</code> / <code>azure_storage_access_key</code> / <code>azure_storage_master_key</code> / <code>account_key</code> / <code>access_key</code> / <code>master_key</code></td>
 <td>The serialized service account key.</td>
 </tr>
 <tr>
-<td><code>azure_client_id</code> / <code>client_id</code></td>
+<td><code>azure_storage_client_id</code> / <code>azure_client_id</code> / <code>client_id</code></td>
 <td>Service principal client id for authorizing requests.</td>
 </tr>
 <tr>
-<td><code>azure_client_secret</code> / <code>client_secret</code></td>
+<td><code>azure_storage_client_secret</code> / <code>azure_client_secret</code> / <code>client_secret</code></td>
 <td>Service principal client secret for authorizing requests.</td>
 </tr>
 <tr>
-<td><code>azure_tenant_id</code> / <code>tenant_id</code></td>
+<td><code>azure_storage_tenant_id</code> / <code>azure_storage_authority_id</code> / <code>azure_tenant_id</code> / <code>azure_authority_id</code> / <code>tenant_id</code> / <code>authority_id</code></td>
 <td>Tenant id used in oauth flows.</td>
+</tr>
+<tr>
+<td><code>azure_storage_authority_host</code> / <code>azure_authority_host</code> / <code>authority_host</code></td>
+<td>OAuth authority host used for sovereign or private Azure clouds.</td>
 </tr>
 <tr>
 <td><code>azure_storage_sas_key</code> / <code>azure_storage_sas_token</code> / <code>sas_key</code> / <code>sas_token</code></td>
@@ -1046,11 +1156,15 @@ the account name and key in the <code>storage_options</code> parameter:</p>
 <td>Bearer token.</td>
 </tr>
 <tr>
+<td><code>azure_credential_type</code> / <code>credential_type</code></td>
+<td>Force a specific authentication method when multiple credentials are present: <code>auto</code> (default), <code>bearer_token</code>, <code>access_key</code>, <code>client_secret</code>, <code>workload_identity</code>, <code>sas_token</code>, <code>azure_cli</code>, or <code>managed_identity</code>.</td>
+</tr>
+<tr>
 <td><code>azure_storage_use_emulator</code> / <code>object_store_use_emulator</code> / <code>use_emulator</code></td>
 <td>Use object store with azurite storage emulator.</td>
 </tr>
 <tr>
-<td><code>azure_endpoint</code> / <code>endpoint</code></td>
+<td><code>azure_storage_endpoint</code> / <code>azure_endpoint</code> / <code>endpoint</code></td>
 <td>Override the endpoint used to communicate with blob storage.</td>
 </tr>
 <tr>
@@ -1078,8 +1192,32 @@ the account name and key in the <code>storage_options</code> parameter:</p>
 <td>Use azure cli for acquiring access token.</td>
 </tr>
 <tr>
+<td><code>azure_skip_signature</code> / <code>skip_signature</code></td>
+<td>Skip signing requests, useful for anonymous access to public containers.</td>
+</tr>
+<tr>
 <td><code>azure_disable_tagging</code> / <code>disable_tagging</code></td>
 <td>Disables tagging objects. This can be desirable if not supported by the backing store.</td>
+</tr>
+<tr>
+<td><code>azure_storage_encryption_key</code> / <code>encryption_key</code></td>
+<td>Base64-encoded customer-provided encryption key (CPK).</td>
+</tr>
+<tr>
+<td><code>azure_fabric_token_service_url</code> / <code>fabric_token_service_url</code></td>
+<td>Microsoft Fabric token service URL.</td>
+</tr>
+<tr>
+<td><code>azure_fabric_workload_host</code> / <code>fabric_workload_host</code></td>
+<td>Microsoft Fabric workload host.</td>
+</tr>
+<tr>
+<td><code>azure_fabric_session_token</code> / <code>fabric_session_token</code></td>
+<td>Microsoft Fabric session token.</td>
+</tr>
+<tr>
+<td><code>azure_fabric_cluster_identifier</code> / <code>fabric_cluster_identifier</code></td>
+<td>Microsoft Fabric cluster identifier.</td>
 </tr>
 </tbody>
 </table>
@@ -1620,6 +1758,9 @@ option or set it to <code>true</code>.</p>
 </tr>
 </tbody>
 </table>
+<h2 id="other-object-stores-opendal">Other Object Stores (OpenDAL)<a class="headerlink" href="#other-object-stores-opendal" title="Permanent link">&para;</a></h2>
+<p>For storage backends that are not built into Lance, any backend implementing Apache Arrow's <a href="https://docs.rs/object_store/latest/object_store/trait.ObjectStore.html"><code>object_store::ObjectStore</code></a> trait can be used from Rust. In particular, all <a href="https://opendal.apache.org/">Apache OpenDAL</a> storage services can be adapted via <a href="https://docs.rs/object_store_opendal/latest/object_store_opendal/"><code>object_store_opendal</code></a> and attached with <code>DatasetBuilder::with_object_store</code> or a custom <code>ObjectStoreRegistry</code> provider.</p>
+<p>Lance's built-in S3, GCS, and Azure providers also accept <code>use_opendal="true"</code> in <code>storage_options</code> to select the OpenDAL-backed implementation instead of the default native client (see the S3 and Azure notes above for provider-specific caveats).</p>
       </article>
 
       <div class="ld-pagenav">
@@ -1656,6 +1797,7 @@ option or set it to <code>true</code>.</p>
       <a class="ld-toc__h2" href="#hugging-face-configuration">Hugging Face Configuration</a>
       <a class="ld-toc__h2" href="#goosefs-configuration">GooseFS Configuration</a>
       <a class="ld-toc__h3" href="#apache-ozone-configuration">Apache Ozone Configuration</a>
+      <a class="ld-toc__h2" href="#other-object-stores-opendal">Other Object Stores (OpenDAL)</a>
     </aside>
   </main>
 

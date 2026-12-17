@@ -1254,6 +1254,10 @@ same inside an explicit transaction: a no-op stages no pending write.</p>
 <p>Maintenance statements accept either:
 - A dataset path string literal (for example <code>'path/to/dataset.lance'</code>)
 - An attached Lance table name (for example <code>ns.main.my_table</code>)</p>
+<p>In a read-only transaction, you can use <code>SHOW MAINTENANCE</code> and
+<code>VACUUM LANCE ... WITH (dry_run = true)</code> on an attached table. Running cleanup,
+compacting files, optimizing indexes or changing the cleanup policy requires a
+writable transaction.</p>
 <h3 id="optimize"><code>OPTIMIZE</code><a class="headerlink" href="#optimize" title="Permanent link">&para;</a></h3>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-40-1"><a id="__codelineno-40-1" name="__codelineno-40-1" href="#__codelineno-40-1"></a><span class="n">OPTIMIZE</span><span class="w"> </span><span class="s1">'path/to/dataset.lance'</span><span class="w"> </span><span class="k">WITH</span><span class="w"> </span><span class="p">(</span>
 </span><span id="__span-40-2"><a id="__codelineno-40-2" name="__codelineno-40-2" href="#__codelineno-40-2"></a><span class="w">  </span><span class="n">target_rows_per_fragment</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1048576</span><span class="p">,</span>
