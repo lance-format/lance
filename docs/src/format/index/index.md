@@ -488,21 +488,16 @@ to existing row addresses. There are three ways to handle this:
    the index segments. This approach adds some IO and computation overhead during query
    execution, but avoids write amplification during compaction.
 
-## Stable Row ID for Index
+## Row Identifiers in Indices
 
-Indices can optionally use stable row IDs instead of row addresses. A stable row ID is a
-logical identifier that remains constant even when rows are moved during compaction.
+Index segments reference rows by row address, including on tables with stable row IDs.
+Compaction handles them on such tables the same way as on any other table; see
+[Compaction and remapping](#compaction-and-remapping). Writers should write new segments
+in the row-address domain.
 
-**Benefits:**
-
-- No remapping needed after compaction
-- Updates only invalidate the index if data in the union of its `fields` and
-  `covering_fields` changes
-
-**Tradeoffs:**
-
-- Requires an additional lookup to translate stable row IDs to physical row addresses
-  at query time
-
-This feature is currently experimental. Performance evaluation is ongoing to determine
-when the tradeoff is worthwhile.
+Segments written by earlier releases on tables with stable row IDs may store stable row IDs
+instead. Each index type's `index_version` records which domain a segment uses, as specified
+per index type (for example, [vector indices](vector/index.md) and [B-tree](scalar/btree.md)).
+Readers must interpret a row-ID-domain segment's stored values as stable row IDs, not row
+addresses. A [Fragment Reuse Index](system/frag_reuse.md#stable-row-ids) cannot translate
+such a segment, so it must not coexist with one.
