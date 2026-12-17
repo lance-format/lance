@@ -164,7 +164,8 @@ locations, start with <a href="ARCHITECTURE.md">ARCHITECTURE.md</a>.</p>
 <li>Install Python 3.11+: <a href="https://www.python.org/downloads/">https://www.python.org/downloads/</a></li>
 <li>Install protocol buffers if you are building the Python or Java bindings. They currently enable Substrait,
    whose upstream crate generates protobuf bindings during the build. See <a href="https://grpc.io/docs/protoc-installation/">https://grpc.io/docs/protoc-installation/</a>
-   and make sure you have version 3.20 or higher.</li>
+   and make sure you have version 3.20 or higher (for example, <code>brew install protobuf</code> on macOS or
+   <code>sudo apt-get install -y protobuf-compiler libssl-dev</code> on Ubuntu/Debian).</li>
 <li>Install commit hooks:
     a. Install pre-commit: <a href="https://pre-commit.com/#install">https://pre-commit.com/#install</a>
     b. Run <code>pre-commit install</code> in the root of the repo</li>
