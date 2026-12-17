@@ -511,6 +511,17 @@ def test_image_to_tensor_keeps_null_images(png_uris):
         )
 
 
+def test_image_to_tensor_default_decoder_keeps_null_images(png_uris):
+    # read_uris keeps a null URI null, so the default decoder must accept it.
+    uris = [png_uris[0], None, png_uris[1]]
+    tensor_image_array = ImageURIArray.from_uris(uris).read_uris().to_tensor()
+
+    assert list(tensor_image_array.type.shape) == [1, 1, 4]
+    assert tensor_image_array.is_null().to_pylist() == [False, True, False]
+    pixel = [42, 42, 42, 255]
+    assert tensor_image_array.to_pylist() == [pixel, None, pixel]
+
+
 def test_roundtrip_image_tensor(tmp_path: Path):
     import os
 
