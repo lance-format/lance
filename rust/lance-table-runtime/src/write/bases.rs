@@ -46,7 +46,7 @@ fn assign_initial_base_ids(
 
     let mut explicit_ids = BTreeSet::new();
     let mut seen_names: HashMap<&str, &str> = HashMap::with_capacity(initial_bases.len());
-    let mut seen_paths: HashSet<&str> = HashSet::with_capacity(initial_bases.len());
+    let mut seen_paths: HashMap<&str, Option<&str>> = HashMap::with_capacity(initial_bases.len());
     for base_path in initial_bases.iter() {
         if base_path.id != PRIMARY_BASE_ID {
             if let Some(existing) = existing_base_paths.and_then(|bases| bases.get(&base_path.id)) {
@@ -90,14 +90,21 @@ fn assign_initial_base_ids(
                 .min_by_key(|existing| existing.id)
         }) {
             return Err(Error::invalid_input(format!(
-                "Cannot register base path '{}': it is already registered as base ID {}",
-                base_path.path, existing.id
+                "Cannot register base path '{}' ({}): it is already registered as base ID {} ({})",
+                base_path.path,
+                describe_base_name(base_path.name.as_deref()),
+                existing.id,
+                describe_base_name(existing.name.as_deref())
             )));
         }
-        if !seen_paths.insert(base_path.path.as_str()) {
+        if let Some(previous_name) =
+            seen_paths.insert(base_path.path.as_str(), base_path.name.as_deref())
+        {
             return Err(Error::invalid_input(format!(
-                "Duplicate base path '{}' in initial_bases. Base paths must be unique.",
-                base_path.path
+                "Duplicate base path '{}' in initial_bases ({} and {}). Base paths must be unique.",
+                base_path.path,
+                describe_base_name(previous_name),
+                describe_base_name(base_path.name.as_deref())
             )));
         }
     }
@@ -126,6 +133,11 @@ fn assign_initial_base_ids(
         used_ids.insert(id);
     }
     Ok(())
+}
+
+/// Render an optional base name for error messages.
+fn describe_base_name(name: Option<&str>) -> String {
+    name.map_or_else(|| "unnamed".to_string(), |name| format!("name '{name}'"))
 }
 
 /// Find the first ID at or above `start` that is not in `used_ids`.
@@ -185,25 +197,35 @@ pub async fn validate_and_resolve_target_bases<S: AsRef<TableSession> + Clone>(
         let mut resolved_ids = Vec::with_capacity(names_or_paths.len());
         for reference in names_or_paths {
             let ref_str = reference.as_str();
-            let mut matching_ids: Vec<u32> = all_bases
+            let mut matching: Vec<(&u32, &BasePath)> = all_bases
                 .iter()
                 .filter(|(_, base)| base.name.as_deref() == Some(ref_str) || base.path == ref_str)
-                .map(|(&id, _)| id)
                 .collect();
-            match matching_ids.as_slice() {
+            match matching.as_slice() {
                 [] => {
                     return Err(Error::invalid_input(format!(
                         "Base reference '{}' not found in available bases",
                         ref_str
                     )));
                 }
-                [id] => resolved_ids.push(*id),
+                [(id, _)] => resolved_ids.push(**id),
                 _ => {
-                    matching_ids.sort_unstable();
+                    matching.sort_unstable_by_key(|(id, _)| **id);
+                    let candidates = matching
+                        .iter()
+                        .map(|(id, base)| {
+                            format!(
+                                "{id} -> '{}' ({})",
+                                base.path,
+                                describe_base_name(base.name.as_deref())
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     return Err(Error::invalid_input(format!(
-                        "Ambiguous base reference '{}': matches multiple base IDs {:?}. \
+                        "Ambiguous base reference '{}' matches multiple bases: {}. \
                          Specify target_bases by explicit base ID instead.",
-                        ref_str, matching_ids
+                        ref_str, candidates
                     )));
                 }
             }
@@ -499,137 +521,6 @@ mod tests {
     use rstest::rstest;
 
     #[rstest]
-    #[case::duplicate_name_explicit_ids(
-        vec![
-            BasePath::new(
-                3,
-                "memory://analytics-a".to_string(),
-                Some("analytics".to_string()),
-                true,
-            ),
-            BasePath::new(
-                7,
-                "memory://analytics-b".to_string(),
-                Some("analytics".to_string()),
-                true,
-            ),
-        ],
-        Some(vec!["analytics".to_string()]),
-        "Duplicate base name 'analytics'",
-    )]
-    #[case::duplicate_name_auto_ids(
-        vec![
-            BasePath::new(
-                0,
-                "memory://analytics-a".to_string(),
-                Some("analytics".to_string()),
-                true,
-            ),
-            BasePath::new(
-                0,
-                "memory://analytics-b".to_string(),
-                Some("analytics".to_string()),
-                true,
-            ),
-        ],
-        None,
-        "Duplicate base name 'analytics'",
-    )]
-    #[case::duplicate_path_explicit_ids(
-        vec![
-            BasePath::new(
-                3,
-                "memory://shared".to_string(),
-                Some("first".to_string()),
-                true,
-            ),
-            BasePath::new(
-                7,
-                "memory://shared".to_string(),
-                Some("second".to_string()),
-                true,
-            ),
-        ],
-        Some(vec!["memory://shared".to_string()]),
-        "Duplicate base path 'memory://shared'",
-    )]
-    #[case::duplicate_path_auto_ids(
-        vec![
-            BasePath::new(0, "memory://shared".to_string(), None, true),
-            BasePath::new(0, "memory://shared".to_string(), None, true),
-        ],
-        None,
-        "Duplicate base path 'memory://shared'",
-    )]
-    #[tokio::test]
-    async fn test_initial_bases_reject_duplicate_names_and_paths(
-        #[case] initial_bases: Vec<BasePath>,
-        #[case] target_refs: Option<Vec<String>>,
-        #[case] expected_msg: &str,
-    ) {
-        let mut params = WriteParams {
-            mode: WriteMode::Create,
-            initial_bases: Some(initial_bases),
-            target_base_names_or_paths: target_refs,
-            ..Default::default()
-        };
-
-        let result = validate_and_resolve_target_bases(&mut params, None).await;
-        let Err(err) = result else {
-            panic!("expected duplicate initial_bases to be rejected");
-        };
-        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
-        assert!(err.to_string().contains(expected_msg), "{err}");
-    }
-
-    #[rstest]
-    #[case::existing_name_conflict(
-        BasePath::new(
-            2,
-            "memory://new".to_string(),
-            Some("analytics".to_string()),
-            true,
-        ),
-        "already used by base ID 1",
-    )]
-    #[case::existing_path_conflict(
-        BasePath::new(
-            2,
-            "memory://existing".to_string(),
-            Some("other".to_string()),
-            true,
-        ),
-        "already registered as base ID 1",
-    )]
-    #[tokio::test]
-    async fn test_initial_bases_reject_conflicts_with_existing_bases(
-        #[case] candidate: BasePath,
-        #[case] expected_msg: &str,
-    ) {
-        let existing = HashMap::from([(
-            1,
-            BasePath::new(
-                1,
-                "memory://existing".to_string(),
-                Some("analytics".to_string()),
-                true,
-            ),
-        )]);
-        let mut params = WriteParams {
-            mode: WriteMode::Create,
-            initial_bases: Some(vec![candidate]),
-            ..Default::default()
-        };
-
-        let result = validate_and_resolve_target_bases(&mut params, Some(&existing)).await;
-        let Err(err) = result else {
-            panic!("expected conflict with existing base to be rejected");
-        };
-        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
-        assert!(err.to_string().contains(expected_msg), "{err}");
-    }
-
-    #[rstest]
     #[case::duplicate_name_in_existing_manifest(
         HashMap::from([
             (
@@ -661,7 +552,10 @@ mod tests {
             ),
         ]),
         "analytics",
-        "[3, 7]",
+        &[
+            "3 -> 'memory://analytics-a' (name 'analytics')",
+            "7 -> 'memory://analytics-b' (name 'analytics')",
+        ],
     )]
     #[case::duplicate_path_in_existing_manifest(
         HashMap::from([
@@ -685,7 +579,10 @@ mod tests {
             ),
         ]),
         "memory://shared",
-        "[3, 7]",
+        &[
+            "3 -> 'memory://shared' (name 'first')",
+            "7 -> 'memory://shared' (name 'second')",
+        ],
     )]
     #[case::name_matches_other_base_path(
         HashMap::from([
@@ -709,13 +606,16 @@ mod tests {
             ),
         ]),
         "memory://b",
-        "[3, 7]",
+        &[
+            "3 -> 'memory://a' (name 'memory://b')",
+            "7 -> 'memory://b' (name 'other')",
+        ],
     )]
     #[tokio::test]
     async fn test_target_base_resolution_rejects_ambiguous_reference(
         #[case] existing: HashMap<u32, BasePath>,
         #[case] reference: &str,
-        #[case] expected_ids: &str,
+        #[case] expected_candidates: &[&str],
     ) {
         let mut params = WriteParams {
             mode: WriteMode::Append,
@@ -731,7 +631,9 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("Ambiguous base reference"), "{msg}");
         assert!(msg.contains(reference), "{msg}");
-        assert!(msg.contains(expected_ids), "{msg}");
+        for candidate in expected_candidates {
+            assert!(msg.contains(candidate), "{msg}");
+        }
     }
 
     #[tokio::test]

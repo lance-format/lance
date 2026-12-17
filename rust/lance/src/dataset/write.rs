@@ -2201,22 +2201,49 @@ mod tests {
         assert_eq!(scan_sorted_ids(&reopened).await, vec![0, 1]);
     }
 
-    /// Base IDs, names and paths must each be unique: a name or path shared by
-    /// two bases would make a later `target_base_names_or_paths` append pick
-    /// one of them by hash order.
+    /// Base IDs, names and paths must each be unique, or a later
+    /// `target_base_names_or_paths` reference would be ambiguous.
     #[rstest]
-    #[case::duplicate_id((1, "base1", "base1"), (1, "base2", "base2"), "Duplicate explicit base ID 1")]
-    #[case::duplicate_name((0, "analytics", "a"), (0, "analytics", "b"), "Duplicate base name 'analytics'")]
-    #[case::duplicate_path((0, "base1", "shared"), (0, "base2", "shared"), "Duplicate base path")]
+    #[case::duplicate_id(
+        "duplicate_id",
+        (1, "base1", "base1"),
+        (1, "base2", "base2"),
+        "Duplicate explicit base ID 1"
+    )]
+    #[case::duplicate_name_auto_ids(
+        "duplicate_name_auto_ids",
+        (0, "analytics", "a"),
+        (0, "analytics", "b"),
+        "Duplicate base name 'analytics'"
+    )]
+    #[case::duplicate_name_explicit_ids(
+        "duplicate_name_explicit_ids",
+        (3, "analytics", "a"),
+        (7, "analytics", "b"),
+        "Duplicate base name 'analytics'"
+    )]
+    #[case::duplicate_path_auto_ids(
+        "duplicate_path_auto_ids",
+        (0, "base1", "shared"),
+        (0, "base2", "shared"),
+        "Duplicate base path"
+    )]
+    #[case::duplicate_path_explicit_ids(
+        "duplicate_path_explicit_ids",
+        (3, "base1", "shared"),
+        (7, "base2", "shared"),
+        "Duplicate base path"
+    )]
     #[tokio::test]
     async fn test_initial_bases_reject_duplicates(
+        #[case] case_name: &str,
         #[case] first: (u32, &str, &str),
         #[case] second: (u32, &str, &str),
         #[case] expected: &str,
     ) {
         use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
 
-        let test_uri = format!("shared-memory://duplicate_initial_bases_{}", second.1);
+        let test_uri = format!("shared-memory://duplicate_initial_bases_{case_name}");
         let base = |(id, name, dir): (u32, &str, &str)| {
             BasePath::new(
                 id,
@@ -2240,10 +2267,51 @@ mod tests {
         .expect_err("duplicate initial bases must be rejected");
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains(expected), "{error}");
+        let reopened = Dataset::open(&format!("{test_uri}/primary")).await;
         assert!(
-            Dataset::open(&format!("{test_uri}/primary")).await.is_err(),
+            matches!(reopened, Err(Error::DatasetNotFound { .. })),
             "a rejected create must not leave a dataset behind"
         );
+    }
+
+    /// A new base may not reuse the name or path of a base already in the
+    /// manifest, whether its ID is assigned automatically or given explicitly.
+    #[rstest]
+    #[case::name("existing", "memory://new", "already used by base ID 1")]
+    #[case::path("new", "memory://existing", "already registered as base ID 1")]
+    #[tokio::test]
+    async fn test_initial_bases_reject_existing_name_and_path_conflicts(
+        #[values(0, 2)] candidate_id: u32,
+        #[case] candidate_name: &str,
+        #[case] candidate_path: &str,
+        #[case] expected: &str,
+    ) {
+        let existing = HashMap::from([(
+            1,
+            BasePath::new(
+                1,
+                "memory://existing".to_string(),
+                Some("existing".to_string()),
+                true,
+            ),
+        )]);
+        let mut params = WriteParams {
+            mode: WriteMode::Create,
+            initial_bases: Some(vec![BasePath::new(
+                candidate_id,
+                candidate_path.to_string(),
+                Some(candidate_name.to_string()),
+                true,
+            )]),
+            ..Default::default()
+        };
+
+        let result = validate_and_resolve_target_bases(&mut params, Some(&existing)).await;
+        let Err(error) = result else {
+            panic!("a base that reuses an existing name or path must be rejected");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(expected), "{error}");
     }
 
     #[tokio::test]
