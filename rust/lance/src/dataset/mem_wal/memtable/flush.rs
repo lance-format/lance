@@ -731,6 +731,9 @@ impl MemTableFlusher {
             // the base table's own path (see [`derived_store_params`]).
             store_params: self.store_params.as_ref().map(derived_store_params),
             session: self.session.clone(),
+            // Nothing reads a generation's transaction history, so keep the
+            // transaction inline and save the flush one serial object write.
+            disable_transaction_file: true,
             ..Default::default()
         };
         self.warm_generation_store().await?;
@@ -1612,7 +1615,7 @@ mod tests {
 
         let flusher = MemTableFlusher::new(
             store.clone(),
-            base_path,
+            base_path.clone(),
             base_uri,
             "",
             shard_id,
@@ -1623,6 +1626,22 @@ mod tests {
         assert_eq!(result.sstable.generation, 1);
         assert_eq!(result.rows_flushed, 10);
         assert_eq!(result.covered_wal_entry_position, 1);
+
+        // The generation keeps its transaction inline in the manifest.
+        let files: Vec<_> = futures::TryStreamExt::try_collect(store.inner.list(Some(&base_path)))
+            .await
+            .unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|f| f.location.as_ref().ends_with(".manifest"))
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.location.as_ref().contains("/_transactions/")),
+            "{files:?}"
+        );
 
         // Verify manifest was updated
         let updated_manifest = manifest_store.latest().await.unwrap().unwrap();
