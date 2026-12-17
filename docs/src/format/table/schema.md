@@ -425,12 +425,15 @@ does not advance the field ID allocator or change row versions.
 
 The table must already use [non-reusable field IDs](#field-id-assignment).
 Before promoting a field, the writer must verify that its logical type
-and the stored type of each live binding match the source type. Check
-every index that uses the field as a key or covering field under the
-manifest's active index metadata rules. Retained
-[Bitmap keys](../index/scalar/bitmap.md#promoted-integer-keys) must also
-have the source type. Reject incompatible dependencies. Promotion itself
-leaves existing data files and index segments in place.
+and the stored type of each live binding match the source type.
+
+The writer must check every segment whose metadata declares the field
+as a [key or covering field](../index/index.md#covering-field-contracts).
+If the index format defines no rules for this conversion or the writer
+cannot verify that the segment meets them, the writer must reject the
+transaction. Promotion leaves data files and index segments in place.
+Readers can skip scanning fragments covered by an index, so narrowing
+a range bound to the old key type could silently exclude matching rows.
 
 In one atomic commit, the writer must change the field's logical type to
 the target, add its entry to `Manifest.field_promotions` and set
@@ -464,10 +467,11 @@ metadata keys beginning with `ARROW:extension:` or `lance-encoding:` are
 invalid for this field. It must have `unenforced_primary_key` false and
 `unenforced_clustering_key_position` zero. No clustering definition or
 live overlay mapping may reference it. The table must have no MemWAL
-state. The only permitted index dependency is a
-[single-key Bitmap](../index/scalar/bitmap.md#promoted-integer-keys)
-on a field promoted from `int32`. These restrictions apply to subsequent
-commits as well as the promotion itself.
+state. An index may declare a promoted field as a key or covering field
+only if its format explicitly supports that use for the given conversion.
+Currently, only [Bitmap](../index/scalar/bitmap.md#promoted-integer-keys)
+supports promotion, and only from `int32` to `int64`. These restrictions
+apply to subsequent commits as well as the promotion itself.
 
 Keep the entry across renames, reordering and rewrites, even after the
 last source file is gone. Remove it when the field is dropped or replaced,

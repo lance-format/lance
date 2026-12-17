@@ -841,8 +841,11 @@ a missing field, an unknown or unspecified pair, and repeated promotion.
 
 On each commit attempt, resolve the field in the target snapshot as
 modified by preceding actions. Apply the [table's promotion rules](schema.md#publishing-a-promotion)
-to that state. For example, an earlier `DropIndex` can remove an
-incompatible dependency. Subsequent actions see the promoted type.
+to that state. An earlier `DropIndex` can remove an incompatible index.
+If any segment that depends on the field is incompatible, `PromoteField`
+fails and the writer must reject the entire `CompositeOperation`.
+`PromoteField` never drops or repairs an index. On success, subsequent
+actions see the promoted type.
 The promotion emits no row changes.
 
 Validate the entire operation before publishing its manifest. Reject
@@ -852,6 +855,12 @@ must preserve the [manifest invariants](schema.md#manifest-invariants)
 for all live promoted fields.
 
 #### Conflicts on replay
+
+When an incompatible index blocks `PromoteField`, report a
+[retryable conflict](#terminology) if the submitted operation was valid
+at the read version and a concurrent commit introduced the incompatibility.
+If the operation also fails validation at the read version, report the
+validation error.
 
 A writer that read the old type must conflict if an intervening promotion
 changes a field whose data, overlays, index keys or coverage it publishes,
