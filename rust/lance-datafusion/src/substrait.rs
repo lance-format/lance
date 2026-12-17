@@ -1067,14 +1067,14 @@ impl SubstraitConsumer for ExpressionConsumer<'_> {
         field_ref: &FieldReference,
         input_schema: &DFSchema,
     ) -> datafusion_common::Result<Expr> {
-        let column = match (&field_ref.reference_type, &field_ref.root_type) {
-            (
-                Some(ReferenceType::DirectReference(ReferenceSegment {
-                    reference_type: Some(reference_segment::ReferenceType::StructField(column)),
-                })),
-                None | Some(RootType::RootReference(_)),
-            ) => column,
-            _ => return from_field_reference(self, field_ref, input_schema).await,
+        let (
+            Some(ReferenceType::DirectReference(ReferenceSegment {
+                reference_type: Some(reference_segment::ReferenceType::StructField(column)),
+            })),
+            None | Some(RootType::RootReference(_)),
+        ) = (&field_ref.reference_type, &field_ref.root_type)
+        else {
+            return from_field_reference(self, field_ref, input_schema).await;
         };
         let index = usize::try_from(column.field)
             .ok()
