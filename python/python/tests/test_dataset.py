@@ -6115,6 +6115,11 @@ def test_aggregate_split_validation(aggregate_split_data):
         ds.scanner().execute_aggregate_split([])
     with pytest.raises(ValueError):
         ds.scanner(substrait_aggregate=b"invalid")
+    filtered = _substrait_aggregate(
+        data, "SELECT COUNT(*) AS n FROM source WHERE id < 1"
+    )
+    with pytest.raises(ValueError, match="AggregateRel input.*scanner filter"):
+        ds.scanner(substrait_aggregate=filtered)
     aggregate = _substrait_aggregate(data, "SELECT avg(x) FROM source")
     scanner = ds.scanner(substrait_aggregate=aggregate)
     with pytest.raises(NotImplementedError, match="plan_aggregate_splits"):

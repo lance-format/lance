@@ -1116,8 +1116,10 @@ class LanceDataset(pa.dataset.Dataset):
             Exclude these row addresses, same encoding as ``row_addr_allowlist``.
             Combined with it when both are given.
         substrait_aggregate: bytes, default None
-            Serialized Substrait plan rooted at an aggregate. Call
-            ``scanner.to_table()`` for a single scan or
+            Serialized Substrait plan rooted at an aggregate. Omit its input
+            or use a table read that preserves the dataset's field positions.
+            Pass row filters through ``filter`` on the scanner.
+            Call ``scanner.to_table()`` for a single scan or
             :meth:`LanceScanner.plan_aggregate_splits` for distributed execution.
 
 
