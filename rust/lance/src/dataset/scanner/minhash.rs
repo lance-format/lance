@@ -156,7 +156,11 @@ impl Scanner {
         } else {
             let overlay_block = stale_rows.block_mask().await?;
             let prefilter_source = self
-                .prefilter_source(filter_plan, self.get_indexed_frags(&segments))
+                .prefilter_source(
+                    filter_plan,
+                    self.get_indexed_frags(&segments),
+                    UncoveredRowIdentity::RowId,
+                )
                 .await?;
             let segments = self.prune_minhash_segments(segments).await;
             Some(Arc::new(MinHashSearchExec::new(
