@@ -257,6 +257,12 @@
 <td>Graph search with small candidate storage</td>
 <td>Quantization and graph tuning both affect recall</td>
 </tr>
+<tr>
+<td><code>IVF_HNSW_RQ</code></td>
+<td>RaBitQ-quantized vectors plus HNSW graph</td>
+<td>Graph search with compact multi-bit candidate storage</td>
+<td>Quantization and graph tuning both affect recall</td>
+</tr>
 </tbody>
 </table>
 <p><strong>Start with <code>IVF_RQ</code> for most vector-search workloads.</strong> It provides compact storage and multi-bit distance estimates without requiring PQ sub-vector configuration. Use <code>IVF_PQ</code> when its smaller index footprint or GPU-accelerated training is important, and <code>IVF_HNSW_*</code> when graph-based search fits your latency and recall requirements. Validate the choice against measured recall and latency on representative data rather than selecting by index size alone.</p>
