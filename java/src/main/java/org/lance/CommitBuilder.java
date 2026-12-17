@@ -22,6 +22,7 @@ import org.apache.arrow.util.Preconditions;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Builder for committing a {@link Transaction} to a Lance dataset.
@@ -78,6 +79,7 @@ public class CommitBuilder {
   private List<ClusteringDefinition> clusteringDefinitions;
   // -1 disables the timeout; any positive value is the timeout in nanoseconds.
   private long commitTimeoutNanos = Duration.ofMinutes(30).toNanos();
+  private Optional<String> appendIdempotencyProperty = Optional.empty();
 
   /**
    * Create a commit builder for committing against an existing dataset.
@@ -304,6 +306,31 @@ public class CommitBuilder {
   }
 
   /**
+   * Deduplicate a non-detached append to an existing dataset by a transaction property. Use a
+   * distinct nonempty value for each logical append. Retry on the same branch with the original
+   * read version, property name and value. Retain the intervening transaction history. The first
+   * matching append wins even if the submitted fragments differ. All writers of the same logical
+   * append must use this option.
+   *
+   * <pre>{@code
+   * // txn has transactionProperties(Map.of("job_id", "batch-42")).
+   * CommitBuilder builder = new CommitBuilder(dataset).appendIdempotencyProperty("job_id");
+   * try (Dataset result = builder.execute(txn)) {
+   *   return result.version();
+   * } catch (AppendAlreadyCommittedException e) {
+   *   return e.getCommittedVersion();
+   * }
+   * }</pre>
+   *
+   * @param property name of the property in {@link Transaction#transactionProperties()}
+   * @return this builder
+   */
+  public CommitBuilder appendIdempotencyProperty(String property) {
+    this.appendIdempotencyProperty = Optional.of(property);
+    return this;
+  }
+
+  /**
    * Execute the commit with the given transaction.
    *
    * <p>The caller is responsible for closing the transaction (via try-with-resources or {@link
@@ -311,6 +338,7 @@ public class CommitBuilder {
    *
    * @param transaction the transaction to commit
    * @return a new Dataset at the committed version
+   * @throws AppendAlreadyCommittedException if the keyed append already committed
    */
   public Dataset execute(Transaction transaction) {
     return execute(transaction, false);
@@ -346,7 +374,8 @@ public class CommitBuilder {
                 tableId,
                 namespaceClientManagedVersioning,
                 commitTimeoutNanos,
-                clusteringDefinitions);
+                clusteringDefinitions,
+                appendIdempotencyProperty);
         if (useDerivedAllocator) {
           result.initializeDerivedAllocator(dataset);
         } else {
@@ -372,7 +401,8 @@ public class CommitBuilder {
               skipAutoCleanup,
               namespaceClientManagedVersioning,
               commitTimeoutNanos,
-              clusteringDefinitions);
+              clusteringDefinitions,
+              appendIdempotencyProperty);
       result.setAllocator(allocator);
       return result;
     }
@@ -393,7 +423,8 @@ public class CommitBuilder {
       Object tableId,
       boolean namespaceClientManagedVersioning,
       long commitTimeoutNanos,
-      List<ClusteringDefinition> clusteringDefinitions);
+      List<ClusteringDefinition> clusteringDefinitions,
+      Optional<String> appendIdempotencyProperty);
 
   private static native Dataset nativeCommitToUri(
       String uri,
@@ -410,5 +441,6 @@ public class CommitBuilder {
       boolean skipAutoCleanup,
       boolean namespaceClientManagedVersioning,
       long commitTimeoutNanos,
-      List<ClusteringDefinition> clusteringDefinitions);
+      List<ClusteringDefinition> clusteringDefinitions,
+      Optional<String> appendIdempotencyProperty);
 }

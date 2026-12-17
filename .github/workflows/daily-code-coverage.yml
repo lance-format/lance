@@ -48,6 +48,8 @@ jobs:
       - name: Run coverage tests
         env:
           NEXTEST_PROFILE: daily-code-coverage
+          # Merge profiles as tests exit, with a bounded pool per binary build ID.
+          LLVM_PROFILE_FILE_NAME: "%b-%8m.profraw"
         run: |
           ALL_FEATURES=$(cargo metadata --format-version=1 --no-deps | jq -r '.packages[] | .features | keys | .[]' | grep -v -e protoc | sort | uniq | paste -s -d "," -)
           cargo +nightly-2026-07-13 llvm-cov nextest \

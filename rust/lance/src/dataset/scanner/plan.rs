@@ -27,6 +27,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
+use datafusion::physical_plan::aggregates::AggregateMode;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -50,6 +51,7 @@ use lance_datafusion::exec::{
     LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan, into_single_partition,
 };
 use lance_datafusion::projection::inlinable_derived_columns;
+use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::expression::create_filter_plan;
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, DOC_INDEX_FIELD, DocumentGranularity, SCORE_COL,
@@ -58,6 +60,7 @@ use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
 use tracing::instrument;
 
+use crate::dataset::fragment_slice::has_repeated_fragment_ids;
 use crate::datatypes::Schema;
 use crate::index::fts_covering::FtsCoveringExec;
 use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
@@ -68,7 +71,7 @@ use crate::io::exec::{
 use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
-use super::sort_view::sort_with_byte_views;
+use super::sort_view::{bound_sort_input, sort_with_byte_views};
 use super::source::TakeOperation;
 use super::{
     ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
@@ -77,6 +80,12 @@ use super::{
 };
 
 type PlanWithDecline = (Arc<dyn ExecutionPlan>, Option<OrderedIndexDecline>);
+
+pub(super) enum PlanTarget {
+    External,
+    Native,
+    AggregateSplit,
+}
 
 /// The workload range evaluated for the ordered selector.
 const ORDERED_ANN_BLOCK_K: std::ops::RangeInclusive<usize> = 100_001..=1_000_000;
@@ -529,8 +538,14 @@ impl Scanner {
         let refine = filter_projection(filter_plan.refine_expr.as_ref())?;
 
         let mut late_ids = HashSet::new();
-        for field in self.dataset.schema().fields.iter() {
-            self.collect_late_field_ids(field, false, &mut late_ids);
+        // The heuristic keeps deleted rows' payloads early because their null identities
+        // cannot drive a take. Explicit materialization styles still reach take validation.
+        let use_eager_deleted_rows = self.include_deleted_rows
+            && matches!(self.materialization_style, MaterializationStyle::Heuristic);
+        if !use_eager_deleted_rows {
+            for field in self.dataset.schema().fields.iter() {
+                self.collect_late_field_ids(field, false, &mut late_ids);
+            }
         }
 
         let filter_projection = requested_filter.union_projection(&refine);
@@ -734,6 +749,11 @@ impl Scanner {
             )
             .map_err(Into::into);
         }
+        let plan = if let Some(max_bytes) = self.sort_input_batch_bytes {
+            bound_sort_input(plan, max_bytes)
+        } else {
+            plan
+        };
         Ok(Arc::new(SortExec::new(sort_exprs, plan)))
     }
 
@@ -865,31 +885,40 @@ impl Scanner {
     }
 
     fn split_row_offset_predicate(&self, expr: Expr) -> (Expr, Option<Expr>) {
-        if !Planner::column_names_in_expr(&expr)
-            .iter()
-            .any(|name| name == ROW_OFFSET)
-        {
-            return (expr, None);
-        }
-        let mut early = Vec::new();
-        let mut late = Vec::new();
-        for conjunct in split_conjunction_owned(expr.clone()) {
-            let references_row_offset = Planner::column_names_in_expr(&conjunct)
+        let references_row_offset = |expr: &Expr| {
+            Planner::column_names_in_expr(expr)
                 .iter()
-                .any(|name| name == ROW_OFFSET);
-            let fully_lowerable =
-                matches!(TakeOperation::try_from_expr(&conjunct), Some((_, None)));
-            if references_row_offset && !fully_lowerable {
-                late.push(conjunct);
-            } else {
-                early.push(conjunct);
-            }
-        }
-        let Some(late_expr) = conjunction(late) else {
-            return (expr, None);
+                .any(|name| name == ROW_OFFSET)
         };
-        let early_expr = conjunction(early).unwrap_or_else(|| lit(true));
-        (early_expr, Some(late_expr))
+        if !references_row_offset(&expr) {
+            return (expr, None);
+        }
+
+        let (early, mut late): (Vec<_>, Vec<_>) = split_conjunction_owned(expr)
+            .into_iter()
+            .partition(|conjunct| {
+                !references_row_offset(conjunct)
+                    || matches!(TakeOperation::try_from_expr(conjunct), Some((_, None)))
+            });
+
+        let mut early_expr = conjunction(early.iter().cloned()).unwrap_or_else(|| lit(true));
+        // The take must consume the offset predicates together. A second take
+        // predicate can prevent lowering or leave an offset in the remainder.
+        if references_row_offset(&early_expr)
+            && !matches!(
+                TakeOperation::try_from_expr(&early_expr),
+                Some((TakeOperation::RowOffsets(_), remainder))
+                    if !remainder.as_ref().is_some_and(references_row_offset)
+            )
+        {
+            let (non_offsets, offsets): (Vec<_>, Vec<_>) = early
+                .into_iter()
+                .partition(|expr| !references_row_offset(expr));
+            late.extend(offsets);
+            early_expr = conjunction(non_offsets).unwrap_or_else(|| lit(true));
+        }
+
+        (early_expr, conjunction(late))
     }
 
     pub(super) async fn create_filter_plan(
@@ -1076,6 +1105,12 @@ impl Scanner {
                 .lance_file_format()
                 == lance_file::version::ConcreteFileVersion::V1;
 
+            // The V2 reader stores one range set per fragment ID. A page that
+            // covers several occurrences can need a different range for each.
+            if !is_v1 && self.fragments.is_some() && has_repeated_fragment_ids(fragments) {
+                return Ok(None);
+            }
+
             // V2 range planning is independent of row-ID encoding. Manifest live-row counts
             // remove whole fragments first; filtered read loads deletion vectors only for the
             // retained fragments and trims the residual logical range inside them.
@@ -1148,11 +1183,17 @@ impl Scanner {
     /// 4. Limit / Offset
     /// 5. Take remaining columns / Projection
     pub fn create_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
-        Box::pin(self.create_plan_impl(None, false).map_ok(|(plan, _)| plan))
+        Box::pin(
+            self.create_plan_impl(None, PlanTarget::External)
+                .map_ok(|(plan, _)| plan),
+        )
     }
 
     fn create_native_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
-        Box::pin(self.create_plan_impl(None, true).map_ok(|(plan, _)| plan))
+        Box::pin(
+            self.create_plan_impl(None, PlanTarget::Native)
+                .map_ok(|(plan, _)| plan),
+        )
     }
 
     pub(crate) fn create_plan_with_session<'a>(
@@ -1160,7 +1201,7 @@ impl Scanner {
         session: &'a dyn Session,
     ) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
         Box::pin(
-            self.create_plan_impl(Some(session), false)
+            self.create_plan_impl(Some(session), PlanTarget::External)
                 .map_ok(|(plan, _)| plan),
         )
     }
@@ -1169,15 +1210,16 @@ impl Scanner {
     // `explain_plan` exceeds rustc's depth limit, and its `Send` check overflows
     // the trait solver in downstream crates (E0275).
     fn create_plan_with_decline(&self) -> BoxFuture<'_, Result<PlanWithDecline>> {
-        Box::pin(self.create_plan_impl(None, true))
+        Box::pin(self.create_plan_impl(None, PlanTarget::Native))
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn create_plan_impl(
+    pub(super) async fn create_plan_impl(
         &self,
         session: Option<&dyn Session>,
-        native_execution: bool,
+        target: PlanTarget,
     ) -> Result<PlanWithDecline> {
+        let native_execution = !matches!(target, PlanTarget::External);
         if self.pagination.is_some() {
             return Err(Error::invalid_input(
                 "paginated scans require try_into_stream_with_metadata to receive next_page_token",
@@ -1205,8 +1247,18 @@ impl Scanner {
             .map(|query| self.fts_document_granularity(&query.query))
             .transpose()?;
 
-        // Scalar indices are only used when prefiltering
-        let use_scalar_index = self.use_scalar_index && (self.prefilter || self.nearest.is_none());
+        // V2 can scan deleted rows that may be missing from a scalar index. Keep the
+        // legacy indexed-scan error because its filter pushdown skips deleted rows.
+        let scan_deleted_storage_rows = self.include_deleted_rows
+            && self
+                .dataset
+                .manifest()
+                .data_storage_format
+                .lance_file_format()
+                != ConcreteFileVersion::V1;
+        let use_scalar_index = self.use_scalar_index
+            && !scan_deleted_storage_rows
+            && (self.prefilter || self.nearest.is_none());
         let mut filter_plan = self
             .create_filter_plan(use_scalar_index, query_filter, fts_document_granularity)
             .await?;
@@ -1430,18 +1482,12 @@ impl Scanner {
 
         // Aggregate (if set, applies aggregate and returns early)
         if let Some(agg) = &self.aggregate {
-            // Take only columns needed by the aggregate, not the full projection.
-            // For COUNT(*), this is empty. For SUM(x), this is just [x].
-            let required_columns = agg.required_columns();
-            let agg_projection = if required_columns.is_empty() {
-                self.dataset.empty_projection()
-            } else {
-                self.dataset
-                    .empty_projection()
-                    .union_columns(&required_columns, OnMissing::Error)?
+            plan = self.take(plan, self.source_projection()?)?;
+            let mode = match target {
+                PlanTarget::AggregateSplit => AggregateMode::Partial,
+                PlanTarget::Native | PlanTarget::External => AggregateMode::Single,
             };
-            plan = self.take(plan, agg_projection)?;
-            plan = self.apply_aggregate(plan, agg).await?;
+            plan = Arc::new(self.aggregate_exec(plan, agg, mode)?);
             if self.decoded_column_widths.is_some() {
                 plan = self.apply_read_widths(plan).await;
             }

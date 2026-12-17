@@ -11,6 +11,7 @@
 //! `dataset/tests/dataset_scanner_*.rs`.
 
 mod aggregate;
+mod aggregate_split;
 mod builder;
 mod filter_schema;
 pub(crate) mod fts;
@@ -23,6 +24,7 @@ mod ordered;
 pub mod pagination;
 mod pagination_exec;
 mod pagination_fts;
+mod pagination_vector;
 mod plan;
 mod sort_view;
 mod source;
@@ -34,6 +36,7 @@ mod vector;
 pub(crate) use filter_schema::TableFilterSchema;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
+pub use aggregate_split::AggregateSplitPlan;
 pub use lance_index::scalar::inverted::FtsSearchAfter;
 pub use lance_table_runtime::read_budget::DecodedColumnWidths;
 pub use metadata::{
@@ -43,8 +46,10 @@ pub use metadata::{
 pub use ordered::{OrderedIndexDecline, OrderedIndexMode};
 pub use pagination::{
     CursorState, EncodedSortKey, MAX_PAGE_TOKEN_BYTES, PageRequest, PageTokenV1, PaginationError,
-    ScanResumePoint, compute_query_fingerprint, decode_page_token,
-    decode_page_token_snapshot_version, encode_page_token,
+    ScanResumePoint, VECTOR_COMPUTE_PROFILE_CANONICAL_F32_X8_NO_FMA,
+    VECTOR_FRONTIER_POLICY_VERSION, VectorFrontierCursor, VectorPaginationMode,
+    compute_query_fingerprint, decode_page_token, decode_page_token_snapshot_version,
+    encode_page_token,
 };
 pub use source::TakeOperation;
 pub use split::SplitOptions;
@@ -620,6 +625,11 @@ pub struct Scanner {
     /// Allow the scanner's explicit sort to use Arrow View keys.
     use_sort_key_views: bool,
 
+    /// Optional byte cap on individual input batches handed to `SortExec`
+    /// during value-sorted index training (protects formats without byte-bounded
+    /// decode and wide/dictionary/view columns from exhausting small sort pools).
+    sort_input_batch_bytes: Option<usize>,
+
     nearest: Option<Query>,
     /// When set, score coarse candidates in this separate vector space.
     nearest_refine: Option<vector::VectorRefinement>,
@@ -965,7 +975,13 @@ fn reject_incomplete_segment_contributors(
 // granularity because ListElement queries require an explicit field path.
 async fn fts_indexed_columns(dataset: Arc<Dataset>) -> Result<Vec<String>> {
     let mut indexed_columns = Vec::new();
-    for index in dataset.load_indices().await?.iter() {
+    let indices = dataset.load_indices().await?;
+    // Tagged reuse hides withdrawn segments from query planning. Their fields
+    // still participate in implicit column selection, just as an explicit
+    // query on the same field can scan it without reading stale postings.
+    let stored = crate::index::loading::load_all_indices(&dataset).await?;
+    let withdrawn = crate::index::scalar::inverted::withdrawn_fts_definitions(&stored);
+    for index in indices.iter().chain(withdrawn) {
         let Some(field_id) = index.fields.first().copied() else {
             continue;
         };
@@ -1012,8 +1028,10 @@ pub struct DatasetRecordBatchStream {
 
 impl DatasetRecordBatchStream {
     pub fn new(exec_node: SendableRecordBatchStream) -> Self {
-        let exec_node = to_logical_stream(exec_node);
+        Self::new_physical(to_logical_stream(exec_node))
+    }
 
+    fn new_physical(exec_node: SendableRecordBatchStream) -> Self {
         let span = info_span!("DatasetRecordBatchStream");
         Self { exec_node, span }
     }
@@ -1234,6 +1252,14 @@ mod tests {
 
             fn provides_exact_answer(&self) -> bool {
                 false
+            }
+
+            fn current_minor_version(
+                &self,
+                _index_version: u32,
+                _index_details: &prost_types::Any,
+            ) -> Option<u32> {
+                Some(0)
             }
 
             fn version(&self) -> u32 {

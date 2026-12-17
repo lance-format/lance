@@ -273,7 +273,11 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
                         self.params.on.iter().any(|k| k == field.name())
                             || field.name() == MERGE_SOURCE_SENTINEL
                     } else {
-                        self.dataset.schema().field(field.name()).is_some()
+                        self.dataset
+                            .schema()
+                            .fields
+                            .iter()
+                            .any(|f| f.name == *field.name())
                             || field.name() == MERGE_SOURCE_SENTINEL
                     }
                 }
@@ -303,7 +307,15 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
                 // values that should be written for non-source columns, so
                 // they must flow through to the write exec alongside
                 // `source.*`.
-                None if self.dataset.schema().field(field.name()).is_some() => true,
+                None if self
+                    .dataset
+                    .schema()
+                    .fields
+                    .iter()
+                    .any(|f| f.name == *field.name()) =>
+                {
+                    true
+                }
 
                 // Skip other target columns (target.value, target.key, target._rowid) - not needed for write
                 _ => false,

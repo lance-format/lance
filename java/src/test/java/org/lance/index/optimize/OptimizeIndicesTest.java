@@ -207,6 +207,32 @@ public class OptimizeIndicesTest {
     }
   }
 
+  /** The upgrade option crosses JNI; nothing is behind at minor version 0. */
+  @Test
+  void testUpgradeOption(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("dataset").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      Dataset.create(allocator, path, SCHEMA, new WriteParams.Builder().build()).close();
+      appendFragments(allocator, path, 1, 0, 1, 100);
+      try (Dataset dataset = Dataset.open(path)) {
+        dataset.startTrackingIndexMinorVersions();
+        dataset.createIndex(
+            List.of(VECTOR_COLUMN),
+            IndexType.IVF_FLAT,
+            Optional.of(INDEX_NAME),
+            IndexParams.builder()
+                .setVectorIndexParams(VectorIndexParams.ivfFlat(2, DistanceType.L2))
+                .build(),
+            true);
+        List<Index> before = dataset.getIndexes();
+        dataset.optimizeIndices(OptimizeOptions.builder().maxRowsToUpgrade(1).build());
+        List<Index> after = dataset.getIndexes();
+        assertEquals(before, after);
+        assertEquals(0, after.get(0).minorVersion());
+      }
+    }
+  }
+
   /**
    * The option crosses JNI: an append that may rebalance keeps its delta segment until a partition
    * outgrows the target recorded at build time (50 rows here, so a split above 200).

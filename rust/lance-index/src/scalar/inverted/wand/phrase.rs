@@ -32,7 +32,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             .collect()
     }
 
-    pub(super) fn check_positions(&self, slop: i32) -> Result<bool> {
+    pub(super) fn check_positions(&self, slop: u32) -> Result<bool> {
         #[cfg(test)]
         {
             self.phrase_position_checks
@@ -42,6 +42,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return self.check_exact_positions();
         }
 
+        let slop = i64::from(slop);
         let postings = self.current_doc_postings();
         let scratch = self.memory.map(FtsSearchMemory::reservation);
         reserve_bytes(
@@ -65,13 +66,15 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     return Ok(false);
                 };
 
-                let move_to = if last > next {
+                let last_i64 = i64::from(last);
+                let next_i64 = i64::from(next);
+                let move_to = if last_i64 > next_i64 {
                     last
                 } else {
-                    std::cmp::max(last + 1, next - slop)
+                    std::cmp::max(last_i64 + 1, next_i64 - slop) as i32
                 };
                 max_relative_pos = max_relative_pos.max(Some(move_to));
-                if !(last <= next && next <= last + slop) {
+                if !(last_i64 <= next_i64 && next_i64 <= last_i64 + slop) {
                     all_same = false;
                     break;
                 }

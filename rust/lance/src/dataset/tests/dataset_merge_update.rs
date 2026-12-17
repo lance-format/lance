@@ -1350,24 +1350,24 @@ async fn test_datafile_replacement_error() {
     .await
     .unwrap();
 
-    // find the datafile we want to replace
-    let new_data_file = DataFile {
-        path: "test.lance".to_string(),
-        // the second column in the dataset
-        fields: Arc::from([1]),
-        // is located in the first column of this datafile
-        column_indices: Arc::from([0]),
-        file_major_version: 2,
-        file_minor_version: 0,
-        file_size_bytes: CachedFileSize::unknown(),
-        file_metadata_size_bytes: None,
-        base_id: None,
-    };
-
-    let new_data_file = DataFile {
-        fields: Arc::from([0, 1]),
-        ..new_data_file
-    };
+    // A single replacement cannot combine a stored column with a missing one.
+    let batch =
+        arrow_array::record_batch!(("a", Int32, [4, 5, 6]), ("b", Int32, [7, 8, 9])).unwrap();
+    let output = dataset
+        .table_state
+        .object_store
+        .create(&dataset.data_dir().join("test.lance"))
+        .await
+        .unwrap();
+    let mut writer = lance_file::versions::v2_2::create_writer(
+        output,
+        dataset.schema().clone(),
+        Default::default(),
+    )
+    .unwrap();
+    writer.write_batch(&batch).await.unwrap();
+    writer.finish().await.unwrap();
+    let new_data_file = dataset.create_data_file("test.lance", None).await.unwrap();
 
     let err = Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset.clone())),
@@ -3066,7 +3066,7 @@ async fn test_data_replacement_invalidates_index_bitmap() {
     let object_writer = dataset
         .table_state
         .object_store
-        .create(&dataset.table_state.data_dir().join("replacement.lance"))
+        .create(&dataset.data_dir().join("replacement.lance"))
         .await
         .unwrap();
     let mut writer = lance_file::versions::v2_2::create_writer(
@@ -3078,11 +3078,10 @@ async fn test_data_replacement_invalidates_index_bitmap() {
     writer.write_batch(&replacement_batch).await.unwrap();
     writer.finish().await.unwrap();
 
-    // Build replacement DataFile matching the existing data file for column 'a'
-    let frag = dataset.get_fragment(0).unwrap();
-    let data_file = frag.data_file_for_field(0).unwrap();
-    let mut new_data_file = data_file.clone();
-    new_data_file.path = "replacement.lance".to_string();
+    let new_data_file = dataset
+        .create_data_file("replacement.lance", None)
+        .await
+        .unwrap();
 
     // Commit DataReplacement
     let read_version = dataset.version().version;
@@ -3353,7 +3352,7 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
     let object_writer = dataset
         .table_state
         .object_store
-        .create(&dataset.table_state.data_dir().join("replacement_inv.lance"))
+        .create(&dataset.data_dir().join("replacement_inv.lance"))
         .await
         .unwrap();
     let mut writer = lance_file::versions::v2_2::create_writer(
@@ -3365,13 +3364,10 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
     writer.write_batch(&replacement_batch).await.unwrap();
     writer.finish().await.unwrap();
 
-    // Build replacement DataFile
-    let frag = dataset.get_fragment(0).unwrap();
-    let lance_schema: lance_core::datatypes::Schema = schema.as_ref().try_into().unwrap();
-    let value_field_id = lance_schema.field("value").unwrap().id;
-    let data_file = frag.data_file_for_field(value_field_id as u32).unwrap();
-    let mut new_data_file = data_file.clone();
-    new_data_file.path = "replacement_inv.lance".to_string();
+    let new_data_file = dataset
+        .create_data_file("replacement_inv.lance", None)
+        .await
+        .unwrap();
 
     // Commit DataReplacement
     let read_version = dataset.version().version;
@@ -3496,7 +3492,7 @@ async fn test_fts_stale_entries_after_data_replacement() {
     new_data_file.path = "replacement.lance".to_string();
 
     let read_version = dataset.manifest.version;
-    let dataset = Dataset::commit(
+    let mut dataset = Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset)),
         Operation::DataReplacement {
             replacements: vec![DataReplacementGroup(1, new_data_file)],
@@ -3555,6 +3551,26 @@ async fn test_fts_stale_entries_after_data_replacement() {
         .await
         .unwrap();
     assert_eq!(results.num_rows(), 1);
+
+    // Re-index fragment 1 in a second segment. The union now covers both
+    // fragments, but only the new segment may return hits from fragment 1.
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+
+    for (term, expected) in [("lazy", 0), ("speedy", 1), ("quick", 1)] {
+        let results = dataset
+            .scan()
+            .full_text_search(FullTextSearchQuery::new(term.to_owned()))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(results.num_rows(), expected, "after re-indexing: {term}");
+    }
 }
 
 /// Cross-column compound fast search must not combine different column-local
@@ -4652,10 +4668,7 @@ async fn test_merge_insert_on_multi_base_table(#[values(false, true)] indexed: b
 
     // Re-open from scratch to make sure the result is readable without any
     // cached state.
-    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 }
 
@@ -4742,10 +4755,7 @@ async fn test_merge_insert_route_to_target_bases(#[values(false, true)] indexed:
     expected.sort_unstable();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 
-    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 }
 
@@ -4828,10 +4838,7 @@ async fn test_merge_insert_partial_schema_multi_base() {
     expected.sort_unstable();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 
-    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 }
 
@@ -5153,10 +5160,7 @@ async fn test_merge_insert_target_bases_include_primary() {
     expected.sort_unstable();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 
-    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(collect_multi_base_rows(&dataset).await, expected);
 }
 
@@ -5206,10 +5210,7 @@ async fn test_merge_insert_conflict_retry_cleans_routed_files() {
         total_attempts
     );
 
-    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
-        .load()
-        .await
-        .unwrap();
+    let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(
         dataset.count_rows(None).await.unwrap(),
         9 + concurrency as usize

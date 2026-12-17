@@ -11,9 +11,8 @@
 //!
 //! The wire format and the reasoning behind it live in
 //! `protos/transaction/actions.proto`; the two definitions must stay in step.
-//! Every action the specification defines is implemented here, so the two
-//! vocabularies coincide -- an action a newer Lance writes is rejected on
-//! load rather than skipped.
+//! Actions without runtime support, including ones written by a newer Lance,
+//! are rejected on load rather than skipped.
 //!
 //! Each action lives in its own module and owns everything about itself: its
 //! definition, how it is applied, which parts it touches, and its wire
@@ -66,8 +65,9 @@
 /// here. A module that does not supply the full set of methods fails to
 /// compile.
 ///
-/// The variant name doubles as the protobuf `oneof` variant name and as the
-/// action's name in errors and logs, so the three cannot drift apart.
+/// Most variants share the protobuf `oneof` name and the name in errors and
+/// logs. The protobuf conversion selects distinct wire variants for fragment
+/// and index-segment additions carrying object metadata.
 ///
 /// This is defined ahead of the modules below so it is in scope for all of
 /// them; `macro_rules!` visibility runs from the definition to the end of the
@@ -79,6 +79,7 @@ macro_rules! for_each_action {
             AddDataFile,
             AddField,
             AddBase,
+            AddClustering,
             TombstoneFieldData,
             RemoveFragment,
             SetDeletionFile,
@@ -104,6 +105,7 @@ macro_rules! for_each_action {
 }
 
 mod add_base;
+mod add_clustering;
 mod add_data_file;
 mod add_field;
 mod add_fragment;
@@ -136,6 +138,7 @@ mod update_compacted_sstables;
 mod test_support;
 
 pub use add_base::AddBase;
+pub use add_clustering::AddClustering;
 pub use add_data_file::AddDataFile;
 pub use add_field::AddField;
 pub use add_fragment::{AddFragment, AddFragmentParts};
@@ -144,14 +147,17 @@ pub use add_overlays::AddOverlays;
 pub use adjust_index_coverage::{AdjustIndexCoverage, AdjustIndexCoverageParts};
 pub use alter_field::AlterField;
 pub use append_frag_reuse_transition::{AppendFragReuseTransition, FragReuseMapping};
-pub use apply::{ApplyError, WorkingManifest};
+pub(crate) use apply::TOMBSTONED_FIELD;
+pub use apply::{ApplyError, StepOutcome, WorkingManifest};
 pub use assert_cells_unchanged::AssertCellsUnchanged;
+pub(crate) use assert_cells_unchanged::is_assertable_field;
 pub use assert_unique_keys::AssertUniqueKeys;
+pub(super) use config_update::refresh_reserved_key_positions;
 pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
 pub use footprint::{
-    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict, Window,
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Rebase, Verdict, Window,
 };
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;
@@ -168,9 +174,10 @@ pub use update_compacted_sstables::UpdateCompactedSsTables;
 use apply::ApplyResult;
 use lance_core::FieldId;
 use lance_core::deepsize::DeepSizeOf;
+use std::collections::HashSet;
 
-/// A reference to a counter-allocated fragment id or base id that may not have
-/// been assigned yet. Field ids use [`FieldRef`].
+/// A reference to a counter-allocated fragment, base, or clustering id that may
+/// not have been assigned yet. Field ids use [`FieldRef`].
 ///
 /// [`Ref::Committed`] is a concrete id that already exists in the manifest.
 /// [`Ref::Local`] is a placeholder token minted by an `Add*` action earlier in
@@ -186,7 +193,7 @@ use lance_core::deepsize::DeepSizeOf;
 /// its local token.
 ///
 /// Local tokens are scoped to one [`CompositeOperation`] and must be distinct within
-/// it. The id spaces (fragment, field, base) do not share a token namespace: a
+/// it. The id spaces (fragment, field, base, clustering) do not share a token namespace: a
 /// fragment token 0 and a field token 0 are unrelated.
 ///
 /// ```
@@ -314,6 +321,8 @@ impl std::fmt::Display for FieldRef {
 ///             row_id_meta: None,
 ///             last_updated_at_version_meta: None,
 ///             created_at_version_meta: None,
+///             clustering_id: None,
+///             metadata: Default::default(),
 ///             data_change: true,
 ///         }))],
 ///     ),
@@ -355,6 +364,32 @@ impl CompositeOperation {
     /// Every action in every step, in application order.
     pub fn iter_actions(&self) -> impl Iterator<Item = &Action> {
         self.steps.iter().flat_map(|step| step.actions.iter())
+    }
+
+    /// Unbind `dropped_fields`, those a compatible check found removed since
+    /// this operation read (see [`Rebase`]), from the files of fragments it
+    /// mints, removing any file left binding nothing.
+    ///
+    /// A drop tombstones the field out of every fragment it finds, so the new
+    /// fragments end up as the drop would have left them, and as a legacy
+    /// `Append` landing over a `Project` leaves them. The column written for
+    /// the field stays in the file, unread. Fields dropped from committed
+    /// fragments are no concern of this: writing one conflicts.
+    pub fn forget_dropped_fields(&mut self, dropped_fields: &HashSet<i32>) {
+        if dropped_fields.is_empty() {
+            return;
+        }
+        let dropped = |field: &FieldRef| {
+            field
+                .committed()
+                .is_some_and(|id| dropped_fields.contains(&id))
+        };
+        for step in &mut self.steps {
+            step.actions.retain_mut(|action| match action {
+                Action::AddDataFile(file) => file.forget_dropped(dropped),
+                _ => true,
+            });
+        }
     }
 }
 
@@ -479,7 +514,10 @@ mod tests {
                     base: None,
                     created_at: None,
                     dataset_version: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change,
+                    minor_version: 0,
                 })
                 .unwrap(),
             );

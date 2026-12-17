@@ -293,7 +293,7 @@ impl LsmPointLookupPlanner {
 
         let pk_hash = compute_pk_hash_from_scalars(pk_values);
         let filter_expr = self.build_pk_filter_expr(pk_values)?;
-        let sources = self.collector.collect()?;
+        let sources = self.collector.collect_uncompacted().await?;
 
         if sources.is_empty() {
             return Ok(None);
@@ -685,7 +685,8 @@ impl LsmPointLookupPlanner {
         let pk = &self.pk_columns[0];
         let mut sources: Vec<LsmDataSource> = self
             .collector
-            .collect()?
+            .collect_uncompacted()
+            .await?
             .into_iter()
             .filter(|s| {
                 matches!(

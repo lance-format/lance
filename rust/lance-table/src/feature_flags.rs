@@ -114,9 +114,11 @@ pub const FLAG_INDEPENDENT_COVERING_FIELDS: u64 = 1 << 13;
 /// This capability is sticky, including across restore, and requires both words.
 pub const FLAG_MANAGED_BLOBS: u64 = 1 << 14;
 
-/// Schema metadata that explicitly opts writes and compaction into Managed blobs.
-/// Set `lance.blob.managed` to `true` to activate the sticky table capability.
-/// This requires Managed-aware readers and maintenance clients thereafter.
+/// Schema metadata controlling Managed blob storage for Blob v2 writes and compaction.
+/// Newly created v2.2+ tables containing Blob v2 fields set this to `"true"` by
+/// default unless `"false"` is explicitly supplied. On existing tables, absent or
+/// `"false"` keeps Packed/Dedicated sidecars, while committing `"true"` immediately
+/// activates [`FLAG_MANAGED_BLOBS`], even without new blob files.
 pub const MANAGED_BLOBS_META_KEY: &str = "lance.blob.managed";
 
 /// Field IDs are allocated from a persistent high-water mark and are never reused.
@@ -156,10 +158,10 @@ pub const FLAG_ROW_ADDR_INDICES: u64 = 1 << 18;
 /// (`DeletionFile.inline`) rather than in a file under `_deletions/`. A reader
 /// without this flag would look for a file that does not exist.
 pub const FLAG_INLINE_DELETIONS: u64 = 1 << 19;
-/// Reserved for local fragment aliases (`IndexMetadata.local_fragment_aliases`).
+/// Local fragment aliases (`IndexMetadata.local_fragment_aliases`).
 /// Both reader and writer bits are required while any retained index segment
-/// has aliases. The flag is non-sticky and unsupported until reader and
-/// index maintenance support lands.
+/// has aliases. The flag is non-sticky and currently supported for scalar
+/// indexes that implement batch row-id remapping.
 pub const FLAG_LOCAL_FRAGMENT_ALIASES: u64 = 1 << 20;
 /// Some fragment sets `DeletionFile.path` instead of deriving the path from `fragment_id`.
 /// The reader bit is set while any fragment sets `path`, and the writer bit remains set
@@ -196,12 +198,9 @@ pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to read or write a table that sets it.
 pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
-/// The table records `IndexMetadata.minor_version`; set only on request, never
-/// cleared. Writer-only: writers that do not record minor versions would drop
-/// or misstate them.
-///
-/// Reserved ahead of its implementation. This build masks the bit out in
-/// `supported_flags_when`, so it refuses to write a table that sets it.
+/// The table records `IndexMetadata.minor_version`; set only on request
+/// ([`INDEX_MINOR_VERSIONS_KEY`]), never cleared. Writer-only: writers that do
+/// not record minor versions would drop or misstate them.
 pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
 /// The first bit that is unknown as a feature flag
 pub const FLAG_UNKNOWN: u64 = 1 << 26;
@@ -249,8 +248,10 @@ pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_ZONE_WRITE_SEEDS
     | FLAG_DECIMAL32_AND_DECIMAL64;
 pub(crate) const STICKY_READER_FLAGS: u64 = STICKY_PAIRED_FLAGS;
-pub(crate) const STICKY_WRITER_FLAGS: u64 =
-    STICKY_PAIRED_FLAGS | FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS;
+pub(crate) const STICKY_WRITER_FLAGS: u64 = STICKY_PAIRED_FLAGS
+    | FLAG_NON_REUSABLE_FIELD_IDS
+    | FLAG_DELETION_FILE_PATHS
+    | FLAG_INDEX_MINOR_VERSIONS;
 pub(crate) const COVERING_FLAGS: u64 =
     FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
 
@@ -386,6 +387,9 @@ pub(crate) fn validate_written_auto_cleanup_interval(
 
 /// Prefix of the dataset config keys that control zone write seeds.
 pub const ZONE_WRITE_SEEDS_CONFIG_PREFIX: &str = "lance.zone_write_seeds.";
+/// Table config key that opts a table into [`FLAG_INDEX_MINOR_VERSIONS`] when
+/// set to `"true"`. Removing it later does not clear the flag.
+pub const INDEX_MINOR_VERSIONS_KEY: &str = "lance.index.track_minor_versions";
 /// Dataset config key that enables zone map seeds for columns without a
 /// seeded ZoneMap index (`"true"` / `"false"`).
 pub const ZONE_WRITE_SEEDS_ENABLED_KEY: &str = "lance.zone_write_seeds.enabled";
@@ -617,7 +621,9 @@ pub fn apply_feature_flags(
     // metadata, which `build_manifest` derives from the index list.
     let object_metadata = manifest.writer_feature_flags & FLAG_OBJECT_METADATA;
     let deletion_file_paths_writer = manifest.writer_feature_flags & FLAG_DELETION_FILE_PATHS;
+    let index_minor_versions = manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS;
     let sticky_paired_flags = validated_sticky_paired_flags(manifest)?;
+    let local_fragment_aliases = manifest.reader_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES;
     let non_reusable_field_ids = manifest.max_allocated_field_id.is_some();
     if non_reusable_field_ids {
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
@@ -730,7 +736,10 @@ pub fn apply_feature_flags(
 
     manifest.reader_feature_flags |= covering_flags;
     manifest.writer_feature_flags |= covering_flags;
+    manifest.reader_feature_flags |= local_fragment_aliases;
+    manifest.writer_feature_flags |= local_fragment_aliases;
     manifest.writer_feature_flags |= row_addr_indices;
+    manifest.writer_feature_flags |= index_minor_versions;
     manifest.reader_feature_flags |= sticky_paired_flags;
     manifest.writer_feature_flags |= sticky_paired_flags;
 
@@ -753,6 +762,23 @@ pub fn apply_decimal32_and_decimal64_feature_flag(manifest: &mut Manifest) {
     if first_decimal32_or_decimal64_field(&manifest.schema).is_some() {
         manifest.reader_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
         manifest.writer_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
+    }
+}
+
+/// Set or clear the local-fragment-alias bit from the index list.
+///
+/// Call this after [`apply_feature_flags`]. The reset keeps a bit already
+/// present, so a later write without the index list does not drop it. This
+/// call clears the bit when the last aliased segment is gone.
+pub fn apply_local_fragment_alias_flag(manifest: &mut Manifest, indices: &[IndexMetadata]) {
+    manifest.reader_feature_flags &= !FLAG_LOCAL_FRAGMENT_ALIASES;
+    manifest.writer_feature_flags &= !FLAG_LOCAL_FRAGMENT_ALIASES;
+    if indices
+        .iter()
+        .any(|index| !index.local_fragment_aliases.is_empty())
+    {
+        manifest.reader_feature_flags |= FLAG_LOCAL_FRAGMENT_ALIASES;
+        manifest.writer_feature_flags |= FLAG_LOCAL_FRAGMENT_ALIASES;
     }
 }
 
@@ -797,6 +823,36 @@ pub fn apply_index_object_metadata_flag(
     }
 }
 
+/// Whether writers record index minor versions in `manifest`'s table.
+pub fn tracks_index_minor_versions(manifest: &Manifest) -> bool {
+    manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS != 0
+}
+
+/// Set [`FLAG_INDEX_MINOR_VERSIONS`] when the operation itself (`written`) sets
+/// [`INDEX_MINOR_VERSIONS_KEY`]; an inherited key is not an opt-in. Drops every
+/// minor version from a table that has not opted in. Runs beside
+/// [`apply_index_object_metadata_flag`] on every path that publishes an index section.
+pub fn apply_index_minor_versions(
+    manifest: &mut Manifest,
+    indices: &mut [crate::format::IndexMetadata],
+    written: bool,
+) {
+    if written
+        && manifest
+            .config
+            .get(INDEX_MINOR_VERSIONS_KEY)
+            .map(String::as_str)
+            == Some("true")
+    {
+        manifest.writer_feature_flags |= FLAG_INDEX_MINOR_VERSIONS;
+    }
+    if !tracks_index_minor_versions(manifest) {
+        for index in indices {
+            index.minor_version = 0;
+        }
+    }
+}
+
 /// Carry sticky capabilities from the manifest a new one is derived from.
 ///
 /// [`apply_feature_flags`] carries these bits across its own reset, but it only
@@ -810,12 +866,16 @@ pub fn inherit_sticky_feature_flags(destination: &mut Manifest, source: &Manifes
     validate_non_reusable_field_id_flags(source)?;
     destination.reader_feature_flags |= sticky_flags;
     destination.writer_feature_flags |= sticky_flags
-        | (source.writer_feature_flags & (FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS));
+        | (source.writer_feature_flags
+            & (FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS | FLAG_INDEX_MINOR_VERSIONS));
     Ok(())
 }
 
-/// Whether a schema explicitly requests Managed blob storage. Absent or `false`
-/// keeps the existing Inline/Packed/Dedicated storage layout, in all build profiles.
+/// Whether a schema enables Managed blob storage. `"true"` enables Managed
+/// blobs; absent or `"false"` keeps Inline/Packed/Dedicated storage. Newly
+/// created v2.2+ Blob v2 tables automatically set `lance.blob.managed = "true"`
+/// via [`enable_managed_blobs_for_new_table`] unless the caller explicitly sets
+/// `"false"`.
 ///
 /// ```
 /// use lance_core::datatypes::Schema;
@@ -838,6 +898,27 @@ pub fn managed_blobs_enabled(schema: &Schema) -> Result<bool> {
             "Schema metadata {MANAGED_BLOBS_META_KEY} must be true or false, got {value:?}"
         ))),
     }
+}
+
+/// Enable Managed blob storage by default on a newly created v2.2+ table whose
+/// schema contains Blob v2 fields, unless the caller already specified
+/// [`MANAGED_BLOBS_META_KEY`] (for example `"false"` to opt out).
+pub fn enable_managed_blobs_for_new_table(
+    schema: &mut Schema,
+    version: ConcreteFileVersion,
+) -> Result<()> {
+    let _ = managed_blobs_enabled(schema)?;
+    if matches!(
+        version,
+        ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+    ) && !schema.metadata.contains_key(MANAGED_BLOBS_META_KEY)
+        && schema.fields_pre_order().any(|field| field.is_blob_v2())
+    {
+        schema
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string());
+    }
+    Ok(())
 }
 
 /// Whether this build understands data overlay files: always in debug builds,
@@ -918,14 +999,14 @@ fn supported_flags_when(
         FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS,
         frag_reuse_with_stable_row_ids_enabled,
     );
-    // Reserved, not implemented: see the flag's doc comment.
-    mark_supported(&mut supported, FLAG_FRAGMENT_TREE, false);
-    mark_supported(&mut supported, FLAG_LOCAL_FRAGMENT_ALIASES, false);
+    mark_supported(&mut supported, FLAG_LOCAL_FRAGMENT_ALIASES, true);
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
+    // Reserved, not implemented: see the flag's doc comment.
+    mark_supported(&mut supported, FLAG_FRAGMENT_TREE, false);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
     mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
-    mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, false);
+    mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, true);
     supported
 }
 
@@ -1252,7 +1333,10 @@ mod tests {
     #[case::absent(None, false)]
     #[case::disabled(Some("false"), false)]
     #[case::enabled(Some("true"), true)]
-    fn managed_blobs_require_explicit_opt_in(#[case] value: Option<&str>, #[case] enabled: bool) {
+    fn managed_blobs_enabled_parses_schema_metadata(
+        #[case] value: Option<&str>,
+        #[case] enabled: bool,
+    ) {
         let mut schema = empty_manifest().schema;
         if let Some(value) = value {
             schema
@@ -1274,6 +1358,71 @@ mod tests {
             error
                 .to_string()
                 .contains("lance.blob.managed must be true or false")
+        );
+    }
+
+    #[test]
+    fn enable_managed_blobs_for_new_table_sets_default_only_for_new_v2_2_blob_v2_tables() {
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+        use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+        use lance_core::datatypes::BLOB_V2_DESC_FIELDS;
+
+        let blob_schema = || {
+            let field =
+                ArrowField::new("blob", DataType::Struct(BLOB_V2_DESC_FIELDS.clone()), true)
+                    .with_metadata(HashMap::from([(
+                        ARROW_EXT_NAME_KEY.to_string(),
+                        BLOB_V2_EXT_NAME.to_string(),
+                    )]));
+            Schema::try_from(&ArrowSchema::new(vec![field])).unwrap()
+        };
+
+        // 1. Non-Blob table stays untouched.
+        let mut non_blob = empty_manifest().schema;
+        enable_managed_blobs_for_new_table(&mut non_blob, ConcreteFileVersion::V2_2).unwrap();
+        assert!(!non_blob.metadata.contains_key(MANAGED_BLOBS_META_KEY));
+
+        // 2. New v2.2 / v2.3 Blob v2 table gets lance.blob.managed = "true".
+        for version in [ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3] {
+            let mut schema = blob_schema();
+            enable_managed_blobs_for_new_table(&mut schema, version).unwrap();
+            assert_eq!(
+                schema
+                    .metadata
+                    .get(MANAGED_BLOBS_META_KEY)
+                    .map(String::as_str),
+                Some("true")
+            );
+            assert!(managed_blobs_enabled(&schema).unwrap());
+        }
+
+        // 3. v2.1 stays untouched.
+        let mut v21 = blob_schema();
+        enable_managed_blobs_for_new_table(&mut v21, ConcreteFileVersion::V2_1).unwrap();
+        assert!(!v21.metadata.contains_key(MANAGED_BLOBS_META_KEY));
+
+        // 4. Explicit opt-out ("false") is preserved.
+        let mut opted_out = blob_schema();
+        opted_out
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string());
+        enable_managed_blobs_for_new_table(&mut opted_out, ConcreteFileVersion::V2_2).unwrap();
+        assert_eq!(
+            opted_out
+                .metadata
+                .get(MANAGED_BLOBS_META_KEY)
+                .map(String::as_str),
+            Some("false")
+        );
+        assert!(!managed_blobs_enabled(&opted_out).unwrap());
+
+        // 5. Invalid metadata value is rejected.
+        let mut invalid = blob_schema();
+        invalid
+            .metadata
+            .insert(MANAGED_BLOBS_META_KEY.to_string(), "maybe".to_string());
+        assert!(
+            enable_managed_blobs_for_new_table(&mut invalid, ConcreteFileVersion::V2_2).is_err()
         );
     }
 
@@ -1817,8 +1966,8 @@ mod tests {
     #[test]
     fn test_local_fragment_aliases_are_paired_and_not_sticky() {
         assert_eq!(FLAG_LOCAL_FRAGMENT_ALIASES, 1 << 20);
-        assert!(!can_read_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
-        assert!(!can_write_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
+        assert!(can_read_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
+        assert!(can_write_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
         assert_eq!(STICKY_PAIRED_FLAGS & FLAG_LOCAL_FRAGMENT_ALIASES, 0);
 
         for (reader, writer) in [
@@ -1840,12 +1989,19 @@ mod tests {
         manifest.reader_feature_flags = FLAG_LOCAL_FRAGMENT_ALIASES;
         manifest.writer_feature_flags = FLAG_LOCAL_FRAGMENT_ALIASES;
         validate_paired_feature_flags(&manifest).unwrap();
-        let error = ensure_can_read_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
-        let error = ensure_can_write_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        ensure_can_read_manifest(&manifest).unwrap();
+        ensure_can_write_manifest(&manifest).unwrap();
 
         apply_feature_flags(&mut manifest, false, false).unwrap();
+        assert_ne!(
+            manifest.reader_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES,
+            0
+        );
+        assert_ne!(
+            manifest.writer_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES,
+            0
+        );
+        apply_local_fragment_alias_flag(&mut manifest, &[]);
         assert_eq!(
             manifest.reader_feature_flags & FLAG_LOCAL_FRAGMENT_ALIASES,
             0
@@ -2430,13 +2586,57 @@ mod tests {
     }
 
     #[test]
-    fn test_index_minor_versions_flag_fences_writes_without_blocking_reads() {
+    fn test_index_minor_versions_are_opt_in_and_sticky() {
         assert_eq!(FLAG_INDEX_MINOR_VERSIONS, 1 << 25);
+        let segment = || crate::format::IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            fields: vec![0],
+            covering_fields: vec![],
+            name: "idx".to_string(),
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 2,
+        };
         let mut manifest = empty_manifest();
-        manifest.writer_feature_flags = FLAG_INDEX_MINOR_VERSIONS;
+        let mut indices = [segment()];
+        apply_index_minor_versions(&mut manifest, &mut indices, false);
+        assert_eq!(manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS, 0);
+        assert_eq!(indices[0].minor_version, 0);
+
+        // An inherited key, e.g. written by an older client, is not an opt-in.
+        manifest
+            .config
+            .insert(INDEX_MINOR_VERSIONS_KEY.to_string(), "true".to_string());
+        let mut indices = [segment()];
+        apply_index_minor_versions(&mut manifest, &mut indices, false);
+        assert_eq!(manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS, 0);
+        assert_eq!(indices[0].minor_version, 0);
+
+        let mut indices = [segment()];
+        apply_index_minor_versions(&mut manifest, &mut indices, true);
+        assert_eq!(indices[0].minor_version, 2);
+        assert_eq!(manifest.writer_feature_flags, FLAG_INDEX_MINOR_VERSIONS);
+
+        // Later operations keep recording without writing the key again.
+        let mut indices = [segment()];
+        apply_index_minor_versions(&mut manifest, &mut indices, false);
+        assert_eq!(indices[0].minor_version, 2);
         ensure_can_read_manifest(&manifest).unwrap();
-        let error = ensure_can_write_manifest(&manifest).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
+        ensure_can_write_manifest(&manifest).unwrap();
+
+        // Removing the key does not clear the flag.
+        manifest.config.clear();
+        apply_feature_flags(&mut manifest, false, false).unwrap();
+        assert_ne!(manifest.writer_feature_flags & FLAG_INDEX_MINOR_VERSIONS, 0);
+        assert_eq!(manifest.reader_feature_flags & FLAG_INDEX_MINOR_VERSIONS, 0);
     }
 
     fn empty_manifest() -> Manifest {
@@ -2470,8 +2670,8 @@ mod tests {
     #[test]
     fn test_deletion_file_paths_flag() {
         assert_eq!(FLAG_LOCAL_FRAGMENT_ALIASES, 1 << 20);
-        assert!(!can_read_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
-        assert!(!can_write_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
+        assert!(can_read_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
+        assert!(can_write_dataset(FLAG_LOCAL_FRAGMENT_ALIASES));
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));

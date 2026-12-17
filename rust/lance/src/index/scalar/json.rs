@@ -196,7 +196,7 @@ pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
     staged: Option<&StagedRemappingPlans>,
-) -> Result<IndexMetadata> {
+) -> Result<(IndexMetadata, bool)> {
     let merge = SegmentMerge::new(dataset, "JSON", &segments)?;
     let details = segments
         .iter()
@@ -227,11 +227,14 @@ pub(in crate::index) async fn merge_segments(
         staged,
     )
     .await?;
-    Ok(merge.build_metadata(
-        uuid,
-        merge.dataset_version(),
-        fragment_bitmap,
-        super::BuiltScalarIndex::from_created(created, &store),
+    Ok((
+        merge.build_metadata(
+            uuid,
+            merge.dataset_version(),
+            fragment_bitmap,
+            super::BuiltScalarIndex::from_created(created, &store),
+        ),
+        false,
     ))
 }
 

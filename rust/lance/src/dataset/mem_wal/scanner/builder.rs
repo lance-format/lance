@@ -34,6 +34,7 @@ use super::sstable_cache::{DatasetCache, SsTableWarmer};
 use super::vector_search::ProbeBounds;
 use super::{SearchQuery, SearchState, validate_nearest_query};
 use crate::dataset::Dataset;
+use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::mem_wal::util::derived_store_params;
 use crate::dataset::scanner::ColumnOrdering;
@@ -302,6 +303,34 @@ impl LsmScanner {
             overfetch_factor: None,
             memtable_filter_indexes: false,
         }
+    }
+
+    /// A scanner over `base_table` and every row the MemWAL shards of that
+    /// table have flushed, as listed by
+    /// [`DatasetMemWalExt::mem_wal_shard_snapshots`].
+    ///
+    /// The primary key is the table's unenforced primary key. Rows still in a
+    /// writer's MemTable or WAL are not read; a writer's own
+    /// read-your-writes view covers those.
+    pub async fn latest(base_table: Arc<Dataset>) -> Result<Self> {
+        let pk_columns: Vec<String> = base_table
+            .schema()
+            .unenforced_primary_key()
+            .iter()
+            .map(|field| field.name.clone())
+            .collect();
+        if pk_columns.is_empty() {
+            return Err(Error::invalid_input(
+                "LsmScanner::latest requires an unenforced primary key on the base table",
+            ));
+        }
+        let dir_id = base_table
+            .mem_wal_index_details()
+            .await?
+            .map(|details| details.dir_id)
+            .unwrap_or_default();
+        let snapshots = base_table.mem_wal_shard_snapshots().await?;
+        Ok(Self::new(base_table, snapshots, pk_columns).with_mem_wal_dir_id(dir_id))
     }
 
     /// Create a scanner that reads only the fresh tier (active memtable and
@@ -965,7 +994,7 @@ impl LsmScanner {
                 session,
                 caller.clone(),
                 self.store_params.as_ref(),
-                collector.collect()?,
+                collector.collect_uncompacted().await?,
                 &self.pk_columns,
             )
             .expect("strict count has an explicit read budget");
@@ -1020,7 +1049,7 @@ impl LsmScanner {
         pks: &RecordBatch,
         watermarks: Option<&HashMap<Uuid, FreshTierWatermark>>,
     ) -> Result<Vec<bool>> {
-        let sources = self.build_collector().collect()?;
+        let sources = self.build_collector().collect_uncompacted().await?;
         if watermarks.is_none()
             && let Some((session, caller)) = self.strict_count_session()?
         {

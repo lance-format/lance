@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaBuilder};
 use datafusion::{
     common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     logical_expr::{
@@ -22,8 +22,11 @@ use tracing::instrument;
 
 use lance_core::{
     Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, ROW_OFFSET,
-    Result, WILDCARD,
-    datatypes::{Field, OnMissing, OnTypeMismatch, Projectable, Projection, Schema},
+    ROW_OFFSET_FIELD, Result, WILDCARD,
+    datatypes::{
+        Field, OnMissing, OnTypeMismatch, Projectable, Projection, Schema,
+        format_field_path_minimal,
+    },
 };
 
 use crate::{
@@ -466,13 +469,39 @@ impl ProjectionPlan {
             })
             .collect::<Vec<_>>();
 
-        Ok(Self {
+        let mut plan = Self::from_physical_projection(physical_projection, exprs);
+        plan.must_add_row_offset = must_add_row_offset;
+        Ok(plan)
+    }
+
+    /// Build a plan from selected field IDs and ordered output expressions.
+    /// Each expression must reference columns available in the physical projection.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use datafusion_common::Column;
+    /// use datafusion::logical_expr::Expr;
+    /// use lance_core::{ROW_ID, datatypes::{Projection, Schema}};
+    /// use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
+    ///
+    /// let physical = Projection::empty(Arc::new(Schema::default())).with_row_id();
+    /// let plan = ProjectionPlan::from_physical_projection(physical, vec![OutputColumn {
+    ///     expr: Expr::Column(Column::from_name(ROW_ID)),
+    ///     name: ROW_ID.to_owned(),
+    /// }]);
+    /// assert!(plan.has_output_cols());
+    /// ```
+    pub fn from_physical_projection(
+        physical_projection: Projection,
+        requested_output_expr: Vec<OutputColumn>,
+    ) -> Self {
+        Self {
             physical_projection,
-            requested_output_expr: exprs,
-            must_add_row_offset,
+            requested_output_expr,
+            must_add_row_offset: false,
             scoring_exprs: HashMap::default(),
             raw_output_exprs: HashMap::default(),
-        })
+        }
     }
 
     pub fn full(base: Arc<dyn Projectable>) -> Result<Self> {
@@ -483,8 +512,13 @@ impl ProjectionPlan {
             .map(|f| f.name.as_ref())
             .collect::<Vec<_>>();
 
+        // `union_columns` takes field paths, so quote names that contain a backtick or dot.
+        let physical_paths = physical_cols
+            .iter()
+            .map(|name| format_field_path_minimal(&[name]))
+            .collect::<Vec<_>>();
         let physical_projection =
-            Projection::empty(base.clone()).union_columns(&physical_cols, OnMissing::Ignore)?;
+            Projection::empty(base.clone()).union_columns(&physical_paths, OnMissing::Ignore)?;
 
         let requested_output_expr = physical_cols
             .into_iter()
@@ -494,13 +528,10 @@ impl ProjectionPlan {
             })
             .collect();
 
-        Ok(Self {
+        Ok(Self::from_physical_projection(
             physical_projection,
-            must_add_row_offset: false,
             requested_output_expr,
-            scoring_exprs: HashMap::default(),
-            raw_output_exprs: HashMap::default(),
-        })
+        ))
     }
 
     /// Convert the projection to a list of physical expressions
@@ -637,6 +668,14 @@ impl ProjectionPlan {
 
     pub fn output_schema(&self) -> Result<ArrowSchema> {
         let physical_schema = self.physical_projection.to_arrow_schema();
+        let physical_schema = if self.must_add_row_offset {
+            // A nonempty take computes this column before applying the projection.
+            let mut schema = SchemaBuilder::from(&physical_schema);
+            schema.push(ROW_OFFSET_FIELD.clone().with_nullable(false));
+            schema.finish()
+        } else {
+            physical_schema
+        };
         let exprs = self.to_physical_exprs(&physical_schema)?;
         let fields = exprs
             .iter()

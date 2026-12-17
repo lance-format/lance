@@ -11,7 +11,7 @@ use std::{
     cmp::Ordering,
     collections::HashMap,
     fmt::{Debug, Display},
-    ops::Bound,
+    ops::{Bound, Range},
     sync::{Arc, OnceLock},
 };
 
@@ -20,6 +20,8 @@ use super::{
     MetricsCollector, OldIndexDataFilter, SargableQuery, ScalarIndex, ScalarIndexParams,
     SearchOptions, SearchResult, compute_next_prefix, lookup_batch,
 };
+use crate::metrics::{Held, get_cached, get_or_load, get_reserved, reserve_index_load};
+use crate::scalar::lance_format::LanceIndexStore;
 use crate::scalar::registry::TrainingCriteria;
 use crate::{Index, IndexType};
 use crate::{
@@ -60,7 +62,12 @@ use datafusion_physical_plan::{
     sorts::sort_preserving_merge::SortPreservingMergeExec, stream::RecordBatchStreamAdapter,
     union::UnionExec,
 };
-use futures::{Stream, StreamExt, TryStreamExt, stream, stream::BoxStream};
+use futures::{
+    FutureExt, Stream, StreamExt, TryStreamExt,
+    future::{Either, select},
+    stream,
+    stream::BoxStream,
+};
 use hashbrown::{HashTable, hash_table::Entry};
 use lance_core::cache::CacheLoadOrigin;
 use lance_core::deepsize::DeepSizeOf;
@@ -98,6 +105,8 @@ mod matching;
 mod merge;
 mod ordered;
 mod page_reader;
+#[cfg(test)]
+pub(crate) use page_reader::get_cached_page_reader;
 mod result_cache;
 mod sorted_col;
 #[cfg(test)]
@@ -1739,19 +1748,29 @@ impl BTreeIndex {
     }
 
     /// Look up a page, reading and caching it on its own if it is not already
-    /// cached.
+    /// cached. The page keeps its read charge while the cache does not keep
+    /// it in RAM.
     async fn lookup_page(
         &self,
         page_number: u32,
         index_reader: LazyIndexReader,
         metrics: &dyn MetricsCollector,
-    ) -> Result<Arc<FlatIndex>> {
-        let result = self
-            .index_cache
-            .get_or_insert_with_key_hit(BTreePageKey { page_number }, move || async move {
-                self.read_page(page_number, index_reader, metrics).await
-            })
-            .await;
+    ) -> Result<Held<FlatIndex>> {
+        let estimate_reader = index_reader.clone();
+        let result = get_or_load(
+            &self.index_cache,
+            BTreePageKey { page_number },
+            metrics,
+            || async move {
+                estimate_reader
+                    .get()
+                    .await?
+                    .estimate_read(&[self.page_rows(page_number)], None)
+                    .await
+            },
+            move || async move { self.read_page(page_number, index_reader, metrics).await },
+        )
+        .await;
         match &result {
             Ok((_, true)) => metrics.record_index_cache_hit(),
             _ => metrics.record_index_cache_miss(),
@@ -1793,23 +1812,47 @@ impl BTreeIndex {
         let mut results = Vec::with_capacity(missing.len());
         for chunk in missing.chunks(PAGE_PREFETCH_CHUNK_SIZE) {
             let reader = index_reader.get().await?;
+            // Held until the chunk's pages are evaluated and dropped.
+            let _reservation = reserve_index_load(metrics, || {
+                let pages = chunk
+                    .iter()
+                    .map(|matches| self.page_rows(matches.page_id()))
+                    .collect::<Vec<_>>();
+                let reader = reader.clone();
+                async move { reader.estimate_read(&pages, None).await }
+            })
+            .await;
+            let cache_enabled = self.cache_enabled();
+            let mut cached = Vec::with_capacity(chunk.len());
+            for matches in chunk {
+                cached.push(if cache_enabled {
+                    self.get_reserved_page(matches.page_id(), metrics).await?
+                } else {
+                    None
+                });
+            }
             let batch_numbers = chunk
                 .iter()
-                .map(|matches| matches.page_id() as u64)
+                .zip(&cached)
+                .filter(|(_, cached)| cached.is_none())
+                .map(|(matches, _)| matches.page_id() as u64)
                 .collect::<Vec<_>>();
-            let batches = reader
-                .read_record_batches(&batch_numbers, self.batch_size)
-                .await?;
-            metrics.record_batch_read();
-            if batches.len() != chunk.len() {
+            let batches = if batch_numbers.is_empty() {
+                Vec::new()
+            } else {
+                metrics.record_batch_read();
+                reader
+                    .read_record_batches(&batch_numbers, self.batch_size)
+                    .await?
+            };
+            if batches.len() != batch_numbers.len() {
                 return Err(Error::internal(format!(
                     "index reader returned {} batches for {} requested pages",
                     batches.len(),
-                    chunk.len()
+                    batch_numbers.len()
                 )));
             }
 
-            let cache_enabled = self.cache_enabled();
             if !cache_enabled && self.batch_remapper.is_none() {
                 for (&matches, serialized_page) in chunk.iter().zip(batches) {
                     let page_number = matches.page_id();
@@ -1822,38 +1865,51 @@ impl BTreeIndex {
                 }
                 continue;
             }
-            let page_tasks =
-                chunk
-                    .iter()
-                    .copied()
-                    .zip(batches)
-                    .map(|(matches, serialized_page)| async move {
-                        let page_number = matches.page_id();
-                        if !cache_enabled {
-                            metrics.record_index_cache_miss();
-                            let subindex = self
-                                .build_page(page_number, serialized_page, metrics)
-                                .await?;
-                            return Ok::<_, Error>((Arc::new(subindex), matches));
-                        }
-                        let (subindex, was_cached) = self
-                            .index_cache
-                            .get_or_insert_with_key_hit(
-                                BTreePageKey { page_number },
-                                move || async move {
-                                    let compacted =
-                                        FlatIndex::compact_batch_for_cache(serialized_page)?;
-                                    self.build_page(page_number, compacted, metrics).await
-                                },
-                            )
+            let mut batches = batches.into_iter();
+            let page_tasks = chunk
+                .iter()
+                .copied()
+                .zip(cached)
+                .map(|(matches, cached)| {
+                    let serialized_page = match cached {
+                        Some(_) => None,
+                        None => batches.next(),
+                    };
+                    (matches, cached, serialized_page)
+                })
+                .map(|(matches, cached, serialized_page)| async move {
+                    if let Some(page) = cached {
+                        metrics.record_index_cache_hit();
+                        return Ok::<_, Error>((page, matches));
+                    }
+                    let serialized_page = serialized_page
+                        .ok_or_else(|| Error::internal("index reader returned too few batches"))?;
+                    let page_number = matches.page_id();
+                    if !cache_enabled {
+                        metrics.record_index_cache_miss();
+                        let subindex = self
+                            .build_page(page_number, serialized_page, metrics)
                             .await?;
-                        if was_cached {
-                            metrics.record_index_cache_hit();
-                        } else {
-                            metrics.record_index_cache_miss();
-                        }
-                        Ok::<_, Error>((subindex, matches))
-                    });
+                        return Ok::<_, Error>((Arc::new(subindex), matches));
+                    }
+                    let (subindex, was_cached) = self
+                        .index_cache
+                        .get_or_insert_with_key_hit(
+                            BTreePageKey { page_number },
+                            move || async move {
+                                let compacted =
+                                    FlatIndex::compact_batch_for_cache(serialized_page)?;
+                                self.build_page(page_number, compacted, metrics).await
+                            },
+                        )
+                        .await?;
+                    if was_cached {
+                        metrics.record_index_cache_hit();
+                    } else {
+                        metrics.record_index_cache_miss();
+                    }
+                    Ok::<_, Error>((subindex, matches))
+                });
             // Build concurrently within one bounded chunk, then consume each
             // page before polling the next result. The callback can therefore
             // append to shared buffers without retaining all missing pages.
@@ -1864,6 +1920,11 @@ impl BTreeIndex {
             }
         }
         Ok(results)
+    }
+
+    /// The rows of page `page_number` in its pages file.
+    fn page_rows(&self, page_number: u32) -> Range<usize> {
+        page_reader::page_rows(page_number, self.batch_size)
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -1888,10 +1949,6 @@ impl BTreeIndex {
 
     /// Turn a page's serialized batch into a searchable page, applying
     /// whichever row id remap is configured.
-    ///
-    /// Tagged async remap must run in this async context; the legacy
-    /// synchronous remap is handled by `decode_page` (also used off the CPU
-    /// pool in `prewarm`).
     async fn build_page(
         &self,
         page_number: u32,
@@ -1900,6 +1957,12 @@ impl BTreeIndex {
     ) -> Result<FlatIndex> {
         metrics.record_part_load();
         info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="btree", part_id=page_number);
+        self.remapped_page(serialized_page).await
+    }
+
+    /// Runs tagged async remap here. Legacy sync remap goes through
+    /// `decode_page`, which `prewarm` also uses off the CPU pool.
+    async fn remapped_page(&self, serialized_page: RecordBatch) -> Result<FlatIndex> {
         if let Some(remapper) = self.batch_remapper.as_ref() {
             let serialized_page =
                 remap_record_batch_async(remapper.as_ref(), serialized_page, 1).await?;
@@ -1983,14 +2046,27 @@ impl BTreeIndex {
         slots.get_or_prepare(page_number, &self.index_cache)
     }
 
-    async fn get_cached_page(&self, page_number: u32) -> Result<Option<Arc<FlatIndex>>> {
-        match self.page_cache_key(page_number)? {
-            Some(key) => Ok(self.index_cache.get_with_key(key).await),
-            None => Ok(self
-                .index_cache
-                .get_with_key(&BTreePageKey { page_number })
-                .await),
-        }
+    async fn get_cached_page(
+        &self,
+        page_number: u32,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<Arc<FlatIndex>>> {
+        Ok(match self.page_cache_key(page_number)? {
+            Some(key) => get_cached(&self.index_cache, key, metrics).await,
+            None => get_cached(&self.index_cache, &BTreePageKey { page_number }, metrics).await,
+        })
+    }
+
+    /// [`get_reserved`] for page `page_number`.
+    async fn get_reserved_page(
+        &self,
+        page_number: u32,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Option<Arc<FlatIndex>>> {
+        Ok(match self.page_cache_key(page_number)? {
+            Some(key) => get_reserved(&self.index_cache, key, metrics).await,
+            None => get_reserved(&self.index_cache, &BTreePageKey { page_number }, metrics).await,
+        })
     }
 
     fn evaluate_pages_stream<'a, T: Send + 'a, Q: PageQuery + 'a>(
@@ -2019,7 +2095,9 @@ impl BTreeIndex {
                         }
                         if cache_enabled {
                             if let Some(query) = pages.next() {
-                                if let Some(page) = self.get_cached_page(query.page_id()).await? {
+                                if let Some(page) =
+                                    self.get_cached_page(query.page_id(), metrics).await?
+                                {
                                     metrics.record_index_cache_hit();
                                     let result = evaluate(&page, query)?;
                                     return Ok(Some((
@@ -2135,20 +2213,86 @@ impl BTreeIndex {
         Ok(Arc::new(index))
     }
 
+    fn prefetchable_lance_store<'a>(
+        store: &'a dyn IndexStore,
+        weak_cache: &WeakLanceCache,
+    ) -> Option<&'a LanceIndexStore> {
+        let lance_store = store.as_any().downcast_ref::<LanceIndexStore>()?;
+        if !lance_store.can_prefetch_index_file(BTREE_PAGES_NAME) {
+            return None;
+        }
+        if weak_cache.is_enabled() && !lance_store.can_cache_readers_in(weak_cache) {
+            return None;
+        }
+        Some(lance_store)
+    }
+
     async fn load(
         store: Arc<dyn IndexStore>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
         results_are_row_addresses: bool,
     ) -> Result<Arc<Self>> {
-        // The same file selection the type reader uses, so loading the index and
-        // reading its key type cannot disagree about where the metadata lives.
-        let (page_lookup_file, standalone_partition_page_file) =
-            open_lookup(store.as_ref()).await?;
-        let num_rows_in_lookup = page_lookup_file.num_rows();
-        let serialized_lookup = page_lookup_file
-            .read_range(0..num_rows_in_lookup, None)
-            .await?;
+        let weak_cache = WeakLanceCache::from(index_cache);
+        let lookup_fut = async {
+            // The same file selection the type reader uses, so loading the index and
+            // reading its key type cannot disagree about where the metadata lives.
+            let (page_lookup_file, standalone_partition_page_file) =
+                open_lookup(store.as_ref()).await?;
+            let num_rows_in_lookup = page_lookup_file.num_rows();
+            let serialized_lookup = page_lookup_file
+                .read_range(0..num_rows_in_lookup, None)
+                .await?;
+            Ok::<_, Error>((
+                page_lookup_file,
+                standalone_partition_page_file,
+                serialized_lookup,
+            ))
+        };
+
+        let mut completed_pages: Option<(Arc<dyn IndexReader>, bool)> = None;
+        let mut pending_pages = None;
+
+        let (page_lookup_file, standalone_partition_page_file, serialized_lookup) = if let Some(
+            lance_store,
+        ) =
+            Self::prefetchable_lance_store(store.as_ref(), &weak_cache)
+        {
+            let pages_store = store.clone();
+            let pages_weak = weak_cache.clone();
+            let pages_lance_store = lance_store.clone();
+            let pages_fut = async move {
+                if let Some(reader) = page_reader::lookup_cached_page_file(
+                    &pages_store,
+                    BTREE_PAGES_NAME,
+                    Some(&pages_weak),
+                )
+                .await
+                {
+                    return Some((reader, false));
+                }
+                pages_lance_store
+                    .prefetch_index_file(BTREE_PAGES_NAME)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|reader| (reader, true))
+            }
+            .boxed();
+            let lookup_fut = lookup_fut.boxed();
+            match select(lookup_fut, pages_fut).await {
+                Either::Left((lookup_res, remaining_pages)) => {
+                    pending_pages = Some(remaining_pages);
+                    lookup_res?
+                }
+                Either::Right((pages_res, remaining_lookup)) => {
+                    completed_pages = pages_res;
+                    remaining_lookup.await?
+                }
+            }
+        } else {
+            lookup_fut.await?
+        };
         let file_schema = page_lookup_file.schema();
         let batch_size = parse_batch_size(&file_schema.metadata, "BTree lookup metadata")?;
 
@@ -2193,16 +2337,39 @@ impl BTreeIndex {
             None
         };
 
-        Ok(Arc::new(Self::try_from_serialized(
+        let mut index = Self::try_from_serialized(
             serialized_lookup,
-            store,
+            store.clone(),
             index_cache,
             batch_size,
-            ranges_to_files,
+            ranges_to_files.clone(),
             frag_reuse_index,
             results_are_row_addresses,
             Arc::default(),
-        )?))
+        )?;
+
+        if ranges_to_files.is_none() {
+            let prefetched_pages = completed_pages
+                .or_else(|| pending_pages.and_then(|fut| fut.now_or_never().flatten()));
+            if let Some((reader, freshly_opened)) = prefetched_pages {
+                if weak_cache.is_enabled() {
+                    if freshly_opened {
+                        page_reader::seed_prefetched_page_file(
+                            &store,
+                            BTREE_PAGES_NAME,
+                            &reader,
+                            index_cache,
+                        )
+                        .await;
+                    }
+                } else {
+                    index.page_reader =
+                        LazyIndexReader::with_prefetched_reader(store, weak_cache, reader);
+                }
+            }
+        }
+
+        Ok(Arc::new(index))
     }
 
     // The training input uses value/_rowaddr: the `ids` column stores physical
@@ -2382,7 +2549,7 @@ impl Index for BTreeIndex {
         )
         .await?;
         while let Some((_, serialized)) = pages.try_next().await? {
-            let page = FlatIndex::try_new(serialized)?;
+            let page = self.remapped_page(serialized).await?;
             frag_ids |= page.calculate_included_frags()?;
         }
 
@@ -2457,7 +2624,7 @@ impl BTreeIndex {
             ));
 
             let mut files =
-                train_btree_index(remapped_stream, dest_store, self.batch_size, None, part_id)
+                write_btree_index(remapped_stream, dest_store, self.batch_size, None, part_id)
                     .await?;
             remapped_files.append(&mut files);
         }
@@ -2528,7 +2695,7 @@ impl BTreeIndex {
             let m = pages[0];
             let page_id = m.page_id();
             let prepared = PreparedPageQuery::new(query, &self.data_type, false);
-            if cache_enabled && let Some(page) = self.get_cached_page(page_id).await? {
+            if cache_enabled && let Some(page) = self.get_cached_page(page_id, metrics).await? {
                 metrics.record_index_cache_hit();
                 return Self::evaluate_page_matches(
                     &page,
@@ -2580,7 +2747,7 @@ impl BTreeIndex {
         let mut missing: Vec<Matches> = Vec::new();
         for m in pages {
             let page_id = m.page_id();
-            if cache_enabled && let Some(page) = self.get_cached_page(page_id).await? {
+            if cache_enabled && let Some(page) = self.get_cached_page(page_id, metrics).await? {
                 metrics.record_index_cache_hit();
                 results.push(Self::evaluate_page_matches(
                     &page,
@@ -2812,7 +2979,7 @@ impl ScalarIndex for BTreeIndex {
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         let params = serde_json::to_value(BTreeParameters {
             zone_size: Some(self.batch_size),
-            range_id: None,
+            ..Default::default()
         })?;
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::BTree).with_params(&params))
     }
@@ -2936,8 +3103,37 @@ fn btree_stats_as_batch(stats: Vec<EncodedBatch>, value_type: &DataType) -> Resu
     Ok(RecordBatch::try_new(schema, columns)?)
 }
 
-/// Train a btree index from a stream of sorted page-size batches of values and row ids
+/// Train a BTree index from sorted values and row addresses.
+///
+/// Passing `Some(range_id)` is deprecated. It still writes range-partitioned files
+/// for existing callers. For new distributed builds, pass `None` and build
+/// independent segments over disjoint sets of fragments.
 pub async fn train_btree_index(
+    batches_source: SendableRecordBatchStream,
+    index_store: &dyn IndexStore,
+    batch_size: u64,
+    fragment_ids: Option<Vec<u32>>,
+    range_id: Option<u32>,
+) -> Result<Vec<IndexFile>> {
+    if range_id.is_some() {
+        warn!(
+            "Passing range_id to train_btree_index is deprecated and will be removed in a \
+             future release. Build independent BTree segments and publish them with \
+             commit_existing_index_segments(...)."
+        );
+    }
+    write_btree_index(
+        batches_source,
+        index_store,
+        batch_size,
+        fragment_ids,
+        range_id,
+    )
+    .await
+}
+
+// Remapping preserves the existing layout without requesting a deprecated build.
+async fn write_btree_index(
     batches_source: SendableRecordBatchStream,
     index_store: &dyn IndexStore,
     batch_size: u64,
@@ -3723,24 +3919,15 @@ pub(crate) fn part_lookup_file_path(partition_id: u64) -> String {
 }
 
 /// Parameters for a btree index
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct BTreeParameters {
     /// The number of rows to include in each zone
     pub zone_size: Option<u64>,
 
-    /// DEPRECATED: range-based distributed BTree building has been retired.
-    /// Setting this to `Some(..)` now emits a warning and is ignored at build time
-    /// (see `BTreeIndexPlugin::train_index`). Build one segment per worker and
-    /// commit them with `commit_existing_index_segments(...)`, optionally
-    /// consolidating with `merge_existing_index_segments(...)`. The field is
-    /// retained (rather than removed) so the plugin can detect stale `range_id`
-    /// inputs and warn loudly instead of serde silently dropping an unknown field.
-    ///
-    /// Historically, this was the ordinal ID of a globally sorted range
-    /// partition. Lance used it to write `part_*` BTree files that were later
-    /// merged by `merge_index_metadata`. That flow has been retired. A
-    /// pre-sorted training stream is still accepted, but this field no longer
-    /// affects file names, commit behavior, or query semantics.
+    /// Deprecated range partition ID. A supplied ID triggers a warning and is ignored.
+    /// Build one segment per worker, optionally merge segments with
+    /// `merge_existing_index_segments`, then commit with `commit_existing_index_segments`.
+    #[deprecated(note = "omit range_id and build independent BTree segments")]
     pub range_id: Option<u32>,
 }
 
@@ -3810,6 +3997,7 @@ impl BasicTrainer for BTreeIndexPlugin {
             .as_any()
             .downcast_ref::<BTreeTrainingRequest>()
             .unwrap();
+        #[allow(deprecated)]
         if request.parameters.range_id.is_some() {
             // `range_id` is deprecated and now ignored. A pre-sorted data stream is
             // still supported (pass it as the training data), but `range_id` no longer
@@ -3869,6 +4057,14 @@ impl ScalarIndexPlugin for BTreeIndexPlugin {
 
     fn ordering_capability(&self, _index_details: &prost_types::Any) -> IndexOrderingCapability {
         IndexOrderingCapability::Bidirectional
+    }
+
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
     }
 
     fn version(&self) -> u32 {
@@ -3938,6 +4134,22 @@ impl ScalarIndexPlugin for BTreeIndexPlugin {
         true
     }
 
+    fn row_address_version(&self) -> Option<u32> {
+        Some(BTREE_ROW_ADDR_DOMAIN_VERSION)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
+    fn old_data_address_domain(&self, _reference_index: &dyn ScalarIndex) -> bool {
+        true
+    }
+
     async fn load_index_with_remapping(
         &self,
         index_store: Arc<dyn IndexStore>,
@@ -3992,6 +4204,9 @@ impl ScalarIndexPlugin for BTreeIndexPlugin {
         cache: &LanceCache,
         load: ScalarIndexLoad<'_>,
     ) -> Result<Arc<dyn ScalarIndex>> {
+        if !WeakLanceCache::from(cache).is_enabled() {
+            return load.await;
+        }
         single_flight_open(
             cache,
             BTreeIndexStateKey,
@@ -4204,6 +4419,42 @@ mod tests {
             dict("a", DataType::Int16).cmp(&OrderableScalarValue(ScalarValue::Null)),
             Ordering::Greater
         );
+    }
+
+    /// A page looked up on its own keeps its read charge while its keys are
+    /// checked, unless the cache keeps it in RAM.
+    #[tokio::test]
+    async fn test_looked_up_page_keeps_its_charge_while_held() {
+        use crate::scalar::budget_test_util::{
+            assert_charge_while_held, budgeted, ram_and_below_ram_caches,
+        };
+        let tmpdir = TempObjDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let stream = gen_batch()
+            .col("value", array::step::<Float32Type>())
+            .col("_rowaddr", array::step::<UInt64Type>())
+            .into_df_stream(RowCount::from(100), BatchCount::from(2));
+        train_btree_index(stream, store.as_ref(), 100, None, None)
+            .await
+            .unwrap();
+
+        for (cache, kept_in_ram) in ram_and_below_ram_caches() {
+            let index = BTreeIndex::load(store.clone(), None, &cache, true)
+                .await
+                .unwrap();
+            let (budget, metrics) = budgeted();
+            let page = index
+                .lookup_page(1, index.page_reader(), &metrics)
+                .await
+                .unwrap();
+            assert_charge_while_held(&budget, kept_in_ram);
+            drop(page);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
     }
 
     #[tokio::test]
@@ -6431,7 +6682,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Merge the fragment files
+        // Both workers share a store. Their page and lookup files must coexist until merge.
         let part_page_files = vec![
             part_page_data_file_path(0 << 32),
             part_page_data_file_path(1 << 32),
@@ -6441,6 +6692,15 @@ mod tests {
             part_lookup_file_path(0 << 32),
             part_lookup_file_path(1 << 32),
         ];
+
+        let files = range_store.list_files_with_sizes().await.unwrap();
+        assert_eq!(files.len(), 4);
+        for path in part_page_files.iter().chain(&part_lookup_files) {
+            assert!(
+                files.iter().any(|file| &file.path == path),
+                "missing {path}"
+            );
+        }
 
         super::merge_metadata_files(
             range_store.as_ref(),

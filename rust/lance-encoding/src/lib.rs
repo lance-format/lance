@@ -52,6 +52,12 @@ pub enum SubmittedIoRequest {
 /// In general, it is assumed that this trait will be implemented by some kind of "file reader"
 /// or "file scheduler".  The encodings here are all limited to accessing a single file.
 pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
+    /// The optional recorder attached by [`Self::with_io_stats`]. A decoder can
+    /// charge intermediate buffers without retaining the I/O scheduler.
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        None
+    }
+
     /// Submit an I/O request
     ///
     /// The response must contain a `Bytes` object for each range requested even if the underlying
@@ -149,6 +155,17 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
         &self,
         _planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
     ) -> Option<Arc<dyn EncodingsIo>> {
+        None
+    }
+
+    /// Returns a version of this I/O service that allows guarded secondary
+    /// coalescing for multi-wave cloud bursts.
+    ///
+    /// Intended only for decoded tabular page-data reads whose returned buffers
+    /// are decoded and dropped immediately, not for cached page initialization
+    /// or raw slice APIs that retain `Bytes::slice` handles.
+    #[doc(hidden)]
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
         None
     }
 

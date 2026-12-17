@@ -4488,6 +4488,55 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_reference_pages_over_rest() -> Result<()> {
+            let fixture = RestServerFixture::new().await;
+            let ns = &fixture.namespace;
+            let id = Some(vec!["refs".to_string()]);
+            ns.create_table(
+                CreateTableRequest {
+                    id: id.clone(),
+                    ..Default::default()
+                },
+                create_test_arrow_data(),
+            )
+            .await?;
+            for name in ["界", "é"] {
+                let mut tag = CreateTableTagRequest::new(name.into(), 1);
+                tag.id = id.clone();
+                ns.create_table_tag(tag).await?;
+                ns.create_table_branch(CreateTableBranchRequest {
+                    id: id.clone(),
+                    name: format!("feature/{name}"),
+                    ..Default::default()
+                })
+                .await?;
+            }
+            let mut tags = ListTableTagsRequest {
+                id: id.clone(),
+                limit: Some(1),
+                ..Default::default()
+            };
+            let mut branches = ListTableBranchesRequest {
+                id,
+                limit: Some(1),
+                ..Default::default()
+            };
+            for name in ["é", "界"] {
+                let page = ns.list_table_tags(tags.clone()).await?;
+                assert_eq!(page.tags.len(), 1);
+                assert_eq!(page.tags[name].version, 1);
+                tags.page_token = page.page_token;
+                let page = ns.list_table_branches(branches.clone()).await?;
+                assert_eq!(page.branches.len(), 1);
+                assert_eq!(page.branches[&format!("feature/{name}")].parent_version, 1);
+                branches.page_token = page.page_token;
+            }
+            assert!(tags.page_token.is_none() && branches.page_token.is_none());
+            fixture.server_handle.shutdown();
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn test_list_branches_bodyless_post() {
             let fixture = RestServerFixture::new().await;
 

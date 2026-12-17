@@ -66,9 +66,13 @@ public class TestVectorDataset implements AutoCloseable {
   }
 
   public Dataset create() throws IOException {
+    return create(false);
+  }
+
+  public Dataset create(boolean enableStableRowIds) throws IOException {
     this.allocator = new RootAllocator();
     this.schema = createSchema();
-    return createDataset();
+    return createDataset(enableStableRowIds);
   }
 
   private Schema createSchema() {
@@ -92,9 +96,13 @@ public class TestVectorDataset implements AutoCloseable {
     return new Schema(fields, metadata);
   }
 
-  private Dataset createDataset() throws IOException {
+  private Dataset createDataset(boolean enableStableRowIds) throws IOException {
     WriteParams writeParams =
-        new WriteParams.Builder().withMaxRowsPerGroup(10).withMaxRowsPerFile(200).build();
+        new WriteParams.Builder()
+            .withMaxRowsPerGroup(10)
+            .withMaxRowsPerFile(200)
+            .withEnableStableRowIds(enableStableRowIds)
+            .build();
 
     Dataset.create(allocator, datasetPath.toString(), schema, writeParams).close();
 

@@ -4,6 +4,7 @@ per-card pages with link previews."""
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -107,6 +108,28 @@ class SubprojectTests(unittest.TestCase):
         self.assertIn("lance-spark", names)   # Subprojects
         self.assertIn("lance-trino", names)   # Incubating Subprojects
         self.assertNotIn("lance", names)
+
+    def test_a_broken_cached_copy_is_cloned_again(self):
+        # The cache sits inside a checkout (docs/.cache/repos). An emptied copy
+        # once let git fall back to that checkout and fetch every branch into it.
+        real_run = subprocess.run
+
+        def run(args, **kwargs):
+            if args[:2] == ["git", "clone"]:   # stand in for GitHub
+                return real_run(["git", "init", "-q", "--bare", args[-1]], check=True)
+            return real_run(args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp)
+            real_run(["git", "init", "-q", str(checkout)], check=True)
+            broken = checkout / "cache" / "lance-spark.git"
+            (broken / "objects").mkdir(parents=True)   # no HEAD: not a repository
+            with mock.patch.object(cards, "subprojects", return_value=[("lance-spark", "lance-format/lance-spark")]), \
+                    mock.patch.object(cards.subprocess, "run", side_effect=run) as calls:
+                found = cards.fetch_subprojects(checkout / "cache")
+            self.assertEqual(found, [("lance-spark", "lance-format/lance-spark", broken)])
+            self.assertTrue((broken / "HEAD").is_file())
+            self.assertFalse(any("fetch" in c.args[0] for c in calls.call_args_list))
 
 
 class RosterTests(unittest.TestCase):

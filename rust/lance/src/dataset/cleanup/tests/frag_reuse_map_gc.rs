@@ -64,7 +64,7 @@ async fn reserve_fragments(dataset: &mut Dataset, num_fragments: u32) {
 /// A persisted dataset (mock store, recorded mtimes) with one
 /// committed stable-partition rewrite; returns the map id of its
 /// row map.
-async fn make_tagged(fixture: &MockDatasetFixture) -> (Dataset, String) {
+pub(super) async fn make_tagged(fixture: &MockDatasetFixture) -> (Dataset, String) {
     let data = lance_datagen::gen_batch()
         .col("i", lance_datagen::array::step::<Int32Type>())
         .into_reader_rows(
@@ -336,6 +336,10 @@ fn composite_compaction(
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: destination
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
+                metadata: Arc::new(destination.metadata.clone()),
                 data_change: false,
             },
         )));
@@ -513,7 +517,9 @@ async fn reference_resolution_reads_external_entries() {
         base_id: None,
         files: None,
         clustering_id: None,
+        local_fragment_aliases: Default::default(),
         metadata: Default::default(),
+        minor_version: 0,
     };
 
     let task = CleanupTask::new(

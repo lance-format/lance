@@ -208,7 +208,10 @@ mod tests {
                         base: None,
                         created_at: None,
                         dataset_version: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: false,
+                        minor_version: 0,
                     })
                     .unwrap(),
                 ),

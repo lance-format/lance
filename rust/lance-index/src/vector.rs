@@ -28,6 +28,8 @@ use std::sync::LazyLock;
 use v3::subindex::SubIndexType;
 
 pub mod bq;
+#[doc(hidden)]
+pub mod canonical;
 pub mod distributed;
 pub(crate) mod exact_buffers;
 pub mod flat;
@@ -499,6 +501,18 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         ))
     }
 
+    /// Score a prepared partition using the canonical cross-ISA Float32 profile
+    /// (`CanonicalF32x8NoFma`) and isolated canonical RQ rotation, without
+    /// modifying or sharing native SIMD search caches.
+    #[doc(hidden)]
+    fn score_prepared_partition_rows_canonical(
+        &self,
+        prepared: PreparedPartitionRows,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<PartitionRowDistances> {
+        self.score_prepared_partition_rows(prepared, metrics)
+    }
+
     /// Asynchronously prepare a single-partition search so the CPU-heavy portion
     /// can be executed separately.
     async fn prepare_partition_search(
@@ -533,6 +547,22 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     /// not benefit from the sequential fast path.
     fn auto_query_parallelism(&self, _cpu_pool_size: usize) -> usize {
         1
+    }
+
+    /// Whether sequential partition search preloads its probe range ahead of
+    /// awaiting a pending prefilter (e.g. request-planned coalesced reads).
+    #[doc(hidden)]
+    fn preloads_partitions(&self) -> bool {
+        false
+    }
+
+    /// Count how many of `partition_ids` are provably absent from all cache tiers
+    /// right now using side-effect-free residency peeks (no hit/miss accounting, no
+    /// eviction recency updates), stopping early once `stop_at` cold partitions are
+    /// found. Partitions with uncertain residency are conservatively treated as warm.
+    #[doc(hidden)]
+    async fn count_cold_partitions(&self, _partition_ids: &[u32], _stop_at: usize) -> usize {
+        0
     }
 
     /// Prepare a query and index pair for the partition-search stage.
@@ -815,6 +845,12 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
     /// Returns `None` if the layout cannot attribute all payload ranges to
     /// individual partitions. File-wide metadata is excluded.
     fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        Ok(None)
+    }
+
+    /// The bytes loading IVF partition `partition` brings into memory (0 when
+    /// it is in RAM), or `None` when the index cannot tell.
+    async fn ivf_partition_load_bytes(&self, _partition: usize) -> Result<Option<u64>> {
         Ok(None)
     }
 

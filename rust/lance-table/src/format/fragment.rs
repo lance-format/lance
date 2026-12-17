@@ -655,6 +655,10 @@ impl DeletionFile {
         self.inline.is_some()
     }
 
+    pub fn uses_derived_path(&self) -> bool {
+        self.path.is_none() && !self.is_inline()
+    }
+
     pub fn validate_location(&self) -> Result<()> {
         self.check_location().map_err(Error::invalid_input)
     }
@@ -863,6 +867,13 @@ impl Fragment {
         files
             .iter()
             .chain(overlays.iter().map(|overlay| &overlay.data_file))
+    }
+
+    /// Gets the data file for a given field.
+    pub fn data_file_for_field(&self, field_id: u32) -> Option<&DataFile> {
+        self.files
+            .iter()
+            .find(|f| f.fields.contains(&(field_id as i32)))
     }
 
     /// Mutable counterpart of [`Self::referenced_lance_files`], for rewriting
@@ -1083,8 +1094,6 @@ impl Fragment {
         // compares `fields` as written.
         let replacement_ids = new_file.covered_field_ids(schema);
 
-        // TODO(rmeng): check new file and fragment are the same length
-
         let mut columns_covered = HashSet::new();
         // Set when an existing file covers exactly the replaced
         // fields, so the whole file swaps rather than part of it.
@@ -1140,18 +1149,12 @@ impl Fragment {
                 if file.file_version()? == ConcreteFileVersion::V1 {
                     continue;
                 }
-                file.fields = file
-                    .fields
-                    .iter()
-                    .map(|field| {
-                        if replacement_ids.contains(field) {
-                            TOMBSTONE_FIELD_ID
-                        } else {
-                            *field
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
+                // Keep physical column boundaries for storage statistics.
+                for field in Arc::make_mut(&mut file.fields).iter_mut() {
+                    if replacement_ids.contains(field) {
+                        *field = TOMBSTONE_FIELD_ID;
+                    }
+                }
             }
             // Every data file must share at least one field with
             // the dataset schema: a file kept alive only by

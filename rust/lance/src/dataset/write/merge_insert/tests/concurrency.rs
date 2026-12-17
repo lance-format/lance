@@ -2128,7 +2128,7 @@ fn count_data_files(base_dir: &str) -> usize {
         .count()
 }
 
-/// Site 3 in PR #6320: when `MergeInsertJob::apply_deletions` fails after
+/// Site 3 in PR #6320: when `write::apply_deletions` fails after
 /// the new fragments have been written, the new data files must be cleaned up.
 #[tokio::test]
 async fn test_merge_insert_cleans_up_data_on_apply_deletions_failure() {

@@ -142,9 +142,7 @@ async fn fts_covering_merge_across_append(
         dataset.fragment_bitmap().as_ref(),
         &RoaringBitmap::from([2])
     );
-    let merged = dataset
-        .merge_staged_fts_segments(segments, lance_index::progress::noop_progress())
-        .await?;
+    let merged = dataset.merge_existing_index_segments(segments).await?;
     dataset
         .commit_existing_index_segments("fts", "text", vec![merged])
         .await?;
@@ -2280,6 +2278,8 @@ async fn test_covering_dependency(#[case] check: SegmentFreshnessCheck) {
                 files: None,
                 clustering_id: None,
                 metadata: Default::default(),
+                local_fragment_aliases: Default::default(),
+                minor_version: 0,
             };
             assert_eq!(
                 check.marks_stale(&dataset, segment).await,

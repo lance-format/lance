@@ -7,8 +7,8 @@ use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{ConfigMap, FieldRef, Footprint};
 use crate::feature_flags::{
-    AUTO_CLEANUP_INTERVAL_KEY, MANAGED_BLOBS_META_KEY, ZONE_WRITE_SEEDS_VERSION_KEY,
-    managed_blobs_enabled,
+    AUTO_CLEANUP_INTERVAL_KEY, INDEX_MINOR_VERSIONS_KEY, MANAGED_BLOBS_META_KEY,
+    ZONE_WRITE_SEEDS_VERSION_KEY, managed_blobs_enabled,
 };
 use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
@@ -18,6 +18,7 @@ use lance_core::datatypes::{
     LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
 };
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 
 /// Apply config and metadata updates.
@@ -139,6 +140,14 @@ impl ConfigUpdate {
                     .any(|entry| entry.key == ZONE_WRITE_SEEDS_VERSION_KEY)
             {
                 state.mark_zone_write_seeds_version_written();
+            }
+            if updates.replace
+                || updates
+                    .update_entries
+                    .iter()
+                    .any(|entry| entry.key == INDEX_MINOR_VERSIONS_KEY)
+            {
+                state.mark_index_minor_versions_written();
             }
             apply_update_map(state.config_mut(), updates);
         }
@@ -267,7 +276,7 @@ fn unenforced_clustering_key(state: &WorkingManifest) -> Vec<i32> {
 
 /// A field caches its reserved-key positions alongside the metadata they are
 /// parsed from, so the cache has to be rebuilt whenever the metadata changes.
-fn refresh_reserved_key_positions(field: &mut Field) {
+pub(in crate::transaction) fn refresh_reserved_key_positions(field: &mut Field) {
     field.unenforced_primary_key_position = field
         .metadata
         .get(LANCE_UNENFORCED_PRIMARY_KEY_POSITION)
@@ -276,7 +285,7 @@ fn refresh_reserved_key_positions(field: &mut Field) {
             field
                 .metadata
                 .get(LANCE_UNENFORCED_PRIMARY_KEY)
-                .filter(|value| matches!(value.to_lowercase().as_str(), "true" | "1" | "yes"))
+                .filter(|value| str_is_truthy(value))
                 .map(|_| 0)
         });
     field.unenforced_clustering_key_position = field

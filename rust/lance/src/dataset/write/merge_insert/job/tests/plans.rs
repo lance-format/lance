@@ -307,7 +307,7 @@ async fn test_source_stats_uses_optimized_target_projection(
     for fragment in fragments {
         fragment.physical_rows = Some(target_rows / 2);
     }
-    let ds = Arc::new(ds.with_manifest_view(Arc::new(manifest)).unwrap());
+    let ds = Arc::new(ds.with_manifest_view(Arc::new(manifest)));
     let source = if full_source {
         target.slice(0, 1)
     } else {
@@ -1650,7 +1650,6 @@ async fn test_is_delete_only() {
 /// Tests that apply_deletions correctly handles an error when applying the row deletions.
 #[tokio::test]
 async fn test_apply_deletions_invalid_row_address() {
-    use crate::dataset::write::merge_insert::exec::apply_deletions;
     use roaring::RoaringTreemap;
 
     let test_uri = "memory://test_apply_deletions_error.lance";
@@ -1671,7 +1670,8 @@ async fn test_apply_deletions_invalid_row_address() {
         invalid_row_addrs.insert(base | row_offset);
     }
 
-    let result = apply_deletions(&ds, &invalid_row_addrs).await;
+    let result =
+        lance_table_runtime::write::apply_deletions(ds.table_view(), &invalid_row_addrs).await;
 
     assert!(result.is_err(), "Expected error for invalid row addresses");
     let err = result.unwrap_err();
@@ -2517,4 +2517,90 @@ async fn test_structured_analysis_failure_after_writing() {
     assert_eq!(list_dataset_files(&directory), files);
     assert_eq!(dataset.version().version, 1);
     assert_eq!(dataset.scan().try_into_batch().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn test_execute_cleans_up_managed_blob_payloads_on_mid_write_failure() {
+    #[derive(Debug, Default)]
+    struct FailAfterFile {
+        completed: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::dataset::progress::WriteFragmentProgress for FailAfterFile {
+        async fn begin(&self, _: &Fragment) -> Result<()> {
+            if self.completed.load(Ordering::Relaxed) > 0 {
+                Err(Error::io("second-file failure"))
+            } else {
+                Ok(())
+            }
+        }
+        async fn complete(&self, _: &Fragment) -> Result<()> {
+            self.completed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let directory = TempStrDir::default();
+    let payload_size = 65 * 1024;
+    let schema = Arc::new(crate::dataset::blob::test_util::managed_blob_schema(vec![
+        Field::new("id", DataType::Int64, false),
+        crate::blob_field("payload", true),
+    ]));
+    let make_batch = |ids: Vec<i64>, fill: u8| {
+        let mut blobs = crate::BlobArrayBuilder::new(ids.len());
+        let payload = vec![fill; payload_size];
+        for _ in &ids {
+            blobs.push_bytes(&payload).unwrap();
+        }
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(ids)), blobs.finish().unwrap()],
+        )
+        .unwrap()
+    };
+
+    let dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(vec![0], 1))], schema.clone()),
+            &directory,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    let files_before = list_dataset_files(&directory);
+    let blobs_dir = std::path::Path::new(directory.as_ref() as &str).join("_blobs");
+    assert!(
+        files_before.iter().any(|path| path.starts_with(&blobs_dir)),
+        "expected managed blob object in baseline: {files_before:?}"
+    );
+
+    let progress = Arc::new(FailAfterFile::default());
+    let params = WriteParams {
+        max_rows_per_file: 1,
+        max_rows_per_group: 1,
+        progress: progress.clone(),
+        ..Default::default()
+    };
+    let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_owned()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .with_params(&params)
+        .try_build()
+        .unwrap();
+    let err = job
+        .execute_batches(vec![make_batch(vec![10, 11], 2)])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("second-file failure"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(progress.completed.load(Ordering::Relaxed), 1);
+    assert_eq!(list_dataset_files(&directory), files_before);
 }

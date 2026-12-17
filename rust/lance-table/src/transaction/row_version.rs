@@ -10,7 +10,7 @@
 //! fragment and offset it came from, which is what most of this module does.
 
 use crate::format::{Fragment, RowDatasetVersionMeta, RowDatasetVersionSequence, RowIdMeta};
-use crate::rowids::version::{SpilledRowLineage, build_version_meta};
+use crate::rowids::version::{DEFAULT_ROW_VERSION, SpilledRowLineage, build_version_meta};
 use crate::rowids::{RowIdSequence, read_row_ids, write_row_ids};
 use crate::transaction::Transaction;
 use lance_core::{Error, Result};
@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 
 /// Fallback version for rows whose original creation version cannot be determined.
 /// Version 1 is the initial dataset version in the Lance format.
-const UNKNOWN_CREATED_AT_VERSION: u64 = 1;
+const UNKNOWN_CREATED_AT_VERSION: u64 = DEFAULT_ROW_VERSION;
 
 /// Look up the `created_at` version for a single UPDATE-branch row ID.
 ///
@@ -88,36 +88,43 @@ pub fn has_writer_placed_lineage(fragment: &Fragment) -> bool {
 /// `spilled` supplies the row ids and created-at versions of existing
 /// fragments that keep them outside the manifest; see
 /// [`SpilledRowLineage`].
-pub(super) fn resolve_update_version_metadata(
-    existing_fragments: &[Fragment],
-    new_fragments: &mut [Fragment],
-    new_version: u64,
-    spilled: &SpilledRowLineage,
-) -> Result<()> {
-    // Collect only the row IDs we actually need to resolve, those appearing in new_fragments
-    // with inline metadata. This bounds the lookup map to O(updated rows) instead of O(all dataset rows)
-    // A fragment with writer-placed lineage needs no lookup; when every new
-    // fragment has it, the set stays empty and the existing fragments are not
-    // scanned at all.
-    let needed_row_ids: HashSet<u64> = new_fragments
+fn needs_resolved_created_at(fragment: &Fragment) -> bool {
+    !has_writer_placed_lineage(fragment)
+        && matches!(fragment.row_id_meta, Some(RowIdMeta::Inline(_)))
+}
+
+fn collect_needed_row_ids(new_fragments: &[Fragment]) -> Result<HashSet<u64>> {
+    let mut needed_row_ids = HashSet::new();
+    for fragment in new_fragments
         .iter()
-        .filter(|f| !has_writer_placed_lineage(f))
-        .filter_map(|f| match &f.row_id_meta {
-            Some(RowIdMeta::Inline(data)) => read_row_ids(data).ok(),
-            _ => None,
-        })
-        .flat_map(|seq| seq.iter().collect::<Vec<_>>())
-        .collect();
+        .filter(|fragment| needs_resolved_created_at(fragment))
+    {
+        if let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta {
+            let seq = read_row_ids(data)?;
+            needed_row_ids.extend(seq.iter());
+        }
+    }
+    Ok(needed_row_ids)
+}
 
-    let mut row_id_to_source: HashMap<u64, (&Fragment, usize)> = HashMap::new();
+struct CreatedAtLookup<'a> {
+    row_id_to_source: HashMap<u64, (&'a Fragment, usize)>,
+    version_cache: HashMap<u64, RowDatasetVersionSequence>,
+}
 
-    if !needed_row_ids.is_empty() {
+fn build_created_at_lookup<'a>(
+    existing_fragments: &'a [Fragment],
+    needed_row_ids: &HashSet<u64>,
+    spilled: &SpilledRowLineage,
+) -> Result<CreatedAtLookup<'a>> {
+    let mut row_id_to_source: HashMap<u64, (&'a Fragment, usize)> = HashMap::new();
+
+    if let (Some(&needed_min), Some(&needed_max)) =
+        (needed_row_ids.iter().min(), needed_row_ids.iter().max())
+    {
         // Compute the bounding range of the needed set once.  Any fragment whose
         // entire row-id range lies outside [needed_min, needed_max] cannot contain
         // any needed ID and can be skipped before the inner per-row loop.
-        let needed_min = *needed_row_ids.iter().min().unwrap();
-        let needed_max = *needed_row_ids.iter().max().unwrap();
-
         // Stable row IDs must be globally unique among *live* rows, but after a rewrite-style
         // update the same stable ID can appear twice in `existing_fragments`: once in an older
         // fragment's inline `row_id_meta` at the original row offset (rows may be soft-deleted
@@ -126,26 +133,26 @@ pub(super) fn resolve_update_version_metadata(
         // first occurrence when fragments are processed in ascending `id` order.
         let mut sorted_frags: Vec<&Fragment> = existing_fragments.iter().collect();
         sorted_frags.sort_by_key(|f| f.id);
+        let no_deletions = existing_fragments.iter().all(|f| f.deletion_file.is_none());
+        let mut missing_spilled = None;
         for frag in sorted_frags {
-            // Finding which existing row each rewritten row came from means
-            // scanning every existing fragment's row ids, and a spilled sequence
-            // cannot be read here. Skipping such a fragment would make its rows
-            // look freshly inserted and stamp them with a new created-at version.
             let seq = match &frag.row_id_meta {
-                Some(RowIdMeta::Inline(data)) => read_row_ids(data).ok().map(Cow::Owned),
-                Some(RowIdMeta::Column) => Some(Cow::Borrowed(
-                    spilled
+                Some(RowIdMeta::Inline(data)) => Some(Cow::Owned(read_row_ids(data)?)),
+                Some(RowIdMeta::Column) => {
+                    let Some(sequence) = spilled
                         .get(&frag.id)
                         .and_then(|lineage| lineage.row_ids.as_deref())
-                        .ok_or_else(|| {
-                            Error::not_supported(format!(
-                                "fragment {} stores its row ids outside the manifest and they \
-                                 were not loaded ahead of the commit; cannot resolve which rows \
-                                 this update rewrote",
-                                frag.id
-                            ))
-                        })?,
-                )),
+                    else {
+                        missing_spilled.get_or_insert(frag.id);
+                        // With tombstones, this unread fragment may hold the first
+                        // physical copy of any ID still being resolved.
+                        if !no_deletions {
+                            break;
+                        }
+                        continue;
+                    };
+                    Some(Cow::Borrowed(sequence))
+                }
                 None => None,
             };
             if let Some(seq) = seq {
@@ -166,7 +173,21 @@ pub(super) fn resolve_update_version_metadata(
                         row_id_to_source.entry(rid).or_insert((frag, offset));
                     }
                 }
+                if row_id_to_source.len() == needed_row_ids.len() {
+                    break;
+                }
             }
+        }
+        // In a deletion-free parent, all physical IDs are unique. If any
+        // needed ID is still unresolved, unread fragments could hold its row.
+        if let Some(id) = missing_spilled
+            && row_id_to_source.len() != needed_row_ids.len()
+        {
+            return Err(Error::not_supported(format!(
+                "fragment {id} stores its row ids outside the manifest and they \
+                 were not loaded ahead of the commit; cannot resolve which rows \
+                 this update rewrote"
+            )));
         }
     }
 
@@ -202,6 +223,126 @@ pub(super) fn resolve_update_version_metadata(
             version_cache.insert(frag.id, seq);
         }
     }
+
+    Ok(CreatedAtLookup {
+        row_id_to_source,
+        version_cache,
+    })
+}
+
+fn stamp_created_at_from_row_ids(
+    fragment: &mut Fragment,
+    row_ids: &RowIdSequence,
+    new_version: u64,
+    lookup: &CreatedAtLookup<'_>,
+) -> Result<()> {
+    let physical_rows = fragment.physical_rows.unwrap_or(0);
+    let created_at_versions: Vec<u64> = row_ids
+        .iter()
+        .map(|rid| {
+            if lookup.row_id_to_source.contains_key(&rid) {
+                // UPDATE branch: stable row ID resolves to a source row in an
+                // existing fragment.  Copy created_at from the original row so
+                // the row's first-appearance version is preserved across rewrites.
+                resolve_created_at_version(rid, &lookup.row_id_to_source, &lookup.version_cache)
+            } else {
+                // INSERT branch: stable row ID has no source in existing fragments
+                // (e.g. NOT MATCHED arm of MERGE INTO).  The row first appears in
+                // this commit, so created_at equals the new commit version.
+                new_version
+            }
+        })
+        .collect();
+    debug_assert_eq!(created_at_versions.len(), physical_rows);
+
+    let created_at_seq = RowDatasetVersionSequence::from_versions(&created_at_versions);
+    fragment.created_at_version_meta = Some(
+        RowDatasetVersionMeta::from_sequence(&created_at_seq).map_err(|e| {
+            Error::internal(format!(
+                "Failed to create created_at version metadata: {}",
+                e
+            ))
+        })?,
+    );
+    Ok(())
+}
+
+/// Stamp `created_at_version_meta` on rewritten fragments carrying inline row ids,
+/// preserving each existing row's original creation version and leaving
+/// `last_updated_at_version_meta` unset so commit/rebase assigns the commit version.
+pub(super) fn resolve_rewritten_created_at_versions(
+    existing_fragments: &[Fragment],
+    new_fragments: &mut [Fragment],
+    new_version: u64,
+    spilled: &SpilledRowLineage,
+) -> Result<()> {
+    let needed_row_ids = collect_needed_row_ids(new_fragments)?;
+    if needed_row_ids.is_empty() {
+        return Ok(());
+    }
+    let lookup = build_created_at_lookup(existing_fragments, &needed_row_ids, spilled)?;
+
+    for fragment in new_fragments.iter_mut() {
+        if has_writer_placed_lineage(fragment) {
+            continue;
+        }
+        let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
+            continue;
+        };
+        let row_ids = read_row_ids(data)?;
+        if row_ids.is_empty() {
+            continue;
+        }
+        let physical_rows = fragment.physical_rows.ok_or_else(|| {
+            Error::invalid_input(format!(
+                "fragment {} carries {} supplied row ids without recording physical_rows",
+                fragment.id,
+                row_ids.len()
+            ))
+        })?;
+        if row_ids.len() != physical_rows as u64 {
+            return Err(Error::invalid_input(format!(
+                "fragment {} mixes {} supplied row ids with {} physical rows; rewritten \
+                 fragments must either supply all row ids or omit them",
+                fragment.id,
+                row_ids.len(),
+                physical_rows
+            )));
+        }
+        stamp_created_at_from_row_ids(fragment, &row_ids, new_version, &lookup)?;
+    }
+    Ok(())
+}
+
+/// For each new fragment produced by an update, set `created_at_version_meta`
+/// (preserved from the original rows) and `last_updated_at_version_meta`.
+///
+/// A fragment with writer-placed lineage (see [`has_writer_placed_lineage`])
+/// keeps its created-at versions and only has its last-updated-at versions
+/// stamped.
+///
+/// `spilled` supplies the row ids and created-at versions of existing
+/// fragments that keep them outside the manifest; see
+/// [`SpilledRowLineage`].
+pub(super) fn resolve_update_version_metadata(
+    existing_fragments: &[Fragment],
+    new_fragments: &mut [Fragment],
+    new_version: u64,
+    spilled: &SpilledRowLineage,
+    next_row_id: &mut u64,
+) -> Result<()> {
+    // Collect only the row IDs we actually need to resolve, those appearing in new_fragments
+    // with inline metadata. This bounds the lookup map to O(updated rows) instead of O(all dataset rows)
+    // A fragment with writer-placed lineage needs no lookup; when every new
+    // fragment has it, the set stays empty and the existing fragments are not
+    // scanned at all.
+    let needed_row_ids = collect_needed_row_ids(new_fragments)?;
+
+    // Only explicitly carried IDs can have a source. Allocate the fresh
+    // suffix afterwards so the lookup cannot mistake inserts for rewrites.
+    Transaction::assign_row_ids(next_row_id, new_fragments)?;
+
+    let lookup = build_created_at_lookup(existing_fragments, &needed_row_ids, spilled)?;
 
     for fragment in new_fragments.iter_mut() {
         let row_ids = match (&fragment.row_id_meta, &fragment.created_at_version_meta) {
@@ -251,40 +392,12 @@ pub(super) fn resolve_update_version_metadata(
             }
             // Inline created-at versions next to inline row ids are resolved
             // again below, overwriting whatever the caller supplied.
-            (Some(RowIdMeta::Inline(data)), _) => read_row_ids(data).ok(),
+            (Some(RowIdMeta::Inline(data)), _) => Some(read_row_ids(data)?),
             (None, _) => None,
         };
 
         if let Some(row_ids) = row_ids {
-            let physical_rows = fragment.physical_rows.unwrap_or(0);
-            let created_at_versions: Vec<u64> = row_ids
-                .iter()
-                .map(|rid| {
-                    if row_id_to_source.contains_key(&rid) {
-                        // UPDATE branch: stable row ID resolves to a source row in an
-                        // existing fragment.  Copy created_at from the original row so
-                        // the row's first-appearance version is preserved across rewrites.
-                        resolve_created_at_version(rid, &row_id_to_source, &version_cache)
-                    } else {
-                        // INSERT branch: stable row ID has no source in existing fragments
-                        // (e.g. NOT MATCHED arm of MERGE INTO).  The row first appears in
-                        // this commit, so created_at equals the new commit version.
-                        new_version
-                    }
-                })
-                .collect();
-            debug_assert_eq!(created_at_versions.len(), physical_rows);
-
-            let created_at_seq = RowDatasetVersionSequence::from_versions(&created_at_versions);
-            fragment.created_at_version_meta = Some(
-                RowDatasetVersionMeta::from_sequence(&created_at_seq).map_err(|e| {
-                    Error::internal(format!(
-                        "Failed to create created_at version metadata: {}",
-                        e
-                    ))
-                })?,
-            );
-
+            stamp_created_at_from_row_ids(fragment, &row_ids, new_version, &lookup)?;
             fragment.last_updated_at_version_meta = build_version_meta(fragment, new_version);
         } else {
             let version_meta = build_version_meta(fragment, new_version);
@@ -513,7 +626,8 @@ mod tests {
             metadata: Default::default(),
         }];
 
-        resolve_update_version_metadata(&[], &mut new_fragments, 9, &Default::default()).unwrap();
+        resolve_update_version_metadata(&[], &mut new_fragments, 9, &Default::default(), &mut 0)
+            .unwrap();
         assert_eq!(
             new_fragments[0].created_at_version_meta,
             Some(RowDatasetVersionMeta::Column)
@@ -556,8 +670,14 @@ mod tests {
             metadata: Default::default(),
         }];
 
-        resolve_update_version_metadata(&existing, &mut new_fragments, 9, &Default::default())
-            .unwrap();
+        resolve_update_version_metadata(
+            &existing,
+            &mut new_fragments,
+            9,
+            &Default::default(),
+            &mut 0,
+        )
+        .unwrap();
         assert_eq!(
             new_fragments[0].created_at_version_meta,
             Some(RowDatasetVersionMeta::Column)
@@ -601,8 +721,14 @@ mod tests {
             metadata: Default::default(),
         }];
 
-        resolve_update_version_metadata(&existing, &mut new_fragments, 9, &Default::default())
-            .unwrap();
+        resolve_update_version_metadata(
+            &existing,
+            &mut new_fragments,
+            9,
+            &Default::default(),
+            &mut 0,
+        )
+        .unwrap();
         assert_eq!(
             new_fragments[0].created_at_version_meta,
             Some(inline_versions(10, 3))
@@ -632,7 +758,8 @@ mod tests {
             metadata: Default::default(),
         }];
 
-        let result = resolve_update_version_metadata(&[], &mut fragments, 9, &Default::default());
+        let result =
+            resolve_update_version_metadata(&[], &mut fragments, 9, &Default::default(), &mut 0);
         if placed_rows == 50 {
             result.unwrap();
             assert_eq!(
@@ -689,9 +816,14 @@ mod tests {
         };
 
         let mut new_fragments = vec![new_fragment(10..12)];
-        let error =
-            resolve_update_version_metadata(&existing, &mut new_fragments, 9, &Default::default())
-                .unwrap_err();
+        let error = resolve_update_version_metadata(
+            &existing,
+            &mut new_fragments,
+            9,
+            &Default::default(),
+            &mut 0,
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
 
         // A new fragment whose own row ids are spilled cannot be resolved.
@@ -699,8 +831,9 @@ mod tests {
             row_id_meta: Some(RowIdMeta::Column),
             ..new_fragment(0..2)
         }];
-        let error = resolve_update_version_metadata(&[], &mut spilled_new, 9, &Default::default())
-            .unwrap_err();
+        let error =
+            resolve_update_version_metadata(&[], &mut spilled_new, 9, &Default::default(), &mut 0)
+                .unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
 
         // Fragment 1 holds ids 100..150 and rows 10 and 11 were created at
@@ -718,8 +851,27 @@ mod tests {
                 last_updated_at: None,
             },
         )]);
-        let mut new_fragments = vec![new_fragment(110..112)];
-        resolve_update_version_metadata(&existing, &mut new_fragments, 9, &spilled).unwrap();
+        let mut new_fragments = vec![
+            Fragment {
+                physical_rows: Some(3),
+                ..new_fragment(110..112)
+            },
+            Fragment {
+                physical_rows: Some(1),
+                row_id_meta: None,
+                ..new_fragment(0..1)
+            },
+        ];
+        let mut next_row_id = 150;
+        resolve_update_version_metadata(
+            &existing,
+            &mut new_fragments,
+            9,
+            &spilled,
+            &mut next_row_id,
+        )
+        .unwrap();
+        assert_eq!(next_row_id, 152);
         let versions = |meta: &Option<RowDatasetVersionMeta>| {
             meta.as_ref()
                 .unwrap()
@@ -728,10 +880,18 @@ mod tests {
                 .versions()
                 .collect::<Vec<_>>()
         };
-        assert_eq!(versions(&new_fragments[0].created_at_version_meta), [3, 4]);
+        assert_eq!(
+            versions(&new_fragments[0].created_at_version_meta),
+            [3, 4, 9]
+        );
         assert_eq!(
             versions(&new_fragments[0].last_updated_at_version_meta),
-            [9, 9]
+            [9, 9, 9]
+        );
+        assert_eq!(versions(&new_fragments[1].created_at_version_meta), [9]);
+        assert_eq!(
+            versions(&new_fragments[1].last_updated_at_version_meta),
+            [9]
         );
     }
 

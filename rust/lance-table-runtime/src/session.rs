@@ -19,7 +19,7 @@ use crate::manifest::loads::ManifestLoads;
 /// references and gives controlled services an error without local opt-in advice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UnregisteredExternalBlobPolicy {
-    /// Permit callers to opt into reading unregistered External blobs.
+    /// Resolve absolute URIs using this session's providers and credentials.
     #[default]
     Allow,
     /// Reject `base_id == 0` before parsing its URI or accessing storage.

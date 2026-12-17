@@ -7,6 +7,7 @@ use super::expiry::{
     ThinningAnchor, ThinningCandidate, ThinningSurvivors, Verdict as ExpiryVerdict, VersionExpiry,
 };
 use super::locations::remove_prefix;
+use super::telemetry;
 use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest};
 use crate::dataset::TRANSACTIONS_DIR;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -41,6 +42,7 @@ async fn read_cleanup_manifest(
     location: &ManifestLocation,
     include_indexes: bool,
 ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+    telemetry::record_manifest_open();
     let manifest = read_manifest(object_store, &location.path, location.size).await?;
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
@@ -66,7 +68,7 @@ pub(super) async fn read_listed_manifest(
     match read_cleanup_manifest(object_store, &location, include_indexes).await {
         Err(error)
             if is_detached_version(location.version)
-                && location.path != canonical
+                && location.path.extension() != Some("manifest")
                 && error.is_not_found() =>
         {
             let location = ManifestLocation {
@@ -112,6 +114,7 @@ impl<'a> CleanupTask<'a> {
                         self.dataset.table_state.object_store.inner.as_ref(),
                     )
                     .await?;
+                telemetry::record_manifest_open();
                 let manifest = read_manifest(
                     &self.dataset.table_state.object_store,
                     &location.path,
@@ -147,7 +150,8 @@ impl<'a> CleanupTask<'a> {
     ) -> Result<CleanupInspection> {
         let inspection = Mutex::new(inspection);
         let survivors = Mutex::new(ThinningSurvivors::default());
-        self.manifest_locations(&self.dataset.table_state.base)
+        let branch = self.dataset.manifest.branch.as_deref();
+        self.manifest_locations(&self.dataset.table_state.base, branch)
             .try_filter(|location| future::ready(!self.ignored_manifests.contains(&location.path)))
             .try_for_each_concurrent(
                 self.dataset.table_state.object_store.io_parallelism(),
@@ -181,6 +185,9 @@ impl<'a> CleanupTask<'a> {
                 },
             )
             .await?;
+        if self.fast_path {
+            self.scan_column_plan(&inspection).await?;
+        }
         Ok(inspection.into_inner().unwrap())
     }
 
@@ -190,6 +197,7 @@ impl<'a> CleanupTask<'a> {
     pub(super) fn manifest_locations<'b>(
         &'b self,
         base: &'b Path,
+        branch: Option<&str>,
     ) -> stream::BoxStream<'b, Result<ManifestLocation>> {
         let commit_handler = &self.dataset.table_state.commit_handler;
         let object_store = &self.dataset.table_state.object_store;
@@ -225,10 +233,11 @@ impl<'a> CleanupTask<'a> {
                         ..location
                     }))
             });
-        commit_handler
+        let listed = commit_handler
             .list_manifest_locations(base, object_store, false)
             .chain(detached)
-            .boxed()
+            .boxed();
+        self.tags.include_manifests(branch, listed)
     }
 
     /// Returns the thinning candidate when the manifest expires unless it
@@ -240,15 +249,18 @@ impl<'a> CleanupTask<'a> {
         expiry: &VersionExpiry,
         retain_bucket_survivor: bool,
     ) -> Result<Option<ThinningCandidate>> {
-        // Reading an expired manifest only ever produced `verified_files`, the evidence
-        // that a file came from a version we are deleting. `delete_unverified` says that
-        // evidence is not required, so there is nothing left to learn from the read: the
-        // path, version, size and store identity all come from the listing.
-        //
-        // This is the whole cost on a table that has accumulated versions faster than it
-        // cleaned them, where almost every manifest is expired. Retained branch roots
-        // must also be read so all of their files join the working set.
-        if self.policy.delete_unverified && expiry.is_expired_by_version(location.version) {
+        // Unverified deletion waives proof of ownership, never validation of
+        // Managed URIs. A cascade preview must also inspect historical snapshots
+        // independently of the current schema and feature flags.
+        let validate_managed = self.dataset.manifest.has_managed_blobs()
+            || matches!(
+                self.action,
+                super::CleanupAction::CascadePreflight | super::CleanupAction::DistributedScan
+            );
+        if self.policy.delete_unverified
+            && !validate_managed
+            && expiry.is_expired_by_version(location.version)
+        {
             let mut inspection = inspection.lock().unwrap();
             inspection.old_manifests.insert(
                 location.path.clone(),
@@ -264,6 +276,7 @@ impl<'a> CleanupTask<'a> {
             }
             // The commit time stays unknown, which is safe because `delete_unverified`
             // lists without a cutoff.
+            telemetry::record_manifest("skipped");
             return Ok(None);
         }
 
@@ -273,6 +286,7 @@ impl<'a> CleanupTask<'a> {
         // ignore it then we might delete valid data files thinking they are not
         // referenced.
 
+        let tagged = expiry.is_tagged(location.version);
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
@@ -282,6 +296,11 @@ impl<'a> CleanupTask<'a> {
         .await;
         let (manifest, indexes) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
+            // A distributed worker cannot distinguish concurrent removal from a
+            // transiently invisible live snapshot. Never certify an empty scan.
+            Err(error) if matches!(self.action, super::CleanupAction::DistributedScan) => {
+                return Err(error);
+            }
             Err(error)
                 if is_removed_detached_version(
                     &location,
@@ -294,9 +313,12 @@ impl<'a> CleanupTask<'a> {
                     manifest_path = %location.path,
                     "Skipping detached manifest removed after it was listed"
                 );
+                telemetry::record_manifest("skipped");
                 return Ok(None);
             }
-            Err(error) if location.version < self.read_version && error.is_not_found() => {
+            Err(error)
+                if location.version < self.read_version && !tagged && error.is_not_found() =>
+            {
                 // Another cleanup may remove an old manifest after this cleanup lists it.
                 // The current manifest is never safe to skip because it anchors our snapshot.
                 debug!(target: "lance::dataset::cleanup",
@@ -306,28 +328,53 @@ impl<'a> CleanupTask<'a> {
                     "Skipping old manifest removed by concurrent cleanup"
                 );
                 // Its record may still be there if that cleanup stopped early.
-                if let Some(identity) = location.identity {
+                if !self.fast_path
+                    && let Some(identity) = location.identity
+                {
                     inspection
                         .lock()
                         .unwrap()
                         .retired_records
                         .insert(location.version, identity);
                 }
+                telemetry::record_manifest("skipped");
                 return Ok(None);
             }
             Err(error) => return Err(error),
         };
+        telemetry::record_manifest("read");
+        telemetry::record_indexes(indexes.len());
         let manifest = Arc::new(manifest);
+        if (tagged || matches!(self.action, super::CleanupAction::DistributedScan))
+            && (manifest.version != location.version
+                || manifest.branch != self.dataset.manifest.branch)
+        {
+            return Err(Error::invalid_input(format!(
+                "{} manifest {} on {:?} expected version {}, found {:?} version {}",
+                if tagged { "Tagged" } else { "Planned" },
+                location.path,
+                self.dataset.manifest.branch,
+                location.version,
+                manifest.branch,
+                manifest.version
+            )));
+        }
         let is_detached = is_detached_version(manifest.version);
         let verdict = expiry.classify(manifest.version, manifest.timestamp());
         let in_working_set = retain_bucket_survivor || verdict.is_retained();
         if manifest.has_managed_blobs() {
-            let snapshot = self
-                .dataset
-                .checkout_version((manifest.branch.as_deref(), Some(manifest.version)))
-                .await?;
-            self.inspect_managed_blobs(&snapshot, in_working_set, inspection)
-                .await?;
+            if self.fast_path {
+                inspection.lock().unwrap().column_plan.add(
+                    &self.dataset.table_state.base,
+                    &manifest,
+                    &location,
+                    in_working_set,
+                    None,
+                )?;
+            } else {
+                self.inspect_manifest_blobs(&manifest, &location, in_working_set, inspection)
+                    .await?;
+            }
         }
         let base_data = self.base_data_references(&manifest, in_working_set).await?;
         let mut inspection = inspection.lock().unwrap();

@@ -22,12 +22,13 @@
 //! terms of a lock. The trait [CommitLock] can be implemented as a simpler
 //! alternative to [CommitHandler].
 
-use std::fmt::Debug;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::{fmt::Debug, fs::DirEntry};
 
 use super::manifest::write_manifest;
 use bytes::{Bytes, BytesMut};
@@ -57,7 +58,9 @@ mod local_initial;
 pub use local_initial::InitialHistoryLock;
 
 use lance_core::{Error, Result};
-use lance_io::object_store::{CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams};
+use lance_io::object_store::{
+    CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams, ObjectStoreRegistry,
+};
 use lance_io::traits::{WriteExt, Writer};
 
 use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
@@ -246,6 +249,10 @@ pub fn write_manifest_file_to_path<'a>(
     })
 }
 
+/// Tag names grouped by branch and version. The same name can protect
+/// different snapshots in storage and in the catalog.
+pub type VersionTags = HashMap<String, HashMap<u64, HashSet<String>>>;
+
 #[derive(Debug, Clone)]
 pub struct ManifestLocation {
     /// The version the manifest corresponds to.
@@ -355,30 +362,6 @@ async fn current_manifest_path(
     if object_store.has_direct_local_paths() {
         if let Ok(Some(location)) = current_manifest_local(base) {
             return Ok(location);
-        }
-    } else if let Some(filenames) = object_store
-        .scoped_local_file_names(&base.clone().join(VERSIONS_DIR))
-        .await?
-    {
-        if let Ok(Some((version, _, naming_scheme))) =
-            latest_local_manifest(filenames.into_iter().map(Ok))
-        {
-            let path = naming_scheme.manifest_path(base, version);
-            match object_store.stat(&path).await {
-                Ok(meta) => {
-                    return Ok(ManifestLocation {
-                        version,
-                        path,
-                        size: Some(meta.size),
-                        naming_scheme,
-                        e_tag: meta.e_tag,
-                        identity: None,
-                        last_modified: None,
-                    });
-                }
-                Err(ObjectStoreError::NotFound { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
         }
     } else if uses_version_hint(object_store)
         && let Some(location) = read_version_hint_and_probe(object_store, base).await
@@ -710,30 +693,17 @@ async fn resolve_version_from_listing(
 // method only gets the metadata for the found latest manifest.
 fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocation>> {
     let path = lance_io::local::to_local_path(&base.clone().join(VERSIONS_DIR));
-    let filenames = std::fs::read_dir(&path)?
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()));
-    let Some((version, filename, naming_scheme)) = latest_local_manifest(filenames)? else {
-        return Ok(None);
-    };
-    let metadata = std::fs::symlink_metadata(std::path::Path::new(&path).join(filename))?;
-    Ok(Some(ManifestLocation {
-        version,
-        path: naming_scheme.manifest_path(base, version),
-        size: Some(metadata.len()),
-        naming_scheme,
-        e_tag: Some(get_etag(&metadata)),
-        identity: None,
-        last_modified: None,
-    }))
-}
+    let entries = std::fs::read_dir(path)?;
 
-fn latest_local_manifest(
-    filenames: impl Iterator<Item = io::Result<String>>,
-) -> io::Result<Option<(u64, String, ManifestNamingScheme)>> {
-    let mut latest: Option<(u64, String, ManifestNamingScheme)> = None;
-    let mut scheme = None;
-    for filename in filenames {
-        let filename = filename?;
+    let mut latest_entry: Option<(u64, DirEntry, ManifestNamingScheme)> = None;
+
+    let mut scheme: Option<ManifestNamingScheme> = None;
+
+    for entry in entries {
+        let entry = entry?;
+        let filename_raw = entry.file_name();
+        let filename = filename_raw.to_string_lossy();
+
         let Some(entry_scheme) = ManifestNamingScheme::detect_scheme(&filename) else {
             // Need to ignore temporary files, such as
             // .tmp_7.manifest_9c100374-3298-4537-afc6-f5ee7913666d
@@ -758,14 +728,36 @@ fn latest_local_manifest(
             continue;
         };
 
-        if latest
-            .as_ref()
-            .is_none_or(|(latest, _, _)| version > *latest)
-        {
-            latest = Some((version, filename, entry_scheme));
+        if let Some((latest_version, _, _)) = &latest_entry {
+            if version > *latest_version {
+                latest_entry = Some((version, entry, entry_scheme));
+            }
+        } else {
+            latest_entry = Some((version, entry, entry_scheme));
         }
     }
-    Ok(latest)
+
+    if let Some((version, entry, naming_scheme)) = latest_entry {
+        // Use `fs::metadata` rather than `DirEntry::metadata`: the latter does
+        // not follow symlinks (e.g., lstat on Unix) and would return the
+        // symlink path length and link metadata instead of the target manifest
+        // file's metadata.
+        let metadata = std::fs::metadata(entry.path())?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        Ok(Some(ManifestLocation {
+            version,
+            path: naming_scheme.manifest_path(base, version),
+            size: Some(metadata.len()),
+            naming_scheme,
+            e_tag: Some(get_etag(&metadata)),
+            identity: None,
+            last_modified: None,
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 fn list_manifests<'a>(
@@ -969,6 +961,37 @@ pub enum InitialManifestPublication {
     Published,
 }
 
+/// Catalog responsible for protecting a table's tagged snapshots.
+#[lance_derive::async_trait]
+pub trait VersionTagResolver: Send + Sync {
+    /// Namespace identity, table identifier and storage root used for commits.
+    fn table_identity(&self) -> (String, &[String], &Path);
+
+    /// Whether storage alone accounts for all versions and their files.
+    /// Return false if deleting a manifest can leave a catalog record behind.
+    ///
+    /// ```
+    /// use lance_table::io::commit::VersionTagResolver;
+    /// fn requires_catalog_retirement(resolver: &dyn VersionTagResolver) -> bool {
+    ///     !resolver.versions_derived_from_storage()
+    /// }
+    /// ```
+    fn versions_derived_from_storage(&self) -> bool {
+        false
+    }
+
+    /// Merge catalog tags into the storage inventory and resolve each pinned
+    /// snapshot once. An incomplete inventory must fail maintenance.
+    async fn resolve_version_tags(
+        &self,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
+        tags: &mut VersionTags,
+    ) -> Result<Vec<(String, ManifestLocation)>>;
+}
+
 /// Handle commits that prevent conflicting writes.
 ///
 /// Commit implementations ensure that if there are multiple concurrent writers
@@ -980,6 +1003,17 @@ pub enum InitialManifestPublication {
 #[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// Catalog that manages tagged versions, if any. Commit decorators must
+    /// forward this method so a write cannot bypass the table's catalog.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.version_tag_resolver().is_none());
+    /// ```
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        None
+    }
+
     /// A successful commit returns the generation from the final-path write.
     #[doc(hidden)]
     fn returns_written_manifest_etag(&self) -> bool {
@@ -1169,6 +1203,14 @@ pub trait CommitHandler: Debug + Send + Sync {
         object_store: &'a ObjectStore,
         since_version: u64,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
+        if self.version_tag_resolver().is_some() {
+            return futures::stream::once(async {
+                Err(Error::not_supported_source(
+                    "A managed commit handler must list registered manifest locations".into(),
+                ))
+            })
+            .boxed();
+        }
         default_list_manifest_locations_since(base_path, object_store, since_version)
     }
 
@@ -3370,5 +3412,136 @@ mod tests {
              used to follow it drained up to a thousand more, spilling into \
              further listing pages"
         );
+    }
+
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_current_manifest_path_follows_symlink(
+        #[values(ManifestNamingScheme::V1, ManifestNamingScheme::V2)]
+        naming_scheme: ManifestNamingScheme,
+    ) {
+        use lance_core::utils::tempfile::TempStdDir;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempStdDir::default();
+        let blobs_dir = sandbox.join("blobs");
+        let snapshot_base = sandbox.join("snapshots").join("dataset.lance");
+        let versions_dir = snapshot_base.join(VERSIONS_DIR);
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&versions_dir).unwrap();
+
+        let object_store = ObjectStore::local();
+        let blob_fs_path = blobs_dir.join("manifest_blob");
+        let blob_obj_path = Path::from_absolute_path(&blob_fs_path).unwrap();
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+        write_manifest_file_to_path(&object_store, &mut manifest, None, &blob_obj_path, None)
+            .await
+            .unwrap();
+
+        let target_metadata = std::fs::metadata(&blob_fs_path).unwrap();
+        assert!(
+            target_metadata.len() > 64,
+            "real manifest should be larger than the relative symlink path"
+        );
+
+        let base = Path::from_absolute_path(&snapshot_base).unwrap();
+        let manifest_path = naming_scheme.manifest_path(&base, 1);
+        let manifest_filename = manifest_path.filename().unwrap();
+        // Relative symlink matching HuggingFace Hub's snapshot -> blobs layout.
+        symlink(
+            "../../../blobs/manifest_blob",
+            versions_dir.join(manifest_filename),
+        )
+        .unwrap();
+
+        let location = current_manifest_path(&object_store, &base).await.unwrap();
+        assert_eq!(location.version, 1);
+        assert_eq!(location.naming_scheme, naming_scheme);
+        assert_eq!(location.path, manifest_path);
+        assert_eq!(
+            location.size,
+            Some(target_metadata.len()),
+            "manifest location size must reflect the symlink target, not the symlink path"
+        );
+        assert_eq!(
+            location.e_tag,
+            Some(get_etag(&target_metadata)),
+            "manifest location e_tag must reflect the symlink target"
+        );
+
+        // Opening with the reported size and reading via `read_manifest_proto`
+        // must succeed with the exact target file size.
+        let reader = object_store
+            .open_with_size_u64(&location.path, location.size.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reader.size_u64().await.unwrap(), target_metadata.len());
+        let decoded =
+            crate::io::manifest::read_manifest_proto(&object_store, &location.path, location.size)
+                .await
+                .unwrap();
+        assert_eq!(decoded.version, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_current_manifest_path_ignores_broken_symlink() {
+        use lance_core::utils::tempfile::TempStdDir;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempStdDir::default();
+        let dataset_dir = sandbox.join("dataset.lance");
+        let versions_dir = dataset_dir.join(VERSIONS_DIR);
+        std::fs::create_dir_all(&versions_dir).unwrap();
+
+        let object_store = ObjectStore::local();
+        let base = Path::from_absolute_path(&dataset_dir).unwrap();
+        let v1_path = ManifestNamingScheme::V1.manifest_path(&base, 1);
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+        write_manifest_file_to_path(&object_store, &mut manifest, None, &v1_path, None)
+            .await
+            .unwrap();
+
+        // Broken symlink for a higher version must not be returned as the latest manifest.
+        symlink("../../../blobs/missing", versions_dir.join("2.manifest")).unwrap();
+
+        let location = current_manifest_path(&object_store, &base).await.unwrap();
+        assert_eq!(location.version, 1);
+        assert_eq!(location.path, v1_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_current_manifest_path_ignores_symlink_to_directory() {
+        use lance_core::utils::tempfile::TempStdDir;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempStdDir::default();
+        let target_dir = sandbox.join("not_a_manifest_dir");
+        let dataset_dir = sandbox.join("dataset.lance");
+        let versions_dir = dataset_dir.join(VERSIONS_DIR);
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&versions_dir).unwrap();
+
+        let object_store = ObjectStore::local();
+        let base = Path::from_absolute_path(&dataset_dir).unwrap();
+        let v1_path = ManifestNamingScheme::V1.manifest_path(&base, 1);
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+        write_manifest_file_to_path(&object_store, &mut manifest, None, &v1_path, None)
+            .await
+            .unwrap();
+
+        // A symlink-to-directory at a higher version must fall back cleanly to
+        // listing instead of returning a directory as the latest manifest.
+        symlink(&target_dir, versions_dir.join("2.manifest")).unwrap();
+
+        assert!(current_manifest_local(&base).unwrap().is_none());
+        let location = current_manifest_path(&object_store, &base).await.unwrap();
+        assert_eq!(location.version, 1);
+        assert_eq!(location.path, v1_path);
     }
 }

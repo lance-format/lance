@@ -334,7 +334,7 @@ impl RecordBatchReader for NarrowedReader {
     }
 }
 
-/// Prepares Java data for a write into the existing columns of `target`.
+/// Prepares Java data for a write into the columns described by `target`.
 ///
 /// A Decimal128 column that `target` stores as Decimal32 or Decimal64 is cast to
 /// that type, and a value that does not fit its precision fails the write. Any

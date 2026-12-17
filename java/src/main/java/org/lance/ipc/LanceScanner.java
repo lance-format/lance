@@ -14,8 +14,10 @@
 package org.lance.ipc;
 
 import org.lance.Dataset;
+import org.lance.JniLoader;
 import org.lance.LanceException;
 import org.lance.LockManager;
+import org.lance.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
@@ -35,6 +37,10 @@ import java.util.UUID;
 
 /** Scanner over a Fragment. */
 public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
+  static {
+    JniLoader.ensureLoaded();
+  }
+
   Dataset dataset;
 
   ScanOptions options;
@@ -67,6 +73,7 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
               dataset,
               options.getFragmentIds(),
               options.getFragmentSlices(),
+              options.getPhysicalRowAddresses(),
               options.getIndexSegments(),
               options.getColumns(),
               options.getSubstraitFilter(),
@@ -107,6 +114,7 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
       Dataset dataset,
       Optional<List<Integer>> fragmentIds,
       Optional<List<FragmentSlice>> fragmentSlices,
+      Optional<byte[]> physicalRowAddresses,
       Optional<List<UUID>> indexSegments,
       Optional<List<String>> columns,
       Optional<ByteBuffer> substraitFilter,
@@ -239,13 +247,18 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
     throw new UnsupportedOperationException();
   }
 
+  /**
+   * Get the projected schema. Dictionary fields expose their value type as in {@link
+   * Dataset#getSchema()}. The reader returned by {@link #scanBatches()} provides the index vectors
+   * and dictionaries separately.
+   */
   @Override
   public Schema schema() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
       try (ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
         importFfiSchema(ffiArrowSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiArrowSchema, null);
+        return Utils.fromFfi(ffiArrowSchema, allocator);
       }
     }
   }
@@ -338,6 +351,21 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
     }
     return splits;
   }
+
+  /**
+   * Serialize physical row addresses ({@code (fragment_id << 32) | row_offset}) into the compact
+   * {@code RowAddrTreeMap} binary format accepted by {@link
+   * ScanOptions.Builder#physicalRowAddresses(byte[])}.
+   *
+   * @param rowAddresses array of 64-bit physical row addresses (must not be null)
+   * @return serialized {@code RowAddrTreeMap} bytes
+   */
+  public static byte[] serializeRowAddresses(long[] rowAddresses) {
+    Preconditions.checkNotNull(rowAddresses, "rowAddresses must not be null");
+    return nativeSerializeRowAddresses(rowAddresses);
+  }
+
+  private static native byte[] nativeSerializeRowAddresses(long[] rowAddresses);
 
   private native long[] nativePlanSplits(Optional<Long> maxRows, Optional<Long> maxBytes);
 

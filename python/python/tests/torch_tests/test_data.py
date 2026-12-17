@@ -9,6 +9,7 @@ import weakref
 from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import lance
 import numpy as np
@@ -22,8 +23,33 @@ torch = pytest.importorskip("torch")
 from lance.torch.data import (  # noqa: E402
     LanceDataset,
     SafeLanceDataset,
+    TensorDataset,
     _bf16_to_tensor,
 )
+
+
+@pytest.mark.parametrize("arange", [np.arange, torch.arange], ids=["numpy", "torch"])
+def test_tensor_dataset_batches_one_dimensional_input(arange):
+    dataset = TensorDataset(arange(5), batch_size=2)
+    batches = torch.utils.data.DataLoader(dataset, batch_size=None)
+    assert [batch.tolist() for batch in batches] == [[0, 1], [2, 3], [4]]
+
+
+@pytest.mark.parametrize(
+    "row_step,column_step",
+    [(-1, 1), (1, -1), (1, 2)],
+    ids=["reversed_rows", "reversed_columns", "positive_strides"],
+)
+def test_tensor_dataset_numpy_strides(row_step, column_step):
+    data = np.arange(20).reshape(5, 4)[::row_step, ::column_step]
+    dataset = TensorDataset(data, batch_size=2)
+    assert [batch.tolist() for batch in dataset] == [
+        data[:2].tolist(),
+        data[2:4].tolist(),
+        data[4:].tolist(),
+    ]
+    if row_step > 0 and column_step > 0:
+        assert np.shares_memory(dataset[0].numpy(), data)
 
 
 def test_iter_over_dataset_fixed_shape_tensor(tmp_path):
@@ -36,6 +62,21 @@ def test_iter_over_dataset_fixed_shape_tensor(tmp_path):
     lance.write_dataset(tbl, tmp_path / "data.lance")
 
     iter_over_dataset(tmp_path)
+
+
+@pytest.mark.parametrize("permutation", [None, [1, 0]], ids=["row_major", "permuted"])
+def test_to_tensor_keeps_fixed_shape_tensor_dimensions(tmp_path, permutation):
+    tensor_type = pa.fixed_shape_tensor(pa.float32(), [2, 3], permutation=permutation)
+    storage = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.arange(4 * 6, dtype=np.float32)), 6
+    )
+    tensors = pa.ExtensionArray.from_storage(tensor_type, storage)
+    ds = lance.write_dataset(pa.table({"t": tensors}), tmp_path / "data.lance")
+
+    batch = next(iter(LanceDataset(ds, batch_size=4, columns=["t"])))
+    expected = tensors.to_numpy_ndarray()
+    assert batch.shape == expected.shape
+    assert batch.numpy().tolist() == expected.tolist()
 
 
 def test_iter_over_dataset_fixed_size_lists(tmp_path):
@@ -292,6 +333,32 @@ def test_sample_batches(tmp_path: Path):
     # 100 rows per fragment, so row ID (fragment << 32) + offset.
     row_ids = chain.from_iterable([batch["_rowid"].tolist() for batch in batches])
     assert list(row_ids) == [((i // 100) << 32) + i % 100 for i in all_ids]
+
+
+@pytest.mark.parametrize("granularity", [None, "batch"])
+def test_worker_sharding_includes_distributed_rank(tmp_path, monkeypatch, granularity):
+    lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=4)
+    dataset = LanceDataset(tmp_path, batch_size=4, shard_granularity=granularity)
+
+    # Spawn serializes the dataset in the training process. Only the worker
+    # knows its worker ID, and it has no distributed process group of its own.
+    with monkeypatch.context() as parent:
+        parent.setattr(torch.distributed, "is_initialized", lambda: True)
+        parent.setattr(torch.distributed, "get_rank", lambda: 1)
+        parent.setattr(torch.distributed, "get_world_size", lambda: 2)
+        payload = pickle.dumps(dataset)
+
+    restored = pickle.loads(payload)
+    assert torch.cat(list(restored)).tolist() == list(range(8))
+    local = pickle.loads(pickle.dumps(restored))
+    worker = SimpleNamespace(id=0, num_workers=2)
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: worker)
+    assert torch.cat(list(local)).tolist() == [0, 1, 2, 3]
+    # With only two fragments, each rank must still receive one.
+    for ds in (restored, copy.copy(restored), copy.deepcopy(restored)):
+        assert torch.cat(list(ds)).tolist() == [4, 5, 6, 7]
+    worker.id = 1
+    assert list(restored) == []
 
 
 @pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])

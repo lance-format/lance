@@ -16,6 +16,7 @@
 //! metric distances from index-scaled approximate distances, while FTS kernels
 //! tag results with [`ScoreDomain::Score`].
 
+mod bm25_import;
 mod fts;
 mod materialize;
 mod scalar;
@@ -30,6 +31,9 @@ pub use crate::dataset::SnapshotIdentity;
 pub use crate::index::prefilter::DatasetPreFilter;
 pub use crate::index::vector::ivf::VectorQueryContract;
 pub use crate::io::exec::fts::FtsFilterDocumentBinding;
+pub use crate::io::exec::knn::adaptive_probe::{
+    AutoProbePrefilterContext, compute_auto_probe_nprobes,
+};
 pub use crate::io::exec::knn::{
     apply_auto_probe_policy, find_partitions_on_cpu, normalize_batch_query_for_index,
     normalize_query_for_index,
@@ -38,6 +42,7 @@ pub use lance_core::utils::io_stats::IoStatsRecorder;
 pub use lance_select::MaskDomain;
 pub use lance_table_runtime::{MissingRowPolicy, TakeOptions, TakeSelection};
 
+pub use bm25_import::CheckedIndexedBm25;
 pub use fts::{
     FtsCandidates, ResolvedFtsSegment, ResolvedFtsTarget, resolve_fts_target, search_fts_segments,
     search_prepared_fts_segments,

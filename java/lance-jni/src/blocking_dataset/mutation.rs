@@ -38,6 +38,7 @@ impl BlockingDataset {
         commit_handler: Option<Arc<dyn CommitHandler>>,
         commit_timeout: Option<std::time::Duration>,
         clustering_definitions: Option<Vec<ClusteringDefinition>>,
+        append_idempotency_property: Option<String>,
     ) -> Result<Self> {
         let mut builder = CommitBuilder::new(Arc::new(self.clone().inner))
             .with_store_params(store_params)
@@ -61,6 +62,9 @@ impl BlockingDataset {
         }
         if let Some(definitions) = clustering_definitions {
             builder = builder.with_clustering_definitions(definitions);
+        }
+        if let Some(property) = append_idempotency_property {
+            builder = builder.with_append_idempotency_property(property);
         }
         let builder = commit_metadata.configure_builder(builder);
         let new_dataset = block_on(builder.execute(transaction))?;

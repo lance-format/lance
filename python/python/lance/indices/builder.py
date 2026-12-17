@@ -122,7 +122,7 @@ class IndicesBuilder:
         num_partitions = self._determine_num_partitions(num_partitions, num_rows)
         self._verify_ivf_sample_rate(sample_rate, num_partitions, num_rows)
         distance_type = self._normalize_distance_type(distance_type)
-        self._verify_ivf_params(num_partitions)
+        num_partitions = self._verify_ivf_params(num_partitions)
 
         if accelerator is None:
             from lance.lance import indices
@@ -599,6 +599,7 @@ class IndicesBuilder:
             num_partitions = int(num_partitions)
         elif not isinstance(num_partitions, int):
             raise TypeError(f"num_partitions must be int, got {type(num_partitions)}")
+        return num_partitions
 
     def _normalize_distance_type(self, distance_type):
         if not isinstance(distance_type, str) or distance_type.lower() not in [

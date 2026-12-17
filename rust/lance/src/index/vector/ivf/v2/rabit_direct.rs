@@ -20,7 +20,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, stream};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, ROW_ID, Result};
-use lance_index::metrics::{IndexTimer, IndexTiming, MetricsCollector};
+use lance_index::metrics::{IndexTimer, IndexTiming, MetricsCollector, get_cached};
 use lance_index::prefilter::PreFilter;
 use lance_index::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
 use lance_index::vector::bq::planes::PlaneBatch;
@@ -36,6 +36,7 @@ use lance_index::vector::storage::{
     RabitRawQueryContext, ResidentColumnStore, ResidentColumns, TranslatedRowAddresses,
 };
 use lance_index::vector::{ApproxMode, Query, VECTOR_RESULT_SCHEMA};
+use lance_io::read_budget::Reservation;
 use lance_linalg::simd::dist_table::BATCH_SIZE;
 use lance_select::RowAddrMask;
 use tracing::info;
@@ -121,6 +122,8 @@ struct LoadedDirectPart {
     row_range: Range<usize>,
     codes: CodeSource,
     translated_row_ids: Option<Arc<TranslatedRowAddresses>>,
+    /// The charge for codes no cache keeps, held until they are scanned.
+    _read_reservation: Option<Reservation>,
 }
 
 struct ResidentSlices<'a> {
@@ -277,6 +280,7 @@ fn try_load_direct_part_immediate(
         row_range: index.storage.partition_row_range(partition_id),
         codes,
         translated_row_ids,
+        _read_reservation: None,
     })
 }
 
@@ -292,16 +296,17 @@ async fn load_direct_part(
     let row_range = index.storage.partition_row_range(partition_id);
     let io_stats = metrics.io_stats();
 
-    let codes = if sign_only {
+    let (codes, reservation) = if sign_only {
         let key = PartitionCodesKey {
             partition: partition_id,
         };
-        if let Some(full_codes) = index.raw_cache.get_with_key(&key).await {
+        if let Some(full_codes) = get_cached(&index.raw_cache, &key, metrics).await {
             metrics.record_index_cache_hit();
-            CodeSource::Partition(full_codes)
+            (CodeSource::Partition(full_codes), None)
         } else {
             let plane_key = index.storage.plane_key(partition_id, 0);
             let was_cached = index.raw_cache.peek_resident_with_key(&plane_key).await;
+            let reservation = index.reserve_planes(partition_id, &[0], metrics).await;
             let plane = index
                 .storage
                 .load_plane_entry(partition_id, 0, &index.raw_cache, io_stats)
@@ -318,12 +323,14 @@ async fn load_direct_part(
                 );
                 metrics.record_part_load();
             }
-            CodeSource::SignPlane(plane)
+            let reservation = index
+                .unless_planes_resident(partition_id, &[0], reservation)
+                .await;
+            (CodeSource::SignPlane(plane), reservation)
         }
     } else {
-        let (full_codes, hit) = index
-            .storage
-            .load_partition_codes_cached(partition_id, &index.raw_cache, true, io_stats)
+        let (full_codes, hit, reservation) = index
+            .load_partition_codes(partition_id, true, metrics)
             .await?;
         if hit {
             metrics.record_index_cache_hit();
@@ -337,7 +344,7 @@ async fn load_direct_part(
             );
             metrics.record_part_load();
         }
-        CodeSource::Partition(full_codes)
+        (CodeSource::Partition(full_codes), reservation)
     };
 
     let translated_row_ids = if index.storage.is_remapped() {
@@ -359,6 +366,7 @@ async fn load_direct_part(
         row_range,
         codes,
         translated_row_ids,
+        _read_reservation: reservation,
     })
 }
 

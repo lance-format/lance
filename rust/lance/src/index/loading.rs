@@ -8,16 +8,17 @@
 
 use super::field_dependencies::input_field_ids;
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
 use std::ffi::OsString;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field as ArrowField, Fields};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::Expr;
-use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
+use lance_core::cache::{CacheKey, CacheKeySchema, InternalCacheKey, KeyBuilder};
 use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::tracing::{
     IO_TYPE_OPEN_FRAG_REUSE, IO_TYPE_OPEN_MEM_WAL, IO_TYPE_OPEN_VECTOR, TRACE_IO_EVENTS,
@@ -85,6 +86,56 @@ use crate::{Dataset, Error, Result};
 pub(crate) struct OpenedVectorIndexKey {
     uuid: Uuid,
     base_id: Option<u32>,
+}
+
+/// Serializes cold opens until a portable state is published or the file is
+/// identified as legacy. Entries exist only while callers hold a ticket.
+#[derive(Default)]
+pub(crate) struct VectorIndexOpens(Mutex<HashMap<InternalCacheKey, VectorIndexOpen>>);
+
+#[derive(Default)]
+struct VectorIndexOpen {
+    state: Arc<tokio::sync::Mutex<VectorIndexOpenState>>,
+    callers: usize,
+}
+
+#[derive(Default)]
+enum VectorIndexOpenState {
+    #[default]
+    Pending,
+    Portable(Arc<IvfStateEntryBox>),
+    Legacy,
+}
+
+struct VectorIndexOpenTicket<'a> {
+    opens: &'a VectorIndexOpens,
+    key: InternalCacheKey,
+    state: Arc<tokio::sync::Mutex<VectorIndexOpenState>>,
+}
+
+impl VectorIndexOpens {
+    fn ticket(&self, key: InternalCacheKey) -> VectorIndexOpenTicket<'_> {
+        let mut opens = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let entry = opens.entry(key).or_default();
+        entry.callers += 1;
+        VectorIndexOpenTicket {
+            opens: self,
+            key,
+            state: entry.state.clone(),
+        }
+    }
+}
+
+impl Drop for VectorIndexOpenTicket<'_> {
+    fn drop(&mut self) {
+        let mut opens = self.opens.0.lock().unwrap_or_else(|err| err.into_inner());
+        if let Entry::Occupied(mut entry) = opens.entry(self.key) {
+            entry.get_mut().callers -= 1;
+            if entry.get().callers == 0 {
+                entry.remove();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,7 +479,7 @@ pub(crate) fn warn_about_unsupported_indices(manifest: &Manifest, indices: &[Ind
 /// second question too: a name it cannot see is a name it will hand out twice.
 pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
     if let Some(staged) = &dataset.staged_indices {
-        return Ok(staged.clone());
+        return Ok(staged.metadata.clone());
     }
     let hook = crate::io::commit::LanceCommitHook::new(dataset.session.clone());
     lance_table_runtime::commit::load_all_indices(&dataset.table_view().to_table(), Some(&hook))
@@ -747,6 +798,38 @@ async fn resolve_query_parsers(
             let mut segment = pending.index.clone();
             segment.fragment_bitmap = Some(coverage);
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
+        } else if dataset.manifest().uses_stable_row_ids()
+            && super::provenance::plain_fts_coverage_requires_verification(pending.index)
+        {
+            // A scalar filter can use the inverted index for contains_tokens.
+            // Discovery alone (including equality on the same column) must
+            // not depend on its historical publication.
+            if let Some(filter) = filter
+                && !filter.exists(|expr| {
+                    let Expr::ScalarFunction(call) = expr else {
+                        return Ok(false);
+                    };
+                    let Some(Expr::Column(column)) = call.args.first() else {
+                        return Ok(false);
+                    };
+                    Ok(column.name == pending.field_path
+                        && parser
+                            .visit_scalar_function(
+                                &pending.field_path,
+                                &pending.column_type,
+                                &call.func,
+                                &call.args,
+                            )
+                            .is_some())
+                })?
+            {
+                continue;
+            }
+            let mut segment = pending.index.clone();
+            dataset
+                .verify_fts_coverage(std::slice::from_mut(&mut segment))
+                .await?;
+            union_fragment_bitmap(fragment_bitmaps, &pending.field_path, &segment);
         } else {
             union_fragment_bitmap(fragment_bitmaps, &pending.field_path, pending.index);
         }
@@ -858,7 +941,12 @@ impl Dataset {
             .collect();
         if json_names.is_empty() {
             return self
-                .scalar_index_info_for_segments_ignoring(indices, ignored_names)
+                .build_scalar_index_info(
+                    indices,
+                    ignored_names,
+                    IndexDetails::get_plugin,
+                    Some(expr),
+                )
                 .await;
         }
 
@@ -1149,7 +1237,10 @@ impl Dataset {
             .iter()
             .find(|idx| idx.uuid == *uuid)
         {
-            return Ok(Some(index.clone()));
+            let mut index = index.clone();
+            self.verify_fts_coverage(std::slice::from_mut(&mut index))
+                .await?;
+            return Ok(Some(index));
         }
         if purpose == frag_reuse::OpenPurpose::Query {
             return Ok(None);
@@ -1347,6 +1438,12 @@ impl Dataset {
         metrics: &dyn MetricsCollector,
         reuse_live: bool,
     ) -> Result<Arc<dyn VectorIndex>> {
+        if !index_meta.local_fragment_aliases.is_empty() {
+            return Err(Error::not_supported(format!(
+                "Vector segment {} stores provisional fragment ids",
+                index_meta.uuid
+            )));
+        }
         let uuid = &index_meta.uuid;
         let can_reuse_live = reuse_live
             && purpose == frag_reuse::OpenPurpose::Query
@@ -1469,10 +1566,53 @@ impl Dataset {
         let state_cache = self.index_cache.with_index_owner(owner);
         let remapping = resolved.map(|(_, remapping)| remapping);
 
-        // Check sized cache first (v2+ indices with serializable state).
-        let state_key =
-            IvfIndexStateCacheKey::new(uuid, &object_store.store_prefix, index_file.as_ref());
-        if let Some(entry) = state_cache.get_with_key(&state_key).await {
+        let state_key = state_cache.prepare_key(IvfIndexStateCacheKey::new(
+            uuid,
+            &object_store.store_prefix,
+            index_file.as_ref(),
+        ));
+        let cache_key = LegacyVectorIndexCacheKey::new(uuid, frag_reuse_uuid.as_ref());
+        let cached_state = state_cache.get_with_key(&state_key).await;
+        let ticket = if cached_state.is_none() {
+            if let Some(cached) = self.index_cache.get_with_key(&cache_key).await {
+                return Ok(cached.0.clone());
+            }
+            // A legacy and a current IVF index can declare the same index type.
+            // Coordinate the miss before reading the file to discover its format.
+            if can_reuse_live {
+                state_key
+                    .precomputed_key(state_cache.namespace())
+                    .map(|key| self.session.vector_index_opens.ticket(key))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut opening = match ticket.as_ref() {
+            Some(ticket) => Some(ticket.state.lock().await),
+            None => None,
+        };
+        let (cached_state, state_admitted) = match opening.as_deref() {
+            Some(VectorIndexOpenState::Legacy) => {
+                drop(opening.take());
+                (None, false)
+            }
+            Some(state) => {
+                // Another caller can populate the cache between our miss and lock.
+                let entry = state_cache.get_with_key(&state_key).await;
+                let is_admitted = entry.is_some();
+                let entry = entry.or_else(|| match state {
+                    VectorIndexOpenState::Portable(state) => Some(state.clone()),
+                    _ => None,
+                });
+                (entry, is_admitted)
+            }
+            None => (cached_state, true),
+        };
+        if let Some(entry) = cached_state {
+            drop(opening);
+            drop(ticket);
             log::debug!("Found IvfIndexState in cache uuid: {}", uuid);
             let partition_cache = query_cache
                 .for_index(uuid, frag_reuse_uuid.as_ref())
@@ -1492,7 +1632,7 @@ impl Dataset {
                     live_key,
                     &index,
                     &entry,
-                    true,
+                    state_admitted,
                     &resident_columns_probe,
                     &file_cache_for_live,
                     &aux_key,
@@ -1502,9 +1642,9 @@ impl Dataset {
             return Ok(index);
         }
 
-        // Fallback: in-memory cache for legacy indices.
-        let cache_key = LegacyVectorIndexCacheKey::new(uuid, frag_reuse_uuid.as_ref());
-        if let Some(cached) = self.index_cache.get_with_key(&cache_key).await {
+        if ticket.is_some()
+            && let Some(cached) = self.index_cache.get_with_key(&cache_key).await
+        {
             return Ok(cached.0.clone());
         }
 
@@ -1707,6 +1847,11 @@ impl Dataset {
                     major_version,
                     minor_version,
                 } => {
+                    if let Some(opening) = &mut opening {
+                        **opening = VectorIndexOpenState::Legacy;
+                    }
+                    // Legacy handles are cached separately with their store binding.
+                    drop(opening.take());
                     drop(aux_res);
                     // Only legacy vector file readers consume the V1 handle. A tagged
                     // history is handled by the shared remapper above, including identity.
@@ -2025,6 +2170,13 @@ impl Dataset {
             state_cache
                 .insert_with_key(&state_key, entry_arc.clone())
                 .await;
+            if let Some(opening) = &mut opening {
+                // Waiting opens can reuse the state even if admission refused
+                // it. The ticket holds no store-bound readers.
+                **opening = VectorIndexOpenState::Portable(entry_arc.clone());
+            }
+            drop(opening);
+            drop(ticket);
             if can_reuse_live {
                 // Verify the state entry was actually admitted to `state_cache`
                 // before pinning a live handle to it.

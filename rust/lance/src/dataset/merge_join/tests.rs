@@ -507,7 +507,7 @@ async fn test_row_id_row_addr_and_reordered_fragments(
     // Reverse fragment order in manifest view to test non-ascending manifest ordering.
     frags.reverse();
     manifest.fragments = Arc::new(frags);
-    let ds_reordered = ds.with_manifest_view(Arc::new(manifest)).unwrap();
+    let ds_reordered = ds.with_manifest_view(Arc::new(manifest));
 
     let scanned = ds_reordered
         .scan()
@@ -1353,10 +1353,11 @@ async fn test_pre_commit_cleanup_first_file_mid_fragment_and_finish_failure(
         "first-fragment unfinished writer must be cleaned up on FileFragment::merge_columns error"
     );
 
-    // Case 3: `Updater::finish()` itself returns an error while still holding `self.writer`
+    // Case 3: Post-write fragment finalization returns an error while still holding `self.writer`
     // (injected via a corrupt deletion vector referencing row 4 on a 4-row fragment so both
-    // `Hash` and `SortMerge` scan valid live rows [0, 1, 2], open & write the new data file,
-    // and then fail inside `Updater::finish()` on `restored (5) != physical_rows (4)`).
+    // `Hash` and `SortMerge` scan valid live rows [0, 1, 2], open & write the new data file
+    // for physical rows 0..4, and then fail at EOF when out-of-bounds row 4 remains
+    // unaccounted for, verifying pre-commit cleanup of the unfinished writer).
     let mut bad_meta = ds.get_fragment(0).unwrap().metadata().clone();
     let bitmap = roaring::RoaringBitmap::from_iter([3u32, 4u32]);
     let mut encoded = Vec::with_capacity(bitmap.serialized_size());
@@ -1389,8 +1390,9 @@ async fn test_pre_commit_cleanup_first_file_mid_fragment_and_finish_failure(
     .await
     .unwrap_err();
     assert!(
-        err.to_string().contains("has 4 physical rows"),
-        "expected Updater::finish physical_rows failure, got {err}"
+        err.to_string()
+            .contains("deleted rows were still unaccounted for"),
+        "expected unaccounted deletion failure before commit, got {err}"
     );
     assert_eq!(
         count_lance_data_files(dir.as_ref()),
@@ -2614,6 +2616,7 @@ async fn test_shared_buffer_keys_sliced_ree_keys_and_stage2_dict_key_chunking() 
         session.runtime_env(),
         1024 * 1024, // 1 MiB input_batch_cap -> 2,000 x 4 KiB (~8 MiB) must split into >= 8 chunks
         64 * 1024 * 1024,
+        false,
     )
     .await
     .unwrap();
@@ -3041,4 +3044,50 @@ async fn test_merge_list_boolean_reproducer_flushes_bounded_encoder_pages(
         page_count >= 16,
         "expected List<Boolean> writer to flush multiple bounded pages (<= 8 MiB rep/def each), got {page_count}"
     );
+}
+
+#[tokio::test]
+async fn test_merge_with_transaction_properties() {
+    let lhs_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("a", DataType::Int32, false),
+    ]));
+    let lhs_batch = RecordBatch::try_new(
+        lhs_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
+        ],
+    )
+    .unwrap();
+    let test_dir = TempStrDir::default();
+    let mut ds = Dataset::write(make_reader(lhs_schema, vec![lhs_batch]), &test_dir, None)
+        .await
+        .unwrap();
+
+    let rhs_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]));
+    let rhs_batch = RecordBatch::try_new(
+        rhs_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(Int32Array::from(vec![100, 200, 300])),
+        ],
+    )
+    .unwrap();
+
+    let props = HashMap::from([("op".to_string(), "merge-cols".to_string())]);
+    ds.merge_with_transaction_properties(
+        make_reader(rhs_schema, vec![rhs_batch]),
+        "id",
+        "id",
+        Some(props.clone()),
+    )
+    .await
+    .unwrap();
+
+    let txn = ds.read_transaction().await.unwrap().unwrap();
+    assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
 }

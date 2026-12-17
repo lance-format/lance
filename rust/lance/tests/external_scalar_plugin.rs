@@ -105,6 +105,14 @@ impl ScalarIndexPlugin for ExampleIndexPlugin {
 
     /// The example delegates its storage to ZoneMap, so it supports exactly
     /// the file versions that plugin writes and reads.
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         *self
             .max_version

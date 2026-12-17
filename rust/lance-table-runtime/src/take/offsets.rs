@@ -2,13 +2,153 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
 
-use futures::{StreamExt, TryStreamExt};
-use lance_core::utils::{address::RowAddress, deletion::OffsetMapper};
-use lance_core::{Error, Result};
+use futures::future::Either;
+use futures::{Stream, StreamExt, pin_mut, stream};
+use lance_core::Result;
+use lance_core::utils::{
+    address::RowAddress,
+    deletion::{DeletionVector, OffsetMapper},
+};
+use lance_table::format::Fragment;
 use lance_table::rowids::FragmentRowOffset;
+use roaring::RoaringBitmap;
 
-use crate::{FileFragment, Table};
+use crate::fragment::FragmentReadContext;
+use crate::{FileFragment, Table, TableView};
+
+struct FragmentOffsets<'a> {
+    fragment: &'a Fragment,
+    ctx: &'a FragmentReadContext,
+    start: u64,
+    positions: Range<usize>,
+    loaded_deletions: Option<Arc<DeletionVector>>,
+}
+
+fn load_offset_groups<'a, 'b>(
+    fragments: impl Iterator<Item = (&'a Fragment, &'a FragmentReadContext)> + 'b,
+    row_indices: &'b [u64],
+    sorted_positions: &'b [usize],
+    io_parallelism: usize,
+) -> impl Stream<Item = Result<FragmentOffsets<'a>>> + 'b
+where
+    'a: 'b,
+{
+    // Discover groups when the buffer has room so a deletion read for an
+    // unknown count shares the concurrency limit with selected groups.
+    let groups = stream::try_unfold(
+        (fragments, 0, 0u64),
+        move |(mut fragments, first_position, mut start)| async move {
+            let remaining = &sorted_positions[first_position..];
+            while !remaining.is_empty() {
+                let Some((fragment, ctx)) = fragments.next() else {
+                    break;
+                };
+                let (live_rows, loaded_deletions) = match ctx
+                    .trusted_physical_rows(fragment)
+                    .and_then(|_| fragment.num_rows())
+                {
+                    Some(live_rows) => (live_rows, None),
+                    None => ctx.live_rows_with_deletions(fragment).await?,
+                };
+                let end = start + live_rows as u64;
+                let group_len = remaining
+                    .iter()
+                    .take_while(|&&position| row_indices[position] < end)
+                    .count();
+                if group_len > 0 {
+                    let next_position = first_position + group_len;
+                    let group = FragmentOffsets {
+                        fragment,
+                        ctx,
+                        start,
+                        positions: first_position..next_position,
+                        loaded_deletions,
+                    };
+                    return Ok(Some((group, (fragments, next_position, end))));
+                }
+                start = end;
+            }
+            Result::Ok(None)
+        },
+    );
+    let load_deletions = |group: Result<FragmentOffsets<'a>>| async move {
+        let mut group = group?;
+        if group.loaded_deletions.is_none() {
+            group.loaded_deletions = group.ctx.get_deletion_vector(group.fragment).await?;
+        }
+        Ok(group)
+    };
+    if io_parallelism == 1 {
+        Either::Left(groups.then(load_deletions))
+    } else {
+        Either::Right(groups.map(load_deletions).buffered(io_parallelism))
+    }
+}
+
+async fn map_row_offsets_to_row_addresses<'a>(
+    fragments: impl IntoIterator<Item = (&'a Fragment, &'a FragmentReadContext)>,
+    row_indices: &[u64],
+    io_parallelism: usize,
+) -> Result<Vec<u64>> {
+    if row_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut sorted_positions = (0..row_indices.len()).collect::<Vec<_>>();
+    sorted_positions.sort_unstable_by_key(|&position| row_indices[position]);
+    let results = load_offset_groups(
+        fragments.into_iter(),
+        row_indices,
+        &sorted_positions,
+        io_parallelism,
+    );
+    pin_mut!(results);
+
+    let mut addresses = vec![RowAddress::TOMBSTONE_ROW; row_indices.len()];
+    while let Some(result) = results.next().await {
+        let group = result?;
+        let fragment_id = group.fragment.id as u32;
+        let mut mapper = group.loaded_deletions.map(OffsetMapper::new);
+        for &position in &sorted_positions[group.positions] {
+            let mut offset = (row_indices[position] - group.start) as u32;
+            if let Some(mapper) = &mut mapper {
+                offset = mapper.map_offset(offset);
+            }
+            addresses[position] = RowAddress::new_from_parts(fragment_id, offset).into();
+        }
+    }
+
+    Ok(addresses)
+}
+
+impl TableView<'_> {
+    pub(super) async fn row_offsets_to_row_addresses(
+        &self,
+        row_indices: &[u64],
+        io_parallelism: usize,
+    ) -> Result<Vec<u64>> {
+        let ctx = self.read_context();
+        map_row_offsets_to_row_addresses(
+            self.manifest.fragments.iter().zip(std::iter::repeat(&ctx)),
+            row_indices,
+            io_parallelism,
+        )
+        .await
+    }
+
+    /// Load offsets for every fragment; when given, only `fragment_ids` need deletion vectors.
+    pub(super) async fn fragment_row_offsets(
+        &self,
+        fragment_ids: Option<&RoaringBitmap>,
+    ) -> Result<HashMap<u32, FragmentRowOffset>> {
+        self.read_context()
+            .fragment_row_offsets_for(&self.manifest.fragments, fragment_ids)
+            .await
+    }
+}
 
 /// Convert logical row offsets into physical row addresses, in input order.
 ///
@@ -22,80 +162,28 @@ pub async fn row_offsets_to_row_addresses<'a>(
     if row_indices.is_empty() {
         return Ok(Vec::new());
     }
-
-    let mut sorted_indices = (0..row_indices.len()).collect::<Vec<_>>();
-    sorted_indices.sort_unstable_by_key(|&index| row_indices[index]);
-
-    let mut fragments = fragments.into_iter();
-    let mut fragment = fragments.next();
-    let mut live_rows = match fragment {
-        Some(fragment) => fragment.count_rows().await? as u64,
-        None => 0,
+    let mut fragments = fragments.into_iter().peekable();
+    let Some(first) = fragments.peek() else {
+        return Ok(vec![RowAddress::TOMBSTONE_ROW; row_indices.len()]);
     };
-    let mut offset_mapper = None;
-    let mut is_mapper_loaded = false;
-    let mut fragment_start = 0;
+    let io_parallelism = first.table().state.object_store.io_parallelism();
 
-    let mut addresses = vec![RowAddress::TOMBSTONE_ROW; row_indices.len()];
-    for index in sorted_indices {
-        let offset = row_indices[index];
-        while fragment.is_some() && offset >= fragment_start + live_rows {
-            fragment_start += live_rows;
-            fragment = fragments.next();
-            live_rows = match fragment {
-                Some(fragment) => fragment.count_rows().await? as u64,
-                None => 0,
-            };
-            offset_mapper = None;
-            is_mapper_loaded = false;
-        }
-        let Some(fragment) = fragment else {
-            break;
-        };
+    map_row_offsets_to_row_addresses(
+        fragments.map(fragment_with_context),
+        row_indices,
+        io_parallelism,
+    )
+    .await
+}
 
-        // Counts usually come from metadata. Only selected fragments need
-        // deletion contents to translate logical offsets to physical addresses.
-        if !is_mapper_loaded {
-            offset_mapper = fragment.get_deletion_vector().await?.map(OffsetMapper::new);
-            is_mapper_loaded = true;
-        }
-
-        let mut local_offset = (offset - fragment_start) as u32;
-        if let Some(mapper) = &mut offset_mapper {
-            local_offset = mapper.map_offset(local_offset);
-        }
-        addresses[index] = RowAddress::new_from_parts(fragment.id() as u32, local_offset).into();
-    }
-
-    Ok(addresses)
+fn fragment_with_context(fragment: &FileFragment) -> (&Fragment, &FragmentReadContext) {
+    (fragment.metadata(), fragment.read_context())
 }
 
 impl Table {
     /// Load the starting logical offsets and deletion vectors for this snapshot.
     #[doc(hidden)]
     pub async fn fragment_row_offsets(&self) -> Result<HashMap<u32, FragmentRowOffset>> {
-        // Deletion reads can run concurrently, but cumulative offsets must be
-        // computed in manifest order.
-        let mut infos = futures::stream::iter(self.get_fragments())
-            .map(|fragment| async move {
-                let deletion_vector = fragment.get_deletion_vector().await?;
-                let num_rows = fragment.count_rows().await?;
-                Ok::<_, Error>((fragment.id() as u32, deletion_vector, num_rows))
-            })
-            .buffered(self.state.object_store.io_parallelism());
-
-        let mut offsets = HashMap::with_capacity(self.count_fragments());
-        let mut row_offset = 0;
-        while let Some((fragment_id, deletion_vector, num_rows)) = infos.try_next().await? {
-            offsets.insert(
-                fragment_id,
-                FragmentRowOffset {
-                    row_offset,
-                    deletion_vector,
-                },
-            );
-            row_offset += num_rows as u64;
-        }
-        Ok(offsets)
+        self.view().fragment_row_offsets(None).await
     }
 }

@@ -10,14 +10,14 @@
 use crate::pb;
 use crate::scalar::expression::{BloomFilterQueryParser, ScalarQueryParser};
 use crate::scalar::registry::{
-    BasicTrainer, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering, TrainingRequest,
+    BasicTrainer, ScalarIndexCacheKey, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
+    TrainingRequest,
 };
 use crate::scalar::{
     BloomFilterQuery, BuiltinIndexType, CreatedIndex, IndexFile, ScalarIndexParams, UpdateCriteria,
 };
 use arrow_array::{Array, BooleanArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use futures::TryStreamExt;
 use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::utils::bloomfilter::as_bytes;
 use lance_core::utils::bloomfilter::sbbf::{Sbbf, SbbfBuilder};
@@ -55,8 +55,12 @@ use super::zoned::{
     search_zones,
 };
 
+mod lazy;
+#[cfg(test)]
+mod lazy_tests;
 mod query;
 
+use lazy::LazyBloomFilterData;
 use query::BloomFilterProbe;
 
 pub const BLOOMFILTER_FILENAME: &str = "bloomfilter.lance";
@@ -110,11 +114,50 @@ pub struct BloomFilterIndex {
     frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
     /// Asynchronous batch remapper (tagged histories).
     batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
+    /// Lazy v0 file backing used for indices loaded from storage. `None` only
+    /// for in-memory eager test fixtures.
+    lazy: Option<Box<LazyBloomFilterData>>,
+}
+
+enum MaintenanceData<'a> {
+    Borrowed {
+        zones: &'a [BloomFilterStatistics],
+        null_rows: Option<&'a RowAddrTreeMap>,
+    },
+    Owned {
+        zones: Vec<BloomFilterStatistics>,
+        null_rows: Option<RowAddrTreeMap>,
+    },
+}
+
+impl<'a> MaintenanceData<'a> {
+    fn zones(&self) -> &[BloomFilterStatistics] {
+        match self {
+            Self::Borrowed { zones, .. } => zones,
+            Self::Owned { zones, .. } => zones,
+        }
+    }
+
+    fn null_rows(&self) -> Option<&RowAddrTreeMap> {
+        match self {
+            Self::Borrowed { null_rows, .. } => *null_rows,
+            Self::Owned { null_rows, .. } => null_rows.as_ref(),
+        }
+    }
+
+    fn into_null_rows(self) -> Option<RowAddrTreeMap> {
+        match self {
+            Self::Borrowed { null_rows, .. } => null_rows.cloned(),
+            Self::Owned { null_rows, .. } => null_rows,
+        }
+    }
 }
 
 impl DeepSizeOf for BloomFilterIndex {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        self.zones.deep_size_of_children(context) + self.null_rows.deep_size_of_children(context)
+        self.zones.deep_size_of_children(context)
+            + self.null_rows.deep_size_of_children(context)
+            + self.lazy.deep_size_of_children(context)
     }
 }
 
@@ -150,55 +193,172 @@ impl BloomFilterIndex {
         Ok(Arc::new(index))
     }
 
-    /// Load the index, returning it owned rather than shared. `load` and
-    /// `load_with_remapping` wrap the result in an [`Arc`] at their boundary;
-    /// `load_with_remapping` relies on the unique ownership to attach its
-    /// remapper without copying the zone payload.
+    /// Load the index metadata lazily, returning it owned rather than shared.
+    /// `load` and `load_with_remapping` wrap the result in an [`Arc`] at their
+    /// boundary; `load_with_remapping` relies on the unique ownership to attach
+    /// its remapper without copying the zone payload.
     async fn load_with_max_array_length(
         store: Arc<dyn IndexStore>,
         fri: Option<Arc<dyn RowIdRemapper>>,
-        _index_cache: &LanceCache,
+        index_cache: &LanceCache,
         max_array_length: usize,
     ) -> Result<Self> {
         let index_file = store.open_index_file(BLOOMFILTER_FILENAME).await?;
         let file_schema = index_file.schema();
+        let params = BloomFilterIndexBuilderParams::from_file_metadata(&file_schema.metadata);
         let BloomFilterIndexBuilderParams {
             number_of_items,
             probability,
-        } = BloomFilterIndexBuilderParams::from_file_metadata(&file_schema.metadata);
+        } = params;
 
-        let null_rows = if let Some(idx_str) = file_schema.metadata.get(NULL_BITMAP_META_KEY) {
-            let idx = idx_str.parse::<u32>().map_err(|e| {
-                Error::invalid_input(format!("invalid null bitmap buffer index: {e}"))
-            })?;
-            let bytes = index_file.read_global_buffer(idx).await?;
-            Some(RowAddrTreeMap::deserialize_from(bytes.as_ref())?)
-        } else {
-            None
-        };
+        let null_bitmap_buf_idx =
+            if let Some(idx_str) = file_schema.metadata.get(NULL_BITMAP_META_KEY) {
+                let idx = idx_str.parse::<u32>().map_err(|e| {
+                    Error::invalid_input(format!("invalid null bitmap buffer index: {e}"))
+                })?;
+                Some(idx)
+            } else {
+                None
+            };
 
         let read_batch_size =
             Self::read_batch_size(number_of_items, probability, max_array_length)?;
-
-        let mut zones = Vec::with_capacity(index_file.num_rows());
-        for start in (0..index_file.num_rows()).step_by(read_batch_size) {
-            let end = (start + read_batch_size).min(index_file.num_rows());
-            let mut bloom_data = index_file
-                .read_range_stream(start..end, None, 4096, 2)
-                .await?;
-            while let Some(batch) = bloom_data.try_next().await? {
-                zones.extend(Self::try_from_serialized(batch, max_array_length)?);
-            }
-        }
+        let expected_filter_bytes = BloomFilterProcessor::build_filter(&params)?.size_bytes();
+        let num_zones = index_file.num_rows();
+        let lazy = LazyBloomFilterData::new(
+            store,
+            index_cache,
+            null_bitmap_buf_idx,
+            num_zones,
+            expected_filter_bytes,
+            read_batch_size,
+            max_array_length,
+        );
 
         Ok(Self {
-            zones,
+            zones: Vec::new(),
             number_of_items,
             probability,
-            null_rows,
+            null_rows: None,
             frag_reuse_index: fri,
             batch_remapper: None,
+            lazy: Some(Box::new(lazy)),
         })
+    }
+
+    fn num_zones(&self) -> usize {
+        self.lazy
+            .as_ref()
+            .map_or(self.zones.len(), |lazy| lazy.num_zones())
+    }
+
+    fn rebind_for_request(
+        &self,
+        store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: Option<&LanceCache>,
+    ) -> Self {
+        debug_assert!(frag_reuse_index.is_none() || batch_remapper.is_none());
+        Self {
+            zones: self.zones.clone(),
+            number_of_items: self.number_of_items,
+            probability: self.probability,
+            null_rows: self.null_rows.clone(),
+            frag_reuse_index,
+            batch_remapper,
+            lazy: self
+                .lazy
+                .as_ref()
+                .map(|lazy| Box::new(lazy.rebind(store, cache))),
+        }
+    }
+
+    fn cache_snapshot_state(&self) -> Option<Self> {
+        // Lazy handles own no open IndexReaders; snapping off request-bound
+        // remappers lets the cache keep only a weak live handle so each
+        // subsequent request rebinds deferred I/O to its own scheduler/store.
+        self.lazy.as_ref()?;
+        Some(Self {
+            zones: Vec::new(),
+            number_of_items: self.number_of_items,
+            probability: self.probability,
+            null_rows: None,
+            frag_reuse_index: None,
+            batch_remapper: None,
+            lazy: self.lazy.clone(),
+        })
+    }
+
+    async fn materialize_for_maintenance(&self) -> Result<MaintenanceData<'_>> {
+        if let Some(lazy) = &self.lazy {
+            let (zones, null_rows) = lazy.materialize_for_maintenance().await?;
+            Ok(MaintenanceData::Owned { zones, null_rows })
+        } else {
+            Ok(MaintenanceData::Borrowed {
+                zones: &self.zones,
+                null_rows: self.null_rows.as_ref(),
+            })
+        }
+    }
+
+    #[cfg(test)]
+    fn has_null_bitmap(&self) -> bool {
+        self.lazy
+            .as_ref()
+            .map_or(self.null_rows.is_some(), |lazy| lazy.has_null_bitmap())
+    }
+
+    #[cfg(test)]
+    async fn materialize_for_test(&self) -> (Vec<BloomFilterStatistics>, Option<RowAddrTreeMap>) {
+        let data = self
+            .materialize_for_maintenance()
+            .await
+            .expect("Failed to materialize BloomFilterIndex for test");
+        match data {
+            MaintenanceData::Borrowed { zones, null_rows } => (zones.to_vec(), null_rows.cloned()),
+            MaintenanceData::Owned { zones, null_rows } => (zones, null_rows),
+        }
+    }
+
+    #[cfg(test)]
+    async fn convert_to_eager_for_test(&mut self) {
+        if self.lazy.is_some() {
+            let (zones, null_rows) = self.materialize_for_test().await;
+            self.zones = zones;
+            self.null_rows = null_rows;
+            self.lazy = None;
+        }
+    }
+
+    async fn zone_retained(
+        &self,
+        filter: &OldIndexDataFilter,
+        bound: &ZoneBound,
+        translates: bool,
+    ) -> Result<bool> {
+        if zone_kept_by(filter, bound) {
+            return Ok(true);
+        }
+        if !translates {
+            return Ok(false);
+        }
+        let start = (bound.fragment_id << 32).saturating_add(bound.start);
+        let mut rows = start..start.saturating_add(bound.length as u64);
+        // The rows of a zone move together, so its first row mostly decides.
+        if let Some(first) = rows.next() {
+            return Ok(self
+                .translated_rows_kept(filter, &[first])
+                .await?
+                .true_count()
+                > 0
+                || self
+                    .translated_rows_kept(filter, &rows.collect::<Vec<_>>())
+                    .await?
+                    .true_count()
+                    > 0);
+        }
+        Ok(false)
     }
 
     /// The zones and null rows `filter` keeps, as the file stores them. The
@@ -211,57 +371,57 @@ impl BloomFilterIndex {
         &self,
         filter: &OldIndexDataFilter,
     ) -> Result<(Vec<BloomFilterStatistics>, Option<RowAddrTreeMap>)> {
+        let data = self.materialize_for_maintenance().await?;
         let translates = self.frag_reuse_index.is_some() || self.batch_remapper.is_some();
-        let mut zones = Vec::with_capacity(self.zones.len());
-        for zone in &self.zones {
-            let mut kept = zone_kept_by(filter, &zone.bound);
-            if !kept && translates {
-                let start = (zone.bound.fragment_id << 32).saturating_add(zone.bound.start);
-                let mut rows = start..start.saturating_add(zone.bound.length as u64);
-                // The rows of a zone move together, so its first row mostly decides.
-                if let Some(first) = rows.next() {
-                    kept = self
-                        .translated_rows_kept(filter, &[first])
-                        .await?
-                        .true_count()
-                        > 0
-                        || self
-                            .translated_rows_kept(filter, &rows.collect::<Vec<_>>())
-                            .await?
-                            .true_count()
-                            > 0;
+        let (zones, owned_null_rows) = match data {
+            MaintenanceData::Owned { zones, null_rows } => {
+                // Move kept zones by value instead of cloning every `Sbbf` into a
+                // second `Vec` while the cached slab may also be resident.
+                let mut kept_zones = Vec::with_capacity(zones.len());
+                for zone in zones {
+                    if self.zone_retained(filter, &zone.bound, translates).await? {
+                        kept_zones.push(zone);
+                    }
                 }
+                (kept_zones, null_rows)
             }
-            if kept {
-                zones.push(zone.clone());
+            MaintenanceData::Borrowed { zones, null_rows } => {
+                let mut kept_zones = Vec::with_capacity(zones.len());
+                for zone in zones {
+                    if self.zone_retained(filter, &zone.bound, translates).await? {
+                        kept_zones.push(zone.clone());
+                    }
+                }
+                (kept_zones, null_rows.cloned())
             }
-        }
+        };
 
-        let Some(null_rows) = &self.null_rows else {
+        let Some(null_rows) = owned_null_rows else {
             return Ok((zones, None));
         };
+        if !translates {
+            let mut kept_null_rows = null_rows;
+            filter.retain_old_rows(&mut kept_null_rows);
+            return Ok((zones, Some(kept_null_rows)));
+        }
         let mut kept_null_rows = null_rows.clone();
         filter.retain_old_rows(&mut kept_null_rows);
-        if translates {
-            let others = null_rows.clone() - &kept_null_rows;
-            let mut other_rows = others
-                .row_addrs()
-                .ok_or_else(|| {
-                    Error::internal("BloomFilterIndex: null rows select a whole fragment")
-                })?
-                .map(u64::from);
-            loop {
-                let rows = other_rows.by_ref().take(64 * 1024).collect::<Vec<_>>();
-                if rows.is_empty() {
-                    break;
-                }
-                let keep = self.translated_rows_kept(filter, &rows).await?;
-                kept_null_rows.extend(
-                    rows.into_iter()
-                        .zip(&keep)
-                        .filter_map(|(row, is_kept)| (is_kept == Some(true)).then_some(row)),
-                );
+        let others = null_rows - &kept_null_rows;
+        let mut other_rows = others
+            .row_addrs()
+            .ok_or_else(|| Error::internal("BloomFilterIndex: null rows select a whole fragment"))?
+            .map(u64::from);
+        loop {
+            let rows = other_rows.by_ref().take(64 * 1024).collect::<Vec<_>>();
+            if rows.is_empty() {
+                break;
             }
+            let keep = self.translated_rows_kept(filter, &rows).await?;
+            kept_null_rows.extend(
+                rows.into_iter()
+                    .zip(&keep)
+                    .filter_map(|(row, is_kept)| (is_kept == Some(true)).then_some(row)),
+            );
         }
         Ok((zones, Some(kept_null_rows)))
     }
@@ -415,13 +575,16 @@ impl Index for BloomFilterIndex {
     }
 
     async fn prewarm(&self) -> Result<()> {
+        if let Some(lazy) = &self.lazy {
+            lazy.prewarm().await?;
+        }
         Ok(())
     }
 
     fn statistics(&self) -> Result<serde_json::Value> {
         Ok(serde_json::json!({
             "type": "BloomFilter",
-            "num_blocks": self.zones.len(),
+            "num_blocks": self.num_zones(),
             "number_of_items": self.number_of_items,
             "probability": self.probability,
         }))
@@ -432,14 +595,21 @@ impl Index for BloomFilterIndex {
     }
 
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
-        let mut frag_ids = RoaringBitmap::new();
-
-        // Loop through zones and add unique fragment IDs to the bitmap
-        for block in &self.zones {
-            frag_ids.insert(block.bound.fragment_id as u32);
+        if let Some(lazy) = &self.lazy {
+            let meta = lazy.load_zone_meta().await?;
+            return super::zoned::zone_bounds_included_frags(
+                meta.bounds.iter(),
+                self.frag_reuse_index.as_deref(),
+                self.batch_remapper.as_deref(),
+            )
+            .await;
         }
-
-        Ok(frag_ids)
+        super::zoned::zone_bounds_included_frags(
+            self.zones.iter().map(|block| &block.bound),
+            self.frag_reuse_index.as_deref(),
+            self.batch_remapper.as_deref(),
+        )
+        .await
     }
 }
 
@@ -451,7 +621,9 @@ impl ScalarIndex for BloomFilterIndex {
         metrics: &dyn MetricsCollector,
     ) -> Result<SearchResult> {
         let query = query.as_any().downcast_ref::<BloomFilterQuery>().unwrap();
-        let result = if let BloomFilterQuery::IsNull() = query
+        let result = if let Some(lazy) = &self.lazy {
+            lazy.search(query, metrics).await?
+        } else if let BloomFilterQuery::IsNull() = query
             && let Some(null_rows) = &self.null_rows
         {
             SearchResult::exact(null_rows.clone())
@@ -500,6 +672,12 @@ impl ScalarIndex for BloomFilterIndex {
         // row in the zone. Keep the segment's coverage for the worker to filter.
         if self.frag_reuse_index.is_some() || self.batch_remapper.is_some() {
             return Ok(None);
+        }
+        if let Some(lazy) = &self.lazy {
+            return lazy
+                .candidate_fragment_ids(typed_query, metrics)
+                .await
+                .map(Some);
         }
         if matches!(typed_query, BloomFilterQuery::IsNull())
             && let Some(null_rows) = &self.null_rows
@@ -558,9 +736,10 @@ impl ScalarIndex for BloomFilterIndex {
         )?;
         let (updated_blocks, new_null_rows, old_null_rows) = match &old_data_filter {
             None => {
+                let data = self.materialize_for_maintenance().await?;
                 let (blocks, new_null_rows) =
-                    rebuild_zones_parallel(&self.zones, trainer, new_data).await?;
-                (blocks, new_null_rows, self.null_rows.clone())
+                    rebuild_zones_parallel(data.zones(), trainer, new_data).await?;
+                (blocks, new_null_rows, data.into_null_rows())
             }
             Some(filter) => {
                 let (mut blocks, old_null_rows) = self.retained_old_data(filter).await?;
@@ -871,13 +1050,31 @@ async fn merge_bloomfilter_segments(
     let mut merged_null_rows = RowAddrTreeMap::new();
     let mut has_missing_null_bitmap = false;
     for (source, fragment_filter) in source_indices {
+        let needs_remapper_check = source.batch_remapper.is_some();
+        if !needs_remapper_check && fragment_filter.is_empty() {
+            continue;
+        }
+        if !needs_remapper_check
+            && (source.number_of_items != params.number_of_items
+                || source.probability != params.probability)
+        {
+            return Err(Error::invalid_input(format!(
+                "cannot merge BloomFilter segments with different parameters: \
+                 number_of_items={}, probability={} and number_of_items={}, probability={}",
+                params.number_of_items,
+                params.probability,
+                source.number_of_items,
+                source.probability
+            )));
+        }
+        let data = source.materialize_for_maintenance().await?;
         // A source whose stored addresses the remapper leaves unchanged needs
         // no translation and takes the plain filter path below.
         if let Some(remapper) = source.batch_remapper.as_deref()
             && !stored_addresses_unchanged(
                 remapper,
-                source.zones.iter().map(|block| block.bound.fragment_id),
-                source.null_rows.as_ref(),
+                data.zones().iter().map(|block| block.bound.fragment_id),
+                data.null_rows(),
             )
         {
             return Err(Error::not_supported(
@@ -899,26 +1096,61 @@ async fn merge_bloomfilter_segments(
                 source.probability
             )));
         }
-        let source_zones = source.zones.iter().flat_map(|block| {
-            source.frag_reuse_index.as_deref().map_or_else(
-                || vec![block.clone()],
-                |remapper| remap_zone(block, remapper),
-            )
-        });
-        blocks.extend(source_zones.filter(|block| {
-            u32::try_from(block.bound.fragment_id)
-                .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
-        }));
-        match &source.null_rows {
-            Some(null_rows) => {
-                let mut filtered = source.frag_reuse_index.as_deref().map_or_else(
-                    || null_rows.clone(),
-                    |remapper| remapper.remap_row_addrs_tree_map(null_rows),
-                );
-                filtered.retain_fragments(fragment_filter.iter());
-                merged_null_rows |= &filtered;
+        match data {
+            MaintenanceData::Owned { zones, null_rows } => {
+                if let Some(remapper) = source.frag_reuse_index.as_deref() {
+                    blocks.extend(
+                        zones
+                            .iter()
+                            .flat_map(|block| remap_zone(block, remapper))
+                            .filter(|block| {
+                                u32::try_from(block.bound.fragment_id)
+                                    .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
+                            }),
+                    );
+                } else {
+                    blocks.extend(zones.into_iter().filter(|block| {
+                        u32::try_from(block.bound.fragment_id)
+                            .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
+                    }));
+                }
+                match null_rows {
+                    Some(null_rows) => {
+                        let mut filtered =
+                            if let Some(remapper) = source.frag_reuse_index.as_deref() {
+                                remapper.remap_row_addrs_tree_map(&null_rows)
+                            } else {
+                                null_rows
+                            };
+                        filtered.retain_fragments(fragment_filter.iter());
+                        merged_null_rows |= &filtered;
+                    }
+                    None => has_missing_null_bitmap = true,
+                }
             }
-            None => has_missing_null_bitmap = true,
+            MaintenanceData::Borrowed { zones, null_rows } => {
+                let source_zones = zones.iter().flat_map(|block| {
+                    source.frag_reuse_index.as_deref().map_or_else(
+                        || vec![block.clone()],
+                        |remapper| remap_zone(block, remapper),
+                    )
+                });
+                blocks.extend(source_zones.filter(|block| {
+                    u32::try_from(block.bound.fragment_id)
+                        .is_ok_and(|fragment_id| fragment_filter.contains(fragment_id))
+                }));
+                match null_rows {
+                    Some(null_rows) => {
+                        let mut filtered = source.frag_reuse_index.as_deref().map_or_else(
+                            || null_rows.clone(),
+                            |remapper| remapper.remap_row_addrs_tree_map(null_rows),
+                        );
+                        filtered.retain_fragments(fragment_filter.iter());
+                        merged_null_rows |= &filtered;
+                    }
+                    None => has_missing_null_bitmap = true,
+                }
+            }
         }
     }
     if let Some(new_data) = new_data {
@@ -1714,6 +1946,14 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
         false
     }
 
+    fn current_minor_version(
+        &self,
+        _index_version: u32,
+        _index_details: &prost_types::Any,
+    ) -> Option<u32> {
+        Some(0)
+    }
+
     fn version(&self) -> u32 {
         BLOOMFILTER_INDEX_VERSION
     }
@@ -1760,6 +2000,18 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
         true
     }
 
+    fn row_address_version(&self) -> Option<u32> {
+        Some(0)
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
+    fn old_data_address_domain(&self, _reference_index: &dyn ScalarIndex) -> bool {
+        true
+    }
+
     async fn load_index_with_remapping(
         &self,
         index_store: Arc<dyn IndexStore>,
@@ -1772,6 +2024,73 @@ impl ScalarIndexPlugin for BloomFilterIndexPlugin {
             BloomFilterIndex::load_with_remapping(index_store, frag_reuse_index, cache).await?
                 as Arc<dyn ScalarIndex>,
         )
+    }
+
+    async fn get_from_cache(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await else {
+            return Ok(None);
+        };
+        let Some(cached) = entry.index_for_store(&index_store) else {
+            return Ok(None);
+        };
+        let bf = cached
+            .as_any()
+            .downcast_ref::<BloomFilterIndex>()
+            .ok_or_else(|| Error::internal("cached BloomFilter index has an unexpected type"))?;
+        Ok(Some(
+            Arc::new(bf.rebind_for_request(index_store, frag_reuse_index, None, Some(cache)))
+                as Arc<dyn ScalarIndex>,
+        ))
+    }
+
+    fn cache_snapshot(&self, index: &dyn ScalarIndex) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        let bf = index
+            .as_any()
+            .downcast_ref::<BloomFilterIndex>()
+            .ok_or_else(|| Error::internal("cached BloomFilter index has an unexpected type"))?;
+        Ok(bf
+            .cache_snapshot_state()
+            .map(|snap| Arc::new(snap) as Arc<dyn ScalarIndex>))
+    }
+
+    fn rebind_with_remapping(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        let bf = index
+            .as_any()
+            .downcast_ref::<BloomFilterIndex>()
+            .ok_or_else(|| Error::internal("cached BloomFilter index has an unexpected type"))?;
+        Ok(Some(
+            Arc::new(bf.rebind_for_request(index_store, None, remapping, None))
+                as Arc<dyn ScalarIndex>,
+        ))
+    }
+
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        let bf = index
+            .as_any()
+            .downcast_ref::<BloomFilterIndex>()
+            .ok_or_else(|| Error::internal("cached BloomFilter index has an unexpected type"))?;
+        Ok(Some(
+            Arc::new(bf.rebind_for_request(index_store, None, remapping, Some(cache)))
+                as Arc<dyn ScalarIndex>,
+        ))
     }
 
     async fn load_statistics(
@@ -1907,7 +2226,7 @@ mod tests {
         let index = BloomFilterIndex::load(test_store.clone(), None, &LanceCache::no_cache())
             .await
             .expect("Failed to load BloomFilterIndex");
-        assert_eq!(index.zones.len(), 0);
+        assert_eq!(index.num_zones(), 0);
         assert_eq!(index.number_of_items, 8192);
         assert_eq!(index.probability, 0.00057); // Default probability
 
@@ -1955,14 +2274,15 @@ mod tests {
             .await
             .expect("Failed to load BloomFilterIndex");
 
-        assert_eq!(index.zones.len(), 1);
+        let (zones, _) = index.materialize_for_test().await;
+        assert_eq!(zones.len(), 1);
         assert_eq!(index.number_of_items, 100);
         assert_eq!(index.probability, 0.01);
 
         // Check that we have one zone (since 100 items fit exactly in one zone of size 100)
-        assert_eq!(index.zones[0].bound.fragment_id, 0u64);
-        assert_eq!(index.zones[0].bound.start, 0u64);
-        assert_eq!(index.zones[0].bound.length, 100);
+        assert_eq!(zones[0].bound.fragment_id, 0u64);
+        assert_eq!(zones[0].bound.start, 0u64);
+        assert_eq!(zones[0].bound.length, 100);
 
         // Test search functionality
         // The bloom filter should work correctly and find the value
@@ -2039,25 +2359,26 @@ mod tests {
             .expect("Failed to load BloomFilterIndex");
 
         // Should have 4 zones total (2 zones per fragment)
-        assert_eq!(index.zones.len(), 4);
+        let (zones, _) = index.materialize_for_test().await;
+        assert_eq!(zones.len(), 4);
 
         // Check fragment 0 zones
-        assert_eq!(index.zones[0].bound.fragment_id, 0u64);
-        assert_eq!(index.zones[0].bound.start, 0u64);
-        assert_eq!(index.zones[0].bound.length, 50);
+        assert_eq!(zones[0].bound.fragment_id, 0u64);
+        assert_eq!(zones[0].bound.start, 0u64);
+        assert_eq!(zones[0].bound.length, 50);
 
-        assert_eq!(index.zones[1].bound.fragment_id, 0u64);
-        assert_eq!(index.zones[1].bound.start, 50u64);
-        assert_eq!(index.zones[1].bound.length, 50);
+        assert_eq!(zones[1].bound.fragment_id, 0u64);
+        assert_eq!(zones[1].bound.start, 50u64);
+        assert_eq!(zones[1].bound.length, 50);
 
         // Check fragment 1 zones
-        assert_eq!(index.zones[2].bound.fragment_id, 1u64);
-        assert_eq!(index.zones[2].bound.start, 0u64);
-        assert_eq!(index.zones[2].bound.length, 50);
+        assert_eq!(zones[2].bound.fragment_id, 1u64);
+        assert_eq!(zones[2].bound.start, 0u64);
+        assert_eq!(zones[2].bound.length, 50);
 
-        assert_eq!(index.zones[3].bound.fragment_id, 1u64);
-        assert_eq!(index.zones[3].bound.start, 50u64);
-        assert_eq!(index.zones[3].bound.length, 50);
+        assert_eq!(zones[3].bound.fragment_id, 1u64);
+        assert_eq!(zones[3].bound.start, 50u64);
+        assert_eq!(zones[3].bound.length, 50);
 
         // Test search functionality
         let query = BloomFilterQuery::Equals(ScalarValue::Int64(Some(150)));
@@ -2125,7 +2446,7 @@ mod tests {
             .expect("Failed to load BloomFilterIndex");
 
         // Should have 5 zones since we have 500 rows and zone size is 100
-        assert_eq!(index.zones.len(), 5);
+        assert_eq!(index.num_zones(), 5);
 
         // Test search for NaN values using Equals with NaN
         let query = BloomFilterQuery::Equals(ScalarValue::Float32(Some(f32::NAN)));
@@ -2214,12 +2535,13 @@ mod tests {
             .expect("Failed to load BloomFilterIndex");
 
         // Should have 10 zones since we have 10000 rows and zone size is 1000
-        assert_eq!(index.zones.len(), 10);
+        let (zones, _) = index.materialize_for_test().await;
+        assert_eq!(zones.len(), 10);
         assert_eq!(index.number_of_items, 1000);
         assert_eq!(index.probability, 0.001);
 
         // Verify zone structure
-        for (i, block) in index.zones.iter().enumerate() {
+        for (i, block) in zones.iter().enumerate() {
             assert_eq!(block.bound.fragment_id, 0u64);
             assert_eq!(block.bound.start, (i * 1000) as u64);
             assert_eq!(block.bound.length, 1000);
@@ -2305,7 +2627,7 @@ mod tests {
             .expect("Failed to load BloomFilterIndex");
 
         // Should have 2 zones since we have 200 rows and zone size is 100
-        assert_eq!(index.zones.len(), 2);
+        assert_eq!(index.num_zones(), 2);
 
         // Test search for a value in the first zone
         let query = BloomFilterQuery::Equals(ScalarValue::Utf8(Some("value_050".to_string())));
@@ -2388,7 +2710,7 @@ mod tests {
             .expect("Failed to load BloomFilterIndex");
 
         // Should have 2 zones since we have 100 rows and zone size is 50
-        assert_eq!(index.zones.len(), 2);
+        assert_eq!(index.num_zones(), 2);
 
         // Test search for a value in the first zone
         let query = BloomFilterQuery::Equals(ScalarValue::Binary(Some(vec![25, 26, 27])));
@@ -2456,7 +2778,7 @@ mod tests {
             .await
             .expect("Failed to load BloomFilterIndex");
 
-        assert_eq!(index.zones.len(), 2);
+        assert_eq!(index.num_zones(), 2);
 
         // Test search functionality
         let query = BloomFilterQuery::Equals(ScalarValue::LargeUtf8(Some(
@@ -2517,7 +2839,7 @@ mod tests {
             .await
             .expect("Failed to load Date32 BloomFilterIndex");
 
-        assert_eq!(index.zones.len(), 2); // 100 rows, zone size 50
+        assert_eq!(index.num_zones(), 2); // 100 rows, zone size 50
 
         // Test search for Date32 value in first zone
         let query = BloomFilterQuery::Equals(ScalarValue::Date32(Some(25)));
@@ -2578,7 +2900,7 @@ mod tests {
             .await
             .expect("Failed to load Timestamp BloomFilterIndex");
 
-        assert_eq!(index.zones.len(), 2); // 100 rows, zone size 50
+        assert_eq!(index.num_zones(), 2); // 100 rows, zone size 50
 
         // Test search for Timestamp value in first zone
         let first_timestamp = timestamp_values[25];
@@ -2662,7 +2984,7 @@ mod tests {
             .await
             .expect("Failed to load Time64 BloomFilterIndex");
 
-        assert_eq!(index.zones.len(), 4); // 100 rows, zone size 25
+        assert_eq!(index.num_zones(), 4); // 100 rows, zone size 25
 
         // Test search for Time64 value in first zone
         let first_time = time_values[10];
@@ -2714,7 +3036,7 @@ mod tests {
             .await
             .expect("Failed to load BloomFilterIndex");
 
-        assert_eq!(index.zones.len(), 4);
+        assert_eq!(index.num_zones(), 4);
 
         // Test that bloom filters support the operations they are designed for
         // Test a specific equality query
@@ -2818,7 +3140,8 @@ mod tests {
             }
             _ => panic!("Expected AtMost search result from bloomfilter"),
         }
-        let block = &index.zones[0];
+        let (zones, _) = index.materialize_for_test().await;
+        let block = &zones[0];
         let empty = BloomFilterQuery::IsIn(arrow_array::new_empty_array(&DataType::Int64));
         assert!(!BloomFilterProbe::new(&empty).matches(block).unwrap());
         let only_null = BloomFilterQuery::IsIn(arrow_array::new_null_array(&DataType::Null, 1));
@@ -2853,6 +3176,7 @@ mod tests {
 
         // The first zone has a null, the second does not. Once the first
         // matches, the fragment path skips the second zone.
+        index.convert_to_eager_for_test().await;
         index.zones.truncate(2);
         index.zones[1].has_null = false;
         let query = BloomFilterQuery::IsIn(Arc::new(arrow_array::BooleanArray::from(vec![
@@ -2985,17 +3309,17 @@ mod tests {
         .await
         .expect("Failed to load chunked BloomFilterIndex");
 
-        assert_eq!(index.zones.len(), row_count as usize);
-        assert_eq!(index.zones[0].bound.start, 0);
-        assert_eq!(index.zones[4096].bound.start, 4096);
-        assert_eq!(index.zones[4999].bound.start, 4999);
-        assert_eq!(index.zones[4999].bound.length, 1);
-        assert!(!index.zones[4096].bloom_filter.to_bytes().is_empty());
+        let (zones, null_rows) = index.materialize_for_test().await;
+        assert_eq!(zones.len(), row_count as usize);
+        assert_eq!(zones[0].bound.start, 0);
+        assert_eq!(zones[4096].bound.start, 4096);
+        assert_eq!(zones[4999].bound.start, 4999);
+        assert_eq!(zones[4999].bound.length, 1);
+        assert!(!zones[4096].bloom_filter.to_bytes().is_empty());
 
         // The null-row bitmap is stored as a global buffer, independent of the chunked
         // zone batches. Verify it survives the multi-flush write and reloads intact.
-        let null_rows = index
-            .null_rows
+        let null_rows = null_rows
             .as_ref()
             .expect("chunked write must preserve the null-row bitmap");
         let loaded_null_count = null_rows
@@ -3162,7 +3486,7 @@ mod tests {
             to_remove: RoaringBitmap::new(),
         });
         assert!(
-            index.null_rows.is_none(),
+            !index.has_null_bitmap(),
             "precondition: legacy null_rows is None"
         );
 
@@ -3305,9 +3629,9 @@ mod tests {
     }
 
     /// `(fragment_id, start, length)` of every zone, sorted.
-    fn zone_bounds(index: &BloomFilterIndex) -> Vec<(u64, u64, usize)> {
-        let mut bounds = index
-            .zones
+    async fn zone_bounds(index: &BloomFilterIndex) -> Vec<(u64, u64, usize)> {
+        let (zones, _) = index.materialize_for_test().await;
+        let mut bounds = zones
             .iter()
             .map(|zone| (zone.bound.fragment_id, zone.bound.start, zone.bound.length))
             .collect::<Vec<_>>();
@@ -3376,7 +3700,7 @@ mod tests {
             .unwrap();
         let mut zones = kept_zones.to_vec();
         zones.push((2, 0, 2));
-        assert_eq!(zone_bounds(&updated), zones);
+        assert_eq!(zone_bounds(&updated).await, zones);
         let mut nulls = kept_nulls.to_vec();
         nulls.push((2, 1));
         assert_exact_nulls(&updated, row_addrs(&nulls)).await;
@@ -3477,7 +3801,10 @@ mod tests {
         let stored = BloomFilterIndex::load(new_store.clone(), None, &LanceCache::no_cache())
             .await
             .unwrap();
-        assert_eq!(zone_bounds(&stored), vec![(0, 0, 2), (0, 2, 2), (2, 0, 2)]);
+        assert_eq!(
+            zone_bounds(&stored).await,
+            vec![(0, 0, 2), (0, 2, 2), (2, 0, 2)]
+        );
         assert_exact_nulls(&stored, row_addrs(&[(0, 1), (0, 3), (2, 1)])).await;
         let translated = load_remapped(new_store, &mapping, tagged).await;
         assert_exact_nulls(&translated, row_addrs(&[(2, 1), (3, 1), (3, 2)])).await;
@@ -3499,7 +3826,7 @@ mod tests {
             .expect("failed to load legacy bloomfilter");
 
         assert!(
-            index.null_rows.is_none(),
+            !index.has_null_bitmap(),
             "legacy index should have no null bitmap"
         );
 
@@ -3569,12 +3896,9 @@ mod tests {
         (tmpdir, store, index)
     }
 
-    fn zone_fragments(index: &BloomFilterIndex) -> Vec<u64> {
-        index
-            .zones
-            .iter()
-            .map(|zone| zone.bound.fragment_id)
-            .collect()
+    async fn zone_fragments(index: &BloomFilterIndex) -> Vec<u64> {
+        let (zones, _) = index.materialize_for_test().await;
+        zones.iter().map(|zone| zone.bound.fragment_id).collect()
     }
 
     async fn null_search(index: &BloomFilterIndex) -> SearchResult {
@@ -3624,9 +3948,10 @@ mod tests {
 
         let updated = load_index(updated_store).await;
         let merged = load_index(merged_store).await;
-        let zones = |index: &BloomFilterIndex| {
-            index
-                .zones
+        let (updated_zones, updated_null_rows) = updated.materialize_for_test().await;
+        let (merged_zones, merged_null_rows) = merged.materialize_for_test().await;
+        let zones = |zones: &[BloomFilterStatistics]| {
+            zones
                 .iter()
                 .map(|zone| {
                     (
@@ -3639,8 +3964,8 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(zones(&merged), zones(&updated));
-        assert_eq!(merged.null_rows, updated.null_rows);
+        assert_eq!(zones(&merged_zones), zones(&updated_zones));
+        assert_eq!(merged_null_rows, updated_null_rows);
         assert_eq!(
             (merged.number_of_items, merged.probability),
             (updated.number_of_items, updated.probability)
@@ -3648,12 +3973,13 @@ mod tests {
         // Both the old zones and the new ones are there.
         assert_eq!(
             zone_fragments(&merged)
+                .await
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>(),
             std::collections::BTreeSet::from([0, 1, 2])
         );
         assert_eq!(
-            merged.null_rows,
+            merged_null_rows,
             Some(RowAddrTreeMap::from_iter([1, (1 << 32) + 2, 2 << 32]))
         );
     }
@@ -3684,7 +4010,7 @@ mod tests {
         .await
         .unwrap();
         let merged = load_index(merged_store).await;
-        assert_eq!(zone_fragments(&merged), vec![0, 5]);
+        assert_eq!(zone_fragments(&merged).await, vec![0, 5]);
         assert_eq!(
             null_search(&merged).await,
             SearchResult::exact(RowAddrTreeMap::from_iter([0, destination + 1]))
@@ -3821,7 +4147,7 @@ mod tests {
         .unwrap();
         let merged = load_index(merged_store).await;
         assert_eq!(
-            zone_fragments(&merged),
+            zone_fragments(&merged).await,
             [0, 1].into_iter().chain(new_fragment).collect::<Vec<_>>()
         );
         assert_eq!(
@@ -4023,7 +4349,7 @@ mod tests {
         .await
         .unwrap();
         let merged = load_index(merged_store).await;
-        assert_eq!(zone_fragments(&merged), vec![10, 11]);
+        assert_eq!(zone_fragments(&merged).await, vec![10, 11]);
         assert_eq!(
             null_search(&merged).await,
             SearchResult::exact(RowAddrTreeMap::from_iter([
@@ -4053,16 +4379,19 @@ mod tests {
 
         // Every block is vouched for, a null-row key is not.
         let mut source = with_batch_remapper(&trained, unchanged(&[10, 12]));
+        source.convert_to_eager_for_test().await;
         source.null_rows.as_mut().unwrap().insert(13u64 << 32);
         refused(&source, RoaringBitmap::from_iter([10, 12])).await;
 
         // A null-row entry selecting a whole fragment has no explicit addresses.
         let mut source = with_batch_remapper(&trained, unchanged(&[10, 12]));
+        source.convert_to_eager_for_test().await;
         source.null_rows.as_mut().unwrap().insert_fragment(10);
         refused(&source, RoaringBitmap::from_iter([10, 12])).await;
 
         // Nothing stored vouches for an empty source.
         let mut source = with_batch_remapper(&trained, unchanged(&[10, 12]));
+        source.convert_to_eager_for_test().await;
         source.zones.clear();
         source.null_rows = Some(RowAddrTreeMap::new());
         refused(&source, RoaringBitmap::from_iter([10, 12])).await;
@@ -4100,6 +4429,7 @@ mod tests {
             null_rows: None,
             frag_reuse_index: None,
             batch_remapper: None,
+            lazy: None,
         };
 
         assert_eq!(

@@ -4,8 +4,7 @@
 //! Storage locations and physical identity of local base paths.
 
 use super::{
-    BaseDataReferences, CleanupInspection, CleanupTask, LocalDataReferences, LocalExternalData,
-    ReferencedFiles,
+    BaseDataReferences, CleanupInspection, CleanupTask, LocalExternalData, ReferencedFiles,
 };
 use crate::dataset::blob::data_file_key_from_path;
 use crate::dataset::refs::normalize_branch;
@@ -18,6 +17,7 @@ use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::warn;
 
@@ -29,7 +29,7 @@ pub(super) fn remove_prefix(path: &Path, prefix: &Path) -> Path {
     Path::from_iter(relative_parts.unwrap())
 }
 
-pub(super) fn is_local_scheme(scheme: &str) -> bool {
+pub(in crate::dataset) fn is_local_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
         "file" | "file-object-store" | "file+uring" | "file+direct"
@@ -146,7 +146,10 @@ impl BaseDataReferences {
             path.extend(relative.parts());
             Ok::<_, Error>(path)
         };
-        referenced.data_paths.insert(path_in_listing(&file.path)?);
+        let path = path_in_listing(&file.path)?;
+        let size = file.file_size_bytes.get().map_or(0, |n| n.get());
+        let known = referenced.data_paths.entry(path).or_default();
+        *known = (*known).max(size);
         if file.path.contains('/') {
             // Sidecars use the data file's basename under the base data
             // directory, including when the Lance file is in a subdirectory.
@@ -156,6 +159,17 @@ impl BaseDataReferences {
                 .insert(path_in_listing(&format!("{stem}.lance"))?);
         }
         Ok(())
+    }
+}
+
+impl ReferencedFiles {
+    pub(super) fn sidecar_directories(&self, base: &Path) -> Result<HashSet<Path>> {
+        self.data_paths
+            .keys()
+            .chain(&self.sidecar_owners)
+            .filter_map(|path| path.as_ref().strip_suffix(".lance"))
+            .map(|path| Ok(Path::parse(format!("{base}/{path}"))?))
+            .collect()
     }
 }
 
@@ -193,7 +207,7 @@ impl<'a> CleanupTask<'a> {
         let snapshot = self
             .dataset
             .table_view()
-            .try_with_manifest_view(Arc::clone(manifest))?;
+            .with_manifest_view(Arc::clone(manifest));
         let mut external_local_dirs = HashMap::new();
         for (&id, base) in &manifest.base_paths {
             if local_owner && !used_bases.contains(id) {
@@ -242,6 +256,7 @@ impl<'a> CleanupTask<'a> {
                             LocalExternalData {
                                 store: base_store,
                                 paths: HashSet::new(),
+                                sidecar_dirs: HashSet::new(),
                             },
                         ),
                     );
@@ -291,6 +306,9 @@ impl<'a> CleanupTask<'a> {
                     files
                         .paths
                         .insert(file.path_in(directory.clone(), &files.store));
+                    files
+                        .sidecar_dirs
+                        .insert(directory.clone().join(data_file_key_from_path(&file.path)));
                 }
             }
             references.local_external_data.extend(
@@ -305,21 +323,14 @@ impl<'a> CleanupTask<'a> {
     pub(super) async fn load_local_data_references(
         &self,
         inspection: &CleanupInspection,
-    ) -> Result<Option<LocalDataReferences>> {
+        canonical_dir: &std::path::Path,
+    ) -> Result<Option<HashSet<PathBuf>>> {
         let store = &self.dataset.table_state.object_store;
-        let data_dir = self.dataset.data_dir();
-        let Some(canonical_dir) = self
-            .canonical_local_data_dir
-            .get_or_try_init(|| store.canonicalize_local_path(&data_dir))
-            .await?
-        else {
-            return Ok(None);
-        };
         let base = &self.dataset.table_state.base;
         let full_paths = inspection
             .referenced_files
             .data_paths
-            .iter()
+            .keys()
             .map(|path| {
                 (
                     Arc::clone(store),
@@ -353,10 +364,39 @@ impl<'a> CleanupTask<'a> {
                 return Ok(None);
             }
         }
-        Ok(Some(LocalDataReferences {
-            canonical_dir: canonical_dir.clone(),
-            retained,
-        }))
+        Ok(Some(retained))
+    }
+
+    pub(super) async fn load_local_sidecar_references(
+        &self,
+        inspection: &CleanupInspection,
+        canonical_dir: &std::path::Path,
+    ) -> Result<HashSet<PathBuf>> {
+        let store = &self.dataset.table_state.object_store;
+        let primary_dirs = inspection
+            .referenced_files
+            .sidecar_directories(&self.dataset.table_state.base)?;
+        let directories = primary_dirs
+            .into_iter()
+            .map(|path| (Arc::clone(store), path))
+            .chain(inspection.local_external_data.values().flat_map(|data| {
+                data.sidecar_dirs
+                    .iter()
+                    .cloned()
+                    .map(|path| (Arc::clone(&data.store), path))
+            }))
+            .collect::<Vec<_>>();
+        let mut paths = stream::iter(directories)
+            .map(|(store, path)| async move { store.canonicalize_local_path(&path).await })
+            .buffer_unordered(store.io_parallelism().max(1));
+        let mut retained = HashSet::new();
+        while let Some(path) = paths.try_next().await? {
+            // A retained file doesn't necessarily have any sidecars.
+            if let Some(path) = path.filter(|path| path.starts_with(canonical_dir)) {
+                retained.insert(path);
+            }
+        }
+        Ok(retained)
     }
 
     /// Bases that may reference files owned by this dataset.

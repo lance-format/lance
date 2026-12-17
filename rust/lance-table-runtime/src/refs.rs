@@ -96,8 +96,6 @@ pub struct Refs {
     object_store: Arc<ObjectStore>,
     commit_handler: Arc<dyn CommitHandler>,
     base_location: BranchLocation,
-    // Physical branch opens use the base location for reads and lack this binding.
-    table_root: Option<BranchLocation>,
 }
 
 impl Refs {
@@ -106,30 +104,11 @@ impl Refs {
         commit_handler: Arc<dyn CommitHandler>,
         base_location: BranchLocation,
     ) -> Self {
-        // A physical branch open already has its own store scope. Its branch
-        // name describes the snapshot without granting access to ancestor refs.
-        let table_root = base_location.find_main().ok().filter(|root| {
-            object_store
-                .table_root()
-                .is_none_or(|scope| root.path.prefix_matches(scope))
-        });
         Self {
             object_store,
             commit_handler,
             base_location,
-            table_root,
         }
-    }
-
-    /// Replace the store and handler without changing the bound locations.
-    #[doc(hidden)]
-    pub fn rebind(
-        &mut self,
-        object_store: Arc<ObjectStore>,
-        commit_handler: Arc<dyn CommitHandler>,
-    ) {
-        self.object_store = object_store;
-        self.commit_handler = commit_handler;
     }
 
     pub fn tags(&self) -> Tags<'_> {
@@ -144,58 +123,8 @@ impl Refs {
         &self.base_location.path
     }
 
-    /// Return the bound root for branch and tag operations.
     pub fn root(&self) -> Result<BranchLocation> {
-        self.table_root.clone().ok_or_else(|| {
-            Error::invalid_input(
-                "Open a branch using the main table URI and a branch or tag reference",
-            )
-        })
-    }
-
-    /// The location that bounds primary reads, including for a physical branch open.
-    #[doc(hidden)]
-    pub fn storage_root(&self) -> &BranchLocation {
-        self.table_root.as_ref().unwrap_or(&self.base_location)
-    }
-
-    /// The bound table root URI and selector for a named branch opened through it.
-    #[doc(hidden)]
-    pub fn table_root_and_branch(&self) -> Option<(&str, &str)> {
-        let root = self.table_root.as_ref()?;
-        let branch = self.base_location.branch.as_deref()?;
-        if self.object_store.table_root() == Some(&root.path) {
-            Some((&root.uri, branch))
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn location(&self) -> &BranchLocation {
-        &self.base_location
-    }
-
-    pub(crate) fn is_branch_local(&self) -> bool {
-        self.table_root.is_none()
-    }
-
-    pub(crate) fn location_for_branch(&self, branch: Option<&str>) -> Result<BranchLocation> {
-        if branch == self.base_location.branch.as_deref() {
-            return Ok(self.base_location.clone());
-        }
-        self.root()?.find_branch(branch)
-    }
-
-    pub(crate) async fn identifier_for_read(
-        &self,
-        branch: Option<&str>,
-    ) -> Result<BranchIdentifier> {
-        if self.is_branch_local() {
-            // Branch-local reads have no accessible registration. Ref and
-            // commit operations still require the registered branch identity.
-            return Ok(BranchIdentifier::main());
-        }
-        self.branches().get_identifier(branch).await
+        self.base_location.find_main()
     }
 }
 
@@ -277,8 +206,62 @@ async fn put_ref_if_absent(
         })
 }
 
+// Use the logical key, keeping each reference attached to its listed object.
+// A branch can disappear between LIST and GET, so advance over the selected
+// keys even if none of their metadata reads succeed.
+fn select_ref_page(
+    entries: &mut Vec<(String, Path)>,
+    start_after: Option<&str>,
+    limit: Option<usize>,
+    canonical_path: impl Fn(&str) -> Path,
+) -> Option<String> {
+    if start_after.is_none() && limit.is_none() {
+        return None;
+    }
+    if let Some(after) = start_after {
+        entries.retain(|(name, _)| name.as_str() > after);
+    }
+    // Flat and nested paths can decode to the same branch. Prefer the
+    // adapter's write path even on the last page or with only a cursor.
+    entries.sort_unstable_by(|(a, left), (b, right)| {
+        a.cmp(b).then_with(|| {
+            let canonical = canonical_path(a);
+            (left != &canonical, left).cmp(&(right != &canonical, right))
+        })
+    });
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let limit = limit?;
+    if entries.len() <= limit {
+        return None;
+    }
+    entries.truncate(limit);
+    entries.last().map(|(name, _)| name.clone())
+}
+
 impl Tags<'_> {
     pub async fn fetch_tags(&self) -> Result<Vec<(String, TagContents)>> {
+        Ok(self.fetch_page(None, None).await?.0)
+    }
+
+    /// Read metadata for at most `limit` tags after an exclusive name boundary.
+    /// An absent limit reads all remaining entries. Pass the returned token
+    /// unchanged to continue. Each page lists the current names anew.
+    ///
+    /// ```
+    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let (page, next) = refs.tags().fetch_page(None, Some(10)).await?;
+    /// assert!(page.len() <= 10);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn fetch_page(
+        &self,
+        start_after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<(Vec<(String, TagContents)>, Option<String>)> {
+        if limit == Some(0) {
+            return Ok((Vec::new(), None));
+        }
         let root_location = self.refs.root()?;
         let base_path = base_tags_path(&root_location.path);
         let files = self
@@ -317,14 +300,19 @@ impl Tags<'_> {
             (key, location)
         });
 
-        futures::stream::iter(tags)
+        let mut tags = tags.collect();
+        let next = select_ref_page(&mut tags, start_after, limit, |name| {
+            tag_path(&root_location.path, name)
+        });
+        let page = futures::stream::iter(tags)
             .map(|(name, path)| async move {
                 let contents = TagContents::from_path(&path, self.object_store()).await?;
-                Ok((name, contents))
+                Ok::<_, Error>((name, contents))
             })
             .buffer_unordered(10)
-            .try_collect()
-            .await
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok((page, next))
     }
 
     /// List tag names and the contents of their stored records.
@@ -723,6 +711,28 @@ impl Branches<'_> {
     }
 
     pub async fn fetch(&self) -> Result<Vec<(String, BranchContents)>> {
+        Ok(self.fetch_page(None, None).await?.0)
+    }
+
+    /// Read metadata for at most `limit` branches after an exclusive name boundary.
+    /// An absent limit reads all remaining entries. Pass the returned token
+    /// unchanged to continue. Each page lists the current names anew.
+    ///
+    /// ```
+    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let (page, next) = refs.branches().fetch_page(None, Some(10)).await?;
+    /// assert!(page.len() <= 10);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn fetch_page(
+        &self,
+        start_after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<(Vec<(String, BranchContents)>, Option<String>)> {
+        if limit == Some(0) {
+            return Ok((Vec::new(), None));
+        }
         let root_location = self.refs.root()?;
         let base_path = base_branches_contents_path(&root_location.path);
         // OpenDAL stores hierarchical names in nested keys. Retain the listed
@@ -733,7 +743,7 @@ impl Branches<'_> {
             .try_collect::<Vec<_>>()
             .await?;
 
-        let branches: Vec<(String, Path)> = branch_files
+        let mut branches: Vec<(String, Path)> = branch_files
             .into_iter()
             .filter_map(|meta| {
                 let relative_path = Path::from_iter(meta.location.prefix_match(&base_path)?);
@@ -751,7 +761,10 @@ impl Branches<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        futures::stream::iter(branches)
+        let next = select_ref_page(&mut branches, start_after, limit, |name| {
+            self.contents_path(&root_location.path, name)
+        });
+        let page = futures::stream::iter(branches)
             .map(|(name, path)| async move {
                 match BranchContents::from_path(&path, self.object_store(), &name).await {
                     Ok(contents) => Ok(Some((name, contents))),
@@ -762,8 +775,9 @@ impl Branches<'_> {
             })
             .buffer_unordered(10)
             .try_filter_map(futures::future::ok)
-            .try_collect()
-            .await
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok((page, next))
     }
 
     pub async fn list(&self) -> Result<HashMap<String, BranchContents>> {
@@ -1191,29 +1205,6 @@ impl Branches<'_> {
                     // A shared directory must remain, but the deleted branch's own
                     // files (especially its manifests) must not remain accessible.
                     let entries = self.object_store().list_with_delimiter(Some(&path)).await?;
-                    let canonical_path = if has_local_paths {
-                        self.object_store().canonicalize_local_path(&path).await?
-                    } else {
-                        None
-                    };
-                    if is_pending_root && let Some(canonical_path) = &canonical_path {
-                        // The read listing omits symlinks. An owned directory
-                        // routed elsewhere still makes pending cleanup unsafe.
-                        for name in DATASET_DIRS {
-                            let child = path.clone().join(*name);
-                            if !entries.common_prefixes.contains(&child)
-                                && let Some(resolved) =
-                                    self.object_store().canonicalize_local_path(&child).await?
-                                && resolved != canonical_path.join(name)
-                            {
-                                return Err(Error::RefConflict {
-                                    message: format!(
-                                        "Cannot safely clean up branch {branch}: local subtree {child} is aliased while another branch is reserved"
-                                    ),
-                                });
-                            }
-                        }
-                    }
                     if mode == CleanupMode::Remove {
                         futures::stream::iter(entries.objects.into_iter().map(Ok))
                             .try_for_each_concurrent(
@@ -1223,6 +1214,11 @@ impl Branches<'_> {
                             .await?;
                     }
                     // Hierarchical stores may include the listed directory's marker.
+                    let canonical_path = if has_local_paths {
+                        self.object_store().canonicalize_local_path(&path).await?
+                    } else {
+                        None
+                    };
                     for child in entries
                         .common_prefixes
                         .into_iter()
@@ -1319,16 +1315,7 @@ impl Branches<'_> {
                 .chain(std::iter::once(REFS_DIR))
                 .map(|name| path.clone().join(name)),
         );
-        let names = match self.object_store().read_dir(path.clone()).await {
-            Ok(names) => names,
-            Err(error) => {
-                log::warn!(
-                    "Keeping branch directories after deleting {deleted_branch}: cannot list retained storage under {path}: {error}"
-                );
-                return Ok(None);
-            }
-        };
-        for name in names {
+        for name in self.object_store().read_dir(path.clone()).await? {
             if is_mem_wal_dir_name(&name) {
                 owned_paths.push(path.clone().join(name));
             }
@@ -2237,6 +2224,32 @@ mod tests {
     use lance_table::io::commit::ConditionalPutCommitHandler;
     use rstest::rstest;
 
+    #[tokio::test]
+    async fn duplicate_branch_paths_use_canonical_metadata_on_every_page() {
+        let (store, base) = ObjectStore::from_uri("memory:///table").await.unwrap();
+        let root = BranchLocation {
+            path: base.clone(),
+            uri: "memory:///table".into(),
+            branch: None,
+        };
+        let refs = Refs::new(store.clone(), Arc::new(ConditionalPutCommitHandler), root);
+        let branches = refs.branches();
+        let flat = branch_contents_path(&base, "a/b");
+        let nested = base_branches_contents_path(&base).join("a").join("b.json");
+        for (path, version) in [(flat, 1), (nested, 2)] {
+            let json = format!(r#"{{"parentVersion":{version},"createAt":1,"manifestSize":12}}"#);
+            store.put(&path, json.as_bytes()).await.unwrap();
+        }
+        assert_eq!(branches.fetch().await.unwrap().len(), 2);
+        for (after, limit) in [(None, Some(1)), (None, Some(2)), (Some("a"), None)] {
+            let (page, next) = branches.fetch_page(after, limit).await.unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].0, "a/b");
+            assert_eq!(page[0].1.parent_version, 1);
+            assert!(next.is_none());
+        }
+    }
+
     #[rstest]
     #[case::replace_metadata(false)]
     #[case::delete(true)]
@@ -2381,6 +2394,15 @@ mod tests {
         }
         let listed = tags.list().await.unwrap();
         assert_eq!(listed.len(), records.len());
+        let mut cursor = None;
+        for selector in ["%25C3%25A9", "%C3%A9", "é"] {
+            let (page, next) = tags.fetch_page(cursor.as_deref(), Some(1)).await.unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].0, selector);
+            assert_eq!(page[0].1.version, listed[selector].version);
+            cursor = next;
+        }
+        assert!(cursor.is_none());
         for (_, selector, expected) in records {
             assert_eq!(listed[selector].version, expected);
             assert_eq!(tags.get_version(selector).await.unwrap(), expected);
