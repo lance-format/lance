@@ -585,7 +585,9 @@ fn take_bytes(column: &dyn Array, rows: Range<usize>) -> Result<usize> {
     })
 }
 
-/// A row count alone cannot keep a repeated string within Arrow's i32 offsets.
+/// A row limit alone cannot prevent repeated copies of a string from reaching 2 GiB.
+/// Arrow uses signed 32-bit (`i32`) byte offsets for `Utf8` arrays, so the largest
+/// possible end offset is 2 GiB minus one byte.
 fn source_row_bytes(batch: &RecordBatch) -> Result<Vec<usize>> {
     let mut sizes = vec![0; batch.num_rows()];
     let mut fixed = 0;
@@ -764,6 +766,8 @@ impl BatchJoiner {
             }
         };
 
+        // TODO: When integrating this join with merge insert, resolve stable row IDs
+        // separately from physical addresses, since they can differ.
         let targets = rows.into_iter().map(|row| (row, row)).collect::<Vec<_>>();
         if let Some(mapped) = &mut prepared.mapped
             && !targets.is_empty()
@@ -932,6 +936,97 @@ mod tests {
         key.coverage = coverage;
         key.stale_rows = stale_rows;
         Arc::new(key)
+    }
+
+    #[rstest::rstest]
+    #[case::null_keys_never_match(
+        JoinType::Right,
+        vec![None, Some(2)],
+        None,
+        vec![None, Some(2)],
+        vec![(None, None, None), (Some(2), Some(2), Some(addr(0, 1)))],
+    )]
+    #[case::right_join_only_deleted_matches(
+        JoinType::Right,
+        vec![Some(1), Some(2)],
+        Some("id = 1"),
+        vec![Some(1), Some(2)],
+        vec![(Some(1), None, None), (Some(2), Some(2), Some(addr(0, 1)))],
+    )]
+    #[case::one_source_multiple_target_matches(
+        JoinType::Right,
+        vec![Some(1), Some(2), Some(1)],
+        None,
+        vec![Some(1)],
+        vec![(Some(1), Some(1), Some(addr(0, 0))), (Some(1), Some(1), Some(addr(0, 2)))],
+    )]
+    #[case::inner_join_excludes_unmatched(
+        JoinType::Inner,
+        vec![Some(1), Some(2)],
+        None,
+        vec![Some(3), Some(2)],
+        vec![(Some(2), Some(2), Some(addr(0, 1)))],
+    )]
+    #[tokio::test]
+    async fn test_index_join_rows(
+        #[case] join_type: JoinType,
+        #[case] target_ids: Vec<Option<i64>>,
+        #[case] delete: Option<&str>,
+        #[case] source_ids: Vec<Option<i64>>,
+        #[case] expected: Vec<(Option<i64>, Option<i64>, Option<u64>)>,
+    ) {
+        use arrow_array::{RecordBatchIterator, record_batch};
+        use arrow_schema::{Field, Schema};
+
+        let target = record_batch!(("id", Int64, target_ids)).unwrap();
+        let schema = target.schema();
+        let reader = RecordBatchIterator::new([Ok(target)], schema);
+        let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+        let key = lookup_index(&mut dataset, RoaringBitmap::from_iter([0]), HashMap::new()).await;
+        // Keep the hit in the index so the join must filter it before marking a match.
+        if let Some(predicate) = delete {
+            dataset.delete(predicate).await.unwrap();
+        }
+        let spec = Arc::new(IndexJoinSpec {
+            dataset: Arc::new(dataset),
+            key,
+            join_type,
+            output_columns: vec![TargetColumn::Key, TargetColumn::RowAddr],
+        });
+        let source = record_batch!(("id", Int64, source_ids)).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, true),
+            Field::new("addr", DataType::UInt64, true),
+            source.schema().field(0).clone(),
+        ]));
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![source.clone()]], source.schema(), None)
+                .unwrap();
+        let join = IndexJoinExec::try_new(input, spec, 0, schema).unwrap();
+        let mut output = join.execute(0, SessionContext::new().task_ctx()).unwrap();
+        let mut actual = Vec::new();
+        while let Some(batch) = output.try_next().await.unwrap() {
+            let source = batch["id"].as_primitive::<Int64Type>();
+            let key = batch["key"].as_primitive::<Int64Type>();
+            let addr = batch["addr"].as_primitive::<UInt64Type>();
+            actual.extend(
+                source
+                    .iter()
+                    .zip(key)
+                    .zip(addr)
+                    .map(|((s, k), a)| (s, k, a)),
+            );
+        }
+        // Index hits can arrive in any order.
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_oversized_row_travels_alone() {
+        let sizes = [1, MAX_BATCH_BYTES + 1, 1, 1];
+        let ranges = batch_ranges(sizes.into_iter(), sizes.len()).collect::<Vec<_>>();
+        assert_eq!(ranges, vec![0..1, 1..2, 2..4]);
     }
 
     #[test]
