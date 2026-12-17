@@ -847,7 +847,7 @@ def test_indices_builder_nested_vector_column(tmpdir):
     builder = IndicesBuilder(ds, "item.vectors")
     assert builder.dimension == DIMENSION
     with pytest.raises(NotImplementedError, match="accelerator=None"):
-        builder.train_ivf(4, accelerator="cuda")
+        builder.train_ivf(4, accelerator="cuda", sample_rate=TRAINING_SAMPLE_RATE)
     ivf = builder.train_ivf(
         4, sample_rate=TRAINING_SAMPLE_RATE, max_iters=TRAINING_MAX_ITERS
     )
@@ -969,7 +969,9 @@ def test_load_shuffled_vectors_with_null_and_nan_vectors(
 def _nested(table, mask=None):
     """Moves the columns of ``table`` into a struct column ``item``."""
     item = pa.StructArray.from_arrays(
-        table.columns, names=table.column_names, mask=mask
+        [column.combine_chunks() for column in table.columns],
+        names=table.column_names,
+        mask=mask,
     )
     return pa.table({"item": item})
 
