@@ -6437,8 +6437,9 @@ mod tests {
     /// Without stable row ids a row id and a row address are the same number,
     /// so a fresh build keeps its subtype's pre-migration version and stays
     /// readable by releases that predate `VECTOR_ROW_ADDR_DOMAIN_VERSION`.
-    /// With stable row ids the two differ and the segment must say which it
-    /// stores.
+    /// With stable row ids the two differ: the segment stays in the row-id
+    /// domain unless the dataset opts in to the row-address domain, and the
+    /// version must say which it stores.
     #[rstest]
     #[case::ivf_rq(IndexType::IvfRq)]
     #[case::ivf_hnsw_rq(IndexType::IvfHnswRq)]
@@ -6446,6 +6447,7 @@ mod tests {
     async fn test_create_index_ivf_rq_preserves_index_version(
         #[case] index_type: IndexType,
         #[values(false, true)] enable_stable_row_ids: bool,
+        #[values(false, true)] row_addr_domain: bool,
     ) {
         let tmpdir = TempStrDir::default();
         let dataset_uri = format!("file://{}", tmpdir.as_str());
@@ -6470,6 +6472,15 @@ mod tests {
         )
         .await
         .unwrap();
+        if row_addr_domain {
+            dataset
+                .update_config([(
+                    crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                    "true",
+                )])
+                .await
+                .unwrap();
+        }
 
         let params = match index_type {
             IndexType::IvfHnswRq => VectorIndexParams::with_ivf_hnsw_rq_params(
@@ -6486,7 +6497,8 @@ mod tests {
             .await
             .unwrap();
 
-        let expected = if enable_stable_row_ids {
+        let stores_row_addrs = enable_stable_row_ids && row_addr_domain;
+        let expected = if stores_row_addrs {
             index_type.version()
         } else {
             index_type.row_id_domain_version()
@@ -6499,7 +6511,7 @@ mod tests {
         assert_eq!(committed.index_version, expected);
         assert_eq!(
             committed.results_are_row_addrs(),
-            enable_stable_row_ids,
+            stores_row_addrs,
             "the version is what tells a reader which domain the segment stores"
         );
 
