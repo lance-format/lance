@@ -975,6 +975,19 @@ In this scenario:
 - The commit fails with a non-retryable error
 - If the caller retries the deletion operation against version 4, it would either delete nothing (if those rows don't exist in v1) or delete different rows (if similar row IDs exist in v1), producing semantically different results than originally intended
 
+### Primary Key Conflict Detection
+
+When a `merge_insert` operation joins on the table's [unenforced primary key](index.md#unenforced-primary-key), its `Update` transaction records a Bloom filter (`inserted_rows_filter`) of the primary key values it inserts. Lance uses this filter during conflict resolution to detect potential duplicate-key inserts across concurrent transactions:
+
+- **Concurrent `Update` with `inserted_rows_filter` vs. `Update` with `inserted_rows_filter`**:
+  - If the two filters cover different key field IDs, if the incoming transaction modifies any key field in the committed filter, or if the two Bloom filters intersect (or have incompatible configurations), the incoming commit fails with a **retryable** conflict.
+  - Because Bloom filters are probabilistic, false positives are treated as conflicts; if the filters are disjoint, both `Update` transactions can commit concurrently.
+- **Concurrent `Update` with `inserted_rows_filter` vs. unfiltered `Update`**:
+  - Returns a **retryable** conflict because an unfiltered update can change a key or value read by the `merge_insert` predicate—except when the unfiltered `Update` is a blind append that only adds new fragments without modifying existing fragments or fields.
+- **Why `Append` does not run primary key detection**:
+  - Primary keys in Lance are *unenforced*. `Append` is a blind append that does not read existing keys or promise uniqueness, so it does not build an `inserted_rows_filter` and does not conflict with other concurrent `Append`s or with already-committed `Update`s.
+  - In the reverse order, if an `Update` carrying `inserted_rows_filter` attempts to commit after a concurrent `Append` has committed, the `Update` fails with a **retryable** conflict: because `Append` does not record an `inserted_rows_filter`, Lance cannot verify whether the appended rows overlap with the `Update`'s inserted keys.
+
 ## External Manifest Store
 
 If the backing object store does not support atomic operations (rename-if-not-exists or put-if-not-exists), an external manifest store can be used to enable concurrent writers.
