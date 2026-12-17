@@ -2043,7 +2043,7 @@ impl WorkingManifest {
             self.uses_stable_row_ids() && self.current_manifest.version == self.read_version;
         let mut provisional_cursor = reserved_below;
         let mut reclaimable = rangemap::RangeSet::new();
-        let mut live_supplied: Vec<(u64, RoaringTreemap)> = Vec::new();
+        let mut supplied: Vec<(u64, RoaringTreemap)> = Vec::new();
 
         for slot in self.added_fragment_order.iter() {
             match slot {
@@ -2094,27 +2094,11 @@ impl WorkingManifest {
                             )));
                         }
 
-                        // Exclude only known-deleted inline offsets from cross-fragment live checks;
-                        // when deletions live externally (None), treat all offsets as potentially live
-                        // so cross-fragment duplicates cannot slip past unchecked.
-                        let live_row_ids = match &deleted_offsets {
-                            Some(bitmap) => {
-                                let mut live = RoaringTreemap::new();
-                                for (offset, row_id) in sequence.iter().enumerate() {
-                                    let is_deleted = u32::try_from(offset)
-                                        .ok()
-                                        .is_some_and(|off| bitmap.contains(off));
-                                    if !is_deleted {
-                                        live.insert(row_id);
-                                    }
-                                }
-                                live
-                            }
-                            None => all_row_ids,
-                        };
-
-                        for (other, other_row_ids) in &live_supplied {
-                            if let Some(shared) = (&live_row_ids & other_row_ids).min() {
+                        // Explicitly supplied inline row IDs must remain disjoint across all
+                        // added fragments even when an offset is deleted inline (actions.proto).
+                        // Reclaiming freshly minted provisional IDs is handled separately below.
+                        for (other, other_row_ids) in &supplied {
+                            if let Some(shared) = (&all_row_ids & other_row_ids).min() {
                                 return Err(ApplyError::rejected(format!(
                                     "fragment {} carries row id {shared}, which fragment {other} \
                                      also added in this operation carries; a row id names one row",
@@ -2136,11 +2120,11 @@ impl WorkingManifest {
                             }
                         }
 
-                        for row_id in live_row_ids.iter() {
+                        for row_id in all_row_ids.iter() {
                             remove_row_id(&mut reclaimable, row_id);
                         }
-                        if !live_row_ids.is_empty() {
-                            live_supplied.push((fragment.id, live_row_ids));
+                        if !all_row_ids.is_empty() {
+                            supplied.push((fragment.id, all_row_ids));
                         }
                         sequence.len() as u64
                     } else {
@@ -6202,6 +6186,88 @@ mod tests {
         );
         let Err(err) = working.apply_step_checked(&step) else {
             panic!("cross-fragment duplicate row id must fail");
+        };
+        assert!(err.to_string().contains("carries row id 11"), "{err}");
+    }
+
+    #[test]
+    fn test_inline_deletion_does_not_allow_duplicate_supplied_row_ids() {
+        let mut base = frag_reuse::table(2, true);
+        let config = default_build_config();
+        let manifest = apply(&base, vec![Action::ReserveRowIds(ReserveRowIds::new(20))]).unwrap();
+        assert!(manifest.next_row_id >= 20);
+        base = manifest;
+        let working =
+            WorkingManifest::at_read_version(Arc::new(base), Vec::new(), &config).unwrap();
+
+        let mut deleted = RoaringBitmap::new();
+        deleted.insert(1);
+        let mut inline_bytes = Vec::new();
+        deleted.serialize_into(&mut inline_bytes).unwrap();
+        let inline_dv = crate::format::DeletionFile {
+            read_version: 1,
+            id: 0,
+            file_type: crate::format::DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: None,
+            inline: Some(inline_bytes.into()),
+        };
+        let step = UserStep::new(
+            "duplicate_with_inline_dv",
+            vec![
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(0),
+                    physical_rows: 2,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[10, 11][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(0),
+                        one_column_file("a.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(Ref::Local(0), inline_dv, None, true)
+                        .unwrap(),
+                ),
+                Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                    id: Ref::Local(1),
+                    physical_rows: 2,
+                    row_id_meta: Some(RowIdMeta::Inline(
+                        write_row_ids(&crate::rowids::RowIdSequence::from(&[11, 12][..])).into(),
+                    )),
+                    last_updated_at_version_meta: None,
+                    created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: true,
+                })),
+                Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(
+                        Ref::Local(1),
+                        one_column_file("b.lance"),
+                        vec![FieldRef::Committed(0)],
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        );
+        let Err(err) = working.apply_step_checked(&step) else {
+            panic!("duplicate supplied row id with inline deletion must fail");
         };
         assert!(err.to_string().contains("carries row id 11"), "{err}");
     }

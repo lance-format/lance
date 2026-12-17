@@ -337,9 +337,7 @@ impl AddIndexSegment {
                 // Physical index segments built over a locally staged fragment embed
                 // provisional fragment IDs (row addresses), so rebasing across a concurrent
                 // commit that shifts local fragment allocation would misaddress rows.
-                if fragment.local().is_some()
-                    && (!self.parts.files.is_empty() || self.parts.index_details.is_some())
-                {
+                if fragment.local().is_some() {
                     state.note_pins_base_version();
                 }
                 let id = state.resolve_fragment(*fragment)?;

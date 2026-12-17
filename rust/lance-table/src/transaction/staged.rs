@@ -1276,11 +1276,7 @@ mod tests {
             index_details: None,
             index_version: 1,
             covered_fragments: Some(refs),
-            files: vec![crate::format::IndexFile {
-                path: "index.idx".into(),
-                size_bytes: 1,
-                file_metadata_size_bytes: None,
-            }],
+            files: Vec::new(),
             base: None,
             created_at: None,
             dataset_version: None,
