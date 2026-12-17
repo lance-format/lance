@@ -193,14 +193,17 @@ the invalid reference.
 #### MemWAL Generation Bases
 
 A MemWAL flushes each generation of a shard as its own dataset under
-`T/<mem_wal_dir>/<shard>/<generation>/`, with Managed payloads under that
-dataset's own `_blobs/`. [Compaction by reference](mem_wal.md) adopts the
-generation's data file in place. When the generation stores Managed blobs, the
-committer registers the generation directory as a base with
+`T/<mem_wal_dir>/<shard>/<generation>/`. Its Packed and Dedicated payloads live
+in sidecars beside the data file, under the generation's `data/`, also when the
+table enables Managed blobs. [Compaction by reference](mem_wal.md) adopts the
+generation's data file in place. When the generation's manifest enables Managed
+blobs, the committer registers the generation directory as a base with
 `is_dataset_root = true`, named with the `__mem_wal` prefix, and sets the
-adopted `DataFile.base_id` to it. Kind 4 descriptors in that file then resolve
-under the generation's `_blobs/` without being rewritten. A later rewrite
-preserves them as Kind 5 references to the same base.
+adopted `DataFile.base_id` to it. The sidecar descriptors still resolve beside
+the data file, and Kind 4 descriptors would resolve under the generation's
+`_blobs/`. A later rewrite in a table with Managed blobs turns sidecar
+descriptors into Kind 5 references to the same objects, relative to that base,
+and keeps Kind 4 descriptors as Kind 5 references to it.
 
 Such a base is nested inside `T`, but its objects have a single address: none
 of them lies under `T/data/` or `T/_blobs/`. Writers, committers, and cleanup
@@ -373,12 +376,14 @@ Remove tags and branches that pin the old data, expire the old snapshots, and
 run cleanup to remove the released objects and files.
 
 Once a MemWAL generation is covered (see [MemWAL](mem_wal.md)), cleanup of
-the owning table also owns the Managed payloads under the generation's
-`_blobs/`: it deletes those that no protected snapshot references, under the
-same age rule as the generation's data files. This reclaims both the payloads
-of a generation adopted by reference once no descriptor names them and those
-of a generation merged by copy. Payloads of a generation that is not covered
-are left to the MemWAL.
+the owning table also owns the generation's payloads: the sidecars of its data
+files that no protected snapshot references, and the Managed payloads under its
+`_blobs/`. It deletes those that no protected snapshot references through a
+Managed descriptor either, under the same age rule as the generation's data
+files. A sidecar that a Kind 5 descriptor names therefore outlives its data
+file. This reclaims both the payloads of a generation adopted by reference once
+no descriptor names them and those of a generation merged by copy. Payloads of
+a generation that is not covered are left to the MemWAL.
 
 Cleanup may delete unreferenced objects only within its own storage namespace
 and under the rules for expired versions and uncommitted objects. An ambiguous
