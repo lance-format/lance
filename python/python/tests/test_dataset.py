@@ -13561,8 +13561,13 @@ def test_create_table_from_pylist(tmp_path):
 
 
 @pytest.mark.parametrize("operation", ["create", "append", "merge"])
-def test_pylist_keeps_keys_from_later_rows(tmp_path, operation):
-    rows = [{"id": 1}, {"id": 2, "score": 42}, {"id": 3, "label": "new"}]
+@pytest.mark.parametrize(
+    "first",
+    [{"id": 1}, {"id": 1, "score": None, "label": None}],
+    ids=["late_keys", "complete_first_row"],
+)
+def test_pylist_keeps_keys_from_later_rows(tmp_path, operation, first):
+    rows = [first.copy(), {"id": 2, "score": 42}, {"id": 3, "label": "new"}]
     expected = pa.table(
         {"id": [1, 2, 3], "score": [None, 42, None], "label": [None, None, "new"]}
     )
@@ -13580,7 +13585,7 @@ def test_pylist_keeps_keys_from_later_rows(tmp_path, operation):
         ds.merge_insert("id").when_matched_update_all().execute(rows)
 
     assert ds.to_table().sort_by("id") == expected
-    assert rows[0] == {"id": 1}
+    assert rows[0] == first
 
 
 def test_pylist_with_schema_ignores_extra_keys(tmp_path):
