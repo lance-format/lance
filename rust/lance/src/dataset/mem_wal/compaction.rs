@@ -62,7 +62,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, ArrayRef, RecordBatch};
-use arrow_row::{OwnedRow, RowConverter, SortField};
+use arrow_row::{RowConverter, SortField};
 use chrono::Utc;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::utils::address::RowAddress;
@@ -87,6 +87,7 @@ pub use lance_table::system_index::mem_wal::{
 use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
 use log::{info, warn};
 use roaring::{RoaringBitmap, RoaringTreemap};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -338,7 +339,8 @@ impl LoadedSsTable {
 /// The keys of a batch, in the row encoding of the primary key.
 struct BatchKeys {
     converter: RowConverter,
-    keys: HashSet<OwnedRow>,
+    /// Row-format bytes of each key, looked up without allocating a row.
+    keys: FxHashSet<Box<[u8]>>,
     /// Hashes of the keys for the commit's exact key set; empty unless asked for.
     hashes: HashSet<u64>,
     io_ms: u64,
@@ -359,7 +361,7 @@ impl BatchKeys {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             converter: RowConverter::new(fields)?,
-            keys: HashSet::new(),
+            keys: FxHashSet::default(),
             hashes: HashSet::new(),
             io_ms: 0,
             build_ms: 0,
@@ -1626,7 +1628,7 @@ async fn join_fragments(
             .ok_or_else(|| Error::internal("scan did not return row addresses"))?
             .as_primitive::<UInt64Type>();
         for row in 0..batch.num_rows() {
-            if keys.keys.contains(&rows.row(row).owned()) {
+            if keys.keys.contains(rows.row(row).as_ref()) {
                 replaced.insert(addrs.value(row));
             }
         }
@@ -1675,7 +1677,7 @@ async fn read_batch_keys(
             let rows = keys.converter.convert_columns(&key_columns)?;
             let names = key_names(&batch, pk_ids.len());
             for row in 0..batch.num_rows() {
-                if keys.keys.insert(rows.row(row).owned()) && with_hashes {
+                if keys.keys.insert(rows.row(row).as_ref().into()) && with_hashes {
                     insert_key_hash(&mut keys.hashes, &batch, row, &names)?;
                 }
             }
@@ -1746,9 +1748,9 @@ async fn resolve_incoming(
                     .as_ref()
                     .is_some_and(|t| t.is_valid(row) && t.value(row));
                 let key = rows.row(row);
-                sstable.key_bytes += key.as_ref().len() as u64;
-                let key = key.owned();
-                if keys.keys.contains(&key) {
+                let key: &[u8] = key.as_ref();
+                sstable.key_bytes += key.len() as u64;
+                if keys.keys.contains(key) {
                     sstable.hidden.insert(offset);
                     continue;
                 }
@@ -1756,7 +1758,7 @@ async fn resolve_incoming(
                     sstable.hidden.insert(offset);
                 }
                 insert_key_hash(&mut keys.hashes, &batch, row, &names)?;
-                keys.keys.insert(key);
+                keys.keys.insert(key.into());
             }
         }
     }
