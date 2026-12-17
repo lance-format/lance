@@ -6631,6 +6631,28 @@ class LanceDataset(pa.dataset.Dataset):
             hnsw_params=hnsw_params,
         )
 
+    def mem_wal_shard_snapshots(self) -> List["mem_wal.ShardSnapshot"]:
+        """Return the flushed state of every MemWAL shard of this dataset.
+
+        Each snapshot is read from the shard's latest manifest and lists its
+        SSTables, except those this version of the dataset records as
+        compacted into the base table. Pass them to
+        `LsmScanner.from_snapshots` with this dataset, or use
+        `LsmScanner.latest`, to read the base table plus every flushed row.
+        Rows still in a writer's MemTable are not included.
+
+        Returns
+        -------
+        list of ShardSnapshot
+            One per shard with a manifest, ordered by shard ID. Empty when
+            MemWAL has not been initialized on this dataset.
+        """
+        from .mem_wal import ShardSnapshot
+
+        return [
+            ShardSnapshot._from_raw(raw) for raw in self._ds.mem_wal_shard_snapshots()
+        ]
+
     def mem_wal_index_details(self) -> Optional[Dict[str, Any]]:
         """Return the MemWAL index details, or ``None`` if not initialized.
 

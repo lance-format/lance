@@ -4595,6 +4595,22 @@ impl Dataset {
     /// `maintain_all_indexes` is what distinguishes maintaining every index
     /// the table has from maintaining none: both leave `maintained_indexes`
     /// empty.
+    fn mem_wal_shard_snapshots(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Vec<crate::mem_wal::PyShardSnapshot>> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
+        let ds = self.ds.clone();
+        let snapshots = rt()
+            .block_on(Some(py), async move { ds.mem_wal_shard_snapshots().await })?
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(snapshots
+            .into_iter()
+            .map(|inner| crate::mem_wal::PyShardSnapshot { inner })
+            .collect())
+    }
+
     fn mem_wal_index_details<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         use lance::dataset::mem_wal::DatasetMemWalExt;
 
