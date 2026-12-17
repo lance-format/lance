@@ -165,7 +165,11 @@ def test_bf16_pandas_to_numpy_from_table(provide_pandas):
     assert with_nulls.to_numpy().tolist() == [bfloat16(1.0), None, bfloat16(4.0)]
     filled = with_nulls.to_numpy(na_value=np.nan)
     assert filled.dtype == bfloat16
-    np.testing.assert_array_equal(filled, np.array([1.0, np.nan, 4.0], dtype=bfloat16))
+    # Compare as float32, which holds every bfloat16 value exactly: NumPy's NaN check
+    # does not treat bfloat16 NaNs as equal.
+    np.testing.assert_array_equal(
+        filled.astype(np.float32), np.array([1.0, np.nan, 4.0], dtype=np.float32)
+    )
     np.testing.assert_array_equal(
         with_nulls.to_numpy(dtype="float32", na_value=np.nan),
         np.array([1.0, np.nan, 4.0], dtype=np.float32),
