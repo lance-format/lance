@@ -1346,7 +1346,9 @@ Data files can be rewritten so there are fewer files. When passing a
 `target_rows_per_fragment` to `dataset.optimize.compact_files(...)`,
 Lance will skip any fragments that are already above that row count, and rewrite
 others. Fragments will be merged according to their fragment ids, so the inherent
-ordering of the data will be preserved.
+ordering of the data will be preserved. See [Compaction Algorithm](compaction.md)
+for details on candidate selection, boundary splitting, source budgets, and
+re-encode vs. binary copy execution.
 
 !!! note
 

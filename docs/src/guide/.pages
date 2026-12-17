@@ -21,6 +21,7 @@ nav:
       - Performance Guide: performance.md
       - Observability: observability.md
       - Update Join Strategies: update_join.md
+      - Compaction Algorithm: compaction.md
     - Advanced and Distributed:
       - Distributed Write: distributed_write.md
       - Distributed Indexing: distributed_indexing.md
