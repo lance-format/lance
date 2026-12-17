@@ -3,12 +3,21 @@
 
 use std::ops::Range;
 
-use lance_select::{RowAddrMask, RowAddrSelection};
+use lance_select::{RowAddrMask, RowAddrSelection, RowSetOps};
 
 use super::bitmap::{self, Bitmap};
 use super::encoded_array::EncodedU64Array;
 use super::runs::HoleRuns;
 use super::segment::U64Segment;
+
+/// Present ranges of `HoleRuns` up to this length probe the fragment bitmap
+/// directly via `contains()` instead of setting up a `RoaringBitmap::range`
+/// iterator. Queries always stay strictly within `runs.present_ranges()`.
+const TINY_PRESENT_RANGE_LEN: u64 = 8;
+
+/// Minimum zero-bit run length in a `RangeWithBitmap` bitmap before invoking
+/// `MaskRangeRuns::advance_to` to skip over missing regions.
+const BITMAP_ZERO_SKIP_MIN_BITS: usize = 64;
 
 /// Merges contiguous offset ranges within a single segment in registers before
 /// pushing to `ranges`, preserving per-segment boundaries.
@@ -192,7 +201,10 @@ fn range_with_bitmap_offsets(
     ranges: &mut Vec<Range<u64>>,
     need_live_len: bool,
 ) -> u64 {
-    if range.is_empty() || bitmap.len() == 0 {
+    let bm_len = bitmap
+        .len()
+        .min((range.end.saturating_sub(range.start)) as usize);
+    if bm_len == 0 {
         return 0;
     }
     let range_start = range.start;
@@ -200,25 +212,48 @@ fn range_with_bitmap_offsets(
     let mut pos = 0usize;
     let mut live_before = 0u64;
     let mut acc = RangeAccumulator::new(ranges);
-    mask.iter_selected_runs_in_range(range.clone())
-        .for_each(|run| {
-            let rel_start = (*run.start() - range_start) as usize;
-            let rel_end_excl = (*run.end() - range_start + 1) as usize;
+    let mut mask_runs =
+        mask.iter_selected_runs_in_range(range_start..(range_start + bm_len as u64));
+
+    while let Some(run) = mask_runs.next() {
+        let rel_start = (*run.start() - range_start) as usize;
+        let rel_end_excl = (*run.end() - range_start + 1) as usize;
+        let live_in_run = bitmap::count_ones_range(bytes, rel_start, rel_end_excl) as u64;
+
+        if live_in_run > 0 {
             if rel_start > pos {
                 live_before += bitmap::count_ones_range(bytes, pos, rel_start) as u64;
             }
-            let live_in_run = bitmap::count_ones_range(bytes, rel_start, rel_end_excl) as u64;
-            if live_in_run > 0 {
-                let start = offset + live_before;
-                acc.push(start, start + live_in_run);
-                live_before += live_in_run;
-            }
+            let start = offset + live_before;
+            acc.push(start, start + live_in_run);
+            live_before += live_in_run;
             pos = rel_end_excl;
-        });
+        }
+
+        // If `rel_end_excl` lands inside a zero byte, skip wide zero-bit runs
+        // in `bitmap` so dense masks inside missing regions do not rescan them.
+        if rel_end_excl < bm_len && bytes[rel_end_excl >> 3] == 0 {
+            let next_live = bitmap::next_set_bit(bytes, bm_len, rel_end_excl);
+            if next_live >= bm_len {
+                if need_live_len && rel_start > pos {
+                    live_before += bitmap::count_ones_range(bytes, pos, rel_start) as u64;
+                }
+                pos = bm_len;
+                break;
+            }
+            if next_live - rel_end_excl >= BITMAP_ZERO_SKIP_MIN_BITS {
+                if rel_start > pos {
+                    live_before += bitmap::count_ones_range(bytes, pos, rel_start) as u64;
+                }
+                pos = next_live;
+                mask_runs.advance_to(range_start + next_live as u64);
+            }
+        }
+    }
     acc.finish();
     if need_live_len {
-        if pos < bitmap.len() {
-            live_before += bitmap::count_ones_range(bytes, pos, bitmap.len()) as u64;
+        if pos < bm_len {
+            live_before += bitmap::count_ones_range(bytes, pos, bm_len) as u64;
         }
         live_before
     } else {
@@ -237,24 +272,100 @@ fn hole_runs_offsets(
     if range.is_empty() || live_len == 0 {
         return 0;
     }
+    if mask.is_select_all() {
+        ranges.push(offset..offset + live_len);
+        return live_len;
+    }
+
     let range_start = range.start;
-    let mut cursor = 0usize;
-    let mut acc = RangeAccumulator::new(ranges);
-    mask.iter_selected_runs_in_range(range.clone())
-        .for_each(|run| {
-            let rel_start = (*run.start() - range_start) as u32;
-            let rel_end_excl = (*run.end() - range_start + 1) as u32;
-            let start = offset + runs.present_before_with_cursor(rel_start, &mut cursor) as u64;
-            let end = offset + runs.present_before_with_cursor(rel_end_excl, &mut cursor) as u64;
-            if start < end {
-                acc.push(start, end);
+    let (Some(first_present), Some(last_present)) = (
+        runs.present_ranges().next(),
+        runs.present_ranges().next_back(),
+    ) else {
+        return 0;
+    };
+    let first_frag = ((range_start + first_present.start as u64) >> 32) as u32;
+    let last_frag = ((range_start + last_present.end as u64 - 1) >> 32) as u32;
+    let (tree, is_allow) = match mask {
+        RowAddrMask::AllowList(tree) => (tree, true),
+        RowAddrMask::BlockList(tree) => (tree, false),
+    };
+
+    // Resolve single-fragment segments in O(1) when the fragment is absent or Full.
+    let mut cached_frag = Some(first_frag);
+    let mut cached_sel = tree.get(&first_frag);
+    if first_frag == last_frag {
+        match cached_sel {
+            None if is_allow => return live_len,
+            None => {
+                ranges.push(offset..offset + live_len);
+                return live_len;
             }
-        });
+            Some(RowAddrSelection::Full) if is_allow => {
+                ranges.push(offset..offset + live_len);
+                return live_len;
+            }
+            Some(RowAddrSelection::Full) => return live_len,
+            Some(RowAddrSelection::Partial(_)) => {}
+        }
+    }
+
+    let mut live_off = offset;
+    let mut acc = RangeAccumulator::new(ranges);
+    for present in runs.present_ranges() {
+        let p_lo = range_start + present.start as u64;
+        let p_len = (present.end - present.start) as u64;
+        let p_hi = p_lo + p_len;
+        let lo_frag = (p_lo >> 32) as u32;
+        let hi_frag = ((p_hi - 1) >> 32) as u32;
+
+        if lo_frag == hi_frag {
+            if cached_frag != Some(lo_frag) {
+                cached_frag = Some(lo_frag);
+                cached_sel = tree.get(&lo_frag);
+            }
+            match cached_sel {
+                None => {
+                    if !is_allow {
+                        acc.push(live_off, live_off + p_len);
+                    }
+                }
+                Some(RowAddrSelection::Full) => {
+                    if is_allow {
+                        acc.push(live_off, live_off + p_len);
+                    }
+                }
+                Some(RowAddrSelection::Partial(bitmap)) if p_len <= TINY_PRESENT_RANGE_LEN => {
+                    for i in 0..p_len {
+                        if bitmap.contains((p_lo + i) as u32) == is_allow {
+                            acc.push(live_off + i, live_off + i + 1);
+                        }
+                    }
+                }
+                Some(RowAddrSelection::Partial(_)) => {
+                    mask.iter_selected_runs_in_range(p_lo..p_hi)
+                        .for_each(|run| {
+                            let start = live_off + (*run.start() - p_lo);
+                            let end = live_off + (*run.end() - p_lo) + 1;
+                            acc.push(start, end);
+                        });
+                }
+            }
+        } else {
+            mask.iter_selected_runs_in_range(p_lo..p_hi)
+                .for_each(|run| {
+                    let start = live_off + (*run.start() - p_lo);
+                    let end = live_off + (*run.end() - p_lo) + 1;
+                    acc.push(start, end);
+                });
+        }
+        live_off += p_len;
+    }
     acc.finish();
     live_len
 }
 
-fn sorted_slice_offsets<T: Copy + Into<u64>>(
+fn slice_offsets<T: Copy + Into<u64>>(
     base: u64,
     values: &[T],
     mask: &RowAddrMask,
@@ -264,58 +375,10 @@ fn sorted_slice_offsets<T: Copy + Into<u64>>(
     if values.is_empty() {
         return;
     }
-    let first = base + values[0].into();
-    let last = base + values[values.len() - 1].into();
-    let mut runs = mask.iter_selected_runs_in_range(first..=last);
-    let mut idx = 0usize;
-    let mut cur_run = runs.next();
-    let mut acc = RangeAccumulator::new(ranges);
-
-    while idx < values.len() {
-        let Some(run) = cur_run.take() else {
-            break;
-        };
-        let (run_start, run_end) = (*run.start(), *run.end());
-        let val = base + values[idx].into();
-        if run_end < val {
-            runs.advance_to(val);
-            cur_run = runs.next();
-            continue;
-        }
-        if val < run_start {
-            idx = gallop_partition_point(values, idx + 1, |&v| base + v.into() < run_start);
-            if idx >= values.len() {
-                break;
-            }
-            let next_val = base + values[idx].into();
-            if next_val > run_end {
-                runs.advance_to(next_val);
-                cur_run = runs.next();
-                continue;
-            }
-        }
-        let match_start = idx;
-        let match_end = if last <= run_end {
-            values.len()
-        } else {
-            gallop_partition_point(values, idx + 1, |&v| base + v.into() <= run_end)
-        };
-        acc.push(offset + match_start as u64, offset + match_end as u64);
-        idx = match_end;
-        if idx < values.len() {
-            cur_run = runs.next();
-        }
+    if mask.is_select_all() {
+        ranges.push(offset..offset + values.len() as u64);
+        return;
     }
-    acc.finish();
-}
-
-fn unsorted_slice_offsets<T: Copy + Into<u64>>(
-    base: u64,
-    values: &[T],
-    mask: &RowAddrMask,
-    offset: u64,
-    ranges: &mut Vec<Range<u64>>,
-) {
     let (tree, is_allow) = match mask {
         RowAddrMask::AllowList(tree) => (tree, true),
         RowAddrMask::BlockList(tree) => (tree, false),
@@ -347,6 +410,9 @@ pub(super) fn mask_to_offset_ranges(
     segments: &[U64Segment],
     mask: &RowAddrMask,
 ) -> Vec<Range<u64>> {
+    if matches!(mask, RowAddrMask::AllowList(tree) if tree.is_empty()) {
+        return Vec::new();
+    }
     let mut offset = 0u64;
     let mut ranges = Vec::new();
     let num_segments = segments.len();
@@ -374,30 +440,16 @@ pub(super) fn mask_to_offset_ranges(
             U64Segment::Ranges { range, runs } => {
                 offset += hole_runs_offsets(range, runs, mask, offset, &mut ranges);
             }
-            U64Segment::SortedArray(array) => {
+            U64Segment::SortedArray(array) | U64Segment::Array(array) => {
                 match array {
                     EncodedU64Array::U16 { base, offsets } => {
-                        sorted_slice_offsets(*base, offsets, mask, offset, &mut ranges)
+                        slice_offsets(*base, offsets, mask, offset, &mut ranges)
                     }
                     EncodedU64Array::U32 { base, offsets } => {
-                        sorted_slice_offsets(*base, offsets, mask, offset, &mut ranges)
+                        slice_offsets(*base, offsets, mask, offset, &mut ranges)
                     }
                     EncodedU64Array::U64(values) => {
-                        sorted_slice_offsets(0, values, mask, offset, &mut ranges)
-                    }
-                }
-                offset += array.len() as u64;
-            }
-            U64Segment::Array(array) => {
-                match array {
-                    EncodedU64Array::U16 { base, offsets } => {
-                        unsorted_slice_offsets(*base, offsets, mask, offset, &mut ranges)
-                    }
-                    EncodedU64Array::U32 { base, offsets } => {
-                        unsorted_slice_offsets(*base, offsets, mask, offset, &mut ranges)
-                    }
-                    EncodedU64Array::U64(values) => {
-                        unsorted_slice_offsets(0, values, mask, offset, &mut ranges)
+                        slice_offsets(0, values, mask, offset, &mut ranges)
                     }
                 }
                 offset += array.len() as u64;
@@ -415,7 +467,7 @@ mod tests {
     use lance_select::{RowAddrMask, RowAddrTreeMap};
 
     use super::*;
-    use crate::rowids::RowIdSequence;
+    use crate::rowids::{RowIdSequence, read_row_ids, write_row_ids};
 
     struct TestRng(u64);
 
@@ -900,6 +952,296 @@ mod tests {
             for (mi, mask) in masks.iter().enumerate() {
                 assert_matches_oracle(&segments, mask, &format!("case={case} mask={mi}"));
             }
+        }
+    }
+
+    #[test]
+    fn test_ranges_xuanwo_overlapping_gap_round_trip() {
+        // Exact repro from PR #12847 review: 8192 pairs of 2-element ranges
+        // folded by `write_row_ids` -> `read_row_ids` into 8192 `Ranges`
+        // segments all spanning the same wide gap `16384..49152`.
+        let mut raw = RowIdSequence(Vec::with_capacity(8192 * 2));
+        for i in 0..8192u64 {
+            raw.0.push(U64Segment::Range((2 * i)..(2 * i + 2)));
+            raw.0
+                .push(U64Segment::Range((49152 + 2 * i)..(49154 + 2 * i)));
+        }
+        let decoded = read_row_ids(&write_row_ids(&raw)).unwrap();
+        assert_eq!(decoded.0.len(), 8192);
+        assert!(
+            decoded
+                .0
+                .iter()
+                .all(|seg| matches!(seg, U64Segment::Ranges { .. }))
+        );
+
+        let alt_gap = RowAddrTreeMap::from_iter((16384u64..49152).step_by(2));
+
+        // 1. Alternating allow-list entirely inside the shared gap: empty output.
+        let allow_gap = RowAddrMask::from_allowed(alt_gap.clone());
+        assert_eq!(decoded.mask_to_offset_ranges(&allow_gap), Vec::new());
+        assert_matches_oracle(&decoded.0, &allow_gap, "xuanwo allow alt gap");
+
+        // 2. Alternating block-list inside the shared gap: all 4 live rows per
+        //    segment selected, coalesced within each segment, separated across
+        //    distinct segments.
+        let block_gap = RowAddrMask::from_block(alt_gap.clone());
+        let expected_all: Vec<Range<u64>> = (0..8192u64).map(|i| (4 * i)..(4 * i + 4)).collect();
+        assert_eq!(decoded.mask_to_offset_ranges(&block_gap), expected_all);
+        assert_matches_oracle(&decoded.0, &block_gap, "xuanwo block alt gap");
+
+        // 3. Alternating gap plus boundary hits before and after the gap.
+        let mut allow_hits_map = alt_gap.clone();
+        for i in [0u64, 1, 17, 4095, 8190, 8191] {
+            allow_hits_map.insert(2 * i + 1);
+            allow_hits_map.insert(49152 + 2 * i);
+        }
+        allow_hits_map.insert(0);
+        allow_hits_map.insert(49152 + 2 * 8191 + 1);
+        assert_matches_oracle(
+            &decoded.0,
+            &RowAddrMask::from_allowed(allow_hits_map),
+            "xuanwo allow hits + gap",
+        );
+
+        // 4. Alternating gap plus blocked live boundary IDs.
+        let mut block_hits_map = alt_gap;
+        for i in [0u64, 100, 8191] {
+            block_hits_map.insert(2 * i);
+            block_hits_map.insert(49152 + 2 * i + 1);
+        }
+        assert_matches_oracle(
+            &decoded.0,
+            &RowAddrMask::from_block(block_hits_map),
+            "xuanwo block hits + gap",
+        );
+    }
+
+    #[test]
+    fn test_ranges_wide_gaps_and_many_present_ranges() {
+        // Leading/trailing holes with wide gap and longer present ranges (> TINY_PRESENT_RANGE_LEN).
+        let small_num_runs_seg = U64Segment::Ranges {
+            range: 100..50_200,
+            runs: HoleRuns::try_new(
+                50_100,
+                vec![0, 50, 49_200, 50_050],
+                vec![10, 49_160, 50_000, 50_100],
+            )
+            .unwrap(),
+        };
+        let alt_wide = RowAddrTreeMap::from_iter((1000u64..49_100).step_by(2));
+        let mut alt_with_edges = alt_wide.clone();
+        alt_with_edges.extend([110u64, 149, 49_260, 49_299, 50_100, 50_149]);
+        for mask in [
+            RowAddrMask::all_rows(),
+            RowAddrMask::allow_nothing(),
+            RowAddrMask::from_allowed(alt_wide.clone()),
+            RowAddrMask::from_block(alt_wide),
+            RowAddrMask::from_allowed(alt_with_edges.clone()),
+            RowAddrMask::from_block(alt_with_edges),
+        ] {
+            assert_matches_oracle(
+                std::slice::from_ref(&small_num_runs_seg),
+                &mask,
+                "ranges wide gap with leading/trailing holes",
+            );
+        }
+
+        // 9-hole Ranges segment with a huge H = 2^31 gap (`live_len = 33`),
+        // queried against a mask filling 32,767 containers inside the gap.
+        let h = 1u64 << 31;
+        let mut nine_hole_ranges = vec![0..1, h..(h + 2), (h + 3)..(h + 5)];
+        for j in 0..7u64 {
+            let s = h + 8 + j * 8;
+            nine_hole_ranges.push(s..(s + 4));
+        }
+        let nine_hole_seg = U64Segment::from_sorted_ranges(&nine_hole_ranges).unwrap();
+        assert_eq!(nine_hole_seg.len(), 33);
+        let mut gap_32k_containers = RowAddrTreeMap::new();
+        gap_32k_containers.insert_range(65_536..h);
+        let mut gap_plus_hits = gap_32k_containers.clone();
+        gap_plus_hits.extend([0u64, h + 1, h + 8 + 6 * 8 + 3]);
+        for mask in [
+            RowAddrMask::all_rows(),
+            RowAddrMask::allow_nothing(),
+            RowAddrMask::from_allowed(gap_32k_containers.clone()),
+            RowAddrMask::from_block(gap_32k_containers),
+            RowAddrMask::from_allowed(gap_plus_hits.clone()),
+            RowAddrMask::from_block(gap_plus_hits),
+        ] {
+            assert_matches_oracle(
+                std::slice::from_ref(&nine_hole_seg),
+                &mask,
+                "ranges 9-hole H=2^31 wide gap",
+            );
+        }
+
+        // Multi-hole wide-gap segments plus leading/trailing holes.
+        let mut multi_hole_segs = Vec::new();
+        for i in 0..8u64 {
+            let rs: Vec<Range<u64>> = (0..17u64)
+                .map(|h| {
+                    let s = h * 4096 + 2 * i;
+                    s..(s + 2)
+                })
+                .collect();
+            multi_hole_segs.push(U64Segment::from_sorted_ranges(&rs).unwrap());
+        }
+        let mut lead_starts = vec![0u32];
+        let mut lead_ends = vec![100u32];
+        for h in 0..12u32 {
+            lead_starts.push(104 + h * 500);
+            lead_ends.push(600 + h * 500);
+        }
+        lead_starts.push(104 + 12 * 500);
+        lead_ends.push(6200);
+        multi_hole_segs.push(U64Segment::Ranges {
+            range: 100_000..106_200,
+            runs: HoleRuns::try_new(6200, lead_starts, lead_ends).unwrap(),
+        });
+
+        let mut multi_alt = RowAddrTreeMap::new();
+        for h in 0..16u64 {
+            let base = h * 4096;
+            for v in ((base + 64)..(base + 4096)).step_by(2) {
+                multi_alt.insert(v);
+            }
+        }
+        for v in (100_000u64..106_200).step_by(3) {
+            multi_alt.insert(v);
+        }
+        let mut multi_alt_hits = multi_alt.clone();
+        multi_alt_hits.extend([0u64, 1, 4096, 16 * 4096 + 1, 100_100, 100_103, 106_103]);
+        for mask in [
+            RowAddrMask::all_rows(),
+            RowAddrMask::allow_nothing(),
+            RowAddrMask::from_allowed(multi_alt.clone()),
+            RowAddrMask::from_block(multi_alt),
+            RowAddrMask::from_allowed(multi_alt_hits.clone()),
+            RowAddrMask::from_block(multi_alt_hits),
+        ] {
+            assert_matches_oracle(&multi_hole_segs, &mask, "ranges multi-hole wide gap");
+        }
+
+        // Many present ranges (20_000 small present runs) x sparse/empty allow
+        // list, all_rows, and sparse block list.
+        let many_rs: Vec<Range<u64>> = (0..20_000u64).map(|k| (4 * k)..(4 * k + 2)).collect();
+        let many_seg = vec![U64Segment::from_sorted_ranges(&many_rs).unwrap()];
+        let masks = [
+            RowAddrMask::allow_nothing(),
+            RowAddrMask::all_rows(),
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(&[999_999u64])),
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(&[0u64])),
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(&[2u64])), // inside hole
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(&[40_001u64])),
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(&[79_997u64])),
+            RowAddrMask::from_block(RowAddrTreeMap::from_iter(&[
+                0u64, 2, 10_000, 10_001, 40_002, 79_997,
+            ])),
+            RowAddrMask::from_block(RowAddrTreeMap::from_iter(1_000u64..5_003)),
+        ];
+        for (i, mask) in masks.iter().enumerate() {
+            assert_matches_oracle(&many_seg, mask, &format!("many_present_ranges mask={i}"));
+        }
+    }
+
+    #[test]
+    fn test_sorted_array_wide_fragment_gap_and_bitmap_zero_skip_oracle() {
+        let boundary = 1_u64 << 32;
+
+        // SortedArray of length 33 spanning 16,384 Full fragments in AllowList
+        // (empty intersection) plus boundary-hit and BlockList variants.
+        let mut wide_frag_vals: Vec<u64> = (0..32u64).collect();
+        wide_frag_vals.push(16_385u64 << 32);
+        let wide_frag_seg = U64Segment::SortedArray(wide_frag_vals.into());
+        let mut full_gap = RowAddrTreeMap::new();
+        for frag in 1..=16_384u32 {
+            full_gap.insert_fragment(frag);
+        }
+        let mut full_gap_plus_hits = full_gap.clone();
+        full_gap_plus_hits.extend([0u64, 15, 31, 16_385u64 << 32]);
+        for mask in [
+            RowAddrMask::all_rows(),
+            RowAddrMask::allow_nothing(),
+            RowAddrMask::from_allowed(full_gap.clone()),
+            RowAddrMask::from_block(full_gap),
+            RowAddrMask::from_allowed(full_gap_plus_hits.clone()),
+            RowAddrMask::from_block(full_gap_plus_hits),
+        ] {
+            assert_matches_oracle(
+                std::slice::from_ref(&wide_frag_seg),
+                &mask,
+                "sorted array 33 across 16k Full fragments",
+            );
+        }
+
+        // Larger SortedArray with duplicates, cross-fragment boundary, and u64::MAX.
+        let mut large_vals: Vec<u64> = (0..40u64).map(|k| k * 3).collect();
+        large_vals.extend([120, 120, 50_000, 50_000, 50_001]);
+        large_vals.extend((0..10u64).map(|k| boundary - 5 + k));
+        large_vals.extend([u64::MAX - 2, u64::MAX, u64::MAX]);
+
+        // RangeWithBitmap segments with wide zero-bit runs (>= 64 bits,
+        // leading zeros, trailing zeros, non-8-aligned length): test both
+        // multi-segment (`need_live_len = true`) and standalone last-segment
+        // (`need_live_len = false`).
+        let mut bm1 = Bitmap::new_empty(1_029);
+        for i in [0usize, 1, 7, 250, 251, 900, 901] {
+            bm1.set(i);
+        }
+        let mut bm2 = Bitmap::new_empty(300);
+        for i in [150usize, 151, 299] {
+            bm2.set(i);
+        }
+        let rwb1 = U64Segment::RangeWithBitmap {
+            range: 10_000..11_029,
+            bitmap: bm1,
+        };
+        let rwb2 = U64Segment::RangeWithBitmap {
+            range: 20_000..20_300,
+            bitmap: bm2,
+        };
+        let segments = vec![
+            rwb1.clone(),
+            rwb2.clone(),
+            U64Segment::SortedArray(large_vals.into()),
+        ];
+
+        let mut alt = RowAddrTreeMap::new();
+        for v in (10_000u64..11_029).step_by(2) {
+            alt.insert(v);
+        }
+        for v in (20_000u64..20_300).step_by(3) {
+            alt.insert(v);
+        }
+        for v in (0u64..250).step_by(2) {
+            alt.insert(v);
+        }
+        alt.insert_range(10_010..10_200); // multi-bit run entirely in zeros
+        alt.insert_range(10_240..10_260); // multi-bit run hitting 250..251 then zeros
+        alt.insert_range(10_950..11_029); // trailing run entirely in zeros
+        alt.insert(50_000);
+        alt.insert(boundary);
+        alt.insert(u64::MAX);
+
+        for mask in [
+            RowAddrMask::all_rows(),
+            RowAddrMask::allow_nothing(),
+            RowAddrMask::from_allowed(alt.clone()),
+            RowAddrMask::from_block(alt),
+        ] {
+            assert_matches_oracle(&segments, &mask, "multi-segment bitmap zero skip + sorted");
+            // Standalone last-segment RangeWithBitmap exercises `need_live_len = false`.
+            assert_matches_oracle(
+                std::slice::from_ref(&rwb1),
+                &mask,
+                "standalone last-segment bitmap zero skip (rwb1)",
+            );
+            assert_matches_oracle(
+                std::slice::from_ref(&rwb2),
+                &mask,
+                "standalone last-segment bitmap zero skip (rwb2)",
+            );
         }
     }
 }

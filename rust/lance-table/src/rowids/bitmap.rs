@@ -45,6 +45,36 @@ pub(super) fn count_ones_range(data: &[u8], start: usize, end: usize) -> usize {
     count
 }
 
+/// Bit index of the first set bit in LSB-first `data` at or after `from_bit`
+/// (below `len`), or `len` if none exists.
+#[inline]
+pub(super) fn next_set_bit(data: &[u8], len: usize, from_bit: usize) -> usize {
+    if from_bit >= len {
+        return len;
+    }
+    let byte_idx = from_bit >> 3;
+    let first_masked = data[byte_idx] & (0xFFu8 << (from_bit & 7));
+    if first_masked != 0 {
+        return ((byte_idx << 3) + first_masked.trailing_zeros() as usize).min(len);
+    }
+    let mut b = byte_idx + 1;
+    let (words, tail) = data[b..].as_chunks::<8>();
+    for chunk in words {
+        let word = u64::from_le_bytes(*chunk);
+        if word != 0 {
+            return ((b << 3) + word.trailing_zeros() as usize).min(len);
+        }
+        b += 8;
+    }
+    for &byte in tail {
+        if byte != 0 {
+            return ((b << 3) + byte.trailing_zeros() as usize).min(len);
+        }
+        b += 1;
+    }
+    len
+}
+
 impl std::fmt::Debug for Bitmap {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "Bitmap {{ data: ")?;
@@ -365,5 +395,36 @@ mod tests {
             let iter_values: Vec<bool> = bitmap.iter().collect();
             assert_eq!(iter_values, values);
         }
+    }
+
+    #[test]
+    fn test_next_set_bit() {
+        assert_eq!(next_set_bit(&[], 0, 0), 0);
+
+        let empty = Bitmap::new_empty(140);
+        for from in [0, 1, 7, 8, 63, 64, 65, 139, 140, 200] {
+            assert_eq!(next_set_bit(empty.bytes(), empty.len(), from), 140);
+        }
+
+        // Single set bits spanning first byte, 8-byte word boundary, and tail.
+        let mut bm = Bitmap::new_empty(141);
+        let bits = [0usize, 7, 8, 63, 64, 65, 127, 128, 140];
+        for &b in &bits {
+            bm.set(b);
+        }
+        for from in 0..=145 {
+            let expected = bits.iter().copied().find(|&b| b >= from).unwrap_or(141);
+            assert_eq!(
+                next_set_bit(bm.bytes(), bm.len(), from),
+                expected,
+                "from={from}"
+            );
+        }
+
+        // Trailing padding bits beyond `len` must be clamped to `len`.
+        let mut padded = Bitmap::new_empty(13);
+        padded.data[1] = 0b1110_0000; // only padding bits 13..16 set
+        assert_eq!(next_set_bit(padded.bytes(), padded.len(), 0), 13);
+        assert_eq!(next_set_bit(padded.bytes(), padded.len(), 12), 13);
     }
 }

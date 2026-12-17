@@ -28,26 +28,20 @@ fn normalize_bounds(bounds: impl RangeBounds<u64>) -> Option<(u64, u64)> {
 }
 
 enum BitmapRunMode {
-    Ranges {
-        queued: Option<RangeInclusive<u32>>,
-    },
-    Values {
-        peeked: Option<u32>,
-        upper_card: u64,
-    },
+    Ranges { queued: Option<RangeInclusive<u32>> },
+    Values { peeked: Option<u32> },
 }
 
 /// Folds maximal `u64` runs from a `BitmapRunMode::Values` fragment iterator.
 ///
-/// Probes briefly before switching to `roaring`'s inlined `Iter::fold()` so
-/// sparse bitmaps with long contiguous runs (even after leading isolated ids)
-/// still transition to `Iter::next_range()` without unfolding millions of ids.
+/// Transitions to `Iter::next_range()` as soon as any run reaches 8
+/// consecutive values, so sparse leading ids followed by a long contiguous
+/// run never unfold elements one by one.
 #[inline]
 fn fold_values_runs<B, F>(
     base: u64,
     mut peeked: Option<u32>,
     mut iter: roaring::bitmap::Iter<'_>,
-    upper_card: u64,
     mut init: B,
     mut f: F,
 ) -> B
@@ -59,17 +53,9 @@ where
     };
     let mut run_start = first;
     let mut run_end = first;
-    let probe_limit: u64 = if upper_card <= 1_000_000 {
-        16
-    } else {
-        u64::MAX
-    };
-    let mut probed = 1u64;
     let mut switched_to_ranges = false;
-    let mut next_after_probe = None;
 
     for v in iter.by_ref() {
-        probed += 1;
         if run_end < u32::MAX && v == run_end + 1 {
             run_end = v;
             if run_end - run_start >= 7 {
@@ -83,10 +69,6 @@ where
             );
             run_start = v;
             run_end = v;
-            if probed >= probe_limit {
-                next_after_probe = Some(v);
-                break;
-            }
         }
     }
 
@@ -114,20 +96,7 @@ where
                 (base | u64::from(run_start))..=(base | u64::from(run_end)),
             );
         }
-        return init;
-    }
-
-    if let Some(next_start) = next_after_probe {
-        let (acc, (s, e)) = iter.fold((init, (next_start, next_start)), |(mut acc, (s, e)), v| {
-            // `v` is strictly greater than `e` in `u32`, so `e + 1` cannot overflow.
-            if v == e + 1 {
-                (acc, (s, v))
-            } else {
-                acc = f(acc, (base | u64::from(s))..=(base | u64::from(e)));
-                (acc, (v, v))
-            }
-        });
-        f(acc, (base | u64::from(s))..=(base | u64::from(e)))
+        init
     } else {
         f(
             init,
@@ -176,35 +145,20 @@ impl<'a> TreeMapRangeRuns<'a> {
         bitmap: &'a RoaringBitmap,
         lo_row: u32,
         hi_row: u32,
-    ) -> Option<Result<RangeInclusive<u64>, CurrentFragment<'a>>> {
-        let card = bitmap.range_cardinality(lo_row..=hi_row);
-        if card == 0 {
-            return None;
-        }
+    ) -> CurrentFragment<'a> {
         let base = u64::from(frag) << 32;
-        let span = u64::from(hi_row) - u64::from(lo_row) + 1;
-        if card == span {
-            return Some(Ok((base | u64::from(lo_row))..=(base | u64::from(hi_row))));
-        }
-        let iter = bitmap.range(lo_row..=hi_row);
-        // Dense ranges (>= 75% set) use `next_range()` directly; sparser ranges
-        // start in `Values` mode so `roaring@0.11`'s `ArrayStore::next_range()`
-        // does not binary-search per isolated element, and transition to
-        // `Ranges` as soon as any run reaches 8 consecutive values.
-        let mode = if card.saturating_mul(4) >= span.saturating_mul(3) {
-            BitmapRunMode::Ranges { queued: None }
-        } else {
-            BitmapRunMode::Values {
-                peeked: None,
-                upper_card: card,
-            }
-        };
-        Some(Err(CurrentFragment::Partial {
+        // Construct the range iterator directly via `bitmap.range` (O(log #containers))
+        // instead of calling `range_cardinality`, which linearly scans every container
+        // in `lo_row..=hi_row` and popcounts up to 2048 words in `BitmapStore::rank`.
+        // Starting in `Values` mode avoids `ArrayStore::next_range()` binary searches
+        // on sparse elements and transitions to `Ranges` as soon as any run reaches 8
+        // consecutive values.
+        CurrentFragment::Partial {
             frag,
             base,
-            iter,
-            mode,
-        }))
+            iter: bitmap.range(lo_row..=hi_row),
+            mode: BitmapRunMode::Values { peeked: None },
+        }
     }
 
     fn new(map: &'a RowAddrTreeMap, range: impl RangeBounds<u64>) -> Self {
@@ -228,11 +182,7 @@ impl<'a> TreeMapRangeRuns<'a> {
                     iter.pending = Some(lo..=hi);
                 }
                 Some(RowAddrSelection::Partial(bitmap)) => {
-                    match Self::init_partial(lo_frag, bitmap, lo as u32, hi as u32) {
-                        Some(Ok(full_run)) => iter.pending = Some(full_run),
-                        Some(Err(partial)) => iter.current = partial,
-                        None => {}
-                    }
+                    iter.current = Self::init_partial(lo_frag, bitmap, lo as u32, hi as u32);
                 }
                 None => {}
             }
@@ -311,81 +261,93 @@ impl<'a> TreeMapRangeRuns<'a> {
         }
     }
 
-    #[inline]
-    fn next_raw_run(&mut self) -> Option<RangeInclusive<u64>> {
+    #[cold]
+    #[inline(never)]
+    fn next_fragment_run(&mut self) -> Option<RangeInclusive<u64>> {
         loop {
-            match &mut self.current {
-                CurrentFragment::Partial {
-                    base, iter, mode, ..
-                } => match mode {
-                    BitmapRunMode::Ranges { queued } => {
-                        if let Some(run) = queued.take().or_else(|| iter.next_range()) {
-                            let start = *base | u64::from(*run.start());
-                            let end = *base | u64::from(*run.end());
-                            return Some(start..=end);
-                        }
-                        self.current = CurrentFragment::Empty;
-                    }
-                    BitmapRunMode::Values { peeked, .. } => {
-                        let Some(first) = peeked.take().or_else(|| iter.next()) else {
-                            self.current = CurrentFragment::Empty;
-                            continue;
-                        };
-                        let mut end = first;
-                        for v in iter.by_ref() {
-                            if end < u32::MAX && v == end + 1 {
-                                end = v;
-                                if end - first >= 7 {
-                                    let queued = match iter.next_range() {
-                                        Some(nr) if end < u32::MAX && *nr.start() == end + 1 => {
-                                            end = *nr.end();
-                                            None
-                                        }
-                                        other => other,
-                                    };
-                                    *mode = BitmapRunMode::Ranges { queued };
-                                    break;
-                                }
-                            } else {
-                                *peeked = Some(v);
-                                break;
-                            }
-                        }
-                        return Some((*base | u64::from(first))..=(*base | u64::from(end)));
-                    }
-                },
-                CurrentFragment::Empty => {
-                    let fragments = self.fragments.as_mut()?;
-                    let Some((&frag, selection)) = fragments.next() else {
-                        self.fragments = None;
-                        self.next_frag_min = None;
-                        return None;
-                    };
-                    self.next_frag_min = frag.checked_add(1);
-                    let lo_frag = (self.lo >> 32) as u32;
-                    let hi_frag = (self.hi >> 32) as u32;
-                    let frag_lo = if frag == lo_frag { self.lo as u32 } else { 0 };
-                    let frag_hi = if frag == hi_frag {
-                        self.hi as u32
-                    } else {
-                        u32::MAX
-                    };
-                    let base = u64::from(frag) << 32;
-                    match selection {
-                        RowAddrSelection::Full => {
-                            return Some((base | u64::from(frag_lo))..=(base | u64::from(frag_hi)));
-                        }
-                        RowAddrSelection::Partial(bitmap) => {
-                            match Self::init_partial(frag, bitmap, frag_lo, frag_hi) {
-                                Some(Ok(full_run)) => return Some(full_run),
-                                Some(Err(partial)) => self.current = partial,
-                                None => {}
-                            }
-                        }
+            let fragments = self.fragments.as_mut()?;
+            let Some((&frag, selection)) = fragments.next() else {
+                self.fragments = None;
+                self.next_frag_min = None;
+                return None;
+            };
+            self.next_frag_min = frag.checked_add(1);
+            let lo_frag = (self.lo >> 32) as u32;
+            let hi_frag = (self.hi >> 32) as u32;
+            let frag_lo = if frag == lo_frag { self.lo as u32 } else { 0 };
+            let frag_hi = if frag == hi_frag {
+                self.hi as u32
+            } else {
+                u32::MAX
+            };
+            let base = u64::from(frag) << 32;
+            match selection {
+                RowAddrSelection::Full => {
+                    return Some((base | u64::from(frag_lo))..=(base | u64::from(frag_hi)));
+                }
+                RowAddrSelection::Partial(bitmap) => {
+                    self.current = Self::init_partial(frag, bitmap, frag_lo, frag_hi);
+                    if let Some(run) = self.next_in_current() {
+                        return Some(run);
                     }
                 }
             }
         }
+    }
+
+    #[inline]
+    fn next_in_current(&mut self) -> Option<RangeInclusive<u64>> {
+        match &mut self.current {
+            CurrentFragment::Partial {
+                base, iter, mode, ..
+            } => match mode {
+                BitmapRunMode::Ranges { queued } => {
+                    if let Some(run) = queued.take().or_else(|| iter.next_range()) {
+                        let start = *base | u64::from(*run.start());
+                        let end = *base | u64::from(*run.end());
+                        return Some(start..=end);
+                    }
+                    self.current = CurrentFragment::Empty;
+                    None
+                }
+                BitmapRunMode::Values { peeked, .. } => {
+                    let Some(first) = peeked.take().or_else(|| iter.next()) else {
+                        self.current = CurrentFragment::Empty;
+                        return None;
+                    };
+                    let mut end = first;
+                    for v in iter.by_ref() {
+                        if end < u32::MAX && v == end + 1 {
+                            end = v;
+                            if end - first >= 7 {
+                                let queued = match iter.next_range() {
+                                    Some(nr) if end < u32::MAX && *nr.start() == end + 1 => {
+                                        end = *nr.end();
+                                        None
+                                    }
+                                    other => other,
+                                };
+                                *mode = BitmapRunMode::Ranges { queued };
+                                break;
+                            }
+                        } else {
+                            *peeked = Some(v);
+                            break;
+                        }
+                    }
+                    Some((*base | u64::from(first))..=(*base | u64::from(end)))
+                }
+            },
+            CurrentFragment::Empty => None,
+        }
+    }
+
+    #[inline]
+    fn next_raw_run(&mut self) -> Option<RangeInclusive<u64>> {
+        if let Some(run) = self.next_in_current() {
+            return Some(run);
+        }
+        self.next_fragment_run()
     }
 }
 
@@ -394,7 +356,11 @@ impl Iterator for TreeMapRangeRuns<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let first = self.pending.take().or_else(|| self.next_raw_run())?;
+        let first = if self.pending.is_some() {
+            self.pending.take()?
+        } else {
+            self.next_raw_run()?
+        };
         let (start, mut end) = (*first.start(), *first.end());
         // Within one fragment, raw runs are already maximal and non-adjacent,
         // so only a run ending at `u32::MAX` can touch the next fragment.
@@ -448,8 +414,8 @@ impl Iterator for TreeMapRangeRuns<'_> {
                         );
                     }
                 }
-                BitmapRunMode::Values { peeked, upper_card } => {
-                    init = fold_values_runs(base, peeked, iter, upper_card, init, f);
+                BitmapRunMode::Values { peeked } => {
+                    init = fold_values_runs(base, peeked, iter, init, f);
                 }
             }
         }
@@ -1065,5 +1031,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_empty_partial_fragments_and_wide_container_range() {
+        // Fragment 0 has partial values outside the query window, Fragment 1 has
+        // values inside, Fragment 2 is empty within the window, Fragment 3 is Full.
+        let mut map = RowAddrTreeMap::new();
+        map.insert(5);
+        map.insert((1_u64 << 32) | 10);
+        map.insert((1_u64 << 32) | 11);
+        map.insert((2_u64 << 32) | 100);
+        map.insert_fragment(3);
+
+        let lo = 1000_u64;
+        let hi = (3_u64 << 32) | 20;
+        let allow = RowAddrMask::from_allowed(map.clone());
+        assert_eq!(
+            allow
+                .iter_selected_runs_in_range(lo..=hi)
+                .collect::<Vec<_>>(),
+            vec![
+                ((1_u64 << 32) | 10)..=((1_u64 << 32) | 11),
+                ((2_u64 << 32) | 100)..=((2_u64 << 32) | 100),
+                (3_u64 << 32)..=((3_u64 << 32) | 20),
+            ]
+        );
+        // Single-fragment query hitting a non-empty fragment with an empty subrange.
+        assert!(allow.iter_selected_runs_in_range(100..200).next().is_none());
+        let block = RowAddrMask::from_block(map);
+        assert_eq!(
+            block
+                .iter_selected_runs_in_range(100..200)
+                .collect::<Vec<_>>(),
+            vec![100..=199]
+        );
+
+        // Wide query spanning many containers in one fragment: verify exact runs
+        // and advance_to across containers without scanning intermediate ones.
+        let mut wide = RowAddrTreeMap::new();
+        for c in 0..200u64 {
+            wide.insert(c * 65_536 + 7);
+        }
+        let allow_wide = RowAddrMask::from_allowed(wide);
+        let mut it = allow_wide.iter_selected_runs_in_range(0..=(200 * 65_536));
+        assert_eq!(it.next(), Some(7..=7));
+        it.advance_to(199 * 65_536);
+        assert_eq!(it.next(), Some((199 * 65_536 + 7)..=(199 * 65_536 + 7)));
+        assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn test_fold_many_isolated_prefix_then_long_contiguous_run() {
+        // 16 isolated elements followed by a 917,504-element contiguous run
+        // within a < 1M span: `fold` must still transition to `next_range()`
+        // instead of unfolding the contiguous run element by element.
+        let mut bm = RoaringBitmap::new();
+        for v in (0u32..32).step_by(2) {
+            bm.insert(v);
+        }
+        bm.insert_range(65_536..983_040);
+        bm.optimize();
+
+        let mut map = RowAddrTreeMap::new();
+        map.insert_bitmap(0, bm);
+
+        let mut expected_allow: Vec<RangeInclusive<u64>> =
+            (0u64..32).step_by(2).map(|v| v..=v).collect();
+        expected_allow.push(65_536..=983_039);
+
+        let allow = RowAddrMask::from_allowed(map.clone());
+        assert_eq!(
+            allow
+                .iter_selected_runs_in_range(0..983_040)
+                .collect::<Vec<_>>(),
+            expected_allow
+        );
+        assert_eq!(collect_via_for_each(&allow, 0..983_040), expected_allow);
+
+        let mut expected_block: Vec<RangeInclusive<u64>> =
+            (1u64..31).step_by(2).map(|v| v..=v).collect();
+        expected_block.push(31..=65_535);
+        let block = RowAddrMask::from_block(map);
+        assert_eq!(
+            block
+                .iter_selected_runs_in_range(0..983_040)
+                .collect::<Vec<_>>(),
+            expected_block
+        );
+        assert_eq!(collect_via_for_each(&block, 0..983_040), expected_block);
     }
 }
