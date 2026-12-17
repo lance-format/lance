@@ -28,7 +28,9 @@ use crate::dataset::mem_wal::ShardManifestStore;
 use crate::dataset::mem_wal::util::{mem_wal_path, parse_bit_reversed_filename, shard_wal_path};
 
 /// Margin subtracted from the oldest uncompacted MemWAL timestamp to absorb
-/// clock skew between writers and object storage, plus in-flight blob uploads.
+/// writer/storage clock skew and the bounded delay between `_blobs/` upload
+/// completion and WAL entry persistence (default `max_wal_flush_interval` is
+/// 100ms).
 pub(super) const CLOCK_SKEW_MARGIN: TimeDelta = TimeDelta::hours(1);
 
 /// Snapshot of MemWAL `_blobs/` protection computed for one cleanup owner.

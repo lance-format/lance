@@ -163,10 +163,12 @@ SSTable holds, as the writer's MemTable accounted for it at flush:
   variable-length key.
 - `oldest_write_millis`: earliest write wall-clock time covered by the SSTable,
   in UTC milliseconds since the Unix epoch. Writers record it from the clock on
-  the MemTable's first write, or recover it from the oldest replayed WAL entry
-  after a crash. Base-table cleanup uses `oldest_write_millis` together with
-  unflushed WAL entry modification times to bound the age of uncompacted managed
-  blobs under `_blobs/` (see [Blob v2 Garbage Collection](blob.md#garbage-collection)).
+  the MemTable's first write, or recover it from the oldest replayed WAL entry's
+  modification time after a crash. Base-table cleanup uses `oldest_write_millis`
+  together with unflushed WAL entry modification times and a one-hour margin
+  (covering clock skew and the bounded delay between `_blobs/` upload completion
+  and WAL entry persistence) to protect uncompacted managed blobs under
+  `_blobs/` (see [Blob v2 Garbage Collection](blob.md#garbage-collection)).
 
 The size fields are estimates of payload, not bounds on what reading the SSTable
 costs: they exclude the per-array structure a reader materializes, and

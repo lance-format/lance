@@ -57,6 +57,9 @@ pub struct ShardWriterConfig {
     /// WAL buffer will be flushed after this duration even if size threshold
     /// hasn't been reached. This ensures bounded data loss window in non-durable mode
     /// and prevents accumulating too much data before flushing to object storage.
+    /// Base-table `_blobs/` cleanup also relies on WAL persistence completing well
+    /// within its 1-hour MemWAL watermark margin, so keep this interval well below
+    /// 1 hour on tables with managed blobs.
     /// Default: 100ms
     pub max_wal_flush_interval: Option<Duration>,
 
