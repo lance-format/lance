@@ -138,7 +138,8 @@ impl Fixture {
 
     /// Flush `rows` as generation `generation` of the fixture's shard.
     async fn sstable(&self, generation: u64, rows: &[(i32, Option<&str>)]) -> SsTable {
-        flush(&self.base().await, self.shard_id, generation, ops(rows)).await
+        let base = self.base().await;
+        flush(&base, self.shard_id, generation, ops(rows)).await
     }
 
     async fn base(&self) -> Arc<Dataset> {
@@ -1279,13 +1280,8 @@ async fn test_passes_of_two_shards_commit_without_conflict() {
         .sstable(1, &[(1, Some("a_1")), (3, Some("a_3"))])
         .await;
     let other = Uuid::new_v4();
-    let other_gen1 = flush(
-        &fixture.base().await,
-        other,
-        1,
-        ops(&[(2, Some("b_2")), (4, Some("b_4"))]),
-    )
-    .await;
+    let base = fixture.base().await;
+    let other_gen1 = flush(&base, other, 1, ops(&[(2, Some("b_2")), (4, Some("b_4"))])).await;
     let first = plan_for(&fixture, fixture.base().await, vec![gen1])
         .plan()
         .await

@@ -139,7 +139,7 @@ impl Generation {
         assert!(!mem_wal_owned.is_empty());
         let sidecar_dir = std::path::Path::new(fixture.tmpdir.as_str())
             .join("my_db")
-            .join(remove_prefix(&sidecars[0].parent().unwrap(), base).as_ref());
+            .join(remove_prefix(&sidecars[0].parent().unwrap(), base).to_string());
         Self {
             shard,
             data_file: data_file.clone(),
