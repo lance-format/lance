@@ -699,12 +699,7 @@ async fn test_table_name_with_path_escaped_characters(
     let mut drop_request = DropTableRequest::new();
     drop_request.id = id;
     namespace.drop_table(drop_request).await.unwrap();
-    // With a manifest, the drop deletes the directory at `join_location`, which
-    // keeps the raw name and so misses the percent-encoded in-memory directory
-    // (as on main). Directory listing then still finds that directory.
-    if !(in_memory && manifest_enabled) {
-        assert!(namespace.table_exists(exists_request).await.is_err());
-    }
+    assert!(namespace.table_exists(exists_request).await.is_err());
     if !in_memory {
         assert!(!temp_dir.join(format!("{table_name}.lance")).exists());
     }
