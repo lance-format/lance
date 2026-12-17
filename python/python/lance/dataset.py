@@ -7026,7 +7026,8 @@ def write_dataset(
         Each string must match exactly one registered base, either by its
         name (e.g., "primary", "archive") or by its path URI (e.g.,
         "s3://bucket1/data"). A string that matches more than one base is
-        rejected.
+        rejected. A string equal to the dataset URI targets the dataset's
+        primary storage.
 
         **CREATE mode**: References must match bases in `initial_bases`
         **APPEND/OVERWRITE modes**: References must match bases in the existing manifest
