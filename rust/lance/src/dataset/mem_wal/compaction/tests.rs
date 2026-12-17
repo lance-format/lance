@@ -1005,7 +1005,7 @@ async fn test_an_abandoned_plan_s_base_goes_when_another_batch_covers_it() {
         .unwrap()
         .unwrap();
     let abandoned_results = run_tasks(&fixture, &abandoned).await;
-    assert!(generation_base(&fixture, &fixture.base().await, &gen1).is_some());
+    assert!(generation_base(&fixture, fixture.base().await.as_ref(), &gen1).is_some());
 
     // Generation 2 supersedes every row of generation 1, so a batch of both
     // adopts nothing from generation 1 and never references its base.
@@ -1039,7 +1039,7 @@ async fn test_a_plan_s_base_goes_when_merge_insert_compaction_covers_it() {
         .unwrap()
         .unwrap();
     let results = run_tasks(&fixture, &plan).await;
-    assert!(generation_base(&fixture, &fixture.base().await, &gen1).is_some());
+    assert!(generation_base(&fixture, fixture.base().await.as_ref(), &gen1).is_some());
 
     // The shard switches to merge-insert compaction, which advances the
     // watermark without referencing the generation's base.
