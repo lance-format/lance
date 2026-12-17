@@ -2209,7 +2209,7 @@ async fn managed_cleanup_cascade_shares_scan_budget(#[case] action: CleanupActio
     assert_eq!(branches.len(), 2);
     assert_ne!(branches[0].1, branches[1].1);
     assert_eq!(
-        task.expiring_branch_sources(&branches, &legacy_expiry(&task))
+        task.expiring_branch_sources(&branches, &legacy_expiry(&task), None)
             .await
             .unwrap()
             .len(),

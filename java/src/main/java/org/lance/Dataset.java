@@ -42,10 +42,12 @@ import org.lance.ipc.FtsQueryOptions;
 import org.lance.ipc.FullTextQuery;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
+import org.lance.memwal.CompactByReferenceResult;
 import org.lance.memwal.InitializeMemWalParams;
 import org.lance.memwal.MemWalIndexDetails;
 import org.lance.memwal.ShardWriter;
 import org.lance.memwal.ShardWriterConfig;
+import org.lance.memwal.SsTable;
 import org.lance.merge.MergeInsertAnalysis;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.MergeInsertResult;
@@ -3459,6 +3461,42 @@ public class Dataset implements Closeable {
   }
 
   private native MemWalIndexDetails nativeMemWalIndexDetails();
+
+  /**
+   * Compact the oldest batch of a shard's SSTables into this table by reference, in one commit.
+   *
+   * <p>Each SSTable's data file joins the table where it lies, as a new fragment, instead of being
+   * rewritten. Rows whose primary key a newer generation holds, and tombstones, are hidden with
+   * deletion vectors, and table rows holding an incoming key are deleted. The same commit records
+   * the shard as compacted through the batch's newest generation.
+   *
+   * <p>A batch takes the oldest requested SSTables while their primary keys fit the batch limits
+   * (32 SSTables, 2^22 keys, 256 MiB of keys). Call again while the result reports remaining
+   * SSTables.
+   *
+   * @param dirId the MemWAL's directory id, from {@link #memWalIndexDetails}
+   * @param shardId UUID string of the shard
+   * @param sstables the SSTables to compact; generations already compacted are skipped, and the
+   *     rest must follow the shard's compaction watermark without gaps
+   * @param adoptIndexes whether to add compatible scalar index segments of the SSTables to the
+   *     table's indexes
+   * @return what the pass did
+   * @throws UnsupportedOperationException when the pass cannot be done by reference, for example on
+   *     a table with stable row ids
+   */
+  public CompactByReferenceResult compactSsTablesByReference(
+      String dirId, String shardId, List<SsTable> sstables, boolean adoptIndexes) {
+    Preconditions.checkNotNull(dirId, "dirId must not be null");
+    Preconditions.checkNotNull(shardId, "shardId must not be null");
+    Preconditions.checkNotNull(sstables, "sstables must not be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeCompactSsTablesByReference(dirId, shardId, sstables, adoptIndexes);
+    }
+  }
+
+  private native CompactByReferenceResult nativeCompactSsTablesByReference(
+      String dirId, String shardId, List<SsTable> sstables, boolean adoptIndexes);
 
   /**
    * Get a {@link ShardWriter} for the specified shard.

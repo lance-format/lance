@@ -30,6 +30,7 @@ use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::bitmap_to_ranges;
 use lance_table::format::Fragment;
 use lance_table::rowids::compute_row_offset_array;
+use roaring::RoaringBitmap;
 
 use crate::fragment::{BaseSchedulers, FragmentReadContext};
 use crate::rowids::resolve_take_row_ids;
@@ -399,7 +400,13 @@ impl<'a> TableView<'a> {
 
             let row_addr_col = UInt64Array::from(row_addrs.into_owned());
             if with_row_offset && batch.column_by_name(ROW_OFFSET).is_none() {
-                let offsets = self.fragment_row_offsets().await?;
+                // Only fragments holding taken rows need their deletion vectors.
+                let fragment_ids = row_addr_col
+                    .values()
+                    .iter()
+                    .map(|&addr| RowAddress::new_from_u64(addr).fragment_id())
+                    .collect::<RoaringBitmap>();
+                let offsets = self.fragment_row_offsets(Some(&fragment_ids)).await?;
                 let row_offset_col = compute_row_offset_array(&row_addr_col, &offsets)?;
                 batch = batch.try_with_column(
                     Field::new(ROW_OFFSET, DataType::UInt64, false),

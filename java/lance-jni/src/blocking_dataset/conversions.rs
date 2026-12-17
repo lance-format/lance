@@ -28,6 +28,7 @@ impl FromJObjectWithEnv<BasePath> for JObject<'_> {
             name,
             path,
             is_dataset_root,
+            remove_when_unreferenced: false,
         })
     }
 }

@@ -44,6 +44,7 @@
 //! when the manifest carries no MemWAL or another one.
 
 mod api;
+pub mod compaction;
 mod hnsw;
 pub mod index;
 mod manifest;
@@ -288,6 +289,12 @@ pub fn reconcile_batches(
 pub use api::{
     DatasetMemWalExt, InitializeMemWalBuilder, validate_maintained_indexes,
     validate_maintained_indexes_with,
+};
+pub use compaction::{
+    ByReferenceCompactionPlan, ByReferenceCompactionTask, ByReferenceTaskResult,
+    ByReferenceTaskStats, CompactByReferenceOutcome, CompactByReferenceStats,
+    CompactByReferenceTimings, CompactSsTablesByReference, KeysSource,
+    commit_compaction_by_reference,
 };
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};
 pub use manifest::ShardManifestStore;

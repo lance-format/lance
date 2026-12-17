@@ -72,7 +72,7 @@ pub(super) use error::ApplyResult;
 
 /// The field id written into a data file's field list once the file no longer
 /// backs that field. A file whose every slot is tombstoned is dropped.
-pub(super) const TOMBSTONED_FIELD: i32 = -2;
+pub const TOMBSTONED_FIELD: i32 = -2;
 
 /// The largest fragment id a manifest can record: its high-water mark is a
 /// `u32`, so an id past it could be handed out again.
@@ -197,8 +197,16 @@ impl ReadMarks {
     }
 }
 
+/// The highest base ID bound so far: a removed base's ID stays covered by
+/// `max_allocated_base_id`, so it is never minted again.
 fn max_base_id(manifest: &Manifest) -> u32 {
-    manifest.base_paths.keys().max().copied().unwrap_or(0)
+    manifest
+        .base_paths
+        .keys()
+        .copied()
+        .chain(manifest.max_allocated_base_id)
+        .max()
+        .unwrap_or(0)
 }
 
 fn reject_unsupported_build_config(

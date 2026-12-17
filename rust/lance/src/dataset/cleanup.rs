@@ -23,6 +23,12 @@
 //!   retention period.
 //! * Local object-store staging files - Files ending in `#<digits>` left by
 //!   interrupted writes are deleted after the unverified-file retention period.
+//! * MemWAL SSTable data files - Once the compaction watermark and every user
+//!   index's catch-up watermark cover a generation, the data files and blob
+//!   sidecars under its `data/` directory belong to the base table. They are
+//!   deleted after the unverified-file retention period once no retained
+//!   manifest references them. The rest of the generation directory is left
+//!   to the MemWAL garbage collector.
 //!
 //! It is also difficult to distinguish between a data/tx/idx file which was
 //! leftover from an abandoned transaction and a data file which is part
@@ -42,6 +48,7 @@
 
 mod branches;
 mod deletion;
+pub mod distributed;
 mod expiry;
 mod external_merge;
 mod file_verdict;
@@ -50,6 +57,7 @@ mod inventory;
 pub use inventory::{InventoryEntry, InventoryStream};
 mod locations;
 pub(super) use locations::is_local_scheme;
+mod mem_wal_files;
 pub(super) use managed_blobs::payload_key;
 mod managed_blobs;
 mod policy;
@@ -77,7 +85,7 @@ use lance_core::{
 use lance_io::object_store::ObjectStore;
 use lance_table::{
     format::{IndexMetadata, Manifest, is_detached_version},
-    io::commit::ManifestNamingScheme,
+    io::commit::{ManifestLocation, ManifestNamingScheme},
 };
 use object_store::path::Path;
 use std::{
@@ -101,6 +109,9 @@ struct ReferencedFiles {
     /// fragment-reuse-index entries. Resolved from
     /// [`CleanupInspection::frag_reuse_entries`] before deletion decisions.
     frag_reuse_map_ids: HashSet<String>,
+    /// Data files adopted from MemWAL generations, relative to the table root
+    /// (`<mem_wal_dir>/<shard>/<generation>/data/<file>.lance`).
+    mem_wal_data_paths: HashSet<Path>,
 }
 
 #[derive(Default)]
@@ -109,6 +120,12 @@ struct BaseDataReferences {
     bases_with_different_path_encoding: HashMap<u32, Arc<ObjectStore>>,
     local_external_data: Vec<((String, u32), LocalExternalData)>,
     skip_local_data_gc: bool,
+    /// MemWAL generation data directories, relative to the table root, by base ID.
+    mem_wal_dirs: HashMap<u32, Path>,
+    /// MemWAL directories under the table root that this manifest's bases name.
+    mem_wal_dir_names: HashSet<String>,
+    /// A retained MemWAL base could not be mapped under the table root.
+    skip_mem_wal_gc: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -185,7 +202,7 @@ pub struct CleanupReferencedBranch {
     pub cleanup_candidate: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CleanupFileKind {
     Manifest,
     Data,
@@ -322,6 +339,7 @@ impl CleanupRunResult {
 enum CleanupAction {
     Execute,
     CascadePreflight,
+    DistributedScan,
     Explain { max_candidate_files: usize },
 }
 
@@ -333,7 +351,7 @@ impl CleanupAction {
     fn candidate_file_limit(self) -> Option<usize> {
         match self {
             Self::Execute => None,
-            Self::CascadePreflight => Some(0),
+            Self::CascadePreflight | Self::DistributedScan => Some(0),
             Self::Explain {
                 max_candidate_files,
             } => Some(max_candidate_files),
@@ -370,8 +388,8 @@ fn staging_manifest_version(relative_path: &Path) -> Option<u64> {
     })
 }
 
-#[derive(Debug)]
 struct DeleteExecution {
+    fence: Option<Arc<dyn distributed::CleanupDeleteFence>>,
     concurrency: usize,
     permits: tokio::sync::Semaphore,
     limiter: Option<tokio::sync::Mutex<tokio::time::Interval>>,
@@ -470,8 +488,16 @@ struct CleanupInspection {
     /// referenced by at least one manifest file (potentially an old one) and
     /// so we know that they are not part of an ongoing operation.
     verified_files: ReferencedFiles,
+    /// The distributed scan could not convey all retained local directories.
+    skip_empty_dir_prune: bool,
     /// A retained local base reference could not be mapped to a physical path.
     skip_local_data_gc: bool,
+    /// A retained MemWAL base could not be mapped under the table root, so
+    /// files under MemWAL directories cannot be proven unreferenced.
+    skip_mem_wal_gc: bool,
+    /// MemWAL directories under the table root named by a base of any
+    /// inspected manifest, including bases the current manifest removed.
+    mem_wal_dir_names: HashSet<String>,
     /// Retained files in external local directories may be symlink aliases.
     local_external_data: HashMap<(String, u32), LocalExternalData>,
     /// Track tagged old versions in case we want to raise a `CleanupError`.
@@ -520,11 +546,11 @@ impl CleanupInspection {
     /// threshold, since files no manifest references can be newer than the floor.
     /// Only meaningful when `delete_unverified` is off: the fast path in
     /// `process_manifest_file` does not record commit times.
-    fn listing_unmodified_since(&self) -> Option<DateTime<Utc>> {
-        match (
-            self.earliest_retained_manifest_time,
-            self.latest_deleted_manifest_time,
-        ) {
+    fn listing_unmodified_since(
+        earliest_retained: Option<DateTime<Utc>>,
+        latest_deleted: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
+        match (earliest_retained, latest_deleted) {
             (Some(retained), Some(deleted)) if deleted > retained => None,
             (retained, _) => retained,
         }
@@ -814,6 +840,18 @@ impl<'a> CleanupOperation<'a> {
     }
 }
 
+struct DiscoverySnapshot<'a> {
+    branches: &'a HashMap<String, super::refs::BranchContents>,
+    locations: &'a [ManifestLocation],
+}
+
+struct Discovery {
+    expiry: VersionExpiry,
+    verification_threshold: DateTime<Utc>,
+    referenced_branches: Vec<(String, u64)>,
+    expiring_sources: HashSet<u64>,
+}
+
 impl<'a> CleanupTask<'a> {
     fn new(operation: &CleanupOperation<'a>, action: CleanupAction) -> Result<Self> {
         let track_removed_manifests = operation.policy.clean_referenced_branches;
@@ -850,13 +888,16 @@ impl<'a> CleanupTask<'a> {
                  check out an attached version of the dataset first"
             )));
         }
-        if action.deletes_files() && delete_execution.is_none() {
+        if !action.deletes_files() {
+            delete_execution = None;
+        } else if delete_execution.is_none() {
             let concurrency = operation
                 .delete_concurrency
                 .unwrap_or_else(|| operation.dataset.table_state.object_store.io_parallelism());
             validate_delete_concurrency(concurrency)?;
             delete_execution = Some(Arc::new(DeleteExecution {
                 concurrency,
+                fence: None,
                 permits: tokio::sync::Semaphore::new(concurrency),
                 limiter: create_delete_limiter(
                     operation
@@ -896,6 +937,14 @@ impl<'a> CleanupTask<'a> {
         })
     }
 
+    fn cascade_preflight(&self) -> Self {
+        Self {
+            action: CleanupAction::CascadePreflight,
+            delete_execution: None,
+            ..self.clone()
+        }
+    }
+
     async fn run(self) -> Result<CleanupRunResult> {
         // Read all tag authorities before a cascade can delete a descendant's files.
         let tags = RetentionTags::resolve(self.dataset).await?;
@@ -908,8 +957,12 @@ impl<'a> CleanupTask<'a> {
         telemetry::describe_metrics();
         let _total = telemetry::PhaseTimer::start("total");
         self.tags = tags;
-        let (expiry, verification_threshold, referenced_branches, expiring_sources) =
-            self.discover().await?;
+        let Discovery {
+            expiry,
+            verification_threshold,
+            referenced_branches,
+            expiring_sources,
+        } = self.discover_at(utc_now(), None).await?;
         let mut final_result = CleanupRunResult::default();
         let candidate_file_limit = self.action.candidate_file_limit();
         if self.include_referenced_branches || self.policy.clean_referenced_branches {
@@ -933,15 +986,7 @@ impl<'a> CleanupTask<'a> {
                 let _phase = telemetry::PhaseTimer::start("cascade");
                 let mut datasets = Vec::new();
                 for (name, _) in cascade_candidates {
-                    let table = self
-                        .dataset
-                        .table_view()
-                        .checkout_branch_with_manifest_observer(
-                            &name,
-                            telemetry::record_manifest_open,
-                        )
-                        .await?;
-                    datasets.push(Dataset::from_table(table, self.dataset.session()));
+                    datasets.push(branches::checkout(self.dataset, &name).await?);
                 }
                 // Resolve descendants first. Each ancestor must ignore the manifests
                 // planned for removal even though they stay on disk until step 3.
@@ -968,18 +1013,19 @@ impl<'a> CleanupTask<'a> {
                     child.discovery_start = self.discovery_start;
                     child.fast_path = self.fast_path && !child.policy.delete_unverified;
                     child.unverified_min_age = self.unverified_min_age;
-                    let mut preview = child.clone();
-                    if self.action.deletes_files() {
-                        preview.action = CleanupAction::CascadePreflight;
+                    let preview = if self.action.deletes_files() {
+                        let preview = child.cascade_preflight();
                         children.push(child);
-                    }
+                        preview
+                    } else {
+                        child
+                    };
                     let result = preview.run_child(self.tags.clone()).boxed().await?;
                     self.ignored_manifests.append(&result.removed_manifests);
                     planned.merge(result, candidate_file_limit);
                 }
                 if !children.is_empty() {
-                    let mut preview = self.clone();
-                    preview.action = CleanupAction::CascadePreflight;
+                    let preview = self.cascade_preflight();
 
                     preview
                         .finish_cleanup(
@@ -1026,15 +1072,11 @@ impl<'a> CleanupTask<'a> {
         .await
     }
 
-    async fn discover(
+    async fn discover_at(
         &self,
-    ) -> Result<(
-        VersionExpiry,
-        DateTime<Utc>,
-        Vec<(String, u64)>,
-        HashSet<u64>,
-    )> {
-        let now = utc_now();
+        now: DateTime<Utc>,
+        snapshot: Option<DiscoverySnapshot<'_>>,
+    ) -> Result<Discovery> {
         // Measure unverified file age at the start of manifest discovery so
         // files cannot age into eligibility while this run inspects manifests.
         let verification_threshold =
@@ -1061,24 +1103,47 @@ impl<'a> CleanupTask<'a> {
         )?;
         let referenced_branches = {
             let _phase = telemetry::PhaseTimer::start("branch_discovery");
-            self.find_referenced_branches().await?
+            if let Some(DiscoverySnapshot { branches, .. }) = &snapshot {
+                let id = &self.dataset.table_state.branch_identifier;
+                if let Some(name) = &self.dataset.manifest.branch
+                    && branches
+                        .get(name)
+                        .is_none_or(|branch| &branch.identifier != id.as_ref())
+                {
+                    return Err(Error::invalid_input(format!(
+                        "Cleanup branch changed during planning: {name}"
+                    )));
+                }
+                id.collect_referenced_versions(branches)
+            } else {
+                self.find_referenced_branches().await?
+            }
         };
         let expiring_sources = {
             let _phase = telemetry::PhaseTimer::start("branch_sources");
-            self.expiring_branch_sources(&referenced_branches, &expiry)
-                .await?
+            self.expiring_branch_sources(
+                &referenced_branches,
+                &expiry,
+                snapshot.map(|s| s.locations),
+            )
+            .await?
         };
-        Ok((
+        Ok(Discovery {
             expiry,
             verification_threshold,
             referenced_branches,
             expiring_sources,
-        ))
+        })
     }
 
     async fn run_child(mut self, tags: Arc<RetentionTags>) -> Result<CleanupRunResult> {
         self.tags = tags;
-        let (expiry, threshold, branches, sources) = self.discover().await?;
+        let Discovery {
+            expiry,
+            verification_threshold: threshold,
+            referenced_branches: branches,
+            expiring_sources: sources,
+        } = self.discover_at(utc_now(), None).await?;
         self.finish_cleanup(
             CleanupRunResult::default(),
             &branches,
@@ -1167,7 +1232,7 @@ impl<'a> CleanupTask<'a> {
 /// This selects which manifests cleanup may consider and controls how files are
 /// removed. It is distinct from [`RetentionPolicy`], which describes ordered
 /// version expiry and thinning rules.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CleanupPolicy {
     /// If not none, cleanup all versions before the specified timestamp.
     pub before_timestamp: Option<DateTime<Utc>>,

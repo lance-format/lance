@@ -4,8 +4,12 @@
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, Optional, TypedDict
 
-# Re-exported from native module. See src/dataset/optimize.rs and
-# src/dataset/optimize_indices.rs for implementation.
+# Re-exported from native module. See src/dataset/optimize.rs,
+# src/dataset/optimize_indices.rs and src/dataset/sstable_compaction.rs for
+# implementation.
+from .lance import ByReferenceCompactionPlan as ByReferenceCompactionPlan
+from .lance import ByReferenceCompactionTask as ByReferenceCompactionTask
+from .lance import ByReferenceTaskResult as ByReferenceTaskResult
 from .lance import Compaction as Compaction
 from .lance import CompactionMetrics as CompactionMetrics
 from .lance import CompactionPlan as CompactionPlan
@@ -16,6 +20,7 @@ from .lance import OptimizeIndexTask as OptimizeIndexTask
 from .lance import OptimizeIndices as OptimizeIndices
 from .lance import OptimizeIndicesPlan as OptimizeIndicesPlan
 from .lance import RewriteResult as RewriteResult
+from .lance import SsTableCompactionByReference as SsTableCompactionByReference
 
 
 @dataclass(frozen=True)

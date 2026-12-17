@@ -1488,7 +1488,17 @@ async fn commit_transaction_inner(
                     let backoff_result = if retry_start.elapsed() > retry_timeout {
                         Err(timeout_error(retry_timeout, attempts))
                     } else {
-                        let sleep_fut = tokio::time::sleep(backoff.next_backoff());
+                        let sleep = backoff.next_backoff();
+                        crate::commit::conflict_log::record(serde_json::json!({
+                            "event": "manifest_collision",
+                            "op": transaction.operation.to_string(),
+                            "attempt": attempts,
+                            "attempt_s": attempt_start.elapsed().as_secs_f64(),
+                            "elapsed_s": retry_start.elapsed().as_secs_f64(),
+                            "versions_advanced": versions_advanced,
+                            "sleep_s": sleep.as_secs_f64(),
+                        }));
+                        let sleep_fut = tokio::time::sleep(sleep);
                         maybe_timeout(backoff.attempt(), retry_start, retry_timeout, sleep_fut)
                             .await
                     };

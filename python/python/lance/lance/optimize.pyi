@@ -12,7 +12,7 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from lance import LanceDataset
 from lance.fragment import FragmentMetadata
@@ -197,3 +197,53 @@ class OptimizeIndices:
         results: List[Optional[IndexSegmentResult]],
         options: Optional[Dict[str, Any]] = None,
     ) -> None: ...
+
+class ByReferenceTaskResult:
+    deleted_rows: int
+    scanned_rows: int
+    join_ms: int
+
+    def json(self) -> str: ...
+    @staticmethod
+    def from_json(json: str) -> ByReferenceTaskResult: ...
+
+class ByReferenceCompactionTask:
+    fragment_ids: List[int]
+
+    def execute(self, dataset: "LanceDataset") -> ByReferenceTaskResult: ...
+    def json(self) -> str: ...
+    @staticmethod
+    def from_json(json: str) -> ByReferenceCompactionTask: ...
+
+class ByReferenceCompactionPlan:
+    tasks: List[ByReferenceCompactionTask]
+    read_version: int
+    compacted_generation: int
+    batch_sstables: int
+    remaining_sstables: int
+    batch_keys: int
+
+    def json(self) -> str: ...
+    @staticmethod
+    def from_json(json: str) -> ByReferenceCompactionPlan: ...
+
+class SsTableCompactionByReference:
+    @staticmethod
+    def plan(
+        dataset: "LanceDataset",
+        dir_id: str,
+        shard_id: str,
+        sstables: List[Tuple[int, str]],
+        *,
+        adopt_indexes: Optional[bool] = None,
+        max_batch_sstables: Optional[int] = None,
+        max_batch_keys: Optional[int] = None,
+        max_batch_key_bytes: Optional[int] = None,
+        split_rows: Optional[int] = None,
+    ) -> Optional[ByReferenceCompactionPlan]: ...
+    @staticmethod
+    def commit(
+        dataset: "LanceDataset",
+        plan: ByReferenceCompactionPlan,
+        results: List[ByReferenceTaskResult],
+    ) -> Dict[str, Any]: ...

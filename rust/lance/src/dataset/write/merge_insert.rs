@@ -50,11 +50,8 @@ use super::{
     TargetBaseInfo, WriteMode, WriteParams, validate_and_resolve_target_bases_with_primary,
 };
 use crate::{
-    Dataset,
-    dataset::blob::BlobPayloadInventory,
-    dataset::rowids::inline_row_lineage_max_bytes,
-    dataset::transaction::{Transaction, UpdatedFragmentOffsets},
-    io::exec::Planner,
+    Dataset, dataset::blob::BlobPayloadInventory, dataset::rowids::inline_row_lineage_max_bytes,
+    dataset::transaction::Transaction, io::exec::Planner,
 };
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
@@ -89,10 +86,10 @@ use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use lance_select::RowAddrTreeMap;
+#[cfg(test)]
 use lance_table::format::Fragment;
 use lance_table_runtime::blob::blob_v2_layout;
 use lance_table_runtime::write::representation::TableRepresentation;
-use roaring::RoaringTreemap;
 use snafu::ResultExt;
 use std::{
     collections::{HashMap, HashSet},
@@ -556,32 +553,6 @@ impl MergeInsertParams {
             Ok(None)
         }
     }
-}
-
-/// What [`MergeInsertJob::update_fragments`] wrote.
-#[derive(Debug)]
-pub(super) struct PatchedFragments {
-    /// Existing fragments with column patches or updated row-version metadata.
-    pub updated_fragments: Vec<Fragment>,
-    /// Fragments written for rows that carried no target address.
-    pub new_fragments: Vec<Fragment>,
-    /// Ids of the fields written, so the caller can prune indices covering them.
-    pub fields_modified: Vec<u32>,
-    /// Physical row offsets patched in each updated fragment.
-    ///
-    /// `update_fragments` stamps row-level version metadata with the version it
-    /// was given, which is only a guess: a compatible transaction can commit
-    /// first, making the real commit version later. Handing these offsets to
-    /// `Operation::Update`'s `updated_fragment_offsets` lets `build_manifest`
-    /// re-stamp exactly the patched rows with the version the commit actually
-    /// got. Empty when the dataset does not use stable row ids, since nothing
-    /// reads the metadata then.
-    pub matched_offsets: UpdatedFragmentOffsets,
-    /// Ids of the fragments whose rows were all moved to new fragments.
-    pub removed_fragment_ids: Vec<u64>,
-    /// Physical addresses of the rows moved to new fragments, or `None` when
-    /// columns were patched in place.
-    pub moved_rows: Option<RoaringTreemap>,
 }
 
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as
@@ -1118,20 +1089,6 @@ impl MergeInsertBudget {
             sorted_source_bytes,
             fragment_partitions,
         }
-    }
-}
-
-/// The transaction a merge insert write node built during execution, if the
-/// node ran to completion.
-fn uncommitted_transaction(plan: &dyn ExecutionPlan) -> Option<Transaction> {
-    if let Some(full_exec) = plan.downcast_ref::<exec::FullSchemaMergeInsertExec>() {
-        full_exec.transaction()
-    } else if let Some(in_place_exec) = plan.downcast_ref::<exec::InPlaceMergeInsertExec>() {
-        in_place_exec.transaction()
-    } else if let Some(delete_exec) = plan.downcast_ref::<exec::DeleteOnlyMergeInsertExec>() {
-        delete_exec.transaction()
-    } else {
-        None
     }
 }
 

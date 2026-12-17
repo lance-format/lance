@@ -19,7 +19,10 @@ import java.util.Objects;
 /** Inserted-key conflict filter carried by an {@link Update} operation. */
 public final class KeyExistenceFilter {
   public enum Type {
+    /** Key hashes of an unrecorded algorithm, treated as intersecting every other filter. */
     EXACT,
+    /** XXH64 key hashes, comparable with any other filter. */
+    EXACT_XXH64,
     BLOOM
   }
 
@@ -49,9 +52,18 @@ public final class KeyExistenceFilter {
   }
 
   public static KeyExistenceFilter exact(int[] fieldIds, long[] keyHashes) {
+    return exactOfType(fieldIds, Type.EXACT, keyHashes);
+  }
+
+  /** An exact set of XXH64 key hashes, as merge-insert records them. */
+  public static KeyExistenceFilter exactXxh64(int[] fieldIds, long[] keyHashes) {
+    return exactOfType(fieldIds, Type.EXACT_XXH64, keyHashes);
+  }
+
+  private static KeyExistenceFilter exactOfType(int[] fieldIds, Type type, long[] keyHashes) {
     long[] canonicalHashes = Objects.requireNonNull(keyHashes).clone();
     Arrays.sort(canonicalHashes);
-    return new KeyExistenceFilter(fieldIds, Type.EXACT, canonicalHashes, null, 0, 0, 0);
+    return new KeyExistenceFilter(fieldIds, type, canonicalHashes, null, 0, 0, 0);
   }
 
   public static KeyExistenceFilter bloom(

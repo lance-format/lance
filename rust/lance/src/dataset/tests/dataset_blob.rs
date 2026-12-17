@@ -5524,6 +5524,7 @@ async fn test_blob_v2_external_mapped_to_registered_base(
                     name: Some("external".to_string()),
                     path: base_uri,
                     is_dataset_root: false,
+                    remove_when_unreferenced: false,
                 }]),
                 ..Default::default()
             }),
@@ -6681,6 +6682,7 @@ async fn scan_blobs_as_logical_keeps_escaped_external_names() {
                 .unwrap()
                 .to_string(),
             is_dataset_root: false,
+            remove_when_unreferenced: false,
         }],
     )
     .await;

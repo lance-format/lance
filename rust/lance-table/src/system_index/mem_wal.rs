@@ -22,7 +22,7 @@ use lance_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::format::{IndexMetadata, pb};
+use crate::format::{BasePath, IndexMetadata, pb};
 
 pub const MEM_WAL_INDEX_NAME: &str = "__lance_mem_wal";
 
@@ -60,6 +60,56 @@ pub fn mem_wal_dir_name(dir_id: &str) -> String {
     } else {
         format!("_{dir_id}{LEGACY_MEM_WAL_DIR}")
     }
+}
+
+/// Prefix of the name of the base path that holds adopted SSTable files.
+pub const MEM_WAL_BASE_NAME_PREFIX: &str = "__mem_wal";
+
+/// Name of the base path registered for the `data/` directory of the SSTable
+/// at `folder` of shard `shard_id` in the MemWAL directory `dir_id`.
+///
+/// A data file path is a single object key segment on most stores, so each
+/// adopted generation needs its own base rather than one per MemWAL directory.
+pub fn mem_wal_base_name(dir_id: &str, shard_id: &Uuid, folder: &str) -> String {
+    if dir_id.is_empty() {
+        format!("{MEM_WAL_BASE_NAME_PREFIX}/{shard_id}/{folder}")
+    } else {
+        format!("{MEM_WAL_BASE_NAME_PREFIX}_{dir_id}/{shard_id}/{folder}")
+    }
+}
+
+/// Whether `base` was registered for an adopted MemWAL SSTable.
+pub fn is_mem_wal_base(base: &BasePath) -> bool {
+    !base.is_dataset_root
+        && base.name.as_deref().is_some_and(|name| {
+            name.strip_prefix(MEM_WAL_BASE_NAME_PREFIX)
+                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('_'))
+        })
+}
+
+/// The MemWAL generation a base path was registered for: its `dir_id`, shard
+/// and generation, parsed from a name [`mem_wal_base_name`] produced for an
+/// SSTable folder `{random}_gen_{generation}`.
+///
+/// ```
+/// # use lance_table::system_index::mem_wal::{mem_wal_base_name, parse_mem_wal_base_name};
+/// let shard = uuid::Uuid::new_v4();
+/// let name = mem_wal_base_name("a1b2", &shard, "deadbeef_gen_7");
+/// assert_eq!(parse_mem_wal_base_name(&name), Some(("a1b2".to_string(), shard, 7)));
+/// ```
+pub fn parse_mem_wal_base_name(name: &str) -> Option<(String, Uuid, u64)> {
+    let rest = name.strip_prefix(MEM_WAL_BASE_NAME_PREFIX)?;
+    let (dir_id, rest) = match rest.strip_prefix('_') {
+        Some(rest) => rest.split_once('/')?,
+        None => ("", rest.strip_prefix('/')?),
+    };
+    let (shard_id, folder) = rest.split_once('/')?;
+    let generation = folder.rsplit_once("_gen_")?.1.parse().ok()?;
+    Some((
+        dir_id.to_string(),
+        Uuid::parse_str(shard_id).ok()?,
+        generation,
+    ))
 }
 
 /// Type alias for shard identifier (UUID v4).

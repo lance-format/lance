@@ -253,7 +253,10 @@ impl<'a> CleanupTask<'a> {
         // Managed URIs. A cascade preview must also inspect historical snapshots
         // independently of the current schema and feature flags.
         let validate_managed = self.dataset.manifest.has_managed_blobs()
-            || matches!(self.action, super::CleanupAction::CascadePreflight);
+            || matches!(
+                self.action,
+                super::CleanupAction::CascadePreflight | super::CleanupAction::DistributedScan
+            );
         if self.policy.delete_unverified
             && !validate_managed
             && expiry.is_expired_by_version(location.version)
@@ -283,9 +286,7 @@ impl<'a> CleanupTask<'a> {
         // ignore it then we might delete valid data files thinking they are not
         // referenced.
 
-        let tagged = self
-            .tags
-            .is_tagged(self.dataset.manifest.branch.as_deref(), location.version);
+        let tagged = expiry.is_tagged(location.version);
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
@@ -295,6 +296,11 @@ impl<'a> CleanupTask<'a> {
         .await;
         let (manifest, indexes) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
+            // A distributed worker cannot distinguish concurrent removal from a
+            // transiently invisible live snapshot. Never certify an empty scan.
+            Err(error) if matches!(self.action, super::CleanupAction::DistributedScan) => {
+                return Err(error);
+            }
             Err(error)
                 if is_removed_detached_version(
                     &location,
@@ -339,12 +345,13 @@ impl<'a> CleanupTask<'a> {
         telemetry::record_manifest("read");
         telemetry::record_indexes(indexes.len());
         let manifest = Arc::new(manifest);
-        if tagged
+        if (tagged || matches!(self.action, super::CleanupAction::DistributedScan))
             && (manifest.version != location.version
                 || manifest.branch != self.dataset.manifest.branch)
         {
             return Err(Error::invalid_input(format!(
-                "Tagged manifest {} on {:?} expected version {}, found {:?} version {}",
+                "{} manifest {} on {:?} expected version {}, found {:?} version {}",
+                if tagged { "Tagged" } else { "Planned" },
                 location.path,
                 self.dataset.manifest.branch,
                 location.version,
@@ -435,6 +442,10 @@ impl<'a> CleanupTask<'a> {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
         // file as verified.
         inspection.skip_local_data_gc |= base_data.skip_local_data_gc;
+        inspection.skip_mem_wal_gc |= base_data.skip_mem_wal_gc;
+        inspection
+            .mem_wal_dir_names
+            .extend(std::mem::take(&mut base_data.mem_wal_dir_names));
         inspection.retain_external_local_data(std::mem::take(&mut base_data.local_external_data));
         let referenced_files = if in_working_set {
             &mut inspection.referenced_files
@@ -445,6 +456,11 @@ impl<'a> CleanupTask<'a> {
         let primary_data_dir = Path::from("data");
         for fragment in manifest.fragments.iter() {
             for file in fragment.referenced_lance_files() {
+                base_data.record_mem_wal_data_file(
+                    referenced_files,
+                    file,
+                    &self.dataset.table_state.object_store,
+                );
                 let directory = match file.base_id {
                     None => Some(&primary_data_dir),
                     Some(id) => base_data.directories.get(&id),
