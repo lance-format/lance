@@ -31,10 +31,12 @@ import org.lance.index.OptimizeOptions;
 import org.lance.index.scalar.BTreeIndexParams;
 import org.lance.index.scalar.NGramIndexParams;
 import org.lance.index.scalar.ScalarIndexParams;
+import org.lance.ipc.AggregateSplitPlan;
 import org.lance.ipc.AsyncScanner;
 import org.lance.ipc.FragmentSlice;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
+import org.lance.ipc.SplitOptions;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.operation.Append;
@@ -1859,6 +1861,39 @@ public class DatasetTest {
         try (LanceFileReader reader =
             LanceFileReader.open(Path.of(path, "data", file.getPath()).toString(), allocator)) {
           assertEquals(category, reader.schema().findField("category"));
+        }
+      }
+    }
+  }
+
+  @Test
+  void testAggregateSplitDictionary(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("dictionary").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      writeDictionaryDataset(allocator, path);
+      try (Dataset dataset = Dataset.open(path, allocator);
+          LanceScanner scanner = dataset.newScan(TestUtils.aggregateScan("keys").build());
+          AggregateSplitPlan plan =
+              scanner.planAggregateSplits(SplitOptions.builder().maxRows(4).build())) {
+        assertEquals(1, plan.getSplits().size());
+        Field key = plan.getPartialSchema().getFields().get(0);
+        assertEquals(ArrowType.Utf8.INSTANCE, key.getType());
+        assertEquals(new ArrowType.Int(16, true), key.getDictionary().getIndexType());
+        ArrowReader input = scanner.executeAggregateSplit(plan.getSplits().get(0));
+        try (ArrowReader result = plan.merge(input)) {
+          VectorSchemaRoot root = result.getVectorSchemaRoot();
+          Field indices = root.getSchema().getFields().get(0);
+          assertEquals(key.getDictionary().getIndexType(), indices.getType());
+          Map<String, Long> counts = new HashMap<>();
+          while (result.loadNextBatch()) {
+            Dictionary dict = result.lookup(indices.getDictionary().getId());
+            for (int i = 0; i < root.getRowCount(); i++) {
+              Short index = (Short) root.getVector(0).getObject(i);
+              String value = index == null ? "null" : dict.getVector().getObject(index).toString();
+              assertNull(counts.put(value, (Long) root.getVector(1).getObject(i)));
+            }
+          }
+          assertEquals(Map.of("red", 2L, "blue", 1L, "null", 1L), counts);
         }
       }
     }

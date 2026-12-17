@@ -895,6 +895,66 @@ the predicate with any existing measure filter using `AND`. Filtering only
 the measure preserves other aggregates and keeps groups where every price
 is null.
 
+### Aggregate scan splits in Java
+
+Use `planAggregateSplits` on a scanner configured with a serialized
+Substrait aggregate. Omit the aggregate input or read the scanned table
+without filtering or remapping fields. For `SELECT COUNT(*) FROM source WHERE id < 1`,
+pass the plan for `SELECT COUNT(*) FROM source` and set
+`ScanOptions.Builder.filter("id < 1")`. A filter on a single measure stays
+in the Substrait plan. An embedded input filter causes
+`UnsupportedOperationException` when you call `dataset.newScan(scan)`.
+
+Pin the dataset version and send each worker its assignment, the dataset
+URI and version, and the same scan options.
+Keep the plan on the coordinator and use the same Lance build throughout.
+
+```java
+ByteBuffer aggregate = ByteBuffer.allocateDirect(planBytes.length);
+aggregate.put(planBytes).flip();
+ScanOptions scan = new ScanOptions.Builder().substraitAggregate(aggregate).build();
+SplitOptions caps = SplitOptions.builder().maxRows(100_000).build();
+
+try (LanceScanner planner = dataset.newScan(scan);
+     AggregateSplitPlan plan = planner.planAggregateSplits(caps)) {
+  ArrowReader partials = engine.openPartialReader(plan.getSplits(), plan.getPartialSchema());
+  try (ArrowReader result = plan.merge(partials)) {
+    while (result.loadNextBatch()) {
+      consume(result.getVectorSchemaRoot());
+    }
+  }
+}
+```
+
+Here `engine.openPartialReader` and `consume` are application code.
+Each worker opens the pinned version and runs the following loop.
+The application supplies `sendBatch`, for example using Arrow IPC.
+
+```java
+try (LanceScanner worker = snapshot.newScan(scan);
+     ArrowReader partials = worker.executeAggregateSplit(split)) {
+  while (partials.loadNextBatch()) {
+    sendBatch(partials.getVectorSchemaRoot());
+  }
+}
+```
+
+Leave `fragmentSlices` unset. Calling `scanBatches()` on a sliced scanner
+would finalize each worker's average and lose the counts needed for the
+global mean. Deliver every partial batch exactly once. Propagate worker
+errors and use the plan's partial schema even for a reader with no batches.
+The engine handles scheduling and retries.
+
+Once export begins, `merge` owns the input reader, even on failure. It
+can read it on a background thread. Close the result before closing the
+allocator. The result can outlive the plan.
+
+The [aggregate result rules](#aggregate-results-across-languages) also
+apply to distributed Java scans. For a decimal with a negative scale,
+both `AVG(x)` and `AVG(DISTINCT x)` fail before the first batch. Catch
+`UnsupportedOperationException` when calling `scanBatches()`,
+`planAggregateSplits()` or `executeAggregateSplit()`.
+
 ### Count matches while reading a page in Rust
 
 Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page

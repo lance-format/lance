@@ -21,12 +21,13 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
+use arrow::array::{ArrayRef, make_array};
 use arrow::compute::{CastOptions, cast, cast_with_options};
 use arrow::ipc::convert::{fb_to_schema, try_schema_from_ipc_buffer};
 use arrow::ipc::reader::{FileReader, StreamReader};
 use arrow::ipc::writer::{FileWriter, StreamWriter};
 use arrow::ipc::{Block, Footer, Message, MessageHeader, root_as_footer, root_as_message};
-use arrow::record_batch::RecordBatchReader;
+use arrow::record_batch::{RecordBatchIterator, RecordBatchReader};
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Decimal128Type;
@@ -220,9 +221,8 @@ fn widen_batch(
     RecordBatch::try_new(target.clone(), columns)
 }
 
-/// Casts the columns of `batch` whose type differs from `schema`, which comes from
-/// [`narrowed_schema_for_lance`]. A value that does not fit the narrower precision is
-/// an error: a safe cast would turn it into null.
+/// Restore decimal widths for writes and aggregate states. Reject values outside the
+/// target precision instead of turning them into nulls.
 fn narrow_batch_for_lance(
     batch: RecordBatch,
     schema: &SchemaRef,
@@ -234,43 +234,128 @@ fn narrow_batch_for_lance(
             schema.fields().len()
         )));
     }
-    let options = CastOptions {
-        safe: false,
-        ..Default::default()
-    };
     let columns = batch
         .columns()
         .iter()
         .zip(schema.fields())
-        .map(|(column, field)| {
-            if column.data_type() == field.data_type() {
-                return Ok(column.clone());
-            }
-            let decimal = column.as_primitive_opt::<Decimal128Type>().ok_or_else(|| {
-                ArrowError::SchemaError(format!(
-                    "Column '{}' has type {}, expected Decimal128 to narrow to {}",
-                    field.name(),
-                    column.data_type(),
-                    field.data_type()
-                ))
-            })?;
-            // Arrow trusts the declared precision when it fits the target and
-            // even casts values behind nulls in that fast path. Retag the
-            // shared buffers so the checked cast visits only non-null values.
-            let decimal = decimal
-                .clone()
-                .with_precision_and_scale(DECIMAL128_MAX_PRECISION, decimal.scale())?;
-            cast_with_options(&decimal, field.data_type(), &options).map_err(|err| {
-                ArrowError::from(LanceError::invalid_input(format!(
-                    "Column '{}' cannot be narrowed from {} to {} for Lance: {err}",
-                    field.name(),
-                    column.data_type(),
-                    field.data_type()
-                )))
-            })
-        })
+        .map(|(column, field)| narrow_column(column, field.data_type(), field.name()))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     RecordBatch::try_new(schema.clone(), columns)
+}
+
+fn narrow_column(
+    column: &ArrayRef,
+    target: &DataType,
+    path: &str,
+) -> std::result::Result<ArrayRef, ArrowError> {
+    if column.data_type() == target {
+        return Ok(column.clone());
+    }
+    if narrowed_type_for_lance(column.data_type(), target).is_some() {
+        let decimal = column.as_primitive::<Decimal128Type>();
+        // Arrow trusts the declared precision when it fits the target and
+        // even casts values behind nulls in that fast path. Retag the
+        // shared buffers so the checked cast visits only non-null values.
+        let decimal = decimal
+            .clone()
+            .with_precision_and_scale(DECIMAL128_MAX_PRECISION, decimal.scale())?;
+        return cast_with_options(
+            &decimal,
+            target,
+            &CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|err| {
+            ArrowError::from(LanceError::invalid_input(format!(
+                "Column '{path}' cannot be narrowed from {} to {target} for Lance: {err}",
+                column.data_type()
+            )))
+        });
+    }
+
+    if widened_type(target).as_ref() != Some(column.data_type()) {
+        return Err(ArrowError::SchemaError(format!(
+            "Column '{path}' cannot be restored from {} to {target}",
+            column.data_type()
+        )));
+    }
+    // For aggregate states the declared fields already match the widened plan.
+    // Preserve offsets, validity and dictionary keys, converting only the leaves.
+    let data = column.to_data();
+    let children = data
+        .child_data()
+        .iter()
+        .enumerate()
+        .map(|(i, child)| {
+            let (child_type, name) = match target {
+                DataType::List(f)
+                | DataType::LargeList(f)
+                | DataType::FixedSizeList(f, _)
+                | DataType::ListView(f)
+                | DataType::LargeListView(f)
+                | DataType::Map(f, _) => (f.data_type(), f.name().as_str()),
+                DataType::Struct(fields) => (fields[i].data_type(), fields[i].name().as_str()),
+                DataType::Dictionary(_, values) => (values.as_ref(), "dictionary"),
+                DataType::RunEndEncoded(ends, values) => {
+                    let field = if i == 0 { ends } else { values };
+                    (field.data_type(), field.name().as_str())
+                }
+                _ => {
+                    return Err(ArrowError::SchemaError(format!(
+                        "Column '{path}' cannot be restored from {} to {target}",
+                        column.data_type()
+                    )));
+                }
+            };
+            narrow_column(
+                &make_array(child.clone()),
+                child_type,
+                &format!("{path}.{name}"),
+            )
+            .map(|array| array.to_data())
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(make_array(
+        data.into_builder()
+            .data_type(target.clone())
+            .child_data(children)
+            .build()?,
+    ))
+}
+
+/// Only the coordinator's exact Java representation may be restored to native states.
+/// Unlike ordinary writes, states can have duplicate names and nested decimal fields.
+pub(crate) fn aggregate_input(
+    reader: impl RecordBatchReader + Send + 'static,
+    schema: SchemaRef,
+) -> Result<impl RecordBatchReader + Send> {
+    let actual = reader.schema();
+    reject_java_narrow_decimals(&actual)?;
+    let java_schema = widened_schema(&schema);
+    let expected = java_schema.as_ref().unwrap_or(&schema);
+    if actual.fields() != expected.fields() {
+        return Err(Error::input_error(format!(
+            "Aggregate split state schema mismatch: expected {expected}, got {actual}"
+        )));
+    }
+    let target = schema.clone();
+    let batches = reader.map(move |batch| {
+        let batch = batch?;
+        if batch.schema().fields() != actual.fields() {
+            return Err(ArrowError::SchemaError(format!(
+                "Aggregate split batch schema mismatch: expected {actual}, got {}",
+                batch.schema()
+            )));
+        }
+        if java_schema.is_some() {
+            narrow_batch_for_lance(batch, &target)
+        } else {
+            Ok(batch)
+        }
+    });
+    Ok(RecordBatchIterator::new(batches, schema))
 }
 
 /// Widens the stream's Decimal32/Decimal64 columns before it is exported to Java.
@@ -830,7 +915,9 @@ mod tests {
         ])
         .unwrap();
 
-        let widened = widen_batch_for_java(batch).unwrap();
+        let widened = widen_batch_for_java(batch.clone()).unwrap();
+        let mut restored = aggregate_input(reader_of(widened.clone()), batch.schema()).unwrap();
+        assert_eq!(restored.next().unwrap().unwrap(), batch);
         let list_values = widened.column(0).as_list::<i32>().values().clone();
         let list_values = list_values.as_primitive::<Decimal128Type>();
         assert_eq!(list_values.value(0), 100);
@@ -1222,6 +1309,9 @@ mod tests {
         )
         .unwrap();
         let batch = RecordBatch::try_from_iter([("d", Arc::new(dictionary) as _)]).unwrap();
+        let wide = widen_batch_for_java(batch.clone()).unwrap();
+        let mut restored = aggregate_input(reader_of(wide), batch.schema()).unwrap();
+        assert_eq!(restored.next().unwrap().unwrap(), batch);
 
         let widened = widen_ipc_for_java(&ipc_bytes(&batch, true))
             .unwrap()
@@ -1555,6 +1645,73 @@ mod tests {
         let error = error.to_string();
         assert!(error.contains("Column 'd' cannot be narrowed"), "{error}");
         assert!(error.contains("for Lance"), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::name("other", DataType::Decimal128(9, 2), true)]
+    #[case::scale("d", DataType::Decimal128(9, 1), true)]
+    #[case::precision("d", DataType::Decimal128(8, 2), true)]
+    #[case::nullability("d", DataType::Decimal128(9, 2), false)]
+    #[case::width("d", DataType::Decimal256(9, 2), true)]
+    fn aggregate_input_rejects_wrong_nested_schema_even_when_empty(
+        #[case] name: &str,
+        #[case] ty: DataType,
+        #[case] nullable: bool,
+    ) {
+        let schema = |field| {
+            Arc::new(Schema::new(vec![Field::new(
+                "distinct",
+                DataType::LargeList(Arc::new(field)),
+                true,
+            )]))
+        };
+        let expected = schema(Field::new("d", DataType::Decimal32(9, 2), true));
+        let actual = schema(Field::new(name, ty, nullable));
+        let empty = RecordBatchIterator::new(std::iter::empty(), actual);
+        let err = aggregate_input(empty, expected).err().unwrap();
+        assert!(err.to_string().contains("schema mismatch"), "{err}");
+    }
+
+    #[test]
+    fn aggregate_input_checks_nested_values_and_each_batch_by_position() {
+        let state = |ty| {
+            Arc::new(Schema::new(vec![
+                Field::new(
+                    "state",
+                    DataType::LargeList(Arc::new(Field::new("item", ty, true))),
+                    true,
+                ),
+                Field::new("state", DataType::Decimal128(9, 2), true),
+            ]))
+        };
+        let native = state(DataType::Decimal32(9, 2));
+        let java = state(DataType::Decimal128(9, 2));
+        let batch = |value| {
+            let list = arrow_array::LargeListArray::new(
+                Arc::new(Field::new("item", DataType::Decimal128(9, 2), true)),
+                arrow::buffer::OffsetBuffer::from_lengths([1]),
+                decimal128_column(9, 2, vec![Some(value)]),
+                None,
+            );
+            RecordBatch::try_new(
+                java.clone(),
+                vec![Arc::new(list), decimal128_column(9, 2, vec![Some(1)])],
+            )
+            .unwrap()
+        };
+        let changed = record_batch!(("other", Int32, [1])).unwrap();
+        let input = RecordBatchIterator::new(
+            vec![Ok(batch(12)), Ok(batch(1_000_000_000)), Ok(changed)],
+            java.clone(),
+        );
+        let mut restored = aggregate_input(input, native.clone()).unwrap();
+        let result = restored.next().unwrap().unwrap();
+        assert_eq!(result.schema(), native);
+        assert_eq!(widen_batch_for_java(result).unwrap(), batch(12));
+        let err = restored.next().unwrap().unwrap_err();
+        assert!(err.to_string().contains("state.item"), "{err}");
+        let err = restored.next().unwrap().unwrap_err();
+        assert!(err.to_string().contains("batch schema mismatch"), "{err}");
     }
 
     #[test]
