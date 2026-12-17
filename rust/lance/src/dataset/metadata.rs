@@ -740,6 +740,87 @@ mod tests {
         );
     }
 
+    /// Concurrent field metadata updates on the same field conflict only when
+    /// they write the same key or either replaces the field's metadata, the
+    /// same per-key rule schema and table metadata follow.
+    #[rstest]
+    #[case::different_keys("key_b", Some("value_b"), false, false, false)]
+    #[case::delete_different_key("key_b", None, false, false, false)]
+    #[case::same_key("key_a", Some("value_b"), false, false, true)]
+    #[case::delete_same_key("key_a", None, false, false, true)]
+    #[case::first_replaces("key_b", Some("value_b"), true, false, true)]
+    #[case::second_replaces("key_b", Some("value_b"), false, true, true)]
+    #[tokio::test]
+    async fn test_concurrent_field_metadata_updates(
+        #[case] second_key: &str,
+        #[case] second_value: Option<&str>,
+        #[case] first_replaces: bool,
+        #[case] second_replaces: bool,
+        #[case] expected_conflict: bool,
+    ) {
+        let data = gen_batch()
+            .col("i", array::step::<Int32Type>())
+            .into_reader_rows(RowCount::from(2), BatchCount::from(1));
+        let mut first = Dataset::write(data, "memory://", None).await.unwrap();
+        let initial_metadata = [("untouched", "preserved"), ("key_b", "old_value")];
+        first
+            .update_field_metadata()
+            .update("i", initial_metadata)
+            .unwrap()
+            .await
+            .unwrap();
+        let mut second = first.clone();
+        let read_version = first.version_id();
+
+        let builder = first.update_field_metadata();
+        let builder = if first_replaces {
+            builder.replace("i", [("key_a", "value_a")])
+        } else {
+            builder.update("i", [("key_a", "value_a")])
+        };
+        builder.unwrap().await.unwrap();
+
+        let builder = second.update_field_metadata();
+        let builder = if second_replaces {
+            builder.replace("i", [(second_key, second_value)])
+        } else {
+            builder.update("i", [(second_key, second_value)])
+        };
+        let result = builder.unwrap().await.map(|_| ());
+
+        let mut expected_metadata = if first_replaces {
+            HashMap::new()
+        } else {
+            HashMap::from(initial_metadata.map(|(key, value)| (key.to_string(), value.to_string())))
+        };
+        expected_metadata.insert("key_a".to_string(), "value_a".to_string());
+        if expected_conflict {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::IncompatibleTransaction { .. }),
+                "{error}"
+            );
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+            if let Some(value) = second_value {
+                expected_metadata.insert(second_key.to_string(), value.to_string());
+            } else {
+                expected_metadata.remove(second_key);
+            }
+            assert_eq!(second.version_id(), read_version + 2);
+        }
+
+        first.checkout_latest().await.unwrap();
+        assert_eq!(
+            first.schema().field("i").unwrap().metadata,
+            expected_metadata
+        );
+        assert_eq!(
+            first.version_id(),
+            read_version + if expected_conflict { 1 } else { 2 }
+        );
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_replace_schema_metadata_preserves_fragments() {
