@@ -636,7 +636,7 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     // fields will be set during build
     ivf: Option<IvfModel>,
     quantizer: Option<Q>,
-    shuffle_reader: Option<Arc<dyn ShuffleReader>>,
+    shuffle_reader: Option<pipeline::PreparedShuffle>,
     // unindexed input stream attached by callers; consumed during `build`'s
     // shuffle stage so progress is reported. Wrapped in Mutex so the builder
     // remains `Sync` (the boxed dyn Stream is not Sync on its own).
@@ -1019,7 +1019,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     fn take_input(&self) -> pipeline::VectorInput {
         if let Some(reader) = &self.shuffle_reader {
-            return pipeline::VectorInput::Prepared(reader.clone());
+            return reader.clone().into_input();
         }
         match self.shuffle_data_input.lock().unwrap().take() {
             Some(input) => input,
@@ -1029,7 +1029,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     fn restore_input(&mut self, input: pipeline::VectorInput) {
         match input {
-            pipeline::VectorInput::Prepared(reader) => self.shuffle_reader = Some(reader),
+            pipeline::VectorInput::Prepared(reader) => {
+                self.shuffle_reader = Some(pipeline::PreparedShuffle::ordinary(reader))
+            }
+            pipeline::VectorInput::PreparedGroupedArtifact(reader) => {
+                self.shuffle_reader = Some(reader)
+            }
             input => *self.shuffle_data_input.lock().unwrap() = Some(input),
         }
     }
@@ -1451,8 +1456,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             // keeps the loss unchanged.
             shuffle_loss: self
                 .shuffle_reader
-                .as_deref()
-                .map(ShuffleReader::total_loss),
+                .as_ref()
+                .map(|shuffle| shuffle.reader.total_loss()),
             write_pipeline_depth: self.merge_write_pipeline_depth,
         };
         merge_partitions(ivf, target, layout, build_stream).await
