@@ -12,15 +12,16 @@
 
 use crate::feature_flags::{
     AUTO_CLEANUP_INTERVAL_KEY, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_REUSE_INDEX,
-    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_NON_REUSABLE_BASE_IDS,
-    FLAG_NON_REUSABLE_FIELD_IDS, FLAG_STABLE_ROW_IDS, INDEX_MINOR_VERSIONS_KEY,
-    ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags,
-    apply_index_minor_versions, apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
-    apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
-    enable_managed_blobs_for_new_table, ensure_can_read_manifest, ensure_can_write_manifest,
-    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
-    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
+    FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_MANAGED_BLOBS, FLAG_MEM_WAL_GENERATION_ROOT_BASES,
+    FLAG_NON_REUSABLE_BASE_IDS, FLAG_NON_REUSABLE_FIELD_IDS, FLAG_STABLE_ROW_IDS,
+    INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX, ZONE_WRITE_SEEDS_VERSION_KEY,
+    apply_feature_flags, apply_index_minor_versions, apply_index_object_metadata_flag,
+    apply_local_fragment_alias_flag, apply_row_addr_index_feature_flag,
+    apply_zone_write_seeds_version_config, enable_managed_blobs_for_new_table,
+    ensure_can_read_manifest, ensure_can_write_manifest, inherit_sticky_feature_flags,
+    managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
+    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -50,8 +51,8 @@ use crate::system_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, is_frag_reuse_index
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
     CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, MemWalIndexDetails,
-    check_mem_wal_dir_id, check_schema_change, load_mem_wal_index_details, new_mem_wal_index_meta,
-    update_mem_wal_index_compacted_sstables,
+    check_mem_wal_dir_id, check_schema_change, is_mem_wal_generation_root_base,
+    load_mem_wal_index_details, new_mem_wal_index_meta, update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::action::{ApplyError, refresh_reserved_key_positions};
@@ -2282,6 +2283,10 @@ impl Transaction {
                     )));
                 }
 
+                // Flags were derived before the new base joined the manifest.
+                if is_mem_wal_generation_root_base(&base_to_add) {
+                    manifest.writer_feature_flags |= FLAG_MEM_WAL_GENERATION_ROOT_BASES;
+                }
                 manifest.base_paths.insert(base_to_add.id, base_to_add);
             }
         }
