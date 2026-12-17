@@ -19,11 +19,19 @@ use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
+
+pub(super) async fn checkout(dataset: &Dataset, name: &str) -> Result<Dataset> {
+    let table = dataset
+        .table_view()
+        .checkout_branch_with_manifest_observer(name, super::telemetry::record_manifest_open)
+        .await?;
+    Ok(Dataset::from_table(table, dataset.session()))
+}
 
 pub(super) fn cascade_branch_task<'a>(
     mut operation: CleanupOperation<'a>,
@@ -59,11 +67,24 @@ impl<'a> CleanupTask<'a> {
         &self,
         branches: &[(String, u64)],
         expiry: &VersionExpiry,
+        captured: Option<&[ManifestLocation]>,
     ) -> Result<HashSet<u64>> {
-        let source_versions: HashSet<_> = branches.iter().map(|(_, version)| *version).collect();
+        let mut sources: HashMap<_, _> = branches
+            .iter()
+            .map(|(_, version)| (*version, None))
+            .collect();
+        if let Some(locations) = captured
+            && !sources.is_empty()
+        {
+            for location in locations {
+                if let Some(source) = sources.get_mut(&location.version) {
+                    *source = Some(location);
+                }
+            }
+        }
         let state = &self.dataset.table_state;
         Ok(
-            try_join_all(source_versions.into_iter().map(|version| async move {
+            try_join_all(sources.into_iter().map(|(version, source)| async move {
                 // A version-only policy decides expiry from the version number
                 // alone, so the read survives only for its side effects: the
                 // location stat and the manifest read surface a persistent
@@ -75,7 +96,17 @@ impl<'a> CleanupTask<'a> {
                 if !self.policy.clean_referenced_branches && expiry.is_old_by_version(version) {
                     return Ok(Some(version));
                 }
-                let manifest = if version == self.dataset.manifest.version {
+                // Only absence from the captured inventory proves a distributed
+                // source is gone. A failed read must abort before any cascade.
+                let manifest = if captured.is_some() {
+                    let Some(location) = source else {
+                        return Ok(Some(version));
+                    };
+                    super::telemetry::record_manifest_open();
+                    read_manifest(&state.object_store, &location.path, location.size)
+                        .await
+                        .map(Arc::new)
+                } else if version == self.dataset.manifest.version {
                     Ok(self.dataset.manifest.clone())
                 } else {
                     async {
@@ -102,7 +133,7 @@ impl<'a> CleanupTask<'a> {
                             .is_old(manifest.version, manifest.timestamp())
                             .then_some(version))
                     }
-                    Err(error) if error.is_not_found() => Ok(Some(version)),
+                    Err(error) if captured.is_none() && error.is_not_found() => Ok(Some(version)),
                     Err(error) => Err(error),
                 }
             }))
@@ -222,7 +253,7 @@ impl<'a> CleanupTask<'a> {
             .collect())
     }
 
-    async fn process_branch_referenced_manifests(
+    pub(super) async fn process_branch_referenced_manifests(
         &self,
         branch_root: &Path,
         location: ManifestLocation,
@@ -239,7 +270,10 @@ impl<'a> CleanupTask<'a> {
         .await;
         let (manifest, indexes) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
-            Err(error) if is_removed_detached_version(&location, branch_root, &error) => {
+            Err(error)
+                if !matches!(self.action, CleanupAction::DistributedScan)
+                    && is_removed_detached_version(&location, branch_root, &error) =>
+            {
                 debug!(target: "lance::dataset::cleanup",
                     manifest_version = location.version,
                     manifest_path = %location.path,

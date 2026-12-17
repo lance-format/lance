@@ -87,6 +87,7 @@ mod concurrency;
 mod deletion;
 
 mod detached;
+mod distributed;
 
 mod frag_reuse_map_gc;
 
@@ -821,6 +822,8 @@ use lance_table::io::commit::{
 /// `(path, size, identity)` per version.
 #[derive(Debug, Default)]
 struct IdentifiedStore {
+    /// When set, other branches use object storage for their history.
+    branch_base: Option<Path>,
     catalog_root: Option<Path>,
     rows: Mutex<HashMap<u64, (String, u64, String)>>,
     next_identity: std::sync::atomic::AtomicU64,
@@ -872,9 +875,16 @@ impl ExternalManifestStore for IdentifiedStore {
 
     async fn get_manifest_location(
         &self,
-        _base_uri: &str,
+        base_uri: &str,
         version: u64,
     ) -> Result<ManifestLocation> {
+        if self
+            .branch_base
+            .as_ref()
+            .is_some_and(|base| base.as_ref() != base_uri)
+        {
+            return Err(Error::not_found(base_uri.to_string()));
+        }
         let finalize = {
             let mut finalize = self.finalize_on_lookup.lock().unwrap();
             finalize
@@ -994,7 +1004,12 @@ impl ExternalManifestStore for IdentifiedStore {
         base_uri: &str,
         since: Option<u64>,
     ) -> Result<Option<Vec<ManifestLocation>>> {
-        if self.is_unlisted {
+        if self.is_unlisted
+            || self
+                .branch_base
+                .as_ref()
+                .is_some_and(|base| base.as_ref() != base_uri)
+        {
             return Ok(None);
         }
         let versions: Vec<u64> = self.rows.lock().unwrap().keys().copied().collect();
@@ -1044,8 +1059,14 @@ pub(super) fn cleanup_counters(
 }
 
 #[cfg(feature = "metrics")]
+#[rstest]
+#[case::single_node(false, [5, 4])]
+#[case::distributed(true, [3, 2])]
 #[tokio::test]
-async fn cleanup_counts_branch_checkout_only_on_cache_miss() -> Result<()> {
+async fn cleanup_counts_branch_checkout_only_on_cache_miss(
+    #[case] distributed: bool,
+    #[case] counts: [u64; 2],
+) -> Result<()> {
     let fixture = MockDatasetFixture::try_new()?;
     fixture.create_some_data().await?;
     let mut parent = fixture.open().await?;
@@ -1058,12 +1079,18 @@ async fn cleanup_counts_branch_checkout_only_on_cache_miss() -> Result<()> {
         clean_referenced_branches: true,
         ..expire_below(2, false)
     });
-    // Both passes inspect the source, two main manifests and the child.
-    // Only the first also loads the child for checkout.
-    for expected in [5, 4] {
+    // Planning inspects the source and child. Only single-node explain opens
+    // the two main manifests here. The second checkout hits the cache.
+    for expected in counts {
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
         let _guard = metrics::set_default_local_recorder(&recorder);
-        cleanup.explain().await?;
+        if distributed {
+            cleanup
+                .plan_distributed(std::num::NonZeroU32::MIN, None)
+                .await?;
+        } else {
+            cleanup.explain().await?;
+        }
         assert_eq!(
             cleanup_counters(&recorder)(telemetry::METRIC_MANIFEST_OPENS, ""),
             expected
