@@ -4839,7 +4839,19 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
         dataset.branch_location(),
     );
 
+    let first = dataset.branches().fetch_page(None, Some(1)).await;
     if is_not_found {
+        let (page, next) = first.unwrap();
+        assert!(page.is_empty());
+        assert_eq!(next.as_deref(), Some("deleted"));
+        let (page, next) = dataset
+            .branches()
+            .fetch_page(next.as_deref(), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].0, "retained");
+        assert!(next.is_none());
         let branches = dataset.list_branches().await.unwrap();
         assert_eq!(branches.len(), 1);
         assert!(branches.contains_key("retained"));
@@ -4866,6 +4878,7 @@ async fn test_list_branches_with_concurrent_ref_deletion(#[case] is_not_found: b
                 .is_empty()
         );
     } else {
+        assert!(matches!(first, Err(Error::IO { .. })));
         let error = dataset.list_branches().await.unwrap_err();
         assert!(matches!(error, Error::IO { .. }), "{error}");
         assert!(error.to_string().contains("ref cannot be read"), "{error}");
@@ -7938,4 +7951,31 @@ async fn create_branch_refuses_a_nested_name_of_a_dataset_directory(#[case] segm
     assert!(!nested_versions.exists(), "{}", nested_versions.display());
     let outer = root.checkout_branch("outer").await.unwrap();
     assert_eq!(outer.count_rows(None).await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn test_restore_with_transaction_properties() {
+    let tempdir = TempStrDir::default();
+    let uri = tempdir.as_str();
+    let mut dataset = Dataset::write(id_rows(0, 4), uri, None).await.unwrap();
+    dataset.delete("id >= 2").await.unwrap();
+
+    let mut v1 = dataset.checkout_version(1).await.unwrap();
+    let props = HashMap::from([("reason".to_string(), "revert delete".to_string())]);
+    v1.restore_with_transaction_properties(Some(props.clone()))
+        .await
+        .unwrap();
+    let txn = v1.read_transaction().await.unwrap().unwrap();
+    assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
+    assert_eq!(v1.count_rows(None).await.unwrap(), 4);
+
+    let mut v2 = dataset.checkout_version(2).await.unwrap();
+    let expected = v1.latest_version_id().await.unwrap();
+    let props2 = HashMap::from([("reason".to_string(), "fenced restore".to_string())]);
+    v2.restore_from_with_transaction_properties(expected, Some(props2.clone()))
+        .await
+        .unwrap();
+    let txn2 = v2.read_transaction().await.unwrap().unwrap();
+    assert_eq!(txn2.transaction_properties.as_deref(), Some(&props2));
+    assert_eq!(v2.count_rows(None).await.unwrap(), 2);
 }

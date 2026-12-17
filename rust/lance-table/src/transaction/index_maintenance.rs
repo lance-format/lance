@@ -58,6 +58,40 @@ impl Withdrawal<'_> {
 }
 
 impl Transaction {
+    /// Reject any touched logical index whose segments mix row-ID and
+    /// row-address result domains.
+    ///
+    /// A format migration can change the result domain without changing the
+    /// index type, so both V1 (`Operation::CreateIndex`) and V2
+    /// (`validate_index_segment_sets`) run this check on the final segment set.
+    pub(super) fn validate_index_segment_result_domains(
+        indices: &[IndexMetadata],
+        is_touched: impl Fn(&str) -> bool,
+    ) -> std::result::Result<(), String> {
+        let mut first_segments: HashMap<&str, &IndexMetadata> = HashMap::new();
+        for index in indices {
+            if !is_touched(index.name.as_str()) {
+                continue;
+            }
+            if let Some(first) = first_segments.get(index.name.as_str()) {
+                if first.results_are_row_addrs() != index.results_are_row_addrs() {
+                    return Err(format!(
+                        "Index '{}' mixes row-ID and row-address segments {} (version {}) \
+                         and {} (version {}); rebuild every segment in one commit",
+                        index.name,
+                        first.uuid,
+                        first.index_version,
+                        index.uuid,
+                        index.index_version,
+                    ));
+                }
+            } else {
+                first_segments.insert(index.name.as_str(), index);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn register_pure_rewrite_rows_update_frags_in_indices(
         indices: &mut [IndexMetadata],
         pure_update_frag_ids: &[u64],

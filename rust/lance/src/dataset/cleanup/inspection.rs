@@ -14,10 +14,12 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
-use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
+use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_version_hint};
 use lance_table::io::deletion::deletion_file_path;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::{
+    IndexSummary, ManifestIndex, read_manifest, read_manifest_indexes_selective,
+};
 use object_store::path::Path;
 use std::future;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,16 +39,28 @@ pub(super) fn is_removed_detached_version(
         && error.is_not_found()
 }
 
+/// Entries whose complete metadata cleanup needs later.
+pub(super) fn needs_full_index_metadata(summary: &IndexSummary) -> bool {
+    summary.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME && summary.index_version != 0
+}
+
 async fn read_cleanup_manifest(
     object_store: &ObjectStore,
     location: &ManifestLocation,
     include_indexes: bool,
-) -> Result<(Manifest, Vec<IndexMetadata>)> {
+) -> Result<(Manifest, Vec<ManifestIndex>)> {
+    telemetry::record_manifest_open();
     let manifest = read_manifest(object_store, &location.path, location.size).await?;
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
-        read_manifest_indexes(object_store, location, &manifest).await?
+        read_manifest_indexes_selective(
+            object_store,
+            location,
+            &manifest,
+            needs_full_index_metadata,
+        )
+        .await?
     } else {
         Vec::new()
     };
@@ -62,7 +76,7 @@ pub(super) async fn read_listed_manifest(
     location: ManifestLocation,
     base: &Path,
     include_indexes: bool,
-) -> (ManifestLocation, Result<(Manifest, Vec<IndexMetadata>)>) {
+) -> (ManifestLocation, Result<(Manifest, Vec<ManifestIndex>)>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
     match read_cleanup_manifest(object_store, &location, include_indexes).await {
         Err(error)
@@ -113,6 +127,7 @@ impl<'a> CleanupTask<'a> {
                         self.dataset.table_state.object_store.inner.as_ref(),
                     )
                     .await?;
+                telemetry::record_manifest_open();
                 let manifest = read_manifest(
                     &self.dataset.table_state.object_store,
                     &location.path,
@@ -183,6 +198,9 @@ impl<'a> CleanupTask<'a> {
                 },
             )
             .await?;
+        if self.fast_path {
+            self.scan_column_plan(&inspection).await?;
+        }
         Ok(inspection.into_inner().unwrap())
     }
 
@@ -244,15 +262,18 @@ impl<'a> CleanupTask<'a> {
         expiry: &VersionExpiry,
         retain_bucket_survivor: bool,
     ) -> Result<Option<ThinningCandidate>> {
-        // Reading an expired manifest only ever produced `verified_files`, the evidence
-        // that a file came from a version we are deleting. `delete_unverified` says that
-        // evidence is not required, so there is nothing left to learn from the read: the
-        // path, version, size and store identity all come from the listing.
-        //
-        // This is the whole cost on a table that has accumulated versions faster than it
-        // cleaned them, where almost every manifest is expired. Retained branch roots
-        // must also be read so all of their files join the working set.
-        if self.policy.delete_unverified && expiry.is_expired_by_version(location.version) {
+        // Unverified deletion waives proof of ownership, never validation of
+        // Managed URIs. A cascade preview must also inspect historical snapshots
+        // independently of the current schema and feature flags.
+        let validate_managed = self.dataset.manifest.has_managed_blobs()
+            || matches!(
+                self.action,
+                super::CleanupAction::CascadePreflight | super::CleanupAction::DistributedScan
+            );
+        if self.policy.delete_unverified
+            && !validate_managed
+            && expiry.is_expired_by_version(location.version)
+        {
             let mut inspection = inspection.lock().unwrap();
             inspection.old_manifests.insert(
                 location.path.clone(),
@@ -278,9 +299,7 @@ impl<'a> CleanupTask<'a> {
         // ignore it then we might delete valid data files thinking they are not
         // referenced.
 
-        let tagged = self
-            .tags
-            .is_tagged(self.dataset.manifest.branch.as_deref(), location.version);
+        let tagged = expiry.is_tagged(location.version);
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.object_store,
             location,
@@ -290,6 +309,11 @@ impl<'a> CleanupTask<'a> {
         .await;
         let (manifest, indexes) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
+            // A distributed worker cannot distinguish concurrent removal from a
+            // transiently invisible live snapshot. Never certify an empty scan.
+            Err(error) if matches!(self.action, super::CleanupAction::DistributedScan) => {
+                return Err(error);
+            }
             Err(error)
                 if is_removed_detached_version(
                     &location,
@@ -317,7 +341,9 @@ impl<'a> CleanupTask<'a> {
                     "Skipping old manifest removed by concurrent cleanup"
                 );
                 // Its record may still be there if that cleanup stopped early.
-                if let Some(identity) = location.identity {
+                if !self.fast_path
+                    && let Some(identity) = location.identity
+                {
                     inspection
                         .lock()
                         .unwrap()
@@ -332,12 +358,13 @@ impl<'a> CleanupTask<'a> {
         telemetry::record_manifest("read");
         telemetry::record_indexes(indexes.len());
         let manifest = Arc::new(manifest);
-        if tagged
+        if (tagged || matches!(self.action, super::CleanupAction::DistributedScan))
             && (manifest.version != location.version
                 || manifest.branch != self.dataset.manifest.branch)
         {
             return Err(Error::invalid_input(format!(
-                "Tagged manifest {} on {:?} expected version {}, found {:?} version {}",
+                "{} manifest {} on {:?} expected version {}, found {:?} version {}",
+                if tagged { "Tagged" } else { "Planned" },
                 location.path,
                 self.dataset.manifest.branch,
                 location.version,
@@ -349,8 +376,18 @@ impl<'a> CleanupTask<'a> {
         let verdict = expiry.classify(manifest.version, manifest.timestamp());
         let in_working_set = retain_bucket_survivor || verdict.is_retained();
         if manifest.has_managed_blobs() {
-            self.inspect_manifest_blobs(&manifest, &location, in_working_set, inspection)
-                .await?;
+            if self.fast_path {
+                inspection.lock().unwrap().column_plan.add(
+                    &self.dataset.table_state.base,
+                    &manifest,
+                    &location,
+                    in_working_set,
+                    None,
+                )?;
+            } else {
+                self.inspect_manifest_blobs(&manifest, &location, in_working_set, inspection)
+                    .await?;
+            }
         }
         let base_data = self.base_data_references(&manifest, in_working_set).await?;
         let mut inspection = inspection.lock().unwrap();
@@ -410,7 +447,7 @@ impl<'a> CleanupTask<'a> {
     fn process_manifest(
         &self,
         manifest: &Manifest,
-        indexes: &Vec<IndexMetadata>,
+        indexes: &[ManifestIndex],
         in_working_set: bool,
         mut base_data: BaseDataReferences,
         inspection: &mut MutexGuard<CleanupInspection>,
@@ -460,7 +497,7 @@ impl<'a> CleanupTask<'a> {
         }
 
         for index in indexes {
-            let uuid_str = index.uuid.to_string();
+            let uuid_str = index.summary.uuid.to_string();
             referenced_files.index_uuids.insert(uuid_str);
         }
 
@@ -468,16 +505,22 @@ impl<'a> CleanupTask<'a> {
         // (their content is decoded later, once per unique entry). A v0 entry
         // cannot reference row maps, so v0-only datasets record nothing.
         for index in indexes {
-            if index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
-                && index.index_version != 0
-            {
+            if needs_full_index_metadata(&index.summary) {
+                let metadata = index.metadata.as_ref().ok_or_else(|| {
+                    Error::internal(format!(
+                        "selective index read did not decode fragment reuse entry {}",
+                        index.summary.uuid
+                    ))
+                })?;
                 let entry = inspection
                     .frag_reuse_entries
-                    .entry(index.uuid)
-                    .or_insert_with(|| (index.clone(), false));
+                    .entry(index.summary.uuid)
+                    .or_insert_with(|| (metadata.clone(), false));
                 entry.1 |= in_working_set;
                 if !is_detached_version(manifest.version) {
-                    inspection.attached_frag_reuse_entries.insert(index.uuid);
+                    inspection
+                        .attached_frag_reuse_entries
+                        .insert(index.summary.uuid);
                 }
             }
         }

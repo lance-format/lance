@@ -322,7 +322,7 @@ fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
         .is_some_and(|source| source.data_type() == child.data_type())
 }
 
-fn has_blob_v2_descriptor_layout(field: &Field) -> bool {
+pub fn has_blob_v2_descriptor_layout(field: &Field) -> bool {
     matches!(
         field.data_type(),
         DataType::Struct(children) if BlobV2Layout::classify(&children) == Some(BlobV2Layout::Descriptor)
@@ -381,6 +381,20 @@ fn matches_stored_opaque_field(projected: &Field, stored: &Field) -> bool {
         && packed_children_match(&projected.children, &stored.children)
 }
 
+pub fn stored_physical_fields(schema: &Schema, count: u32) -> Result<Vec<&Field>> {
+    let mut stored_fields = Vec::new();
+    visit_physical_fields(&schema.fields, &mut |field| stored_fields.push(field));
+    if stored_fields.len() != count as usize {
+        // Older writers could persist a packed flag while storing separate children.
+        return Err(Error::not_supported(format!(
+            "stored schema describes {} physical columns but the metadata index has {}",
+            stored_fields.len(),
+            count
+        )));
+    }
+    Ok(stored_fields)
+}
+
 fn validate_indexed_opaque_fields(
     projection: &ReaderProjection,
     metadata_index: &FileMetadataIndex,
@@ -396,20 +410,8 @@ fn validate_indexed_opaque_fields(
 
     // A conforming file descriptor lists the physical leaves in column order.
     // Resolve slots from that order even when table fields have changed.
-    let mut stored_fields = Vec::with_capacity(metadata_index.num_columns as usize);
-    visit_physical_fields(&metadata_index.file_schema.fields, &mut |field| {
-        stored_fields.push(field);
-    });
-    if stored_fields.len() != metadata_index.num_columns as usize {
-        // Older writers could persist a packed flag while storing separate
-        // children. When the stored schema cannot resolve the physical slots,
-        // the dataset reader can still use its manifest map with full metadata.
-        return Err(Error::not_supported(format!(
-            "stored schema describes {} physical columns but the metadata index has {}",
-            stored_fields.len(),
-            metadata_index.num_columns
-        )));
-    }
+    let stored_fields =
+        stored_physical_fields(&metadata_index.file_schema, metadata_index.num_columns)?;
 
     let mut projected_fields = Vec::with_capacity(projection.column_indices.len());
     visit_physical_fields(&projection.schema.fields, &mut |field| {

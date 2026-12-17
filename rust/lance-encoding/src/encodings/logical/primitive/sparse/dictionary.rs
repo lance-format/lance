@@ -567,6 +567,10 @@ impl CacheKey for DictionaryItemKey {
 }
 
 impl EncodingsIo for DictionaryItemsIo {
+    fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
+        self.inner.scoped_io_stats()
+    }
+
     fn submit_request(
         &self,
         ranges: Vec<Range<u64>>,

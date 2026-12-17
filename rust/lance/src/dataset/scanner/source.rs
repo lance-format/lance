@@ -776,7 +776,7 @@ impl Scanner {
 
     // The columns the source read must produce. If we have an aggregate, we only need the
     // columns referenced by the aggregate, not all the columns from the projection plan.
-    fn source_projection(&self) -> Result<Projection> {
+    pub(super) fn source_projection(&self) -> Result<Projection> {
         let Some(agg) = &self.aggregate else {
             let mut projection = self.projection_plan.physical_projection.clone();
             if let Some(ordering) = &self.ordering {

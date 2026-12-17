@@ -84,7 +84,7 @@ fn verify_chunk_len(chunk: &Range<u64>, bytes: &Bytes) -> Result<()> {
 /// futures and propagates the original error (already-submitted scheduler
 /// requests may still complete in the background, bounded by
 /// `PARALLEL_CHUNK_MAX_CONCURRENCY`).
-pub(super) async fn read_range_chunked_scheduler(
+pub async fn read_range_chunked_scheduler(
     scheduler: &FileScheduler,
     range: Range<u64>,
     priority: u64,

@@ -787,6 +787,88 @@ def test_truncate_table(tmp_path: Path):
     assert ds.schema == table.schema
 
 
+def test_truncate_table_commit_message(tmp_path: Path):
+    table = pa.table({"i": pa.array([1, 2, 3, 4], pa.int32())})
+    ds = lance.write_dataset(table, tmp_path / "ds_with_msg", max_rows_per_file=2)
+    assert len(ds.get_fragments()) == 2
+
+    ds.truncate_table(commit_message="Clear all rows")
+    assert ds.count_rows() == 0
+    assert ds.schema == table.schema
+
+    reopened = lance.dataset(tmp_path / "ds_with_msg")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Clear all rows"
+    }
+
+    ds_no_msg = lance.write_dataset(table, tmp_path / "ds_no_msg", max_rows_per_file=2)
+    ds_no_msg.truncate_table()
+    reopened_no_msg = lance.dataset(tmp_path / "ds_no_msg")
+    assert (
+        reopened_no_msg.read_transaction(reopened_no_msg.version).transaction_properties
+        == {}
+    )
+
+
+def test_metadata_and_config_commit_message(tmp_path: Path):
+    table = pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    ds = lance.write_dataset(table, tmp_path / "dataset")
+
+    ds.update_metadata({"author": "alice"}, commit_message="Set table metadata")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Set table metadata"
+    }
+
+    ds.update_metadata(
+        {"author": "bob"}, replace=True, commit_message="Replace table metadata"
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Replace table metadata"
+    }
+
+    ds.update_config({"lance.test.key": "val"}, commit_message="Set config")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Set config"
+    }
+
+    ds.delete_config_keys(["lance.test.key"], commit_message="Delete config")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Delete config"
+    }
+
+    ds.update_schema_metadata({"owner": "team"}, commit_message="Set schema metadata")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Set schema metadata"
+    }
+
+    ds.update_field_metadata(
+        {"a": {"description": "col a"}}, commit_message="Set field metadata"
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Set field metadata"
+    }
+
+    ds.update_field_metadata(
+        {"a": {"description": "replaced col a"}},
+        replace=True,
+        commit_message="Replace field metadata",
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Replace field metadata"
+    }
+
+    ds.update_config({"lance.test.no_msg": "val"})
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {}
+
+
 def test_dataset_append(tmp_path: Path):
     table = pa.Table.from_pydict({"colA": [1, 2, 3], "colB": [4, 5, 6]})
     base_dir = tmp_path / "test"
@@ -1540,7 +1622,7 @@ def test_get_row_addresses(tmp_path: Path):
     with pytest.raises(pa.ArrowInvalid):
         ds.get_row_addresses(pa.array([-1], type=pa.int64()))
 
-    plain = lance.write_dataset(table, tmp_path / "plain")
+    plain = lance.write_dataset(table, tmp_path / "plain", max_rows_per_file=3)
     assert plain.get_row_addresses([0, None, 1 << 32]).to_pylist() == [
         0,
         None,
@@ -1550,8 +1632,14 @@ def test_get_row_addresses(tmp_path: Path):
     values = np.array([7, 2**64 - 1, 9, 1 << 32, 1 << 32], dtype=np.uint64)
     row_ids = pa.array(values, mask=np.array([False, False, True, False, False]))
     addresses = plain.get_row_addresses(row_ids.slice(1))
+    single_chunk = plain.get_row_addresses(pa.chunked_array([row_ids.slice(1)]))
+    chunks = pa.chunked_array([row_ids.slice(1, 2), row_ids.slice(3)])
+    chunked_addresses = plain.get_row_addresses(chunks)
     values[1] = 0
     assert addresses.to_pylist() == [2**64 - 1, None, 1 << 32, 1 << 32]
+    assert single_chunk.equals(addresses)
+    assert chunked_addresses.equals(addresses)
+    assert len(plain.get_row_addresses(pa.chunked_array([], type=pa.uint64()))) == 0
 
 
 def _list_manifests(versions_dir):
@@ -5767,6 +5855,8 @@ def test_scan_fragment_slices(tmp_path: Path, filter_options, expected_ids):
     assert sliced["id"].to_pylist() == expected_ids
     batches = dataset.to_batches(**options, fragment_slices=iter(slices))
     assert pa.Table.from_batches(batches, sliced.schema) == sliced
+    frame = dataset.to_pandas(**options, fragment_slices=iter(slices))
+    tm.assert_frame_equal(frame, sliced.to_pandas())
     scoped = dataset.scanner(**options, fragments=[first], fragment_slices=slices)
     assert scoped.to_table() == restrict(slices[:2])
     empty = [lance.FragmentSlice(first.fragment_id, 6, 0)]
@@ -6781,6 +6871,75 @@ def test_merge_insert_input_kinds(tmp_path: Path, materialized: bool):
     assert result == {
         "id": [0, 1, 2, 3, 4, 5, 6],
         "value": [0, 10, 20, 0, 0, 50, 60],
+    }
+
+
+def test_merge_insert_commit_message(tmp_path: Path):
+    base = pa.table(
+        {"id": [0, 1, 2, 3], "a": [10, 20, 30, 40], "b": ["x", "y", "z", "w"]}
+    )
+    dataset = lance.write_dataset(base, tmp_path / "dataset", max_rows_per_file=2)
+    assert len(dataset.get_fragments()) == 2
+
+    # 1. Standard multi-fragment upsert
+    upsert = pa.table({"id": [1, 4], "a": [200, 400], "b": ["yy", "new"]})
+    dataset.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().commit_message(
+        "Upsert rows"
+    ).execute(upsert)
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Upsert rows"
+    }
+
+    # 2. Partial-column rewrite_columns path
+    patch = pa.table({"id": [2], "a": [300]})
+    dataset.merge_insert("id").when_matched_update_all().write_mode(
+        "rewrite_columns"
+    ).commit_message("Patch column").execute(patch)
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Patch column"
+    }
+
+    # 3. Matched delete path
+    deletes = pa.table({"id": [0], "a": [10], "b": ["x"]})
+    dataset.merge_insert("id").when_matched_delete().commit_message(
+        "Delete matched"
+    ).execute(deletes)
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Delete matched"
+    }
+
+    # 4. Scalar-indexed path
+    dataset.create_scalar_index("id", "BTREE")
+    indexed_upsert = pa.table({"id": [3, 5], "a": [404, 500], "b": ["ww", "five"]})
+    dataset.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().use_index(
+        True
+    ).commit_message("Indexed upsert").execute(indexed_upsert)
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Indexed upsert"
+    }
+
+    # 5. Uncommitted execution + explicit commit
+    staged = pa.table({"id": [4], "a": [444], "b": ["staged"]})
+    tx, _stats = (
+        dataset.merge_insert("id")
+        .when_matched_update_all()
+        .commit_message("Staged merge")
+        .execute_uncommitted(staged)
+    )
+    assert tx.transaction_properties == {LANCE_COMMIT_MESSAGE_KEY: "Staged merge"}
+    committed = lance.LanceDataset.commit(dataset, tx)
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert committed.version == reopened.version
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Staged merge"
     }
 
 
@@ -9323,6 +9482,34 @@ def test_update_pyarrow_expression(tmp_path: Path, where):
     assert dataset.to_table().sort_by("id")["n"].to_pylist() == [1, 0, 0]
 
 
+@pytest.mark.parametrize(
+    ("where", "expected_updated", "expected_values"),
+    [
+        pytest.param("id = 1", 1, [10, 21, 30], id="sql"),
+        pytest.param(pc.field("id") == 1, 1, [10, 21, 30], id="arrow"),
+        pytest.param(None, 3, [11, 21, 31], id="all_rows"),
+    ],
+)
+def test_update_commit_message(
+    tmp_path: Path, where, expected_updated: int, expected_values: list[int]
+):
+    data = pa.table({"id": [0, 1, 2], "val": [10, 20, 30]})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    assert len(dataset.get_fragments()) == 2
+
+    assert dataset.update(
+        {"val": "val + 1"},
+        where=where,
+        commit_message="Increment val",
+    ) == {"num_rows_updated": expected_updated}
+
+    reopened = lance.dataset(tmp_path)
+    assert reopened.to_table().sort_by("id")["val"].to_pylist() == expected_values
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Increment val"
+    }
+
+
 def test_update_dataset_scanner_after_stable_row_id_update(tmp_path: Path):
     dataset = lance.write_dataset(
         pa.table(
@@ -10846,6 +11033,32 @@ def test_dataset_restore_from(tmp_path: Path):
     assert reopened.count_rows() == 100
 
 
+def test_dataset_restore_commit_message(tmp_path: Path):
+    lance.write_dataset(pa.table({"a": range(4)}), tmp_path)
+    ds = lance.dataset(tmp_path)
+    ds.delete("a >= 2")
+
+    v1 = ds.checkout_version(1)
+    v1.restore(commit_message="Revert delete")
+    reopened = lance.dataset(tmp_path)
+    assert reopened.count_rows() == 4
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Revert delete"
+    }
+
+    v2 = ds.checkout_version(2)
+    v2.restore_from(expected_latest_version=3, commit_message="Fenced restore")
+    reopened = lance.dataset(tmp_path)
+    assert reopened.count_rows() == 2
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Fenced restore"
+    }
+
+    v1.restore()
+    reopened = lance.dataset(tmp_path)
+    assert reopened.read_transaction(reopened.version).transaction_properties == {}
+
+
 def test_mixed_mode_overwrite(tmp_path: Path):
     data = pa.table({"a": range(100)})
     dataset = lance.write_dataset(data, tmp_path, data_storage_version="legacy")
@@ -11036,6 +11249,15 @@ def test_default_scan_options_full_text_query(tmp_path: Path, option: str, query
     searched = lance.dataset(tmp_path, default_scan_options={option: query})
     assert searched.to_table() == expected
     assert searched.scanner(full_text_query="pear").to_table()["id"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize("query", [pytest.param(["apple"], id="list"), 42])
+def test_scanner_rejects_invalid_full_text_query(tmp_path: Path, query):
+    data = pa.table({"text": ["apple", "pear"]})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=1)
+
+    with pytest.raises(TypeError, match=f"full_text_query.*{type(query).__name__}"):
+        dataset.scanner(full_text_query=query)
 
 
 def test_default_scan_options_full_text_query_none(tmp_path: Path):
@@ -13338,6 +13560,36 @@ def test_create_table_from_pylist(tmp_path):
     assert ds.to_table() == pa.Table.from_pylist(data)
 
 
+@pytest.mark.parametrize("operation", ["create", "append", "merge"])
+def test_pylist_keeps_keys_from_later_rows(tmp_path, operation):
+    rows = [{"id": 1}, {"id": 2, "score": 42}, {"id": 3, "label": "new"}]
+    expected = pa.table(
+        {"id": [1, 2, 3], "score": [None, 42, None], "label": [None, None, "new"]}
+    )
+
+    if operation == "create":
+        ds = lance.write_dataset(rows, tmp_path)
+    elif operation == "append":
+        ds = lance.write_dataset(expected.slice(0, 0), tmp_path)
+        ds.insert(rows)
+    else:
+        original = pa.table(
+            {"id": [1, 2, 3], "score": [None, 10, None], "label": [None, None, "old"]}
+        )
+        ds = lance.write_dataset(original, tmp_path)
+        ds.merge_insert("id").when_matched_update_all().execute(rows)
+
+    assert ds.to_table().sort_by("id") == expected
+    assert rows[0] == {"id": 1}
+
+
+def test_pylist_with_schema_ignores_extra_keys(tmp_path):
+    rows = [{"id": 1}, {"id": 2, "score": 42, "other": 5}]
+    schema = pa.schema([("score", pa.int32()), ("id", pa.int64())])
+    ds = lance.write_dataset(rows, tmp_path, schema=schema)
+    assert ds.to_table() == pa.Table.from_pylist(rows, schema=schema)
+
+
 def test_create_table_from_pydict(tmp_path):
     dat = {
         "foo": [1, 3],
@@ -15090,10 +15342,17 @@ class TestLanceScannerTake:
         positions = [2, 3, 4, 5, 7, 8, 19]
         assert scanner.take(positions)["id"].to_pylist() == positions
 
-    def test_take_duplicates_and_unsorted(self, tmp_path):
+    @pytest.mark.parametrize(
+        "positions",
+        [
+            [8, 0, 5, 2, 8, 1, 0, 7],
+            np.array([7, 0, 1, 8, 2, 5, 0, 8], dtype=np.int64)[::-1],
+        ],
+        ids=["list", "strided-numpy"],
+    )
+    def test_take_duplicates_and_unsorted(self, tmp_path, positions):
         ds = self._make_dataset(tmp_path, max_rows_per_file=4)
         scanner = ds.scanner(filter="id % 2 = 0", batch_size=1, strict_batch_size=True)
-        positions = [8, 0, 5, 2, 8, 1, 0, 7]
         actual = scanner.take(positions)
         assert actual.equals(scanner.to_table().take(positions))
         assert actual["id"].to_pylist() == [16, 0, 10, 4, 16, 2, 0, 14]
@@ -15378,3 +15637,62 @@ def test_ordered_results_preserves_winners(tmp_path, search):
     assert mixed.sort_by("id").equals(
         ds.to_table(ordered_results=False, **options).sort_by("id")
     )
+
+
+def test_schema_evolution_and_merge_commit_message(tmp_path: Path):
+    base = pa.table({"a": [0, 1, 2, 3]})
+    ds = lance.write_dataset(base, tmp_path / "dataset")
+
+    ds.add_columns({"b": "a * 2"}, commit_message="Add computed col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Add computed col"
+    }
+
+    ds.add_columns(pa.field("null_col", pa.int32()), commit_message="Add null col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Add null col"
+    }
+
+    reader_batch = pa.table({"reader_col": [10, 20, 30, 40]})
+    reader = pa.RecordBatchReader.from_batches(
+        reader_batch.schema, reader_batch.to_batches()
+    )
+    ds.add_columns(reader, commit_message="Add reader col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Add reader col"
+    }
+
+    ds.alter_columns({"path": "b", "name": "b2"}, commit_message="Rename col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Rename col"
+    }
+
+    ds.alter_columns({"path": "b2", "data_type": pa.int32()}, commit_message="Cast col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Cast col"
+    }
+
+    ds.drop_columns(["null_col"], commit_message="Drop col")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Drop col"
+    }
+
+    ds.merge(
+        pa.table({"a": [0, 1, 2, 3], "m": [100, 200, 300, 400]}),
+        "a",
+        commit_message="Merge cols",
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Merge cols"
+    }
+
+    ds.drop_columns(["reader_col"])
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {}

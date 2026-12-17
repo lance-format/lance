@@ -323,7 +323,39 @@ impl FileWriter {
         }
     }
 
-    /// Add a metadata entry to the schema.
+    /// Finalize a Blob v2 file with a complete reference index and return its metadata size.
+    /// Empty summaries are omitted. Only include fields observed in every batch.
+    ///
+    /// ```
+    /// # async fn example(writer: &mut lance_file::writer::FileWriter, summary: &lance_file::blob_ref_summary::ManagedBlobRefSummary) -> lance_core::Result<()> {
+    /// let result = writer.finish_with_managed_blob_ref_summary(summary).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn finish_with_managed_blob_ref_summary(
+        &mut self,
+        summary: &crate::blob_ref_summary::ManagedBlobRefSummary,
+    ) -> Result<FileWriteResult> {
+        if let Some(bytes) = crate::blob_ref_summary::encode(summary) {
+            match self {
+                Self::V2_2(writer) => {
+                    let index = writer.add_global_buffer(bytes).await?;
+                    writer.set_blob_ref_summary_index(index);
+                }
+                Self::V2_3(writer) => {
+                    let index = writer.add_global_buffer(bytes).await?;
+                    writer.set_blob_ref_summary_index(index);
+                }
+                Self::V2_0(_) | Self::V2_1(_) => {
+                    return Err(Error::not_supported(
+                        "Managed Blob summaries require Lance v2.2 or later",
+                    ));
+                }
+            }
+        }
+        self.finish_with_metadata_size().await
+    }
+
+    /// Add a metadata entry to the schema. File-local Blob summary keys are reserved.
     pub fn add_schema_metadata(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
         let value = value.into();

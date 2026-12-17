@@ -9,6 +9,8 @@ use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, 
 use datafusion_execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 
 mod search_union;
 
@@ -720,6 +722,10 @@ pub struct InvertedPartition {
     /// must, so tests can compare the lazy group with the eager union.
     #[cfg(test)]
     pub(super) is_same_position_union_eager: bool,
+    /// Test counter, shared with every group this partition loads, of the
+    /// `Wand::seek` calls that find a group split.
+    #[cfg(test)]
+    pub(super) member_split_probe: Option<Arc<AtomicUsize>>,
 }
 
 impl InvertedPartition {
@@ -953,6 +959,8 @@ impl InvertedPartition {
             token_set_format,
             #[cfg(test)]
             is_same_position_union_eager: false,
+            #[cfg(test)]
+            member_split_probe: None,
         })
     }
 
@@ -1003,6 +1011,8 @@ impl InvertedPartition {
             token_set_format,
             #[cfg(test)]
             is_same_position_union_eager: false,
+            #[cfg(test)]
+            member_split_probe: None,
         })
     }
 
@@ -1602,6 +1612,8 @@ impl InvertedPartition {
             docs_for_union,
             #[cfg(test)]
             is_same_position_union_eager,
+            #[cfg(test)]
+            member_split_probe: self.member_split_probe.clone(),
         }))
     }
 
@@ -2082,6 +2094,8 @@ pub(super) struct FetchedPostings {
     docs_for_union: Option<LoadedDocLengths>,
     #[cfg(test)]
     is_same_position_union_eager: bool,
+    #[cfg(test)]
+    member_split_probe: Option<Arc<AtomicUsize>>,
 }
 
 impl FetchedPostings {
@@ -2168,6 +2182,8 @@ impl FetchedPostings {
             docs_for_union,
             #[cfg(test)]
             is_same_position_union_eager,
+            #[cfg(test)]
+            member_split_probe,
         } = self;
         let has_same_position = loaded_postings
             .windows(2)
@@ -2361,6 +2377,8 @@ impl FetchedPostings {
                 else {
                     return Ok(LoadedPostings::empty());
                 };
+                #[cfg(test)]
+                let posting = posting.with_seek_probe(member_split_probe.clone());
                 grouped_expansions.push(GroupedExpansionTerms {
                     position,
                     first_term_index,
@@ -2518,6 +2536,7 @@ mod tests {
             exact_scoring_required: false,
             docs_for_union: None,
             is_same_position_union_eager: false,
+            member_split_probe: None,
         };
         let retained = fetched.retained_bytes();
         assert!(retained >= backing);

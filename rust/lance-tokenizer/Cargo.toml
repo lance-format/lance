@@ -12,6 +12,7 @@ categories.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+icu_properties = { workspace = true }
 icu_segmenter = { workspace = true }
 jieba-rs = { workspace = true, optional = true }
 lindera = { workspace = true, optional = true }

@@ -651,6 +651,42 @@ async fn test_create_table_version_on_opendal_branch() {
 
 #[cfg(feature = "dir-aws")]
 #[tokio::test]
+async fn opendal_resumes_after_native_branch_key() -> Result<()> {
+    let namespace = opendal_memory_namespace().await;
+    create_scalar_table(&namespace, "t").await;
+    let id = Some(vec!["t".to_string()]);
+    let uri = namespace.resolve_table_location(&id).await?;
+    let dataset = namespace.configured_builder(&uri).load().await?;
+    let _ = dataset.reserve_branch("z", 1).await?;
+    // A flat key written by a native store includes a literal escaped slash.
+    let base = namespace.object_store_path_from_uri(&uri)?;
+    let path = lance::dataset::refs::base_branches_contents_path(&base).join("a%2Fb.json");
+    namespace
+        .object_store
+        .put(
+            &path,
+            br#"{"parentVersion":2,"createAt":1,"manifestSize":12}"#,
+        )
+        .await?;
+
+    let mut request = ListTableBranchesRequest {
+        id,
+        limit: Some(1),
+        ..Default::default()
+    };
+    let first = namespace.list_table_branches(request.clone()).await?;
+    assert_eq!(first.branches["a%2Fb"].parent_version, 2);
+    assert_eq!(first.page_token.as_deref(), Some("a%2Fb"));
+    request.page_token = first.page_token;
+    let last = namespace.list_table_branches(request).await?;
+    assert_eq!(last.branches.len(), 1);
+    assert_eq!(last.branches["z"].parent_version, 1);
+    assert!(last.page_token.is_none());
+    Ok(())
+}
+
+#[cfg(feature = "dir-aws")]
+#[tokio::test]
 async fn opendal_version_lookup_preserves_reopenable_path() {
     let namespace = opendal_memory_namespace().await;
     let uri = "memory:///catalog/hash%2523";
@@ -2304,6 +2340,110 @@ fn namespace_code(err: &Error) -> Option<ErrorCode> {
         }
         _ => None,
     }
+}
+
+#[tokio::test]
+async fn test_reference_page_reads() -> Result<()> {
+    let namespace = DirectoryNamespaceBuilder::new("memory:///catalog")
+        .session(Arc::new(Session::new(
+            0,
+            0,
+            Arc::new(ObjectStoreRegistry::default()),
+        )))
+        .manifest_enabled(false)
+        .build()
+        .await?;
+    create_scalar_table(&namespace, "t").await;
+    let id = Some(vec!["t".to_string()]);
+    let uri = namespace.resolve_table_location(&id).await?;
+    let dataset = namespace.configured_builder(&uri).load().await?;
+    for name in ["界", "a", "é"] {
+        dataset.tags().create(name, 1).await?;
+        let _ = dataset.reserve_branch(name, 1).await?;
+    }
+    let tags = |page_token, limit| {
+        namespace.list_table_tags(ListTableTagsRequest {
+            id: id.clone(),
+            page_token,
+            limit,
+            ..Default::default()
+        })
+    };
+    let branches = |page_token, limit| {
+        namespace.list_table_branches(ListTableBranchesRequest {
+            id: id.clone(),
+            page_token,
+            limit,
+            ..Default::default()
+        })
+    };
+    let store = dataset.object_store(None).await?;
+    let check_reads = |expected_lists, expected_gets| {
+        let requests = store.io_stats_incremental().requests;
+        let count = |method| {
+            requests
+                .iter()
+                .filter(|r| r.method == method && r.path.as_ref().contains("_refs/"))
+                .count()
+        };
+        assert_eq!(
+            count("list") + count("list_with_delimiter"),
+            expected_lists,
+            "{requests:?}"
+        );
+        assert_eq!(count("get_opts"), expected_gets, "{requests:?}");
+    };
+    let all_tags = tags(None, None).await?.tags;
+    let all_branches = branches(None, None).await?.branches;
+    store.io_stats_incremental();
+    let mut cursor = Some(String::new());
+    for name in ["a", "é", "界"] {
+        let tag_page = tags(cursor.clone(), Some(1)).await?;
+        check_reads(1, 1);
+        assert_eq!(tag_page.tags.len(), 1);
+        assert_eq!(tag_page.tags[name], all_tags[name]);
+        let branch_page = branches(cursor, Some(1)).await?;
+        check_reads(1, 1);
+        assert_eq!(branch_page.branches.len(), 1);
+        assert_eq!(branch_page.branches[name], all_branches[name]);
+        assert_eq!(tag_page.page_token, branch_page.page_token);
+        assert_eq!(
+            tag_page.page_token.as_deref(),
+            (name != "界").then_some(name)
+        );
+        cursor = tag_page.page_token;
+    }
+
+    let first = tags(None, Some(2)).await?;
+    assert_eq!(first.tags.len(), 2);
+    assert_eq!(first.page_token.as_deref(), Some("é"));
+    check_reads(1, 2);
+    let rest = tags(first.page_token, None).await?;
+    assert_eq!(rest.tags.len(), 1);
+    assert_eq!(rest.tags["界"], all_tags["界"]);
+    assert!(rest.page_token.is_none());
+    check_reads(1, 1);
+
+    let empty = tags(None, Some(0)).await?;
+    assert!(empty.tags.is_empty() && empty.page_token.is_none());
+    check_reads(0, 0);
+    let tail = branches(Some("b".into()), Some(-1)).await?;
+    assert_eq!(tail.branches.len(), 2);
+    assert!(tail.page_token.is_none());
+    check_reads(1, 2);
+    let past = tags(Some("界".into()), None).await?;
+    assert!(past.tags.is_empty() && past.page_token.is_none());
+    check_reads(1, 0);
+    for error in [
+        tags(Some("%FF".into()), None).await.unwrap_err(),
+        branches(Some("a//b".into()), None).await.unwrap_err(),
+        branches(Some("a%2F%2Fb".into()), None).await.unwrap_err(),
+        branches(Some("%61".into()), None).await.unwrap_err(),
+    ] {
+        assert_eq!(namespace_code(&error), Some(ErrorCode::InvalidInput));
+        assert!(error.to_string().contains("page_token"));
+    }
+    Ok(())
 }
 
 #[tokio::test]
