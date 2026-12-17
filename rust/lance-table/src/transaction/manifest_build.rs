@@ -1715,6 +1715,11 @@ impl Transaction {
                 data_change,
             } => {
                 let existing_fragments = maybe_existing_fragments?;
+                if let Some(rows) = &config.replacement_rows
+                    && rows.len() != replacements.len()
+                {
+                    return Err(Error::invalid_input("Missing replacement file row counts"));
+                }
 
                 // Several groups may name the same fragment (one new file
                 // each); they apply to it in order.
@@ -1740,9 +1745,6 @@ impl Transaction {
                     }
                 }
                 if let Some(rows) = &config.replacement_rows {
-                    if rows.len() != replacements.len() {
-                        return Err(Error::invalid_input("Missing replacement file row counts"));
-                    }
                     for (DataReplacementGroup(id, file), actual) in
                         replacements.iter().zip(rows.iter())
                     {
