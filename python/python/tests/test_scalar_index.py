@@ -1068,6 +1068,36 @@ def test_code_analyzer_acronym_plurals(tmp_path, preserve_original):
 
 
 @pytest.mark.parametrize(
+    "query, expected_ids",
+    [
+        pytest.param(MatchQuery("variable", "code", fuzziness=0), [0], id="cjk-latin"),
+        pytest.param(
+            MatchQuery("x2", "code", operator=FullTextOperator.AND, fuzziness=0),
+            [1],
+            id="superscript",
+        ),
+        pytest.param(
+            MatchQuery("utf8", "code", operator=FullTextOperator.AND, fuzziness=0),
+            [2, 3, 6],
+            id="fullwidth-and",
+        ),
+        pytest.param(PhraseQuery("utf8", "code"), [2, 6], id="fullwidth-phrase"),
+    ],
+)
+def test_code_analyzer_unicode_identifier_boundaries(tmp_path, query, expected_ids):
+    code = ["日本語Variable", "x²", "ｕｔｆ８", "8 utf", None, ""]
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(code)), "code": code}), tmp_path, max_rows_per_file=2
+    )
+    ds.create_scalar_index(
+        "code", "INVERTED", analyzer="code", split_identifiers=True, with_position=True
+    )
+    ds.insert(pa.table({"id": [6], "code": ["ｕｔｆ８"]}))
+    rows = ds.to_table(columns=["id", "_score"], full_text_query=query)
+    assert sorted(rows["id"].to_pylist()) == expected_ids
+
+
+@pytest.mark.parametrize(
     "options",
     [{"analyzer": "text"}, {"analyzer": "code", "split_identifiers": True}],
     ids=["text", "code"],

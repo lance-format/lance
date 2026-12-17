@@ -286,6 +286,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<FFILanceTableProvider>()?;
     m.add_class::<Scanner>()?;
+    m.add_class::<scanner::PyAggregateSplitPlan>()?;
     m.add_class::<Dataset>()?;
     m.add_class::<dataset::PyTagSnapshot>()?;
     m.add_class::<DatasetBasePath>()?;

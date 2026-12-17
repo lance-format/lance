@@ -570,16 +570,52 @@ pub async fn managed_clone_references(
 
 async fn collect_managed_references(
     table: &Table,
+    stream: SendableRecordBatchStream,
+    include_registered_sidecars: bool,
+    external_base_ids: Option<&mut RoaringBitmap>,
+) -> Result<HashSet<(Option<u32>, String)>> {
+    let mut references = HashSet::new();
+    visit_managed_references(
+        table,
+        stream,
+        include_registered_sidecars,
+        external_base_ids,
+        |key, _| {
+            references.insert(key);
+        },
+    )
+    .await?;
+    Ok(references)
+}
+
+/// Group live clone references by resolved base and path. A payload is required
+/// if any descriptor reads bytes from it, even in a different column or batch.
+#[doc(hidden)]
+pub async fn managed_clone_requirements(
+    table: &Table,
+    stream: SendableRecordBatchStream,
+    external_base_ids: Option<&mut RoaringBitmap>,
+) -> Result<HashMap<(Option<u32>, String), bool>> {
+    let mut requirements = HashMap::new();
+    visit_managed_references(table, stream, true, external_base_ids, |key, required| {
+        *requirements.entry(key).or_default() |= required;
+    })
+    .await?;
+    Ok(requirements)
+}
+
+async fn visit_managed_references(
+    table: &Table,
     mut stream: SendableRecordBatchStream,
     include_registered_sidecars: bool,
     mut external_base_ids: Option<&mut RoaringBitmap>,
-) -> Result<HashSet<(Option<u32>, String)>> {
+    mut visit: impl FnMut((Option<u32>, String), bool),
+) -> Result<()> {
     let storage = table.state.to_storage();
     let mut checked = HashSet::new();
     let leaves = blob_leaf_paths(table.schema());
-    let mut references = HashSet::new();
     if leaves.is_empty() {
-        return Ok(references);
+        return Ok(());
     }
     while let Some(batch) = stream.try_next().await? {
         for (id, ancestry) in &leaves {
@@ -587,7 +623,9 @@ async fn collect_managed_references(
             for row in stored_blob_rows(&batch, ancestry)? {
                 let (addr, blob) = row?;
                 match blob {
-                    StoredBlob::Managed { base_id, uri, .. } => {
+                    StoredBlob::Managed {
+                        base_id, uri, size, ..
+                    } => {
                         // Ordinary sidecars may live on nested data bases. Validate
                         // Managed references before merging the two sets.
                         let id = locator.managed_base(base_id, addr)?;
@@ -599,13 +637,13 @@ async fn collect_managed_references(
                             uri,
                         )
                         .await?;
-                        references.insert((id, uri.to_owned()));
+                        visit((id, uri.to_owned()), size != 0);
                     }
                     StoredBlob::Packed { blob_id, .. } | StoredBlob::Dedicated { blob_id, .. }
                         if include_registered_sidecars =>
                     {
                         if let (Some(base_id), uri) = locator.sidecar(addr, blob_id)? {
-                            references.insert((Some(base_id), uri.to_string()));
+                            visit((Some(base_id), uri.to_string()), true);
                         }
                     }
                     StoredBlob::External { base_id, .. } if base_id != 0 => {
@@ -618,7 +656,7 @@ async fn collect_managed_references(
             }
         }
     }
-    Ok(references)
+    Ok(())
 }
 
 /// Preserve Managed references and adopt Packed/Dedicated objects in place.

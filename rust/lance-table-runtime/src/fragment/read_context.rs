@@ -538,7 +538,10 @@ pub async fn scan_fragments(
             }
             ReadMetadata::Standalone { .. } => fragments.as_slice(),
         };
-        Some(Arc::new(ctx.fragment_row_offsets(offset_fragments).await?))
+        // Only scanned fragments need deletion vectors; the rest contribute counts.
+        let scanned: RoaringBitmap = fragments.iter().map(|f| f.id as u32).collect();
+        let offsets = ctx.fragment_row_offsets_for(offset_fragments, Some(&scanned));
+        Some(Arc::new(offsets.await?))
     } else {
         None
     };

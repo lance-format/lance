@@ -266,6 +266,14 @@ def _fill_missing_keys(rows: list[object]) -> list[object]:
     keys = dict.fromkeys(key for row in rows for key in row)
     if all(len(row) == len(keys) for row in rows):
         return rows
+    # Arrow fills absent values with null once the first row names every column.
+    # Keep the existing get() behavior for custom mappings.
+    if type(rows) is list and all(type(row) is dict for row in rows):
+        if len(rows[0]) == len(keys):
+            return rows
+        result = rows.copy()
+        result[0] = keys | rows[0]
+        return result
     return [{key: row.get(key) for key in keys} for row in rows]
 
 

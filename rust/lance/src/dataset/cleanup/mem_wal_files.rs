@@ -19,7 +19,7 @@
 //! directory, and the shard WAL and manifests, stays with the MemWAL garbage
 //! collector.
 
-use super::locations::{is_local_scheme, remove_prefix};
+use super::locations::{DataFileSink, is_local_scheme, remove_prefix};
 use super::{
     BaseDataReferences, CleanupFile, CleanupFileKind, CleanupInspection, CleanupTask,
     ReferencedFiles,
@@ -101,16 +101,14 @@ impl BaseDataReferences {
     /// Returns whether it was recorded.
     pub(super) fn record_mem_wal_data_file(
         &self,
-        referenced: &mut ReferencedFiles,
+        referenced: &mut impl DataFileSink,
         file: &DataFile,
         listing_store: &ObjectStore,
     ) -> bool {
         let Some(directory) = file.base_id.and_then(|id| self.mem_wal_dirs.get(&id)) else {
             return false;
         };
-        referenced
-            .mem_wal_data_paths
-            .insert(file.path_in(directory.clone(), listing_store));
+        referenced.mem_wal_data_path(file.path_in(directory.clone(), listing_store));
         true
     }
 }

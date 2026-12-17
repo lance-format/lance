@@ -13,7 +13,10 @@ use arrow_schema::Schema;
 use futures::stream::BoxStream;
 use lance::dataset::WriteParams;
 use lance::dataset::builder::DatasetBuilder;
-use lance::{BlobArrayBuilder, BlobFieldOptions, Dataset, blob_field_with_options};
+use lance::{
+    BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, BlobFieldOptions, Dataset, Error,
+    blob_field_with_options,
+};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_derive::async_trait;
 use lance_file::version::LanceFileVersion;
@@ -25,6 +28,7 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
 };
+use rstest::rstest;
 use uuid::Uuid;
 
 /// Records the peak number of `.blob` reads in flight. Each read waits for
@@ -180,6 +184,99 @@ async fn assert_blobs(dataset: Dataset, payloads: &[Vec<u8>]) {
     for (value, payload) in values.iter().zip(payloads) {
         let blob = value.as_ref().unwrap();
         assert_eq!(blob.read().await.unwrap().as_ref(), payload.as_slice());
+    }
+}
+
+#[rstest]
+#[case::missing_primary([None, Some(7)], [0, 0], Some(7))]
+#[case::missing_registered([None, Some(7)], [0, 0], None)]
+#[case::empty_first([None, None], [0, 3], None)]
+#[case::empty_last([Some(7), Some(7)], [3, 0], Some(7))]
+#[case::missing_empty_first([None, None], [0, 3], Some(7))]
+#[case::missing_empty_last([Some(7), Some(7)], [3, 0], None)]
+#[tokio::test]
+async fn deep_clone_empty_managed_ranges(
+    #[case] bases: [Option<u32>; 2],
+    #[case] sizes: [u64; 2],
+    #[case] present: Option<u32>,
+) {
+    let source = TempStrDir::default();
+    let registered = TempStrDir::default();
+    let target = TempStrDir::default();
+    let uri = "_blobs/shared.blob";
+    let mut blobs = BlobDescriptorArrayBuilder::new("blob");
+    for (base_id, size) in bases.into_iter().zip(sizes) {
+        blobs
+            .push(BlobDescriptor::Managed {
+                base_id,
+                uri: uri.to_string(),
+                offset: 1,
+                size,
+            })
+            .unwrap();
+    }
+    let (field, values) = blobs.finish().unwrap().into_parts();
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![field],
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())]),
+    ));
+    let batch = RecordBatch::try_new(schema.clone(), vec![values]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        source.as_ref(),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            initial_bases: Some(vec![BasePath::new(7, registered.to_string(), None, true)]),
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let root = if present.is_some() {
+        &registered
+    } else {
+        &source
+    };
+    let path = std::path::Path::new(root.as_ref()).join(uri);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, b"abcd").unwrap();
+
+    let result = dataset
+        .deep_clone(&target, dataset.version().version, None)
+        .await;
+    if bases
+        .into_iter()
+        .zip(sizes)
+        .any(|(id, size)| id != present && size > 0)
+    {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(error.to_string().contains(uri), "{error}");
+        assert!(matches!(
+            Dataset::open(&target).await,
+            Err(Error::DatasetNotFound { .. })
+        ));
+        return;
+    }
+    drop(result.unwrap());
+    drop((dataset, source, registered));
+    let cloned = Arc::new(Dataset::open(&target).await.unwrap());
+    let values = cloned.take_blobs_by_indices(&[0, 1], "blob").await.unwrap();
+    for (row, value) in values.iter().enumerate() {
+        let blob = value.as_ref().unwrap();
+        assert_eq!(blob.base_id(), None);
+        assert_eq!(
+            blob.read().await.unwrap().as_ref(),
+            &b"bcd"[..sizes[row] as usize]
+        );
+        let path = std::path::Path::new(target.as_ref()).join(blob.uri().unwrap());
+        if bases[row] == present {
+            assert_eq!(std::fs::read(path).unwrap(), b"abcd");
+        } else {
+            assert!(!path.exists());
+        }
     }
 }
 

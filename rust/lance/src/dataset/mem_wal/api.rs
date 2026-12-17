@@ -45,10 +45,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Schema as ArrowSchema};
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use lance_index::mem_wal::{MEM_WAL_INDEX_NAME, MemWalIndexDetails, ShardingField, ShardingSpec};
+use lance_index::mem_wal::{
+    MEM_WAL_INDEX_NAME, MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec,
+};
 use lance_index::metrics::NoOpMetricsCollector;
 use tracing::warn;
 use uuid::Uuid;
@@ -65,6 +68,7 @@ use super::index::{
     BTreeMemIndexPlugin, MemIndexRegistry, MemIndexSpec, ResolveContext, ResolvedIndex,
     unsupported_index_type, validate_index_specs,
 };
+use super::manifest::ShardManifestStore;
 use super::nested_btree::NestedBTree;
 use super::scanner::exec::validate_pk_types;
 use super::scanner::sstable_cache::open_sstable;
@@ -641,6 +645,23 @@ pub trait DatasetMemWalExt {
         Ok(Vec::new())
     }
 
+    /// The flushed state of every MemWAL shard, read from each shard's latest
+    /// manifest, for a reader that has only this dataset.
+    ///
+    /// Each snapshot lists the shard's SSTables except those this version of
+    /// the dataset records as compacted into the base table, so passing the
+    /// result with this dataset to [`LsmScanner::new`](super::LsmScanner::new)
+    /// reads the base table plus every flushed row once. Rows still in a
+    /// writer's MemTable or WAL are not included. A shard directory with no
+    /// manifest yet is skipped. Empty when MemWAL is not initialized.
+    ///
+    /// The manifests are read when this is called: SSTables flushed later are
+    /// not seen, and compaction that commits later may garbage-collect an
+    /// SSTable listed here.
+    async fn mem_wal_shard_snapshots(&self) -> Result<Vec<ShardSnapshot>> {
+        Ok(Vec::new())
+    }
+
     /// Prewarm the SSTables of the given MemWAL shards into this
     /// dataset's session caches.
     ///
@@ -818,6 +839,49 @@ impl DatasetMemWalExt for Dataset {
         }
         ids.sort();
         Ok(ids)
+    }
+
+    async fn mem_wal_shard_snapshots(&self) -> Result<Vec<ShardSnapshot>> {
+        let Some(details) = self.mem_wal_index_details().await? else {
+            return Ok(Vec::new());
+        };
+        let shard_ids = self.list_mem_wal_latest_shard_ids().await?;
+        let object_store = self.object_store(None).await?;
+        let base_path = self.branch_location().path;
+        let manifest_scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
+        let manifests: Vec<Option<ShardManifest>> = stream::iter(shard_ids)
+            .map(|shard_id| {
+                let store = ShardManifestStore::new(
+                    object_store.clone(),
+                    &base_path,
+                    &details.dir_id,
+                    shard_id,
+                    manifest_scan_batch_size,
+                );
+                async move { store.latest().await }
+            })
+            .buffered(object_store.io_parallelism())
+            .try_collect()
+            .await?;
+        Ok(manifests
+            .into_iter()
+            .flatten()
+            .map(|manifest| {
+                // The first entry wins, as in `MemWalIndex::compacted_generation_for_shard`.
+                let compacted = details
+                    .compacted_sstables
+                    .iter()
+                    .find(|sstable| sstable.shard_id == manifest.shard_id)
+                    .map(|sstable| sstable.generation);
+                let mut snapshot = ShardSnapshot::from(manifest);
+                if let Some(compacted) = compacted {
+                    snapshot
+                        .sstables
+                        .retain(|sstable| sstable.generation > compacted);
+                }
+                snapshot
+            })
+            .collect())
     }
 
     async fn prewarm_mem_wal(
@@ -3082,5 +3146,173 @@ mod tests {
         let ids = flush_and_filter(&uri, &dataset, writer, batch, "v_btree", "v >= 100").await;
 
         assert_eq!(ids, vec![10, 11, 12]);
+    }
+
+    fn id_v_values_batch(rows: &[(i32, i32)]) -> RecordBatch {
+        RecordBatch::try_new(
+            id_v_schema_with_primary_key(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.0))),
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.1))),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Writes `rows` through a writer on `shard_id` and closes it, which
+    /// flushes them to one new SSTable.
+    async fn flush_shard(dataset: &Dataset, shard_id: Uuid, rows: &[(i32, i32)]) {
+        let writer = dataset
+            .mem_wal_writer(shard_id, ShardWriterConfig::new(shard_id))
+            .await
+            .unwrap();
+        writer.put(vec![id_v_values_batch(rows)]).await.unwrap();
+        writer.close().await.unwrap();
+    }
+
+    async fn read_latest(uri: &str) -> Vec<(i32, i32)> {
+        let reader = Arc::new(Dataset::open(uri).await.unwrap());
+        let batches: Vec<RecordBatch> = LsmScanner::latest(reader)
+            .await
+            .unwrap()
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut rows: Vec<(i32, i32)> = batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch["id"].as_primitive::<Int32Type>().clone();
+                let vs = batch["v"].as_primitive::<Int32Type>().clone();
+                (0..batch.num_rows())
+                    .map(move |i| (ids.value(i), vs.value(i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    fn generations(snapshot: &ShardSnapshot) -> Vec<u64> {
+        snapshot.sstables.iter().map(|s| s.generation).collect()
+    }
+
+    /// A reader that has only the table URI finds every shard's flushed
+    /// SSTables and reads them over the base table, newest row per key.
+    #[tokio::test]
+    async fn test_mem_wal_shard_snapshots_find_every_flushed_shard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uri = format!("{}/base", tmp.path().display());
+        let mut dataset = id_v_dataset_with_primary_key(&uri, &[1, 2, 3]).await;
+
+        assert!(dataset.mem_wal_shard_snapshots().await.unwrap().is_empty());
+        assert_eq!(read_latest(&uri).await, vec![(1, 10), (2, 20), (3, 30)]);
+
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .execute()
+            .await
+            .unwrap();
+        let (shard_a, shard_b) = {
+            let mut ids = [Uuid::new_v4(), Uuid::new_v4()];
+            ids.sort();
+            (ids[0], ids[1])
+        };
+        flush_shard(&dataset, shard_a, &[(2, 200), (4, 400)]).await;
+        flush_shard(&dataset, shard_a, &[(4, 401), (5, 500)]).await;
+        flush_shard(&dataset, shard_b, &[(6, 600)]).await;
+
+        // A shard directory a writer has not yet written a manifest into.
+        let dir_id = dataset
+            .mem_wal_index_details()
+            .await
+            .unwrap()
+            .unwrap()
+            .dir_id;
+        let stray = mem_wal_path(&dataset.branch_location().path, &dir_id)
+            .join(Uuid::new_v4().to_string())
+            .join("not_a_manifest");
+        let store = dataset.object_store(None).await.unwrap();
+        store.put(&stray, b"x").await.unwrap();
+
+        let reader = Dataset::open(&uri).await.unwrap();
+        assert_eq!(
+            reader.list_mem_wal_latest_shard_ids().await.unwrap().len(),
+            3
+        );
+        let snapshots = reader.mem_wal_shard_snapshots().await.unwrap();
+        let shards: Vec<Uuid> = snapshots.iter().map(|s| s.shard_id).collect();
+        assert_eq!(shards, vec![shard_a, shard_b]);
+        assert_eq!(generations(&snapshots[0]), vec![1, 2]);
+        assert_eq!(generations(&snapshots[1]), vec![1]);
+        assert_eq!(snapshots[0].current_generation, 3);
+
+        assert_eq!(
+            read_latest(&uri).await,
+            vec![(1, 10), (2, 200), (3, 30), (4, 401), (5, 500), (6, 600)]
+        );
+    }
+
+    /// An SSTable the base table records as compacted is left out, so a key
+    /// the base table changed after the compaction is not shadowed by it.
+    #[tokio::test]
+    async fn test_mem_wal_shard_snapshots_skip_compacted_sstables() {
+        use crate::dataset::write::merge_insert::{
+            MergeInsertBuilder, WhenMatched, WhenNotMatched,
+        };
+        use lance_index::mem_wal::CompactedSsTable;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let uri = format!("{}/base", tmp.path().display());
+        let mut dataset = id_v_dataset_with_primary_key(&uri, &[1, 2, 3]).await;
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .execute()
+            .await
+            .unwrap();
+        let dir_id = dataset
+            .mem_wal_index_details()
+            .await
+            .unwrap()
+            .unwrap()
+            .dir_id;
+        let shard_id = Uuid::new_v4();
+        let gen1 = [(2, 200), (4, 400)];
+        flush_shard(&dataset, shard_id, &gen1).await;
+        flush_shard(&dataset, shard_id, &[(5, 500)]).await;
+
+        // Compact generation 1, then delete one of its keys in the base table.
+        let schema = id_v_schema_with_primary_key();
+        MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .mark_sstables_as_compacted(dir_id, vec![CompactedSsTable::new(shard_id, 1)])
+            .try_build()
+            .unwrap()
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                vec![Ok(id_v_values_batch(&gen1))],
+                schema,
+            )))
+            .await
+            .unwrap();
+        let mut compacted = Dataset::open(&uri).await.unwrap();
+        compacted.delete("id = 4").await.unwrap();
+
+        // The version read before the compaction still needs generation 1.
+        let snapshots = dataset.mem_wal_shard_snapshots().await.unwrap();
+        assert_eq!(generations(&snapshots[0]), vec![1, 2]);
+
+        let snapshots = compacted.mem_wal_shard_snapshots().await.unwrap();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(generations(&snapshots[0]), vec![2]);
+        assert_eq!(
+            read_latest(&uri).await,
+            vec![(1, 10), (2, 200), (3, 30), (5, 500)]
+        );
     }
 }

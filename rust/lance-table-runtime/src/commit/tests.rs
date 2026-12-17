@@ -2100,3 +2100,83 @@ async fn test_commit_builder_rejects_staged_version_in_batch_and_create() {
     assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
     assert!(err.to_string().contains("staged"), "{err}");
 }
+
+#[tokio::test]
+async fn standalone_composite_local_index_segment_rejects_rebase_without_expected_version() {
+    use lance_table::format::DataFile;
+    use lance_table::transaction::action::{
+        AddDataFile, AddFragment, AddFragmentParts, AddIndexSegment, AddIndexSegmentParts,
+    };
+
+    let read = test_commit_table(4, 1).await;
+    let theirs = append_transaction(&read, "concurrent.lance", &[10, 11]).await;
+    let data_file = DataFile::new(
+        "staged-indexed.lance",
+        vec![],
+        vec![0],
+        lance_file::version::ConcreteFileVersion::V2_1,
+        None,
+        None,
+    );
+    let add_fragment = Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+        id: Ref::Local(0),
+        physical_rows: 2,
+        row_id_meta: None,
+        last_updated_at_version_meta: None,
+        created_at_version_meta: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        data_change: true,
+    }));
+    let add_file = Action::AddDataFile(
+        AddDataFile::try_new_unchecked(
+            Ref::Local(0),
+            data_file,
+            vec![FieldRef::Committed(0)],
+            None,
+            true,
+        )
+        .unwrap(),
+    );
+    let add_index = Action::AddIndexSegment(
+        AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            uuid: Uuid::new_v4(),
+            name: "a_idx".into(),
+            fields: vec![FieldRef::Committed(0)],
+            covering_fields: Vec::new(),
+            index_details: None,
+            index_version: 1,
+            covered_fragments: Some(vec![Ref::Local(0)]),
+            files: vec![lance_table::format::IndexFile {
+                path: "index.idx".into(),
+                size_bytes: 1,
+                file_metadata_size_bytes: None,
+            }],
+            base: None,
+            created_at: None,
+            dataset_version: None,
+            data_change: false,
+            minor_version: 0,
+            clustering_id: None,
+            metadata: Default::default(),
+        })
+        .unwrap(),
+    );
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "append and index",
+            vec![add_fragment, add_file, add_index],
+        )])),
+    );
+
+    let err = commit_after(read, theirs, ours).await.unwrap_err();
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "{err}"
+    );
+    assert!(
+        err.to_string().contains("pins read version"),
+        "expected rebase pinning message, got: {err}"
+    );
+}

@@ -32,7 +32,8 @@ use std::num::NonZero;
 use std::sync::Arc;
 
 use crate::arrow_compat::{
-    narrow_reader_for_lance, reject_java_narrow_decimals, reject_java_narrow_decimals_in_type,
+    narrow_reader_for_lance, prepare_new_columns_reader, reject_java_narrow_decimals,
+    reject_java_narrow_decimals_in_type,
 };
 use crate::blocking_dataset::clone_dataset;
 use crate::blocking_dataset::conversions::extract_namespace_info;
@@ -466,6 +467,7 @@ pub extern "system" fn Java_org_lance_Fragment_nativeMergeColumns<'a>(
     arrow_array_stream_addr: jlong, // memoryAddress of ArrowStream
     left_on: JString,               // left column name to join on
     right_on: JString,              // right column name to join on
+    target_decimal_schema: JObject,
 ) -> JObject<'a> {
     ok_or_throw_with_return!(
         env,
@@ -475,7 +477,8 @@ pub extern "system" fn Java_org_lance_Fragment_nativeMergeColumns<'a>(
             fragment_id,
             arrow_array_stream_addr,
             left_on,
-            right_on
+            right_on,
+            target_decimal_schema
         ),
         JObject::null()
     )
@@ -489,6 +492,7 @@ fn inner_merge_column<'local>(
     arrow_array_stream_addr: jlong,
     left_on: JString,
     right_on: JString,
+    target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
     let fragment_opt = {
         let dataset =
@@ -506,9 +510,10 @@ fn inner_merge_column<'local>(
 
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
-    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let left_on_str: String = left_on.extract(env)?;
     let right_on_str: String = right_on.extract(env)?;
+    let reader =
+        prepare_new_columns_reader(env, reader, &target_decimal_schema, Some(&right_on_str))?;
 
     let (new_frag, new_schema) =
         block_on(fragment.merge_columns(reader, &left_on_str, &right_on_str))?;
@@ -735,6 +740,7 @@ pub extern "system" fn Java_org_lance_Fragment_nativeAddColumnsByReader<'a>(
     fragment_id: jlong,             // FragmentID
     arrow_array_stream_addr: jlong, // memoryAddress of ArrowStream
     batch_size: JObject,            // Optional<Long>
+    target_decimal_schema: JObject,
 ) -> JObject<'a> {
     ok_or_throw_with_return!(
         env,
@@ -743,7 +749,8 @@ pub extern "system" fn Java_org_lance_Fragment_nativeAddColumnsByReader<'a>(
             jdataset,
             fragment_id,
             arrow_array_stream_addr,
-            batch_size
+            batch_size,
+            target_decimal_schema
         ),
         JObject::null()
     )
@@ -755,6 +762,7 @@ fn inner_add_columns_by_reader<'local>(
     fragment_id: jlong,
     arrow_array_stream_addr: jlong,
     batch_size: JObject,
+    target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
     let fragment_opt = {
         let dataset =
@@ -772,7 +780,7 @@ fn inner_add_columns_by_reader<'local>(
 
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
-    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
+    let reader = prepare_new_columns_reader(env, reader, &target_decimal_schema, None)?;
     let batch_size = match env.get_long_opt(&batch_size)? {
         Some(value) => Some(
             value
@@ -782,11 +790,8 @@ fn inner_add_columns_by_reader<'local>(
         None => None,
     };
 
-    let (new_frag, new_schema) = block_on(fragment.add_columns(
-        NewColumnTransform::Reader(Box::new(reader)),
-        None,
-        batch_size,
-    ))?;
+    let (new_frag, new_schema) =
+        block_on(fragment.add_columns(NewColumnTransform::Reader(reader), None, batch_size))?;
     let result = FragmentMergeResult {
         fragment: new_frag,
         schema: new_schema,

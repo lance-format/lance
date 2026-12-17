@@ -20,8 +20,8 @@ use arrow_array::types::{
 };
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericListArray, LargeBinaryArray,
-    MapArray, RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray, UInt64Array,
-    new_null_array,
+    MapArray, PrimitiveArray, RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray,
+    UInt64Array, new_null_array,
 };
 use arrow_buffer::{ArrowNativeType, OffsetBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -1560,13 +1560,11 @@ fn key_contains_dictionary(data_type: &DataType) -> bool {
     }
 }
 
-/// Compacts a `DictionaryArray<K>` using `O(dict.len())` workspace (never allocating
-/// `O(dict.values().len())`) so a small slice backed by a multi-million-entry dictionary
-/// drops unreferenced values cheaply before `RowConverter`.
-fn compact_dictionary_array<K: ArrowDictionaryKeyType>(
-    dict: &DictionaryArray<K>,
-) -> Result<ArrayRef> {
-    let keys = dict.keys();
+/// Remap keys and return the referenced value indices in first-seen order.
+/// Workspace scales with the selected keys, even for a large backing dictionary.
+pub(super) fn compact_dictionary_keys<K: ArrowDictionaryKeyType>(
+    keys: &PrimitiveArray<K>,
+) -> Result<(PrimitiveArray<K>, UInt64Array)> {
     let mut remap: HashMap<usize, usize> = HashMap::with_capacity(keys.len().min(1024));
     let mut used_value_indices: Vec<u64> = Vec::with_capacity(keys.len().min(1024));
     let mut new_keys = PrimitiveBuilder::<K>::with_capacity(keys.len());
@@ -1590,11 +1588,17 @@ fn compact_dictionary_array<K: ArrowDictionaryKeyType>(
         }
     }
 
-    let take_indices = UInt64Array::from(used_value_indices);
+    Ok((new_keys.finish(), UInt64Array::from(used_value_indices)))
+}
+
+fn compact_dictionary_array<K: ArrowDictionaryKeyType>(
+    dict: &DictionaryArray<K>,
+) -> Result<ArrayRef> {
+    let (new_keys, take_indices) = compact_dictionary_keys(dict.keys())?;
     let compacted_values = take(dict.values().as_ref(), &take_indices, None)?;
     let compacted_values = compact_key_dictionaries(compacted_values)?;
     Ok(Arc::new(DictionaryArray::<K>::try_new(
-        new_keys.finish(),
+        new_keys,
         compacted_values,
     )?))
 }
