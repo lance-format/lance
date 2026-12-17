@@ -25,9 +25,9 @@ pub async fn copy_blob_columns(
     let remote_target = !is_local_storage_uri(uri)?;
     let mut external_bases = RoaringBitmap::new();
     let source_table = source.table_view().to_table();
-    let references = match blob_descriptor_stream(&source, source.scan()).await? {
+    let requirements = match blob_descriptor_stream(&source, source.scan()).await? {
         Some(stream) => {
-            lance_table_runtime::blob::managed_clone_references(
+            lance_table_runtime::blob::managed_clone_requirements(
                 &source_table,
                 stream,
                 remote_target.then_some(&mut external_bases),
@@ -39,7 +39,7 @@ pub async fn copy_blob_columns(
     let hook = Arc::new(LanceWriteSeedHook::new(source.session.clone()));
     // Each payload streams from the store of its own base, which may be remote
     // even when the primary store and the target are local.
-    let base_ids: HashSet<Option<u32>> = references.iter().map(|(id, _)| *id).collect();
+    let base_ids: HashSet<Option<u32>> = requirements.keys().map(|(id, _)| *id).collect();
     let mut copy_parallelism = usize::MAX;
     for id in base_ids {
         let source_store = source_table.object_store(id).await?;
@@ -48,13 +48,13 @@ pub async fn copy_blob_columns(
         );
     }
     Box::pin(
-        lance_table_runtime::blob::copy_blob_columns_with_initial_lock(
+        lance_table_runtime::blob::copy_blob_columns_with_requirements(
             &source_table,
             store,
             base,
             uri,
             manifest,
-            references,
+            requirements,
             Some(hook),
             initial_lock,
             copy_parallelism,
