@@ -59,7 +59,7 @@ mod locations;
 pub(super) use locations::is_local_scheme;
 mod mem_wal_files;
 pub(super) use managed_blobs::payload_key;
-pub(super) use mem_wal_files::is_generation_payload;
+pub(super) use mem_wal_files::{is_generation_payload, is_generation_sidecar};
 mod managed_blobs;
 mod policy;
 pub mod retention;

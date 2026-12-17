@@ -524,12 +524,19 @@ impl<'a> CleanupTask<'a> {
         // sidecars alike, join like the root's own, under the MemWAL age rule.
         // The fast path skips the join and so keeps them.
         let mem_wal_data_dirs = self.mem_wal_generation_data_dirs(&inspection).await?;
+        let prunes_mem_wal_dirs = self.action.deletes_files() && state.removes_empty_dirs;
+        let emptied_sidecar_dirs = Mutex::new(HashMap::new());
         let data = if self.fast_path {
             data
         } else {
             stream::select(
                 data,
-                self.mem_wal_payloads(&mem_wal_data_dirs, &inspection, verification_threshold),
+                self.mem_wal_payloads(
+                    &mem_wal_data_dirs,
+                    &inspection,
+                    verification_threshold,
+                    prunes_mem_wal_dirs.then_some(&emptied_sidecar_dirs),
+                ),
             )
             .boxed()
         };
@@ -576,14 +583,8 @@ impl<'a> CleanupTask<'a> {
         // every retained manifest and still age past the unverified threshold.
         let local_staging_files = self.local_staging_files(verification_threshold).await?;
         // Files of covered MemWAL generations share the auxiliary delete path.
-        let prunes_mem_wal_dirs = self.action.deletes_files() && state.removes_empty_dirs;
-        let emptied_sidecar_dirs = Mutex::new(HashMap::new());
-        let mem_wal_files = self.mem_wal_candidates(
-            mem_wal_data_dirs,
-            &inspection,
-            verification_threshold,
-            prunes_mem_wal_dirs.then_some(&emptied_sidecar_dirs),
-        );
+        let mem_wal_files =
+            self.mem_wal_candidates(mem_wal_data_dirs, &inspection, verification_threshold);
         let old_manifests = inspection.old_manifests.clone();
         let manifest_files = stream::iter(old_manifests)
             .map(|(path, expired)| async move {

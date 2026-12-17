@@ -92,11 +92,14 @@ pub(in crate::dataset) async fn managed_paths(
     let prefixes = directories
         .each_ref()
         .map(|dir| owner_store.object_key(dir));
-    // Covered MemWAL generations' payloads are joined like the root's own.
+    // Covered MemWAL generations' payloads and sidecars are joined like the
+    // root's own: a rewrite leaves Managed references to them.
     let root_key = owner_store.object_key(base);
     let generation_payload = |relative: &str| {
-        Path::parse(relative.trim_start_matches('/'))
-            .is_ok_and(|relative| crate::dataset::cleanup::is_generation_payload(&relative))
+        Path::parse(relative.trim_start_matches('/')).is_ok_and(|relative| {
+            crate::dataset::cleanup::is_generation_payload(&relative)
+                || crate::dataset::cleanup::is_generation_sidecar(&relative)
+        })
     };
     let in_scope = |key: &str| {
         prefixes.iter().any(|prefix| {

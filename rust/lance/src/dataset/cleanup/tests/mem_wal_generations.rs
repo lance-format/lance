@@ -256,8 +256,13 @@ async fn cleanup_keeps_generation_data_until_indices_catch_up() {
         )
         .await
         .unwrap();
-    // The index is not maintained, so the generation has no segment to adopt
-    // and the pass earns it no catch-up.
+    // A MemWAL maintains every index unless told otherwise. Unmaintained, the
+    // index gets no segment in the generation to adopt, so the pass earns it
+    // no catch-up.
+    dataset
+        .update_mem_wal_maintained_indexes(Some(vec![]))
+        .await
+        .unwrap();
     let (mut dataset, generation) = adopt_generation(&fixture, dataset, 100..110).await;
     let details = dataset.mem_wal_index_details().await.unwrap().unwrap();
     assert!(

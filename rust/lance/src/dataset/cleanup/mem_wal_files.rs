@@ -201,6 +201,17 @@ fn owning_data_file(relative: &Path) -> Option<Path> {
     }
 }
 
+/// Whether `relative` is a blob sidecar of a generation's data file:
+/// `<mem_wal_dir>/<shard>/<generation>/data/<file stem>/<blob id>.blob`.
+pub fn is_generation_sidecar(relative: &Path) -> bool {
+    relative.extension() == Some("blob")
+        && relative
+            .parts()
+            .next()
+            .is_some_and(|dir| is_mem_wal_dir_name(dir.as_ref()))
+        && owning_data_file(relative).is_some()
+}
+
 /// Whether `relative` is a Managed payload of a generation:
 /// `<mem_wal_dir>/<shard>/<generation>/_blobs/...`.
 pub fn is_generation_payload(relative: &Path) -> bool {
@@ -379,6 +390,7 @@ impl<'a> CleanupTask<'a> {
         generation_data_dirs: &[Path],
         inspection: &'s CleanupInspection,
         verification_threshold: DateTime<Utc>,
+        emptied_sidecar_dirs: Option<&'s Mutex<HashMap<Path, HashSet<Path>>>>,
     ) -> BoxStream<'s, Result<(CleanupFile, bool)>> {
         let store = &self.dataset.table_state.object_store;
         let unmodified_since = (!self.policy.delete_unverified).then_some(verification_threshold);
@@ -406,6 +418,19 @@ impl<'a> CleanupTask<'a> {
                     } else if relative.extension() == Some("blob") {
                         let owner =
                             self.unreferenced_owner(&meta, inspection, verification_threshold)?;
+                        // Listed before the payloads are deleted, so the
+                        // directories the join empties can be pruned after.
+                        if let Some(emptied) = emptied_sidecar_dirs
+                            && let Some(sidecar_dir) = meta.location.parent()
+                            && let Some(data_dir) = sidecar_dir.parent()
+                        {
+                            emptied
+                                .lock()
+                                .unwrap()
+                                .entry(data_dir)
+                                .or_default()
+                                .insert(sidecar_dir);
+                        }
                         !inspection
                             .verified_files
                             .mem_wal_data_paths
@@ -427,15 +452,13 @@ impl<'a> CleanupTask<'a> {
             .boxed()
     }
 
-    /// Unreferenced, old-enough files under `generation_data_dirs`. Sidecar
-    /// directories whose files become candidates are added to `emptied_sidecar_dirs`
-    /// by generation data directory, so they can be pruned once emptied.
+    /// Unreferenced, old-enough data files under `generation_data_dirs`.
+    /// Their sidecars go through the payload join (`mem_wal_payloads`).
     pub(super) fn mem_wal_candidates<'s>(
         &'s self,
         generation_data_dirs: Vec<Path>,
         inspection: &'s CleanupInspection,
         verification_threshold: DateTime<Utc>,
-        emptied_sidecar_dirs: Option<&'s Mutex<HashMap<Path, HashSet<Path>>>>,
     ) -> BoxStream<'s, Result<CleanupFile>> {
         let store = &self.dataset.table_state.object_store;
         let unmodified_since = (!self.policy.delete_unverified).then_some(verification_threshold);
@@ -453,12 +476,7 @@ impl<'a> CleanupTask<'a> {
             .flatten()
             .try_filter_map(move |meta| {
                 future::ready(Ok(meta.and_then(|meta| {
-                    self.mem_wal_candidate(
-                        meta,
-                        inspection,
-                        verification_threshold,
-                        emptied_sidecar_dirs,
-                    )
+                    self.mem_wal_candidate(meta, inspection, verification_threshold)
                 })))
             })
             .boxed()
@@ -494,26 +512,13 @@ impl<'a> CleanupTask<'a> {
         meta: ObjectMeta,
         inspection: &CleanupInspection,
         verification_threshold: DateTime<Utc>,
-        emptied_sidecar_dirs: Option<&Mutex<HashMap<Path, HashSet<Path>>>>,
     ) -> Option<CleanupFile> {
-        let owner = self.unreferenced_owner(&meta, inspection, verification_threshold)?;
         // Sidecars go through the payload join (`mem_wal_payloads`): a Managed
-        // descriptor can still name one after its data file is gone. Their
-        // directories are pruned afterwards only if the join emptied them.
+        // descriptor can still name one after its data file is gone.
         if meta.location.extension() == Some("blob") {
-            if let Some(emptied) = emptied_sidecar_dirs
-                && let Some(sidecar_dir) = meta.location.parent()
-                && let Some(data_dir) = sidecar_dir.parent()
-            {
-                emptied
-                    .lock()
-                    .unwrap()
-                    .entry(data_dir)
-                    .or_default()
-                    .insert(sidecar_dir);
-            }
             return None;
         }
+        let owner = self.unreferenced_owner(&meta, inspection, verification_threshold)?;
         Some(CleanupFile {
             path: meta.location,
             kind: CleanupFileKind::Data,
@@ -555,6 +560,17 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         assert_eq!(owning_data_file(&path(relative)), expected.map(path));
+    }
+
+    #[rstest]
+    #[case::sidecar("_mem_wal/s/a_gen_1/data/f/0001.blob", true)]
+    #[case::dynamic_dir_sidecar("_0a1b2c3d_mem_wal/s/a_gen_1/data/f/0001.blob", true)]
+    #[case::root_sidecar("data/f/0001.blob", false)]
+    #[case::generation_payload("_mem_wal/s/a_gen_1/_blobs/0001.blob", false)]
+    #[case::nested("_mem_wal/s/a_gen_1/data/f/x/0001.blob", false)]
+    #[case::data_file("_mem_wal/s/a_gen_1/data/f.lance", false)]
+    fn generation_sidecars(#[case] relative: &str, #[case] expected: bool) {
+        assert_eq!(is_generation_sidecar(&path(relative)), expected);
     }
 
     #[rstest]
