@@ -931,6 +931,43 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn mixed_type_aggregate_expressions() {
+        let dataset = aggregate_split_dataset().await;
+        let mut scan = dataset.scan();
+        // The columns are Int32, while unoptimized SQL plans use Int64 literals.
+        scan.aggregate(AggregateExpr::datafusion(
+            vec![(col("id") % lit(2_i64)).alias("parity")],
+            vec![
+                count(lit(1))
+                    .filter(col("id").lt(lit(1_i64)))
+                    .build()
+                    .unwrap()
+                    .alias("early"),
+                sum((col("x") + lit(1_i64)) * lit(2_i32)).alias("total"),
+                first_value(col("id"), vec![(col("t") + lit(1_i64)).sort(true, false)])
+                    .alias("first_id"),
+            ],
+        ))
+        .unwrap();
+
+        let sort = |batch: &RecordBatch| {
+            let order = sort_to_indices(&batch["parity"], None, None).unwrap();
+            take_record_batch(batch, &order).unwrap()
+        };
+        let single = sort(&scan.try_into_batch().await.unwrap());
+        let merged = sort(&merge_splits_via_ipc(&scan, 3).await);
+        let expected = record_batch!(
+            ("parity", Int64, [0, 1]),
+            ("early", Int64, [1, 0]),
+            ("total", Int64, [34, 450]),
+            ("first_id", Int32, [8, 3])
+        )
+        .unwrap();
+        assert_eq!(single.columns(), expected.columns());
+        assert_eq!(merged, single);
+    }
+
     #[rstest]
     #[case::whole_files(4)]
     #[case::cut_files(3)]

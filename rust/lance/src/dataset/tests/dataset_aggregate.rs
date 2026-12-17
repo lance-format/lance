@@ -12,6 +12,8 @@ use arrow_array::{
     record_batch,
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use datafusion::prelude::SessionContext;
+use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use datafusion_substrait::substrait::proto::{
     AggregateFunction, AggregateRel, Expression, FunctionArgument, Plan, PlanRel, Rel, RelRoot,
     SortField, Version,
@@ -680,6 +682,37 @@ async fn test_sum_specific_fragments() {
     // Fragment 2: sum(20..29) = 245
     // Total = 390
     assert_eq!(batch.column(0).as_primitive::<Int64Type>().value(0), 390);
+}
+
+#[tokio::test]
+async fn mixed_type_aggregate_filter_from_substrait() {
+    let data = record_batch!(("id", Int32, [Some(0), Some(1), None])).unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_batch("source", data.clone()).unwrap();
+    let query = ctx
+        .sql("SELECT COUNT(*) FILTER (WHERE id < 1) FROM source")
+        .await
+        .unwrap();
+    // Serialize the aggregate below the SELECT projection before the optimizer
+    // inserts casts between the Int32 column and the Int64 literal.
+    let aggregate = query.logical_plan().inputs()[0];
+    let bytes = to_substrait_plan(aggregate, &ctx.state())
+        .unwrap()
+        .encode_to_vec();
+
+    let schema = data.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let results = execute_aggregate(&dataset, &bytes).await.unwrap();
+    assert_eq!(
+        results[0].column(0).as_primitive::<Int64Type>().values(),
+        &[1]
+    );
 }
 
 #[tokio::test]

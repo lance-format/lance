@@ -14,6 +14,7 @@ use std::sync::Arc;
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef, SortOptions};
 use datafusion::common::DFSchema;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion::functions::utils::make_scalar_function;
 use datafusion::functions_aggregate::{
     self,
@@ -24,6 +25,7 @@ use datafusion::functions_aggregate::{
     sum::Sum,
 };
 use datafusion::logical_expr::{Expr, col, lit};
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion_expr::execution_props::ExecutionProps;
@@ -404,6 +406,20 @@ fn nested_sort_key(key: Sort, data_type: DataType, mode: AggregateMode) -> Resul
     Ok(encode.call(vec![key.expr]).sort(true, false))
 }
 
+// The scanner builds physical expressions without running DataFusion's logical
+// analyzer. Coerce scalar operands bottom-up, leaving aggregate signatures and
+// the requirement for a Boolean FILTER to the scanner.
+fn coerce_scalar_inputs(expr: &Expr, schema: &DFSchema) -> Result<Expr> {
+    let mut rewriter = TypeCoercionRewriter::new(schema);
+    Ok(expr
+        .clone()
+        .transform_up(|expr| match expr {
+            Expr::AggregateFunction(_) => Ok(Transformed::no(expr)),
+            _ => rewriter.f_up(expr),
+        })?
+        .data)
+}
+
 impl Scanner {
     /// Create an execution plan with aggregation.
     ///
@@ -436,8 +452,9 @@ impl Scanner {
             .iter()
             .map(|expr| {
                 let name = expr.schema_name().to_string();
+                let expr = coerce_scalar_inputs(expr, &df_schema)?;
                 let physical_expr = create_physical_expr(
-                    expr,
+                    &expr,
                     &df_schema,
                     &ExecutionProps::default(),
                     &PhysicalPlanningContext::default(),
@@ -473,21 +490,14 @@ impl Scanner {
         input_schema: &SchemaRef,
         mode: AggregateMode,
     ) -> Result<(Arc<AggregateFunctionExpr>, Option<Arc<dyn PhysicalExpr>>)> {
-        let mut coerced_expr = self.coerce_aggregate_expr(expr, df_schema, mode)?;
+        let inputs = coerce_scalar_inputs(expr, df_schema)?;
+        let mut coerced_expr = self.coerce_aggregate_expr(&inputs, df_schema, mode)?;
 
-        // Name and display the aggregate the way the deprecated
-        // `create_aggregate_expr_and_maybe_filter` did, so plans and their
-        // output column names stay the same.
-        let (name, human_display) = match &coerced_expr {
-            Expr::Alias(alias) => (
-                Some(alias.name.clone()),
-                coerced_expr.human_display().to_string(),
-            ),
-            Expr::AggregateFunction(_) => (
-                Some(coerced_expr.schema_name().to_string()),
-                coerced_expr.human_display().to_string(),
-            ),
-            _ => (None, String::new()),
+        // DataFusion includes casts in FILTER and ORDER BY when formatting
+        // aggregate names. Keep implicit casts out of the output schema.
+        let name = match expr {
+            Expr::Alias(alias) => alias.name.clone(),
+            _ => expr.schema_name().to_string(),
         };
         let execution_props = ExecutionProps::default();
         let planning_ctx = PhysicalPlanningContext::default();
@@ -540,19 +550,16 @@ impl Scanner {
                 agg.params.order_by = keys;
             }
         }
-        let mut builder = LoweredAggregateBuilder::new(
+        let lowered = LoweredAggregateBuilder::new(
             &coerced_expr,
             df_schema,
             input_schema.as_ref(),
             &execution_props,
             &planning_ctx,
         )
-        .with_human_display(human_display);
-        if let Some(name) = name {
-            builder = builder.with_name(name);
-        }
-
-        let lowered = builder.build()?;
+        .with_human_display(expr.human_display().to_string())
+        .with_name(name)
+        .build()?;
         // Grouped aggregation downcasts its filter directly to a BooleanArray.
         if let Some(filter) = &lowered.filter {
             let ty = filter.data_type(input_schema)?;
@@ -745,7 +752,7 @@ mod tests {
         let plain = count(col("x"));
         let ordered = plain
             .clone()
-            .order_by(vec![col("t").sort(true, false)])
+            .order_by(vec![(col("t") + lit(1_i64)).sort(true, false)])
             .build()?;
         let names = [
             plain.schema_name().to_string(),
