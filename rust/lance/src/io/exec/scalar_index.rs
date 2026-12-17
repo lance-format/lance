@@ -873,20 +873,23 @@ const MAP_INDEX_CANDIDATES_MEMORY_CONSUMER: &str = "MapIndexExecCandidates";
 const ROW_ADDR_INSERT_RESERVATION_BYTES: usize = 256;
 
 #[derive(Debug)]
-struct DistinctRowAddrs {
+pub(super) struct DistinctRowAddrs {
     emitted: RowAddrTreeMap,
     reservation: MemoryReservation,
 }
 
 impl DistinctRowAddrs {
-    fn new(reservation: MemoryReservation) -> Self {
+    pub(super) fn new(reservation: MemoryReservation) -> Self {
         Self {
             emitted: RowAddrTreeMap::new(),
             reservation,
         }
     }
 
-    fn retain_unseen(&mut self, row_addrs: &UInt64Array) -> datafusion::error::Result<UInt64Array> {
+    pub(super) fn retain_unseen(
+        &mut self,
+        row_addrs: &UInt64Array,
+    ) -> datafusion::error::Result<UInt64Array> {
         let initial_reservation_size = self.reservation.size();
         // The first batch also has to account for the empty map's inline size,
         // which is not part of the initially empty reservation.
