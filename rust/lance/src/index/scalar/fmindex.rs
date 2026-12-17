@@ -5,13 +5,17 @@ use datafusion::execution::SendableRecordBatchStream;
 use lance_index::progress::{NoopIndexBuildProgress, noop_progress};
 use lance_index::scalar::fmindex::FMIndexScalarIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::{BuiltinIndexType, CreatedIndex, OldIndexDataFilter, ScalarIndexParams};
+use lance_index::scalar::{
+    BuiltinIndexType, CreatedIndex, OldIndexDataFilter, ScalarIndexParams, TrainingCriteria,
+    TrainingOrdering,
+};
 use lance_table::format::IndexMetadata;
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use super::segment_merge::{SegmentMerge, downcast_sources, open_dyn_sources};
+use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
 use crate::index::frag_reuse::{SegmentRemappingPlan, StagedRemappingPlans};
-use crate::{Dataset, Error, Result};
+use crate::{Dataset, Result};
 
 /// Merge existing partitions and optional newly appended text without rebuilding BWTs.
 pub(in crate::index) async fn open_and_merge_segments(
@@ -48,51 +52,34 @@ pub(in crate::index) async fn merge_segments(
     lance_index::resources::admission::check_unscoped_index_build("FM index segment merge")?;
     let merge = SegmentMerge::new(dataset, "FMIndex", &segments)?;
     let live_fragments = &dataset.table_state.fragment_bitmap;
-    let mut fragment_bitmap = refresh.fragments();
-    let mut sources = Vec::with_capacity(segments.len());
-    let mut filters = Vec::with_capacity(segments.len());
-    let mut needs_tagged_translation = false;
-    for &segment in merge.segments() {
-        let effective = segment
-            .effective_fragment_bitmap(live_fragments)
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "FMIndex segment {} is missing fragment coverage",
-                    segment.uuid
-                ))
-            })?;
-        if effective.is_empty() {
-            continue;
-        }
-        fragment_bitmap |= &effective;
-        needs_tagged_translation |= matches!(
-            staged.and_then(|plans| plans.get(&segment.uuid)),
-            Some(SegmentRemappingPlan::Translate { .. })
-        );
-        sources.push(segment);
-        // Pure merges preserve values from the source snapshot. A deletion
-        // in a still-live fragment can be undone before committing this segment.
-        filters.push(Some(OldIndexDataFilter::Fragments {
-            to_keep: effective,
-            to_remove: segment
-                .deleted_fragment_bitmap(live_fragments)
-                .unwrap_or_default(),
-        }));
-    }
-
     // Returning the staged UUID is safe only if the lifecycle never touched
     // its provenance and every covered fragment still exists.
-    if segments.len() == 1
+    if let [segment] = segments.as_slice()
         && refresh.is_empty()
         && staged.is_none()
         && !has_remapped_coverage
-        && !fragment_bitmap.is_empty()
-        && segments[0].fragment_bitmap.as_ref() == Some(&fragment_bitmap)
+        && segment
+            .fragment_bitmap
+            .as_ref()
+            .is_some_and(|coverage| !coverage.is_empty() && coverage.is_subset(live_fragments))
     {
-        return Ok((segments[0].clone(), false));
+        return Ok((segment.clone(), false));
     }
 
-    let (uuid, created, built_from_rows) = if needs_tagged_translation || !refresh.is_empty() {
+    let needs_tagged_translation = staged.is_some_and(|plans| {
+        segments.iter().any(|segment| {
+            matches!(
+                plans.get(&segment.uuid),
+                Some(SegmentRemappingPlan::Translate { .. })
+            ) && segment
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|coverage| !coverage.is_disjoint(live_fragments))
+        })
+    });
+    if needs_tagged_translation {
+        let fragment_bitmap =
+            (merge.stored_coverage_union()? & live_fragments.as_ref()) | refresh.fragments();
         let uuid = Uuid::new_v4();
         // The FMIndex reader cannot translate tagged addresses yet. Preserve
         // the staged build API's ability to merge this derived coverage by
@@ -108,27 +95,62 @@ pub(in crate::index) async fn merge_segments(
             noop_progress(),
         )
         .await?;
-        (uuid, created, true)
+        return Ok((merge.build_metadata(uuid, fragment_bitmap, created), true));
+    }
+
+    let (fragment_bitmap, filters, new_data) = if refresh.is_empty() {
+        // Pure merges preserve values from the source snapshot. A deletion
+        // in a still-live fragment can be undone before committing this segment.
+        let mut coverage = RoaringBitmap::new();
+        let mut filters = Vec::with_capacity(segments.len());
+        for (segment, to_keep) in segments
+            .iter()
+            .zip(effective_coverage(dataset, merge.segments())?)
+        {
+            coverage |= &to_keep;
+            filters.push(Some(OldIndexDataFilter::Fragments {
+                to_keep,
+                to_remove: segment
+                    .deleted_fragment_bitmap(live_fragments)
+                    .unwrap_or_default(),
+            }));
+        }
+        (coverage, filters, None)
     } else {
-        let (uuid, store) = merge.new_store(dataset)?;
-        let created = open_and_merge_segments(
-            dataset,
-            merge.field_path(),
-            &sources,
-            None,
-            &store,
-            &filters,
-            staged,
-        )
-        .await?;
-        (
-            uuid,
-            super::BuiltScalarIndex::from_created(created, &store),
-            false,
-        )
+        merge
+            .staged_row_inputs(
+                dataset,
+                refresh,
+                TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+            )
+            .await?
     };
+    let (sources, filters): (Vec<_>, Vec<_>) = segments
+        .iter()
+        .zip(filters)
+        .filter(|(_, filter)| {
+            !filter
+                .as_ref()
+                .is_some_and(OldIndexDataFilter::has_empty_allowlist)
+        })
+        .unzip();
+    let (uuid, store) = merge.new_store(dataset)?;
+    let created = open_and_merge_segments(
+        dataset,
+        merge.field_path(),
+        &sources,
+        new_data,
+        &store,
+        &filters,
+        staged,
+    )
+    .await?;
     Ok((
-        merge.build_metadata(uuid, fragment_bitmap, created),
-        built_from_rows,
+        merge.build_metadata(
+            uuid,
+            fragment_bitmap,
+            super::BuiltScalarIndex::from_created(created, &store),
+        ),
+        sources.is_empty() && !refresh.is_empty(),
     ))
 }

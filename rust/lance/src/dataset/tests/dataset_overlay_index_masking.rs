@@ -3542,10 +3542,23 @@ async fn test_fmindex_merge_refreshes_overlay(#[values(false, true)] tagged: boo
             .any(lance_table::system_index::frag_reuse::metadata::is_tagged),
         tagged
     );
+    let untouched = &dataset.fragments()[1].files[0].path;
+    dataset.table_state.object_store.io_stats_incremental();
     let merged = dataset
         .merge_existing_index_segments(segments)
         .await
         .unwrap();
+    let requests = dataset
+        .table_state
+        .object_store
+        .io_stats_incremental()
+        .requests;
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.path.as_ref().ends_with(untouched.as_str())),
+        "FMIndex refresh rescanned the untouched fragment: {requests:?}"
+    );
     assert_eq!(merged.dataset_version, dataset.version_id());
     dataset
         .commit_existing_index_segments("text_idx", "text", vec![merged.clone()])
@@ -6003,10 +6016,32 @@ async fn test_fts_merge_refreshes_overlay(
         .unwrap();
 
     if explicit {
+        let inputs = [&old, &fresh].map(|s| (s.uuid, s.file_size_map()["metadata.lance"]));
+        dataset.table_state.object_store.io_stats_incremental();
         let merged = dataset
             .merge_existing_index_segments(vec![old, fresh])
             .await
             .unwrap();
+        let requests = dataset
+            .table_state
+            .object_store
+            .io_stats_incremental()
+            .requests;
+        // Reading the deleted-fragment column is separate from opening the file footer.
+        for (uuid, size) in inputs {
+            let path = format!("{uuid}/metadata.lance");
+            let reads = requests
+                .iter()
+                .filter(|r| {
+                    r.path.as_ref().ends_with(&path)
+                        && r.range.as_ref().is_some_and(|range| range.end == size)
+                })
+                .count();
+            assert_eq!(
+                reads, 1,
+                "expected one metadata footer read for {uuid}: {requests:?}"
+            );
+        }
         assert_eq!(merged.dataset_version, dataset.manifest.version);
         dataset
             .commit_existing_index_segments("text_idx", "text", vec![merged])
