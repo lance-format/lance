@@ -120,6 +120,12 @@ impl AssertCellsUnchanged {
     }
 }
 
+/// Returns whether `field` can be named in cell/key assertions (top-level leaf or packed struct).
+pub fn is_assertable_field(field: &Field) -> bool {
+    let has_own_values = field.children.is_empty() || field.is_packed_struct();
+    field.parent_id < 0 && has_own_values
+}
+
 /// Footprints match the fields an assertion names to the field ids a write
 /// records, exactly and without a schema. A write to a nested value is
 /// recorded under its descendants' ids -- a V2.1 list overlay under its item's,
@@ -127,8 +133,7 @@ impl AssertCellsUnchanged {
 /// children, or over a child, would not see it. Only a top-level leaf column,
 /// or a packed struct, whose values live under its own id, can be asserted.
 pub(super) fn check_assertable(field: &Field, action: &str) -> ApplyResult<()> {
-    let has_own_values = field.children.is_empty() || field.is_packed_struct();
-    if field.parent_id < 0 && has_own_values {
+    if is_assertable_field(field) {
         return Ok(());
     }
     Err(ApplyError::rejected(format!(

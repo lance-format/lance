@@ -822,6 +822,11 @@ impl Footprint {
         if key_fields.iter().any(|field| field.committed().is_none()) {
             return;
         }
+        for field in &key_fields {
+            if let Some(id) = committed_field(*field) {
+                self.touch(Part::FieldDefinition(id));
+            }
+        }
         let assertion = Arc::new(KeyAssertion { key_fields, filter });
         self.forbid(Forbid::CollidingKeys(assertion.clone()));
         self.did.inserted_keys.push(assertion);
@@ -958,6 +963,49 @@ fn committed_fragments(fragments: impl IntoIterator<Item = Ref>) -> HashSet<u64>
 impl From<&CompositeOperation> for Footprint {
     fn from(composite_operation: &CompositeOperation) -> Self {
         let mut footprint = Self::default();
+        // Track whether every row-inserting step in this composite operation
+        // guarded its inserts with AssertUniqueKeys over the same key fields.
+        // Only the intersection across all row-inserting steps can safely claim
+        // bounded inserted keys to a concurrent key-asserting writer.
+        let mut any_inserted = false;
+        let mut covered_key_fields: Option<HashSet<Vec<FieldRef>>> = None;
+        for (step, user_step) in composite_operation.steps.iter().enumerate() {
+            footprint.step = Some(step);
+            footprint.did.inserted_rows = false;
+            let prev_keys_len = footprint.did.inserted_keys.len();
+            for action in &user_step.actions {
+                footprint.did.has_schema_changes |= matches!(
+                    action,
+                    Action::AddField(_)
+                        | Action::DropField(_)
+                        | Action::AlterField(_)
+                        | Action::ResetTable(_)
+                ) || matches!(action, Action::ConfigUpdate(update)
+                    if update.schema_metadata().is_some() || !update.field_metadata().is_empty());
+                action.footprint(&mut footprint);
+            }
+            let step_inserted = std::mem::replace(&mut footprint.did.inserted_rows, false);
+            any_inserted |= step_inserted;
+            if step_inserted {
+                let step_key_fields: HashSet<Vec<FieldRef>> = footprint.did.inserted_keys
+                    [prev_keys_len..]
+                    .iter()
+                    .map(|assertion| assertion.key_fields.clone())
+                    .collect();
+                covered_key_fields = Some(match covered_key_fields {
+                    Some(existing) => existing.intersection(&step_key_fields).cloned().collect(),
+                    None => step_key_fields,
+                });
+            }
+        }
+        footprint.did.inserted_rows = any_inserted;
+        if let Some(covered) = covered_key_fields {
+            footprint
+                .did
+                .inserted_keys
+                .retain(|assertion| covered.contains(&assertion.key_fields));
+        }
+
         let actions = || {
             composite_operation
                 .steps
@@ -967,18 +1015,6 @@ impl From<&CompositeOperation> for Footprint {
                     user_step.actions.iter().map(move |action| (step, action))
                 })
         };
-        for (step, action) in actions() {
-            footprint.step = Some(step);
-            footprint.did.has_schema_changes |= matches!(
-                action,
-                Action::AddField(_)
-                    | Action::DropField(_)
-                    | Action::AlterField(_)
-                    | Action::ResetTable(_)
-            ) || matches!(action, Action::ConfigUpdate(update)
-                if update.schema_metadata().is_some() || !update.field_metadata().is_empty());
-            action.footprint(&mut footprint);
-        }
 
         // A cast is spelled as a drop plus an add of the same name, rewriting
         // the data from the values read, so values written since would be
