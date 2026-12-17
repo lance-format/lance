@@ -3,7 +3,7 @@
 Lance datasets exchange Apache Arrow batches across the Python (`pylance`), Rust (`lance`), and Java (`org.lance:lance-core`) SDKs. The core read, write, mutation, and maintenance workflows below include examples for all three languages.
 
 For engine-specific workflows, see the [LanceDB documentation](https://docs.lancedb.com/)
-or the [Apache Spark integration guide](../integrations/spark/index.md).
+or the [Apache Spark user guide](spark/index.md).
 
 ## Writing Lance Dataset
 
