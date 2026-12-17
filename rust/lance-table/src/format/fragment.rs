@@ -98,7 +98,12 @@ impl Serialize for DataFile {
         s.serialize_field("file_size_bytes", &self.file_size_bytes)?;
         s.serialize_field("file_metadata_size_bytes", &self.file_metadata_size_bytes)?;
         s.serialize_field("base_id", &self.base_id)?;
-        s.serialize_field("managed_base_ids", &self.managed_base_ids)?;
+        // Omitted when empty, so files without Kind 5 references keep their JSON.
+        if self.managed_base_ids.is_empty() {
+            s.skip_field("managed_base_ids")?;
+        } else {
+            s.serialize_field("managed_base_ids", &self.managed_base_ids)?;
+        }
         s.end()
     }
 }
@@ -178,6 +183,7 @@ impl DataFile {
             file_size_bytes: file_size_bytes.into(),
             file_metadata_size_bytes: None,
             base_id,
+            managed_base_ids: Vec::new(),
         }
     }
 
@@ -193,6 +199,7 @@ impl DataFile {
             file_size_bytes: Default::default(),
             file_metadata_size_bytes: None,
             base_id: None,
+            managed_base_ids: Vec::new(),
         }
     }
 

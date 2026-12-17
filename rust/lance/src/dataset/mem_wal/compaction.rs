@@ -1112,11 +1112,10 @@ impl CompactSsTablesByReference {
                 data_file.path
             )));
         }
-        // These IDs name bases of the SSTable, not of the table.
-        if !data_file.managed_base_ids.is_empty() {
-            return Err(unsupported(
-                "its Managed blobs name registered bases".to_string(),
-            ));
+        // Base IDs in its descriptors would name bases of the SSTable, not of
+        // the table, and a Kind 5 descriptor can only name a registered one.
+        if !dataset.manifest().base_paths.is_empty() || !data_file.managed_base_ids.is_empty() {
+            return Err(unsupported("it registers base paths".to_string()));
         }
         let base_version = base.manifest().data_storage_format.lance_file_format();
         if data_file.file_version()? != base_version {

@@ -52,7 +52,12 @@ public class DataFile implements Serializable {
         new int[0]);
   }
 
-  private DataFile(
+  /**
+   * Creates a data file description with every field, including the metadata size hint and the
+   * bases its Managed blob descriptors name. Callers that rebuild a {@code DataFile} from another
+   * one must pass {@link #getManagedBaseIds()} through.
+   */
+  public DataFile(
       String path,
       int[] fields,
       int[] columnIndices,
