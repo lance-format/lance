@@ -1577,13 +1577,13 @@ impl Planner {
 
 /// The decimal type `DECIMAL(precision, scale)` names: `Decimal128` up to 38
 /// digits and `Decimal256` up to 76, as DataFusion's SQL planner chooses. Any
-/// other precision, or a scale with more digits than the precision, has no
-/// Arrow decimal type.
+/// other precision, or a scale greater than the precision, has no Arrow
+/// decimal type. A negative scale, such as in `DECIMAL(5, -6)`, is valid.
 fn decimal_type(precision: u64, scale: i64) -> Result<ArrowDataType> {
     let invalid = || {
         Error::invalid_input(format!(
             "Decimal precision must be between 1 and {DECIMAL256_MAX_PRECISION} and the scale \
-             must not have more digits than the precision, got DECIMAL({precision}, {scale})"
+             must not be greater than the precision, got DECIMAL({precision}, {scale})"
         ))
     };
     let precision = u8::try_from(precision)
@@ -1592,7 +1592,7 @@ fn decimal_type(precision: u64, scale: i64) -> Result<ArrowDataType> {
         .ok_or_else(invalid)?;
     let scale = i8::try_from(scale)
         .ok()
-        .filter(|scale| scale.unsigned_abs() <= precision)
+        .filter(|scale| i16::from(*scale) <= i16::from(precision))
         .ok_or_else(invalid)?;
     Ok(if precision <= DECIMAL128_MAX_PRECISION {
         ArrowDataType::Decimal128(precision, scale)
@@ -1628,8 +1628,8 @@ mod tests {
 
     use arrow::datatypes::{Float64Type, Int64Type};
     use arrow_array::{
-        Array, ArrayRef, BooleanArray, Float32Array, Int32Array, Int64Array, RecordBatch,
-        StringArray, StructArray, Time32SecondArray, TimestampMicrosecondArray,
+        Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Int32Array, Int64Array,
+        RecordBatch, StringArray, StructArray, Time32SecondArray, TimestampMicrosecondArray,
         TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Fields, Schema};
@@ -4115,11 +4115,37 @@ mod tests {
         );
     }
 
+    /// A negative scale rounds to a power of ten: 1000000 as `DECIMAL(5, -6)`
+    /// is stored as the coefficient 1.
+    #[test]
+    fn test_sql_cast_decimal_negative_scale() {
+        let batch =
+            RecordBatch::try_from_iter([("x", Arc::new(Int32Array::from(vec![1])) as ArrayRef)])
+                .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .parse_expr("CAST(1000000 AS DECIMAL(5, -6))")
+            .unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(result.data_type(), &ArrowDataType::Decimal128(5, -6));
+        let result = result.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(result.value(0), 1);
+    }
+
     #[rstest]
     #[case::precision_above_decimal256("DECIMAL(77, 2)")]
     #[case::precision_above_u8("DECIMAL(300, 2)")]
     #[case::zero_precision("DECIMAL(0, 0)")]
     #[case::scale_above_precision("DECIMAL(5, 10)")]
+    #[case::scale_one_above_precision("DECIMAL(5, 6)")]
+    #[case::scale_below_i8("DECIMAL(5, -200)")]
     fn test_sql_cast_invalid_decimal(#[case] decimal: &str) {
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
         let planner = Planner::new(schema);
