@@ -323,6 +323,14 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
         // `BETWEEN` bounds, which may hold a CASE.
         return resolve_nested(&rewritten, schema);
     }
+    if let Some((equal, distinct)) = distinct_from_equality(expr, schema) {
+        let equal = resolve_nested(&equal, schema)?;
+        return Ok(if distinct {
+            equal.is_not_true()
+        } else {
+            equal.is_true()
+        });
+    }
     match expr {
         // A predicate wrapped in NOT or IS [NOT] TRUE/FALSE compares the same
         // literal, so it has to be narrowed the same way.
@@ -415,6 +423,29 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
         },
         _ => resolve_nested(expr, schema),
     }
+}
+
+/// `x IS NOT DISTINCT FROM v` with a non-NULL literal `v` is `(x = v) IS TRUE`,
+/// and `IS DISTINCT FROM` is `(x = v) IS NOT TRUE`. Returns that equality, as
+/// `numeric_coercion::rewrite` resolves it, and whether the operator is `IS
+/// DISTINCT FROM`, when the equality needs that rewrite: the literal is one the
+/// column type cannot hold, such as 200 on an `Int8` column or 1.255 on a
+/// `Decimal(10, 2)` column, which the plain literal coercion rejects.
+fn distinct_from_equality(expr: &Expr, schema: &dyn ColumnTypes) -> Option<(Expr, bool)> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else {
+        return None;
+    };
+    let distinct = match op {
+        Operator::IsDistinctFrom => true,
+        Operator::IsNotDistinctFrom => false,
+        _ => return None,
+    };
+    let is_value = |expr: &Expr| matches!(expr, Expr::Literal(value, _) if !value.is_null());
+    if !is_value(left) && !is_value(right) {
+        return None;
+    }
+    let equal = Expr::BinaryExpr(BinaryExpr::new(left.clone(), Operator::Eq, right.clone()));
+    Some((rewrite_numeric(&equal, schema)?, distinct))
 }
 
 /// Lowers a simple `CASE operand WHEN value ...` to `CASE WHEN operand = value
@@ -658,6 +689,8 @@ mod tests {
 
     use super::*;
 
+    use arrow_array::cast::AsArray;
+    use arrow_array::{Array, RecordBatch};
     use arrow_schema::{Field, Schema as ArrowSchema};
     use datafusion::common::Column;
 
@@ -1350,5 +1383,75 @@ mod tests {
             .unwrap();
         let value = ScalarValue::try_from_array(result.as_ref(), 0).unwrap();
         assert_eq!(value.to_string(), expected, "{sql}: {value:?}");
+    }
+
+    /// `IS [NOT] DISTINCT FROM` a value the column type cannot hold compares
+    /// exactly, as `=` does, rather than failing to convert the literal.
+    #[rstest::rstest]
+    #[case::above_type("i IS DISTINCT FROM 200", [true, true, true, true])]
+    #[case::above_type_not("i IS NOT DISTINCT FROM 200", [false, false, false, false])]
+    #[case::literal_first("200 IS DISTINCT FROM i", [true, true, true, true])]
+    #[case::below_type("i IS NOT DISTINCT FROM -129", [false, false, false, false])]
+    #[case::float_zero("i IS NOT DISTINCT FROM 0.0", [false, true, false, false])]
+    #[case::float_zero_distinct("i IS DISTINCT FROM 0.0", [true, false, true, true])]
+    #[case::fraction("i IS NOT DISTINCT FROM 1.5", [false, false, false, false])]
+    #[case::unsigned_negative("u IS NOT DISTINCT FROM -1", [false, false, false, false])]
+    #[case::unsigned_negative_distinct("u IS DISTINCT FROM -1", [true, true, true, true])]
+    #[case::decimal("d IS NOT DISTINCT FROM 3.5", [true, false, false, false])]
+    #[case::decimal_distinct("d IS DISTINCT FROM 3.5", [false, true, true, true])]
+    #[case::decimal_finer_scale("d IS DISTINCT FROM 1.255", [true, true, true, true])]
+    #[case::decimal_finer_scale_not("d IS NOT DISTINCT FROM 1.255", [false, false, false, false])]
+    #[case::in_range("i IS NOT DISTINCT FROM 1", [true, false, false, false])]
+    #[case::null("i IS DISTINCT FROM NULL", [true, true, true, false])]
+    fn test_distinct_from_value_outside_column_type(
+        #[case] sql: &str,
+        #[case] expected: [bool; 4],
+    ) {
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "i",
+                Arc::new(arrow_array::Int8Array::from(vec![
+                    Some(1),
+                    Some(0),
+                    Some(-128),
+                    None,
+                ])) as arrow_array::ArrayRef,
+            ),
+            (
+                "u",
+                Arc::new(arrow_array::UInt8Array::from(vec![
+                    Some(0),
+                    Some(255),
+                    Some(7),
+                    None,
+                ])),
+            ),
+            (
+                "d",
+                Arc::new(
+                    arrow_array::Decimal128Array::from(vec![Some(350), Some(125), Some(0), None])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+            ),
+        ])
+        .unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner.parse_filter(sql).unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        let result = result.as_boolean();
+        assert_eq!(result.null_count(), 0, "{sql}");
+        assert_eq!(
+            result.values().iter().collect::<Vec<_>>(),
+            expected,
+            "{sql}"
+        );
     }
 }
