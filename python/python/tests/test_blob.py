@@ -13,6 +13,7 @@ import sys
 import tarfile
 import textwrap
 import threading
+import tracemalloc
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -1226,11 +1227,12 @@ def test_blob_file_negative_seek_does_not_move_cursor(dataset_with_blobs):
     assert blob.tell() == 2
 
 
-def test_blob_file_read_past_eof_leaves_cursor(dataset_with_blobs):
+@pytest.mark.parametrize(("method", "size"), [("read", -1), ("read", 4), ("read1", 4)])
+def test_blob_file_read_past_eof_leaves_cursor(dataset_with_blobs, method, size):
     with dataset_with_blobs.take_blobs("blobs", indices=[1])[0] as blob:
         past_eof = blob.size() + 1
         assert blob.seek(past_eof) == past_eof
-        assert blob.read() == b""
+        assert getattr(blob, method)(size) == b""
         assert blob.tell() == past_eof
 
 
@@ -1352,6 +1354,42 @@ def test_blob_file_read_middle(tmp_path, dataset_with_blobs):
         assert f.read(1) == b"b"
         assert f.read(1) == b"a"
         assert f.read(1) == b"r"
+
+
+@pytest.mark.parametrize("method", ["read", "read1"])
+def test_blob_file_sized_read_allocates_for_returned_bytes(tmp_path, method):
+    payload = b"0123456789"
+    ds = lance.write_dataset(
+        _complete_blob_table([0], [payload]),
+        tmp_path / "short_read",
+        data_storage_version="2.2",
+    )
+    with ds.take_blobs("blob", indices=[0])[0] as blob:
+        blob.seek(2)
+        read = getattr(blob, method)
+        tracemalloc.start()
+        try:
+            data = read(8 * 1024 * 1024)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert data == payload[2:]
+        assert blob.tell() == len(payload)
+        assert peak < 1024 * 1024
+
+
+def test_blob_file_sized_read_retries_short_reads(monkeypatch):
+    inner = _CountingBlobInner(b"abcdefg")
+    read_up_to = inner._read_up_to
+    monkeypatch.setattr(inner, "_read_up_to", lambda size: read_up_to(min(size, 2)))
+    with BlobFile(inner, buffer_size=0) as blob:
+        assert blob.read1(4) == b"ab"
+        assert blob.tell() == 2
+        assert blob.read(4) == b"cdef"
+        assert blob.tell() == 6
+        assert blob.read(4) == b"g"
+        assert blob.tell() == 7
 
 
 def test_blob_file_buffer_size_configures_inner():
@@ -1507,12 +1545,14 @@ def test_blob_file_readinto_readonly_does_not_advance_cursor():
     assert inner.read_sizes == []
 
 
-def test_blob_file_empty_read_after_close_raises():
-    blob = BlobFile(_CountingBlobInner(b"abcdef"), buffer_size=0)
+def test_blob_file_read_after_close_raises(dataset_with_blobs):
+    blob = dataset_with_blobs.take_blobs("blobs", indices=[1])[0]
     blob.close()
 
-    with pytest.raises(ValueError, match="read of closed file"):
-        blob.read(0)
+    for read in (blob.read, blob.read1):
+        for size in (0, 1):
+            with pytest.raises(ValueError, match="read of closed file"):
+                read(size)
     with pytest.raises(ValueError, match="readinto of closed file"):
         blob.readinto(bytearray())
 
@@ -4132,14 +4172,18 @@ class _CountingBlobInner:
     def read_ranges(self, ranges: list[tuple[int, int]]) -> list[bytes]:
         return [self.read_range(offset, length) for offset, length in ranges]
 
-    def read_into(self, b: bytearray) -> int:
+    def _read_up_to(self, size: int) -> bytes:
         if self._pos >= len(self._payload):
-            return 0
-        bytes_read = min(len(b), len(self._payload) - self._pos)
-        self.read_sizes.append(bytes_read)
-        b[:bytes_read] = self._payload[self._pos : self._pos + bytes_read]
-        self._pos += bytes_read
-        return bytes_read
+            return b""
+        data = self._payload[self._pos : self._pos + size]
+        self.read_sizes.append(len(data))
+        self._pos += len(data)
+        return data
+
+    def read_into(self, b: bytearray) -> int:
+        data = self._read_up_to(len(b))
+        b[: len(data)] = data
+        return len(data)
 
 
 def _read_in_8k_chunks(blob: BlobFile) -> bytes:
