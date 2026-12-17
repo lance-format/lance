@@ -5,6 +5,7 @@ use arrow_schema::{DataType, Schema as ArrowSchema};
 use datafusion::{
     catalog::TableProvider,
     execution::SessionState,
+    functions_aggregate::first_last::{FirstValue, LastValue},
     logical_expr::{
         Expr, ExprSchemable, LogicalPlan, ScalarUDF, expr::ScalarFunction,
         registry::FunctionRegistry,
@@ -41,6 +42,7 @@ use datafusion_substrait::substrait::proto::{
     extensions::{SimpleExtensionDeclaration, simple_extension_declaration::MappingType},
     function_argument::ArgType,
     rel::RelType,
+    sort_field::{SortDirection, SortKind},
     r#type::{self, Kind, Struct},
 };
 use datafusion_substrait::variation_const::{
@@ -928,13 +930,13 @@ fn reject_list_and_map_segments(mut segment: Option<&ReferenceSegment>) -> Resul
 /// Decodes like [`DefaultSubstraitConsumer`], and also decodes a reference to a field inside a
 /// struct column, which DataFusion rejects. PyArrow encodes `pc.field("s", "x")` that way, and
 /// DuckDB pushes `WHERE s.x = 1` down as that expression.
-struct FilterConsumer<'a> {
+struct ExpressionConsumer<'a> {
     inner: DefaultSubstraitConsumer<'a>,
     is_acero: bool,
 }
 
 #[async_trait]
-impl SubstraitConsumer for FilterConsumer<'_> {
+impl SubstraitConsumer for ExpressionConsumer<'_> {
     async fn resolve_table_ref(
         &self,
         table_ref: &TableReference,
@@ -1071,7 +1073,7 @@ impl SubstraitConsumer for FilterConsumer<'_> {
                     reference_type: Some(reference_segment::ReferenceType::StructField(column)),
                 })),
                 None | Some(RootType::RootReference(_)),
-            ) if column.child.is_some() => column,
+            ) => column,
             _ => return from_field_reference(self, field_ref, input_schema).await,
         };
         let index = usize::try_from(column.field)
@@ -1129,7 +1131,7 @@ impl SubstraitConsumer for FilterConsumer<'_> {
 }
 
 /// The single-expression case of `from_substrait_extended_expr`, decoded with
-/// [`FilterConsumer`].
+/// [`ExpressionConsumer`].
 async fn decode_filter(
     state: &SessionState,
     extended_expr: &ExtendedExpression,
@@ -1138,7 +1140,7 @@ async fn decode_filter(
     if !extensions.type_variations.is_empty() {
         return not_impl_err!("Type variation extensions are not supported");
     }
-    let consumer = FilterConsumer {
+    let consumer = ExpressionConsumer {
         inner: DefaultSubstraitConsumer::new(&extensions, state),
         is_acero: extended_expr
             .version
@@ -1311,8 +1313,13 @@ pub async fn parse_aggregate_rel_with_extensions(
 ) -> Result<Aggregate> {
     let df_schema = DFSchema::try_from(input_schema.as_ref().clone())?;
     let state = decode_state(state)?;
-    let consumer = DefaultSubstraitConsumer::new(extensions, &state);
-    let group_by = parse_groupings(aggregate_rel, &df_schema, &consumer).await?;
+    // Use checked field references for sort keys. The default consumer
+    // indexes the input schema directly, even for a malformed field index.
+    let consumer = ExpressionConsumer {
+        inner: DefaultSubstraitConsumer::new(extensions, &state),
+        is_acero: false,
+    };
+    let group_by = parse_groupings(aggregate_rel, &df_schema, &consumer.inner).await?;
     let aggregates = parse_measures(aggregate_rel, &df_schema, &consumer).await?;
 
     Ok(Aggregate::new(group_by, aggregates))
@@ -1377,8 +1384,9 @@ async fn parse_groupings(
 async fn parse_measures(
     agg_rel: &AggregateRel,
     schema: &DFSchema,
-    consumer: &DefaultSubstraitConsumer<'_>,
+    sort_consumer: &ExpressionConsumer<'_>,
 ) -> Result<Vec<Expr>> {
+    let consumer = &sort_consumer.inner;
     let mut aggregates = Vec::new();
 
     for measure in &agg_rel.measures {
@@ -1395,12 +1403,36 @@ async fn parse_measures(
                 None
             };
 
-            // Parse ordering (for ordered aggregates like ARRAY_AGG)
-            let order_by = from_substrait_sorts(consumer, &agg_func.sorts, schema)
-                .await
-                .map_err(|e| {
-                    Error::invalid_input(format!("Failed to parse aggregate sorts: {}", e))
-                })?;
+            // DataFusion 55 unwraps both the expression and the direction
+            // in from_substrait_sorts. Validate both before calling it.
+            for (i, key) in agg_func.sorts.iter().enumerate() {
+                if key.expr.is_none() {
+                    return Err(Error::invalid_input(format!(
+                        "aggregate sort key {i} is missing its expression"
+                    )));
+                }
+                let direction = match key.sort_kind {
+                    Some(SortKind::Direction(dir)) => SortDirection::try_from(dir).ok(),
+                    Some(SortKind::ComparisonFunctionReference(id)) => {
+                        return Err(Error::not_supported(format!(
+                            "aggregate sort key {i} uses comparison function {id}"
+                        )));
+                    }
+                    None => None,
+                };
+                if direction == Some(SortDirection::Clustered) {
+                    return Err(Error::not_supported(format!(
+                        "aggregate sort key {i} uses clustered ordering"
+                    )));
+                }
+                if matches!(direction, None | Some(SortDirection::Unspecified)) {
+                    return Err(Error::invalid_input(format!(
+                        "aggregate sort key {i} has missing or invalid direction: {:?}",
+                        key.sort_kind
+                    )));
+                }
+            }
+            let order_by = from_substrait_sorts(sort_consumer, &agg_func.sorts, schema).await?;
 
             // Check for DISTINCT invocation
             let distinct = matches!(
@@ -1423,6 +1455,20 @@ async fn parse_measures(
                         Error::invalid_input(format!("Failed to parse aggregate function: {}", e))
                     })?;
 
+            // DataFusion drops aggregate options, so an IGNORE NULLS request
+            // would otherwise silently select a different row.
+            if let Some(option) = agg_func.options.first()
+                && let Expr::AggregateFunction(function) = df_expr.as_ref()
+                && (function.func.inner().is::<FirstValue>()
+                    || function.func.inner().is::<LastValue>())
+            {
+                return Err(Error::not_supported(format!(
+                    "{} does not support Substrait option {} {:?}",
+                    function.func.name(),
+                    option.name,
+                    option.preference
+                )));
+            }
             aggregates.push(df_expr.as_ref().clone());
         }
     }
@@ -3039,6 +3085,69 @@ mod tests {
             count.params.order_by,
             [col("tag").sort(false, true), col("x").sort(true, false)]
         );
+    }
+
+    #[rstest]
+    #[case::first("first_value")]
+    #[case::last("last_value")]
+    #[tokio::test]
+    async fn test_parse_first_last_rejects_unsupported_options(#[case] name: &str) {
+        let mut measure = simple_agg_measure(0, 0);
+        let function = measure.measure.as_mut().unwrap();
+        function.sorts.push(SortField {
+            expr: Some(agg_field_ref(0)),
+            sort_kind: Some(SortKind::Direction(SortDirection::AscNullsLast as i32)),
+        });
+        function.options.push(FunctionOption {
+            name: "null_treatment".into(),
+            preference: vec!["IGNORE_NULLS".into()],
+        });
+        let bytes =
+            create_aggregate_plan(vec![measure], vec![], vec![], vec![agg_extension(0, name)]);
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let err = crate::substrait::parse_substrait_aggregate(&bytes, schema, &session_state())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::NotSupported { .. })
+                && err.to_string().contains("IGNORE_NULLS"),
+            "{err}"
+        );
+    }
+
+    #[rstest]
+    #[case::missing_expr(None, Some(SortKind::Direction(SortDirection::AscNullsLast as i32)), "missing its expression")]
+    #[case::bad_field(Some(1), Some(SortKind::Direction(SortDirection::AscNullsLast as i32)), "out of range")]
+    #[case::missing_direction(Some(0), None, "missing or invalid direction")]
+    #[case::unspecified(Some(0), Some(SortKind::Direction(SortDirection::Unspecified as i32)), "invalid direction")]
+    #[case::clustered(Some(0), Some(SortKind::Direction(SortDirection::Clustered as i32)), "clustered")]
+    #[case::comparison(
+        Some(0),
+        Some(SortKind::ComparisonFunctionReference(7)),
+        "comparison function 7"
+    )]
+    #[tokio::test]
+    async fn test_parse_invalid_aggregate_sort(
+        #[case] field: Option<i32>,
+        #[case] sort_kind: Option<SortKind>,
+        #[case] message: &str,
+    ) {
+        let mut measure = simple_agg_measure(0, 0);
+        measure.measure.as_mut().unwrap().sorts.push(SortField {
+            expr: field.map(agg_field_ref),
+            sort_kind,
+        });
+        let bytes = create_aggregate_plan(
+            vec![measure],
+            vec![],
+            vec![],
+            vec![agg_extension(0, "last_value")],
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let err = crate::substrait::parse_substrait_aggregate(&bytes, schema, &session_state())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
     }
 
     #[tokio::test]

@@ -8,14 +8,18 @@
 //! lowers them without changing null, empty-input, or ordering semantics.
 //! Integration coverage lives in `dataset/tests/dataset_aggregate.rs`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef};
+use arrow_row::{RowConverter, SortField};
+use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef, SortOptions};
 use datafusion::common::DFSchema;
+use datafusion::functions::utils::make_scalar_function;
 use datafusion::functions_aggregate::{
     self,
     average::Avg,
     count::Count,
+    first_last::{FirstValue, LastValue},
     min_max::{Max, Min},
     sum::Sum,
 };
@@ -23,9 +27,9 @@ use datafusion::logical_expr::{Expr, col, lit};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion_expr::execution_props::ExecutionProps;
-use datafusion_expr::expr::AggregateFunction;
+use datafusion_expr::expr::{AggregateFunction, Sort};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_expr::{AggregateUDF, ExprSchemable};
+use datafusion_expr::{AggregateUDF, ExprSchemable, Volatility, create_udf};
 use datafusion_physical_expr::aggregate::{AggregateFunctionExpr, LoweredAggregateBuilder};
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::FutureExt;
@@ -344,6 +348,62 @@ fn wide_count_type(input: &DataType) -> Option<DataType> {
     }
 }
 
+fn contains_union(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Union(..) => true,
+        DataType::Struct(fields) => fields.iter().any(|f| contains_union(f.data_type())),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => contains_union(f.data_type()),
+        DataType::Dictionary(_, values) => contains_union(values),
+        _ => false,
+    }
+}
+
+// DataFusion compares arrays within a batch and ScalarValues across batches.
+// Nested scalars with null children can compare differently. Encode only
+// these keys in Arrow sort order so both comparisons use the same bytes.
+fn nested_sort_key(key: Sort, data_type: DataType, mode: AggregateMode) -> Result<Sort> {
+    // Arrow 59 orders union type IDs before checking child nulls and does
+    // not reverse child values for DESC. Keep the single scan's native key.
+    if contains_union(&data_type) {
+        if mode == AggregateMode::Partial {
+            return Err(Error::not_supported(format!(
+                "FIRST_VALUE and LAST_VALUE split sort keys cannot contain Arrow unions: {data_type}"
+            )));
+        }
+        return Ok(key);
+    }
+    let options = SortOptions {
+        descending: !key.asc,
+        nulls_first: key.nulls_first,
+    };
+    let converter = RowConverter::new(vec![SortField::new_with_options(
+        data_type.clone(),
+        options,
+    )])?;
+    let encode = create_udf(
+        "lance_sort_key",
+        vec![data_type],
+        DataType::Binary,
+        Volatility::Immutable,
+        Arc::new(make_scalar_function(
+            move |arrays| {
+                Ok(Arc::new(
+                    converter.convert_columns(arrays)?.try_into_binary()?,
+                ))
+            },
+            vec![],
+        )),
+    );
+    // Direction and null placement are already encoded in the bytes.
+    Ok(encode.call(vec![key.expr]).sort(true, false))
+}
+
 impl Scanner {
     /// Create an execution plan with aggregation.
     ///
@@ -455,6 +515,29 @@ impl Scanner {
                         .data_type(input_schema)?;
                 }
                 agg.params.order_by.clear();
+            } else if func.is::<FirstValue>() || func.is::<LastValue>() {
+                // DataFusion's FIRST/LAST accumulators deduplicate physical keys
+                // in LexOrdering, but the input arrays and state fields keep
+                // duplicates. Keep the first occurrence with its sort options.
+                let mut seen = HashSet::with_capacity(agg.params.order_by.len());
+                let mut keys = Vec::with_capacity(agg.params.order_by.len());
+                for key in agg.params.order_by.drain(..) {
+                    let expr = create_physical_expr(
+                        &key.expr,
+                        df_schema,
+                        &execution_props,
+                        &planning_ctx,
+                    )?;
+                    let data_type = expr.data_type(input_schema)?;
+                    if seen.insert(expr) {
+                        keys.push(if data_type.is_nested() {
+                            nested_sort_key(key, data_type, mode)?
+                        } else {
+                            key
+                        });
+                    }
+                }
+                agg.params.order_by = keys;
             }
         }
         let mut builder = LoweredAggregateBuilder::new(
@@ -479,9 +562,10 @@ impl Scanner {
                 )));
             }
         }
-        // A valid return type does not guarantee a DISTINCT accumulator (e.g.
-        // AVG over durations). Reject unsupported states even for a pruned scan.
-        if mode == AggregateMode::Partial && lowered.aggregate.is_distinct() {
+        // Validate distinct and ordered states even when pruning leaves no workers.
+        if mode == AggregateMode::Partial
+            && (lowered.aggregate.is_distinct() || !lowered.aggregate.order_bys().is_empty())
+        {
             lowered.aggregate.create_accumulator().map_err(|err| {
                 Error::not_supported(format!("cannot split aggregate {expr}: {err}"))
             })?;
