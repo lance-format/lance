@@ -26,9 +26,10 @@ from typing import (
     Union,
 )
 
-import lance
 import pyarrow as pa
 import pyarrow.compute as pc
+
+import lance
 from lance.dependencies import numpy as np
 from lance.dependencies import torch
 from lance.log import LOGGER
