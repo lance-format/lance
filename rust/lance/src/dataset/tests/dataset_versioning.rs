@@ -3999,6 +3999,48 @@ async fn test_branch_clone_preserves_landed_commit(
 }
 
 #[tokio::test]
+async fn test_branch_reservation_uses_replaced_object_store() {
+    let original = Dataset::write(
+        id_rows(0, 2),
+        "memory:///table",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let source = &original.table_state.object_store;
+    let replacement = Arc::new(ObjectStore::memory());
+    let mut files = source.list(Some(original.table_state.base.clone()));
+    while let Some(file) = files.try_next().await.unwrap() {
+        let bytes = source.read_one_all(&file.location).await.unwrap();
+        replacement.put(&file.location, &bytes).await.unwrap();
+    }
+
+    // Only the replacement has leftover versions at the destination.
+    let leftover = original
+        .branch_location()
+        .find_branch(Some("candidate"))
+        .unwrap()
+        .path
+        .join("_versions")
+        .join("1.manifest");
+    replacement.put(&leftover, b"leftover").await.unwrap();
+    let rebound = original.with_object_store(replacement.clone(), None);
+    let error = rebound.reserve_branch("candidate", 1).await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("leftover version data"));
+    assert!(original.list_branches().await.unwrap().is_empty());
+
+    replacement.delete(&leftover).await.unwrap();
+    let reservation = rebound.reserve_branch("candidate", 1).await.unwrap();
+    let contents = rebound.branches().get("candidate").await.unwrap();
+    assert_eq!(&contents.identifier, reservation.identifier());
+    assert!(original.list_branches().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn test_reserve_branch_pins_source_until_completion() {
     let tempdir = TempStrDir::default();
     let mut dataset = Dataset::write(

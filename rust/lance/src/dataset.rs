@@ -2248,6 +2248,10 @@ impl Dataset {
         cloned
             .table_state
             .set_object_store(object_store, store_params);
+        cloned.refs.rebind(
+            cloned.table_state.object_store.clone(),
+            cloned.table_state.commit_handler.clone(),
+        );
         cloned
     }
 
@@ -2332,19 +2336,14 @@ impl Dataset {
             ds.table_state.store_params = store_params.map(Box::new);
         }
 
-        let commit_handler_replaced = config.commit_handler.is_some();
-        if commit_handler_replaced {
+        if config.commit_handler.is_some() {
             ds.table_state.commit_handler = ds
                 .table_state
                 .resolve_commit_handler(config.commit_handler.as_ref())?;
             ds.table_state.clear_loaded_index_metadata();
-        }
-        if accessor_replaced || config.block_size.is_some() || commit_handler_replaced {
-            // Refs binds the primary store and commit handler when it is built.
-            ds.refs = Refs::new(
+            ds.refs.rebind(
                 ds.table_state.object_store.clone(),
                 ds.table_state.commit_handler.clone(),
-                ds.branch_location(),
             );
         }
 

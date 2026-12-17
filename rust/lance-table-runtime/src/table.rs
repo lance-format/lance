@@ -21,7 +21,7 @@ use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
 use lance_table::io::{
-    commit::{CommitHandler, ManifestLocation, VERSIONS_DIR, VersionTagResolver},
+    commit::{CommitHandler, ManifestLocation, VersionTagResolver},
     manifest::read_manifest,
 };
 use lance_table::transaction::Transaction;
@@ -30,7 +30,7 @@ use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use crate::base::{BaseObjectStores, has_any_entry, log_unregistered_base_scoped_options};
+use crate::base::{BaseObjectStores, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
 use crate::manifest::TaggedManifest;
@@ -836,36 +836,18 @@ impl<'a> TableView<'a> {
     ) -> Result<BranchReservation> {
         refs::check_new_branch(branch)?;
 
-        let (source_branch, version_number) = self.resolve_reference(version.into()).await?;
-        // Before the reservation is written, so a rejected source leaves no ref behind.
-        refs::ensure_clone_source_attached(version_number)?;
-        let root = self.refs.root()?;
-        let branch_location = self.branch_location().find_branch(Some(branch))?;
-        let branch_file = self.branches().contents_path(&root.path, branch);
-        if self.state.object_store.exists(&branch_file).await? {
-            return Err(Error::RefConflict {
-                message: format!("branch {branch} already exists"),
-            });
-        }
-        let versions_path = branch_location.path.clone().join(VERSIONS_DIR);
-        if has_any_entry(&self.state.object_store, &versions_path).await? {
-            return Err(Error::RefConflict {
-                message: format!(
-                    "Cannot create branch {branch}: {versions_path} contains leftover version data. \
-                     Use force_delete_branch to clean up the unused branch before retrying"
-                ),
-            });
-        }
-
-        // Claim the name before the clone can write into another creator's branch.
         let contents = self
             .branches()
-            .create_with_metadata(branch, version_number, source_branch.as_deref(), metadata)
+            .create_with_metadata(
+                branch,
+                version.into(),
+                refs::BranchCreation::Reserve(metadata),
+            )
             .await?;
         Ok(BranchReservation {
             branch: branch.to_string(),
-            source_branch,
-            source_version: version_number,
+            source_branch: contents.parent_branch,
+            source_version: contents.parent_version,
             identifier: contents.identifier,
         })
     }
@@ -1217,7 +1199,8 @@ impl Table {
 
     /// Assemble a snapshot using the matching parts returned by into_parts.
     #[doc(hidden)]
-    pub fn from_parts(mut state: TableState, manifest: Arc<Manifest>, refs: Refs) -> Self {
+    pub fn from_parts(mut state: TableState, manifest: Arc<Manifest>, mut refs: Refs) -> Self {
+        refs.opened = Some(state.branch_identifier.clone());
         // Bind newly built state. Existing state must retain its identity
         // when an embedder assembles a table with a replacement manifest.
         state

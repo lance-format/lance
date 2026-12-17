@@ -678,11 +678,9 @@ impl<'a> CommitBuilder<'a> {
             }
             table.state.commit_handler = handler.clone();
             table.state.clear_loaded_index_metadata();
-            table.refs = Refs::new(
-                table.state.object_store.clone(),
-                handler.clone(),
-                table.branch_location(),
-            );
+            table
+                .refs
+                .rebind(table.state.object_store.clone(), handler.clone());
         }
         Ok(table)
     }
