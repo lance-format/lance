@@ -82,6 +82,14 @@ increments the shared major version number.
   index. Call `create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)`
   with the original options. Incremental optimization keeps existing postings.
 
+* With `analyzer="code"` and `split_identifiers=True`, a search for
+  `variable` now matches `日本語Variable`. Numeric splitting also recognizes
+  Unicode numbers, so an ASCII phrase query for `utf8` matches `ｕｔｆ８` with
+  the default ASCII folding. If your data contains affected identifiers,
+  upgrade readers and fully rebuild the index with its original options.
+  Until then, AND and phrase queries can miss older rows even when
+  `preserve_original=True`. Follow the rebuild examples above.
+
 * Full-text dataset searches previously treated Python's `fuzziness=None` and
   Java's `Optional.empty()` as exact matching. These values now choose the
   edit distance for each analyzed term based on its length. To keep exact
