@@ -11251,6 +11251,15 @@ def test_default_scan_options_full_text_query(tmp_path: Path, option: str, query
     assert searched.scanner(full_text_query="pear").to_table()["id"].to_pylist() == [1]
 
 
+@pytest.mark.parametrize("query", [pytest.param(["apple"], id="list"), 42])
+def test_scanner_rejects_invalid_full_text_query(tmp_path: Path, query):
+    data = pa.table({"text": ["apple", "pear"]})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=1)
+
+    with pytest.raises(TypeError, match=f"full_text_query.*{type(query).__name__}"):
+        dataset.scanner(full_text_query=query)
+
+
 def test_default_scan_options_full_text_query_none(tmp_path: Path):
     data = pa.table({"text": ["apple", "pear"]})
     lance.write_dataset(data, tmp_path, max_rows_per_file=1)
