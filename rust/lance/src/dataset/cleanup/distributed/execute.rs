@@ -112,7 +112,10 @@ pub async fn execute_delete_plan(
         task.delete_execution = Some(execution.clone());
         task.tags = tags.clone();
         let safety = &summary.owners[&owner.id];
-        let mut inspection = CleanupInspection::default();
+        let mut inspection = CleanupInspection {
+            skip_empty_dir_prune: safety.skip_empty_dir_prune,
+            ..Default::default()
+        };
         inspection.referenced_files.sidecar_owners = safety
             .data_dirs
             .iter()

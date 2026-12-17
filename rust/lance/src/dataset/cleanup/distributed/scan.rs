@@ -110,6 +110,16 @@ impl Output<'_> {
                 state = inspection
                     .into_inner()
                     .map_err(|e| Error::internal(e.to_string()))?;
+                // The listing worker may see a transiently missing external record.
+                // Only the manifest stage may remove a planned staging copy.
+                if location.path.extension() != Some("manifest") {
+                    self.emit(Fact::reference(
+                        format!("t{}", location.path),
+                        Member::Group,
+                        LIVE,
+                    ))
+                    .await?;
+                }
                 if let Some(manifest) = state.old_manifests.remove(&location.path) {
                     let identity = state.retired_records.remove(&location.version);
                     let size = if task.fast_path {
@@ -255,17 +265,15 @@ impl Output<'_> {
                     }
                 }
             }
-            safety.data_dirs.extend(
+            safety.retain_dirs(
                 state
                     .referenced_files
                     .data_paths
                     .keys()
                     .chain(&state.referenced_files.sidecar_owners)
                     .map(ToString::to_string),
+                state.referenced_files.index_uuids.iter().cloned(),
             );
-            safety
-                .index_dirs
-                .extend(state.referenced_files.index_uuids.iter().cloned());
         }
         for (refs, flags) in [
             (state.referenced_files, LIVE),

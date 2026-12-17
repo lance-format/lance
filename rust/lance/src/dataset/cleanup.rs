@@ -78,7 +78,7 @@ use lance_core::{
 use lance_io::object_store::ObjectStore;
 use lance_table::{
     format::{IndexMetadata, Manifest, is_detached_version},
-    io::commit::ManifestNamingScheme,
+    io::commit::{ManifestLocation, ManifestNamingScheme},
 };
 use object_store::path::Path;
 use std::{
@@ -472,6 +472,8 @@ struct CleanupInspection {
     /// referenced by at least one manifest file (potentially an old one) and
     /// so we know that they are not part of an ongoing operation.
     verified_files: ReferencedFiles,
+    /// The distributed scan could not convey all retained local directories.
+    skip_empty_dir_prune: bool,
     /// A retained local base reference could not be mapped to a physical path.
     skip_local_data_gc: bool,
     /// Retained files in external local directories may be symlink aliases.
@@ -816,6 +818,11 @@ impl<'a> CleanupOperation<'a> {
     }
 }
 
+struct DiscoverySnapshot<'a> {
+    branches: &'a HashMap<String, super::refs::BranchContents>,
+    locations: &'a [ManifestLocation],
+}
+
 struct Discovery {
     expiry: VersionExpiry,
     verification_threshold: DateTime<Utc>,
@@ -1046,7 +1053,7 @@ impl<'a> CleanupTask<'a> {
     async fn discover_at(
         &self,
         now: DateTime<Utc>,
-        branches: Option<&HashMap<String, super::refs::BranchContents>>,
+        snapshot: Option<DiscoverySnapshot<'_>>,
     ) -> Result<Discovery> {
         // Measure unverified file age at the start of manifest discovery so
         // files cannot age into eligibility while this run inspects manifests.
@@ -1074,7 +1081,7 @@ impl<'a> CleanupTask<'a> {
         )?;
         let referenced_branches = {
             let _phase = telemetry::PhaseTimer::start("branch_discovery");
-            if let Some(branches) = branches {
+            if let Some(DiscoverySnapshot { branches, .. }) = &snapshot {
                 let id = &self.dataset.table_state.branch_identifier;
                 if let Some(name) = &self.dataset.manifest.branch
                     && branches
@@ -1092,8 +1099,12 @@ impl<'a> CleanupTask<'a> {
         };
         let expiring_sources = {
             let _phase = telemetry::PhaseTimer::start("branch_sources");
-            self.expiring_branch_sources(&referenced_branches, &expiry)
-                .await?
+            self.expiring_branch_sources(
+                &referenced_branches,
+                &expiry,
+                snapshot.map(|s| s.locations),
+            )
+            .await?
         };
         Ok(Discovery {
             expiry,

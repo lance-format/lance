@@ -82,6 +82,14 @@ async fn prepare(op: &CleanupOperation<'_>, inventory: Option<Inventory>) -> Res
         completion_watermark: i.watermark,
     });
     let plan = op.plan_distributed(partitions(), layout).await?;
+    prepare_scans(op, inventory, &plan).await
+}
+
+async fn prepare_scans(
+    op: &CleanupOperation<'_>,
+    inventory: Option<Inventory>,
+    plan: &DistributedCleanupPlan,
+) -> Result<Ready> {
     let header = CleanupPlanHeader::decode(&plan.header().encode()?)?;
     assert_eq!(header.read_version(), op.dataset.version_id());
     let mut controls = Vec::new();
@@ -288,7 +296,15 @@ async fn cascade_retention_uses_captured_versions_branches_and_time() -> Result<
     );
     assert_eq!(operation.policy.before_version, Some(1));
     let task = CleanupTask::new(&operation, CleanupAction::DistributedScan)?;
-    let discovery = task.discover_at(now, Some(&branches)).await?;
+    let discovery = task
+        .discover_at(
+            now,
+            Some(DiscoverySnapshot {
+                branches: &branches,
+                locations: &captured,
+            }),
+        )
+        .await?;
     assert!(discovery.referenced_branches.is_empty());
     assert_eq!(
         task.find_referenced_branches().await?,
@@ -721,8 +737,12 @@ async fn retirement_is_fenced_after_manifest_removal(
     Ok(())
 }
 
+#[rstest]
+#[case::missing_authority_during_listing(false)]
+#[case::keep_one_with_canonical_copy(true)]
 #[tokio::test]
-async fn unlisted_attached_staging_manifest_keeps_older_data() -> Result<()> {
+async fn unlisted_attached_staging_manifest_keeps_older_data(#[case] keep_one: bool) -> Result<()> {
+    MockClock::set_system_time(Duration::ZERO);
     let store = Arc::new(IdentifiedStore {
         is_unlisted: true,
         ..Default::default()
@@ -744,6 +764,7 @@ async fn unlisted_attached_staging_manifest_keeps_older_data() -> Result<()> {
     ds.append(some_batch(), Some(params(WriteMode::Append)))
         .await?;
     let rows = ds.count_rows(None).await?;
+    MockClock::advance_system_time(Duration::from_secs(4 * 86400));
     let ds = Dataset::write(
         some_batch(),
         Arc::new(ds),
@@ -754,16 +775,31 @@ async fn unlisted_attached_staging_manifest_keeps_older_data() -> Result<()> {
     let canonical = Path::parse(store.get("", 2).await?)?;
     let staging = Path::parse(format!("{canonical}-{}", Uuid::new_v4()))?;
     objects.copy(&canonical, &staging).await?;
-    objects.delete(&canonical).await?;
+    if !keep_one {
+        objects.delete(&canonical).await?;
+    }
     store
         .put_if_exists("", 2, staging.as_ref(), objects.size(&staging).await?, None)
         .await?;
-    let report = prepare(&ds.cleanup(expire_below(2, true)), None)
-        .await?
-        .execute(&ds, Arc::new(Fence))
-        .await?;
-    assert_eq!(report.stats.old_versions, 1);
+    let ready = if keep_one {
+        let op = ds
+            .cleanup(expire_below(3, true))
+            .with_keep_one(Duration::from_secs(86400), MIN_THINNING_AGE)?;
+        prepare(&op, None).await?
+    } else {
+        let op = ds.cleanup(expire_below(2, true));
+        let plan = op.plan_distributed(partitions(), None).await?;
+        // Only the listing worker sees NotFound. Both protection snapshots agree.
+        let row = store.rows.lock().unwrap().remove(&2).unwrap();
+        let ready = prepare_scans(&op, None, &plan).await?;
+        store.rows.lock().unwrap().insert(2, row);
+        ready
+    };
+    let report = ready.execute(&ds, Arc::new(Fence)).await?;
     assert!(objects.exists(&staging).await?);
+    assert_eq!(store.get("", 2).await?, staging.as_ref());
+    assert_eq!(objects.exists(&canonical).await?, keep_one);
+    assert_eq!(report.stats.old_versions, 1);
     assert!(objects.exists(&older_data).await?);
     let retained = ds.checkout_version(2).await?;
     assert_eq!(retained.scan().try_into_batch().await?.num_rows(), rows);
@@ -771,28 +807,75 @@ async fn unlisted_attached_staging_manifest_keeps_older_data() -> Result<()> {
 }
 
 #[tokio::test]
-async fn missing_retained_manifest_cannot_complete_a_scan() -> Result<()> {
+async fn missing_captured_branch_source_aborts_cascade_planning() -> Result<()> {
     let f = MockDatasetFixture::try_new_in_memory()?;
     f.create_some_data().await?;
-    f.overwrite_some_data().await?;
+    let mut parent = f.load().await?;
+    let source = parent.manifest_location().path.clone();
+    f.create_branch_and_load(&mut parent, "child", 1).await?;
     f.overwrite_some_data().await?;
     let ds = f.load().await?;
-    let retained = ds
-        .checkout_version(2)
+    let deletes = base_paths::count_deletes(&f);
+    let hidden = source.clone();
+    let missing = AtomicBool::new(true);
+    f.mock_store.policy.lock().unwrap().set_before_policy(
+        "hide_branch_source_once",
+        Arc::new(move |op, path| {
+            if op.starts_with("get") && path == &hidden && missing.swap(false, Ordering::Relaxed) {
+                return Err(Error::not_found(hidden.to_string()));
+            }
+            Ok(())
+        }),
+    );
+    let op = ds.cleanup(CleanupPolicy {
+        clean_referenced_branches: true,
+        ..expire_below(1, false)
+    });
+    let Err(error) = op.plan_distributed(partitions(), None).await else {
+        panic!("Expected a read failure for the captured branch source");
+    };
+    assert!(error.is_not_found(), "{error}");
+    assert_contains!(error.to_string(), source.as_ref());
+    assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[rstest]
+#[case::retained(2, 1)]
+#[case::expired_managed_column_scan(1, 2)]
+#[tokio::test]
+async fn missing_planned_manifest_cannot_complete_a_scan(
+    #[case] version: u64,
+    #[case] fail_read: usize,
+) -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    let batch = managed_blob_batch();
+    let data = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    f.create_with_data(data()).await?;
+    f.overwrite_data(data()).await?;
+    f.overwrite_data(data()).await?;
+    let ds = f.load().await?;
+    let manifest = ds
+        .checkout_version(version)
         .await?
         .manifest_location()
         .path
         .clone();
     let plan = ds
-        .cleanup(expire_below(2, true))
+        .cleanup(expire_below(2, false))
+        .fast_path(true)
         .plan_distributed(partitions(), None)
         .await?;
     let deletes = base_paths::count_deletes(&f);
-    let hidden = retained.clone();
+    let hidden = manifest.clone();
+    let reads = AtomicUsize::new(0);
     f.mock_store.policy.lock().unwrap().set_before_policy(
         "hide_manifest",
         Arc::new(move |op, path| {
-            if op.starts_with("get") && path == &hidden {
+            if op.starts_with("get")
+                && path == &hidden
+                && reads.fetch_add(1, Ordering::Relaxed) + 1 == fail_read
+            {
                 return Err(Error::not_found(hidden.to_string()));
             }
             Ok(())
@@ -809,7 +892,7 @@ async fn missing_retained_manifest_cannot_complete_a_scan() -> Result<()> {
                 Ok(_) => (),
                 Err(error) => {
                     assert!(error.is_not_found(), "{error}");
-                    assert_contains!(error.to_string(), retained.as_ref());
+                    assert_contains!(error.to_string(), manifest.as_ref());
                     failed += 1;
                 }
             }

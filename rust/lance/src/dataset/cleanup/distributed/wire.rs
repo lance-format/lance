@@ -7,12 +7,12 @@ use super::*;
 use prost::Message;
 use serde::{Deserializer, Serializer, de::DeserializeOwned};
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 // Bound transport allocations independently of the worker's spill budget.
 pub(super) const MAX_FRAME_BYTES: usize = 16 << 20;
 const MAX_STRING_BYTES: usize = 1 << 20;
 const MAX_OWNERS: usize = 4096;
-const MAX_ITEMS: usize = 65_536;
+pub(super) const MAX_ITEMS: usize = 65_536;
 
 pub(super) fn validate_layout(
     partitions: NonZeroU32,
@@ -98,7 +98,15 @@ enum Kind {
 }
 
 fn encode(kind: Kind, plan: Uuid, owner: Uuid, value: &impl Serialize) -> Result<Vec<u8>> {
-    frame(kind, plan, owner, &serde_json::to_vec(value)?)
+    let body = serde_json::to_vec(value)?;
+    validate_bounds(&body)?;
+    frame(kind, plan, owner, &body)
+}
+
+fn validate_bounds(body: &[u8]) -> Result<()> {
+    serde_json::from_slice::<Bounded>(body)
+        .map_err(|e| Error::invalid_input(format!("Invalid cleanup frame: {e}")))?;
+    Ok(())
 }
 
 fn frame(kind: Kind, plan: Uuid, owner: Uuid, body: &[u8]) -> Result<Vec<u8>> {
@@ -124,8 +132,8 @@ fn decode<T: DeserializeOwned>(
     header: Option<&CleanupPlanHeader>,
 ) -> Result<(Uuid, Uuid, T)> {
     let (plan, owner, body) = unframe(bytes, kind, header)?;
-    let value = serde_json::from_slice::<Bounded>(body)
-        .and_then(|_| serde_json::from_slice(body))
+    validate_bounds(body)?;
+    let value = serde_json::from_slice(body)
         .map_err(|e| Error::invalid_input(format!("Invalid cleanup frame: {e}")))?;
     Ok((plan, owner, value))
 }
@@ -574,6 +582,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directory_overflow_disables_pruning_across_workers() -> Result<()> {
+        let dataset = Dataset::write(some_batch(), "memory://", None).await?;
+        let plan = dataset
+            .cleanup(Default::default())
+            .plan_distributed(NonZeroU32::MIN, None)
+            .await?;
+        let header = plan.header();
+        let owner = header.owners[0].id;
+        let mut controls = Vec::new();
+        for index in 0..header.options.work_count {
+            let mut control = Completion {
+                index,
+                ..Default::default()
+            };
+            if index == 0 {
+                control
+                    .safety
+                    .retain_dirs((0..MAX_ITEMS).map(|i| i.to_string()), []);
+                assert_eq!(control.safety.data_dirs.len(), MAX_ITEMS);
+            } else {
+                control
+                    .safety
+                    .retain_dirs([index.to_string(), "extra".into()], []);
+            }
+            let record = CleanupRecord {
+                plan: header.id,
+                owner,
+                body: Body::Complete(Box::new(control)),
+            };
+            controls.push(CleanupRecord::decode(header, None, &record.encode()?)?);
+        }
+        let summary = plan
+            .finish_scan(stream::iter(controls.into_iter().map(Ok)).boxed())
+            .await?;
+        let summary = CleanupScanSummary::decode(header, &summary.encode()?)?;
+        let safety = &summary.owners[&owner];
+        assert!(safety.skip_empty_dir_prune);
+        assert!(safety.data_dirs.is_empty());
+
+        let mut worker = Safety::default();
+        worker.retain_dirs((0..=MAX_ITEMS).map(|i| i.to_string()), []);
+        assert!(worker.skip_empty_dir_prune);
+        assert!(worker.data_dirs.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn checksummed_frames_still_require_valid_bindings_and_limits() -> Result<()> {
         let dataset = Dataset::write(some_batch(), "memory://", None).await?;
         let plan = dataset
@@ -591,9 +646,24 @@ mod tests {
         invalid(CleanupPlanHeader::decode(&oversized), "frame length");
         let mut long = owner.clone();
         long.base = "a".repeat(MAX_STRING_BYTES + 1);
-        let bytes = encode(Kind::Header, h.id, owner.id, &([long], &h.options))?;
+        let long = ([long], &h.options);
+        let bytes = frame(Kind::Header, h.id, owner.id, &serde_json::to_vec(&long)?)?;
         invalid(CleanupPlanHeader::decode(&bytes), "string too long");
-        let bytes = encode(Kind::Summary, h.id, Uuid::nil(), &vec![0; MAX_ITEMS + 1])?;
+        invalid(
+            encode(Kind::Header, h.id, owner.id, &long),
+            "string too long",
+        );
+        let items = vec![0; MAX_ITEMS + 1];
+        invalid(
+            encode(Kind::Summary, h.id, Uuid::nil(), &items),
+            "too many cleanup items",
+        );
+        let bytes = frame(
+            Kind::Summary,
+            h.id,
+            Uuid::nil(),
+            &serde_json::to_vec(&items)?,
+        )?;
         invalid(
             CleanupScanSummary::decode(h, &bytes),
             "too many cleanup items",

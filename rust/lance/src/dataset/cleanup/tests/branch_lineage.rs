@@ -1284,7 +1284,7 @@ async fn lineage_retention_covers_inherited_overlay_files() {
     .unwrap();
     let referenced_branches = task.find_referenced_branches().await.unwrap();
     let expiring_sources = task
-        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task))
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task), None)
         .await
         .unwrap();
     let inspection = task
@@ -1518,7 +1518,7 @@ async fn lineage_retention_skips_inline_deletion_paths() {
     let referenced_branches = task.find_referenced_branches().await.unwrap();
     assert!(referenced_branches.iter().any(|(name, _)| name == "child"));
     let expiring_sources = task
-        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task))
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task), None)
         .await
         .unwrap();
     let inspection = task

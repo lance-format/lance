@@ -158,10 +158,11 @@ impl<'a> CleanupTask<'a> {
             ..Default::default()
         });
         let deletes_files = self.action.deletes_files();
-        let removes_empty_dirs = matches!(
-            self.dataset.table_state.object_store.scheme(),
-            "file" | "file+uring" | "file+direct" | "file-object-store"
-        );
+        let removes_empty_dirs = !inspection.skip_empty_dir_prune
+            && matches!(
+                self.dataset.table_state.object_store.scheme(),
+                "file" | "file+uring" | "file+direct" | "file-object-store"
+            );
         let indices_dir = self.dataset.indices_dir();
         let data_dir = self.dataset.data_dir();
         let retained_index_dirs = inspection

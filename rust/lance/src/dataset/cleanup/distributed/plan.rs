@@ -234,8 +234,19 @@ impl CleanupOperation<'_> {
             work: Vec::new(),
             error_if_tagged: self.policy.error_if_tagged_old_versions,
         };
+        let snapshot = |base: &Path| -> Result<_> {
+            Ok(DiscoverySnapshot {
+                branches: &branches,
+                locations: manifests.get(base).ok_or_else(|| {
+                    Error::invalid_input(format!("Missing cleanup branch: {base}"))
+                })?,
+            })
+        };
         let discovery = root
-            .discover_at(root.discovery_start, Some(&branches))
+            .discover_at(
+                root.discovery_start,
+                Some(snapshot(&self.dataset.table_state.base)?),
+            )
             .await?;
         if self.policy.clean_referenced_branches {
             for (name, version) in &discovery.referenced_branches {
@@ -243,15 +254,13 @@ impl CleanupOperation<'_> {
                     continue;
                 }
                 let dataset = branches::checkout(self.dataset, name).await?;
-                let locations = manifests.get(&dataset.table_state.base).ok_or_else(|| {
-                    Error::invalid_input(format!("Missing cleanup branch: {name}"))
-                })?;
+                let child_snapshot = snapshot(&dataset.table_state.base)?;
                 let Some(op) = policy::build_cleanup_operation_at(
                     &dataset,
                     &dataset.manifest,
                     true,
                     root.discovery_start,
-                    Some(locations),
+                    Some(child_snapshot.locations),
                 )
                 .await?
                 else {
@@ -270,7 +279,7 @@ impl CleanupOperation<'_> {
                 child.unverified_min_age = root.unverified_min_age;
                 child.payload_merge = root.payload_merge;
                 let child_discovery = child
-                    .discover_at(root.discovery_start, Some(&branches))
+                    .discover_at(root.discovery_start, Some(child_snapshot))
                     .await?;
                 let expired = plan
                     .add_owner(&child, child_discovery, &manifests, inventory)
@@ -385,6 +394,7 @@ impl DistributedCleanupPlan {
                 .with_tagged(task.tags.on_branch(branch).map(|(&v, _)| v).collect())
                 .with_branch_held(lineage.branch_referenced_versions),
         );
+        let first_manifest = self.work.len();
         let mut survivors = ThinningSurvivors::default();
         let mut expired = HashSet::new();
         // Only thinning and child cascades require cross-manifest decisions.
@@ -408,7 +418,7 @@ impl DistributedCleanupPlan {
                     Ok((manifest, _)) => {
                         let verdict = expiry.classify(manifest.version, manifest.timestamp());
                         if let Verdict::Thinned(candidate) = verdict {
-                            survivors.offer(candidate, self.work.len());
+                            survivors.offer(candidate, location.version);
                         }
                         if !verdict.is_retained() {
                             expired.insert(location.path.clone());
@@ -426,13 +436,19 @@ impl DistributedCleanupPlan {
                 },
             ));
         }
-        for index in survivors.into_survivors() {
-            if let Scan::Manifest {
-                survivor, location, ..
-            } = &mut self.work[index].1
-            {
-                *survivor = true;
-                expired.remove(&location.path);
+        // A commit can have both a canonical copy and an authoritative staging copy.
+        // Thinning retains the logical version, scoped to this owner.
+        if expiry.needs_thinning() {
+            let versions: HashSet<_> = survivors.into_survivors().collect();
+            for (_, scan) in &mut self.work[first_manifest..] {
+                if let Scan::Manifest {
+                    survivor, location, ..
+                } = scan
+                    && versions.contains(&location.version)
+                {
+                    *survivor = true;
+                    expired.remove(&location.path);
+                }
             }
         }
         let base = &dataset.table_state.base;

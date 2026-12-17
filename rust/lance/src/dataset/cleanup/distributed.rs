@@ -309,8 +309,37 @@ struct Safety {
     earliest_retained: Option<DateTime<Utc>>,
     latest_deleted: Option<DateTime<Utc>>,
     // Only local stores prune materialized directories.
+    skip_empty_dir_prune: bool,
     data_dirs: BTreeSet<String>,
     index_dirs: BTreeSet<String>,
+}
+
+impl Safety {
+    // If either directory set cannot travel in a control frame, skip pruning
+    // for this owner. File retention still uses the full set of shuffle facts.
+    fn retain_dirs(
+        &mut self,
+        data: impl IntoIterator<Item = String>,
+        indices: impl IntoIterator<Item = String>,
+    ) {
+        fn extend(dirs: &mut BTreeSet<String>, paths: impl IntoIterator<Item = String>) -> bool {
+            for path in paths {
+                dirs.insert(path);
+                if dirs.len() > wire::MAX_ITEMS {
+                    return false;
+                }
+            }
+            true
+        }
+        if self.skip_empty_dir_prune
+            || !extend(&mut self.data_dirs, data)
+            || !extend(&mut self.index_dirs, indices)
+        {
+            self.skip_empty_dir_prune = true;
+            self.data_dirs.clear();
+            self.index_dirs.clear();
+        }
+    }
 }
 
 /// Global scan barriers and owner-specific vetoes, required by every reducer
@@ -417,8 +446,8 @@ impl DistributedCleanupPlan {
                 .chain(c.safety.earliest_retained)
                 .min();
             s.latest_deleted = s.latest_deleted.max(c.safety.latest_deleted);
-            s.data_dirs.extend(c.safety.data_dirs);
-            s.index_dirs.extend(c.safety.index_dirs);
+            s.skip_empty_dir_prune |= c.safety.skip_empty_dir_prune;
+            s.retain_dirs(c.safety.data_dirs, c.safety.index_dirs);
             for (part, digest) in c.partitions {
                 summary
                     .partitions
