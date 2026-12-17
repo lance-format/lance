@@ -12,6 +12,49 @@ increments the shared major version number.
 
 ## Unreleased
 
+* The `simple` and `code` full-text tokenizers now keep Unicode combining marks
+  inside words. If your indexed text contains such marks, rebuild each affected
+  partitioned index after upgrading. Index optimization retains the old word
+  fragments, so searches can miss older rows until the rebuild. For example,
+  searching for `नमस्ते` now looks for one term where an older index stored two.
+  Historical unpartitioned indices continue to use their original word boundaries.
+  Use any one of the SDKs below with the original column, index name, and options.
+
+    === "Python"
+
+        ```python
+        dataset.create_scalar_index(
+            column, "INVERTED", name=index_name, replace=True, **original_options
+        )
+        ```
+
+    === "Rust"
+
+        ```rust
+        use lance::index::DatasetIndexExt;
+        use lance_index::IndexType;
+
+        dataset
+            .create_index_builder(&[column], IndexType::Inverted, &original_params)
+            .name(index_name.to_owned())
+            .replace(true)
+            .await?;
+        ```
+
+    === "Java"
+
+        ```java
+        import java.util.List;
+        import org.lance.index.IndexOptions;
+        import org.lance.index.IndexType;
+
+        dataset.createIndex(
+            IndexOptions.builder(List.of(column), IndexType.INVERTED, originalIndexParams)
+                .withIndexName(indexName)
+                .replace(true)
+                .build());
+        ```
+
 * With `analyzer="code"` and `split_identifiers=True`, full-text search now
   finds `__init__` by its subword `init`. Rebuild existing indices that use
   identifier splitting after upgrading so searches for `init` include older
@@ -29,6 +72,23 @@ increments the shared major version number.
   options as above. With either value of `preserve_original`, AND and phrase
   queries can miss older rows until the rebuild because their stored subwords
   and positions differ.
+
+* If a code index uses `index_operators=True`, rebuild it after upgrading.
+  The analyzer now splits operators that start with an angle bracket, such as
+  `>>`, `>=`, and `<-`, and recognizes `?.`, `..`, `..=`, and `...`. Searches for
+  affected terms can miss older rows until the rebuild. For example, a
+  phrase query for `Vec<i32>` can miss older rows containing `Vec<Vec<i32>>`.
+  Update readers before rebuilding so they generate the same terms as the
+  index. Call `create_scalar_index(column, "INVERTED", name=index_name, replace=True, ...)`
+  with the original options. Incremental optimization keeps existing postings.
+
+* With `analyzer="code"` and `split_identifiers=True`, a search for
+  `variable` now matches `日本語Variable`. Numeric splitting also recognizes
+  Unicode numbers, so an ASCII phrase query for `utf8` matches `ｕｔｆ８` with
+  the default ASCII folding. If your data contains affected identifiers,
+  upgrade readers and fully rebuild the index with its original options.
+  Until then, AND and phrase queries can miss older rows even when
+  `preserve_original=True`. Follow the rebuild examples above.
 
 * Full-text dataset searches previously treated Python's `fuzziness=None` and
   Java's `Optional.empty()` as exact matching. These values now choose the

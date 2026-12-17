@@ -3,15 +3,28 @@
 
 use super::*;
 
-use arrow::array::{ArrayRef, Int32Array};
+use arrow::array::{ArrayRef, FixedSizeListArray, Int32Array, record_batch};
+use arrow::datatypes::Float32Type;
 use arrow::record_batch::RecordBatch;
 use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::cleanup::CleanupPolicyBuilder;
+use lance::dataset::expire::{
+    ExpireVersionsPolicyBuilder, expire_versions, explain_expire_versions,
+};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_io::object_store::ObjectStore;
-use lance_namespace::models::ListTableTagsResponse;
+use lance_namespace::models::{
+    AnalyzeTableQueryPlanRequest, ExplainTableQueryPlanRequest, FtsQuery as NamespaceFtsQuery,
+    ListTableTagsResponse, MatchQuery, QueryTableRequestFullTextQuery, QueryTableRequestVector,
+    StringFtsQuery, StructuredFtsQuery,
+};
 use lance_table::io::commit::CommitHandler;
-use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
+use lance_table::io::commit::external_manifest::{
+    ExternalManifestCommitHandler, ExternalManifestStore,
+};
 use object_store::path::Path;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -20,26 +33,32 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// Tracking wrapper around a namespace that counts method invocations.
 struct TrackingNamespace {
     inner: DirectoryNamespace,
+    storage_derived_versions: bool,
     create_table_version_count: AtomicUsize,
     describe_table_version_count: AtomicUsize,
     list_table_versions_count: AtomicUsize,
     /// While set, `create_table_version` fails without reaching `inner`.
     fail_create_table_version: AtomicBool,
+    deny_list_table_versions: AtomicBool,
+    prune_v2: AtomicBool,
     /// Optional sequence of catalog responses, independent of storage tags.
     tag_responses: Mutex<Option<VecDeque<Result<ListTableTagsResponse>>>>,
-    tagged_record: Mutex<Option<(DescribeTableVersionRequest, DescribeTableVersionResponse)>>,
+    registered_record: Mutex<Option<(DescribeTableVersionRequest, DescribeTableVersionResponse)>>,
 }
 
 impl TrackingNamespace {
     fn new(inner: DirectoryNamespace) -> Self {
         Self {
             inner,
+            storage_derived_versions: false,
             create_table_version_count: AtomicUsize::new(0),
             describe_table_version_count: AtomicUsize::new(0),
             list_table_versions_count: AtomicUsize::new(0),
             fail_create_table_version: AtomicBool::new(false),
+            deny_list_table_versions: AtomicBool::new(false),
+            prune_v2: AtomicBool::new(false),
             tag_responses: Mutex::new(None),
-            tagged_record: Mutex::new(None),
+            registered_record: Mutex::new(None),
         }
     }
 
@@ -69,6 +88,10 @@ impl std::fmt::Debug for TrackingNamespace {
 
 #[async_trait]
 impl LanceNamespace for TrackingNamespace {
+    fn versions_derived_from_storage(&self) -> bool {
+        self.storage_derived_versions
+    }
+
     async fn create_namespace(
         &self,
         request: CreateNamespaceRequest,
@@ -132,7 +155,27 @@ impl LanceNamespace for TrackingNamespace {
     ) -> Result<ListTableVersionsResponse> {
         self.list_table_versions_count
             .fetch_add(1, Ordering::SeqCst);
-        self.inner.list_table_versions(request).await
+        if self.deny_list_table_versions.load(Ordering::SeqCst) {
+            return Err(NamespaceError::PermissionDenied {
+                message: "version listing denied".into(),
+            }
+            .into());
+        }
+        let mut page = self.inner.list_table_versions(request.clone()).await?;
+        if self.prune_v2.load(Ordering::SeqCst) {
+            page.versions.retain(|v| v.version != 2);
+        }
+        if let Some((target, record)) = self.registered_record.lock().unwrap().as_ref()
+            && request.id == target.id
+            && request.branch == target.branch
+            && let Some(entry) = page
+                .versions
+                .iter_mut()
+                .find(|v| Some(v.version) == target.version)
+        {
+            *entry = *record.version.clone();
+        }
+        Ok(page)
     }
 
     async fn create_table_version(
@@ -156,7 +199,7 @@ impl LanceNamespace for TrackingNamespace {
     ) -> Result<DescribeTableVersionResponse> {
         self.describe_table_version_count
             .fetch_add(1, Ordering::SeqCst);
-        if let Some((target, record)) = self.tagged_record.lock().unwrap().as_ref()
+        if let Some((target, record)) = self.registered_record.lock().unwrap().as_ref()
             && request.id == target.id
             && request.branch == target.branch
             && request.version == target.version
@@ -434,6 +477,13 @@ impl LanceNamespace for RegisteredVersion {
         "registered-version".to_string()
     }
 
+    async fn create_table_version(
+        &self,
+        _: CreateTableVersionRequest,
+    ) -> Result<CreateTableVersionResponse> {
+        panic!("a registered snapshot must not be published over")
+    }
+
     async fn describe_table(&self, _: DescribeTableRequest) -> Result<DescribeTableResponse> {
         Ok(DescribeTableResponse {
             location: Some(self.table_uri.clone()),
@@ -566,6 +616,62 @@ async fn test_registered_manifest_size(
             }
         }
     }
+}
+
+#[tokio::test]
+async fn test_registered_manifest_missing_before_append() {
+    use arrow::array::record_batch;
+
+    let temp = TempStdDir::default();
+    let uri = temp.to_str().unwrap();
+    let batches = || {
+        let rows = record_batch!(("id", Int32, [3, 6])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let params = WriteParams {
+        max_rows_per_file: 1,
+        max_rows_per_group: 1,
+        ..Default::default()
+    };
+    let written = Dataset::write(batches(), uri, Some(params)).await.unwrap();
+    let canonical = written.manifest_location();
+    let registered = written.branch_location().path.join("catalog.manifest");
+    let namespace = Arc::new(RegisteredVersion {
+        table_uri: uri.to_string(),
+        record: TableVersion {
+            manifest_size: Some(canonical.size.unwrap() as i64),
+            ..TableVersion::new(1, registered.to_string())
+        },
+        listed_path: None,
+    });
+    let id = vec!["t".to_string()];
+    let append = WriteParams {
+        mode: WriteMode::Append,
+        ..Default::default()
+    };
+    let err = Dataset::write_into_namespace(batches(), namespace.clone(), id.clone(), Some(append))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err.find_root(), lance_core::Error::CorruptFile { path, .. } if path == &registered),
+        "{err}"
+    );
+
+    written
+        .object_store(None)
+        .await
+        .unwrap()
+        .copy(&canonical.path, &registered)
+        .await
+        .unwrap();
+    let opened = DatasetBuilder::from_namespace(namespace, id)
+        .await
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(opened.manifest_location().path, registered);
+    assert_eq!(opened.count_rows(None).await.unwrap(), 2);
 }
 
 #[tokio::test]
@@ -791,11 +897,318 @@ async fn test_dataset_commit_with_external_manifest_store() {
     );
 }
 
+// A one-commit decorator forwards the documented catalog identity and
+// publication methods. It does not implement its own history listing.
+#[derive(Debug)]
+struct ForwardCommit(Arc<dyn CommitHandler>);
+
+#[async_trait]
+impl CommitHandler for ForwardCommit {
+    fn version_tag_resolver(&self) -> Option<&dyn lance_table::io::commit::VersionTagResolver> {
+        self.0.version_tag_resolver()
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut lance_table::format::Manifest,
+        indices: Option<Vec<lance_table::format::IndexMetadata>>,
+        base_path: &Path,
+        store: &ObjectStore,
+        writer: lance_table::io::commit::ManifestWriter,
+        scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<
+        lance_table::io::commit::ManifestLocation,
+        lance_table::io::commit::CommitError,
+    > {
+        self.0
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                store,
+                writer,
+                scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+// A catalog adapter can delegate individual lookups but inherit the store's
+// default list_versions implementation.
+#[derive(Debug)]
+struct NoHistory(LanceNamespaceExternalManifestStore);
+
+#[async_trait]
+impl ExternalManifestStore for NoHistory {
+    fn version_tag_resolver(&self) -> Option<&dyn lance_table::io::commit::VersionTagResolver> {
+        self.0.version_tag_resolver()
+    }
+    async fn get(&self, base: &str, version: u64) -> Result<String> {
+        self.0.get(base, version).await
+    }
+    async fn get_latest_version(&self, base: &str) -> Result<Option<(u64, String)>> {
+        self.0.get_latest_version(base).await
+    }
+    async fn put_if_exists(
+        &self,
+        base: &str,
+        version: u64,
+        path: &str,
+        size: u64,
+        tag: Option<String>,
+    ) -> Result<()> {
+        self.0.put_if_exists(base, version, path, size, tag).await
+    }
+    async fn put_if_not_exists(
+        &self,
+        base: &str,
+        version: u64,
+        path: &str,
+        size: u64,
+        tag: Option<String>,
+    ) -> Result<()> {
+        self.0
+            .put_if_not_exists(base, version, path, size, tag)
+            .await
+    }
+}
+
+#[derive(Debug)]
+struct CommitStore(Arc<Mutex<ProxyObjectStorePolicy>>);
+
+impl lance_io::object_store::WrappingObjectStore for CommitStore {
+    fn wrap(
+        &self,
+        _: &str,
+        store: Arc<dyn object_store::ObjectStore>,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(ProxyObjectStore::new(store, self.0.clone()))
+    }
+
+    fn wrap_paginated(
+        &self,
+        _: &str,
+        store: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        Some(store)
+    }
+}
+
 #[tokio::test]
-async fn managed_cleanup_reads_tags_before_cascading() {
+async fn managed_append_on_dictionary_writer() {
+    use arrow::array::{Int8Array, Int8DictionaryArray, StringArray};
+
+    let temp = TempStdDir::default();
+    let catalog = Arc::new(
+        DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+            .manifest_enabled(true)
+            .table_version_tracking_enabled(true)
+            .build()
+            .await
+            .unwrap(),
+    );
+    let id = vec!["t".to_string()];
+    let rows = |keys: Vec<i8>| {
+        let values = Arc::new(StringArray::from(vec!["a", "b"]));
+        let column = Int8DictionaryArray::try_new(Int8Array::from(keys), values).unwrap();
+        RecordBatch::try_from_iter([("label", Arc::new(column) as ArrayRef)]).unwrap()
+    };
+    let input = |batch: RecordBatch| RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut writer =
+        Dataset::write_into_namespace(input(rows(vec![0, 1])), catalog.clone(), id.clone(), None)
+            .await
+            .unwrap();
+    writer.append(input(rows(vec![1, 0])), None).await.unwrap();
+    let fresh = DatasetBuilder::from_namespace(catalog, id)
+        .await
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.scan().try_into_batch().await.unwrap(),
+        rows(vec![0, 1, 1, 0])
+    );
+}
+
+// The registered base is required to bind indices. Its transaction is only
+// needed when an older writer rebases through that version.
+#[rstest]
+#[case::learned_size(2, false)]
+#[case::external_base(2, true)]
+#[case::external_successor(1, true)]
+#[tokio::test]
+async fn managed_append_after_read(#[case] version: u64, #[case] deny_transaction: bool) {
     use arrow::array::record_batch;
-    use lance::dataset::cleanup::CleanupPolicyBuilder;
-    use lance_namespace::models::TagContents;
+
+    let temp = TempStdDir::default();
+    let catalog = Arc::new(
+        DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+            .manifest_enabled(true)
+            .table_version_tracking_enabled(true)
+            .build()
+            .await
+            .unwrap(),
+    );
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut writer = Dataset::write_into_namespace(batch(3), catalog, vec!["t".into()], None)
+        .await
+        .unwrap();
+    writer.append(batch(6), None).await.unwrap();
+    let mut manifest = writer.manifest().clone();
+    let transaction = manifest.transaction_file.clone().unwrap();
+    Arc::make_mut(&mut manifest.fragments)[0].files[0].file_size_bytes = Default::default();
+    let store = writer.object_store(None).await.unwrap();
+    lance_table::io::commit::write_manifest_file_to_path(
+        &store,
+        &mut manifest,
+        None,
+        &writer.manifest_location().path,
+        None,
+    )
+    .await
+    .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut policy = ProxyObjectStorePolicy::new();
+    let count = reads.clone();
+    policy.set_before_policy(
+        "transaction",
+        Arc::new(move |_: &str, path: &Path| {
+            if path.filename() == Some(transaction.as_str()) {
+                count.fetch_add(1, Ordering::SeqCst);
+                if deny_transaction {
+                    return Err(lance_core::Error::internal(
+                        "transaction denied".to_string(),
+                    ));
+                }
+            }
+            Ok(())
+        }),
+    );
+    let mut reader = DatasetBuilder::from_uri(writer.uri())
+        .with_commit_handler(writer.commit_handler())
+        .with_store_params(lance_io::object_store::ObjectStoreParams {
+            object_store_wrapper: Some(Arc::new(CommitStore(Arc::new(Mutex::new(policy))))),
+            ..Default::default()
+        })
+        .with_version(version)
+        .load()
+        .await
+        .unwrap();
+    if !deny_transaction {
+        assert!(
+            reader.manifest().fragments[0].files[0]
+                .file_size_bytes
+                .get()
+                .is_none()
+        );
+        reader
+            .take_rows(&[0], reader.schema().clone())
+            .await
+            .unwrap();
+        assert!(
+            reader.manifest().fragments[0].files[0]
+                .file_size_bytes
+                .get()
+                .is_some()
+        );
+    }
+    let base = reader.clone();
+    let result = reader.append(batch(4), None).await;
+    if version == 1 {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("transaction denied")
+        );
+        assert!(reads.load(Ordering::SeqCst) > 0);
+    } else {
+        result.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        // An explicit request in a callback must still read the bound sidecar.
+        use lance::dataset::write::{CommitBuilder, CommitDecision};
+        let current = CommitBuilder::new(Arc::new(base))
+            .execute_with_decision(|_| async { Ok(CommitDecision::NoOp) })
+            .await
+            .unwrap();
+        let tx = current.read_transaction().await;
+        if deny_transaction {
+            assert!(tx.unwrap_err().to_string().contains("transaction denied"));
+        } else {
+            assert!(tx.unwrap().is_some());
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            reader.scan().try_into_batch().await.unwrap(),
+            record_batch!(("id", Int32, [3, 6, 4])).unwrap()
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CommitHistory {
+    Managed,
+    Explicit,
+    Missing,
+    Denied,
+    Unregistered,
+    Reconfigured,
+    Unkeyed,
+    Republished,
+    Serialized,
+    Refreshed,
+    Pruned,
+    Warm,
+    Pinned,
+    Decorator,
+    NoReader,
+    SchemaMetadata,
+    Indexed,
+    Retry,
+    OlderHandle,
+    RowIds,
+    RetryRowIds,
+    StrictOverwrite,
+}
+
+#[rstest]
+#[tokio::test]
+async fn managed_commit_uses_registered_history(
+    #[values(
+        CommitHistory::Managed,
+        CommitHistory::Explicit,
+        CommitHistory::Missing,
+        CommitHistory::Denied,
+        CommitHistory::Unregistered,
+        CommitHistory::Reconfigured,
+        CommitHistory::Unkeyed,
+        CommitHistory::Republished,
+        CommitHistory::Serialized,
+        CommitHistory::Refreshed,
+        CommitHistory::Pruned,
+        CommitHistory::Warm,
+        CommitHistory::Pinned,
+        CommitHistory::Decorator,
+        CommitHistory::NoReader,
+        CommitHistory::SchemaMetadata,
+        CommitHistory::Indexed,
+        CommitHistory::Retry,
+        CommitHistory::OlderHandle,
+        CommitHistory::RowIds,
+        CommitHistory::RetryRowIds,
+        CommitHistory::StrictOverwrite
+    )]
+    history: CommitHistory,
+) {
+    use arrow::array::record_batch;
+    use lance::dataset::write::{CommitBuilder, CommitDecision, InsertBuilder, PreparedCommit};
+    use lance::dataset::{DatasetRuntimeConfig, WriteDestination};
 
     let temp = TempStdDir::default();
     let inner = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
@@ -805,6 +1218,583 @@ async fn managed_cleanup_reads_tags_before_cascading() {
         .await
         .unwrap();
     let catalog = Arc::new(TrackingNamespace::new(inner));
+    let id = vec!["t".to_string()];
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let row_ids = matches!(
+        history,
+        CommitHistory::RowIds | CommitHistory::RetryRowIds | CommitHistory::StrictOverwrite
+    );
+    let params = row_ids.then(|| WriteParams {
+        enable_stable_row_ids: true,
+        ..Default::default()
+    });
+    let mut writer = Dataset::write_into_namespace(batch(3), catalog.clone(), id.clone(), params)
+        .await
+        .unwrap();
+    let managed = !matches!(
+        history,
+        CommitHistory::Explicit | CommitHistory::Retry | CommitHistory::OlderHandle
+    );
+    let base = if managed {
+        writer.clone()
+    } else {
+        Dataset::open(writer.uri()).await.unwrap()
+    };
+    let append = WriteParams {
+        mode: WriteMode::Append,
+        ..Default::default()
+    };
+    let stage = async |base| {
+        let dest = WriteDestination::Dataset(Arc::new(base));
+        let staged = InsertBuilder::new(dest.clone())
+            .with_params(&append)
+            .execute_uncommitted(vec![record_batch!(("id", Int32, [4])).unwrap()])
+            .await
+            .unwrap();
+        (CommitBuilder::new(dest), staged)
+    };
+    let (mut commit, staged) = stage(base).await;
+    if !managed {
+        commit = commit.with_commit_handler(writer.commit_handler());
+    }
+
+    // Publish [3, 6] at a registered path and leave a different v2 under _versions.
+    let index = async |dataset: &mut Dataset| {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("idx".into()),
+                &lance_index::scalar::ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    };
+    if matches!(history, CommitHistory::Indexed) {
+        index(&mut writer).await;
+    } else if row_ids {
+        let rows = record_batch!(("id", Int32, [6, 7])).unwrap();
+        writer
+            .append(
+                RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+    } else {
+        writer.append(batch(6), None).await.unwrap();
+    }
+    let target = DescribeTableVersionRequest {
+        id: Some(id.clone()),
+        version: Some(2),
+        ..Default::default()
+    };
+    let mut record = catalog
+        .describe_table_version(target.clone())
+        .await
+        .unwrap();
+    let original = Path::parse(&record.version.manifest_path).unwrap();
+    let registered = writer
+        .branch_location()
+        .path
+        .join("registered")
+        .join(original.filename().unwrap());
+    let store = writer.object_store(None).await.unwrap();
+    store.rename(&original, &registered).await.unwrap();
+    record.version.manifest_path = registered.to_string();
+    if !matches!(history, CommitHistory::Republished) {
+        *catalog.registered_record.lock().unwrap() = Some((target, record));
+    }
+    let competing = if matches!(history, CommitHistory::Indexed) {
+        let mut other = Dataset::open(writer.uri()).await.unwrap();
+        index(&mut other).await;
+        other
+    } else {
+        Dataset::write(batch(99), writer.uri(), Some(append.clone()))
+            .await
+            .unwrap()
+    };
+    assert_eq!(competing.version().version, 2);
+
+    let assert_stale_base = |err: lance_core::Error| {
+        assert!(
+            matches!(
+                err.find_root(),
+                lance_core::Error::IncompatibleTransaction { .. }
+            ),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("registered version 2"), "{err}");
+        assert!(message.contains("rebuild the transaction"), "{err}");
+    };
+    let before = catalog.create_table_version_calls();
+    match history {
+        CommitHistory::Unregistered
+        | CommitHistory::Reconfigured
+        | CommitHistory::Unkeyed
+        | CommitHistory::Serialized
+        | CommitHistory::Refreshed
+        | CommitHistory::Republished => {
+            let mut parent = match history {
+                CommitHistory::Reconfigured => competing
+                    .reconfigure(DatasetRuntimeConfig {
+                        commit_handler: Some(writer.commit_handler()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap(),
+                // The registration still points at the original key, now containing [3, 99].
+                CommitHistory::Republished => writer.clone(),
+                CommitHistory::Serialized | CommitHistory::Refreshed => {
+                    DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+                        .await
+                        .unwrap()
+                        .with_serialized_manifest(&competing.manifest().serialized())
+                        .unwrap()
+                        .load()
+                        .await
+                        .unwrap()
+                }
+                _ => competing,
+            };
+            if matches!(history, CommitHistory::Refreshed) {
+                parent.checkout_latest().await.unwrap();
+            }
+            let (mut commit, mut wrong) = stage(parent).await;
+            if matches!(
+                history,
+                CommitHistory::Unkeyed | CommitHistory::Unregistered
+            ) {
+                commit = commit.with_commit_handler(writer.commit_handler());
+            }
+            if matches!(history, CommitHistory::Unkeyed) {
+                wrong.read_version = 0;
+            }
+            let err = commit.execute(wrong).await.unwrap_err();
+            assert_stale_base(err);
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::StrictOverwrite => {
+            assert_eq!(competing.manifest().next_row_id, 2);
+            assert_eq!(writer.manifest().next_row_id, 3);
+            let dest = WriteDestination::Dataset(Arc::new(competing));
+            let mut overwrite = InsertBuilder::new(dest.clone())
+                .with_params(&WriteParams {
+                    mode: WriteMode::Overwrite,
+                    ..Default::default()
+                })
+                .execute_uncommitted(vec![record_batch!(("id", Int32, [8])).unwrap()])
+                .await
+                .unwrap();
+            overwrite.read_version = 2;
+            let err = CommitBuilder::new(dest)
+                .with_commit_handler(writer.commit_handler())
+                .with_max_retries(0)
+                .execute(overwrite.clone())
+                .await
+                .unwrap_err();
+            assert_stale_base(err);
+            assert_eq!(catalog.create_table_version_calls(), before);
+            let result = CommitBuilder::new(Arc::new(writer))
+                .with_max_retries(0)
+                .execute(overwrite)
+                .await
+                .unwrap();
+            assert_eq!(result.manifest().next_row_id, 4);
+            assert_eq!(catalog.create_table_version_calls(), before + 1);
+            return;
+        }
+        CommitHistory::NoReader => {
+            let external = ExternalManifestCommitHandler {
+                external_manifest_store: Arc::new(NoHistory(
+                    LanceNamespaceExternalManifestStore::new(
+                        catalog.clone(),
+                        id,
+                        writer.branch_location().path,
+                    ),
+                )),
+            };
+            let handlers: [Arc<dyn CommitHandler>; 2] = [
+                Arc::new(ForwardCommit(writer.commit_handler())),
+                Arc::new(external),
+            ];
+            for handler in handlers {
+                let err = CommitBuilder::new(Arc::new(competing.clone()))
+                    .with_commit_handler(handler)
+                    .execute_with_decision(|_| async { Ok(CommitDecision::NoOp) })
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("must list registered"), "{err}");
+            }
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::SchemaMetadata => {
+            let mut supplied = writer.manifest().clone();
+            supplied
+                .schema
+                .metadata
+                .insert("stale".into(), "value".into());
+            let parent = DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+                .await
+                .unwrap()
+                .with_serialized_manifest(&supplied.serialized())
+                .unwrap()
+                .load()
+                .await
+                .unwrap();
+            let (commit, staged) = stage(parent).await;
+            let err = commit.execute(staged).await.unwrap_err();
+            assert_stale_base(err);
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::Pruned | CommitHistory::OlderHandle => {
+            let competing = Arc::new(competing);
+            let deletion = lance::dataset::DeleteBuilder::new(competing.clone(), "id = 99")
+                .execute_uncommitted()
+                .await
+                .unwrap();
+            assert_eq!(deletion.num_deleted_rows, 1);
+            if matches!(history, CommitHistory::OlderHandle) {
+                // The unmanaged destination holds v1, but the delete read physical v2.
+                let err = commit.execute(deletion.transaction).await.unwrap_err();
+                assert_stale_base(err);
+                assert_eq!(catalog.create_table_version_calls(), before);
+                return;
+            }
+            // The successor is complete, but fragment 1 means a different row on each v2.
+            commit.execute(staged).await.unwrap();
+            catalog.prune_v2.store(true, Ordering::SeqCst);
+            let err = CommitBuilder::new(competing)
+                .with_commit_handler(writer.commit_handler())
+                .execute(deletion.transaction)
+                .await
+                .unwrap_err();
+            assert_stale_base(err);
+            assert_eq!(catalog.create_table_version_calls(), before + 1);
+            return;
+        }
+        CommitHistory::Warm
+        | CommitHistory::Pinned
+        | CommitHistory::Indexed
+        | CommitHistory::RowIds
+        | CommitHistory::RetryRowIds => {
+            // ETags identify generations within one key. Both v2 keys return the same token.
+            let token = store.stat(&registered).await.unwrap().e_tag.unwrap();
+            let mut policy = ProxyObjectStorePolicy::new();
+            policy.set_obj_meta_policy(
+                "key-scoped-etag",
+                Arc::new(move |_: &str, mut meta: object_store::ObjectMeta| {
+                    if meta.location == original {
+                        meta.e_tag = Some(token.clone());
+                    }
+                    Ok(meta)
+                }),
+            );
+            let wrapper = Arc::new(CommitStore(Arc::new(Mutex::new(policy))));
+            let open = || {
+                DatasetBuilder::from_uri(writer.uri())
+                    .with_commit_handler(writer.commit_handler())
+                    .with_store_params(lance_io::object_store::ObjectStoreParams {
+                        object_store_wrapper: Some(wrapper.clone()),
+                        ..Default::default()
+                    })
+                    .with_version(2)
+            };
+            let saved = catalog.registered_record.lock().unwrap().take();
+            // The initial lookup may fuse the manifest tail. A reopen in the
+            // same session does a HEAD and uses the key-scoped ETag.
+            let first = open().load().await.unwrap();
+            let mut prior = open().with_session(first.session()).load().await.unwrap();
+            *catalog.registered_record.lock().unwrap() = saved;
+            if row_ids {
+                let index = lance::dataset::rowids::get_row_id_index(&prior)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(index.get(2).unwrap().is_none());
+                let start = open().with_session(prior.session());
+                let start = if matches!(history, CommitHistory::RowIds) {
+                    start
+                        .with_serialized_manifest(&writer.manifest().serialized())
+                        .unwrap()
+                } else {
+                    start.with_version(1)
+                };
+                let expected = writer
+                    .take_rows(&[2], writer.schema().clone())
+                    .await
+                    .unwrap();
+                assert_eq!(expected.num_rows(), 1);
+                let result = CommitBuilder::new(Arc::new(start.load().await.unwrap()))
+                    .execute_with_decision(|current| {
+                        let staged = staged.clone();
+                        let expected = expected.clone();
+                        async move {
+                            if current.version().version == 1 {
+                                return Ok(CommitDecision::PinnedToReadVersion(
+                                    PreparedCommit::new(staged),
+                                ));
+                            }
+                            let actual = current.take_rows(&[2], current.schema().clone()).await?;
+                            assert_eq!(actual, expected);
+                            Ok(CommitDecision::NoOp)
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(result.version().version, 2);
+                assert_eq!(catalog.create_table_version_calls(), before);
+                return;
+            }
+            if matches!(history, CommitHistory::Indexed) {
+                let expected = writer.load_indices().await.unwrap();
+                let other = prior.load_indices().await.unwrap();
+                assert_ne!(other[0].uuid, expected[0].uuid);
+                let ipc = open()
+                    .with_session(prior.session())
+                    .with_serialized_manifest(&writer.manifest().serialized())
+                    .unwrap()
+                    .load()
+                    .await
+                    .unwrap();
+                let (commit, staged) = stage(ipc).await;
+                commit.execute(staged).await.unwrap();
+                let fresh = DatasetBuilder::from_namespace(catalog, id)
+                    .await
+                    .unwrap()
+                    .load()
+                    .await
+                    .unwrap();
+                let actual = fresh.load_indices().await.unwrap();
+                assert_eq!(actual[0].uuid, expected[0].uuid);
+                assert_eq!(actual[0].fragment_bitmap, expected[0].fragment_bitmap);
+                return;
+            }
+            assert_eq!(
+                prior.scan().try_into_batch().await.unwrap(),
+                record_batch!(("id", Int32, [3, 99])).unwrap()
+            );
+            let err = if matches!(history, CommitHistory::Warm) {
+                let warm = open().with_session(prior.session()).load().await.unwrap();
+                assert_eq!(
+                    warm.scan().try_into_batch().await.unwrap(),
+                    record_batch!(("id", Int32, [3, 99])).unwrap()
+                );
+                let (commit, staged) = stage(warm).await;
+                commit.execute(staged).await.unwrap_err()
+            } else {
+                prior
+                    .update_field_metadata()
+                    .update("id", [("key", "value")])
+                    .unwrap()
+                    .await
+                    .unwrap_err()
+            };
+            assert_stale_base(err);
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::Decorator => {
+            commit = commit.with_commit_handler(Arc::new(ForwardCommit(writer.commit_handler())));
+        }
+        CommitHistory::Retry => {
+            let result = commit
+                .execute_with_decision(|current| {
+                    let staged = staged.clone();
+                    async move {
+                        if current.version().version == 1 {
+                            return Ok(CommitDecision::PinnedToReadVersion(PreparedCommit::new(
+                                staged,
+                            )));
+                        }
+                        assert_eq!(
+                            current.scan().try_into_batch().await?,
+                            record_batch!(("id", Int32, [3, 6])).unwrap()
+                        );
+                        Ok(CommitDecision::NoOp)
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.version().version, 2);
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::Denied => {
+            catalog
+                .deny_list_table_versions
+                .store(true, Ordering::SeqCst);
+            let err = commit.execute(staged).await.unwrap_err();
+            assert!(
+                matches!(err.find_root(), lance_core::Error::Namespace { .. }),
+                "{err}"
+            );
+            assert!(err.to_string().contains("version listing denied"), "{err}");
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::Missing => {
+            store.delete(&registered).await.unwrap();
+            let err = commit.execute(staged).await.unwrap_err();
+            assert!(
+                matches!(err.find_root(), lance_core::Error::CorruptFile { path, .. } if path == &registered),
+                "{err}"
+            );
+            assert_eq!(catalog.create_table_version_calls(), before);
+            return;
+        }
+        CommitHistory::Managed | CommitHistory::Explicit => {}
+    }
+    let committed = commit.execute(staged).await.unwrap();
+    assert_eq!(committed.version().version, 3);
+    assert_eq!(catalog.create_table_version_calls(), before + 1);
+    let fresh = DatasetBuilder::from_namespace(catalog, id)
+        .await
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.scan().try_into_batch().await.unwrap(),
+        record_batch!(("id", Int32, [3, 6, 4])).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn managed_cleanup_preserves_independent_version_records() -> Result<()> {
+    let temp = TempStdDir::default();
+    let builder = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+        .manifest_enabled(true)
+        .table_version_tracking_enabled(true);
+    let catalog = Arc::new(TrackingNamespace::new(builder.clone().build().await?));
+    let id = vec!["t".to_string()];
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut dataset =
+        Dataset::write_into_namespace(batch(1), catalog.clone(), id.clone(), None).await?;
+    let target = DescribeTableVersionRequest {
+        id: Some(id.clone()),
+        version: Some(1),
+        ..Default::default()
+    };
+    // A catalog record survives storage deletion independently of its manifest.
+    let record = catalog.describe_table_version(target.clone()).await?;
+    *catalog.registered_record.lock().unwrap() = Some((target, record));
+
+    let cleanup = CleanupPolicyBuilder::default().versions(vec![1])?.build();
+    let expiry = ExpireVersionsPolicyBuilder::default()
+        .before_version(2)
+        .build();
+    assert_eq!(
+        dataset
+            .cleanup_with_policy(cleanup.clone())
+            .await?
+            .old_versions,
+        0
+    );
+    assert_eq!(
+        expire_versions(&dataset, expiry.clone())
+            .await?
+            .versions_removed,
+        0
+    );
+
+    dataset
+        .update_config([
+            ("lance.auto_cleanup.interval", "3"),
+            ("lance.auto_cleanup.retain_versions", "1"),
+        ])
+        .await?;
+    dataset.append(batch(2), None).await?;
+    assert_eq!(dataset.version().version, 3);
+    assert_eq!(list_versions(&catalog.inner, "t", None).await?.len(), 3);
+    assert_eq!(
+        dataset
+            .cleanup(cleanup.clone())
+            .explain()
+            .await?
+            .stats
+            .old_versions,
+        1
+    );
+    assert_eq!(
+        explain_expire_versions(&dataset, &expiry).await?.versions,
+        [1]
+    );
+
+    for _ in 0..2 {
+        for error in [
+            dataset
+                .cleanup_with_policy(cleanup.clone())
+                .await
+                .unwrap_err(),
+            expire_versions(&dataset, expiry.clone()).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, lance_core::Error::NotSupported { .. }),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("independent version records"),
+                "{error}"
+            );
+        }
+    }
+    for (version, rows) in [(1, 1), (2, 1), (3, 2)] {
+        let fresh = DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+            .await?
+            .with_version(version)
+            .load()
+            .await?;
+        assert_eq!(fresh.count_rows(None).await?, rows);
+    }
+
+    // The tracking client and its backing directory share a namespace id.
+    let directory = Arc::new(builder.build().await?);
+    let native = DatasetBuilder::from_namespace(directory.clone(), id.clone())
+        .await?
+        .load()
+        .await?;
+    let error = DatasetBuilder::from_namespace(catalog, id)
+        .await?
+        .with_commit_handler(native.commit_handler())
+        .load()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("commit_handler"), "{error}");
+    assert_eq!(expire_versions(&native, expiry).await?.versions_removed, 1);
+    assert_eq!(list_versions(&directory, "t", None).await?.len(), 2);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn managed_cleanup_reads_tags_before_cascading(
+    #[values(false, true)] storage_derived_versions: bool,
+) {
+    use lance_namespace::models::TagContents;
+
+    let temp = TempStdDir::default();
+    let inner = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+        .manifest_enabled(true)
+        .table_version_tracking_enabled(true)
+        .build()
+        .await
+        .unwrap();
+    let catalog = Arc::new(TrackingNamespace {
+        storage_derived_versions,
+        ..TrackingNamespace::new(inner)
+    });
     let id = vec!["t".to_string()];
     let batch = |value| {
         let rows = record_batch!(("id", Int32, [value])).unwrap();
@@ -880,6 +1870,19 @@ async fn managed_cleanup_reads_tags_before_cascading() {
     assert_eq!(versions(Some("dev")).await.unwrap().len(), 4);
     assert_eq!(versions(None).await.unwrap().len(), 3);
 
+    if !storage_derived_versions {
+        let preview = cleanup.explain().await.unwrap();
+        assert!(preview.stats.old_versions > 0);
+        let error = cleanup.execute().await.unwrap_err();
+        assert!(
+            error.to_string().contains("independent version records"),
+            "{error}"
+        );
+        assert_eq!(versions(Some("dev")).await.unwrap().len(), 4);
+        assert_eq!(versions(None).await.unwrap().len(), 3);
+        return;
+    }
+
     // The pinned child snapshot is registered outside its versions directory.
     // Parent cleanup also visits the index directory that holds the manifest.
     let target = DescribeTableVersionRequest {
@@ -904,7 +1907,7 @@ async fn managed_cleanup_reads_tags_before_cascading() {
         .await
         .unwrap();
     record.version.manifest_path = registered.to_string();
-    *catalog.tagged_record.lock().unwrap() = Some((target, record));
+    *catalog.registered_record.lock().unwrap() = Some((target, record));
 
     let preview = cleanup.explain().await.unwrap();
     assert_eq!(preview.stats, cleanup.execute().await.unwrap());
@@ -930,15 +1933,16 @@ async fn managed_cleanup_reads_tags_before_cascading() {
 /// A failed `create_table_version` leaves the commit's staging manifest behind
 /// with no namespace record for its version. Cleanup asks the namespace whether
 /// that staging file is the version's manifest, and must treat the missing
-/// record as "no" and delete the file instead of failing.
+/// record as "no". Only a storage-derived namespace can discard it directly.
+#[rstest]
 #[tokio::test]
-async fn test_cleanup_removes_staging_manifest_without_version_record() {
+async fn test_cleanup_staging_manifest_without_version_record(
+    #[values(false, true)] storage_derived_versions: bool,
+) {
     use arrow::array::Int32Array;
     use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
     use arrow::record_batch::RecordBatch;
     use futures::TryStreamExt;
-    use lance::dataset::builder::DatasetBuilder;
-    use lance::dataset::cleanup::CleanupPolicyBuilder;
 
     let temp_dir = TempStdDir::default();
     let inner_ns = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
@@ -947,7 +1951,10 @@ async fn test_cleanup_removes_staging_manifest_without_version_record() {
         .build()
         .await
         .unwrap();
-    let tracking_ns = Arc::new(TrackingNamespace::new(inner_ns));
+    let tracking_ns = Arc::new(TrackingNamespace {
+        storage_derived_versions,
+        ..TrackingNamespace::new(inner_ns)
+    });
     let ns: Arc<dyn LanceNamespace> = tracking_ns.clone();
 
     let mut create_ns_req = CreateNamespaceRequest::new();
@@ -1027,15 +2034,23 @@ async fn test_cleanup_removes_staging_manifest_without_version_record() {
 
     // `delete_unverified` so the fresh staging file is not skipped as a
     // possibly in-progress commit.
-    dataset
+    let result = dataset
         .cleanup_with_policy(
             CleanupPolicyBuilder::default()
                 .delete_unverified(true)
                 .build(),
         )
-        .await
-        .unwrap();
-    assert_eq!(staging_manifests(&dataset).await, 0);
+        .await;
+    if storage_derived_versions {
+        result.unwrap();
+        assert_eq!(staging_manifests(&dataset).await, 0);
+    } else {
+        assert!(matches!(
+            result,
+            Err(lance_core::Error::NotSupported { .. })
+        ));
+        assert_eq!(staging_manifests(&dataset).await, 1);
+    }
     assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
 }
 
@@ -1420,6 +2435,415 @@ async fn test_query_table_no_limit() {
 }
 
 #[tokio::test]
+async fn test_query_table_offset_without_limit() {
+    let (namespace, _temp_dir, table_id) = create_ns_with_table().await;
+
+    // k=0 means no limit, but the offset must still skip rows.
+    let request = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 0,
+        offset: Some(1),
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(request).await.unwrap();
+    let reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let total_rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
+    assert_eq!(total_rows, 2);
+
+    let analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 0,
+            offset: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&analysis, 2);
+}
+
+fn assert_analysis_output_rows(analysis: &str, expected: usize) {
+    // AnalyzeExec wraps the query plan in TracedExec.
+    let output_metrics = analysis.lines().nth(2).unwrap_or_default();
+    let (_, metrics) = output_metrics.split_once("metrics=[").unwrap_or_default();
+    let expected_metric = format!("output_rows={expected}");
+    assert!(
+        metrics
+            .trim_end_matches(']')
+            .split(", ")
+            .any(|metric| metric == expected_metric),
+        "{analysis}"
+    );
+}
+
+#[rstest]
+#[case::string(false)]
+#[case::structured(true)]
+#[tokio::test]
+async fn test_query_plan_full_text(#[case] structured: bool) {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["documents".to_string()];
+    let batch = record_batch!(
+        ("id", Int32, [1, 2, 3]),
+        ("title", Utf8, ["lance", "other", "other"]),
+        ("body", Utf8, ["other", "lance", "other"])
+    )
+    .unwrap();
+    let params = WriteParams {
+        max_rows_per_file: 2,
+        max_rows_per_group: 2,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        format!("{}/documents.lance", temp_dir.to_str().unwrap()).as_str(),
+        Some(params),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    for column in ["title", "body"] {
+        dataset
+            .create_index(
+                &[column],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let full_text_query = if structured {
+        QueryTableRequestFullTextQuery {
+            structured_query: Some(Box::new(StructuredFtsQuery::new(NamespaceFtsQuery {
+                r#match: Some(Box::new(MatchQuery {
+                    column: Some("title".to_string()),
+                    ..MatchQuery::new("lance".to_string())
+                })),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }
+    } else {
+        QueryTableRequestFullTextQuery {
+            string_query: Some(Box::new(StringFtsQuery {
+                columns: Some(vec!["title".to_string()]),
+                ..StringFtsQuery::new("lance".to_string())
+            })),
+            ..Default::default()
+        }
+    };
+    let query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(query.clone()).await.unwrap();
+    let mut reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let results = reader.next().unwrap().unwrap();
+    assert_eq!(results.num_rows(), 1);
+    let ids = results["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(ids.value(0), 1);
+
+    let mut explain = ExplainTableQueryPlanRequest::new(query);
+    explain.id = Some(table_id.clone());
+    let plan = namespace.explain_table_query_plan(explain).await.unwrap();
+    assert!(
+        plan.contains("MatchQuery: column=title, query=[lance]"),
+        "{plan}"
+    );
+
+    let analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            full_text_query: Some(Box::new(full_text_query)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&analysis, 1);
+}
+
+fn read_result_ids(bytes: bytes::Bytes) -> Vec<i32> {
+    let reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let mut ids: Vec<i32> = reader
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            batch["id"]
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[rstest]
+#[case::string(false)]
+#[case::structured(true)]
+#[tokio::test]
+async fn test_query_table_full_text_fast_search(#[case] structured: bool) {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["documents".to_string()];
+    let table_uri = format!("{}/documents.lance", temp_dir.to_str().unwrap());
+
+    let indexed_batch =
+        record_batch!(("id", Int32, [1, 2]), ("title", Utf8, ["lance", "other"])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(indexed_batch.clone())], indexed_batch.schema()),
+        &table_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["title"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let unindexed_batch =
+        record_batch!(("id", Int32, [3, 4]), ("title", Utf8, ["lance", "other"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(unindexed_batch.clone())], unindexed_batch.schema()),
+        &table_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let full_text_query = if structured {
+        QueryTableRequestFullTextQuery {
+            structured_query: Some(Box::new(StructuredFtsQuery::new(NamespaceFtsQuery {
+                r#match: Some(Box::new(MatchQuery {
+                    column: Some("title".to_string()),
+                    ..MatchQuery::new("lance".to_string())
+                })),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }
+    } else {
+        QueryTableRequestFullTextQuery {
+            string_query: Some(Box::new(StringFtsQuery {
+                columns: Some(vec!["title".to_string()]),
+                ..StringFtsQuery::new("lance".to_string())
+            })),
+            ..Default::default()
+        }
+    };
+
+    // Without fast_search, both indexed and appended unindexed fragments are scanned.
+    let full_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        fast_search: Some(false),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(full_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1, 3]);
+
+    let full_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id.clone()),
+            k: 10,
+            full_text_query: Some(Box::new(full_text_query.clone())),
+            fast_search: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&full_analysis, 2);
+
+    // With fast_search=true, unindexed fragments are skipped for pure FTS queries.
+    let fast_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        fast_search: Some(true),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(fast_query.clone()).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1]);
+
+    let mut explain = ExplainTableQueryPlanRequest::new(fast_query);
+    explain.id = Some(table_id.clone());
+    let plan = namespace.explain_table_query_plan(explain).await.unwrap();
+    assert!(
+        plan.contains("MatchQuery: column=title, query=[lance]"),
+        "{plan}"
+    );
+    assert!(!plan.contains("FlatMatchQuery"), "{plan}");
+
+    let fast_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 10,
+            full_text_query: Some(Box::new(full_text_query)),
+            fast_search: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&fast_analysis, 1);
+}
+
+#[tokio::test]
+async fn test_query_table_scalar_filter_fast_search() {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["items".to_string()];
+    let table_uri = format!("{}/items.lance", temp_dir.to_str().unwrap());
+
+    let indexed_batch =
+        record_batch!(("id", Int32, [1, 2]), ("category", Utf8, ["a", "b"])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(indexed_batch.clone())], indexed_batch.schema()),
+        &table_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["category"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let unindexed_batch =
+        record_batch!(("id", Int32, [3, 4]), ("category", Utf8, ["a", "b"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(unindexed_batch.clone())], unindexed_batch.schema()),
+        &table_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let filter = Some("category = 'a'".to_string());
+
+    let full_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        filter: filter.clone(),
+        fast_search: Some(false),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(full_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1, 3]);
+
+    let fast_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        filter: filter.clone(),
+        fast_search: Some(true),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(fast_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1]);
+
+    let fast_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 10,
+            filter,
+            fast_search: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&fast_analysis, 1);
+}
+
+#[rstest]
+#[case::default_k(0, 10)]
+#[case::explicit_k(4, 4)]
+#[tokio::test]
+async fn test_query_plan_vector_limit(#[case] k: i32, #[case] expected_rows: usize) {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["vectors".to_string()];
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (1..=12).map(|id| Some([Some(id as f32), Some(0.0)])),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter([("vector", Arc::new(vectors) as ArrayRef)]).unwrap();
+    let params = WriteParams {
+        max_rows_per_file: 6,
+        max_rows_per_group: 6,
+        ..Default::default()
+    };
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        format!("{}/vectors.lance", temp_dir.to_str().unwrap()).as_str(),
+        Some(params),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let vector = Box::new(QueryTableRequestVector {
+        single_vector: Some(vec![1.0, 0.0]),
+        multi_vector: None,
+    });
+    let query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k,
+        vector: vector.clone(),
+        distance_type: Some("INNER_PRODUCT".to_string()),
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(query.clone()).await.unwrap();
+    let reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let total_rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
+    assert_eq!(total_rows, expected_rows);
+
+    let mut explain = ExplainTableQueryPlanRequest::new(query);
+    explain.id = Some(table_id.clone());
+    let plan = namespace.explain_table_query_plan(explain).await.unwrap();
+    let top_k = format!("TopK(fetch={expected_rows})");
+    assert!(plan.contains(&top_k), "{plan}");
+
+    let analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k,
+            vector,
+            distance_type: Some("INNER_PRODUCT".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(analysis.contains(&top_k), "{analysis}");
+    assert_analysis_output_rows(&analysis, expected_rows);
+}
+
+#[tokio::test]
 async fn test_query_table_with_columns() {
     let (namespace, _temp_dir, table_id) = create_ns_with_table().await;
 
@@ -1744,26 +3168,32 @@ async fn test_query_table_multi_vector_offset_boundary() {
     assert_eq!(batch.num_rows(), 6);
 
     let request = QueryTableRequest {
-        id: Some(table_id),
+        id: Some(table_id.clone()),
         k: 2,
         vector: vector(),
         offset: Some(1),
         ..Default::default()
     };
-    let err = namespace.query_table(request).await.unwrap_err();
-    let lance_core::Error::Namespace { source, .. } = &err else {
-        panic!("expected a Namespace error, got: {}", err);
-    };
-    let ns_err = source
-        .downcast_ref::<NamespaceError>()
-        .expect("expected a NamespaceError source");
-    assert_eq!(ns_err.code(), ErrorCode::InvalidInput);
-    assert!(
-        err.to_string()
-            .contains("multi_vector batch search does not support offset > 0"),
-        "unexpected error: {}",
-        err
-    );
+    let query_error = namespace.query_table(request).await.unwrap_err();
+    let analyze_error = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 2,
+            vector: vector(),
+            offset: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    for error in [query_error, analyze_error] {
+        assert!(
+            error
+                .to_string()
+                .contains("multi_vector batch search does not support offset > 0"),
+            "{error}"
+        );
+        assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+    }
 }
 
 #[tokio::test]
@@ -1939,8 +3369,6 @@ async fn test_query_table_rejects_invalid_query_vectors(
 
 #[tokio::test]
 async fn test_explain_table_query_plan_multi_vector() {
-    use lance_namespace::models::ExplainTableQueryPlanRequest;
-
     let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
     let query = QueryTableRequest {
         k: 2,
@@ -2067,10 +3495,73 @@ async fn test_query_table_vector_search_with_nprobes_and_refine() {
     assert_eq!(total_rows, 2);
 }
 
+#[rstest]
+#[case::ef(Some(-1), None, "ef must be non-negative, got -1")]
+#[case::refine_factor(None, Some(-2), "refine_factor must be non-negative, got -2")]
+#[tokio::test]
+async fn test_query_plan_rejects_negative_vector_search_parameters(
+    #[case] ef: Option<i32>,
+    #[case] refine_factor: Option<i32>,
+    #[case] expected_message: &str,
+) {
+    let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
+    let query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        vector: Box::new(QueryTableRequestVector {
+            single_vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            multi_vector: None,
+        }),
+        k: 2,
+        ef,
+        refine_factor,
+        ..Default::default()
+    };
+    let analyze = AnalyzeTableQueryPlanRequest {
+        id: query.id.clone(),
+        vector: query.vector.clone(),
+        k: query.k,
+        ef,
+        refine_factor,
+        ..Default::default()
+    };
+    let mut explain = ExplainTableQueryPlanRequest::new(query.clone());
+    explain.id = Some(table_id);
+
+    for (endpoint, result) in [
+        (
+            "query_table",
+            namespace.query_table(query).await.map(|_| ()),
+        ),
+        (
+            "explain_table_query_plan",
+            namespace
+                .explain_table_query_plan(explain)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "analyze_table_query_plan",
+            namespace
+                .analyze_table_query_plan(analyze)
+                .await
+                .map(|_| ()),
+        ),
+    ] {
+        let error = result.expect_err(endpoint);
+        assert!(
+            error.to_string().contains(expected_message),
+            "{endpoint}: {error}"
+        );
+        assert_eq!(
+            mutation_error_code(error),
+            ErrorCode::InvalidInput,
+            "{endpoint}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_explain_vector_probe_fields_are_applied_independently() {
-    use lance_namespace::models::ExplainTableQueryPlanRequest;
-
     let (namespace, temp_dir, table_id) = create_ns_with_vector_table().await;
     let table_uri = format!("{}/vector_table.lance", temp_dir.to_str().unwrap());
     let mut dataset = Dataset::open(&table_uri).await.unwrap();

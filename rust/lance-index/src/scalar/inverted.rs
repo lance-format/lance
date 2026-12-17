@@ -1069,6 +1069,22 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         true
     }
 
+    fn row_address_version(&self) -> Option<u32> {
+        Some(INVERTED_ROW_ADDR_DOMAIN_VERSION)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
+    fn supports_staged_v0_translation(&self) -> bool {
+        false
+    }
+
     async fn load_index_with_remapping(
         &self,
         index_store: Arc<dyn IndexStore>,

@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! The scalar index an index join looks keys up in.
+//!
+//! DataFusion optimizer rules are synchronous, but whether an index can serve
+//! a join depends on metadata loaded asynchronously, so [`load_lookup_index`]
+//! loads it before optimization.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_array::new_empty_array;
+use lance_index::IndexCriteria;
+use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::scalar::ScalarIndex;
+use roaring::RoaringBitmap;
+
+use crate::Result;
+use crate::dataset::Dataset;
+use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
+use crate::index::DatasetIndexExt;
+use crate::index::scalar::IndexDetails;
+use crate::index::scalar_logical::{load_named_scalar_segments, open_named_scalar_index};
+use crate::io::exec::column_width;
+
+/// An opened index that can answer exact-equality [`ScalarIndex::lookup`]s on
+/// one column.
+#[derive(Debug)]
+pub struct LookupIndex {
+    pub column: String,
+    pub index_name: String,
+    pub index: Arc<dyn ScalarIndex>,
+    /// Number of index segments the lookups search.
+    pub segments: usize,
+    /// Fragments covered by at least one segment of the index.
+    pub coverage: RoaringBitmap,
+    /// Rows of covered fragments whose index entries a data overlay committed
+    /// after the index was built may have made stale, as fragment id to row
+    /// offsets.
+    pub stale_rows: HashMap<u32, RoaringBitmap>,
+    /// The key's Arrow bytes per row, when an earlier scan of this version
+    /// measured it.
+    pub measured_key_bytes: Option<f64>,
+}
+
+pub async fn load_lookup_index(
+    dataset: &Arc<Dataset>,
+    column: &str,
+) -> Result<Option<LookupIndex>> {
+    let Some(field) = dataset.schema().field(column) else {
+        return Ok(None);
+    };
+    let Some(metadata) = dataset
+        .load_scalar_index(
+            IndexCriteria::default()
+                .for_column(column)
+                .supports_exact_equality(),
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    // The exact-equality criteria let vector indices through, and opening one
+    // as a scalar index fails.
+    if metadata
+        .index_details
+        .as_ref()
+        .is_some_and(|details| IndexDetails(details.clone()).is_vector())
+    {
+        return Ok(None);
+    }
+    let segments = load_named_scalar_segments(dataset, column, &metadata.name).await?;
+    if segments.is_empty() {
+        return Ok(None);
+    }
+    let index =
+        open_named_scalar_index(dataset, column, &metadata.name, &NoOpMetricsCollector).await?;
+    // Exact-equality indices do not all implement lookup, and the trait has no
+    // capability flag. A failed probe only rules out this optimization.
+    if let Err(err) = index.lookup(new_empty_array(&field.data_type()), &NoOpMetricsCollector) {
+        log::debug!("Skipping index join on '{column}': empty lookup failed: {err}");
+        return Ok(None);
+    }
+
+    let mut coverage = RoaringBitmap::new();
+    for segment in &segments {
+        match &segment.fragment_bitmap {
+            Some(bitmap) => coverage |= bitmap,
+            // Without coverage the indexed rows are unknown, so nothing can be
+            // routed around the index.
+            None => return Ok(None),
+        }
+    }
+
+    let overlaid = overlaid_fragments(dataset.fragments());
+    let mut stale_rows = HashMap::new();
+    for segment in &segments {
+        collect_overlay_stale_rows_for_segment(
+            segment,
+            &overlaid,
+            &mut stale_rows,
+            dataset.schema(),
+        )?;
+    }
+
+    let key_field = arrow_schema::Field::from(field);
+    let measured_key_bytes = column_width::resolve(
+        &dataset.table_state.metadata_cache,
+        dataset.manifest().version,
+        dataset.table_state.manifest_location.e_tag.as_deref(),
+        std::iter::once(&key_field),
+    )
+    .await
+    .get(&key_field);
+
+    Ok(Some(LookupIndex {
+        column: column.to_string(),
+        index_name: metadata.name,
+        index,
+        segments: segments.len(),
+        coverage,
+        stale_rows,
+        measured_key_bytes,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::types::Float32Type;
+    use lance_datagen::{Dimension, array};
+    use lance_index::IndexType;
+    use lance_linalg::distance::MetricType;
+
+    use super::*;
+    use crate::index::vector::VectorIndexParams;
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    /// The exact-equality criteria select a vector index, but discovery must
+    /// not open it as a scalar one.
+    #[tokio::test]
+    async fn test_lookup_index_skips_vector_index() {
+        let mut dataset = lance_datagen::gen_batch()
+            .col("vec", array::rand_vec::<Float32Type>(Dimension::from(8)))
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(512))
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["vec"],
+                IndexType::Vector,
+                None,
+                &VectorIndexParams::ivf_flat(2, MetricType::L2),
+                false,
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+        let criteria = IndexCriteria::default()
+            .for_column("vec")
+            .supports_exact_equality();
+        assert!(dataset.load_scalar_index(criteria).await.unwrap().is_some());
+        assert!(load_lookup_index(&dataset, "vec").await.unwrap().is_none());
+    }
+}

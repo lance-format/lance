@@ -854,9 +854,8 @@ pub struct TaskData {
     /// Serialized tasks stay readable in both directions, but the output
     /// properties are honoured only by a worker that knows the fields: a
     /// worker built before them rewrites unlabelled outputs with empty
-    /// metadata. A planner that hands such tasks to other processes must know
-    /// they run this version or newer; the Java binding refuses to export a
-    /// task carrying either property for that reason.
+    /// metadata. A planner that hands such tasks to other processes must ensure
+    /// every Rust or Java worker preserves both output properties.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_clustering_id: Option<u32>,
     /// `Fragment::metadata` of every output fragment, replacing whatever the

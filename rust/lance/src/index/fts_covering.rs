@@ -109,10 +109,17 @@ pub fn resolve(dataset: &Dataset, names: &[String]) -> Result<Vec<i32>> {
 }
 
 pub fn stored_fields(segment: &IndexMetadata) -> Option<&[i32]> {
-    let details = segment.index_details.as_deref()?;
-    (!segment.covering_fields.is_empty()
+    stored_fields_parts(&segment.covering_fields, segment.index_details.as_deref())
+}
+
+fn stored_fields_parts<'a>(
+    covering_fields: &'a [i32],
+    index_details: Option<&prost_types::Any>,
+) -> Option<&'a [i32]> {
+    let details = index_details?;
+    (!covering_fields.is_empty()
         && lance_index::scalar::inverted::is_inverted_details_type(&details.type_url))
-    .then_some(segment.covering_fields.as_slice())
+    .then_some(covering_fields)
 }
 
 // The physical postings of a segment can survive removal of some entries from its
@@ -120,9 +127,17 @@ pub fn stored_fields(segment: &IndexMetadata) -> Option<&[i32]> {
 // old hits for an in-place rewrite. Older writers without the hint rebuild safely.
 const POPULATION: &str = "lance.fts.covering_population";
 fn population(segment: &IndexMetadata, dataset: &Dataset) -> Option<String> {
+    population_parts(segment.uuid, segment.fragment_bitmap.as_ref()?, dataset)
+}
+
+fn population_parts(
+    uuid: Uuid,
+    fragment_bitmap: &RoaringBitmap,
+    dataset: &Dataset,
+) -> Option<String> {
     let mut digest = blake3::Hasher::new();
-    digest.update(segment.uuid.as_bytes());
-    for frag_id in segment.fragment_bitmap.as_ref()? {
+    digest.update(uuid.as_bytes());
+    for frag_id in fragment_bitmap {
         let frag = dataset.find_fragment(frag_id as u64)?;
         digest.update(&frag_id.to_le_bytes());
         if dataset.manifest().uses_stable_row_ids() {
@@ -183,6 +198,36 @@ pub(super) async fn record_build(segment: &mut IndexMetadata, dataset: &Dataset)
         if let Some(source) = source_snapshot(dataset).await? {
             segment.metadata.insert(COVERING_SOURCE.into(), source);
         }
+    }
+    Ok(())
+}
+
+/// [`record_build`] directly on an uncommitted [`crate::index::IndexSegment`].
+pub(super) async fn record_build_segment(
+    segment: &mut crate::index::IndexSegment,
+    dataset: &Dataset,
+) -> Result<()> {
+    let is_covering_fts = stored_fields_parts(
+        segment.covering_fields(),
+        Some(segment.index_details().as_ref()),
+    )
+    .is_some();
+    if !is_covering_fts {
+        return Ok(());
+    }
+    segment
+        .files_mut()
+        .sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    if let Some(value) = population_parts(segment.uuid(), segment.fragment_bitmap(), dataset) {
+        segment.metadata_mut().insert(POPULATION.into(), value);
+    } else {
+        segment.metadata_mut().remove(POPULATION);
+    }
+    segment.metadata_mut().remove(COVERING_SOURCE);
+    if let Some(source) = source_snapshot(dataset).await? {
+        segment
+            .metadata_mut()
+            .insert(COVERING_SOURCE.into(), source);
     }
     Ok(())
 }

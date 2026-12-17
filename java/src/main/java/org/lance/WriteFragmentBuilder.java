@@ -21,6 +21,8 @@ import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
+import org.apache.arrow.vector.types.pojo.Schema;
 
 import java.util.List;
 import java.util.Map;
@@ -46,6 +48,7 @@ public class WriteFragmentBuilder {
   private String datasetUri;
   private BufferAllocator allocator;
   private VectorSchemaRoot vectorSchemaRoot;
+  private DictionaryProvider dictionaryProvider;
   private ArrowArrayStream arrowArrayStream;
   private LanceSchema schema;
   private WriteParams writeParams;
@@ -79,15 +82,51 @@ public class WriteFragmentBuilder {
   }
 
   /**
-   * Set the data to write using a VectorSchemaRoot.
+   * Set a batch without dictionary-encoded columns. For encoded columns, use {@link
+   * #data(VectorSchemaRoot, DictionaryProvider)}.
    *
    * @param root the vector schema root containing the data
    * @return this builder
    */
   public WriteFragmentBuilder data(VectorSchemaRoot root) {
+    return data(root, null);
+  }
+
+  /**
+   * Set a batch and the dictionaries referenced by its index vectors. The caller retains ownership
+   * of both and must keep them valid until {@link #execute()} returns.
+   *
+   * <p>Use Arrow's in-memory format for the batch. For example, a string dictionary with 16-bit
+   * indices uses a {@code SmallIntVector} in the root and a {@code VarCharVector} in the provider.
+   * The standalone schema returned by {@link Dataset#getSchema()} uses message format and describes
+   * the values. Passing it directly to {@link VectorSchemaRoot#create} would create a string vector
+   * for that column instead of an index vector.
+   *
+   * <p>Supply the dictionaries for the current batch, including any referenced by nested fields.
+   * Fields can share a dictionary ID within a batch. The same ID may refer to different values in
+   * the next batch, so finish {@link #execute()} before advancing the reader.
+   *
+   * <p>An Arrow reader provides the dictionaries for its current batch:
+   *
+   * <pre>{@code
+   * if (reader.loadNextBatch()) {
+   *   List<FragmentMetadata> fragments = Fragment.write()
+   *       .datasetUri(uri)
+   *       .allocator(allocator)
+   *       .data(reader.getVectorSchemaRoot(), reader)
+   *       .execute();
+   * }
+   * }</pre>
+   *
+   * @param root the vector schema root containing the data
+   * @param dictionaryProvider dictionaries for the batch, or null if it has no encoded columns
+   * @return this builder
+   */
+  public WriteFragmentBuilder data(VectorSchemaRoot root, DictionaryProvider dictionaryProvider) {
     Preconditions.checkState(
         this.arrowArrayStream == null, "Cannot set both VectorSchemaRoot and ArrowArrayStream");
     this.vectorSchemaRoot = root;
+    this.dictionaryProvider = dictionaryProvider;
     return this;
   }
 
@@ -122,6 +161,31 @@ public class WriteFragmentBuilder {
    */
   public WriteFragmentBuilder schema(LanceSchema schema) {
     this.schema = schema;
+    return this;
+  }
+
+  /**
+   * Set the target schema as an Arrow schema whose fields carry Lance field IDs in their {@code
+   * lance:field_id} metadata, as returned by {@link LanceSchema#asArrowSchemaWithFieldIds()}.
+   *
+   * <p>Use this instead of {@link #schema(LanceSchema)} when the schema is resolved on a driver and
+   * the write runs on other workers. {@link LanceSchema} is not serializable, while an Arrow {@link
+   * Schema} serializes to Arrow IPC bytes with {@link Schema#toByteArray()} or {@link
+   * Schema#serializeAsMessage()}, so the driver can read the schema of the pinned version once and
+   * pass those bytes to every task, instead of reopening the dataset at each one.
+   *
+   * <p>Every field must carry a Lance field ID: an Arrow schema rebuilt from column names alone
+   * gets fresh positional IDs, which only match the target dataset if its IDs happen to be {@code
+   * 0..n-1}.
+   *
+   * @param schema the target schema, with a Lance field ID in the metadata of every field
+   * @return this builder
+   * @throws IllegalArgumentException if a field carries no Lance field ID, or one that is not an
+   *     integer
+   * @see LanceSchema#fromArrowSchemaWithFieldIds(Schema)
+   */
+  public WriteFragmentBuilder schema(Schema schema) {
+    this.schema = LanceSchema.fromArrowSchemaWithFieldIds(schema);
     return this;
   }
 
@@ -317,6 +381,7 @@ public class WriteFragmentBuilder {
    * Execute the fragment write operation.
    *
    * @return the list of fragment metadata for the created fragments
+   * @throws IllegalArgumentException if a batch references a missing dictionary
    */
   public List<FragmentMetadata> execute() {
     validate();
@@ -331,6 +396,7 @@ public class WriteFragmentBuilder {
           datasetUri,
           allocator,
           vectorSchemaRoot,
+          dictionaryProvider,
           finalWriteParams,
           namespaceClient,
           tableId,

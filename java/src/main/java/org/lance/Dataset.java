@@ -33,7 +33,9 @@ import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
 import org.lance.index.scalar.ZoneStats;
+import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.RefinedVectorCandidate;
+import org.lance.index.vector.VectorIndexCandidates;
 import org.lance.ipc.DataStatistics;
 import org.lance.ipc.FtsGlobalStatistics;
 import org.lance.ipc.FtsQueryOptions;
@@ -51,6 +53,8 @@ import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.namespace.LanceNamespace;
 import org.lance.operation.UpdateConfig;
 import org.lance.operation.UpdateMap;
+import org.lance.schema.BatchUdf;
+import org.lance.schema.BatchUdfBridge;
 import org.lance.schema.ColumnAlteration;
 import org.lance.schema.LanceSchema;
 import org.lance.schema.SqlExpressions;
@@ -66,6 +70,7 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -76,6 +81,8 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -98,8 +105,10 @@ import java.util.stream.Collectors;
  * and scale. Appending to an existing dataset, merge insert, and fragment column updates accept
  * Decimal128 values for top-level Decimal32 and Decimal64 columns of the same scale. Fragment
  * writes also accept these values when the target schema is supplied through {@link
- * WriteFragmentBuilder#schema(LanceSchema)}. A value outside the target precision throws {@link
- * IllegalArgumentException}. Input data that declares a Decimal32 or Decimal64 field throws {@link
+ * WriteFragmentBuilder#schema(LanceSchema)}. Adding columns from an Arrow stream accepts the same
+ * values when the new column types are declared through {@link #addColumns(ArrowArrayStream,
+ * Schema, Optional)}. A value outside the target precision throws {@link IllegalArgumentException}.
+ * Input data that declares a Decimal32 or Decimal64 field throws {@link
  * UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
@@ -187,8 +196,7 @@ public class Dataset implements Closeable {
     Preconditions.checkNotNull(path);
     Preconditions.checkNotNull(schema);
     Preconditions.checkNotNull(params);
-    try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-      Data.exportSchema(allocator, schema, null, arrowSchema);
+    try (ArrowSchema arrowSchema = Utils.toFfi(schema, allocator)) {
       Dataset dataset =
           createWithFfiSchema(
               arrowSchema.memoryAddress(),
@@ -978,14 +986,90 @@ public class Dataset implements Closeable {
    *     transform.
    */
   public void addColumns(ArrowArrayStream stream, Optional<Long> batchSize) {
+    addColumnsFromStream(stream, null, batchSize);
+  }
+
+  /**
+   * Add columns, for example {@code dataset.addColumns(values, target, Optional.empty())}. The
+   * target schema declares a subset of new top-level Decimal32 or Decimal64 columns and the stream
+   * supplies same-scale Decimal128 values. Empty targets infer all types from the input. Narrow
+   * decimals require data storage version 2.3 or later.
+   *
+   * <p>The caller owns the Arrow C stream until JNI imports it. If the call fails before import,
+   * the caller must release the stream. In a {@code finally} block before closing the wrapper, call
+   * {@link ArrowArrayStream#release()} if {@code stream.snapshot().release != 0}.
+   *
+   * @param stream one row per live row in fragment order, then row address order
+   * @param targetDecimalSchema names and types of the new narrow decimal columns
+   * @param batchSize read batch size, or empty for the default
+   * @throws IllegalArgumentException if the target is invalid or a value cannot be narrowed
+   */
+  public void addColumns(
+      ArrowArrayStream stream, Schema targetDecimalSchema, Optional<Long> batchSize) {
+    addColumnsFromStream(stream, validateTargetDecimalSchema(targetDecimalSchema), batchSize);
+  }
+
+  private void addColumnsFromStream(
+      ArrowArrayStream stream, Schema targetDecimalSchema, Optional<Long> batchSize) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      nativeAddColumnsByReader(stream.memoryAddress(), batchSize);
+      nativeAddColumnsByReader(stream.memoryAddress(), batchSize, targetDecimalSchema);
     }
   }
 
   private native void nativeAddColumnsByReader(
-      long arrowStreamMemoryAddress, Optional<Long> batchSize);
+      long arrowStreamMemoryAddress, Optional<Long> batchSize, Schema targetDecimalSchema);
+
+  static Schema validateTargetDecimalSchema(Schema targetDecimalSchema) {
+    Preconditions.checkArgument(targetDecimalSchema != null, "targetDecimalSchema is required");
+    CharsetEncoder utf8 = StandardCharsets.UTF_8.newEncoder();
+    for (Field field : targetDecimalSchema.getFields()) {
+      String name = field.getName();
+      Preconditions.checkArgument(
+          name != null && name.indexOf(0) < 0 && utf8.canEncode(name),
+          "Target decimal field names must be valid UTF-8 without NUL");
+      Preconditions.checkArgument(
+          field.getType() instanceof ArrowType.Decimal
+              && field.getDictionary() == null
+              && field.getChildren().isEmpty(),
+          "Target decimal field '" + name + "' must be a plain top-level decimal");
+    }
+    return targetDecimalSchema;
+  }
+
+  /**
+   * Add columns computed by a user-defined function applied to each batch of existing rows.
+   *
+   * @param udf The function mapping a batch of input rows to the new columns
+   * @param outputSchema The schema of the batches returned by {@code udf}
+   * @param readColumns The columns passed to {@code udf}; all columns if empty
+   * @param batchSize The number of rows to read at a time from the source dataset
+   */
+  public void addColumns(
+      BatchUdf udf,
+      Schema outputSchema,
+      Optional<List<String>> readColumns,
+      Optional<Long> batchSize) {
+    Preconditions.checkNotNull(udf, "udf cannot be null");
+    Preconditions.checkNotNull(outputSchema, "outputSchema cannot be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
+        Data.exportSchema(allocator, outputSchema, null, arrowSchema);
+        nativeAddColumnsByBatchUdf(
+            new BatchUdfBridge(udf, allocator),
+            arrowSchema.memoryAddress(),
+            readColumns,
+            batchSize);
+      }
+    }
+  }
+
+  private native void nativeAddColumnsByBatchUdf(
+      BatchUdfBridge bridge,
+      long outputSchemaAddress,
+      Optional<List<String>> readColumns,
+      Optional<Long> batchSize);
 
   /**
    * Add columns to the dataset.
@@ -996,8 +1080,7 @@ public class Dataset implements Closeable {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
       Preconditions.checkArgument(schema != null, "Schema is empty");
-      try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, schema, null, arrowSchema);
+      try (ArrowSchema arrowSchema = Utils.toFfi(schema, allocator)) {
         nativeAddColumnsBySchema(arrowSchema.memoryAddress());
       }
     }
@@ -1049,8 +1132,7 @@ public class Dataset implements Closeable {
           castFields.add(new Field("f" + castIndex++, castFieldType(alteration), null));
         }
       }
-      try (ArrowSchema castSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, new Schema(castFields), null, castSchema);
+      try (ArrowSchema castSchema = Utils.toFfi(new Schema(castFields), allocator)) {
         nativeAlterColumns(columnAlterations, castSchema.memoryAddress());
       }
     }
@@ -1185,13 +1267,105 @@ public class Dataset implements Closeable {
   private native long[] nativeGetRowAddresses(List<Long> rowIds);
 
   /**
+   * Rank IVF partitions for a batch of queries on one index segment in this dataset snapshot.
+   *
+   * <p>The assignments carry Lance's query-to-centroid distances along with the partition IDs. A
+   * distributed caller can assign a subset of each query's partitions to each worker, retaining the
+   * matching distances and using the same numbered snapshot to search them.
+   *
+   * <pre>{@code
+   * IvfPartitionAssignments assignments =
+   *     dataset.planVectorIndexPartitions("embedding", segmentId, queryVectors, 8);
+   * }</pre>
+   *
+   * @param column the fixed-size Float32 vector column
+   * @param segmentId the UUID of the committed index segment
+   * @param queryVectors a nonempty batch of vectors matching the column dimension
+   * @param nprobes the positive maximum number of partitions to select per query
+   * @return ranked assignments in query order, bound to the dataset's current numbered snapshot
+   * @throws IllegalArgumentException if the segment, query shape, or probe count is invalid
+   * @throws IOException if reading the index fails
+   */
+  public IvfPartitionAssignments planVectorIndexPartitions(
+      String column, UUID segmentId, float[][] queryVectors, int nprobes) throws IOException {
+    Preconditions.checkArgument(column != null && !column.isEmpty(), "column cannot be empty");
+    Preconditions.checkNotNull(segmentId, "segmentId cannot be null");
+    Preconditions.checkArgument(
+        queryVectors != null && queryVectors.length > 0, "queryVectors cannot be empty");
+    Preconditions.checkArgument(nprobes > 0, "nprobes must be positive");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativePlanVectorIndexPartitions(column, segmentId.toString(), queryVectors, nprobes);
+    }
+  }
+
+  private native IvfPartitionAssignments nativePlanVectorIndexPartitions(
+      String column, String segmentId, float[][] queryVectors, int nprobes) throws IOException;
+
+  /**
+   * Search preselected IVF partitions in one index segment on this dataset snapshot.
+   *
+   * <p>This is a candidate search for callers that assign partitions to separate workers. Each
+   * assignment belongs to one query and carries that query's centroid distances. An empty
+   * assignment produces an empty result for that query. The result carries distances in native
+   * index units and retains logical row IDs for refinement.
+   *
+   * <pre>{@code
+   * IvfPartitionAssignments assignments =
+   *     new IvfPartitionAssignments(version, segmentId, partitionIds, centroidDistances);
+   * VectorIndexCandidates candidates =
+   *     dataset.searchVectorIndexPartitions("embedding", queryVectors, assignments, 32);
+   * }</pre>
+   *
+   * @param column the fixed-size Float32 vector column
+   * @param queryVectors a nonempty batch of vectors matching the column dimension
+   * @param assignments the snapshot, index segment, and partition assignments in query order
+   * @param k the positive candidate limit per query
+   * @return candidate row IDs and distances grouped in input query order
+   * @throws IllegalArgumentException if the snapshot, segment, query shape, or assignments are
+   *     invalid
+   * @throws IOException if reading the index fails
+   */
+  public VectorIndexCandidates searchVectorIndexPartitions(
+      String column, float[][] queryVectors, IvfPartitionAssignments assignments, int k)
+      throws IOException {
+    Preconditions.checkArgument(column != null && !column.isEmpty(), "column cannot be empty");
+    Preconditions.checkArgument(
+        queryVectors != null && queryVectors.length > 0, "queryVectors cannot be empty");
+    Preconditions.checkNotNull(assignments, "assignments cannot be null");
+    Preconditions.checkArgument(k > 0, "k must be positive");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeSearchVectorIndexPartitions(
+          column,
+          queryVectors,
+          assignments.getVersion(),
+          assignments.getSegmentId().toString(),
+          assignments.getPartitionIds(),
+          assignments.getCentroidDistances(),
+          k);
+    }
+  }
+
+  private native VectorIndexCandidates nativeSearchVectorIndexPartitions(
+      String column,
+      float[][] queryVectors,
+      long version,
+      String segmentId,
+      int[][] partitionIds,
+      float[][] centroidDistances,
+      int k)
+      throws IOException;
+
+  /**
    * Refine a batch of vector queries against their supplied candidate row IDs on this snapshot.
    *
    * <p>The queries must match the dimension of the fixed-size Float32 vector column. Candidate rows
-   * shared between queries are fetched once per call. Unresolved stable row IDs, deleted rows, and
-   * null stored vectors are omitted. Invalid physical row addresses can cause a read error. Each
-   * query's results are sorted by distance, with ties broken by unsigned row ID. Duplicate
-   * candidate IDs within a query appear at most once.
+   * shared between queries are fetched once per call. Unresolved stable row IDs, deleted rows, null
+   * stored vectors, and candidates with non-finite computed distances are omitted. A non-finite
+   * distance can occur even when the stored vector contains only finite values. Invalid physical
+   * row addresses can cause a read error. Each query's results are sorted by distance, with ties
+   * broken by unsigned row ID. Duplicate candidate IDs within a query appear at most once.
    *
    * <pre>{@code
    * RefinedVectorCandidate[][] results = dataset.refineVectorCandidates(
@@ -1205,7 +1379,8 @@ public class Dataset implements Closeable {
    * @param queryVectors the nonempty batch of query vectors
    * @param rowIds one array of logical row IDs per query, which may be empty
    * @param k the positive maximum number of results per query
-   * @return one result array per input query in the original query order
+   * @return one result array per input query in the original query order, each containing between
+   *     zero and {@code k} results
    * @throws IllegalArgumentException if the metric, query shape, or result limit is invalid
    * @throws IOException if reading the candidate vectors fails
    */
@@ -2084,6 +2259,10 @@ public class Dataset implements Closeable {
    * Gets the arrow schema of the dataset. Decimal32 and Decimal64 fields keep their stored type
    * here, while data read from them arrives as Decimal128 (see {@link Dataset}).
    *
+   * <p>Dictionary fields use Arrow's message format. For example, a string dictionary with 16-bit
+   * indices has {@code field.getType()} equal to {@code Utf8} and {@code
+   * field.getDictionary().getIndexType()} equal to {@code Int16}.
+   *
    * @return the arrow schema
    */
   public Schema getSchema() {
@@ -2091,7 +2270,7 @@ public class Dataset implements Closeable {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
       try (ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
         importFfiSchema(ffiArrowSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiArrowSchema, null);
+        return Utils.fromFfi(ffiArrowSchema, allocator);
       }
     }
   }
@@ -2099,7 +2278,8 @@ public class Dataset implements Closeable {
   private native void importFfiSchema(long arrowSchemaMemoryAddress);
 
   /**
-   * Get the {@link org.lance.schema.LanceSchema} of the dataset with field ids.
+   * Get the {@link org.lance.schema.LanceSchema} of the dataset with field ids. Dictionary fields
+   * expose the same value and index types as {@link #getSchema()}.
    *
    * @return the LanceSchema
    */

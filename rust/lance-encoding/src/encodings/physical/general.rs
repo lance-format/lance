@@ -1328,7 +1328,7 @@ mod tests {
                 assert!(cm.values.is_some());
                 assert_eq!(
                     cm.compression.as_ref().unwrap().scheme(),
-                    metadata::CompressionScheme::CompressionAlgorithmZstd
+                    metadata::CompressionScheme::Zstd
                 );
                 assert_eq!(cm.compression.as_ref().unwrap().level, Some(3));
 
@@ -1431,7 +1431,7 @@ mod tests {
                 // Check compression is LZ4
                 assert_eq!(
                     cm.compression.as_ref().unwrap().scheme(),
-                    metadata::CompressionScheme::CompressionAlgorithmLz4
+                    metadata::CompressionScheme::Lz4
                 );
             }
             Some(Compression::Rle(_)) => {
@@ -1490,7 +1490,7 @@ mod tests {
                 // Check compression is LZ4
                 assert_eq!(
                     cm.compression.as_ref().unwrap().scheme(),
-                    metadata::CompressionScheme::CompressionAlgorithmLz4
+                    metadata::CompressionScheme::Lz4
                 );
             }
             Some(Compression::Rle(_)) => {
@@ -1724,7 +1724,7 @@ mod tests {
         };
         let err = GeneralMiniBlockCompressor::compress_inner_with_compressor_async(
             inner,
-            EncodingUtils::flat(32, None),
+            EncodingUtils::flat(32),
             CompressionConfig::new(CompressionScheme::Lz4, None),
             failing,
         )

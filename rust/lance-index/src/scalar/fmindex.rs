@@ -2579,6 +2579,26 @@ impl ScalarIndexPlugin for FMIndexPlugin {
     fn version(&self) -> u32 {
         FMINDEX_INDEX_VERSION
     }
+
+    fn row_address_version(&self) -> Option<u32> {
+        Some(0)
+    }
+
+    fn supports_eager_remap(&self) -> bool {
+        true
+    }
+
+    fn supports_merge(&self) -> bool {
+        true
+    }
+
+    fn supports_staged_v0_translation(&self) -> bool {
+        true
+    }
+
+    fn old_data_address_domain(&self, _reference_index: &dyn ScalarIndex) -> bool {
+        true
+    }
     fn new_query_parser(
         &self,
         index_name: String,

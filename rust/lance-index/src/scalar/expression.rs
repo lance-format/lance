@@ -2341,6 +2341,23 @@ impl ScalarIndexExpr {
             .into_prefilter())
     }
 
+    /// Like [`Self::evaluate_prefilter`], also reporting whether the returned mask
+    /// is an exact candidate set (not an overestimate requiring residual recheck).
+    #[doc(hidden)]
+    #[instrument(level = "debug", skip_all)]
+    pub async fn evaluate_prefilter_with_exactness(
+        &self,
+        index_loader: &dyn ScalarIndexLoader,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<(RowAddrMask, MaskDomain, bool)> {
+        let evaluated = self
+            .evaluate_with_options(index_loader, metrics, false)
+            .await?;
+        let is_exact = evaluated.is_exact() && !self.needs_recheck();
+        let (mask, domain) = evaluated.into_prefilter();
+        Ok((mask, domain, is_exact))
+    }
+
     pub fn to_expr(&self) -> Expr {
         match self {
             Self::Not(inner) => Expr::Not(inner.to_expr().into()),

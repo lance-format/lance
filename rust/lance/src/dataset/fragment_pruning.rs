@@ -727,6 +727,45 @@ mod tests {
         assert_eq!(probe.peak.load(Ordering::Relaxed), expected_peak);
     }
 
+    #[tokio::test]
+    async fn test_fragment_pruning_bloomfilter_after_index_statistics_shares_io_budget() {
+        let uri = TempStrDir::default();
+        let dataset = write_budget_fixture(
+            uri.as_str(),
+            BuiltinIndexType::BloomFilter,
+            WriteParams::default(),
+        )
+        .await;
+        let probe = Arc::new(IndexReadProbe::default());
+        let reopened = DatasetBuilder::from_uri(uri.as_str())
+            .with_session(Arc::new(Session::default()))
+            .with_version(dataset.version_id())
+            .with_store_params(ObjectStoreParams {
+                io_parallelism: Some(1),
+                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+
+        // Populate ScalarIndexCacheKey with lightweight lazy BloomFilter handles opened
+        // independently (without the fragment-pruning shared scheduler).
+        let idx_name = reopened.load_indices().await.unwrap()[0].name.clone();
+        let stats = reopened.index_statistics(&idx_name).await.unwrap();
+        assert!(stats.contains("BloomFilter"));
+
+        // Subsequent fragment pruning must rebind deferred BloomFilter reads to its
+        // shared scheduler and stay strictly within `io_parallelism = 1`.
+        probe.peak.store(0, Ordering::Relaxed);
+        let candidates = reopened
+            .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
+            .await
+            .unwrap();
+        assert_eq!(candidates, RoaringBitmap::from_iter([2]));
+        assert_eq!(probe.peak.load(Ordering::Relaxed), 1);
+    }
+
     #[rstest]
     #[case::limited(1, 1)]
     #[case::overlapping(8, 4)]

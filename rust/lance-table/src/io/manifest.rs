@@ -61,8 +61,9 @@ pub async fn read_manifest_proto(
     path: &Path,
     known_size: Option<u64>,
 ) -> Result<pb::Manifest> {
-    let (proto, _, _) = read_manifest_proto_with_length(object_store, path, known_size).await?;
-    Ok(proto)
+    read_encoded_manifest(object_store, path, known_size)
+        .await?
+        .decode_proto()
 }
 
 async fn read_manifest_tail(
@@ -123,11 +124,74 @@ async fn read_manifest_tail(
     }
 }
 
-async fn read_manifest_proto_with_length(
+/// A manifest's protobuf message, fetched but not yet decoded.
+///
+/// Decoding a large manifest is CPU-bound. A caller that reads many manifests
+/// can fetch them concurrently and decode them on a CPU pool. See
+/// [`read_encoded_manifest`] for an example.
+pub struct EncodedManifest {
+    message: EncodedMessage,
+    recorded_length: usize,
+    file_size: u64,
+}
+
+enum EncodedMessage {
+    Contiguous(Bytes),
+    Chunked(ChunkedBuf),
+}
+
+impl EncodedManifest {
+    /// Length of the encoded protobuf message. See [`read_encoded_manifest`]
+    /// for an example.
+    pub fn message_len(&self) -> usize {
+        self.recorded_length
+    }
+
+    fn decode_proto(self) -> Result<pb::Manifest> {
+        match self.message {
+            EncodedMessage::Contiguous(buf) => decode_manifest(buf, self.recorded_length),
+            EncodedMessage::Chunked(buf) => decode_manifest(buf, self.recorded_length),
+        }
+    }
+
+    /// Decode the semantic [`Manifest`]. See [`read_encoded_manifest`] for an
+    /// example.
+    pub fn decode(self) -> Result<Manifest> {
+        let recorded_length = self.recorded_length;
+        let mut manifest = Manifest::try_from(self.decode_proto()?)?;
+        manifest.detach_sparse_inline_row_ids(recorded_length);
+        Ok(manifest)
+    }
+}
+
+/// Fetch a manifest without decoding it.
+///
+/// # Example
+///
+/// ```no_run
+/// # async fn example() -> lance_core::Result<()> {
+/// use lance_core::utils::tokio::spawn_cpu;
+/// use lance_io::object_store::ObjectStore;
+/// use lance_table::io::manifest::read_encoded_manifest;
+/// use object_store::path::Path;
+///
+/// let store = ObjectStore::local();
+/// let path = Path::from_absolute_path("/data/table/_versions/1.manifest")?;
+/// let encoded = read_encoded_manifest(&store, &path, None).await?;
+/// // Keep large decodes off the async runtime.
+/// let manifest = if encoded.message_len() < 64 * 1024 {
+///     encoded.decode()?
+/// } else {
+///     spawn_cpu(move || encoded.decode()).await?
+/// };
+/// # Ok(())
+/// # }
+/// ```
+pub async fn read_encoded_manifest(
     object_store: &ObjectStore,
     path: &Path,
     known_size: Option<u64>,
-) -> Result<(pb::Manifest, usize, u64)> {
+) -> Result<EncodedManifest> {
     let (buf, initial_start, file_size) =
         read_manifest_tail(object_store, path, known_size).await?;
     let manifest_pos = LittleEndian::read_u64(&buf[buf.len() - 16..buf.len() - 8]);
@@ -172,21 +236,21 @@ async fn read_manifest_proto_with_length(
         }
         let recorded_length = chunked.get_u32_le() as usize;
         chunked.truncate(chunked.remaining() - 16);
-        return Ok((
-            decode_manifest(chunked, recorded_length)?,
+        return Ok(EncodedManifest {
+            message: EncodedMessage::Chunked(chunked),
             recorded_length,
             file_size,
-        ));
+        });
     };
 
     let recorded_length = LittleEndian::read_u32(&buf[0..4]) as usize;
     // Need to trim the magic number at end and message length at beginning
     let buf = buf.slice(4..buf.len() - 16);
-    Ok((
-        decode_manifest(buf, recorded_length)?,
+    Ok(EncodedManifest {
+        message: EncodedMessage::Contiguous(buf),
         recorded_length,
         file_size,
-    ))
+    })
 }
 
 fn decode_manifest(buf: impl Buf, recorded_length: usize) -> Result<pb::Manifest> {
@@ -258,11 +322,30 @@ pub async fn read_manifest_with_size(
     path: &Path,
     known_size: Option<u64>,
 ) -> Result<(Manifest, u64)> {
-    let (proto, recorded_length, file_size) =
-        read_manifest_proto_with_length(object_store, path, known_size).await?;
-    let mut manifest = Manifest::try_from(proto)?;
-    manifest.detach_sparse_inline_row_ids(recorded_length);
-    Ok((manifest, file_size))
+    let encoded = read_encoded_manifest(object_store, path, known_size).await?;
+    let file_size = encoded.file_size;
+    Ok((encoded.decode()?, file_size))
+}
+
+/// The identity of one index entry in a manifest, without its metadata.
+///
+/// Cleanup needs every index UUID (and, for branch lineage, whether the entry
+/// lives in a parent base) but only needs the full [`IndexMetadata`] for the
+/// fragment-reuse entries it later decodes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexSummary {
+    pub uuid: uuid::Uuid,
+    pub name: String,
+    pub index_version: i32,
+    pub base_id: Option<u32>,
+}
+
+/// One entry from a manifest's index section. `metadata` is present only for
+/// entries the caller selected for a full decode.
+#[derive(Clone, Debug)]
+pub struct ManifestIndex {
+    pub summary: IndexSummary,
+    pub metadata: Option<IndexMetadata>,
 }
 
 #[instrument(level = "debug", skip(object_store, manifest))]
@@ -271,29 +354,80 @@ pub async fn read_manifest_indexes(
     location: &ManifestLocation,
     manifest: &Manifest,
 ) -> Result<Vec<IndexMetadata>> {
-    if let Some(pos) = manifest.index_section.as_ref() {
-        let result = read_index_section(object_store, &location.path, location.size, *pos).await;
-        // A stale cached size makes the index offset fall outside the sized view,
-        // so the read fails as "file size is too small". Retry once with the true
-        // size; surface any other error unchanged.
-        let section = match result {
-            Err(e)
-                if location.size.is_some() && e.to_string().contains("file size is too small") =>
-            {
-                read_index_section(object_store, &location.path, None, *pos).await?
-            }
-            other => other?,
-        };
+    let Some(section) = read_manifest_index_section(object_store, location, manifest).await? else {
+        return Ok(vec![]);
+    };
+    let contract = CoveringContract::of(manifest);
+    section
+        .indices
+        .into_iter()
+        .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
+        .collect()
+}
 
-        let contract = CoveringContract::of(manifest);
-        let indices = section
-            .indices
-            .into_iter()
-            .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(indices)
-    } else {
-        Ok(vec![])
+/// Reads the index section, fully decoding only the entries selected by `full`.
+///
+/// Every entry gets an [`IndexSummary`]. Entries that `full` rejects skip
+/// [`IndexMetadata::from_manifest_proto`], including its covering-contract
+/// validation; callers that need validation must select them or use
+/// [`read_manifest_indexes`].
+#[instrument(level = "debug", skip(object_store, manifest, full))]
+pub async fn read_manifest_indexes_selective(
+    object_store: &ObjectStore,
+    location: &ManifestLocation,
+    manifest: &Manifest,
+    full: impl Fn(&IndexSummary) -> bool,
+) -> Result<Vec<ManifestIndex>> {
+    let Some(section) = read_manifest_index_section(object_store, location, manifest).await? else {
+        return Ok(vec![]);
+    };
+    let contract = CoveringContract::of(manifest);
+    let mut entries = Vec::with_capacity(section.indices.len());
+    for proto in section.indices {
+        let uuid = proto
+            .uuid
+            .as_ref()
+            .map(uuid::Uuid::try_from)
+            .ok_or_else(|| {
+                Error::invalid_input("uuid field does not exist in Index metadata".to_string())
+            })??;
+        let summary = IndexSummary {
+            uuid,
+            name: proto.name.clone(),
+            index_version: proto.index_version.unwrap_or_default(),
+            base_id: proto.base_id,
+        };
+        let metadata = if full(&summary) {
+            Some(IndexMetadata::from_manifest_proto(proto, contract)?)
+        } else {
+            None
+        };
+        entries.push(ManifestIndex { summary, metadata });
+    }
+    Ok(entries)
+}
+
+/// Reads the index section message, retrying once without the listed size when
+/// a stale cached size puts the offset outside the sized view.
+async fn read_manifest_index_section(
+    object_store: &ObjectStore,
+    location: &ManifestLocation,
+    manifest: &Manifest,
+) -> Result<Option<pb::IndexSection>> {
+    let Some(pos) = manifest.index_section.as_ref() else {
+        return Ok(None);
+    };
+    let result = read_index_section(object_store, &location.path, location.size, *pos).await;
+    // A stale cached size makes the index offset fall outside the sized view,
+    // so the read fails as "file size is too small". Retry once with the true
+    // size; surface any other error unchanged.
+    match result {
+        Err(e) if location.size.is_some() && e.to_string().contains("file size is too small") => {
+            read_index_section(object_store, &location.path, None, *pos)
+                .await
+                .map(Some)
+        }
+        other => other.map(Some),
     }
 }
 
@@ -963,6 +1097,41 @@ mod test {
             .await
             .unwrap();
         assert_eq!(read[0].minor_version, expected);
+    }
+
+    #[tokio::test]
+    async fn test_selective_index_read_decodes_only_selected_entries() {
+        let store = ObjectStore::memory();
+        let entries = vec![
+            IndexMetadata {
+                ..crate::transaction::test_support::sample_index_metadata("plain")
+            },
+            IndexMetadata {
+                ..crate::transaction::test_support::sample_index_metadata("frag_reuse")
+            },
+        ];
+        let (location, manifest) = write_index_section(&store, 0, entries.clone())
+            .await
+            .unwrap();
+
+        let read = read_manifest_indexes_selective(&store, &location, &manifest, |summary| {
+            summary.name == "frag_reuse"
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].summary.name, "plain");
+        assert_eq!(read[0].summary.uuid, entries[0].uuid);
+        assert_eq!(read[0].summary.base_id, entries[0].base_id);
+        assert!(
+            read[0].metadata.is_none(),
+            "unselected entries stay encoded"
+        );
+        assert_eq!(read[1].summary.name, "frag_reuse");
+        let metadata = read[1].metadata.as_ref().expect("selected entry decoded");
+        assert_eq!(metadata.uuid, entries[1].uuid);
+        assert_eq!(metadata.name, entries[1].name);
     }
 
     #[tokio::test]

@@ -60,8 +60,9 @@ def test_valid_vector_inputs(value):
 
 
 @pytest.mark.parametrize("contiguous", [False, True], ids=["strided", "contiguous"])
-def test_coerce_numpy_batch_owns_values(contiguous):
-    matrix = np.array([[1, 9, np.nan], [2, 9, 3]], dtype=np.float32)[::-1, ::2]
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+def test_coerce_numpy_batch_owns_values(contiguous, dtype):
+    matrix = np.array([[1, 9, np.nan], [2, 9, 3]], dtype=dtype)[::-1, ::2]
     if contiguous:
         matrix = np.ascontiguousarray(matrix)
     query, dim = _coerce_query_vector(matrix)
@@ -69,6 +70,14 @@ def test_coerce_numpy_batch_owns_values(contiguous):
     matrix[:] = 0
     assert dim == 2
     assert query.equals(pa.array([[2, 3], [1, None]], type=pa.list_(pa.float32())))
+
+
+def test_float64_batch_matches_individual_queries_with_strict_numpy_errors():
+    matrix = np.array([[1e100, 1e-80], [-1e100, 1.0 + 2**-24]], dtype=np.float64)
+    with np.errstate(all="raise"):
+        query, _ = _coerce_query_vector(matrix)
+        for vector, row in zip(query, matrix):
+            assert vector.values.equals(_coerce_query_vector(row)[0])
 
 
 QUERIES = [[1, 0], [0, 1]]
@@ -178,6 +187,37 @@ def test_batch_search_with_arrow_queries(vector_dataset, arrow_queries):
     assert actual["query_index"].to_pylist() == [0, 0, 1, 1]
     assert actual["id"].to_pylist() == [1, 2, 4, 3]
     assert actual["_distance"].to_pylist() == [0.0, 1.0, 0.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    "query_type",
+    [pa.list_(pa.float32()), pa.large_list(pa.float32()), pa.list_(pa.float32(), 2)],
+    ids=["list", "large_list", "fixed_size_list"],
+)
+def test_scanner_snapshots_only_the_query_slice(vector_dataset, query_type):
+    values = np.zeros((64, 2), dtype=np.float32)
+    values[:2] = QUERIES
+    values[10:12] = QUERIES
+    queries = pa.FixedSizeListArray.from_arrays(values.ravel(), 2).cast(query_type)
+    scanner = vector_dataset.scanner(
+        nearest={
+            "column": "vector",
+            "q": queries.slice(10, 2),
+            "k": 1,
+            "use_index": False,
+            "refine_column": "refine",
+            "refine_q": queries.slice(0, 2),
+            "refine_metric": "l2",
+            "refine_factor": 2,
+        }
+    )
+    assert scanner.to_table()["id"].to_pylist() == [2, 3]
+
+    values[:] = 0
+    for name in ("q", "refine_q"):
+        saved = scanner._snapshot["_nearest"][name]
+        assert saved.to_pylist() == QUERIES
+        assert saved.values.buffers()[1].size == values[:2].nbytes
 
 
 @pytest.mark.parametrize(

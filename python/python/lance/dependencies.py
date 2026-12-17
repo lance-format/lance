@@ -83,24 +83,24 @@ class _LazyModule(ModuleType):
         self.__dict__.update(module.__dict__)
         return module
 
-    def __getattr__(self, attr: Any) -> Any:
+    def __getattr__(self, name: Any) -> Any:
         # have "hasattr('__wrapped__')" return False without triggering import
         # (it's for decorators, not modules, but keeps "make doctest" happy)
-        if attr == "__wrapped__":
+        if name == "__wrapped__":
             raise AttributeError(
-                f"{self._module_name!r} object has no attribute {attr!r}"
+                f"{self._module_name!r} object has no attribute {name!r}"
             )
 
         # accessing the proxy module's attributes triggers import of the real thing
         if self._module_available:
             # import the module and return the requested attribute
             module = self._import()
-            return getattr(module, attr)
+            return getattr(module, name)
 
         # user has not installed the proxied/lazy module
-        elif attr == "__name__":
+        elif name == "__name__":
             return self._module_name
-        elif re.match(r"^__\w+__$", attr) and attr != "__version__":
+        elif re.match(r"^__\w+__$", name) and name != "__version__":
             # allow some minimal introspection on private module
             # attrs to avoid unnecessary error-handling elsewhere
             return None
@@ -108,7 +108,7 @@ class _LazyModule(ModuleType):
             # all other attribute access raises a helpful exception
             pfx = self._mod_pfx.get(self._module_name, "")
             raise ModuleNotFoundError(
-                f"{pfx}{attr} requires {self._module_name!r} module to be installed"
+                f"{pfx}{name} requires {self._module_name!r} module to be installed"
             ) from None
 
 
@@ -163,7 +163,7 @@ if TYPE_CHECKING:
     import numpy
     import pandas
     import polars
-    import torch  # type: ignore[reportMissingImports]
+    import torch
 else:
     # heavy/optional third party libs
     numpy, _NUMPY_AVAILABLE = _lazy_import("numpy")

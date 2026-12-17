@@ -18,7 +18,10 @@ use futures::future::{BoxFuture, try_join_all};
 use futures::{FutureExt, StreamExt, TryFutureExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::io_stats::IoStatsRecorder;
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{
+    Error, Result,
+    datatypes::{BlobHandling, Schema},
+};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{
     CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate, ReadEstimates,
@@ -117,8 +120,18 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     /// Return the number of rows in the file
     fn len(&self) -> u32;
 
+    /// File row count before narrowing to the fragment address space.
+    fn footer_rows(&self) -> u64 {
+        u64::from(self.len())
+    }
+
     /// Schema of the reader
     fn projection(&self) -> &Arc<Schema>;
+
+    /// Whether the stored field has only legacy Inline descriptors.
+    fn is_legacy_blob(&self, _field_id: i32) -> bool {
+        false
+    }
 
     /// Get storage statistics for this file (ignored by v1 reader)
     fn storage_stats(&self) -> Result<Vec<(u32, u64)>>;
@@ -738,8 +751,11 @@ impl FragmentReadContext {
         );
         // The session read budget consumes physical widths. Overlay value
         // reads select indices and cannot produce a full-column observation.
-        if standard_metadata_layout && !is_overlay && self.read_budget().is_some() {
-            reader.enable_decoded_widths(metadata_cache);
+        if standard_metadata_layout
+            && !is_overlay
+            && let Some(budget) = self.read_budget()
+        {
+            reader.enable_budgeted_reads(metadata_cache, budget.clone());
         }
         Ok(Some(Box::new(reader)))
     }
@@ -1183,7 +1199,9 @@ fn data_file_projection(projection: &Schema, file_schema: &Schema) -> Result<Sch
             }
             path
         });
-        *field = file_field.project(&path)?;
+        // The manifest stores logical Blob fields. A validity carrier only
+        // needs the physical descriptor, even under nested structs and lists.
+        *field = BlobHandling::BlobsDescriptions.unload_if_needed(file_field.project(&path)?);
         Ok(())
     }
     let mut schema = projection.intersection_ignore_types(file_schema)?;

@@ -26,10 +26,10 @@ pub struct RecordingRangeObjectStore {
     pub gate: Option<Arc<Semaphore>>,
     pub head_requests: AtomicUsize,
     pub requested_ranges: std::sync::Mutex<Vec<Range<u64>>>,
-    pub started_blob_requests: AtomicUsize,
+    pub started_blob_requests: Arc<AtomicUsize>,
     pub active_blob_requests: AtomicUsize,
     pub peak_active_blob_requests: AtomicUsize,
-    pub request_started: Notify,
+    pub request_started: Arc<Notify>,
 }
 
 impl RecordingRangeObjectStore {
@@ -39,10 +39,10 @@ impl RecordingRangeObjectStore {
             gate: None,
             head_requests: AtomicUsize::new(0),
             requested_ranges: std::sync::Mutex::new(Vec::new()),
-            started_blob_requests: AtomicUsize::new(0),
+            started_blob_requests: Arc::new(AtomicUsize::new(0)),
             active_blob_requests: AtomicUsize::new(0),
             peak_active_blob_requests: AtomicUsize::new(0),
-            request_started: Notify::new(),
+            request_started: Arc::new(Notify::new()),
         }
     }
 
@@ -52,10 +52,10 @@ impl RecordingRangeObjectStore {
             gate: Some(gate),
             head_requests: AtomicUsize::new(0),
             requested_ranges: std::sync::Mutex::new(Vec::new()),
-            started_blob_requests: AtomicUsize::new(0),
+            started_blob_requests: Arc::new(AtomicUsize::new(0)),
             active_blob_requests: AtomicUsize::new(0),
             peak_active_blob_requests: AtomicUsize::new(0),
-            request_started: Notify::new(),
+            request_started: Arc::new(Notify::new()),
         }
     }
 
@@ -168,9 +168,27 @@ impl object_store::ObjectStore for RecordingRangeObjectStore {
 
     fn delete_stream(
         &self,
-        _locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
     ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-        unimplemented!("delete_stream is not used by these tests")
+        let started = self.started_blob_requests.clone();
+        let request_started = self.request_started.clone();
+        let gate = self.gate.clone();
+        locations
+            .then(move |location| {
+                let started = started.clone();
+                let request_started = request_started.clone();
+                let gate = gate.clone();
+                async move {
+                    let path = location?;
+                    started.fetch_add(1, Ordering::Release);
+                    request_started.notify_waiters();
+                    if let Some(gate) = gate {
+                        gate.acquire().await.unwrap().forget();
+                    }
+                    Ok(path)
+                }
+            })
+            .boxed()
     }
 
     fn list(

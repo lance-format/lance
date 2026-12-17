@@ -206,8 +206,62 @@ async fn put_ref_if_absent(
         })
 }
 
+// Use the logical key, keeping each reference attached to its listed object.
+// A branch can disappear between LIST and GET, so advance over the selected
+// keys even if none of their metadata reads succeed.
+fn select_ref_page(
+    entries: &mut Vec<(String, Path)>,
+    start_after: Option<&str>,
+    limit: Option<usize>,
+    canonical_path: impl Fn(&str) -> Path,
+) -> Option<String> {
+    if start_after.is_none() && limit.is_none() {
+        return None;
+    }
+    if let Some(after) = start_after {
+        entries.retain(|(name, _)| name.as_str() > after);
+    }
+    // Flat and nested paths can decode to the same branch. Prefer the
+    // adapter's write path even on the last page or with only a cursor.
+    entries.sort_unstable_by(|(a, left), (b, right)| {
+        a.cmp(b).then_with(|| {
+            let canonical = canonical_path(a);
+            (left != &canonical, left).cmp(&(right != &canonical, right))
+        })
+    });
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let limit = limit?;
+    if entries.len() <= limit {
+        return None;
+    }
+    entries.truncate(limit);
+    entries.last().map(|(name, _)| name.clone())
+}
+
 impl Tags<'_> {
     pub async fn fetch_tags(&self) -> Result<Vec<(String, TagContents)>> {
+        Ok(self.fetch_page(None, None).await?.0)
+    }
+
+    /// Read metadata for at most `limit` tags after an exclusive name boundary.
+    /// An absent limit reads all remaining entries. Pass the returned token
+    /// unchanged to continue. Each page lists the current names anew.
+    ///
+    /// ```
+    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let (page, next) = refs.tags().fetch_page(None, Some(10)).await?;
+    /// assert!(page.len() <= 10);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn fetch_page(
+        &self,
+        start_after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<(Vec<(String, TagContents)>, Option<String>)> {
+        if limit == Some(0) {
+            return Ok((Vec::new(), None));
+        }
         let root_location = self.refs.root()?;
         let base_path = base_tags_path(&root_location.path);
         let files = self
@@ -246,14 +300,19 @@ impl Tags<'_> {
             (key, location)
         });
 
-        futures::stream::iter(tags)
+        let mut tags = tags.collect();
+        let next = select_ref_page(&mut tags, start_after, limit, |name| {
+            tag_path(&root_location.path, name)
+        });
+        let page = futures::stream::iter(tags)
             .map(|(name, path)| async move {
                 let contents = TagContents::from_path(&path, self.object_store()).await?;
-                Ok((name, contents))
+                Ok::<_, Error>((name, contents))
             })
             .buffer_unordered(10)
-            .try_collect()
-            .await
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok((page, next))
     }
 
     /// List tag names and the contents of their stored records.
@@ -614,9 +673,79 @@ impl TagUpdate {
     }
 }
 
+/// The write half of the branch contents update started by
+/// [`Branches::read_for_update`]; see the tag counterpart for the design.
+enum BranchUpdate {
+    #[cfg(unix)]
+    Local(lance_io::object_store::LocalFileMutation),
+    Conditional {
+        path: Path,
+        version: UpdateVersion,
+    },
+    Overwrite(Path),
+}
+
+impl BranchUpdate {
+    async fn write(
+        self,
+        store: &ObjectStore,
+        branch: &str,
+        contents: &BranchContents,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(contents)?;
+        match self {
+            #[cfg(unix)]
+            Self::Local(local) => {
+                local
+                    .publish(Some(bytes))
+                    .await
+                    .map_err(|error| match error.kind() {
+                        ErrorKind::WouldBlock => branch_conflict(branch),
+                        _ => error.into(),
+                    })
+            }
+            Self::Conditional { path, version } => store
+                .replace_if_current(&path, bytes.into(), version)
+                .await
+                .map(|_| ())
+                .map_err(|error| match error {
+                    ObjectStoreError::Precondition { .. } | ObjectStoreError::NotFound { .. } => {
+                        branch_conflict(branch)
+                    }
+                    ObjectStoreError::NotSupported { source } => {
+                        Error::not_supported_source(source)
+                    }
+                    error => error.into(),
+                }),
+            Self::Overwrite(path) => store.put(&path, &bytes).await.map(|_| ()),
+        }
+    }
+}
+
 fn tag_not_found(tag: &str) -> Error {
     Error::RefNotFound {
         message: format!("tag {tag} does not exist"),
+    }
+}
+
+fn branch_not_found(branch: &str) -> Error {
+    Error::RefNotFound {
+        message: format!("branch {branch} does not exist"),
+    }
+}
+
+fn branch_conflict(branch: &str) -> Error {
+    Error::RefConflict {
+        message: format!("branch {branch} changed during mutation"),
+    }
+}
+
+#[cfg(unix)]
+fn branch_io_error(error: std::io::Error, branch: &str) -> Error {
+    match error.kind() {
+        ErrorKind::NotFound => branch_not_found(branch),
+        ErrorKind::WouldBlock => branch_conflict(branch),
+        _ => error.into(),
     }
 }
 
@@ -652,6 +781,28 @@ impl Branches<'_> {
     }
 
     pub async fn fetch(&self) -> Result<Vec<(String, BranchContents)>> {
+        Ok(self.fetch_page(None, None).await?.0)
+    }
+
+    /// Read metadata for at most `limit` branches after an exclusive name boundary.
+    /// An absent limit reads all remaining entries. Pass the returned token
+    /// unchanged to continue. Each page lists the current names anew.
+    ///
+    /// ```
+    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let (page, next) = refs.branches().fetch_page(None, Some(10)).await?;
+    /// assert!(page.len() <= 10);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn fetch_page(
+        &self,
+        start_after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<(Vec<(String, BranchContents)>, Option<String>)> {
+        if limit == Some(0) {
+            return Ok((Vec::new(), None));
+        }
         let root_location = self.refs.root()?;
         let base_path = base_branches_contents_path(&root_location.path);
         // OpenDAL stores hierarchical names in nested keys. Retain the listed
@@ -662,7 +813,7 @@ impl Branches<'_> {
             .try_collect::<Vec<_>>()
             .await?;
 
-        let branches: Vec<(String, Path)> = branch_files
+        let mut branches: Vec<(String, Path)> = branch_files
             .into_iter()
             .filter_map(|meta| {
                 let relative_path = Path::from_iter(meta.location.prefix_match(&base_path)?);
@@ -680,7 +831,10 @@ impl Branches<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        futures::stream::iter(branches)
+        let next = select_ref_page(&mut branches, start_after, limit, |name| {
+            self.contents_path(&root_location.path, name)
+        });
+        let page = futures::stream::iter(branches)
             .map(|(name, path)| async move {
                 match BranchContents::from_path(&path, self.object_store(), &name).await {
                     Ok(contents) => Ok(Some((name, contents))),
@@ -691,8 +845,9 @@ impl Branches<'_> {
             })
             .buffer_unordered(10)
             .try_filter_map(futures::future::ok)
-            .try_collect()
-            .await
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok((page, next))
     }
 
     pub async fn list(&self) -> Result<HashMap<String, BranchContents>> {
@@ -806,27 +961,51 @@ impl Branches<'_> {
         branch: &str,
         metadata: HashMap<String, String>,
     ) -> Result<()> {
+        let (mut current, update) = self.read_for_update(branch).await?;
+        current.metadata = metadata;
+        update.write(self.object_store(), branch, &current).await
+    }
+
+    /// Read the branch contents together with an update handle bound to that
+    /// read. Native Unix stores use inode locking. Conditional object stores
+    /// bind replacement to the observed ETag or generation.
+    async fn read_for_update(&self, branch: &str) -> Result<(BranchContents, BranchUpdate)> {
         check_valid_branch(branch)?;
 
         let root_location = self.refs.root()?;
-        let branch_file = self.contents_path(&root_location.path, branch);
-        if !self.object_store().exists(&branch_file).await? {
-            return Err(Error::RefNotFound {
-                message: format!("branch {} does not exist", branch),
-            });
-        }
-
-        let mut branch_contents =
-            BranchContents::from_path(&branch_file, self.object_store(), branch).await?;
-        branch_contents.metadata = metadata;
-
-        self.object_store()
-            .put(
-                &branch_file,
-                serde_json::to_string_pretty(&branch_contents)?.as_bytes(),
-            )
+        let path = self.contents_path(&root_location.path, branch);
+        let store = self.object_store();
+        #[cfg(unix)]
+        if let Some(local) = store
+            .open_local_mutation(&path)
             .await
-            .map(|_| ())
+            .map_err(|e| branch_io_error(e, branch))?
+        {
+            let current = parse_ref_json(&path, &local.read_all().await?)?;
+            return Ok((current, BranchUpdate::Local(local)));
+        }
+        let map_read_error = |error| match error {
+            ObjectStoreError::NotFound { .. } => branch_not_found(branch),
+            ObjectStoreError::Precondition { .. } => branch_conflict(branch),
+            error => error.into(),
+        };
+        let snapshot = match store.read_for_update(&path).await.map_err(map_read_error)? {
+            Some(snapshot) => Some(snapshot),
+            // Native GCS and Azure support generation checks on a single PUT.
+            None => store
+                .read_for_generation_update(&path)
+                .await
+                .map_err(map_read_error)?,
+        };
+        if let Some((bytes, version)) = snapshot {
+            let current = parse_ref_json(&path, &bytes)?;
+            return Ok((current, BranchUpdate::Conditional { path, version }));
+        }
+        if !store.exists(&path).await? {
+            return Err(branch_not_found(branch));
+        }
+        let current = BranchContents::from_path(&path, store, branch).await?;
+        Ok((current, BranchUpdate::Overwrite(path)))
     }
 
     /// Delete a branch
@@ -906,7 +1085,26 @@ impl Branches<'_> {
                     }
                 }
             }
-            self.object_store().delete(&branch_file).await?;
+            let store = self.object_store();
+            // Local deletion and replacement must lock the same file generation.
+            #[cfg(unix)]
+            let needs_storage_delete = match store.open_local_mutation(&branch_file).await {
+                Ok(Some(local)) => {
+                    local
+                        .publish(None)
+                        .await
+                        .map_err(|error| branch_io_error(error, branch))?;
+                    false
+                }
+                Ok(None) => true,
+                Err(error) if force && error.kind() == ErrorKind::NotFound => false,
+                Err(error) => return Err(branch_io_error(error, branch)),
+            };
+            #[cfg(not(unix))]
+            let needs_storage_delete = true;
+            if needs_storage_delete {
+                store.delete(&branch_file).await?;
+            }
         }
 
         // A clone may have reserved a name since the first listing.
@@ -2136,8 +2334,43 @@ pub fn ensure_clone_source_attached(version: u64) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
     use lance_table::io::commit::ConditionalPutCommitHandler;
     use rstest::rstest;
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    use wiremock::{
+        Mock, MockServer, Request, ResponseTemplate,
+        matchers::{header, method},
+    };
+
+    #[tokio::test]
+    async fn duplicate_branch_paths_use_canonical_metadata_on_every_page() {
+        let (store, base) = ObjectStore::from_uri("memory:///table").await.unwrap();
+        let root = BranchLocation {
+            path: base.clone(),
+            uri: "memory:///table".into(),
+            branch: None,
+        };
+        let refs = Refs::new(store.clone(), Arc::new(ConditionalPutCommitHandler), root);
+        let branches = refs.branches();
+        let flat = branch_contents_path(&base, "a/b");
+        let nested = base_branches_contents_path(&base).join("a").join("b.json");
+        for (path, version) in [(flat, 1), (nested, 2)] {
+            let json = format!(r#"{{"parentVersion":{version},"createAt":1,"manifestSize":12}}"#);
+            store.put(&path, json.as_bytes()).await.unwrap();
+        }
+        assert_eq!(branches.fetch().await.unwrap().len(), 2);
+        for (after, limit) in [(None, Some(1)), (None, Some(2)), (Some("a"), None)] {
+            let (page, next) = branches.fetch_page(after, limit).await.unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].0, "a/b");
+            assert_eq!(page[0].1.parent_version, 1);
+            assert!(next.is_none());
+        }
+    }
 
     #[rstest]
     #[case::replace_metadata(false)]
@@ -2283,6 +2516,15 @@ mod tests {
         }
         let listed = tags.list().await.unwrap();
         assert_eq!(listed.len(), records.len());
+        let mut cursor = None;
+        for selector in ["%25C3%25A9", "%C3%A9", "é"] {
+            let (page, next) = tags.fetch_page(cursor.as_deref(), Some(1)).await.unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0].0, selector);
+            assert_eq!(page[0].1.version, listed[selector].version);
+            cursor = next;
+        }
+        assert!(cursor.is_none());
         for (_, selector, expected) in records {
             assert_eq!(listed[selector].version, expected);
             assert_eq!(tags.get_version(selector).await.unwrap(), expected);
@@ -2892,5 +3134,264 @@ mod tests {
             a_id.collect_referenced_versions(&all_branches),
             vec![("b".to_string(), 2)]
         );
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::replace(false)]
+    #[case::delete(true)]
+    #[tokio::test]
+    async fn test_branch_metadata_mutation_respects_local_lock(#[case] delete: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let (store, base) = ObjectStore::from_uri(uri).await.unwrap();
+        let root = BranchLocation {
+            path: base,
+            uri: uri.to_string(),
+            branch: None,
+        };
+        let refs = Refs::new(
+            store.clone(),
+            Arc::new(ConditionalPutCommitHandler),
+            root.clone(),
+        );
+        let branches = refs.branches();
+        let branch_file = branches.contents_path(&root.path, "dev");
+        let contents = BranchContents {
+            parent_branch: None,
+            identifier: BranchIdentifier::main(),
+            parent_version: 1,
+            create_at: 0,
+            manifest_size: 12,
+            metadata: HashMap::new(),
+        };
+        store
+            .put(&branch_file, &serde_json::to_vec_pretty(&contents).unwrap())
+            .await
+            .unwrap();
+
+        let object = store
+            .inner
+            .get_opts(
+                &branch_file,
+                object_store::GetOptions::default().with_head(true),
+            )
+            .await
+            .unwrap();
+        let object_store::GetResultPayload::File(local, _) = object.payload else {
+            panic!("the local store should return a file descriptor");
+        };
+        local.try_lock().unwrap();
+        let metadata = HashMap::from([("owner".to_string(), "new".to_string())]);
+        let result = if delete {
+            branches.delete("dev", false).await
+        } else {
+            branches.replace_metadata("dev", metadata.clone()).await
+        };
+        assert!(
+            matches!(result, Err(Error::RefConflict { .. })),
+            "{result:?}"
+        );
+        assert!(branches.get("dev").await.unwrap().metadata.is_empty());
+
+        drop(local);
+        if delete {
+            branches.delete("dev", false).await.unwrap();
+            assert!(!store.exists(&branch_file).await.unwrap());
+        } else {
+            branches
+                .replace_metadata("dev", metadata.clone())
+                .await
+                .unwrap();
+            assert_eq!(branches.get("dev").await.unwrap().metadata, metadata);
+        }
+    }
+
+    /// Mirrors the tag stale-update test: the branch contents update handle is
+    /// bound to the generation it read, so a write racing a concurrent
+    /// mutation fails with a conflict instead of clobbering it — and a stale
+    /// write cannot resurrect a branch whose contents file was deleted in
+    /// the window.
+    #[rstest]
+    #[case::replace_metadata(false)]
+    #[case::delete(true)]
+    #[tokio::test]
+    async fn test_stale_branch_update_on_conditional_store(
+        #[case] delete: bool,
+        #[values("memory", "shared-memory")] scheme: &str,
+    ) {
+        let uri = format!("{scheme}://stale-branch-{delete}/table");
+        let (store, base) = ObjectStore::from_uri(&uri).await.unwrap();
+        let peer = if scheme == "shared-memory" {
+            ObjectStore::from_uri(&uri).await.unwrap().0
+        } else {
+            // Each from_uri call for "memory" creates an independent store;
+            // reuse the instance to reach the same backend.
+            store.clone()
+        };
+        let root = BranchLocation {
+            path: base,
+            uri,
+            branch: None,
+        };
+        let branch_file = branch_contents_path(&root.path, "dev");
+        let contents = BranchContents {
+            parent_branch: None,
+            identifier: BranchIdentifier::main(),
+            parent_version: 1,
+            create_at: 0,
+            manifest_size: 12,
+            metadata: HashMap::new(),
+        };
+        store
+            .put(&branch_file, &serde_json::to_vec_pretty(&contents).unwrap())
+            .await
+            .unwrap();
+
+        let peer_refs = Refs::new(peer, Arc::new(ConditionalPutCommitHandler), root.clone());
+        let refs = Refs::new(store.clone(), Arc::new(ConditionalPutCommitHandler), root);
+        let branches = refs.branches();
+        let (mut stale, update) = branches.read_for_update("dev").await.unwrap();
+        stale.manifest_size = 13;
+        let metadata = HashMap::from([("owner".to_string(), "review".to_string())]);
+        if delete {
+            peer_refs.branches().delete("dev", false).await.unwrap();
+        } else {
+            peer_refs
+                .branches()
+                .replace_metadata("dev", metadata.clone())
+                .await
+                .unwrap();
+        }
+        let error = update.write(&store, "dev", &stale).await.unwrap_err();
+        assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+        assert!(error.to_string().contains("dev"), "{error}");
+        if delete {
+            assert!(
+                !store.exists(&branch_file).await.unwrap(),
+                "the stale write must not resurrect a deleted branch"
+            );
+        } else {
+            let current = branches.get("dev").await.unwrap();
+            assert_eq!(current.manifest_size, 12);
+            assert_eq!(current.metadata, metadata);
+        }
+    }
+
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    #[rstest]
+    #[cfg_attr(
+        feature = "gcp",
+        case::gcs("gs://bucket/table", "x-goog-if-generation-match", "17")
+    )]
+    #[cfg_attr(
+        feature = "azure",
+        case::azure("az://container/table", "if-match", "\"write-17\"")
+    )]
+    #[tokio::test]
+    async fn test_stale_branch_update_after_cloud_delete(
+        #[case] uri: &str,
+        #[case] condition: &str,
+        #[case] validator: &str,
+    ) {
+        let server = MockServer::start().await;
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("google_base_url".into(), server.uri()),
+                    ("google_storage_token".into(), "token".into()),
+                    ("azure_storage_account_name".into(), "account".into()),
+                    ("azure_storage_endpoint".into(), server.uri()),
+                    ("azure_skip_signature".into(), "true".into()),
+                    ("allow_http".into(), "true".into()),
+                    ("use_opendal".into(), "false".into()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let (store, base) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            uri,
+            &params,
+        )
+        .await
+        .unwrap();
+        let root = BranchLocation {
+            path: base,
+            uri: uri.to_string(),
+            branch: None,
+        };
+        let refs = Refs::new(
+            store.clone(),
+            Arc::new(ConditionalPutCommitHandler),
+            root.clone(),
+        );
+        let branches = refs.branches();
+        let branch_file = branches.contents_path(&root.path, "dev");
+        let contents = serde_json::to_vec(&BranchContents {
+            parent_branch: None,
+            identifier: BranchIdentifier::main(),
+            parent_version: 1,
+            create_at: 0,
+            manifest_size: 12,
+            metadata: HashMap::new(),
+        })
+        .unwrap();
+
+        let metadata = ResponseTemplate::new(200)
+            .insert_header("last-modified", "Tue, 05 Nov 2024 15:01:15 GMT")
+            .insert_header("etag", "\"write-17\"")
+            .insert_header("x-goog-generation", "17");
+        let exists = Arc::new(AtomicBool::new(true));
+        let head_exists = exists.clone();
+        let head = metadata
+            .clone()
+            .insert_header("content-length", contents.len().to_string());
+        Mock::given(method("HEAD"))
+            .respond_with(move |_: &Request| {
+                if head_exists.load(AtomicOrdering::Relaxed) {
+                    head.clone()
+                } else {
+                    ResponseTemplate::new(404)
+                }
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(metadata.set_body_bytes(contents))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(header(condition, validator))
+            .respond_with(ResponseTemplate::new(412))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let put_exists = exists.clone();
+        Mock::given(method("PUT"))
+            .respond_with(move |_: &Request| {
+                put_exists.store(true, AtomicOrdering::Relaxed);
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"write-18\"")
+                    .insert_header("x-goog-generation", "18")
+            })
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        let (mut stale, update) = branches.read_for_update("dev").await.unwrap();
+        // Model a peer removing the object after we captured its generation.
+        exists.store(false, AtomicOrdering::Relaxed);
+        assert!(!store.exists(&branch_file).await.unwrap());
+
+        stale.metadata = HashMap::from([("owner".to_string(), "stale".to_string())]);
+        let result = update.write(&store, "dev", &stale).await;
+        assert!(
+            matches!(&result, Err(Error::RefConflict { .. })),
+            "{result:?}"
+        );
+        assert!(result.unwrap_err().to_string().contains("dev"));
+        assert!(!store.exists(&branch_file).await.unwrap());
     }
 }
