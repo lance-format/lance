@@ -370,3 +370,42 @@ def test_rejects_invalid_arrow_query_vectors(vector_dataset, query, message):
         vector_dataset.scanner(nearest=nearest)
     with pytest.raises(ValueError, match=message):
         vector_dataset._ds.scanner(nearest=nearest)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        np.array([3, -2], dtype=np.int8),
+        np.array([3, -2], dtype=np.int64),
+        [3, -2],
+        pa.array([3, -2], type=pa.int8()),
+    ],
+    ids=["numpy_int8", "numpy_int64", "list", "pa_int8"],
+)
+def test_nearest_on_int8_vectors(tmp_path, query):
+    dataset = lance.write_dataset(
+        pa.table(
+            {
+                "id": [1, 2, 3],
+                "vector": pa.array(
+                    [[0, 0], [3, -1], [-5, 4]], type=pa.list_(pa.int8(), 2)
+                ),
+            }
+        ),
+        tmp_path / "int8_vectors",
+    )
+    result = dataset.to_table(
+        columns=["id"], nearest={"column": "vector", "q": query, "k": 2}
+    )
+    assert result["id"].to_pylist() == [2, 1]
+    assert result["_distance"].to_pylist() == [1.0, 13.0]
+
+    batch = dataset.to_table(
+        columns=["id"],
+        nearest={"column": "vector", "q": np.array([query, [-5, 4]]), "k": 1},
+    )
+    assert batch["query_index"].to_pylist() == [0, 1]
+    assert batch["id"].to_pylist() == [2, 3]
+
+    with pytest.raises(pa.ArrowInvalid):
+        dataset.to_table(nearest={"column": "vector", "q": [0.5, 1.0], "k": 1})

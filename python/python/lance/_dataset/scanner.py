@@ -553,8 +553,11 @@ def _coerce_query_vector(
                     "All query vectors must have the same length, "
                     f"but got {dim} and {len(q)}"
                 )
-            multivector_query.append(_coerce_query_vector(q)[0])
-        query = pa.array(multivector_query, type=pa.list_(pa.float32()))
+            multivector_query.append(
+                _coerce_query_vector(q, target_element_type=target_element_type)[0]
+            )
+        value_type = multivector_query[0].type if multivector_query else pa.float32()
+        query = pa.array(multivector_query, type=pa.list_(value_type))
         return (query, dim)
 
     if isinstance(query, pa.Scalar):
@@ -587,6 +590,11 @@ def _coerce_query_vector(
                 "query vector must be list-like or pa.FloatingPointArray "
                 f"but received {query.type}"
             )
+
+    # Int8 vector columns only accept Int8 queries, so convert integral values
+    # back; a safe cast rejects values that are fractional or out of range.
+    if target_element_type is not None and pa.types.is_int8(target_element_type):
+        query = query.cast(target_element_type)
 
     return (query, len(query))
 
