@@ -105,6 +105,7 @@ use crate::dataset::transaction::{Operation, Transaction, UpdateMode};
 use crate::dataset::write::CommitBuilder;
 use crate::index::scalar::IndexDetails;
 use crate::index::scalar_logical::{load_named_scalar_segments, open_scalar_index_segments};
+use crate::index::segment::segment_has_btree_details;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
 
 /// Default of [`CompactSsTablesByReference::max_batch_sstables`].
@@ -191,6 +192,11 @@ pub struct IndexAdoptionOutcomes {
     pub failed: usize,
     /// Commit attempts after the first.
     pub retries: u32,
+    /// Committed segments merged with the pass's own into one segment, to keep
+    /// a B-tree index within its segment bound.
+    pub merged_segments: usize,
+    /// Milliseconds spent merging them.
+    pub merge_ms: u64,
 }
 
 /// Milliseconds a pass spent in each step. Steps that repeat on a commit
@@ -2226,8 +2232,20 @@ mod roaring_treemap_bytes {
 }
 
 /// Commit attempts of an index adoption after the first. A same-name
-/// `CreateIndex` from a concurrent catch-up is a retryable conflict.
+/// `CreateIndex` conflicts only when it covers one of the adopted fragments or
+/// removed a segment the adoption merges.
 const MAX_INDEX_ADOPTION_RETRIES: u32 = 3;
+
+/// Segments an adoption keeps a B-tree index at: when its segment would make
+/// one more, it merges with the smallest segments.
+const MAX_ADOPTED_INDEX_SEGMENTS: usize = 8;
+
+/// Segments an adoption merges with its own at a time, so one merge frees
+/// several slots.
+const ADOPTED_SEGMENT_MERGE_BATCH: usize = 4;
+
+/// Rows a merged segment may reach; a segment it cannot join is left alone.
+const ADOPTED_SEGMENT_TARGET_ROWS: u64 = 100_000_000;
 
 /// Adopt each SSTable index segment that is compatible with a base index
 /// segment of the same name -- same type, details, and version -- by remapping
@@ -2389,14 +2407,38 @@ async fn adopt_index_segments(
         if pending.is_empty() {
             return Ok(None);
         }
+        let mut new_indices = Vec::new();
+        let mut removed_indices = Vec::new();
+        for (name, (_, segments)) in &pending {
+            // A retry appends only: the conflict may have been a concurrent
+            // merge of the segments this one read.
+            let merge = if outcomes.retries == 0 {
+                let step = Instant::now();
+                let merge = merge_smallest(&dataset, &latest_indices, name, segments).await;
+                if matches!(merge, Ok(Some(_))) {
+                    outcomes.merge_ms += elapsed_ms(step);
+                }
+                merge.unwrap_or_else(|error| {
+                    warn!("merging adopted index segments of {name} failed; appending: {error}");
+                    None
+                })
+            } else {
+                None
+            };
+            match merge {
+                Some((merged, inputs)) => {
+                    outcomes.merged_segments += inputs.len();
+                    new_indices.push(merged);
+                    removed_indices.extend(inputs);
+                }
+                None => new_indices.extend(segments.iter().cloned()),
+            }
+        }
         let transaction = Transaction::new(
             dataset.manifest().version,
             Operation::CreateIndex {
-                new_indices: pending
-                    .values()
-                    .flat_map(|(_, segments)| segments.iter().cloned())
-                    .collect(),
-                removed_indices: vec![],
+                new_indices,
+                removed_indices,
             },
             None,
         );
@@ -2412,6 +2454,9 @@ async fn adopt_index_segments(
                 return Ok(Some((count, committed.manifest().version)));
             }
             Err(error) if is_conflict(&error) && outcomes.retries < MAX_INDEX_ADOPTION_RETRIES => {
+                if outcomes.retries == 0 {
+                    outcomes.merged_segments = 0;
+                }
                 outcomes.retries += 1;
                 dataset.checkout_latest().await?;
             }
@@ -2421,6 +2466,75 @@ async fn adopt_index_segments(
             }
         }
     }
+}
+
+/// The committed segments of B-tree index `name` to merge with the pass's
+/// segment, and the merged segment. When the pass's segment would leave the
+/// index above [`MAX_ADOPTED_INDEX_SEGMENTS`], it merges with the smallest
+/// compatible segments: [`ADOPTED_SEGMENT_MERGE_BATCH`] of them, or as many as
+/// the bound needs, while the merged rows stay within
+/// [`ADOPTED_SEGMENT_TARGET_ROWS`]. Segments of another index version or other
+/// details, or without a fragment bitmap, are left alone.
+async fn merge_smallest(
+    dataset: &Dataset,
+    latest_indices: &[IndexMetadata],
+    name: &str,
+    own: &[IndexMetadata],
+) -> Result<Option<(IndexMetadata, Vec<IndexMetadata>)>> {
+    let [own] = own else {
+        return Ok(None);
+    };
+    let segments: Vec<&IndexMetadata> = latest_indices
+        .iter()
+        .filter(|segment| segment.name == name)
+        .collect();
+    if !segment_has_btree_details(own) || segments.len() < MAX_ADOPTED_INDEX_SEGMENTS {
+        return Ok(None);
+    }
+    let rows: HashMap<u32, u64> = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .filter_map(|fragment| {
+            Some((
+                u32::try_from(fragment.id).ok()?,
+                fragment.physical_rows? as u64,
+            ))
+        })
+        .collect();
+    let rows_of = |segment: &IndexMetadata| -> u64 {
+        segment.fragment_bitmap.as_ref().map_or(0, |bitmap| {
+            bitmap.iter().filter_map(|id| rows.get(&id)).sum()
+        })
+    };
+    let mut candidates: Vec<(u64, &IndexMetadata)> = segments
+        .iter()
+        .filter(|segment| {
+            segment.fields == own.fields
+                && segment.index_version == own.index_version
+                && segment.index_details == own.index_details
+                && segment.fragment_bitmap.is_some()
+        })
+        .map(|segment| (rows_of(segment), *segment))
+        .collect();
+    candidates.sort_by_key(|(rows, segment)| (*rows, segment.uuid));
+    let wanted = ADOPTED_SEGMENT_MERGE_BATCH.max(segments.len() + 1 - MAX_ADOPTED_INDEX_SEGMENTS);
+    let mut merged_rows = rows_of(own);
+    let mut inputs = Vec::new();
+    for (rows, segment) in candidates.into_iter().take(wanted) {
+        match merged_rows.checked_add(rows) {
+            Some(total) if total <= ADOPTED_SEGMENT_TARGET_ROWS => merged_rows = total,
+            _ => break,
+        }
+        inputs.push(segment.clone());
+    }
+    if inputs.is_empty() {
+        return Ok(None);
+    }
+    let mut sources = inputs.clone();
+    sources.push(own.clone());
+    let merged = dataset.merge_existing_index_segments(sources).await?;
+    Ok(Some((merged, inputs)))
 }
 
 /// Id the commit gave the fragment that adopted `data_file`.

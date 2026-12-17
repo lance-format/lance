@@ -17,7 +17,7 @@ use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::mem_wal::{CompactedSsTable, SsTable};
 use lance_index::optimize::OptimizeOptions;
-use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
 use lance_table::feature_flags::{FLAG_MEM_WAL_GENERATION_ROOT_BASES, MANAGED_BLOBS_META_KEY};
 use uuid::Uuid;
 
@@ -28,7 +28,7 @@ use crate::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched};
 use crate::dataset::{NewColumnTransform, WriteMode, WriteParams};
-use crate::index::DatasetIndexExt;
+use crate::index::{CreateIndexBuilder, DatasetIndexExt};
 
 fn base_schema() -> Arc<ArrowSchema> {
     let id = Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
@@ -1208,6 +1208,283 @@ async fn test_adoption_commutes_with_an_earlier_merge() {
 #[tokio::test]
 async fn test_a_merge_commutes_with_an_earlier_adoption() {
     adoption_against_a_merge(false).await;
+}
+
+#[tokio::test]
+async fn test_adoption_keeps_a_btree_index_within_its_segment_bound() {
+    let fixture = Fixture::new(&[1]).await;
+    fixture.index_names().await;
+    let mut rows = vec![(1, "base_1".to_string())];
+    for generation in 1..=8u64 {
+        let id = generation as i32 + 1;
+        let name = format!("gen{generation}_{id}");
+        let sstable = fixture.sstable(generation, &[(id, Some(&name))]).await;
+        let outcome = fixture.compact(vec![sstable]).await.unwrap();
+        let CompactByReferenceOutcome::Committed(stats) = outcome else {
+            panic!("expected a commit, got {outcome:?}");
+        };
+        rows.push((id, name));
+        // The eighth pass would make nine segments, so it merges with the
+        // four smallest.
+        let (merged, segments) = if generation == 8 {
+            (4, 5)
+        } else {
+            (0, generation as usize + 1)
+        };
+        assert_eq!(stats.index_adoption.adopted, 1);
+        assert_eq!(stats.index_adoption.merged_segments, merged, "{generation}");
+        let base = fixture.base().await;
+        assert_eq!(
+            base.load_indices_by_name("name_idx").await.unwrap().len(),
+            segments,
+            "{generation}"
+        );
+    }
+    let rows: Vec<(i32, &str)> = rows.iter().map(|(id, name)| (*id, name.as_str())).collect();
+    assert_indexed_once(&fixture.base().await, &rows).await;
+}
+
+/// A segment whose only fragment was deleted whole covers no live rows, so it
+/// is the smallest and merges first; the merge must not fail on it, or every
+/// later adoption would try it again.
+#[tokio::test]
+async fn test_adoption_merges_a_segment_whose_fragment_is_gone() {
+    let fixture = Fixture::new(&[1]).await;
+    fixture.index_names().await;
+    for id in 10..17 {
+        let mut late = fixture.append_unindexed(&[id]).await;
+        late.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    let mut base = (*fixture.base().await).clone();
+    base.delete("id = 10").await.unwrap();
+
+    let sstable = fixture.sstable(1, &[(3, Some("gen1_3"))]).await;
+    let outcome = fixture.compact(vec![sstable]).await.unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.index_adoption.adopted, 1);
+    assert_eq!(stats.index_adoption.merged_segments, 4);
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_idx").await.unwrap().len(),
+        5
+    );
+    let mut rows = vec![(1, "base_1".to_string()), (3, "gen1_3".to_string())];
+    rows.extend((11..17).map(|id| (id, format!("late_{id}"))));
+    let rows: Vec<(i32, &str)> = rows.iter().map(|(id, name)| (*id, name.as_str())).collect();
+    assert_indexed_once(&base, &rows).await;
+}
+
+#[tokio::test]
+async fn test_adoption_appends_when_its_merge_loses_a_race() {
+    let fixture = Fixture::new(&[1]).await;
+    fixture.index_names().await;
+    let mut rows = vec![(1, "base_1".to_string())];
+    for id in 10..17 {
+        let mut late = fixture.append_unindexed(&[id]).await;
+        late.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        rows.push((id, format!("late_{id}")));
+    }
+    let mut merger = (*fixture.base().await).clone();
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3"))])
+        .await;
+    rows.push((3, "gen1_3".to_string()));
+    // The adoption reads eight segments and would merge four of them with
+    // its own. A merge of all eight lands first, so the adoption conflicts
+    // and retries as a plain append.
+    merger
+        .optimize_indices(&OptimizeOptions::merge(8).index_names(vec!["name_idx".to_string()]))
+        .await
+        .unwrap();
+
+    let outcomes = adopt_late(&plan, pass).await;
+    assert_eq!(outcomes.adopted, 1);
+    assert_eq!(outcomes.retries, 1);
+    assert_eq!(outcomes.merged_segments, 0);
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_idx").await.unwrap().len(),
+        2
+    );
+    let rows: Vec<(i32, &str)> = rows.iter().map(|(id, name)| (*id, name.as_str())).collect();
+    assert_indexed_once(&base, &rows).await;
+}
+
+/// A table whose `name` column has a B-tree and a full-text index, both
+/// maintained, with three full-text segments: the base rows', and one each for
+/// rows 5 and 6.
+async fn text_fixture() -> Fixture {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["name"],
+        IndexType::BTree,
+        Some("name_idx".to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    base.create_index(
+        &["name"],
+        IndexType::Inverted,
+        Some("name_fts".to_string()),
+        &InvertedIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    base.update_mem_wal_maintained_indexes(Some(vec![
+        "name_idx".to_string(),
+        "name_fts".to_string(),
+    ]))
+    .await
+    .unwrap();
+    for id in [5, 6] {
+        let mut late = fixture.append_unindexed(&[id]).await;
+        late.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    fixture
+}
+
+/// Rebuild `segments` of `name_fts` into one by tokenizing their fragments
+/// again, as a maintenance host consolidates small full-text segments.
+async fn consolidate_fts(dataset: &Dataset, segments: Vec<IndexMetadata>) -> Transaction {
+    let fragments: Vec<u32> = segments
+        .iter()
+        .flat_map(|segment| segment.fragment_bitmap.clone().unwrap())
+        .collect();
+    let mut builder = dataset.clone();
+    let rebuilt = CreateIndexBuilder::new(
+        &mut builder,
+        &["name"],
+        IndexType::Inverted,
+        &InvertedIndexParams::default(),
+    )
+    .name("name_fts".to_string())
+    .replace(true)
+    .fragments(fragments)
+    .execute_uncommitted()
+    .await
+    .unwrap();
+    Transaction::new(
+        dataset.manifest().version,
+        Operation::CreateIndex {
+            new_indices: vec![rebuilt],
+            removed_indices: segments,
+        },
+        None,
+    )
+}
+
+/// No fragment is in two segments of `name_fts`, and a full-text query for
+/// each row's id token finds exactly that row.
+async fn assert_text_indexed_once(base: &Dataset, ids: &[i32]) {
+    let mut covered = RoaringBitmap::new();
+    for segment in base.load_indices_by_name("name_fts").await.unwrap() {
+        let bitmap = segment.fragment_bitmap.clone().unwrap();
+        assert!(covered.is_disjoint(&bitmap), "{covered:?} and {bitmap:?}");
+        covered |= bitmap;
+    }
+    let fragments: RoaringBitmap = base
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.id() as u32)
+        .collect();
+    assert!(
+        fragments.is_subset(&covered),
+        "{fragments:?} and {covered:?}"
+    );
+    for id in ids {
+        let query = FullTextSearchQuery::new(id.to_string())
+            .with_column("name".to_string())
+            .unwrap();
+        let batch = base
+            .scan()
+            .full_text_search(query)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().to_vec(),
+            vec![*id],
+            "{id}"
+        );
+    }
+}
+
+/// Consolidating the small full-text segments and adopting a pass's segments
+/// commute in either order: they touch disjoint fragments and different
+/// segments of the index.
+#[rstest::rstest]
+#[case::consolidation_first(true)]
+#[case::adoption_first(false)]
+#[tokio::test]
+async fn test_fts_consolidation_commutes_with_adoption(#[case] consolidation_first: bool) {
+    let fixture = text_fixture().await;
+    let (plan, pass) = fixture
+        .commit_without_adoption(&[(3, Some("gen1_3"))])
+        .await;
+    let small: Vec<IndexMetadata> = pass
+        .load_indices_by_name("name_fts")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|segment| !segment.fragment_bitmap.as_ref().unwrap().contains(0))
+        .collect();
+    assert_eq!(small.len(), 2);
+    let consolidation = consolidate_fts(&pass, small).await;
+    let commit = |transaction| {
+        let pass = pass.clone();
+        async move {
+            CommitBuilder::new(Arc::new(pass))
+                .execute(transaction)
+                .await
+                .unwrap()
+        }
+    };
+
+    let outcomes = if consolidation_first {
+        commit(consolidation).await;
+        adopt_late(&plan, pass.clone()).await
+    } else {
+        let outcomes = adopt_late(&plan, pass.clone()).await;
+        commit(consolidation).await;
+        outcomes
+    };
+    assert_eq!(
+        outcomes,
+        IndexAdoptionOutcomes {
+            adopted: 2,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    assert_eq!(
+        base.load_indices_by_name("name_fts").await.unwrap().len(),
+        3
+    );
+    assert_text_indexed_once(&base, &[1, 2, 3, 5, 6]).await;
+    assert_indexed_once(
+        &base,
+        &[
+            (1, "base_1"),
+            (2, "base_2"),
+            (3, "gen1_3"),
+            (5, "late_5"),
+            (6, "late_6"),
+        ],
+    )
+    .await;
 }
 
 #[tokio::test]
