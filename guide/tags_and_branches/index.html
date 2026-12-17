@@ -492,6 +492,19 @@ New versions are created by writes (append/overwrite/index operations).</p>
 </div>
 </div>
 </div>
+<h3 id="replace-branch-metadata">Replace branch metadata<a class="headerlink" href="#replace-branch-metadata" title="Permanent link">&para;</a></h3>
+<p>Use <code>ds.branches.replace_metadata(branch, metadata)</code> in Python or
+<code>ds.branches().replaceMetadata(branch, metadata)</code> in Java to replace the branch's
+metadata map.</p>
+<p>With the native GCS or Azure backend and the default HTTP transport, Lance uses
+a conditional single PUT to replace the branch reference. The entire serialized
+reference, including its metadata, must fit within 5 MiB by default. Set
+<code>LANCE_INITIAL_UPLOAD_SIZE</code> in bytes before starting the process to configure the
+threshold.</p>
+<p>If the reference exceeds the threshold, Python raises <code>NotImplementedError</code> and
+Java throws <code>UnsupportedOperationException</code>. The message includes the threshold
+in bytes. Retry with smaller metadata, or store large values separately and keep
+references to them in the metadata map.</p>
 <h3 id="delete-a-branch">Delete a branch<a class="headerlink" href="#delete-a-branch" title="Permanent link">&para;</a></h3>
 <div class="tabbed-set tabbed-alternate" data-tabs="4:3"><input checked="checked" id="__tabbed_4_1" name="__tabbed_4" type="radio" /><input id="__tabbed_4_2" name="__tabbed_4" type="radio" /><input id="__tabbed_4_3" name="__tabbed_4" type="radio" /><div class="tabbed-labels"><label for="__tabbed_4_1">Python</label><label for="__tabbed_4_2">Rust</label><label for="__tabbed_4_3">Java</label></div>
 <div class="tabbed-content">
@@ -585,6 +598,7 @@ the source storage or forcibly deleting a source branch.</p>
       <a class="ld-toc__h2" href="#branches">Branches</a>
       <a class="ld-toc__h3" href="#create-and-checkout-branches">Create and checkout branches</a>
       <a class="ld-toc__h3" href="#list-branches">List branches</a>
+      <a class="ld-toc__h3" href="#replace-branch-metadata">Replace branch metadata</a>
       <a class="ld-toc__h3" href="#delete-a-branch">Delete a branch</a>
       <a class="ld-toc__h2" href="#shallow-clones-and-cleanup">Shallow clones and cleanup</a>
     </aside>
