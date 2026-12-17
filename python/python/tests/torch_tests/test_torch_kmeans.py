@@ -35,11 +35,21 @@ def test_kmeans():
     assert len(cnts) == 4  # all cluster has data
 
 
-def test_kmeans_fit_reversed_numpy_vectors():
-    data = np.array([[0, 0], [0, 2]], dtype="f")[::-1]
-    model = KMeans(1, seed=1, max_iters=1, device="cpu")
+@pytest.mark.parametrize(
+    "centroids,expected",
+    [
+        (None, [[4.5, 0.5]]),
+        (torch.tensor([[0.0, 2.0], [8.0, 0.0]]), [[0, 1], [9, 0]]),
+    ],
+    ids=["random", "preset"],
+)
+def test_kmeans_fit_reversed_numpy_vectors(centroids, expected):
+    data = np.array([[0, 0], [0, 2], [8, 0], [10, 0]], dtype="f")[::-1]
+    model = KMeans(
+        len(expected), centroids=centroids, seed=1, max_iters=1, device="cpu"
+    )
     model.fit(data)
-    assert model.centroids.tolist() == [[0, 1]]
+    assert model.centroids.tolist() == expected
 
 
 def test_kmeans_transform_reversed_numpy_vectors():
@@ -202,6 +212,32 @@ def test_torch_kmeans_nans(tmp_path: Path):
             assert part_ids[1] == -1
         else:
             assert part_ids[idx] != -1
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_transform_cpu_centroids_on_accelerator(metric):
+    centroids = torch.eye(2, device="cpu")
+    model = KMeans(2, metric=metric, centroids=centroids)
+
+    ids = model.transform(centroids.flip(0))
+
+    assert ids.device.type == preferred_device().type
+    assert ids.tolist() == [1, 0]
+    assert model.centroids is centroids
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_transform_with_inference_centroids(metric):
+    with torch.inference_mode():
+        centroids = torch.eye(2)
+    model = KMeans(2, metric=metric, centroids=centroids, device="cpu")
+    vectors = torch.tensor([[0.0, 1.0], [1.0, 0.0]], requires_grad=True)
+
+    ids = model.transform(vectors)
+    assert ids.tolist() == [1, 0]
+    vectors[ids].sum().backward()
+    assert torch.equal(vectors.grad, torch.ones_like(vectors))
 
 
 @pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])

@@ -1045,25 +1045,26 @@ impl Table {
         uri: &str,
         session: &TableSession,
         prefetched_tail: Option<PrefetchedManifestTail>,
+        on_manifest_open: fn(),
     ) -> Result<(Arc<Manifest>, Option<Arc<Vec<IndexMetadata>>>)> {
         let has_prefetched_tail = prefetched_tail.is_some();
         let read = ManifestRead::Ordinary(prefetched_tail.map_or(
             OrdinaryManifestRead::Storage,
             OrdinaryManifestRead::PrefetchedTail,
         ));
+        let load = async |location: &mut ManifestLocation, session: &TableSession| {
+            on_manifest_open();
+            Self::load_manifest_sections(object_store, location, uri, session, read).await
+        };
         if session.require_manifest_etag && manifest_location.e_tag.is_none() {
             // A live branch can reuse a deleted version number. Keep the manifest
             // and its inline transaction and index metadata out of the shared caches.
             let isolated = session.with_cache_identity(None);
-            let sections =
-                Self::load_manifest_sections(object_store, manifest_location, uri, &isolated, read)
-                    .await?;
+            let sections = load(manifest_location, &isolated).await?;
             return Ok((Arc::new(sections.manifest), None));
         }
         if manifest_location.size.is_none() {
-            let sections =
-                Self::load_manifest_sections(object_store, manifest_location, uri, session, read)
-                    .await?;
+            let sections = load(manifest_location, session).await?;
             return Ok((Arc::new(sections.manifest), sections.indices));
         }
         let metadata_cache = session.metadata_cache().for_dataset(uri);
@@ -1077,9 +1078,7 @@ impl Table {
                 return Ok((cached, None));
             }
         }
-        let sections =
-            Self::load_manifest_sections(object_store, manifest_location, uri, session, read)
-                .await?;
+        let sections = load(manifest_location, session).await?;
         let loaded = Arc::new(sections.manifest);
         if manifest_location.size.is_some()
             && (!session.require_manifest_etag || manifest_location.e_tag.is_some())
@@ -1106,7 +1105,7 @@ impl Table {
         session: &TableSession,
     ) -> Result<Arc<Manifest>> {
         let mut location = manifest_location.clone();
-        Self::get_manifest_with_tail(object_store, &mut location, uri, session, None)
+        Self::get_manifest_with_tail(object_store, &mut location, uri, session, None, || {})
             .await
             .map(|(manifest, _)| manifest)
     }
@@ -1122,7 +1121,18 @@ impl TableView<'_> {
             return Box::pin(snapshot.read_transaction(self.state, self.manifest.version)).await;
         }
         if let Some(snapshot) = self.state.catch_up_snapshot(self.manifest) {
-            return Ok(Some((*snapshot.transaction).clone()));
+            use crate::table::SnapshotTransaction;
+            return match &snapshot.transaction {
+                SnapshotTransaction::Loaded(tx) => Ok(Some((**tx).clone())),
+                SnapshotTransaction::Inline { reader, position } => {
+                    let tx: pb::Transaction = read_message(reader.as_ref(), *position).await?;
+                    Transaction::try_from(tx).map(Some)
+                }
+                SnapshotTransaction::Sidecar(Some(file)) => {
+                    self.state.read_transaction_file(file).await.map(Some)
+                }
+                SnapshotTransaction::Sidecar(None) => Ok(None),
+            };
         }
         let state = self.state;
         if state.manifest_location.version == self.manifest.version
@@ -1207,7 +1217,7 @@ impl TableView<'_> {
 
         // A fresh handle may have loaded its manifest before binding the branch
         // registration. Verify even the held manifest against the live location.
-        self.ensure_branch_exists_for_read().await?;
+        self.ensure_branch_exists().await?;
         let mut manifest_location = self
             .state
             .commit_handler
@@ -1267,7 +1277,7 @@ impl TableView<'_> {
             .state
             .read_transaction_from_storage(&manifest, &manifest_location)
             .await?;
-        self.ensure_branch_exists_for_read().await?;
+        self.ensure_branch_exists().await?;
 
         Ok((
             VersionTransaction {

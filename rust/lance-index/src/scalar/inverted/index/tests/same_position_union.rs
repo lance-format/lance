@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::atomic::AtomicUsize;
+
 use datafusion_common::DataFusionError;
 use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool, PeakRecordingPool};
 
 use super::*;
 use crate::scalar::inverted::FtsSearchMemory;
+use crate::scalar::inverted::compound::compound_search;
 use crate::scalar::inverted::index::partition::PostingLoadOptions;
-use crate::scalar::inverted::wand::PostingIterator;
+use crate::scalar::inverted::query::{BooleanQuery, FtsQuery, MatchQuery, Occur};
+use crate::scalar::inverted::wand::{MemberSplit, PostingIterator};
 
 /// Identifier surfaces whose analyzed forms share or almost share tokens. With
 /// the default `lower_case`, `hashmap` and `datatype` index the originals of
@@ -207,16 +211,31 @@ fn ranked(mut hits: RankedHits) -> RankedHits {
     hits
 }
 
-/// Compare the lazily iterated same-position group with the eager union on
-/// one generated corpus, for every query and limit, and check that pruned
-/// top-k results are the exhaustive ones. Returns the number of rows the
-/// unlimited searches found.
-async fn assert_same_position_union_matches_eager(
+/// The same index with each same-position group it loads counting in `probe`
+/// the seeks that find the group split.
+fn with_member_split_probe(index: &InvertedIndex, probe: &Arc<AtomicUsize>) -> Arc<InvertedIndex> {
+    let mut probed = index.clone();
+    probed.partitions = index
+        .partitions
+        .iter()
+        .map(|partition| {
+            Arc::new(InvertedPartition {
+                member_split_probe: Some(probe.clone()),
+                ..partition.as_ref().clone()
+            })
+        })
+        .collect();
+    Arc::new(probed)
+}
+
+/// Index `generate_same_position_corpus(seed)` as code with identifiers split
+/// and their originals kept, in `num_partitions` partitions of postings in
+/// blocks of `block_size`.
+async fn same_position_index(
     seed: u64,
     num_partitions: u64,
     block_size: usize,
-    phrase_slop: Option<u32>,
-) -> usize {
+) -> (Arc<InvertedIndex>, InvertedIndexParams) {
     let docs = generate_same_position_corpus(seed);
     let params = InvertedIndexParams::code()
         .split_identifiers(true)
@@ -233,9 +252,21 @@ async fn assert_same_position_union_matches_eager(
     // Every search reads its postings through this cache; without one, each of
     // the sweep's searches would decode them from the store again.
     let cache = LanceCache::with_capacity(1 << 24);
-    let lazy = InvertedIndex::load(store.clone(), None, &cache)
-        .await
-        .unwrap();
+    let index = InvertedIndex::load(store, None, &cache).await.unwrap();
+    (index, params)
+}
+
+/// Compare the lazily iterated same-position group with the eager union on
+/// one generated corpus, for every query and limit, and check that pruned
+/// top-k results are the exhaustive ones. Returns the number of rows the
+/// unlimited searches found.
+async fn assert_same_position_union_matches_eager(
+    seed: u64,
+    num_partitions: u64,
+    block_size: usize,
+    phrase_slop: Option<u32>,
+) -> usize {
+    let (lazy, params) = same_position_index(seed, num_partitions, block_size).await;
     let eager = with_eager_same_position_union(&lazy);
 
     let mut tokenizer = params.build().unwrap();
@@ -354,6 +385,56 @@ async fn test_phrase_same_position_union_matches_eager_union(
     assert!(num_hits > 0);
 }
 
+/// The rows and score bits of a compound `query` over `index` at `limit`.
+async fn compound_hits(
+    index: &Arc<InvertedIndex>,
+    query: &FtsQuery,
+    limit: Option<usize>,
+) -> RankedHits {
+    let (row_ids, scores) = compound_search(
+        std::slice::from_ref(index),
+        query,
+        &FtsSearchParams::new().with_limit(limit),
+        Arc::new(NoFilter),
+        Arc::new(NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+    row_ids
+        .into_iter()
+        .zip(scores.into_iter().map(f32::to_bits))
+        .collect()
+}
+
+/// Under a boolean query with MUST_NOT, the collector's floor reaches the AND
+/// leaf, whose group splits once the floor is positive, and the collector
+/// seeks the leaf with the split in force: rows, order and score bits must be
+/// the eager union's.
+#[rstest::rstest]
+#[case::one_partition(1)]
+#[case::two_partitions(2)]
+#[tokio::test]
+async fn test_member_split_matches_eager_union_under_a_boolean_query(#[case] num_partitions: u64) {
+    let (index, _) = same_position_index(2, num_partitions, 128).await;
+    let probe = Arc::new(AtomicUsize::new(0));
+    let split = with_member_split_probe(&index, &probe);
+    let eager = with_eager_same_position_union(&index);
+    for text in SAME_POSITION_QUERIES {
+        let leaf = FtsQuery::Match(MatchQuery::new(text.to_string()).with_operator(Operator::And));
+        let excluded = FtsQuery::Match(MatchQuery::new("self".to_owned()));
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, leaf),
+            (Occur::MustNot, excluded),
+        ]));
+        for limit in [Some(10), Some(1)] {
+            let split_hits = compound_hits(&split, &query, limit).await;
+            let eager_hits = compound_hits(&eager, &query, limit).await;
+            assert_eq!(split_hits, eager_hits, "query {query}, limit {limit:?}");
+        }
+    }
+    assert!(probe.load(Ordering::Relaxed) > 0, "no split seek");
+}
+
 /// Legacy plain posting lists still merge a position's alternatives up front,
 /// and the rescore reads that union's member frequencies too. On the released
 /// 0.27.0 index, `hulpy` reaches `happy` and `puppy` at edit distance 2, and
@@ -415,10 +496,10 @@ async fn test_legacy_plain_and_group_scores_match_or_expansions() {
 }
 
 /// A compressed same-position group keeps the slice of its member iterators
-/// for as long as the group lives and its members' query weights until the
-/// rescore. Both grow with the number of alternatives, so a finite pool must
-/// be charged for them while they live, and a pool one byte below the peak
-/// must refuse the query with an error.
+/// and the state of their split for as long as the group lives, and its
+/// members' query weights until the rescore. All grow with the number of
+/// alternatives, so a finite pool must be charged for them while they live,
+/// and a pool one byte below the peak must refuse the query with an error.
 #[rstest::rstest]
 #[case::and(None)]
 #[case::phrase(Some(0))]
@@ -496,16 +577,20 @@ async fn test_compressed_same_position_group_reserves_members_and_weights(
     assert_eq!(grouped_expansions.len(), 1);
     assert_eq!(grouped_expansions[0].query_weights.len(), NUM_ALTERNATIVES);
     // Each member and `beta` hold their block buffers and token, the group
-    // its token and the slice of its members, and the rescore an
-    // `Arc<[f32]>` of the members' query weights.
+    // its token, the slice of its members and the boxed state of their split
+    // (three lists of member indices, one entry per member each), and the
+    // rescore an `Arc<[f32]>` of the members' query weights.
     let block_bytes = 2 * params.posting_block_size() * size_of::<u32>();
     let token_bytes = (NUM_ALTERNATIVES + 1) * "baaa".len() + "beta".len();
+    let split_bytes = size_of::<MemberSplit>()
+        + NUM_ALTERNATIVES * (2 * size_of::<usize>() + size_of::<(f32, usize)>());
     let weight_bytes = 2 * size_of::<usize>() + NUM_ALTERNATIVES * size_of::<f32>();
     assert_eq!(
         pool.reserved(),
         (NUM_ALTERNATIVES + 1) * block_bytes
             + token_bytes
             + NUM_ALTERNATIVES * size_of::<PostingIterator>()
+            + split_bytes
             + weight_bytes
     );
     drop(postings);

@@ -655,18 +655,13 @@ class LsmVectorSearchPlanner:
         distance_type: Optional[str] = None,
         filter: Optional[str] = None,
     ) -> None:
-        kwargs = {}
-        if pk_columns is not None:
-            kwargs["pk_columns"] = pk_columns
-        if distance_type is not None:
-            kwargs["distance_type"] = distance_type
-        if filter is not None:
-            kwargs["filter"] = filter
         self._raw = _LsmVectorSearchPlanner(
             dataset._ds,
             [s._raw for s in shard_snapshots],
             vector_column,
-            **kwargs,
+            pk_columns=pk_columns,
+            distance_type=distance_type,
+            filter=filter,
         )
 
     def plan_search(

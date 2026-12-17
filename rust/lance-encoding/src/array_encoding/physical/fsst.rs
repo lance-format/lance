@@ -58,9 +58,21 @@ impl PageScheduler for FsstPageScheduler {
     }
 }
 
-struct FsstPageDecoder {
+pub struct FsstPageDecoder {
     inner_decoder: Box<dyn PrimitivePageDecoder>,
     decompressor: Arc<ParsedFsstDecompressor>,
+}
+
+impl FsstPageDecoder {
+    pub(crate) fn new(
+        inner_decoder: Box<dyn PrimitivePageDecoder>,
+        decompressor: Arc<ParsedFsstDecompressor>,
+    ) -> Self {
+        Self {
+            inner_decoder,
+            decompressor,
+        }
+    }
 }
 
 impl PrimitivePageDecoder for FsstPageDecoder {

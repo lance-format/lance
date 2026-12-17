@@ -194,8 +194,6 @@ impl ObjectStoreProvider for FileStoreProvider {
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations,
-            table_scope: None,
-            hf_revision_can_change: false,
             local_fsync,
             scheme: base_path.scheme().to_owned(),
             block_size,
@@ -401,6 +399,13 @@ mod tests {
         #[cfg(unix)]
         {
             symlink(&dataset, root.join("alias")).unwrap();
+            assert_eq!(
+                store
+                    .resolve_local_reference(&Path::from("alias/missing/empty.blob"))
+                    .await
+                    .unwrap(),
+                Some(canonical.join("missing/empty.blob"))
+            );
             assert_eq!(
                 store
                     .canonicalize_local_path(&Path::from("alias"))

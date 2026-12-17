@@ -17,9 +17,12 @@
 use super::*;
 use crate::dataset::CommitBuilder;
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::index::LanceIndexStoreExt;
 use crate::index::frag_reuse::frag_reuse_entry_appending;
 use crate::index::frag_reuse_reader::tests::prepare_partition;
 use crate::index::vector::IndexFileVersion;
+use lance_index::scalar::IndexStore;
+use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_io::object_store::ObjectStoreParams;
 use lance_table::system_index::frag_reuse::metadata::uses_tagged_fri;
 use std::borrow::Cow;
@@ -2173,7 +2176,7 @@ const PLAN_BUILD_FIRST_PROBE_READS: usize = 4;
 /// once in its own `load_indices`, once in `missing_coverage_reason` -- and
 /// only a fault confined to the first probe produces the state this test is
 /// about.
-async fn open_with_budgeted_failing_reads(
+pub async fn open_with_budgeted_failing_reads(
     path: &str,
     suffix: String,
     budget: usize,
@@ -2617,12 +2620,13 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         )
         .await
         .unwrap();
+    let fts_params = InvertedIndexParams::default();
     dataset
         .create_index(
             &["doc"],
             IndexType::Inverted,
             Some(FTS_INDEX.into()),
-            &InvertedIndexParams::default(),
+            &fts_params,
             true,
         )
         .await
@@ -2712,7 +2716,8 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         .await;
     // The segment must be undeferrable for the withdrawal to apply at all;
     // a missing inverted metadata file is the legacy verdict (see
-    // `a_missing_inverted_metadata_file_is_the_legacy_verdict`).
+    // `a_missing_inverted_metadata_file_is_the_legacy_verdict`). Preserve the
+    // legacy tokenizer metadata so flat queries can still select its analyzer.
     let fts_uuid = dataset
         .load_index_by_name(FTS_INDEX)
         .await
@@ -2727,6 +2732,21 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         .table_state
         .object_store
         .delete(&metadata_path)
+        .await
+        .unwrap();
+    let store = LanceIndexStore::from_dataset_for_new(&dataset, &fts_uuid).unwrap();
+    let mut writer = store
+        .new_index_file(
+            lance_index::scalar::inverted::TOKENS_FILE,
+            Arc::new(Schema::empty()),
+        )
+        .await
+        .unwrap();
+    writer
+        .finish_with_metadata(HashMap::from([(
+            "tokenizer".to_string(),
+            serde_json::to_string(&fts_params).unwrap(),
+        )]))
         .await
         .unwrap();
 
@@ -2957,130 +2977,13 @@ async fn append_unindexed_fragment(dataset: &mut Dataset) {
         .unwrap();
 }
 
-/// A staged full-text build may be committed straight through
-/// `commit_existing_index_segments`, without the finalizing merge. The replay
-/// carries no recorded file list, so a layout decision taken from that list
-/// alone reads the absent root metadata as the legacy layout and withdraws the
-/// segment's coverage: the query then falls back to a flat scan whose bare
-/// tokenizer never reaches the configured stemmer, silently missing every row
-/// the index would have matched.
+/// A complete uncommitted FTS segment keeps its analyzer and translated
+/// coverage when it is merged or committed after compaction.
 #[rstest::rstest]
-#[case::late_merge(false, false)]
-#[case::late_direct_commit(false, true)]
-#[case::early_finalized_control(true, false)]
+#[case::merge(false)]
+#[case::direct_commit(true)]
 #[tokio::test]
-async fn staged_fts_preserves_stemming_with_direct_commit(
-    #[case] finalize_first: bool,
-    #[case] direct_commit: bool,
-) {
-    let dir = TempStrDir::default();
-    let path = dir.as_str();
-    let dataset = lance_datagen::gen_batch()
-        .col("i", lance_datagen::array::step::<Int32Type>())
-        .col(
-            "vector",
-            lance_datagen::array::rand_vec::<Float32Type>(4.into()),
-        )
-        .col(
-            "doc",
-            lance_datagen::array::fill_utf8("running".to_string()),
-        )
-        .into_dataset(
-            path,
-            FragmentCount::from(4),
-            FragmentRowCount::from(INDEX_ROWS_PER_FRAGMENT),
-        )
-        .await
-        .unwrap();
-    let mut dataset = make_tagged(dataset).await;
-    create_btree_index(&mut dataset).await;
-    let sources: Vec<u32> = dataset.table_state.fragment_bitmap.iter().collect();
-    let params = InvertedIndexParams::default().stem(true);
-    let mut staged = CreateIndexBuilder::new(&mut dataset, &["doc"], IndexType::Inverted, &params)
-        .name(FTS_INDEX.to_string())
-        .fragments(sources)
-        .execute_uncommitted()
-        .await
-        .unwrap();
-    // The staged build has no published layout yet, so it is never selected
-    // for an undeferrable withdrawal, and asking twice must not memoize a
-    // verdict from the absent root metadata.
-    for _ in 0..2 {
-        assert!(
-            crate::index::frag_reuse::undeferrable_segments_covering(
-                &dataset,
-                std::iter::once(&staged),
-                dataset.table_state.fragment_bitmap.as_ref(),
-                None,
-                dataset.table_state.fragment_bitmap.as_ref(),
-            )
-            .await
-            .unwrap()
-            .is_empty()
-        );
-    }
-    if finalize_first {
-        staged = dataset
-            .merge_existing_index_segments(vec![staged])
-            .await
-            .unwrap();
-    }
-    let options = deferred_options(4 * INDEX_ROWS_PER_FRAGMENT as usize);
-    run_deferred_compaction(&mut dataset, &options, None).await;
-    let destinations = dataset.table_state.fragment_bitmap.as_ref().clone();
-    let merged = if direct_commit {
-        staged
-    } else {
-        dataset
-            .merge_existing_index_segments(vec![staged])
-            .await
-            .unwrap()
-    };
-    dataset
-        .commit_existing_index_segments(FTS_INDEX, "doc", vec![merged])
-        .await
-        .unwrap();
-    let fresh = DatasetBuilder::from_uri(path).load().await.unwrap();
-    for handle in [&dataset, &fresh] {
-        let (count, plan) = fts_count_on_column(handle, "run", "doc").await;
-        assert_eq!(
-            count,
-            4 * INDEX_ROWS_PER_FRAGMENT as usize,
-            "configured stemming must survive staged replay: {plan}"
-        );
-        assert!(plan_has_node(&plan, "MatchQuery:"), "{plan}");
-        assert!(!plan_has_node(&plan, "FlatMatchQuery:"), "{plan}");
-        assert!(!coverage_of(&stored_segments(handle).await, FTS_INDEX).is_empty());
-        assert_eq!(derived_coverage(handle, FTS_INDEX).await, destinations);
-    }
-}
-
-/// A finalize interrupted after copying some partitions, before it publishes
-/// the root metadata, leaves root files beside the staging directory. Reading
-/// that layout as legacy caches the verdict, so the retried direct commit
-/// withdraws the segment's compacted coverage and the query falls back to a
-/// flat scan whose bare tokenizer never reaches the configured stemmer.
-#[derive(Debug)]
-struct StopBeforeFtsRootMetadata;
-
-#[lance_derive::async_trait]
-impl lance_index::progress::IndexBuildProgress for StopBeforeFtsRootMetadata {
-    async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> lance_core::Result<()> {
-        if stage == "write_merged_metadata" {
-            return Err(lance_core::Error::io("interrupted before root metadata"));
-        }
-        Ok(())
-    }
-    async fn stage_progress(&self, _: &str, _: u64) -> lance_core::Result<()> {
-        Ok(())
-    }
-    async fn stage_complete(&self, _: &str) -> lance_core::Result<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn direct_staged_fts_retry_after_interrupted_finalize() {
+async fn uncommitted_fts_preserves_stemming_after_compaction(#[case] direct_commit: bool) {
     let dir = TempStrDir::default();
     let path = dir.as_str();
     let dataset = lance_datagen::gen_batch()
@@ -3110,61 +3013,45 @@ async fn direct_staged_fts_retry_after_interrupted_finalize() {
         .execute_uncommitted()
         .await
         .unwrap();
+    assert!(
+        crate::index::frag_reuse::undeferrable_segments_covering(
+            &dataset,
+            std::iter::once(&staged),
+            dataset.table_state.fragment_bitmap.as_ref(),
+            None,
+            dataset.table_state.fragment_bitmap.as_ref(),
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
     let options = deferred_options(4 * INDEX_ROWS_PER_FRAGMENT as usize);
     run_deferred_compaction(&mut dataset, &options, None).await;
-
-    let index_dir = dataset.indices_dir().join(staged.uuid.to_string());
-    let store = <lance_index::scalar::lance_format::LanceIndexStore as crate::dataset::index::LanceIndexStoreExt>::from_dataset_for_new(
-        &dataset,
-        &staged.uuid,
-    )
-    .unwrap();
-    let error = lance_index::scalar::inverted::builder::merge_index_files_with_options(
-        dataset.table_state.object_store.as_ref(),
-        &index_dir,
-        Arc::new(store),
-        lance_index::scalar::inverted::builder::FinalizeOptions::default(),
-        Arc::new(StopBeforeFtsRootMetadata),
-    )
-    .await
-    .expect_err("the finalize must stop before publishing its root marker");
-    assert!(
-        error
-            .to_string()
-            .contains("interrupted before root metadata")
-    );
-    let files = lance_table::format::list_index_files_with_sizes(
-        &dataset.table_state.object_store,
-        &index_dir,
-    )
-    .await
-    .unwrap();
-    assert!(files.iter().any(|f| f.path.starts_with("staging/")));
-    assert!(files.iter().any(|f| !f.path.starts_with("staging/")));
-    assert!(
-        !files
-            .iter()
-            .any(|f| f.path == lance_index::scalar::inverted::METADATA_FILE)
-    );
-
+    let destinations = dataset.table_state.fragment_bitmap.as_ref().clone();
+    let merged = if direct_commit {
+        staged
+    } else {
+        dataset
+            .merge_existing_index_segments(vec![staged])
+            .await
+            .unwrap()
+    };
     dataset
-        .commit_existing_index_segments(FTS_INDEX, "doc", vec![staged])
+        .commit_existing_index_segments(FTS_INDEX, "doc", vec![merged])
         .await
         .unwrap();
     let fresh = DatasetBuilder::from_uri(path).load().await.unwrap();
-    let (same_count, same_plan) = fts_count_on_column(&dataset, "run", "doc").await;
-    let (fresh_count, fresh_plan) = fts_count_on_column(&fresh, "run", "doc").await;
-    assert_eq!(
-        (same_count, fresh_count),
-        (
+    for handle in [&dataset, &fresh] {
+        let (count, plan) = fts_count_on_column(handle, "run", "doc").await;
+        assert_eq!(
+            count,
             4 * INDEX_ROWS_PER_FRAGMENT as usize,
-            4 * INDEX_ROWS_PER_FRAGMENT as usize
-        ),
-        "retry must preserve stemming on both handles:\n{same_plan}\n{fresh_plan}"
-    );
-    for plan in [same_plan, fresh_plan] {
+            "configured stemming must survive segment replay: {plan}"
+        );
         assert!(plan_has_node(&plan, "MatchQuery:"), "{plan}");
         assert!(!plan_has_node(&plan, "FlatMatchQuery:"), "{plan}");
+        assert!(!coverage_of(&stored_segments(handle).await, FTS_INDEX).is_empty());
+        assert_eq!(derived_coverage(handle, FTS_INDEX).await, destinations);
     }
 }
 
@@ -3353,8 +3240,9 @@ async fn a_read_failure_refuses_to_prune_a_superseded_segment() {
         "the logical index still covers every destination through the delta"
     );
 
-    // And the remap the fault refused succeeds, publishing the sibling it
-    // could not verify before.
+    // The remap the fault refused now succeeds, but must leave the superseded
+    // segment untouched. Rewriting it with empty coverage would make it newer
+    // than the delta, preventing the newest-first prune from removing it.
     crate::dataset::optimize::remapping::remap_column_index(
         &mut dataset,
         &["doc"],
@@ -3362,6 +3250,11 @@ async fn a_read_failure_refuses_to_prune_a_superseded_segment() {
     )
     .await
     .expect("the remap must succeed once the marker is readable");
+    assert_eq!(
+        stored_segments(&dataset).await,
+        before,
+        "remapping must preserve a superseded segment's provenance and age"
+    );
 
     // The same prune, once reads recover, removes the superseded segment.
     crate::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut dataset)

@@ -573,6 +573,35 @@ def test_shard_writer_lsm_scanner_includes_own_sstables(tmp_path):
             time.sleep(0.05)
 
 
+def test_shard_writer_lsm_scanner_skips_compacted_sstables(tmp_path):
+    # Two writers upsert the same key, and a compactor merges both SSTables
+    # into the base table. A writer reopened on that base must read the newer
+    # base value, not its own SSTable, which its manifest still lists.
+    ds_path = str(tmp_path / "base")
+    ds = lance.write_dataset(_lookup_table([0], "base"), ds_path, schema=_LOOKUP_SCHEMA)
+    ds.initialize_mem_wal()
+    dir_id = ds.mem_wal_index_details()["dir_id"]
+    shard_a, shard_b = str(uuid.uuid4()), str(uuid.uuid4())
+    with ds.mem_wal_writer(shard_a) as writer:
+        writer.put(_lookup_table([1], "a"))
+    with lance.dataset(ds_path).mem_wal_writer(shard_b) as writer:
+        writer.put(_lookup_table([1], "b"))
+
+    for shard_id, prefix in ((shard_a, "a"), (shard_b, "b")):
+        (
+            lance.dataset(ds_path)
+            .merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .mark_sstables_as_compacted([CompactedSsTable(shard_id, 1)], dir_id)
+            .execute(_lookup_table([1], prefix))
+        )
+
+    with lance.dataset(ds_path).mem_wal_writer(shard_a) as writer:
+        rows = writer.lsm_scanner().to_table().sort_by("id").to_pylist()
+    assert rows == [{"id": 0, "name": "base_0"}, {"id": 1, "name": "b_1"}]
+
+
 def test_shard_writer_lsm_scanner_reads_frozen_memtables(tmp_path):
     """A row is readable from the moment ``put`` returns.
 
@@ -902,11 +931,17 @@ def _vector_search_table(ids):
     )
 
 
-def test_lsm_vector_search_filter_binding(tmp_path):
+@pytest.mark.parametrize("pk_columns", [None, ["id"]])
+@pytest.mark.parametrize("distance_type", [None, "l2"])
+def test_lsm_vector_search_filter_binding(tmp_path, pk_columns, distance_type):
     ds_path = str(tmp_path / "vec")
     ds = lance.write_dataset(
-        _vector_search_table(range(400)), ds_path, schema=_vector_search_schema()
+        _vector_search_table(range(400)),
+        ds_path,
+        schema=_vector_search_schema(),
+        max_rows_per_file=200,
     )
+    assert len(ds.get_fragments()) == 2
     ds.create_index(
         "vector",
         index_type="IVF_PQ",
@@ -916,7 +951,14 @@ def test_lsm_vector_search_filter_binding(tmp_path):
     )
     ds.initialize_mem_wal(maintained_indexes=["vector_idx"])
 
-    planner = LsmVectorSearchPlanner(ds, [], "vector", filter="id >= 200")
+    planner = LsmVectorSearchPlanner(
+        ds,
+        [],
+        "vector",
+        pk_columns=pk_columns,
+        distance_type=distance_type,
+        filter="id >= 200",
+    )
     query_id = 250
     query = pa.array([25.0, 25.1, 25.2, 25.3], type=pa.float32())
     table = planner.plan_search(query, k=20, nprobes=2, columns=["id"]).to_table()
@@ -925,6 +967,17 @@ def test_lsm_vector_search_filter_binding(tmp_path):
     assert ids, "filtered vector search should return at least one row"
     assert min(ids) >= 200
     assert query_id in ids, f"filtered vector search recall missed id={query_id}: {ids}"
+    expected_ids = set(
+        ds.to_table(
+            nearest={"column": "vector", "q": query, "k": 20, "use_index": False},
+            filter="id >= 200",
+            columns=["id"],
+        )
+        .column("id")
+        .to_pylist()
+    )
+    recall = len(expected_ids.intersection(ids)) / len(expected_ids)
+    assert recall >= 0.5
 
     with pytest.raises(ValueError, match="k must be positive"):
         planner.plan_search(query, k=0, nprobes=2, columns=["id"])

@@ -1917,7 +1917,15 @@ class LanceScanner(pa.dataset.Scanner):
             # pyarrow Scanner.take() also accepts pa.Array; list() on one
             # yields pyarrow Scalars, so normalize to python ints.
             indices = indices.to_pylist()
-        indices = list(indices)
+        elif (
+            type(indices) is getattr(sys.modules.get("numpy"), "ndarray", None)
+            and indices.ndim == 1
+            and indices.dtype.kind in "iu"
+        ):
+            # Iterating the array would box every position as a NumPy scalar.
+            indices = indices.tolist()
+        else:
+            indices = list(indices)
         if not indices:
             raise ValueError("take requires at least one index")
         if any(
@@ -2006,9 +2014,10 @@ class LanceScanner(pa.dataset.Scanner):
         max_bytes : int, optional
             Cap on each split's share, prorated by physical rows, of the
             sizes of the base data files holding a column the scan projects
-            or filters on. Overlay and deletion files are not counted, and
-            sizes come from the manifest without file IO. A split holds at
-            least one row, so its estimate can exceed this cap.
+            or filters on. The estimate excludes overlay files, deletion
+            files and separately stored Blob V2 payloads. Sizes come from
+            the manifest without file IO. A split holds at least one row,
+            so its estimate can exceed this cap.
 
         Returns
         -------

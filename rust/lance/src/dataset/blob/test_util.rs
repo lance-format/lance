@@ -46,6 +46,13 @@ pub fn managed_blob_schema(fields: Vec<Field>) -> Schema {
     )
 }
 
+pub fn unmanaged_blob_schema(fields: Vec<Field>) -> Schema {
+    Schema::new_with_metadata(
+        fields,
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "false".to_string())]),
+    )
+}
+
 pub struct BlobTestFixture {
     pub _test_dir: TempStrDir,
     pub dataset: Arc<Dataset>,
@@ -205,20 +212,10 @@ pub async fn create_multi_base_blob_v2_fixture(
     is_dataset_root: bool,
 ) -> MultiBaseBlobFixture {
     let test_dir = TempDir::default();
-    // A separate dataset root exercises an independently bound store. A
-    // data-only base can share the primary table store.
-    let primary_uri = if is_dataset_root {
-        url::Url::from_directory_path(test_dir.std_path().join("primary"))
-            .unwrap()
-            .to_string()
-    } else {
-        test_dir.path_str()
-    };
+    let primary_uri = test_dir.path_str();
     let base_dir = test_dir.std_path().join("blob_base");
     std::fs::create_dir_all(&base_dir).unwrap();
-    let base_uri = url::Url::from_directory_path(&base_dir)
-        .unwrap()
-        .to_string();
+    let base_uri = format!("file://{}", base_dir.display());
 
     let mut blob_builder = BlobArrayBuilder::new(2);
     blob_builder.push_bytes(payload.clone()).unwrap();
@@ -235,7 +232,7 @@ pub async fn create_multi_base_blob_v2_fixture(
         blob_column = blob_column.with_metadata(metadata);
     }
 
-    let schema = Arc::new(Schema::new(vec![
+    let schema = Arc::new(unmanaged_blob_schema(vec![
         Field::new("id", DataType::UInt32, false),
         blob_column,
     ]));

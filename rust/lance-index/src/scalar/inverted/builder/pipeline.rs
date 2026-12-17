@@ -42,8 +42,8 @@ mod merge;
 
 use super::{
     IndexFile, IndexStore, IndexWorker, IndexWorkerConfig, InnerBuilder, InvertedIndexBuilder,
-    InvertedListFormatVersion, PartitionWriteTarget, SendableRecordBatchStream, TailPartition,
-    WorkerOutput, document_coordinate_rank, resolve_num_workers,
+    InvertedListFormatVersion, SendableRecordBatchStream, TailPartition, WorkerOutput,
+    document_coordinate_rank, resolve_num_workers,
 };
 
 const QUEUE_UNIT_BYTES: u64 = 1024;
@@ -110,7 +110,6 @@ pub(super) async fn build(
     let worker_config = IndexWorkerConfig {
         with_position: builder.params.with_position,
         format_version: builder.format_version,
-        fragment_mask: builder.fragment_mask,
         token_set_format: builder.token_set_format,
         worker_memory_limit_bytes: config.run_memory_limit_bytes,
         single_doc_memory_limit_bytes: Some(config.run_memory_limit_bytes),
@@ -122,7 +121,6 @@ pub(super) async fn build(
     let ids = builder.partition_id_allocator();
     let tokenized = Arc::new(AtomicU64::new(0));
     let progress = builder.progress.clone();
-    let target = builder.partition_write_target();
     let store = store.clone_arc();
     let (runs, run_receiver) = RunSender::new(config);
     let stop = runs.stop.clone();
@@ -130,7 +128,6 @@ pub(super) async fn build(
     let final_merge = merge::FinalMerge::new(
         builder,
         store.clone(),
-        target,
         config.total_memory_bytes,
         Some(resolved_final_target_bytes),
         stop.clone(),
@@ -183,7 +180,6 @@ pub(super) async fn build(
             tasks.spawn(capture_compute_concurrency(consume_worker(
                 run_receiver.clone(),
                 store.clone(),
-                target,
                 config,
                 worker,
                 stop.clone(),
@@ -211,7 +207,7 @@ pub(super) async fn build(
         }));
 
         let (output, tails) = finish_workers(tasks, &stop).await?;
-        let output = finish_tails(output, tails, store, target, config, &stop).await?;
+        let output = finish_tails(output, tails, store, config, &stop).await?;
         final_merge.finish(output).await
     });
     let output = supervisor.await?;
@@ -581,7 +577,6 @@ async fn drain_pending_write_on_exit(pending_write: &mut Option<PendingWriteHand
 async fn consume_worker(
     receiver: Receiver<Run>,
     store: Arc<dyn IndexStore>,
-    target: PartitionWriteTarget,
     config: Config,
     worker: usize,
     stop: Stop,
@@ -662,13 +657,9 @@ async fn consume_worker(
                             let write_stop = stop.clone();
                             pending_write = Some(spawn(async move {
                                 let writing = Instant::now();
-                                let (id, written) = merge::write_run(
-                                    *previous,
-                                    write_store.as_ref(),
-                                    target,
-                                    &write_stop,
-                                )
-                                .await?;
+                                let (id, written) =
+                                    merge::write_run(*previous, write_store.as_ref(), &write_stop)
+                                        .await?;
                                 Ok((id, written, writing.elapsed().as_secs_f64()))
                             }));
                             incoming
@@ -698,8 +689,7 @@ async fn consume_worker(
                 pending_write = Some(spawn(async move {
                     let writing = Instant::now();
                     let (id, written) =
-                        merge::write_run(builder, write_store.as_ref(), target, &write_stop)
-                            .await?;
+                        merge::write_run(builder, write_store.as_ref(), &write_stop).await?;
                     Ok((id, written, writing.elapsed().as_secs_f64()))
                 }));
             }
@@ -748,7 +738,6 @@ async fn finish_tails(
     mut output: WorkerOutput,
     mut tails: Vec<InnerBuilder>,
     store: Arc<dyn IndexStore>,
-    target: PartitionWriteTarget,
     config: Config,
     stop: &Stop,
 ) -> Result<WorkerOutput> {
@@ -784,8 +773,7 @@ async fn finish_tails(
                 match outcome {
                     MergeOutcome::Merged(builder) => builder,
                     MergeOutcome::Full { previous, incoming } => {
-                        let (id, files) =
-                            merge::write_run(*previous, store.as_ref(), target, stop).await?;
+                        let (id, files) = merge::write_run(*previous, store.as_ref(), stop).await?;
                         output.files.extend(files);
                         output.partitions.push(id);
                         incoming
@@ -797,7 +785,7 @@ async fn finish_tails(
         if let Some(builder) =
             accumulated.take_if(|builder| builder.memory_size() >= config.output_target_bytes)
         {
-            let (id, files) = merge::write_run(builder, store.as_ref(), target, stop).await?;
+            let (id, files) = merge::write_run(builder, store.as_ref(), stop).await?;
             output.files.extend(files);
             output.partitions.push(id);
         }
@@ -805,7 +793,7 @@ async fn finish_tails(
     if !stop.is_cancelled()
         && let Some(builder) = accumulated
     {
-        let (id, files) = merge::write_run(builder, store.as_ref(), target, stop).await?;
+        let (id, files) = merge::write_run(builder, store.as_ref(), stop).await?;
         output.files.extend(files);
         output.partitions.push(id);
     }
@@ -894,15 +882,7 @@ mod tests {
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
-        let output = consume_worker(
-            receiver,
-            store,
-            PartitionWriteTarget::Final,
-            config,
-            0,
-            Stop::default(),
-        )
-        .await?;
+        let output = consume_worker(receiver, store, config, 0, Stop::default()).await?;
         producer.await??;
         assert_eq!(
             output.partitions.len() + usize::from(output.tail_partition.is_some()),
@@ -936,15 +916,7 @@ mod tests {
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
-        let output = finish_tails(
-            output,
-            tails,
-            store.clone(),
-            PartitionWriteTarget::Final,
-            config,
-            &stop,
-        )
-        .await?;
+        let output = finish_tails(output, tails, store.clone(), config, &stop).await?;
         assert_eq!(output.partitions.len(), 1);
         let docs = store
             .open_index_file(&super::super::doc_file_path(output.partitions[0]))
@@ -1086,17 +1058,10 @@ mod tests {
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
-        let error = consume_worker(
-            receiver,
-            store.clone(),
-            PartitionWriteTarget::Final,
-            config,
-            0,
-            stop,
-        )
-        .await
-        .err()
-        .expect("merging incompatible runs must fail");
+        let error = consume_worker(receiver, store.clone(), config, 0, stop)
+            .await
+            .err()
+            .expect("merging incompatible runs must fail");
         assert!(matches!(error, Error::Index { .. }), "{error}");
         assert!(error.to_string().contains("mismatched positions"));
         assert_eq!(
@@ -1223,15 +1188,7 @@ mod tests {
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
-        let output = consume_worker(
-            receiver,
-            store.clone(),
-            PartitionWriteTarget::Final,
-            config,
-            0,
-            Stop::default(),
-        )
-        .await?;
+        let output = consume_worker(receiver, store.clone(), config, 0, Stop::default()).await?;
         producer.await??;
         // All 7 runs (7 * 128 = 896 docs) must be accounted for across written
         // partitions and the remaining tail partition.

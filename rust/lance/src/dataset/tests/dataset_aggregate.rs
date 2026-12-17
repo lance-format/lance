@@ -9,6 +9,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int64Type};
 use arrow_array::{
     FixedSizeListArray, Float32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray,
+    record_batch,
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion_substrait::substrait::proto::{
@@ -29,15 +30,16 @@ use datafusion_substrait::substrait::proto::{
     rel::RelType,
     sort_field::SortKind,
 };
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_datafusion::exec::{LanceExecutionOptions, execute_plan};
 use lance_datagen::{array, gen_batch};
 use lance_table::format::Fragment;
 use prost::Message;
+use rstest::rstest;
 use tempfile::tempdir;
 
 use crate::Dataset;
-use crate::dataset::scanner::AggregateExpr;
+use crate::dataset::scanner::{AggregateExpr, SplitOptions};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, assert_plan_node_equals};
@@ -809,6 +811,120 @@ async fn test_aggregate_single_row() {
     assert_eq!(batch.column(1).as_primitive::<Int64Type>().value(0), 42); // SUM
     assert_eq!(batch.column(2).as_primitive::<Int64Type>().value(0), 42); // MIN
     assert_eq!(batch.column(3).as_primitive::<Int64Type>().value(0), 42); // MAX
+}
+
+#[rstest]
+#[case::global(false)]
+#[case::grouped(true)]
+#[tokio::test]
+async fn test_distinct_aggregate_splits_from_substrait(#[case] grouped: bool) {
+    let data = record_batch!(
+        ("k", Int32, [1, 1, 1, 2, 1, 1, 1, 2]),
+        ("x", Int32, [2, 4, 2, 2, 4, 12, 2, 2]),
+        (
+            "keep",
+            Boolean,
+            [true, false, true, false, true, true, true, false]
+        )
+    )
+    .unwrap();
+    let schema = data.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut measures = vec![count_star_measure(0)];
+    let mut names = vec!["rows".to_string()];
+    let mut extensions = Vec::new();
+    for (anchor, name) in ["count", "sum", "avg", "min", "max"]
+        .into_iter()
+        .enumerate()
+    {
+        extensions.push(agg_extension(anchor as u32, name));
+        let mut measure = simple_agg_measure(anchor as u32, 1);
+        measure.measure.as_mut().unwrap().invocation = AggregationInvocation::Distinct as i32;
+        measure.filter = Some(field_ref(2));
+        measures.push(measure);
+        names.push(format!("unique_{name}"));
+    }
+    let (keys, groups) = if grouped {
+        names.insert(0, "key".to_string());
+        (
+            vec![field_ref(0)],
+            vec![Grouping {
+                expression_references: vec![0],
+                ..Default::default()
+            }],
+        )
+    } else {
+        (vec![], vec![])
+    };
+    let bytes = create_aggregate_rel(measures, keys, groups, extensions, names);
+    let mut scan = dataset.scan();
+    scan.aggregate(AggregateExpr::substrait(bytes.as_slice()))
+        .unwrap();
+    let plan = scan
+        .plan_aggregate_splits(&SplitOptions {
+            max_rows: Some(4),
+            max_bytes: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(plan.splits().len(), 2);
+    let partials = stream::iter(plan.splits().to_vec())
+        .then(move |split| {
+            let mut worker = dataset.scan();
+            let bytes = bytes.clone();
+            async move {
+                worker.aggregate(AggregateExpr::substrait(bytes))?;
+                worker.execute_aggregate_split(&split).await
+            }
+        })
+        .try_flatten();
+    let expected = scan.try_into_batch().await.unwrap();
+    let output = plan
+        .merge(partials)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let merged = arrow::compute::concat_batches(&output[0].schema(), &output).unwrap();
+    let sort = |batch: &RecordBatch| {
+        let indices = arrow::compute::sort_to_indices(&batch["rows"], None, None).unwrap();
+        arrow::compute::take_record_batch(batch, &indices).unwrap()
+    };
+    let merged = sort(&merged);
+    assert_eq!(merged, sort(&expected));
+    assert_eq!(merged.num_rows(), if grouped { 2 } else { 1 });
+    let last = merged.num_rows() - 1;
+    assert_eq!(
+        merged["unique_count"]
+            .as_primitive::<Int64Type>()
+            .value(last),
+        3
+    );
+    assert_eq!(
+        merged["unique_sum"].as_primitive::<Int64Type>().value(last),
+        18
+    );
+    assert_eq!(
+        merged["unique_avg"]
+            .as_primitive::<Float64Type>()
+            .value(last),
+        6.
+    );
+    if grouped {
+        assert_eq!(
+            merged["unique_count"].as_primitive::<Int64Type>().value(0),
+            0
+        );
+        for name in ["unique_sum", "unique_avg", "unique_min", "unique_max"] {
+            assert!(merged[name].is_null(0));
+        }
+    }
 }
 
 #[tokio::test]

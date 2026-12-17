@@ -55,8 +55,9 @@ mod tests {
     use crate::format::DataFile;
     use crate::format::IndexMetadata;
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use crate::format::pb::fragment_reuse_index_details as pb_fri;
     use crate::transaction::action::test_support::frag_reuse::{
-        compaction, history, ordered, read_history, recorded, survivors, table,
+        ROWS, compaction, digest, history, ordered, read_history, recorded, survivors, table,
     };
     use crate::transaction::action::test_support::{apply_with_indices, one_column_file};
     use crate::transaction::action::{
@@ -112,6 +113,34 @@ mod tests {
             read_history(&indices).map(|(_, _, transitions)| sources(&transitions)),
             kept
         );
+    }
+
+    /// A version 0 history is trimmed by the legacy rule, as the dataset
+    /// cleanup trims it: a needed version keeps only the versions recorded
+    /// after it. The tagged rule would also keep the earlier version that
+    /// consumes its output.
+    #[test]
+    fn test_a_trim_of_a_v0_history_uses_the_legacy_rule() {
+        let version = |dataset_version, old: u64, new: u64| pb_fri::Version {
+            dataset_version,
+            groups: vec![pb_fri::Group {
+                changed_row_addrs: survivors(&[old], &[]),
+                old_fragments: vec![digest(old, ROWS)],
+                new_fragments: vec![digest(new, ROWS)],
+            }],
+        };
+        let entry = history(0, vec![version(10, 1, 2), version(20, 0, 1)], Vec::new());
+
+        let (_, indices) = apply_with_indices(
+            &table(3, false),
+            vec![trim()],
+            vec![segment("a", &[0]), entry],
+        )
+        .unwrap();
+
+        let (_, legacy_versions, _) = read_history(&indices).unwrap();
+        let stamps: Vec<u64> = legacy_versions.iter().map(|v| v.dataset_version).collect();
+        assert_eq!(stamps, [20]);
     }
 
     /// With nothing to drop the entry stands as it is, uuid and all.

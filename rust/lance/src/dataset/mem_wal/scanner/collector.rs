@@ -9,10 +9,12 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use lance_core::Result;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 use super::data_source::{FreshTierWatermark, LsmDataSource, LsmGeneration, ShardSnapshot};
 use crate::dataset::Dataset;
+use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::util::sstable_uri;
@@ -108,6 +110,10 @@ pub struct LsmDataSourceCollector {
     watermarks: HashMap<Uuid, FreshTierWatermark>,
     /// The MemWAL's `dir_id`; SSTables resolve under its directory.
     dir_id: String,
+    /// Per shard, the newest generation the base table already holds, read
+    /// once from its MemWAL index: the base table is a fixed version, so the
+    /// answer cannot change under this collector.
+    compacted_generations: OnceCell<HashMap<Uuid, u64>>,
 }
 
 impl LsmDataSourceCollector {
@@ -128,6 +134,7 @@ impl LsmDataSourceCollector {
             in_memory_memtables: HashMap::new(),
             watermarks: HashMap::new(),
             dir_id: String::new(),
+            compacted_generations: OnceCell::new(),
         }
     }
 
@@ -147,6 +154,7 @@ impl LsmDataSourceCollector {
             in_memory_memtables: HashMap::new(),
             watermarks: HashMap::new(),
             dir_id: String::new(),
+            compacted_generations: OnceCell::new(),
         }
     }
 
@@ -355,8 +363,35 @@ impl LsmDataSourceCollector {
     /// 2. SSTables per shard, ordered by generation
     /// 3. In-memory memtables per shard (active + frozen-awaiting-flush),
     ///    by shard id
+    ///
+    /// SSTables the base table already holds are listed too. A read scans
+    /// [`Self::collect_uncompacted`] instead.
     pub fn collect(&self) -> Result<Vec<LsmDataSource>> {
-        Ok(self.collect_sources(None))
+        Ok(self.collect_sources(None, &HashMap::new()))
+    }
+
+    /// Collect the data sources a read scans: [`Self::collect`] without the
+    /// SSTables already compacted into the base table.
+    ///
+    /// A compactor records the newest generation it merged from each shard in
+    /// the base table's MemWAL index, in the same commit as the rows. An
+    /// SSTable at or below that generation must not be read: its rows are in
+    /// the base table already, and since every SSTable generation outranks the
+    /// base table during deduplication, its older rows would hide newer base
+    /// rows with the same primary key, such as a later write from another
+    /// shard or a delete. Without a primary key its rows would appear twice.
+    ///
+    /// ```
+    /// # use lance::Result;
+    /// # use lance::dataset::mem_wal::scanner::LsmDataSourceCollector;
+    /// # async fn test(collector: &LsmDataSourceCollector) -> Result<()> {
+    /// let sources = collector.collect_uncompacted().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn collect_uncompacted(&self) -> Result<Vec<LsmDataSource>> {
+        let compacted = self.compacted_generations().await?;
+        Ok(self.collect_sources(None, compacted))
     }
 
     /// Collect data sources for specific shards only.
@@ -365,12 +400,47 @@ impl LsmDataSourceCollector {
     /// shards that cannot contain matching rows.
     ///
     /// The base table (when configured) is always included since it may
-    /// contain data from any shard (after merging).
+    /// contain data from any shard (after merging). Like [`Self::collect`],
+    /// this lists SSTables the base table already holds.
     pub fn collect_for_shards(&self, shard_ids: &HashSet<Uuid>) -> Result<Vec<LsmDataSource>> {
-        Ok(self.collect_sources(Some(shard_ids)))
+        Ok(self.collect_sources(Some(shard_ids), &HashMap::new()))
     }
 
-    fn collect_sources(&self, shard_ids: Option<&HashSet<Uuid>>) -> Vec<LsmDataSource> {
+    /// Per shard, the newest generation compacted into the base table.
+    ///
+    /// Empty without a base table, whose reads the caller owns elsewhere, and
+    /// when the base table's MemWAL has another `dir_id`: that record belongs
+    /// to a different MemWAL than these snapshots, even for a shard id reused
+    /// across the two.
+    async fn compacted_generations(&self) -> Result<&HashMap<Uuid, u64>> {
+        self.compacted_generations
+            .get_or_try_init(|| async {
+                let Some(base) = &self.base_table else {
+                    return Ok(HashMap::new());
+                };
+                let Some(details) = base.mem_wal_index_details().await? else {
+                    return Ok(HashMap::new());
+                };
+                if details.dir_id != self.dir_id {
+                    return Ok(HashMap::new());
+                }
+                let mut generations = HashMap::with_capacity(details.compacted_sstables.len());
+                for sstable in details.compacted_sstables {
+                    // The first entry wins, as in `compacted_generation_for_shard`.
+                    generations
+                        .entry(sstable.shard_id)
+                        .or_insert(sstable.generation);
+                }
+                Ok(generations)
+            })
+            .await
+    }
+
+    fn collect_sources(
+        &self,
+        shard_ids: Option<&HashSet<Uuid>>,
+        compacted_generations: &HashMap<Uuid, u64>,
+    ) -> Vec<LsmDataSource> {
         let mut sources = Vec::new();
         let includes_shard = |id: &Uuid| shard_ids.is_none_or(|ids| ids.contains(id));
 
@@ -385,8 +455,11 @@ impl LsmDataSourceCollector {
                 continue;
             }
 
+            let compacted_generation = compacted_generations.get(&snapshot.shard_id).copied();
             for sstable in &snapshot.sstables {
-                if !self.includes_sstable(&snapshot.shard_id, sstable.generation) {
+                if compacted_generation.is_some_and(|compacted| sstable.generation <= compacted)
+                    || !self.includes_sstable(&snapshot.shard_id, sstable.generation)
+                {
                     continue;
                 }
                 let path = self.resolve_sstable_path(&snapshot.shard_id, &sstable.path);

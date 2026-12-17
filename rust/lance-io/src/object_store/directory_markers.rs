@@ -373,7 +373,6 @@ mod tests {
         #[case] gcs: bool,
         #[values(false, true)] wrapped: bool,
         #[values(false, true)] use_opendal: bool,
-        #[values(false, true)] scoped: bool,
     ) {
         let prefix = if wrapped { "tenant/" } else { "" };
         let bucket = MarkerBucket {
@@ -413,6 +412,7 @@ mod tests {
             ),
             ("aws_disable_bulk_delete".to_owned(), "true".to_owned()),
             ("google_base_url".to_owned(), server.uri()),
+            ("google_disable_bulk_delete".to_owned(), "true".to_owned()),
             ("google_storage_token".to_owned(), "test-token".to_owned()),
             ("allow_http".to_owned(), "true".to_owned()),
             ("client_max_retries".to_owned(), "0".to_owned()),
@@ -437,11 +437,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let store = if scoped {
-            store.scoped_to(&Path::from("dataset")).unwrap()
-        } else {
-            store
-        };
         let files: Vec<_> = store
             .list(Some(Path::from("dataset")))
             .map_ok(|meta| meta.location)

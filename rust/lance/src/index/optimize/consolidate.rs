@@ -496,12 +496,12 @@ async fn plan_selection(
     let newest = selected.last().expect("a nonempty selection").clone();
     // An upgrade reads source rows, so it takes any segment it can open.
     if selection != Selection::Upgrade
-        && selected.iter().any(|segment| {
-            segment.base_id.is_some() || segment.index_version != newest.index_version
-        })
+        && selected
+            .iter()
+            .any(|segment| segment.index_version != newest.index_version)
     {
         return Err(Error::not_supported(
-            "consolidation requires local segments with matching on-disk versions",
+            "consolidation requires matching on-disk versions",
         ));
     }
     if let Some(reuse) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?

@@ -844,6 +844,12 @@ pub trait VectorStore: Send + Sync + Sized + Clone {
         None
     }
 
+    /// Borrow raw float vectors for `IVF_FLAT` canonical cross-ISA scoring.
+    #[doc(hidden)]
+    fn canonical_flat_vectors(&self) -> Option<&arrow_array::FixedSizeListArray> {
+        None
+    }
+
     /// Append Raw [RecordBatch] into the Storage.
     /// The storage implement will perform quantization if necessary.
     fn append_batch(&self, batch: RecordBatch, vector_column: &str) -> Result<Self>;
@@ -865,6 +871,20 @@ pub trait VectorStore: Send + Sync + Sized + Clone {
         _options: DistanceCalculatorOptions,
     ) -> Self::DistanceCalculator<'a> {
         self.dist_calculator(query, dist_q_c)
+    }
+
+    /// Create a cross-ISA bit-identical [DistCalculator] (`CanonicalF32x8NoFma`
+    /// non-FMA portable scalar arithmetic) for deterministic cursor pagination.
+    #[doc(hidden)]
+    fn dist_calculator_canonical_with_scratch<'a>(
+        &'a self,
+        query: ArrayRef,
+        dist_q_c: f32,
+        residual: Option<QueryResidual<'a>>,
+        f32_scratch: &'a mut Vec<f32>,
+        options: DistanceCalculatorOptions,
+    ) -> Self::DistanceCalculator<'a> {
+        self.dist_calculator_with_scratch(query, dist_q_c, residual, f32_scratch, options)
     }
 
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_>;

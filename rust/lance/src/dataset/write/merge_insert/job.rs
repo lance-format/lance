@@ -4,32 +4,31 @@
 use super::assign_action::{
     condition_reads_target, merge_insert_action, parse_delete_condition, parse_update_condition,
 };
-use super::inserted_rows::{KeyExistenceFilter, KeyExistenceFilterBuilder};
+use super::inserted_rows::KeyExistenceFilterBuilder;
 
+use super::exec::{
+    MergeInsertOutput, MergeInsertWriteResult, all_preserving_field_ids, take_exec_output,
+};
 use super::merger::{Merger, MergerCondition};
 use super::{
     DeduplicatingSourcePartitionStream, INDEXED_JOIN_BATCH_ROWS, MERGE_ACTION_COLUMN,
     MERGE_SOURCE_SENTINEL, MergeInsertAnalysis, MergeInsertBudget, MergeInsertJob,
-    MergeInsertWriteMode, MergeInsertWriteStrategy, MergeStats, PatchedFragments, SchemaComparison,
+    MergeInsertWriteMode, MergeInsertWriteStrategy, MergeStats, SchemaComparison,
     SourceDedupeBehavior, UncommittedMergeInsert, WhenMatched, WhenNotMatchedBySource,
     canonical_source_schema, check_source_schema, collect_merge_joins, created_blob_payloads, exec,
     fill_missing_target_columns, logical_plan, one_shot_provider, resolve_target_bases,
-    source_in_table_representation, target_blob_handling, uncommitted_transaction,
+    source_in_table_representation, target_blob_handling,
 };
 use super::{analysis, row_ids};
-use crate::dataset::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
-use crate::dataset::write::{
-    CommitBuilder, write_fragments_internal, write_fragments_internal_impl,
-};
+use crate::dataset::write::{CommitArtifacts, CommitBuilder, write_fragments_internal_impl};
 use crate::index::DatasetIndexExt;
 use crate::index::visibility::IndexVisibility;
 use crate::{
     Dataset,
     datafusion::dataframe::{LanceTableProvider, SessionContextExt},
     dataset::{
-        transaction::{Operation, Transaction},
         versions,
         write::merge_insert::logical_plan::{MergeInsertPlanner, WriteSink},
     },
@@ -93,10 +92,9 @@ use lance_file::version::ConcreteFileVersion;
 use lance_index::IndexCriteria;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata, RowIdMeta};
-use lance_table::io::deletion::deletion_file_path;
 use lance_table_runtime::write::representation::TableRepresentation;
 use lance_table_runtime::write::{
-    AppliedDeletions, apply_deletions, blob_write_comparison_schemas, writes_blob_v2,
+    DeletionWriteOptions, blob_write_comparison_schemas, write_deletions, writes_blob_v2,
 };
 use log::info;
 use roaring::RoaringTreemap;
@@ -162,6 +160,11 @@ fn check_complete_list_fields(
     Ok(())
 }
 
+struct MergeInsertAttemptData {
+    uncommitted: UncommittedMergeInsert,
+    artifacts: CommitArtifacts,
+}
+
 impl MergeInsertJob {
     /// Clone one execution attempt while preserving the spill manager owned by
     /// the surrounding retry loop.
@@ -170,6 +173,7 @@ impl MergeInsertJob {
             dataset: self.dataset.clone(),
             params: self.params.clone(),
             write_params: self.write_params.clone(),
+            transaction_properties: self.transaction_properties.clone(),
             spill_session_context: self.spill_session_context.clone(),
             spill_execution_options: self.spill_execution_options.clone(),
             uses_caller_runtime: self.uses_caller_runtime,
@@ -1106,12 +1110,12 @@ impl MergeInsertJob {
     ) -> Result<UncommittedMergeInsert> {
         let scope = OperationScope::start(ObservedOperation::MergeInsert, || None)?;
         let stage = scope.stages().start("execute");
-        let uncommitted = self
+        let data = self
             .execute_uncommitted_impl(provider, source_mode, None)
             .await?;
         stage.complete();
         scope.finish();
-        Ok(uncommitted)
+        Ok(data.uncommitted)
     }
 
     fn create_plan_join_type(&self) -> JoinType {
@@ -1437,12 +1441,7 @@ impl MergeInsertJob {
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
-    ) -> Result<(
-        Transaction,
-        MergeStats,
-        Option<RowAddrTreeMap>,
-        Option<KeyExistenceFilter>,
-    )> {
+    ) -> Result<MergeInsertOutput> {
         let task_context = if self.uses_caller_runtime {
             self.spill_session_context.task_ctx()
         } else {
@@ -1468,8 +1467,19 @@ impl MergeInsertJob {
 
         // Assert that the execution produces no output (this is a write operation)
         if let Some(batch) = stream.next().await {
-            let batch = batch?;
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(error) => {
+                    if let Some(payloads) = created_blob_payloads(plan.as_ref()) {
+                        payloads.delete_all().await;
+                    }
+                    return Err(error.into());
+                }
+            };
             if batch.num_rows() > 0 {
+                if let Some(payloads) = created_blob_payloads(plan.as_ref()) {
+                    payloads.delete_all().await;
+                }
                 return Err(Error::invalid_input(format!(
                     "Expected no output from write operation, got {} rows",
                     batch.num_rows()
@@ -1477,56 +1487,9 @@ impl MergeInsertJob {
             }
         }
 
-        // Extract merge stats from the execution plan
-        let (stats, transaction, affected_rows, inserted_rows_filter) = if let Some(full_exec) =
-            plan.downcast_ref::<exec::FullSchemaMergeInsertExec>()
-        {
-            let stats = full_exec.merge_stats().ok_or_else(|| {
-                Error::internal("Merge stats not available - execution may not have completed")
-            })?;
-            let transaction = full_exec.transaction().ok_or_else(|| {
-                Error::internal("Transaction not available - execution may not have completed")
-            })?;
-            let affected_rows = full_exec.affected_rows().map(RowAddrTreeMap::from);
-            let inserted_rows_filter = full_exec.inserted_rows_filter();
-            (stats, transaction, affected_rows, inserted_rows_filter)
-        } else if let Some(in_place_exec) = plan.downcast_ref::<exec::InPlaceMergeInsertExec>() {
-            let stats = in_place_exec.merge_stats().ok_or_else(|| {
-                Error::internal("Merge stats not available - execution may not have completed")
-            })?;
-            let transaction = in_place_exec.transaction().ok_or_else(|| {
-                Error::internal("Transaction not available - execution may not have completed")
-            })?;
-            // An in-place patch rewrites column data rather than only touching
-            // deletion files, so the affected rows cannot be expressed as a row
-            // address set (same reasoning as the legacy in-place path).
-            (stats, transaction, None, None)
-        } else if let Some(delete_exec) = plan.downcast_ref::<exec::DeleteOnlyMergeInsertExec>() {
-            let stats = delete_exec.merge_stats().ok_or_else(|| {
-                Error::internal("Merge stats not available - execution may not have completed")
-            })?;
-            let transaction = delete_exec.transaction().ok_or_else(|| {
-                Error::internal("Transaction not available - execution may not have completed")
-            })?;
-            let affected_rows = delete_exec.affected_rows().map(RowAddrTreeMap::from);
-            let Operation::Update {
-                inserted_rows_filter,
-                ..
-            } = &transaction.operation
-            else {
-                return Err(Error::internal(
-                    "Expected an update transaction for delete-only merge",
-                ));
-            };
-            let inserted_rows_filter = inserted_rows_filter.clone();
-            (stats, transaction, affected_rows, inserted_rows_filter)
-        } else {
-            return Err(Error::internal(
-                "Expected FullSchemaMergeInsertExec, InPlaceMergeInsertExec or DeleteOnlyMergeInsertExec",
-            ));
-        };
-
-        Ok((transaction, stats, affected_rows, inserted_rows_filter))
+        take_exec_output(plan.as_ref()).ok_or_else(|| {
+            Error::internal("Merge output not available - execution may not have completed")
+        })
     }
 
     /// Check if the merge insert operation can use the fast path (create_plan).
@@ -1830,14 +1793,52 @@ impl MergeInsertJob {
             .data)
     }
 
-    /// Build the uncommitted merge-insert transaction, using the v2 plan when
-    /// it supports the source and the legacy path otherwise.
+    /// Build the uncommitted merge-insert transaction and owned storage artifacts.
     async fn execute_uncommitted_impl(
         self,
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
-    ) -> Result<UncommittedMergeInsert> {
+    ) -> Result<MergeInsertAttemptData> {
+        let dataset = self.dataset.clone();
+        let params = self.params.clone();
+        let transaction_properties = self.transaction_properties.clone();
+        let output =
+            Box::pin(self.execute_uncommitted_output_impl(provider, source_mode, prepared_source))
+                .await?;
+        let artifacts = output.commit_artifacts();
+        let stats = output.stats.clone();
+        let affected_rows = output.affected_rows().cloned();
+        let inserted_rows_filter = output.inserted_rows_filter.clone();
+        let transaction = match output
+            .into_transaction(&dataset, &params, transaction_properties)
+            .await
+        {
+            Ok(tx) => tx,
+            Err(err) => {
+                artifacts
+                    .reclaim(&dataset.table_state.object_store, &dataset.table_state.base)
+                    .await;
+                return Err(err);
+            }
+        };
+        Ok(MergeInsertAttemptData {
+            uncommitted: UncommittedMergeInsert {
+                transaction,
+                affected_rows,
+                stats,
+                inserted_rows_filter,
+            },
+            artifacts,
+        })
+    }
+
+    async fn execute_uncommitted_output_impl(
+        self,
+        provider: Arc<dyn TableProvider>,
+        source_mode: SourceProviderMode,
+        prepared_source: Option<&PreparedSource>,
+    ) -> Result<MergeInsertOutput> {
         let provider = source_in_table_representation(
             provider,
             self.dataset.schema(),
@@ -1849,15 +1850,9 @@ impl MergeInsertJob {
         let can_use_fast_path = self.can_use_create_plan(provider.schema().as_ref()).await?;
 
         if can_use_fast_path {
-            let (transaction, stats, affected_rows, inserted_rows_filter) = self
+            return self
                 .execute_uncommitted_v2(provider, source_mode, prepared_source)
-                .await?;
-            return Ok(UncommittedMergeInsert {
-                transaction,
-                affected_rows,
-                stats,
-                inserted_rows_filter,
-            });
+                .await;
         }
 
         let target_bases_info = resolve_target_bases(&self.dataset, &self.params).await?;
@@ -1947,7 +1942,10 @@ impl MergeInsertJob {
         let is_delete_only = matches!(self.params.when_matched, WhenMatched::Delete)
             && !self.params.insert_not_matched;
 
-        let (operation, affected_rows, inserted_rows_filter) = if is_delete_only {
+        let mut cleanup_bases = target_bases_info.clone();
+        let mut created_blob_payloads = None;
+        let (write_result, inserted_rows_filter) = if is_delete_only {
+            cleanup_bases = None;
             // Consume the stream so the merger records the matched row ids in
             // `deleted_rows`; it produces no batches.
             let drained: Vec<RecordBatch> = stream.try_collect().await?;
@@ -1957,31 +1955,23 @@ impl MergeInsertJob {
                 Arc::into_inner(deleted_rows).unwrap().into_inner().unwrap(),
             );
 
-            let AppliedDeletions {
-                updated_fragments,
-                removed_fragment_ids,
-            } = apply_deletions(self.dataset.table_view(), &removed_row_addrs).await?;
+            let deletions = write_deletions(
+                self.dataset.table_view(),
+                &removed_row_addrs,
+                &DeletionWriteOptions::default(),
+            )
+            .await?;
 
-            let operation = Operation::Update {
-                removed_fragment_ids,
-                updated_fragments,
-                new_fragments: vec![],
-                fields_modified: vec![],
-                compacted_sstables: self.params.compacted_sstables.clone(),
-                mem_wal_dir_id: self.params.mem_wal_dir_id.clone(),
-                fields_for_preserving_frag_bitmap: full_schema
-                    .fields_pre_order()
-                    .map(|f| f.id as u32)
-                    .collect(),
-                update_mode: Some(RewriteRows),
-                inserted_rows_filter: None,
-                updated_fragment_offsets: None,
+            let write_result = MergeInsertWriteResult::RewriteRows {
+                deletions,
+                updated_fragments: Vec::new(),
+                inserted_fragments: Vec::new(),
+                fields_for_preserving_frag_bitmap: all_preserving_field_ids(full_schema),
+                affected_rows: Some(RowAddrTreeMap::from(removed_row_addrs)),
             };
-
-            let affected_rows = Some(RowAddrTreeMap::from(removed_row_addrs));
-            (operation, affected_rows, None)
+            (write_result, None)
         } else if !is_full_schema {
-            // Non-delete partial-schema merge: patch the provided columns into
+            // Non-delete partial-schema merge: rewrite the provided columns into
             // existing fragments in place. (Delete is handled above; a wider
             // full source takes the row-rewrite branch below.)
             if !matches!(
@@ -1991,106 +1981,58 @@ impl MergeInsertJob {
                 return Err(Error::not_supported_source("Deleting rows from the target table when there is no match in the source table is not supported when the source data has a different schema than the target data".into()));
             }
 
-            // We will have a different commit path here too, as we are modifying
-            // fragments rather than writing new ones
-            let PatchedFragments {
-                updated_fragments,
-                new_fragments,
-                fields_modified,
-                matched_offsets,
-                removed_fragment_ids,
-                moved_rows,
-            } = Self::update_fragments(
+            let blob_inventory = analysis::scope(&self.spill_session_context)
+                .map(|scope| scope.blobs.clone())
+                .unwrap_or_default();
+            let write_result = Self::update_fragments(
                 self.dataset.clone(),
                 stream,
                 target_bases_info,
                 &self.spill_session_context,
                 &self.spill_execution_options,
-                (
-                    self.dataset.manifest.version.saturating_add(1),
-                    self.params.write_version(&self.dataset),
-                ),
+                self.params.write_version(&self.dataset),
                 &self.params.on,
                 self.write_params.clone(),
                 self.params.write_mode == MergeInsertWriteMode::Auto,
+                blob_inventory.clone(),
             )
             .await?;
+            if !blob_inventory.is_empty() {
+                created_blob_payloads = Some(blob_inventory);
+            }
 
             let inserted_rows_filter = inserted_rows_filter
                 .lock()
                 .map_err(|_| Error::internal("Merge insert key filter lock poisoned"))?
                 .as_ref()
                 .map(KeyExistenceFilterBuilder::build);
-            let moved = moved_rows.is_some();
-            let operation = Operation::Update {
-                removed_fragment_ids,
-                updated_fragments,
-                new_fragments,
-                fields_modified,
-                compacted_sstables: self.params.compacted_sstables.clone(),
-                mem_wal_dir_id: self.params.mem_wal_dir_id.clone(),
-                // In-place column patches do not affect the preserving bitmap;
-                // moved rows do, as they do on the row-rewrite path.
-                fields_for_preserving_frag_bitmap: if moved {
-                    full_schema
-                        .fields_pre_order()
-                        .map(|f| f.id as u32)
-                        .collect()
-                } else {
-                    vec![]
-                },
-                update_mode: Some(if moved { RewriteRows } else { RewriteColumns }),
-                inserted_rows_filter: inserted_rows_filter.clone(),
-                // The version stamped above is a guess; carry the patched offsets
-                // so `build_manifest` can re-stamp them at the real commit
-                // version after a rebase.
-                updated_fragment_offsets: (!moved).then_some(matched_offsets),
-            };
-            // Patching rewrote the fragments, not just the deletion files, so
-            // there are no affected rows to report. Moving only added deletions.
-            (
-                operation,
-                moved_rows.map(RowAddrTreeMap::from),
-                inserted_rows_filter,
-            )
+            (write_result, inserted_rows_filter)
         } else {
-            let cleanup_bases = target_bases_info.clone();
+            let blob_inventory = analysis::scope(&self.spill_session_context)
+                .map(|scope| scope.blobs.clone())
+                .unwrap_or_default();
             // Bound the merge future's size as diagnostic writing adds another writer state.
-            let written = Box::pin(async {
-                if let Some(scope) = analysis::scope(&self.spill_session_context) {
-                    write_fragments_internal_impl(
-                        self.params.write_version(&self.dataset),
-                        Some(&self.dataset),
-                        self.dataset.table_state.object_store.clone(),
-                        &self.dataset.table_state.base,
-                        self.dataset.schema().clone(),
-                        from_datafusion_stream(stream),
-                        self.write_params.as_ref().clone(),
-                        target_bases_info,
-                        None,
-                        None,
-                        false,
-                        false,
-                        Some(scope.blobs.clone()),
-                        None,
-                    )
-                    .await
-                } else {
-                    write_fragments_internal(
-                        self.params.write_version(&self.dataset),
-                        Some(&self.dataset),
-                        self.dataset.table_state.object_store.clone(),
-                        &self.dataset.table_state.base,
-                        self.dataset.schema().clone(),
-                        stream,
-                        self.write_params.as_ref().clone(),
-                        target_bases_info,
-                    )
-                    .await
-                }
-            })
+            let written = Box::pin(write_fragments_internal_impl(
+                self.params.write_version(&self.dataset),
+                Some(&self.dataset),
+                self.dataset.table_state.object_store.clone(),
+                &self.dataset.table_state.base,
+                self.dataset.schema().clone(),
+                from_datafusion_stream(stream),
+                self.write_params.as_ref().clone(),
+                target_bases_info,
+                None,
+                None,
+                false,
+                false,
+                Some(blob_inventory.clone()),
+                None,
+            ))
             .await?;
             let (mut new_fragments, _) = written;
+            if !blob_inventory.is_empty() {
+                created_blob_payloads = Some(blob_inventory);
+            }
 
             // The new data files exist but are not committed yet; clean them up
             // (including files routed to target bases) if any later step fails.
@@ -2139,16 +2081,20 @@ impl MergeInsertJob {
                         &new_fragments,
                     )
                     .await;
+                    if let Some(payloads) = &created_blob_payloads {
+                        payloads.delete_all().await;
+                    }
                     return Err(e);
                 }
             };
 
-            let deletions_result =
-                apply_deletions(self.dataset.table_view(), &removed_row_addrs).await;
-            let AppliedDeletions {
-                updated_fragments: old_fragments,
-                removed_fragment_ids,
-            } = match deletions_result {
+            let deletions = match write_deletions(
+                self.dataset.table_view(),
+                &removed_row_addrs,
+                &DeletionWriteOptions::default(),
+            )
+            .await
+            {
                 Ok(v) => v,
                 Err(e) => {
                     cleanup_data_fragments(
@@ -2158,36 +2104,27 @@ impl MergeInsertJob {
                         &new_fragments,
                     )
                     .await;
+                    if let Some(payloads) = &created_blob_payloads {
+                        payloads.delete_all().await;
+                    }
                     return Err(e);
                 }
             };
 
-            // Commit updated and new fragments
             let inserted_rows_filter = inserted_rows_filter
                 .lock()
                 .map_err(|_| Error::internal("Merge insert key filter lock poisoned"))?
                 .as_ref()
                 .map(KeyExistenceFilterBuilder::build);
-            let operation = Operation::Update {
-                removed_fragment_ids,
-                updated_fragments: old_fragments,
-                new_fragments,
-                // On this path we only make deletions against updated_fragments and will not
-                // modify any field values.
-                fields_modified: vec![],
-                compacted_sstables: self.params.compacted_sstables.clone(),
-                mem_wal_dir_id: self.params.mem_wal_dir_id.clone(),
-                fields_for_preserving_frag_bitmap: full_schema
-                    .fields_pre_order()
-                    .map(|f| f.id as u32)
-                    .collect(),
-                update_mode: Some(RewriteRows),
-                inserted_rows_filter: inserted_rows_filter.clone(),
-                updated_fragment_offsets: None,
-            };
 
-            let affected_rows = Some(RowAddrTreeMap::from(removed_row_addrs));
-            (operation, affected_rows, inserted_rows_filter)
+            let write_result = MergeInsertWriteResult::RewriteRows {
+                deletions,
+                updated_fragments: Vec::new(),
+                inserted_fragments: new_fragments,
+                fields_for_preserving_frag_bitmap: all_preserving_field_ids(full_schema),
+                affected_rows: Some(RowAddrTreeMap::from(removed_row_addrs)),
+            };
+            (write_result, inserted_rows_filter)
         };
 
         let stats = Arc::into_inner(merge_statistics)
@@ -2195,13 +2132,13 @@ impl MergeInsertJob {
             .into_inner()
             .unwrap();
 
-        let transaction = Transaction::new(self.dataset.manifest.version, operation, None);
-
-        Ok(UncommittedMergeInsert {
-            transaction,
-            affected_rows,
-            stats,
+        Ok(MergeInsertOutput {
+            read_version: self.dataset.manifest.version,
+            write_result,
             inserted_rows_filter,
+            target_bases_info: cleanup_bases,
+            created_blob_payloads,
+            stats,
         })
     }
 
@@ -2437,7 +2374,7 @@ impl MergeInsertJob {
         let memory_pool = context.memory_pool().clone();
         let started = std::time::Instant::now();
         let span = tracing::info_span!("merge_insert_analysis", operation_id = %operation_id);
-        let (mut execution, mut stats, transaction, write_mode, mut joins) = if can_plan {
+        let (mut execution, mut stats, output, write_mode, mut joins) = if can_plan {
             if source_mode == SourceProviderMode::OneShot {
                 job.validate_source(provider.schema().as_ref())?;
             }
@@ -2457,21 +2394,16 @@ impl MergeInsertJob {
                 .instrument(span.clone())
                 .await?;
             scope.record_target_reads(plan.as_ref());
-            let stats = if let Some(node) = plan.downcast_ref::<exec::FullSchemaMergeInsertExec>() {
-                node.merge_stats()
-            } else if let Some(node) = plan.downcast_ref::<exec::InPlaceMergeInsertExec>() {
-                node.merge_stats()
-            } else {
-                plan.downcast_ref::<exec::DeleteOnlyMergeInsertExec>()
-                    .and_then(|node| node.merge_stats())
-            };
-            let transaction = uncommitted_transaction(plan.as_ref());
-            if let Some(payloads) = created_blob_payloads(plan.as_ref()) {
+            let output = take_exec_output(plan.as_ref());
+            let stats = output.as_ref().map(|output| output.stats.clone());
+            if output.is_none()
+                && let Some(payloads) = created_blob_payloads(plan.as_ref())
+            {
                 payloads.delete_all().instrument(span.clone()).await;
             }
-            (execution, stats, transaction, mode, joins)
+            (execution, stats, output, mode, joins)
         } else {
-            // Reuse the current indexed writer and its uncommitted transaction machinery.
+            // Reuse the current indexed writer and its physical execution machinery.
             // No alternate join, retries, or commits are introduced for diagnostics.
             let failed_mode = if matches!(self.params.when_matched, WhenMatched::Delete)
                 && !self.params.insert_not_matched
@@ -2486,7 +2418,7 @@ impl MergeInsertJob {
                 MergeInsertWriteStrategy::RewriteRows
             };
             let result = job
-                .execute_uncommitted_impl(provider, source_mode, None)
+                .execute_uncommitted_output_impl(provider, source_mode, None)
                 .instrument(span.clone())
                 .await;
             let mut execution = ExecutionAnalysis {
@@ -2499,73 +2431,73 @@ impl MergeInsertJob {
                 operators: Vec::new(),
             };
             let mode = match &result {
-                Ok(result) => match &result.transaction.operation {
-                    Operation::Update {
-                        update_mode: Some(RewriteColumns),
-                        updated_fragments,
-                        new_fragments,
+                Ok(output) => match &output.write_result {
+                    MergeInsertWriteResult::RewriteColumns {
+                        rewritten_fragments,
+                        inserted_fragments,
                         ..
-                    } if updated_fragments.is_empty() && !new_fragments.is_empty() => {
+                    } if rewritten_fragments.is_empty() && !inserted_fragments.is_empty() => {
                         MergeInsertWriteStrategy::RewriteRows
                     }
-                    Operation::Update {
-                        update_mode: Some(RewriteColumns),
-                        ..
-                    } => MergeInsertWriteStrategy::RewriteColumns,
-                    _ if matches!(self.params.when_matched, WhenMatched::Delete)
-                        && !self.params.insert_not_matched =>
+                    MergeInsertWriteResult::RewriteColumns { .. } => {
+                        MergeInsertWriteStrategy::RewriteColumns
+                    }
+                    MergeInsertWriteResult::RewriteRows { .. }
+                        if matches!(self.params.when_matched, WhenMatched::Delete)
+                            && !self.params.insert_not_matched =>
                     {
                         MergeInsertWriteStrategy::DeleteOnly
                     }
-                    _ => MergeInsertWriteStrategy::RewriteRows,
+                    MergeInsertWriteResult::RewriteRows { .. } => {
+                        MergeInsertWriteStrategy::RewriteRows
+                    }
                 },
                 Err(_) => failed_mode,
             };
-            let (stats, transaction) = match result {
-                Ok(result) => (Some(result.stats), Some(result.transaction)),
+            let (stats, output) = match result {
+                Ok(output) => (Some(output.stats.clone()), Some(output)),
                 Err(error) => {
                     execution.outcome = ExecutionOutcome::Failed;
                     execution.error = Some(error.to_string());
                     (None, None)
                 }
             };
-            (execution, stats, transaction, mode, Vec::new())
+            (execution, stats, output, mode, Vec::new())
         };
-        let fragments_touched = transaction.as_ref().and_then(|transaction| {
-            if let Operation::Update {
-                updated_fragments,
-                removed_fragment_ids,
-                ..
-            } = &transaction.operation
-            {
-                Some(updated_fragments.len() + removed_fragment_ids.len())
-            } else {
-                None
-            }
-        });
-        if indexed
-            && let (Some(stats), Some(transaction)) = (&mut stats, &transaction)
-            && let Operation::Update {
-                updated_fragments,
-                new_fragments,
-                ..
-            } = &transaction.operation
-        {
+        let fragments_touched = output.as_ref().map(MergeInsertOutput::fragments_touched);
+        if indexed && let (Some(stats), Some(output)) = (&mut stats, &output) {
             stats.bytes_written = 0;
             stats.num_files_written = 0;
-            let original: std::collections::BTreeSet<_> = self
-                .dataset
-                .manifest
-                .fragments
-                .iter()
-                .flat_map(|fragment| &fragment.files)
-                .map(|file| &file.path)
-                .collect();
-            for file in updated_fragments
-                .iter()
-                .chain(new_fragments)
-                .flat_map(|fragment| &fragment.files)
-                .filter(|file| !original.contains(&file.path))
+            let (rewritten, updated, inserted) = match &output.write_result {
+                MergeInsertWriteResult::RewriteColumns {
+                    rewritten_fragments,
+                    inserted_fragments,
+                    ..
+                } => (
+                    Some(rewritten_fragments.as_slice()),
+                    &[][..],
+                    inserted_fragments.as_slice(),
+                ),
+                MergeInsertWriteResult::RewriteRows {
+                    updated_fragments,
+                    inserted_fragments,
+                    ..
+                } => (
+                    None,
+                    updated_fragments.as_slice(),
+                    inserted_fragments.as_slice(),
+                ),
+            };
+            for file in rewritten
+                .into_iter()
+                .flatten()
+                .flat_map(|fragment| &fragment.added_files)
+                .chain(
+                    updated
+                        .iter()
+                        .chain(inserted.iter())
+                        .flat_map(|fragment| &fragment.files),
+                )
             {
                 if let Some(bytes) = file.file_size_bytes.get() {
                     stats.bytes_written += u64::from(bytes);
@@ -2574,8 +2506,13 @@ impl MergeInsertJob {
             }
         }
         scope.blobs.delete_all().instrument(span.clone()).await;
-        if let Some(transaction) = &transaction {
-            self.cleanup_uncommitted_files(transaction)
+        if let Some(output) = output {
+            output
+                .commit_artifacts()
+                .reclaim(
+                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.base,
+                )
                 .instrument(span)
                 .await;
         } else {
@@ -2584,7 +2521,7 @@ impl MergeInsertJob {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            self.cleanup_uncommitted_fragments(&[], &patches)
+            self.cleanup_uncommitted_patches(&patches)
                 .instrument(span)
                 .await;
         }
@@ -2733,17 +2670,20 @@ impl MergeInsertJob {
             analyze_plan_with_context(plan.clone(), LanceExecutionOptions::default(), context)
                 .await;
 
-        // Executing the plan wrote files for a transaction that is never
-        // committed, so nothing will ever reference them. Remove them now
-        // rather than leaving them to orphan cleanup, whether or not the
-        // analysis itself succeeded.
-        if let Some(transaction) = uncommitted_transaction(plan.as_ref()) {
-            self.cleanup_uncommitted_files(&transaction).await;
-        }
-        // Managed blob payloads are separate objects no fragment lists. The
-        // write node records each one as it creates it, including in a run
-        // that failed before building a transaction.
-        if let Some(created_blob_payloads) = created_blob_payloads(plan.as_ref()) {
+        // Executing the plan wrote files that will never be committed. Remove
+        // them now rather than leaving them to orphan cleanup, whether or not
+        // the analysis itself succeeded.
+        if let Some(output) = take_exec_output(plan.as_ref()) {
+            output
+                .commit_artifacts()
+                .reclaim(
+                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.base,
+                )
+                .await;
+        } else if let Some(created_blob_payloads) = created_blob_payloads(plan.as_ref()) {
+            // Managed blob payloads are separate objects not in fragment files,
+            // tracked incrementally even if execution failed before storing output.
             created_blob_payloads.delete_all().await;
         }
         let full_analysis = analysis_result?;
@@ -2769,92 +2709,16 @@ impl MergeInsertJob {
             .await
     }
 
-    /// Delete the files an executed-but-uncommitted merge wrote.
-    ///
-    /// New fragments are entirely new. An updated fragment keeps the files it
-    /// had in the read version, so only the data files and deletion file that
-    /// differ from that version are removed. Failures are logged, not
-    /// returned: the files are unreferenced either way, and orphan cleanup
-    /// still reclaims anything left behind.
-    async fn cleanup_uncommitted_files(&self, transaction: &Transaction) {
-        let Operation::Update {
-            new_fragments,
-            updated_fragments,
-            ..
-        } = &transaction.operation
-        else {
-            return;
-        };
-
-        self.cleanup_uncommitted_fragments(new_fragments, updated_fragments)
-            .await;
-    }
-
-    async fn cleanup_uncommitted_fragments(
-        &self,
-        new_fragments: &[Fragment],
-        updated_fragments: &[Fragment],
-    ) {
-        let original_fragments: HashMap<u64, &Fragment> = self
-            .dataset
-            .manifest
-            .fragments
-            .iter()
-            .map(|fragment| (fragment.id, fragment))
-            .collect();
-
-        let mut written_fragments = new_fragments.to_vec();
-        let mut written_deletion_files = Vec::new();
-        for updated in updated_fragments {
-            let original = original_fragments.get(&updated.id);
-            let mut written = updated.clone();
-            written.files.retain(|file| {
-                original.is_none_or(|original| {
-                    !original
-                        .files
-                        .iter()
-                        .any(|existing| existing.path == file.path)
-                })
-            });
-            if !written.files.is_empty() {
-                written_fragments.push(written);
-            }
-            if let Some(deletion_file) = &updated.deletion_file
-                && !deletion_file.is_inline()
-                && original
-                    .is_none_or(|original| original.deletion_file.as_ref() != Some(deletion_file))
-            {
-                written_deletion_files.push(deletion_file_path(
-                    &self.dataset.table_state.base,
-                    updated.id,
-                    deletion_file,
-                ));
-            }
-        }
-
-        if !written_fragments.is_empty() {
-            let target_bases_info = resolve_target_bases(&self.dataset, &self.params)
-                .await
-                .ok()
-                .flatten();
-            cleanup_data_fragments(
+    /// Delete in-place patch files recorded during a failed diagnostic run.
+    async fn cleanup_uncommitted_patches(&self, files: &[lance_table::format::DataFile]) {
+        if !files.is_empty() {
+            lance_table_runtime::write::cleanup_data_files(
                 &self.dataset.table_state.object_store,
                 &self.dataset.table_state.base,
-                target_bases_info.as_deref(),
-                &written_fragments,
+                None,
+                files,
             )
             .await;
-        }
-        // Merge insert writes deletion files with `write_deletion_file`, which
-        // always places them under the dataset root.
-        for path in written_deletion_files {
-            if let Err(e) = self.dataset.table_state.object_store.delete(&path).await {
-                log::warn!(
-                    "Failed to clean up orphaned deletion file '{}': {}",
-                    path,
-                    e
-                );
-            }
         }
     }
 }
@@ -2869,7 +2733,7 @@ struct MergeInsertJobWithProvider {
 }
 
 impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
-    type Data = UncommittedMergeInsert;
+    type Data = MergeInsertAttemptData;
     type Result = (Arc<Dataset>, MergeStats);
 
     async fn execute_impl(&self) -> Result<Self::Data> {
@@ -2889,51 +2753,21 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
 
     async fn commit(&self, dataset: Arc<Dataset>, mut data: Self::Data) -> Result<Self::Result> {
         // Update stats with the current attempt count
-        data.stats.num_attempts = self.attempt_count.load(Ordering::SeqCst);
+        data.uncommitted.stats.num_attempts = self.attempt_count.load(Ordering::SeqCst);
 
-        // The dataset argument is the refreshed per-attempt dataset (the same
-        // manifest execute_impl resolved against); keep a handle so conflict
-        // cleanup resolves bases added between attempts.
-        let cleanup_dataset = dataset.clone();
         let mut commit_builder = CommitBuilder::new(dataset)
             .with_skip_auto_cleanup(self.job.params.skip_auto_cleanup)
-            .with_inserted_row_count(data.stats.num_inserted_rows);
+            .with_inserted_row_count(data.uncommitted.stats.num_inserted_rows)
+            .with_artifacts(data.artifacts);
         if let Some(commit_retries) = self.job.params.commit_retries {
             commit_builder = commit_builder.with_max_retries(commit_retries);
         }
-        if let Some(affected_rows) = data.affected_rows {
+        if let Some(affected_rows) = data.uncommitted.affected_rows {
             commit_builder = commit_builder.with_affected_rows(affected_rows);
         }
 
-        let new_fragments = match &data.transaction.operation {
-            Operation::Update { new_fragments, .. } => new_fragments.clone(),
-            _ => Vec::new(),
-        };
-        match commit_builder.execute(data.transaction).await {
-            Ok(new_dataset) => Ok((Arc::new(new_dataset), data.stats)),
-            Err(e) => {
-                // A retryable conflict discards this attempt and re-executes it,
-                // so its data files are provably uncommitted; remove them
-                // (including files routed to target bases, which version cleanup
-                // never scans). Other commit errors may be ambiguous about
-                // whether the manifest was written, so leave the files alone.
-                if matches!(e, Error::RetryableCommitConflict { .. }) && !new_fragments.is_empty() {
-                    let target_bases_info =
-                        resolve_target_bases(&cleanup_dataset, &self.job.params)
-                            .await
-                            .ok()
-                            .flatten();
-                    cleanup_data_fragments(
-                        &cleanup_dataset.table_state.object_store,
-                        &cleanup_dataset.table_state.base,
-                        target_bases_info.as_deref(),
-                        &new_fragments,
-                    )
-                    .await;
-                }
-                Err(e)
-            }
-        }
+        let new_dataset = commit_builder.execute(data.uncommitted.transaction).await?;
+        Ok((Arc::new(new_dataset), data.uncommitted.stats))
     }
 
     fn update_dataset(&mut self, dataset: Arc<Dataset>) {

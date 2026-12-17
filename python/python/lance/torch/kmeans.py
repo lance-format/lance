@@ -310,10 +310,15 @@ class KMeans:
         if self.metric == "cosine":
             data = torch.nn.functional.normalize(data)
 
+        # A direct transform can use preset centroids without calling fit.
+        centroids = self.centroids
+        if centroids.device != data.device:
+            centroids = _to_device(centroids, data.device)
+
         if self.metric in ["l2", "cosine"]:
-            return self.dist_func(data, self.centroids, y2=y2)
+            return self.dist_func(data, centroids, y2=y2)
         else:
-            return self.dist_func(data, self.centroids)
+            return self.dist_func(data, centroids)
 
     def transform(
         self, data: Union[pa.Array, np.ndarray, torch.Tensor]
@@ -321,7 +326,10 @@ class KMeans:
         """Return a cluster ID per row, with -1 for null fixed-size lists."""
         assert self.centroids is not None
 
-        ids = self._transform(self._to_tensor(data))[0]
+        # Only integer IDs are returned. Autograd cannot save inference-mode
+        # centroids for backward when the input requires gradients.
+        with torch.no_grad():
+            ids = self._transform(self._to_tensor(data))[0]
         if isinstance(data, pa.FixedSizeListArray) and data.null_count:
             # The child values used for distance computation do not carry the
             # parent list's validity bitmap.

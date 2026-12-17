@@ -38,6 +38,49 @@ const TOKEN_PREFIX: &str = "lpt1.";
 /// stay safely inside standard 8 KiB load-balancer header limits.
 pub const MAX_PAGE_TOKEN_BYTES: usize = 4096;
 
+/// Canonical deterministic Float32 compute profile for [`CursorState::VectorFrontier`]:
+/// fixed 8-lane `[f32; 8]` non-FMA `mul + add` with fixed binary-tree reduction,
+/// producing bit-for-bit identical scores across x86-SSE/AVX2/AVX-512 and ARM64-NEON.
+pub const VECTOR_COMPUTE_PROFILE_CANONICAL_F32_X8_NO_FMA: u8 = 1;
+
+/// Version identifier of the self-contained deterministic partition expansion policy
+/// bound into `query_fp` for [`CursorState::VectorFrontier`] pagination.
+pub const VECTOR_FRONTIER_POLICY_VERSION: &str = "frontier_v1";
+
+/// Maximum raw byte length of `VectorFrontierCursor::exhausted_b64` (`4,096` bits).
+pub(super) const MAX_VECTOR_EXHAUSTED_BITSET_BYTES: usize = 512;
+
+/// Ordering mode for continuous vector search pagination ([`CursorState::VectorFrontier`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorPaginationMode {
+    /// Strict non-decreasing distance order (`0%` cross-page inversions in native score
+    /// domain; rare closer rows in late-admitted partitions are omitted). Rejected when
+    /// combined with `refine_factor > 1` on quantized indices.
+    StrictDistanceOrder = 1,
+    /// Default progressive relaxed order (zero skipped rows in probed partitions via
+    /// bounded two-epoch catch-up drain; allows rare local catch-up inversions when
+    /// late-admitted partitions contain rows closer than the main frontier).
+    #[default]
+    ProgressiveRelaxed = 2,
+}
+
+impl VectorPaginationMode {
+    /// Wire integer representation stored in [`VectorFrontierCursor::mode`].
+    pub const fn as_wire_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a wire integer stored in [`VectorFrontierCursor::mode`].
+    pub const fn from_wire_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::StrictDistanceOrder),
+            2 => Some(Self::ProgressiveRelaxed),
+            _ => None,
+        }
+    }
+}
+
 /// Typed errors produced by cursor-based pagination.
 #[derive(Debug, Clone, PartialEq, Eq, Snafu)]
 #[non_exhaustive]
@@ -84,6 +127,9 @@ pub struct PageRequest {
     /// Optional caller-supplied context folded into `query_fp` (for example,
     /// Enterprise database/namespace/table/branch identity).
     pub query_fingerprint_context: Option<Vec<u8>>,
+    /// Optional ordering mode override for vector search pagination
+    /// (`None` defaults to [`VectorPaginationMode::ProgressiveRelaxed`]).
+    pub vector_ordering_mode: Option<VectorPaginationMode>,
 }
 
 impl PageRequest {
@@ -95,6 +141,7 @@ impl PageRequest {
             max_results: None,
             max_page_bytes: None,
             query_fingerprint_context: None,
+            vector_ordering_mode: None,
         }
     }
 
@@ -123,6 +170,13 @@ impl PageRequest {
     #[must_use]
     pub fn with_query_fingerprint_context(mut self, context: Vec<u8>) -> Self {
         self.query_fingerprint_context = Some(context);
+        self
+    }
+
+    /// Set the ordering mode for continuous vector search pagination.
+    #[must_use]
+    pub fn with_vector_ordering_mode(mut self, mode: VectorPaginationMode) -> Self {
+        self.vector_ordering_mode = Some(mode);
         self
     }
 }
@@ -600,6 +654,142 @@ impl EncodedSortKey {
     }
 }
 
+/// Stateless continuous two-epoch distance-frontier cursor for vector search pagination.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VectorFrontierCursor {
+    /// Deterministic compute profile (`1 = CanonicalF32x8NoFma`).
+    pub compute_profile: u8,
+    /// Ordering mode (`1 = strict_distance_order`, `2 = progressive_relaxed_order`).
+    pub mode: u8,
+    /// Global centroid rank: partitions `[0..active_start)` are proven exhausted.
+    pub active_start: u32,
+    /// Global centroid rank: partitions `[active_end..N_eligible)` are unprobed.
+    pub active_end: u32,
+    /// Total-order encoded Float32 score key for the main epoch `A`.
+    pub main_score_key: u32,
+    /// Tie-breaking `_rowid` for the main epoch `A`.
+    pub main_row_id: u64,
+    /// When `Some(s)`, Epoch `B` is draining newly admitted partitions `[s..active_end)`.
+    pub catchup_start: Option<u32>,
+    /// Last emitted score key within catch-up Epoch `B` (`None` before first row from `B`).
+    pub catchup_score_key: Option<u32>,
+    /// Last emitted `_rowid` within catch-up Epoch `B`.
+    pub catchup_row_id: Option<u64>,
+    /// Whether the unindexed/overlay-stale flat fallback branch `F` is proven exhausted.
+    pub flat_exhausted: bool,
+    /// Raw frontier candidate rank consumed from the vector frontier so far (may exceed
+    /// `PageTokenV1.emitted` when exact `distance_range` drops rows inside rescored bands).
+    pub frontier_emitted: u64,
+    /// Logical `frontier_emitted` count at the start of the active exact-rescore band.
+    pub band_start_emitted: Option<u64>,
+    /// Fixed band width `W_band` pinned for the active exact-rescore band.
+    pub band_size: Option<u32>,
+    /// Last delivered exact score key within the active exact-rescore band.
+    pub band_last_exact_key: Option<u32>,
+    /// Last delivered `_rowid` within the active exact-rescore band.
+    pub band_last_exact_row_id: Option<u64>,
+    /// Base64URL-packed exhaustion bitset over `[active_start..min(active_end, active_start + 4096))`.
+    /// Hard-capped at 512 raw bytes (`683` Base64URL chars); purely a pruning optimization.
+    pub exhausted_b64: String,
+    /// Optional advisory prefetch chunk identifier (never required for correctness).
+    pub prefetch_chunk_id: Option<String>,
+    /// Optional advisory prefetch row offset within `prefetch_chunk_id`.
+    pub prefetch_offset: Option<u32>,
+}
+
+impl VectorFrontierCursor {
+    /// Validate structural invariants of a decoded [`VectorFrontierCursor`].
+    pub fn validate(&self) -> Result<(), PaginationError> {
+        let bad = |message: String| PaginationError::InvalidPageToken { message };
+        if self.compute_profile != VECTOR_COMPUTE_PROFILE_CANONICAL_F32_X8_NO_FMA {
+            return Err(bad(format!(
+                "unsupported vector_frontier compute_profile {}",
+                self.compute_profile
+            )));
+        }
+        let Some(mode) = VectorPaginationMode::from_wire_u8(self.mode) else {
+            return Err(bad(format!(
+                "unsupported vector_frontier mode {}",
+                self.mode
+            )));
+        };
+        if self.active_start > self.active_end {
+            return Err(bad(format!(
+                "vector_frontier active_start ({}) exceeds active_end ({})",
+                self.active_start, self.active_end
+            )));
+        }
+        match self.catchup_start {
+            Some(cs) => {
+                if mode == VectorPaginationMode::StrictDistanceOrder {
+                    return Err(bad(
+                        "vector_frontier strict_distance_order cannot carry catchup state"
+                            .to_owned(),
+                    ));
+                }
+                if cs < self.active_start || cs > self.active_end {
+                    return Err(bad(format!(
+                        "vector_frontier catchup_start ({cs}) out of active range [{}..={}]",
+                        self.active_start, self.active_end
+                    )));
+                }
+                if self.catchup_score_key.is_some() != self.catchup_row_id.is_some() {
+                    return Err(bad(
+                        "vector_frontier catchup_score_key and catchup_row_id must both be present or absent"
+                            .to_owned(),
+                    ));
+                }
+            }
+            None => {
+                if self.catchup_score_key.is_some() || self.catchup_row_id.is_some() {
+                    return Err(bad(
+                        "vector_frontier catchup key/row_id set without catchup_start".to_owned(),
+                    ));
+                }
+            }
+        }
+        let band_flags = [
+            self.band_start_emitted.is_some(),
+            self.band_size.is_some(),
+            self.band_last_exact_key.is_some(),
+            self.band_last_exact_row_id.is_some(),
+        ];
+        if band_flags.iter().any(|&b| b) && !band_flags.iter().all(|&b| b) {
+            return Err(bad(
+                "vector_frontier band state fields must all be present or all absent".to_owned(),
+            ));
+        }
+        if let Some(band_size) = self.band_size {
+            if band_size == 0 {
+                return Err(bad(
+                    "vector_frontier band_size must be greater than zero".to_owned()
+                ));
+            }
+            if mode == VectorPaginationMode::StrictDistanceOrder {
+                return Err(bad(
+                    "vector_frontier strict_distance_order cannot carry banded rescore state"
+                        .to_owned(),
+                ));
+            }
+            if self.band_start_emitted != Some(self.frontier_emitted) {
+                return Err(bad(
+                    "vector_frontier band_start_emitted must match frontier_emitted while mid-band"
+                        .to_owned(),
+                ));
+            }
+        }
+        let raw_bits = base64url_decode(&self.exhausted_b64)?;
+        if raw_bits.len() > MAX_VECTOR_EXHAUSTED_BITSET_BYTES {
+            return Err(bad(format!(
+                "vector_frontier exhausted_b64 decoded length ({}) exceeds cap ({MAX_VECTOR_EXHAUSTED_BITSET_BYTES})",
+                raw_bits.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Cursor payload inside [`PageTokenV1`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -614,6 +804,8 @@ pub enum CursorState {
     },
     /// Full-text search cursor `(score_bits, _rowaddr ASC)` (Phase 2 PR 2A-2).
     FtsSearchAfter { score_bits: u32, row_addr: u64 },
+    /// Continuous two-epoch distance-frontier cursor for vector search pagination.
+    VectorFrontier(Box<VectorFrontierCursor>),
     /// Reserved for Enterprise Phase 3 server-side ranked window handles.
     RankedWindowHandle { handle_id: String, next_pos: u64 },
 }
@@ -721,13 +913,21 @@ pub fn decode_page_token(token: &str) -> Result<Option<PageTokenV1>, PaginationE
             message: "page token contains invalid query fingerprint".to_owned(),
         });
     }
-    if let CursorState::FtsSearchAfter { score_bits, .. } = parsed.cursor {
-        let score = f32::from_bits(score_bits);
-        if !score.is_finite() || score_bits == (-0.0_f32).to_bits() {
-            return Err(PaginationError::InvalidPageToken {
-                message: format!("page token contains invalid FTS score_bits (0x{score_bits:08x})"),
-            });
+    match &parsed.cursor {
+        CursorState::FtsSearchAfter { score_bits, .. } => {
+            let score = f32::from_bits(*score_bits);
+            if !score.is_finite() || *score_bits == (-0.0_f32).to_bits() {
+                return Err(PaginationError::InvalidPageToken {
+                    message: format!(
+                        "page token contains invalid FTS score_bits (0x{score_bits:08x})"
+                    ),
+                });
+            }
         }
+        CursorState::VectorFrontier(vf) => {
+            vf.validate()?;
+        }
+        _ => {}
     }
     Ok(Some(parsed))
 }
@@ -757,7 +957,7 @@ pub fn compute_query_fingerprint(parts: &[(&str, &[u8])]) -> String {
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn base64url_encode(input: &[u8]) -> String {
+pub(super) fn base64url_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let (chunks, rem) = input.as_chunks::<3>();
     for chunk in chunks {
@@ -795,7 +995,7 @@ fn b64url_val(byte: u8) -> Option<u8> {
     }
 }
 
-fn base64url_decode(input: &str) -> Result<Vec<u8>, PaginationError> {
+pub(super) fn base64url_decode(input: &str) -> Result<Vec<u8>, PaginationError> {
     let bytes = input.as_bytes();
     if bytes.len() % 4 == 1 {
         return Err(PaginationError::InvalidPageToken {
@@ -975,5 +1175,83 @@ mod tests {
                 Some("UTC".into()),
             )
         );
+    }
+
+    #[test]
+    fn vector_frontier_token_roundtrip_worst_case_size_and_validation() {
+        let snap = SnapshotIdentity::parse(&format!("v1:{}", "f".repeat(64))).unwrap();
+        let fp = compute_query_fingerprint(&[("kind", b"vector_frontier")]);
+        let worst_cursor = VectorFrontierCursor {
+            compute_profile: VECTOR_COMPUTE_PROFILE_CANONICAL_F32_X8_NO_FMA,
+            mode: VectorPaginationMode::ProgressiveRelaxed.as_wire_u8(),
+            active_start: u32::MAX - 1,
+            active_end: u32::MAX,
+            main_score_key: u32::MAX,
+            main_row_id: u64::MAX,
+            catchup_start: Some(u32::MAX - 1),
+            catchup_score_key: Some(u32::MAX),
+            catchup_row_id: Some(u64::MAX),
+            flat_exhausted: false,
+            frontier_emitted: u64::MAX,
+            band_start_emitted: Some(u64::MAX),
+            band_size: Some(u32::MAX),
+            band_last_exact_key: Some(u32::MAX),
+            band_last_exact_row_id: Some(u64::MAX),
+            exhausted_b64: base64url_encode(&[0xffu8; MAX_VECTOR_EXHAUSTED_BITSET_BYTES]),
+            prefetch_chunk_id: Some("12345678-1234-1234-1234-1234567890ab".to_owned()),
+            prefetch_offset: Some(u32::MAX),
+        };
+        let tok = PageTokenV1::new(
+            u64::MAX,
+            &snap,
+            fp.clone(),
+            u64::MAX,
+            CursorState::VectorFrontier(Box::new(worst_cursor.clone())),
+        );
+        let json = serde_json::to_vec(&tok).unwrap();
+        let json_str = std::str::from_utf8(&json).unwrap();
+        assert!(json_str.contains(r#""kind":"vector_frontier""#));
+        assert!(
+            json.len() <= 1600,
+            "worst-case VectorFrontier JSON ({} B) must stay well under 3,068 B Sophon cap",
+            json.len()
+        );
+        let encoded = encode_page_token(&tok).unwrap();
+        assert!(
+            encoded.len() <= 2100,
+            "worst-case VectorFrontier encoded token ({} B) must stay well under 4,096 B cap",
+            encoded.len()
+        );
+        assert_eq!(decode_page_token(&encoded).unwrap(), Some(tok));
+
+        // Fail-closed validation checks.
+        let mut bad = worst_cursor.clone();
+        bad.compute_profile = 99;
+        assert!(bad.validate().is_err());
+
+        let mut bad = worst_cursor.clone();
+        bad.mode = 3;
+        assert!(bad.validate().is_err());
+
+        let mut bad = worst_cursor.clone();
+        bad.active_start = 10;
+        bad.active_end = 9;
+        assert!(bad.validate().is_err());
+
+        let mut bad = worst_cursor.clone();
+        bad.band_size = None;
+        assert!(bad.validate().is_err());
+
+        let mut bad = worst_cursor.clone();
+        bad.exhausted_b64 = base64url_encode(&[0xffu8; MAX_VECTOR_EXHAUSTED_BITSET_BYTES + 1]);
+        assert!(bad.validate().is_err());
+
+        let mut bad = worst_cursor.clone();
+        bad.band_start_emitted = Some(42);
+        assert!(bad.validate().is_err());
+
+        let mut bad = worst_cursor;
+        bad.mode = VectorPaginationMode::StrictDistanceOrder.as_wire_u8();
+        assert!(bad.validate().is_err());
     }
 }

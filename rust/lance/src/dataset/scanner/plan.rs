@@ -27,6 +27,7 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
+use datafusion::physical_plan::aggregates::AggregateMode;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -59,6 +60,7 @@ use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
 use tracing::instrument;
 
+use crate::dataset::fragment_slice::has_repeated_fragment_ids;
 use crate::datatypes::Schema;
 use crate::index::fts_covering::FtsCoveringExec;
 use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
@@ -78,6 +80,12 @@ use super::{
 };
 
 type PlanWithDecline = (Arc<dyn ExecutionPlan>, Option<OrderedIndexDecline>);
+
+pub(super) enum PlanTarget {
+    External,
+    Native,
+    AggregateSplit,
+}
 
 /// The workload range evaluated for the ordered selector.
 const ORDERED_ANN_BLOCK_K: std::ops::RangeInclusive<usize> = 100_001..=1_000_000;
@@ -1097,6 +1105,12 @@ impl Scanner {
                 .lance_file_format()
                 == lance_file::version::ConcreteFileVersion::V1;
 
+            // The V2 reader stores one range set per fragment ID. A page that
+            // covers several occurrences can need a different range for each.
+            if !is_v1 && self.fragments.is_some() && has_repeated_fragment_ids(fragments) {
+                return Ok(None);
+            }
+
             // V2 range planning is independent of row-ID encoding. Manifest live-row counts
             // remove whole fragments first; filtered read loads deletion vectors only for the
             // retained fragments and trims the residual logical range inside them.
@@ -1169,11 +1183,17 @@ impl Scanner {
     /// 4. Limit / Offset
     /// 5. Take remaining columns / Projection
     pub fn create_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
-        Box::pin(self.create_plan_impl(None, false).map_ok(|(plan, _)| plan))
+        Box::pin(
+            self.create_plan_impl(None, PlanTarget::External)
+                .map_ok(|(plan, _)| plan),
+        )
     }
 
     fn create_native_plan(&self) -> BoxFuture<'_, Result<Arc<dyn ExecutionPlan>>> {
-        Box::pin(self.create_plan_impl(None, true).map_ok(|(plan, _)| plan))
+        Box::pin(
+            self.create_plan_impl(None, PlanTarget::Native)
+                .map_ok(|(plan, _)| plan),
+        )
     }
 
     pub(crate) fn create_plan_with_session<'a>(
@@ -1181,7 +1201,7 @@ impl Scanner {
         session: &'a dyn Session,
     ) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
         Box::pin(
-            self.create_plan_impl(Some(session), false)
+            self.create_plan_impl(Some(session), PlanTarget::External)
                 .map_ok(|(plan, _)| plan),
         )
     }
@@ -1190,15 +1210,16 @@ impl Scanner {
     // `explain_plan` exceeds rustc's depth limit, and its `Send` check overflows
     // the trait solver in downstream crates (E0275).
     fn create_plan_with_decline(&self) -> BoxFuture<'_, Result<PlanWithDecline>> {
-        Box::pin(self.create_plan_impl(None, true))
+        Box::pin(self.create_plan_impl(None, PlanTarget::Native))
     }
 
     #[instrument(level = "debug", skip_all)]
-    async fn create_plan_impl(
+    pub(super) async fn create_plan_impl(
         &self,
         session: Option<&dyn Session>,
-        native_execution: bool,
+        target: PlanTarget,
     ) -> Result<PlanWithDecline> {
+        let native_execution = !matches!(target, PlanTarget::External);
         if self.pagination.is_some() {
             return Err(Error::invalid_input(
                 "paginated scans require try_into_stream_with_metadata to receive next_page_token",
@@ -1461,18 +1482,12 @@ impl Scanner {
 
         // Aggregate (if set, applies aggregate and returns early)
         if let Some(agg) = &self.aggregate {
-            // Take only columns needed by the aggregate, not the full projection.
-            // For COUNT(*), this is empty. For SUM(x), this is just [x].
-            let required_columns = agg.required_columns();
-            let agg_projection = if required_columns.is_empty() {
-                self.dataset.empty_projection()
-            } else {
-                self.dataset
-                    .empty_projection()
-                    .union_columns(&required_columns, OnMissing::Error)?
+            plan = self.take(plan, self.source_projection()?)?;
+            let mode = match target {
+                PlanTarget::AggregateSplit => AggregateMode::Partial,
+                PlanTarget::Native | PlanTarget::External => AggregateMode::Single,
             };
-            plan = self.take(plan, agg_projection)?;
-            plan = self.apply_aggregate(plan, agg).await?;
+            plan = Arc::new(self.aggregate_exec(plan, agg, mode)?);
             if self.decoded_column_widths.is_some() {
                 plan = self.apply_read_widths(plan).await;
             }

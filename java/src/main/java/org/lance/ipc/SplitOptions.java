@@ -68,9 +68,9 @@ public final class SplitOptions {
 
     /**
      * Caps each split's share, prorated by physical rows, of the sizes of the base data files
-     * holding a column the scan projects or filters on. Overlay and deletion files are not counted,
-     * and sizes come from the manifest without file IO. A split holds at least one row, so its
-     * estimate can exceed this cap.
+     * holding a column the scan projects or filters on. The estimate excludes overlay files,
+     * deletion files and separately stored Blob V2 payloads. Sizes come from the manifest without
+     * file IO. A split holds at least one row, so its estimate can exceed this cap.
      *
      * @param maxBytes cap on each split's estimated bytes; must be positive
      * @return this builder

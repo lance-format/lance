@@ -21,7 +21,20 @@ use std::os::unix::fs::MetadataExt;
 
 use super::Dataset;
 use super::refs::MAIN_BRANCH;
-use crate::Result;
+use crate::{Error, Result};
+
+/// Storage deletion cannot atomically retire independent catalog records.
+pub(super) fn ensure_storage_cleanup_supported(dataset: &Dataset) -> Result<()> {
+    if let Some(catalog) = dataset.table_state.commit_handler.version_tag_resolver()
+        && !catalog.versions_derived_from_storage()
+    {
+        let (_, table_id, _) = catalog.table_identity();
+        return Err(Error::not_supported(format!(
+            "Cannot remove files for managed table {table_id:?}: storage deletion cannot safely retire independent version records. Use namespace-managed maintenance."
+        )));
+    }
+    Ok(())
+}
 
 #[cfg(unix)]
 type LocalManifestId = (u64, u64);
@@ -153,6 +166,10 @@ impl RetentionTags {
             .try_filter(move |loc| std::future::ready(!roots.contains_key(&loc.path)))
             .chain(stream::iter(roots.values().cloned().map(Ok)))
             .boxed()
+    }
+
+    pub(super) fn versions(&self) -> &VersionTags {
+        &self.by_branch
     }
 
     pub(super) fn is_tagged(&self, branch: Option<&str>, version: u64) -> bool {

@@ -309,6 +309,7 @@ async fn resolve_exact_uuids(
         }
         resolved.push((*segment).clone());
     }
+    dataset.verify_fts_coverage(&mut resolved).await?;
     Ok(Arc::from(resolved))
 }
 

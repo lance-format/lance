@@ -20,7 +20,7 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, FenceReason, Result};
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -40,6 +40,9 @@ use super::memtable::batch_store::{BatchStore, StoredBatch};
 
 mod prefetch;
 pub(super) use prefetch::WalReplayReader;
+
+#[cfg(test)]
+mod lost_ack_tests;
 
 /// Key for storing writer epoch in Arrow IPC file schema metadata.
 pub const WRITER_EPOCH_KEY: &str = "writer_epoch";
@@ -1149,10 +1152,20 @@ pub struct WalReadEntry {
     pub batches: Vec<RecordBatch>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum WalAppendPosition {
+    Undiscovered,
+    Next(u64),
+    /// Set before issuing a PUT so dropping the future cannot let another
+    /// append mistake that PUT for its own, even with identical bytes.
+    Unconfirmed(u64),
+}
+
 /// WAL appender for a single MemWAL shard with epoch fencing.
 ///
-/// Writes Arrow IPC entries atomically using put-if-not-exists. On conflict,
-/// retries with the next position. Checks fencing on conflict or PUT failure.
+/// Writes Arrow IPC entries atomically using put-if-not-exists. A failed PUT
+/// is retried at the same position. A first-attempt conflict tries the next
+/// position after checking for a fence.
 #[derive(Debug)]
 pub struct WalAppender {
     object_store: Arc<ObjectStore>,
@@ -1160,7 +1173,7 @@ pub struct WalAppender {
     manifest_store: Arc<ShardManifestStore>,
     shard_id: Uuid,
     writer_epoch: u64,
-    next_entry_position: Mutex<Option<u64>>,
+    next_entry_position: Mutex<WalAppendPosition>,
     /// Mirrors `next_entry_position` for cheap sync observability (stats).
     /// Seeded at construction from `manifest.wal_entry_position_last_seen + 1`
     /// so reopened shards report the post-recovery cursor immediately;
@@ -1231,7 +1244,7 @@ impl WalAppender {
             manifest_store,
             shard_id,
             writer_epoch,
-            next_entry_position: Mutex::new(None),
+            next_entry_position: Mutex::new(WalAppendPosition::Undiscovered),
             next_entry_position_hint: AtomicU64::new(next_entry_position_hint_seed),
             retry,
         }
@@ -1268,12 +1281,15 @@ impl WalAppender {
     /// discovery probe.
     pub(crate) async fn seed_next_position(&self, position: u64) {
         let mut guard = self.next_entry_position.lock().await;
-        *guard = Some(position);
+        *guard = WalAppendPosition::Next(position);
         self.next_entry_position_hint
             .store(position, Ordering::SeqCst);
     }
 
     /// Append batches as one durable WAL entry.
+    ///
+    /// If an in-flight PUT remains unconfirmed, including when the append is
+    /// cancelled, reopen the appender before attempting another append.
     pub async fn append(&self, batches: Vec<RecordBatch>) -> Result<WalAppendResult> {
         self.append_for_target(batches, None, None).await
     }
@@ -1295,10 +1311,10 @@ impl WalAppender {
         let num_batches = batches.len();
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
 
-        let mut next_pos = self.next_entry_position.lock().await;
-        if next_pos.is_none() {
-            *next_pos = Some(self.discover_next_position().await?);
-        }
+        let mut position = self.next_entry_position.lock().await;
+        let mut pos = self.resolve_append_position(*position).await?;
+        let position_overflow =
+            || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
 
         // `conflicts` counts position races across the append; `io_attempts` is
         // the per-position retry budget for transient PUT failures. The latter
@@ -1307,49 +1323,35 @@ impl WalAppender {
         let mut conflicts = 0;
         let mut io_attempts = 0;
         loop {
-            let pos = next_pos.ok_or_else(|| {
-                Error::internal(format!(
-                    "missing cached WAL position for shard {}",
-                    self.shard_id
-                ))
-            })?;
-            match atomic_put(
-                self.object_store.as_ref(),
-                &self.wal_dir,
-                &wal_entry_filename(pos),
-                wal_data.clone(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    let next = pos.checked_add(1).ok_or_else(|| {
-                        Error::io(format!("WAL position overflow for shard {}", self.shard_id))
-                    })?;
-                    *next_pos = Some(next);
-                    self.next_entry_position_hint.store(next, Ordering::SeqCst);
-                    return Ok(WalAppendResult {
-                        shard_id: self.shard_id,
-                        entry_position: pos,
-                        num_batches,
-                        num_rows,
-                        wal_bytes,
-                    });
+            let path = self.wal_entry_path(pos);
+            *position = WalAppendPosition::Unconfirmed(pos);
+            match atomic_put(self.object_store.as_ref(), &path, wal_data.clone()).await {
+                Ok(()) => break,
+                Err(AtomicPutError::AlreadyExists) if io_attempts > 0 => {
+                    // The key supplies the sequence. The exact IPC bytes include
+                    // the epoch, batches, and any generation or target metadata.
+                    let matches = self.wal_entry_matches(&path, &wal_data).await;
+                    // A successor can claim the epoch while the object is read.
+                    self.manifest_store
+                        .verify_writer_epoch(self.writer_epoch)
+                        .await?;
+                    let detail = match matches {
+                        Ok(true) => break,
+                        Ok(false) => "stored WAL entry differs from the attempted append".into(),
+                        Err(error) => format!("could not read the stored WAL entry: {error}"),
+                    };
+                    return Err(Error::writer_poisoned(format!(
+                        "could not verify WAL position {pos} for shard {} after a failed PUT: \
+                         {detail}; reopen to replay",
+                        self.shard_id
+                    )));
                 }
                 Err(AtomicPutError::AlreadyExists) => {
-                    self.check_fenced().await?; // surfaces a peer takeover as a typed fence
-                    // A slot we already failed to PUT is now occupied — ambiguous
-                    // (our lost-ack, or a peer). We can't advance-and-rewrite (would
-                    // duplicate) nor blindly accept it, so poison and let replay
-                    // reconcile on reopen.
-                    if io_attempts > 0 {
-                        return Err(Error::writer_poisoned(format!(
-                            "WAL position {} for shard {} was taken after a failed PUT; \
-                             in-memory state may diverge from the durable WAL, reopen to replay",
-                            pos, self.shard_id
-                        )));
-                    }
                     // First touch of this slot: an ordinary position conflict
-                    // (stale cursor, our own earlier entries, or contention).
+                    // (stale cursor, our own earlier entries, or contention). Keep
+                    // the slot retryable if the fence check cannot complete.
+                    *position = WalAppendPosition::Next(pos);
+                    self.check_fenced().await?;
                     conflicts += 1;
                     if conflicts >= MAX_APPEND_CREATE_CONFLICTS {
                         return Err(Error::io(format!(
@@ -1357,12 +1359,12 @@ impl WalAppender {
                             self.shard_id, conflicts
                         )));
                     }
+                    pos = pos.checked_add(1).ok_or_else(position_overflow)?;
+                    *position = WalAppendPosition::Next(pos);
                     if conflicts % APPEND_CONFLICT_REFRESH_INTERVAL == 0 {
-                        *next_pos = Some(self.discover_next_position().await?);
-                    } else {
-                        *next_pos = Some(pos.checked_add(1).ok_or_else(|| {
-                            Error::io(format!("WAL position overflow for shard {}", self.shard_id))
-                        })?);
+                        // Discovery can start from a lagging hint. Do not revisit
+                        // a position that might hold an earlier append's bytes.
+                        pos = pos.max(self.discover_next_position().await?);
                     }
                 }
                 Err(AtomicPutError::Other(error)) => {
@@ -1377,10 +1379,55 @@ impl WalAppender {
                     }
                     io_attempts += 1;
                     tokio::time::sleep(self.retry.backoff(io_attempts)).await;
-                    // Retry the same position (next_pos unchanged).
+                    // Retry the same position with the same bytes.
                 }
             }
         }
+        let next = pos.checked_add(1).ok_or_else(position_overflow)?;
+        *position = WalAppendPosition::Next(next);
+        self.next_entry_position_hint.store(next, Ordering::SeqCst);
+        Ok(WalAppendResult {
+            shard_id: self.shard_id,
+            entry_position: pos,
+            num_batches,
+            num_rows,
+            wal_bytes,
+        })
+    }
+
+    async fn resolve_append_position(&self, position: WalAppendPosition) -> Result<u64> {
+        match position {
+            WalAppendPosition::Undiscovered => self.discover_next_position().await,
+            WalAppendPosition::Next(pos) => Ok(pos),
+            WalAppendPosition::Unconfirmed(pos) => {
+                self.manifest_store
+                    .verify_writer_epoch(self.writer_epoch)
+                    .await?;
+                Err(Error::writer_poisoned(format!(
+                    "previous WAL PUT at position {pos} for shard {} was not confirmed; reopen to replay",
+                    self.shard_id
+                )))
+            }
+        }
+    }
+
+    async fn wal_entry_matches(
+        &self,
+        path: &Path,
+        mut expected: &[u8],
+    ) -> object_store::Result<bool> {
+        let data = self.object_store.read_object(path).await?;
+        if data.meta.size != expected.len() as u64 {
+            return Ok(false);
+        }
+        let mut chunks = data.into_stream();
+        while let Some(chunk) = chunks.try_next().await? {
+            let Some(remaining) = expected.strip_prefix(chunk.as_ref()) else {
+                return Ok(false);
+            };
+            expected = remaining;
+        }
+        Ok(expected.is_empty())
     }
 
     /// Check that this writer's epoch has not been fenced.
@@ -1397,25 +1444,16 @@ impl WalAppender {
     pub(crate) async fn write_fence_sentinel(&self) -> Result<u64> {
         let sentinel = Bytes::from(serialize_fence_sentinel(self.writer_epoch)?);
         let mut next_pos = self.next_entry_position.lock().await;
-        let mut pos = match *next_pos {
-            Some(p) => p,
-            None => self.discover_next_position().await?,
-        };
+        let mut pos = self.resolve_append_position(*next_pos).await?;
         let mut conflicts = 0;
         loop {
-            match atomic_put(
-                self.object_store.as_ref(),
-                &self.wal_dir,
-                &wal_entry_filename(pos),
-                sentinel.clone(),
-            )
-            .await
-            {
+            let path = self.wal_entry_path(pos);
+            match atomic_put(self.object_store.as_ref(), &path, sentinel.clone()).await {
                 Ok(()) => {
                     let next = pos.checked_add(1).ok_or_else(|| {
                         Error::io(format!("WAL position overflow for shard {}", self.shard_id))
                     })?;
-                    *next_pos = Some(next);
+                    *next_pos = WalAppendPosition::Next(next);
                     self.next_entry_position_hint.store(next, Ordering::SeqCst);
                     return Ok(pos);
                 }
@@ -1853,13 +1891,11 @@ enum AtomicPutError {
 
 async fn atomic_put(
     object_store: &ObjectStore,
-    dir: &Path,
-    filename: &str,
+    path: &Path,
     bytes: Bytes,
 ) -> std::result::Result<(), AtomicPutError> {
-    let path = dir.clone().join(filename);
     object_store
-        .put_if_absent(&path, bytes.into())
+        .put_if_absent(path, bytes.into())
         .await
         .map_err(|error| match error {
             object_store::Error::AlreadyExists { .. }
@@ -2589,7 +2625,7 @@ mod tests {
         );
         // The fencer has found the tip at 2; the live writer's in-flight append
         // lands there before the sentinel's PUT.
-        *fencer.next_entry_position.lock().await = Some(2);
+        *fencer.next_entry_position.lock().await = WalAppendPosition::Next(2);
         live.append(vec![batch.clone()]).await.unwrap();
 
         assert_eq!(fencer.write_fence_sentinel().await.unwrap(), 3);
@@ -2772,43 +2808,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.fence_reason(), Some(FenceReason::PersistenceFailure));
         assert_eq!(controls.attempts(), 3); // io_attempts 0,1,2 then poison
-    }
-
-    // A lost acknowledgement (PUT errored but landed) poisons the writer without
-    // ever writing a duplicate entry at the next position.
-    #[tokio::test]
-    async fn test_append_lost_ack_poisons_without_duplicate() {
-        let (store, base, controls) = failing_memory_store().await;
-        let shard_id = Uuid::new_v4();
-        controls.set_lost_ack(true);
-        controls.fail_wal_puts(1);
-        let appender = WalAppender::open(store.clone(), base.clone(), "", shard_id, 0)
-            .await
-            .unwrap();
-
-        let schema = create_test_schema();
-        let err = appender
-            .append(vec![create_test_batch(&schema, 1)])
-            .await
-            .unwrap_err();
-        assert_eq!(err.fence_reason(), Some(FenceReason::PersistenceFailure));
-
-        // The entry landed exactly once; the next slot stays empty.
-        let tailer = WalTailer::new(store, base, "", shard_id);
-        assert!(
-            tailer
-                .read_entry(FIRST_WAL_ENTRY_POSITION)
-                .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            tailer
-                .read_entry(FIRST_WAL_ENTRY_POSITION + 1)
-                .await
-                .unwrap()
-                .is_none()
-        );
     }
 
     /// A failed WAL append must not make rows visible, even when the index apply

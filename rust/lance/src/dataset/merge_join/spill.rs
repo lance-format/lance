@@ -12,7 +12,10 @@ use datafusion::execution::disk_manager::{DiskManager, DiskManagerBuilder};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::spill_file::{SpillFile, SpillWriter, TempFileFactory};
 use futures::stream::{self, Stream, StreamExt};
-use lance_core::memory::{evict_clean_file_page_cache, release_file_page_cache, trim_glibc_heap};
+use lance_core::memory::{
+    cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes, evict_clean_file_page_cache,
+    release_file_page_cache, trim_glibc_heap,
+};
 use lance_table::format::Fragment;
 
 use crate::dataset::Dataset;
@@ -21,36 +24,63 @@ use crate::dataset::fragment::FileFragment;
 #[cfg(test)]
 type EvictHook = Arc<dyn Fn(&Path, bool) + Send + Sync>;
 
+/// Returns true when the process is running under a constrained cgroup (`< 2 GiB`)
+/// or a small explicit memory pool (`< 256 MiB`), where dirty OS page cache must be
+/// flushed synchronously (`fdatasync` + `POSIX_FADV_DONTNEED`) to prevent memcg OOM-kills.
+///
+/// Under ample memory (`>= 2 GiB` and pool `>= 256 MiB`), skips blocking `sync_data`
+/// writeback stalls while still dropping clean pages and trimming glibc arenas.
+pub(in crate::dataset) fn should_sync_dirty_page_cache(pool_size: Option<usize>) -> bool {
+    constrained_cgroup_limit_bytes(cgroup_memory_limit_bytes()).is_some()
+        || pool_size.is_some_and(|p| p < 256 * 1024 * 1024)
+}
+
 /// Best-effort writeback and OS page-cache eviction for a completed Stage-2 spill chunk.
 ///
 /// Inside tight Linux cgroup v2 containers (`memory.max` with `memory.swap.max=0`), sequential
 /// multi-hundred-MiB spill writes can accumulate dirty page cache faster than kernel background
 /// writeback and trigger a memcg OOM-kill even while anonymous RSS is tiny. Flushing and advising
 /// `POSIX_FADV_DONTNEED` per rolled chunk bounds dirty page cache and evicts clean spill pages.
-pub(super) fn release_spill_file_page_cache(file: &Arc<dyn SpillFile>) {
+pub(in crate::dataset) fn release_spill_file_page_cache(
+    file: &Arc<dyn SpillFile>,
+    sync_dirty: bool,
+) {
     if let Some(path) = file.path() {
-        release_file_page_cache(path);
+        if sync_dirty {
+            release_file_page_cache(path);
+        } else {
+            evict_clean_file_page_cache(path, 0);
+        }
     }
     trim_glibc_heap();
 }
 
-pub(super) async fn release_spill_file_page_cache_async(file: Arc<dyn SpillFile>) {
-    if !cfg!(target_os = "linux") {
+pub(in crate::dataset) async fn release_spill_file_page_cache_async(
+    file: Arc<dyn SpillFile>,
+    sync_dirty: bool,
+) {
+    if !cfg!(target_os = "linux") || !sync_dirty {
         return;
     }
-    let _ = tokio::task::spawn_blocking(move || release_spill_file_page_cache(&file)).await;
+    let _ =
+        tokio::task::spawn_blocking(move || release_spill_file_page_cache(&file, sync_dirty)).await;
 }
 
 /// Best-effort writeback & page-cache eviction for newly written local `.lance` data files
 /// after a wide fragment merge (`>= 32 MiB`) so consecutive wide fragments do not accumulate
 /// hundreds of MiB of dirty page cache inside a tight Linux cgroup v2 container.
-pub(super) async fn release_new_fragment_data_files_page_cache(
+pub(in crate::dataset) async fn release_new_fragment_data_files_page_cache(
     dataset: &Dataset,
     original_fragment: &FileFragment,
     updated_fragment: &Fragment,
     bytes_written: usize,
+    sync_dirty: bool,
 ) {
     if !cfg!(target_os = "linux") || bytes_written < 32 * 1024 * 1024 {
+        return;
+    }
+    if !sync_dirty {
+        trim_glibc_heap();
         return;
     }
     let existing_paths: std::collections::HashSet<&str> = original_fragment
@@ -92,8 +122,14 @@ pub(super) async fn release_new_fragment_data_files_page_cache(
 /// allocate multi-MiB chunks in distinct glibc arenas and raise glibc's dynamic mmap threshold,
 /// retaining hundreds of MiB of freed buffers across wide-column writes unless trimmed.
 #[inline]
-pub(super) fn maybe_trim_allocator_after_wide_chunk(bytes_released: usize, budget: usize) {
-    if bytes_released >= (budget / 2).max(4 * 1024 * 1024) {
+pub(in crate::dataset) fn maybe_trim_allocator_after_wide_chunk(
+    bytes_released: usize,
+    budget: usize,
+) {
+    if (constrained_cgroup_limit_bytes(cgroup_memory_limit_bytes()).is_some()
+        || budget < 64 * 1024 * 1024)
+        && bytes_released >= (budget / 2).max(4 * 1024 * 1024)
+    {
         trim_glibc_heap();
     }
 }
@@ -102,16 +138,18 @@ pub(super) fn maybe_trim_allocator_after_wide_chunk(bytes_released: usize, budge
 /// `DiskManager` temp-directory quota while evicting OS page cache strictly at each Stage-6
 /// spill file's own write and read boundaries (`O(1)` per chunk written/read, never scanning
 /// the spill directory or touching Stage-2 RHS payload files).
-pub(super) fn build_stage6_runtime_env(
+pub(in crate::dataset) fn build_stage6_runtime_env(
     base_runtime: &Arc<RuntimeEnv>,
     flush_interval_bytes: usize,
+    sync_dirty: bool,
 ) -> DataFusionResult<Arc<RuntimeEnv>> {
-    if !base_runtime.disk_manager.tmp_files_enabled() {
+    if !sync_dirty || !base_runtime.disk_manager.tmp_files_enabled() {
         return Ok(Arc::clone(base_runtime));
     }
     let factory = Arc::new(EvictingTempFileFactory::new(
         Arc::clone(&base_runtime.disk_manager),
         flush_interval_bytes.max(16 * 1024 * 1024),
+        sync_dirty,
     ));
     let stage6_disk_manager = DiskManagerBuilder::default()
         .with_temp_file_factory(factory)
@@ -129,15 +167,17 @@ pub(super) fn build_stage6_runtime_env(
 struct EvictingTempFileFactory {
     inner: Arc<DiskManager>,
     flush_interval_bytes: usize,
+    sync_dirty: bool,
     #[cfg(test)]
     on_evict: Option<EvictHook>,
 }
 
 impl EvictingTempFileFactory {
-    fn new(inner: Arc<DiskManager>, flush_interval_bytes: usize) -> Self {
+    fn new(inner: Arc<DiskManager>, flush_interval_bytes: usize, sync_dirty: bool) -> Self {
         Self {
             inner,
             flush_interval_bytes: flush_interval_bytes.max(1),
+            sync_dirty,
             #[cfg(test)]
             on_evict: None,
         }
@@ -156,6 +196,7 @@ impl TempFileFactory for EvictingTempFileFactory {
         Ok(Arc::new(EvictingSpillFile {
             inner,
             flush_interval_bytes: self.flush_interval_bytes,
+            sync_dirty: self.sync_dirty,
             #[cfg(test)]
             on_evict: self.on_evict.clone(),
         }))
@@ -165,6 +206,7 @@ impl TempFileFactory for EvictingTempFileFactory {
 struct EvictingSpillFile {
     inner: Arc<dyn SpillFile>,
     flush_interval_bytes: usize,
+    sync_dirty: bool,
     #[cfg(test)]
     on_evict: Option<EvictHook>,
 }
@@ -245,6 +287,7 @@ impl SpillFile for EvictingSpillFile {
             inner,
             path: self.inner.path().map(Path::to_path_buf),
             flush_interval_bytes: self.flush_interval_bytes,
+            sync_dirty: self.sync_dirty,
             bytes_since_evict: 0,
             #[cfg(test)]
             on_evict: self.on_evict.clone(),
@@ -256,6 +299,7 @@ struct EvictingSpillWriter {
     inner: Box<dyn SpillWriter>,
     path: Option<PathBuf>,
     flush_interval_bytes: usize,
+    sync_dirty: bool,
     bytes_since_evict: usize,
     #[cfg(test)]
     on_evict: Option<EvictHook>,
@@ -272,7 +316,11 @@ impl EvictingSpillWriter {
             hook(path, true);
         }
         if cfg!(target_os = "linux") {
-            release_file_page_cache(path);
+            if self.sync_dirty {
+                release_file_page_cache(path);
+            } else {
+                evict_clean_file_page_cache(path, 0);
+            }
             trim_glibc_heap();
         }
     }
@@ -339,14 +387,14 @@ mod tests {
         let events: Arc<Mutex<Vec<(PathBuf, bool)>>> = Arc::new(Mutex::new(Vec::new()));
         let events_hook = Arc::clone(&events);
         let factory = Arc::new(
-            EvictingTempFileFactory::new(Arc::clone(&base_dm), 4096).with_evict_hook(Arc::new(
-                move |path, is_write| {
+            EvictingTempFileFactory::new(Arc::clone(&base_dm), 4096, true).with_evict_hook(
+                Arc::new(move |path, is_write| {
                     events_hook
                         .lock()
                         .unwrap()
                         .push((path.to_path_buf(), is_write));
-                },
-            )),
+                }),
+            ),
         );
         let stage6_dm = Arc::new(
             DiskManagerBuilder::default()
@@ -412,13 +460,13 @@ mod tests {
         let write_evicts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hook_counter = Arc::clone(&write_evicts);
         let factory = Arc::new(
-            EvictingTempFileFactory::new(Arc::clone(&base_dm), 4096).with_evict_hook(Arc::new(
-                move |_, is_write| {
+            EvictingTempFileFactory::new(Arc::clone(&base_dm), 4096, true).with_evict_hook(
+                Arc::new(move |_, is_write| {
                     if is_write {
                         hook_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
-                },
-            )),
+                }),
+            ),
         );
         let stage6_dm = Arc::new(
             DiskManagerBuilder::default()
@@ -446,7 +494,7 @@ mod tests {
             )
             .build_arc()
             .unwrap();
-        let stage6 = build_stage6_runtime_env(&base, 16 * 1024 * 1024).unwrap();
+        let stage6 = build_stage6_runtime_env(&base, 16 * 1024 * 1024, true).unwrap();
         assert!(!stage6.disk_manager.tmp_files_enabled());
     }
 }

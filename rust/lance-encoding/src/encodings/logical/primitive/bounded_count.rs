@@ -8,7 +8,9 @@ use bytes::Bytes;
 use lance_core::{Error, Result};
 
 use crate::buffer::LanceBuffer;
-use crate::compression::{DecompressionStrategy, DefaultDecompressionStrategy};
+use crate::compression::{
+    DecompressionStrategy, DefaultDecompressionStrategy, PlanarDecompressionStrategy,
+};
 use crate::data::DataBlock;
 use crate::decoder::{PageEncoding, PageInfo};
 use crate::encodings::physical::block::{
@@ -144,7 +146,16 @@ pub fn bounded_page_decode_bytes(
                     let (start, size) = buffers.dictionary.ok_or_else(|| {
                         Error::corrupt_file_named("count data page", "missing dictionary")
                     })?;
+                    let base = DefaultDecompressionStrategy::default();
+                    let planar = PlanarDecompressionStrategy::new(&base);
+                    let strategy: &dyn DecompressionStrategy =
+                        if matches!(page.encoding, PageEncoding::Planar(_)) {
+                            &planar
+                        } else {
+                            &base
+                        };
                     let (workspace, largest) = count_dictionary(
+                        strategy,
                         dictionary,
                         read(start..start + size)?,
                         layout.num_dictionary_items,
@@ -269,12 +280,12 @@ fn admit(bytes: u64, budget: u64, work: &str) -> Result<()> {
 }
 
 fn simple_variable(encoding: &CompressiveEncoding) -> bool {
-    matches!(&encoding.compression, Some(Compression::Variable(layout)) if layout.values.is_none())
+    matches!(&encoding.compression, Some(Compression::Variable(_)))
 }
 
 fn variable_bytes(encoding: Option<&CompressiveEncoding>, encoded: u64) -> Result<u64> {
     match encoding.and_then(|value| value.compression.as_ref()) {
-        Some(Compression::Variable(layout)) if layout.values.is_none() => Ok(encoded),
+        Some(Compression::Variable(_)) => Ok(encoded),
         Some(Compression::Fsst(_)) => Ok(encoded.saturating_mul(8)),
         _ => Err(Error::backpressure(
             "cannot bound this variable-width page codec",
@@ -400,6 +411,7 @@ fn legacy_variable_bytes(encoding: &crate::format::pb::ArrayEncoding, encoded: u
 }
 
 fn count_dictionary(
+    strategy: &dyn DecompressionStrategy,
     encoding: &CompressiveEncoding,
     bytes: Bytes,
     entries: u64,
@@ -408,6 +420,18 @@ fn count_dictionary(
     check_caller: &impl Fn() -> Result<()>,
 ) -> Result<(u64, u64)> {
     let (decoded, codec_memory) = match encoding.compression.as_ref() {
+        Some(Compression::Fsst(_)) => {
+            if fixed_width.is_some() {
+                return Err(Error::corrupt_file_named(
+                    "count dictionary",
+                    "FSST requires variable-width dictionary items",
+                ));
+            }
+            (
+                variable_bytes(Some(encoding), bytes.len() as u64)?,
+                std::mem::size_of::<fsst::fsst::FsstDecompressor>() as u64,
+            )
+        }
         Some(Compression::General(general)) => {
             let compression = general.compression.ok_or_else(|| {
                 Error::corrupt_file_named("count dictionary", "missing block compressor")
@@ -440,7 +464,7 @@ fn count_dictionary(
             "cannot bound the inner dictionary codec",
         ));
     }
-    let decoder = DefaultDecompressionStrategy::default().create_block_decompressor(encoding)?;
+    let decoder = strategy.create_block_decompressor(encoding)?;
     let dictionary = decoder.decompress(Some(LanceBuffer::from_bytes(bytes, 1)), entries)?;
     check_caller()?;
     let DataBlock::VariableWidth(dictionary) = dictionary else {
@@ -497,6 +521,62 @@ fn count_dictionary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fsst_dictionary_count_bounds_expansion_before_inspection() {
+        use crate::compression::BlockCompressor;
+        use crate::encodings::physical::fsst::FsstBlockEncoder;
+        use crate::format::{EncodingUtils, planar::from_dense_execution};
+        use crate::repdef::DefinitionInterpretation;
+        use arrow_array::StringArray;
+        use std::sync::Arc;
+
+        let item = "dictionary".repeat(4096);
+        let values = StringArray::from(vec!["", item.as_str()]);
+        let (payload, encoding) = FsstBlockEncoder
+            .compress(DataBlock::from_array(values))
+            .unwrap();
+        let payload = Bytes::copy_from_slice(&payload.unwrap());
+        let size = payload.len() as u64;
+        let layout = EncodingUtils::miniblock_layout(
+            None,
+            None,
+            EncodingUtils::flat(32),
+            0,
+            1,
+            Some((encoding, 2)),
+            &[DefinitionInterpretation::AllValidItem],
+            16,
+            true,
+        );
+        let page = PageInfo {
+            num_rows: 16,
+            priority: 0,
+            encoding: from_dense_execution(layout).unwrap().into(),
+            buffer_offsets_and_sizes: Arc::from([(0, 0), (0, 0), (0, size)]),
+        };
+        let measure = |budget| {
+            bounded_page_decode_bytes(
+                &DataType::Utf8,
+                &page,
+                3..11,
+                size,
+                budget,
+                |range| Ok(payload.slice(range.start as usize..range.end as usize)),
+                || Ok(()),
+            )
+        };
+        let (temporary, output) = measure(u64::MAX).unwrap();
+        assert!(output >= 8 * item.len() as u64);
+        assert!(temporary >= 2 * output + 8 * size);
+        // Enough for the page and its encoded bytes, too little to expand the dictionary.
+        let error = measure(16 * size).unwrap_err();
+        assert!(error.is_backpressure());
+        assert!(
+            error.to_string().contains("dictionary inspection"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn constant_string_count_charges_the_repeated_value() {

@@ -2733,7 +2733,7 @@ async fn test_index_scan_statistics_fragment_reuse(#[case] unsupported_version: 
         .unwrap();
     assert_eq!(detailed.segments[0].uuid, metadata_only.segments[0].uuid);
     assert!(detailed.segments[0].ivf.is_none());
-    let query = dataset.derived_index_listing().await.unwrap();
+    let query = dataset.derived_index_listing(None).await.unwrap();
     let query_segment = query.indices.iter().find(|index| index.name == "i_idx");
     if unsupported_version == 0 {
         let expected: RoaringBitmap = [1, 10, 11].into_iter().collect();

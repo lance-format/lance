@@ -17,7 +17,9 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Options for a single {@link DatasetDelta#getInsertedRows(DeltaScanOptions)} call.
+ * Options for a single {@link DatasetDelta#getInsertedRows(DeltaScanOptions)} or {@link
+ * DatasetDelta#getUpdatedRows(DeltaScanOptions)} call. By default the reader includes all user
+ * columns from the end snapshot.
  *
  * <pre>{@code
  * DeltaScanOptions options = DeltaScanOptions.builder().columns(List.of("id")).build();

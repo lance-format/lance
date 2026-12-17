@@ -27,7 +27,7 @@ use roaring::RoaringBitmap;
 use super::{MetadataExecutionError, Scanner, TotalHits, TrackTotalHits};
 use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::scalar::inverted::load_segment_details;
+use crate::index::scalar::inverted::{load_fts_tokenizer_params, load_segment_details};
 use crate::io::exec::fts::{default_text_tokenizer, segments::open_fts_segments_without_coverage};
 use crate::{Error, Result};
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
@@ -98,7 +98,17 @@ impl Scanner {
             .await?
             .unwrap_or_default();
         let mut tokenizer = if segments.is_empty() {
-            default_text_tokenizer()
+            match load_fts_tokenizer_params(
+                &self.dataset,
+                column,
+                DocumentGranularity::Row,
+                self.fts_index_name(),
+            )
+            .await?
+            {
+                Some(params) => params.build()?,
+                None => default_text_tokenizer(),
+            }
         } else {
             let details = load_segment_details(&self.dataset, column, &segments).await?;
             InvertedIndexParams::try_from(&details)?.build()?

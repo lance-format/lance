@@ -139,6 +139,7 @@ chenkovsky:
   logo: cards/miracleplus.png
   chibi: cards/chenkovsky.jpg
 chunxutang:
+  logo: cards/google.svg
   chibi: cards/chunxutang.jpg
 giusedroid:
   logo: cards/aws.svg
@@ -184,6 +185,7 @@ walterddr:
   logo: cards/google-deepmind.svg
   chibi: cards/walterddr.jpg
 wojiaodoubao:
+  logo: cards/bytedance.png
   chibi: cards/wojiaodoubao.jpg
   emails: [lijinglun@bytedance.com]
 

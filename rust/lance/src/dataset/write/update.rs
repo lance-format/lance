@@ -9,13 +9,13 @@ mod staging;
 
 use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
-use super::{CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts};
-use crate::dataset::blob::logical_blob_field;
+use super::{CommitArtifacts, CommitBuilder, WriteParams, write_fragments_internal_impl};
+use crate::dataset::blob::{BlobPayloadInventory, logical_blob_field};
 use crate::dataset::rowids::{
     get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
 };
 use crate::dataset::transaction::UpdateMode::RewriteRows;
-use crate::dataset::transaction::{Operation, Transaction};
+use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
 use crate::dataset::utils::make_rowid_capture_stream;
 use crate::{Dataset, io::exec::Planner};
 use crate::{Error, Result};
@@ -49,10 +49,12 @@ use lance_datafusion::utils::from_datafusion_stream;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_select::RowAddrTreeMap;
-use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
+use lance_table::format::{Fragment, RowDatasetVersionMeta, RowDatasetVersionSequence, RowIdMeta};
 use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
-use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
+use lance_table_runtime::write::{
+    AppliedDeletions, DeletionArtifacts, DeletionWriteOptions, write_deletions,
+};
 use snafu::ResultExt;
 
 /// Collect a field id and all of its descendant field ids (pre-order). A struct
@@ -102,6 +104,7 @@ pub struct UpdateBuilder {
     /// Total timeout for retries.
     retry_timeout: Duration,
     data_storage_version: Option<LanceFileVersion>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 impl UpdateBuilder {
@@ -113,6 +116,7 @@ impl UpdateBuilder {
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
             data_storage_version: None,
+            transaction_properties: None,
         }
     }
 
@@ -263,6 +267,12 @@ impl UpdateBuilder {
         self
     }
 
+    /// Set the properties stored on the committed update transaction.
+    pub fn with_transaction_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.transaction_properties = Some(Arc::new(properties));
+        self
+    }
+
     // TODO: set write params
     // pub fn with_write_params(mut self, params: WriteParams) -> Self { ... }
 
@@ -290,6 +300,9 @@ impl UpdateBuilder {
             conflict_retries: self.conflict_retries,
             retry_timeout: self.retry_timeout,
             write_version,
+            carry_created_at: false,
+            deletion_options: DeletionWriteOptions::default(),
+            transaction_properties: self.transaction_properties,
         })
     }
 }
@@ -302,13 +315,103 @@ pub struct UpdateResult {
     pub rows_updated: u64,
 }
 
-#[derive(Debug)]
-pub struct UpdateData {
-    removed_fragment_ids: Vec<u64>,
-    old_fragments: Vec<Fragment>,
-    new_fragments: Vec<Fragment>,
-    affected_rows: RowAddrTreeMap,
-    num_updated_rows: u64,
+/// Physical update artifacts produced by [`UpdateJob::execute_uncommitted`]
+/// without wrapping them in a [`Transaction`].
+#[derive(Debug, Clone)]
+pub struct UncommittedUpdate {
+    /// Per-fragment deletion artifacts for the rewritten source rows.
+    pub deletions: DeletionArtifacts,
+    /// Newly written fragments holding the updated rows.
+    pub new_fragments: Vec<Fragment>,
+    /// Row addresses rewritten by this update, for conflict resolution on commit.
+    pub affected_rows: RowAddrTreeMap,
+    /// Number of rows matched and rewritten by this update.
+    pub rows_updated: u64,
+    /// Field IDs (including nested descendants) whose index fragment bitmaps
+    /// cannot be preserved across this rewrite.
+    pub fields_for_preserving_frag_bitmap: Vec<u32>,
+    /// Dataset version this update read from.
+    pub read_version: u64,
+}
+
+/// Deprecated compatibility alias for [`UncommittedUpdate`].
+#[deprecated(note = "Renamed to UncommittedUpdate")]
+pub type UpdateData = UncommittedUpdate;
+
+impl UncommittedUpdate {
+    /// Returns `true` when no rows matched the update.
+    pub fn is_noop(&self) -> bool {
+        self.deletions.is_empty() && self.new_fragments.is_empty()
+    }
+}
+
+/// Physical update outputs paired with non-fragment storage artifacts owned
+/// by this update execution.
+pub(in crate::dataset) struct ExecutedUpdate {
+    pub uncommitted: UncommittedUpdate,
+    pub blob_payloads: Option<BlobPayloadInventory>,
+}
+
+impl ExecutedUpdate {
+    pub(in crate::dataset) fn commit_artifacts(&self) -> CommitArtifacts {
+        let mut artifacts = CommitArtifacts::new()
+            .with_data_fragments(self.uncommitted.new_fragments.clone())
+            .with_deletion_files(self.uncommitted.deletions.external_relative_paths());
+        if let Some(payloads) = self
+            .blob_payloads
+            .as_ref()
+            .filter(|payloads| !payloads.is_empty())
+        {
+            artifacts = artifacts.with_blob_payloads(Some(payloads.clone()));
+        }
+        artifacts
+    }
+}
+
+fn build_update_transaction(
+    uncommitted: UncommittedUpdate,
+    view: lance_table_runtime::TableView<'_>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
+) -> Result<Option<Transaction>> {
+    if uncommitted.is_noop() {
+        return Ok(None);
+    }
+    if view.version_id() != uncommitted.read_version {
+        return Err(Error::invalid_input(format!(
+            "UncommittedUpdate was built from table version {} (expected {})",
+            uncommitted.read_version,
+            view.version_id()
+        )));
+    }
+    let AppliedDeletions {
+        updated_fragments,
+        removed_fragment_ids,
+    } = uncommitted.deletions.into_applied_deletions(view)?;
+    let operation = Operation::Update {
+        removed_fragment_ids,
+        updated_fragments,
+        new_fragments: uncommitted.new_fragments,
+        // In "rewrite rows" mode, the rows that are updated in the fragment
+        // are moved(deleted and appended).
+        // so we do not need to handle the frag bitmap of the index about it.
+        fields_modified: vec![],
+        mem_wal_dir_id: None,
+        compacted_sstables: Vec::new(),
+        fields_for_preserving_frag_bitmap: uncommitted.fields_for_preserving_frag_bitmap,
+        update_mode: Some(RewriteRows),
+        inserted_rows_filter: None,
+        updated_fragment_offsets: None,
+    };
+    Ok(Some(
+        TransactionBuilder::new(uncommitted.read_version, operation)
+            .transaction_properties(transaction_properties)
+            .build(),
+    ))
+}
+
+fn encode_created_at_meta(created_at: &RowDatasetVersionSequence) -> Result<RowDatasetVersionMeta> {
+    RowDatasetVersionMeta::from_sequence(created_at)
+        .map_err(|e| Error::internal(format!("Failed to encode carried created-at versions: {e}")))
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +422,9 @@ pub struct UpdateJob {
     conflict_retries: u32,
     retry_timeout: Duration,
     write_version: ConcreteFileVersion,
+    carry_created_at: bool,
+    deletion_options: DeletionWriteOptions,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 /// An update planned against one dataset version, so a retry after a
@@ -607,6 +713,13 @@ fn restore_nested_nullability(
 }
 
 impl UpdateJob {
+    /// Configure how deletion artifacts for source fragments are written.
+    pub fn with_deletion_options(mut self, deletion_options: DeletionWriteOptions) -> Self {
+        self.deletion_options = deletion_options;
+        self
+    }
+
+    /// Execute the update and commit it, retrying on concurrent conflicts.
     pub async fn execute(self) -> Result<UpdateResult> {
         let scope = OperationScope::start(ObservedOperation::Update, || None)?;
         let dataset = self.dataset.clone();
@@ -615,12 +728,35 @@ impl UpdateJob {
             retry_timeout: self.retry_timeout,
         };
 
-        let result = Box::pin(execute_with_retry(self, dataset, config, &scope.stages())).await?;
+        let result = Box::pin(execute_with_retry(
+            UpdateRetryJob(self),
+            dataset,
+            config,
+            &scope.stages(),
+        ))
+        .await?;
         scope.finish();
         Ok(result)
     }
 
-    async fn execute_impl(self) -> Result<UpdateData> {
+    /// Execute the update physically without committing or constructing a
+    /// [`Transaction`] envelope.
+    ///
+    /// On tables with stable row IDs, rewritten fragments carry per-row
+    /// `created_at_version_meta` even when row lineage stays inline, so
+    /// action-based callers (such as staged transactions publishing via
+    /// `AddFragment`) preserve original row creation versions.
+    pub async fn execute_uncommitted(mut self) -> Result<UncommittedUpdate> {
+        let scope = OperationScope::start(ObservedOperation::Update, || None)?;
+        let stage = scope.stages().start("execute");
+        self.carry_created_at = true;
+        let executed = self.execute_impl().await?;
+        stage.complete();
+        scope.finish();
+        Ok(executed.uncommitted)
+    }
+
+    pub(in crate::dataset) async fn execute_impl(self) -> Result<ExecutedUpdate> {
         let plan = UpdatePlan::try_new(&self.dataset, &self.updates)?;
         // Resolved before any IO, so a malformed budget fails the update
         // before it rewrites the rows rather than after. Only a table with
@@ -665,7 +801,9 @@ impl UpdateJob {
             // their row ids spill the commit can no longer look them up. Elsewhere
             // the commit looks them up from the inline row ids, and reading them
             // would only build a column for every scanned row.
-            if spill_budget.is_some() {
+            if self.dataset.manifest.uses_stable_row_ids()
+                && (spill_budget.is_some() || self.carry_created_at)
+            {
                 projection
                     .fields
                     .push(LanceField::try_from(&*ROW_CREATED_AT_VERSION_FIELD)?);
@@ -812,7 +950,8 @@ impl UpdateJob {
             });
         let stream = RecordBatchStreamAdapter::new(schema, stream);
 
-        let (mut new_fragments, _) = write_fragments_internal_with_file_row_counts(
+        let created_blob_payloads = Some(BlobPayloadInventory::default());
+        let (mut new_fragments, _) = write_fragments_internal_impl(
             self.write_version,
             Some(&self.dataset),
             self.dataset.table_state.object_store.clone(),
@@ -821,6 +960,11 @@ impl UpdateJob {
             Box::pin(stream),
             write_params,
             None, // TODO: support multiple bases for update
+            None,
+            None,
+            false,
+            false,
+            created_blob_payloads.clone(),
             None,
         )
         .await?;
@@ -835,11 +979,10 @@ impl UpdateJob {
                 let captured_addrs = match addr_rx.try_recv() {
                     Ok(captured) => captured,
                     Err(err) => {
-                        cleanup_data_fragments(
-                            &self.dataset.table_state.object_store,
-                            &self.dataset.table_state.base,
-                            None,
+                        cleanup_uncommitted_update_artifacts(
+                            &self.dataset,
                             &new_fragments,
+                            &created_blob_payloads,
                         )
                         .await;
                         return Err(Error::internal(format!(
@@ -854,16 +997,17 @@ impl UpdateJob {
                     if row_addrs.is_empty() {
                         return Ok(row_addrs);
                     }
+                    let include_created_at = spill_budget.is_some() || self.carry_created_at;
                     let loaded = staging::load_touched_fragment_lineage(
                         &self.dataset,
                         &touched_fragment_ids,
-                        spill_budget.is_some(),
+                        include_created_at,
                     )
                     .await?;
                     let (row_id_sequence, created_at_sequence) = staging::gather_carried_lineage(
                         &captured_addrs,
                         &loaded,
-                        spill_budget.is_some(),
+                        include_created_at,
                     )?;
                     self.place_rewritten_lineage(
                         &mut new_fragments,
@@ -878,11 +1022,10 @@ impl UpdateJob {
                 match stage_result {
                     Ok(row_addrs) => row_addrs,
                     Err(e) => {
-                        cleanup_data_fragments(
-                            &self.dataset.table_state.object_store,
-                            &self.dataset.table_state.base,
-                            None,
+                        cleanup_uncommitted_update_artifacts(
+                            &self.dataset,
                             &new_fragments,
+                            &created_blob_payloads,
                         )
                         .await;
                         return Err(e);
@@ -890,9 +1033,21 @@ impl UpdateJob {
                 }
             }
             CapturedUpdateRows::RowIds(row_id_rx) => {
-                let removed_row_ids = row_id_rx.try_recv().map_err(|err| {
-                    Error::internal(format!("Failed to receive row ids: {}", err))
-                })?;
+                let removed_row_ids = match row_id_rx.try_recv() {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        cleanup_uncommitted_update_artifacts(
+                            &self.dataset,
+                            &new_fragments,
+                            &created_blob_payloads,
+                        )
+                        .await;
+                        return Err(Error::internal(format!(
+                            "Failed to receive row ids: {}",
+                            err
+                        )));
+                    }
+                };
 
                 if let Some(row_id_sequence) = removed_row_ids.row_id_sequence() {
                     let placed = self
@@ -904,11 +1059,10 @@ impl UpdateJob {
                         )
                         .await;
                     if let Err(e) = placed {
-                        cleanup_data_fragments(
-                            &self.dataset.table_state.object_store,
-                            &self.dataset.table_state.base,
-                            None,
+                        cleanup_uncommitted_update_artifacts(
+                            &self.dataset,
                             &new_fragments,
+                            &created_blob_payloads,
                         )
                         .await;
                         return Err(e);
@@ -916,35 +1070,62 @@ impl UpdateJob {
                 }
 
                 // Apply deletions
-                let row_id_index = get_row_id_index(&self.dataset).await?;
-                removed_row_ids
-                    .row_addrs(row_id_index.as_deref())?
-                    .into_owned()
+                let row_id_index = match get_row_id_index(&self.dataset).await {
+                    Ok(idx) => idx,
+                    Err(e) => {
+                        cleanup_uncommitted_update_artifacts(
+                            &self.dataset,
+                            &new_fragments,
+                            &created_blob_payloads,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                };
+                match removed_row_ids.row_addrs(row_id_index.as_deref()) {
+                    Ok(addrs) => addrs.into_owned(),
+                    Err(e) => {
+                        cleanup_uncommitted_update_artifacts(
+                            &self.dataset,
+                            &new_fragments,
+                            &created_blob_payloads,
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                }
             }
         };
 
+        let read_version = self.dataset.manifest.version;
+
         if row_addrs.is_empty() && new_fragments.is_empty() {
-            return Ok(UpdateData {
-                removed_fragment_ids: Vec::new(),
-                old_fragments: Vec::new(),
-                new_fragments,
-                affected_rows: RowAddrTreeMap::new(),
-                num_updated_rows: 0,
+            return Ok(ExecutedUpdate {
+                uncommitted: UncommittedUpdate {
+                    deletions: DeletionArtifacts::default(),
+                    new_fragments,
+                    affected_rows: RowAddrTreeMap::new(),
+                    rows_updated: 0,
+                    fields_for_preserving_frag_bitmap: Vec::new(),
+                    read_version,
+                },
+                blob_payloads: created_blob_payloads,
             });
         }
 
-        let deletions_result = apply_deletions(self.dataset.table_view(), &row_addrs).await;
-        let AppliedDeletions {
-            updated_fragments: old_fragments,
-            removed_fragment_ids,
-        } = match deletions_result {
+        let deletions = match write_deletions(
+            self.dataset.table_view(),
+            &row_addrs,
+            &self.deletion_options,
+        )
+        .await
+        {
             Ok(v) => v,
             Err(e) => {
-                cleanup_data_fragments(
-                    &self.dataset.table_state.object_store,
-                    &self.dataset.table_state.base,
-                    None,
+                cleanup_uncommitted_update_artifacts(
+                    &self.dataset,
                     &new_fragments,
+                    &created_blob_payloads,
                 )
                 .await;
                 return Err(e);
@@ -952,22 +1133,34 @@ impl UpdateJob {
         };
         let affected_rows = RowAddrTreeMap::from(row_addrs);
 
-        Ok(UpdateData {
-            removed_fragment_ids,
-            old_fragments,
-            new_fragments,
-            affected_rows,
-            num_updated_rows,
+        // Assigning a field rewrites all of its descendants. Collect the full field
+        // subtree so an index on a nested child field is recognized as modified and not
+        // wrongly extended over the rewritten fragment. An index on an ancestor of an
+        // assigned nested field depends on it too, while one on a sibling does not.
+        let mut fields_for_preserving_frag_bitmap = Vec::new();
+        for path in self.updates.keys() {
+            if let Some(field) = self.dataset.schema().field(&field_path(path)) {
+                collect_subtree_field_ids(field, &mut fields_for_preserving_frag_bitmap);
+            }
+        }
+
+        Ok(ExecutedUpdate {
+            uncommitted: UncommittedUpdate {
+                deletions,
+                new_fragments,
+                affected_rows,
+                rows_updated: num_updated_rows,
+                fields_for_preserving_frag_bitmap,
+                read_version,
+            },
+            blob_payloads: created_blob_payloads,
         })
     }
 
     /// Give each new fragment the row ids its rows carried before the rewrite
-    /// and, where the lineage spills under `spill_budget`, their created-at
-    /// versions too; see [`place_carried_row_lineage`]. The last-updated-at
-    /// version is the commit's to stamp.
-    ///
-    /// `created_at` is `None` when the scan did not read the created-at
-    /// versions, which it only does when the table may spill.
+    /// and, where the lineage spills under `spill_budget` (or `carry_created_at`
+    /// is enabled), their created-at versions too; see [`place_carried_row_lineage`].
+    /// The last-updated-at version is the commit's to stamp.
     async fn place_rewritten_lineage(
         &self,
         new_fragments: &mut [Fragment],
@@ -986,87 +1179,86 @@ impl UpdateJob {
                 e
             ))
         })?;
-        let (Some(limit), Some(created_at)) = (spill_budget, created_at) else {
-            // Nothing can spill: the row ids stay inline and the commit
-            // resolves the created-at versions from them, as it always has.
-            for (fragment, row_ids) in new_fragments.iter_mut().zip(row_ids) {
-                fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&row_ids).into()));
-            }
-            return Ok(());
-        };
-        let created_at =
-            rechunk_version_sequences([created_at.clone()], fragment_sizes.iter().copied(), false)
+        let created_at_chunks = created_at
+            .map(|created_at| {
+                rechunk_version_sequences(
+                    [created_at.clone()],
+                    fragment_sizes.iter().copied(),
+                    false,
+                )
                 .map_err(|e| {
                     Error::internal(format!(
                         "Captured created-at versions not equal to number of rows written: {e}"
                     ))
-                })?;
-        for ((fragment, row_ids), created_at) in
-            new_fragments.iter_mut().zip(row_ids).zip(created_at)
-        {
-            place_carried_row_lineage(&self.dataset, limit, &row_ids, &created_at)
-                .await?
-                .apply(fragment);
+                })
+            })
+            .transpose()?;
+        match (spill_budget, created_at_chunks) {
+            (Some(limit), Some(created_at_chunks)) => {
+                for ((fragment, row_ids), created_at) in
+                    new_fragments.iter_mut().zip(row_ids).zip(created_at_chunks)
+                {
+                    place_carried_row_lineage(&self.dataset, limit, &row_ids, &created_at)
+                        .await?
+                        .apply(fragment);
+                    if self.carry_created_at && fragment.created_at_version_meta.is_none() {
+                        fragment.created_at_version_meta =
+                            Some(encode_created_at_meta(&created_at)?);
+                    }
+                }
+            }
+            (None, Some(created_at_chunks)) if self.carry_created_at => {
+                for ((fragment, row_ids), created_at) in
+                    new_fragments.iter_mut().zip(row_ids).zip(created_at_chunks)
+                {
+                    fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&row_ids).into()));
+                    fragment.created_at_version_meta = Some(encode_created_at_meta(&created_at)?);
+                }
+            }
+            _ => {
+                // Nothing can spill and `carry_created_at` is disabled: the row
+                // ids stay inline and the commit resolves created-at versions
+                // from them, as it always has.
+                for (fragment, row_ids) in new_fragments.iter_mut().zip(row_ids) {
+                    fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&row_ids).into()));
+                }
+            }
         }
         Ok(())
     }
 
-    /// Commit `update_data` against `dataset` as an `Update` transaction.
+    /// Commit `executed` against `dataset` as an `Update` transaction.
     async fn commit_impl(
         &self,
         dataset: Arc<Dataset>,
-        update_data: UpdateData,
+        executed: ExecutedUpdate,
     ) -> Result<UpdateResult> {
-        // Noop when no rows match so we don't bump the version or block other writers.
-        if update_data.removed_fragment_ids.is_empty()
-            && update_data.old_fragments.is_empty()
-            && update_data.new_fragments.is_empty()
-        {
+        let artifacts = executed.commit_artifacts();
+        let uncommitted = executed.uncommitted;
+        let rows_updated = uncommitted.rows_updated;
+        let affected_rows = uncommitted.affected_rows.clone();
+        let Some(transaction) = build_update_transaction(
+            uncommitted,
+            dataset.table_view(),
+            self.transaction_properties.clone(),
+        )?
+        else {
             return Ok(UpdateResult {
                 new_dataset: dataset,
                 rows_updated: 0,
             });
-        }
-
-        // Assigning a field rewrites all of its descendants. Collect the full field
-        // subtree so an index on a nested child field is recognized as modified and not
-        // wrongly extended over the rewritten fragment. An index on an ancestor of an
-        // assigned nested field depends on it too, while one on a sibling does not.
-        let mut fields_for_preserving_frag_bitmap = Vec::new();
-        for path in self.updates.keys() {
-            if let Some(field) = dataset.schema().field(&field_path(path)) {
-                collect_subtree_field_ids(field, &mut fields_for_preserving_frag_bitmap);
-            }
-        }
-
-        // Commit updated and new fragments
-        let operation = Operation::Update {
-            removed_fragment_ids: update_data.removed_fragment_ids,
-            updated_fragments: update_data.old_fragments,
-            new_fragments: update_data.new_fragments,
-            // In "rewrite rows" mode, the rows that are updated in the fragment
-            // are moved(deleted and appended).
-            // so we do not need to handle the frag bitmap of the index about it.
-            fields_modified: vec![],
-            mem_wal_dir_id: None,
-            compacted_sstables: Vec::new(),
-            fields_for_preserving_frag_bitmap,
-            update_mode: Some(RewriteRows),
-            inserted_rows_filter: None,
-            updated_fragment_offsets: None,
         };
 
-        let transaction = Transaction::new(dataset.manifest.version, operation, None);
-
         let new_dataset = CommitBuilder::new(dataset)
-            .with_affected_rows(update_data.affected_rows)
+            .with_affected_rows(affected_rows)
             .with_inserted_row_count(0)
+            .with_artifacts(artifacts)
             .execute(transaction)
             .await?;
 
         Ok(UpdateResult {
             new_dataset: Arc::new(new_dataset),
-            rows_updated: update_data.num_updated_rows,
+            rows_updated,
         })
     }
 
@@ -1154,20 +1346,40 @@ impl UpdateJob {
     }
 }
 
-impl RetryExecutor<Dataset> for UpdateJob {
-    type Data = UpdateData;
+async fn cleanup_uncommitted_update_artifacts(
+    dataset: &Dataset,
+    new_fragments: &[Fragment],
+    blob_payloads: &Option<BlobPayloadInventory>,
+) {
+    cleanup_data_fragments(
+        &dataset.table_state.object_store,
+        &dataset.table_state.base,
+        None,
+        new_fragments,
+    )
+    .await;
+    if let Some(blob_payloads) = blob_payloads {
+        blob_payloads.delete_all().await;
+    }
+}
+
+#[derive(Clone)]
+struct UpdateRetryJob(UpdateJob);
+
+impl RetryExecutor<Dataset> for UpdateRetryJob {
+    type Data = ExecutedUpdate;
     type Result = UpdateResult;
 
     async fn execute_impl(&self) -> Result<Self::Data> {
-        self.clone().execute_impl().await
+        self.0.clone().execute_impl().await
     }
 
     async fn commit(&self, dataset: Arc<Dataset>, data: Self::Data) -> Result<Self::Result> {
-        self.commit_impl(dataset, data).await
+        self.0.commit_impl(dataset, data).await
     }
 
     fn update_dataset(&mut self, dataset: Arc<Dataset>) {
-        self.dataset = dataset;
+        self.0.dataset = dataset;
     }
 }
 
@@ -3101,7 +3313,8 @@ mod tests {
             .unwrap()
             .execute_impl()
             .await
-            .unwrap();
+            .unwrap()
+            .uncommitted;
 
         assert!(!update_data.new_fragments.is_empty());
         for fragment in &update_data.new_fragments {
@@ -3324,11 +3537,17 @@ mod tests {
         let options = BlobFieldOptions::default()
             .with_inline_size_threshold(4)
             .with_dedicated_size_threshold(NonZeroUsize::new(16).unwrap());
-        let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("src", DataType::LargeBinary, true),
-            blob_field_with_options("payload", true, options),
-        ]));
+        let schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("src", DataType::LargeBinary, true),
+                blob_field_with_options("payload", true, options),
+            ],
+            std::collections::HashMap::from([(
+                lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                "false".to_string(),
+            )]),
+        ));
         let original = |id: i64| format!("orig-{id}").into_bytes();
         let mut blobs = BlobArrayBuilder::new(4);
         for id in 0..4 {
@@ -4541,11 +4760,7 @@ mod tests {
         };
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(error.to_string().contains(&fill(expected)), "{error}");
-        let reopened = crate::DatasetBuilder::from_uri(&dataset_uri)
-            .with_base_store_params(format!("{dir}/external"), Default::default())
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&dataset_uri).await.unwrap();
         assert_eq!(reopened.version().version, version);
     }
 
@@ -4595,11 +4810,7 @@ mod tests {
         if let Some(expected) = expected {
             assert!(error.to_string().contains(&fill(expected)), "{error}");
         }
-        let reopened = crate::DatasetBuilder::from_uri(&dataset_uri)
-            .with_base_store_params(format!("{dir}/external"), Default::default())
-            .load()
-            .await
-            .unwrap();
+        let reopened = Dataset::open(&dataset_uri).await.unwrap();
         assert_eq!(reopened.version().version, version);
     }
 
@@ -5152,6 +5363,497 @@ mod tests {
         assert_eq!(
             actual,
             record_batch!(("a", Int32, [1, 0, 0]), ("b", Utf8, ["x", "w", "w"])).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_execute_uncommitted_and_commit() {
+        let batch = record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "y", "z"])).unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let initial_version = ds.manifest.version;
+        let ds = Arc::new(ds);
+
+        let uncommitted = UpdateBuilder::new(ds.clone())
+            .update_where("a > 1")
+            .unwrap()
+            .set("b", "'w'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        assert_eq!(uncommitted.rows_updated, 2);
+        assert!(!uncommitted.is_noop());
+        assert_eq!(uncommitted.new_fragments.len(), 1);
+        assert_eq!(uncommitted.deletions.updated.len(), 1);
+        assert!(uncommitted.deletions.removed_fragment_ids.is_empty());
+        assert_eq!(
+            ds.manifest.version, initial_version,
+            "staging an update must not publish before CommitBuilder::execute"
+        );
+
+        let affected_rows = uncommitted.affected_rows.clone();
+        let tx = build_update_transaction(uncommitted, ds.table_view(), None)
+            .unwrap()
+            .expect("matching rows must produce a transaction");
+
+        let committed = CommitBuilder::new(ds)
+            .with_affected_rows(affected_rows)
+            .with_inserted_row_count(0)
+            .execute(tx)
+            .await
+            .unwrap();
+        assert_eq!(committed.manifest.version, initial_version + 1);
+        let mut scanner = committed.scan();
+        scanner.scan_in_order(true);
+        let actual = scanner.try_into_batch().await.unwrap();
+        assert_eq!(
+            actual,
+            record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "w", "w"])).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_execute_uncommitted_noop() {
+        let batch = record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "y", "z"])).unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let ds_ref = ds.clone();
+
+        let uncommitted = UpdateBuilder::new(Arc::new(ds))
+            .update_where("a > 100")
+            .unwrap()
+            .set("b", "'w'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        assert!(uncommitted.is_noop());
+        assert_eq!(uncommitted.rows_updated, 0);
+        assert!(
+            build_update_transaction(uncommitted, ds_ref.table_view(), None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn uncommitted_update_to_composite_tx(
+        read_version: u64,
+        uncommitted: UncommittedUpdate,
+    ) -> Transaction {
+        use lance_table::transaction::action::{
+            Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref,
+            RemoveFragment, SetDeletionFile, UserStep,
+        };
+
+        let mut actions = Vec::new();
+        for removed_id in uncommitted.deletions.removed_fragment_ids {
+            actions.push(Action::RemoveFragment(RemoveFragment::new_unchecked(
+                Ref::Committed(removed_id),
+                true,
+            )));
+        }
+        for updated in uncommitted.deletions.updated {
+            if let Some(deletion_file) = updated.deletion_file {
+                actions.push(Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        Ref::Committed(updated.fragment_id),
+                        deletion_file,
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ));
+            }
+        }
+        for (local_idx, fragment) in uncommitted.new_fragments.into_iter().enumerate() {
+            let local_ref = Ref::Local(local_idx as u32);
+            actions.push(Action::AddFragment(AddFragment::new_unchecked(
+                AddFragmentParts {
+                    id: local_ref,
+                    physical_rows: fragment.physical_rows.unwrap() as u64,
+                    row_id_meta: fragment.row_id_meta,
+                    last_updated_at_version_meta: fragment.last_updated_at_version_meta,
+                    created_at_version_meta: fragment.created_at_version_meta,
+                    clustering_id: fragment
+                        .clustering_id
+                        .map(|id| Ref::Committed(u64::from(id))),
+                    metadata: Arc::new(fragment.metadata),
+                    data_change: true,
+                },
+            )));
+            for file in fragment.files {
+                let field_ids = file
+                    .fields
+                    .iter()
+                    .copied()
+                    .map(FieldRef::Committed)
+                    .collect();
+                let mut stripped = file;
+                stripped.fields = Arc::from([]);
+                stripped.base_id = None;
+                actions.push(Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(local_ref, stripped, field_ids, None, true)
+                        .unwrap(),
+                ));
+            }
+        }
+
+        Transaction::new(
+            read_version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "update", actions,
+            )])),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_update_execute_uncommitted_carry_created_at_for_composite_operation() {
+        use arrow_array::types::UInt64Type;
+        use lance_core::ROW_LAST_UPDATED_AT_VERSION;
+
+        let dir = TempStrDir::default();
+        let v1_batch = record_batch!(("a", Int32, [1, 2]), ("b", Utf8, ["v1_a", "v1_b"])).unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(v1_batch.clone())], v1_batch.schema()),
+            dir.as_str(),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let v2_batch = record_batch!(("a", Int32, [3]), ("b", Utf8, ["v2_c"])).unwrap();
+        let ds = Arc::new(
+            InsertBuilder::new(Arc::new(ds))
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                })
+                .execute(vec![v2_batch])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(ds.manifest.version, 2);
+
+        // Update one row from v1 (a=2) and the row from v2 (a=3) via execute_uncommitted.
+        let uncommitted = UpdateBuilder::new(ds.clone())
+            .update_where("a >= 2")
+            .unwrap()
+            .set("b", "'updated'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        assert_eq!(uncommitted.rows_updated, 2);
+        assert_eq!(uncommitted.new_fragments.len(), 1);
+        let carried_created_at = uncommitted.new_fragments[0]
+            .created_at_version_meta
+            .as_ref()
+            .expect(
+                "execute_uncommitted must populate created_at_version_meta on rewritten fragments",
+            );
+        assert_eq!(
+            carried_created_at
+                .load_sequence()
+                .unwrap()
+                .versions()
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let affected_rows = uncommitted.affected_rows.clone();
+        let tx = uncommitted_update_to_composite_tx(ds.manifest.version, uncommitted);
+        let committed = CommitBuilder::new(ds)
+            .with_experimental_composite_operations(true)
+            .with_affected_rows(affected_rows)
+            .with_inserted_row_count(0)
+            .execute(tx)
+            .await
+            .unwrap();
+        assert_eq!(committed.manifest.version, 3);
+
+        let batch = committed
+            .scan()
+            .project(&[
+                "a",
+                "b",
+                lance_core::ROW_CREATED_AT_VERSION,
+                ROW_LAST_UPDATED_AT_VERSION,
+            ])
+            .unwrap()
+            .scan_in_order(true)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(batch["a"].as_primitive::<Int32Type>().values(), &[1, 2, 3]);
+        assert_eq!(
+            batch[lance_core::ROW_CREATED_AT_VERSION]
+                .as_primitive::<UInt64Type>()
+                .values(),
+            &[1, 1, 2]
+        );
+        assert_eq!(
+            batch[ROW_LAST_UPDATED_AT_VERSION]
+                .as_primitive::<UInt64Type>()
+                .values(),
+            &[1, 3, 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_deletion_read_version_override_keeps_snapshot_version() {
+        let initial = record_batch!(("a", Int32, [1, 2]), ("b", Utf8, ["x", "y"])).unwrap();
+        let dir = TempStrDir::default();
+        let ds_v1 = Dataset::write(
+            RecordBatchIterator::new([Ok(initial.clone())], initial.schema()),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds_v1.manifest.version, 1);
+
+        let extra = record_batch!(("a", Int32, [3]), ("b", Utf8, ["z"])).unwrap();
+        let ds_v2 = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+                dir.as_str(),
+                Some(WriteParams {
+                    mode: WriteMode::Append,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(ds_v2.manifest.version, 2);
+
+        let uncommitted = UpdateBuilder::new(ds_v2.clone())
+            .update_where("a = 1")
+            .unwrap()
+            .set("b", "'w'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .with_deletion_options(DeletionWriteOptions::default().with_read_version(1))
+            .execute_uncommitted()
+            .await
+            .unwrap();
+
+        assert_eq!(uncommitted.read_version, 2);
+        assert_eq!(uncommitted.deletions.updated.len(), 1);
+        let del_file = uncommitted.deletions.updated[0]
+            .deletion_file
+            .as_ref()
+            .expect("partial-fragment update should write a deletion file");
+        assert_eq!(del_file.read_version, 1);
+
+        let affected_rows = uncommitted.affected_rows.clone();
+        let tx = build_update_transaction(uncommitted, ds_v2.table_view(), None)
+            .unwrap()
+            .expect("matching rows must produce a transaction");
+        assert_eq!(tx.read_version, 2);
+
+        let ds_v3 = Arc::new(
+            CommitBuilder::new(ds_v2)
+                .with_affected_rows(affected_rows)
+                .with_inserted_row_count(0)
+                .execute(tx)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(ds_v3.manifest.version, 3);
+
+        // Execute end-to-end with a deletion read_version override on a newer snapshot.
+        let result = UpdateBuilder::new(ds_v3)
+            .update_where("a = 1")
+            .unwrap()
+            .set("b", "'v'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .with_deletion_options(DeletionWriteOptions::default().with_read_version(1))
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 1);
+        assert_eq!(result.new_dataset.manifest.version, 4);
+
+        let mut scanner = result.new_dataset.scan();
+        scanner.scan_in_order(true);
+        let actual = scanner.try_into_batch().await.unwrap();
+        assert_eq!(
+            actual,
+            record_batch!(("a", Int32, [2, 3, 1]), ("b", Utf8, ["y", "z", "v"])).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn update_with_transaction_properties() {
+        let batch = record_batch!(("id", Int32, [1, 2, 3]), ("val", Int32, [10, 20, 30])).unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let props = HashMap::from([("reason".to_string(), "backfill".to_string())]);
+        let result = UpdateBuilder::new(Arc::new(ds))
+            .update_where("id > 1")
+            .unwrap()
+            .set("val", "val + 1")
+            .unwrap()
+            .with_transaction_properties(props.clone())
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 2);
+        let txn = result
+            .new_dataset
+            .read_transaction()
+            .await
+            .unwrap()
+            .expect("expected update transaction");
+        assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
+    }
+
+    #[tokio::test]
+    async fn update_reclaims_managed_blob_payloads_on_confirmed_conflict() {
+        use arrow_array::LargeBinaryArray;
+        use lance_arrow::BLOB_META_KEY;
+
+        let dir = TempStrDir::default();
+        let blob_meta = HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("blob", DataType::LargeBinary, true).with_metadata(blob_meta),
+        ]));
+        let make_batch = |id: i32, payload: &[u8]| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![id])) as ArrayRef,
+                    Arc::new(LargeBinaryArray::from(vec![Some(payload)])) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
+        let committed_payload = vec![b'a'; 100 * 1024];
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(make_batch(1, &committed_payload))], schema.clone()),
+            dir.as_str(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let blobs_dir = std::path::Path::new(dir.as_str()).join("_blobs");
+        let committed_blobs: std::collections::BTreeSet<String> = std::fs::read_dir(&blobs_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(committed_blobs.len(), 1);
+
+        let ds = Arc::new(ds);
+        let large_hex_1 = format!("X'{}'", "aa".repeat(100 * 1024));
+        let executed = UpdateBuilder::new(ds.clone())
+            .update_where("id = 1")
+            .unwrap()
+            .set("blob", &large_hex_1)
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute_impl()
+            .await
+            .unwrap();
+        let artifacts = executed.commit_artifacts();
+        assert!(
+            artifacts
+                .blob_payloads
+                .as_ref()
+                .is_some_and(|p| !p.is_empty())
+        );
+
+        // Force a confirmed NotPublished conflict on UpdateJob::execute by updating the same row concurrently.
+        let racer_hex = format!("X'{}'", "cc".repeat(100 * 1024));
+        UpdateBuilder::new(ds.clone())
+            .update_where("id = 1")
+            .unwrap()
+            .set("blob", &racer_hex)
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let blobs_before_conflicting_update: std::collections::BTreeSet<String> =
+            std::fs::read_dir(&blobs_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(blobs_before_conflicting_update.len(), 3);
+
+        let large_hex_2 = format!("X'{}'", "bb".repeat(100 * 1024));
+        let err = UpdateBuilder::new(ds)
+            .update_where("id = 1")
+            .unwrap()
+            .set("blob", &large_hex_2)
+            .unwrap()
+            .conflict_retries(0)
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Too many concurrent writers")
+                || matches!(
+                    err,
+                    Error::CommitConflict { .. }
+                        | Error::RetryableCommitConflict { .. }
+                        | Error::IncompatibleTransaction { .. }
+                ),
+            "{err}"
+        );
+
+        let blobs_after_failed_update: std::collections::BTreeSet<String> =
+            std::fs::read_dir(&blobs_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(
+            blobs_after_failed_update, blobs_before_conflicting_update,
+            "confirmed NotPublished conflict on UpdateJob must reclaim newly written managed blob payloads"
         );
     }
 }

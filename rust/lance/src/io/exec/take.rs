@@ -39,7 +39,6 @@ use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_inte
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, READ_BUDGET_WAIT_TIME_METRIC};
 use lance_file::reader::ReadEstimates;
-use lance_io::read_budget::QueryId;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::bitmap_to_ranges;
 use roaring::RoaringBitmap;
@@ -877,15 +876,16 @@ impl ExecutionPlan for TakeExec {
         partition: usize,
         context: Arc<datafusion::execution::context::TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let scan_budget = self.dataset.session.read_budget().map(|budget| {
-            ScanBudget::new(
-                budget.reader(QueryId::of(&context)),
-                super::budget_wait_time(
-                    self.metrics
-                        .new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
-                ),
-            )
-        });
+        let scan_budget =
+            super::utils::query_read_budget(&self.dataset.session, &context).map(|reader| {
+                ScanBudget::new(
+                    reader,
+                    super::budget_wait_time(
+                        self.metrics
+                            .new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
+                    ),
+                )
+            });
         let input_stream = self.input.execute(partition, context)?;
         let dataset = self.dataset.clone();
         let schema_to_take = self.schema_to_take.clone();

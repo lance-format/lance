@@ -315,26 +315,12 @@ pub(super) async fn open_fts_segments_with_partitions(
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
     let segment_refs = segments.iter().collect::<Vec<_>>();
-    // A segment persisted before `INVERTED_ROW_ADDR_DOMAIN_VERSION` stores row
-    // ids, which can remain live in a sibling segment after a stable-row-id
-    // row moves; a segment built since stores row addresses, which do not
-    // (see `SegmentRowDomain`). Opening is the chokepoint every indexed FTS
-    // path funnels through, so this is where a committed index whose segments
-    // disagree fails loudly rather than answering from two numbering systems
-    // at once.
-    fts_segments_are_address_domain(dataset, segments)?;
-    // Deliberately the segment's own declared domain rather than the `true`
-    // the check just returned: that answer is about whether the *results*
-    // need translating, and it is `true` for every segment once stable row
-    // ids are off. This asks the different question of how to read the
-    // identifiers a segment stores, which is what its `index_version` says.
-    // The two agree wherever it matters -- under stable row ids the check
-    // above has already rejected any disagreement, and without them a row id
-    // and a row address are the same value, so coverage resolves identically
-    // either way.
-    let row_domain = match segments.first() {
-        Some(first) if first.results_are_row_addrs() => SegmentRowDomain::RowAddress,
-        _ => SegmentRowDomain::RowId,
+    // Without stable row ids, even segments written with a row-id label store
+    // addresses. Restrict those hits to the fragments each segment still covers.
+    let row_domain = if fts_segments_are_address_domain(dataset, segments)? {
+        SegmentRowDomain::RowAddress
+    } else {
+        SegmentRowDomain::RowId
     };
     let coverage = SegmentCoverage::resolve(dataset, &segment_refs, row_domain).await?;
     try_join_all(segments.iter().enumerate().map(|(index, segment)| {
@@ -880,7 +866,8 @@ pub(super) async fn search_prepared_segments_with_stable_row_ids(
         .boxed();
         searches.push(search);
     }
-    let mut searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
+    let mut searches =
+        stream::iter(searches).buffer_unordered(segment_parallelism(memory.as_deref()));
     let mut ranked = FtsRankedDocumentHeap::new(limit, memory.as_deref());
     while let Some(documents) = searches.try_next().await? {
         ranked.merge_segment(documents)?;
@@ -940,6 +927,17 @@ pub(super) async fn search_segments(
     .await
 }
 
+// Partition admission ends after the local merge. A segment still owns its
+// top-k heap between partitions, so finish merging it into the global heap
+// before polling another segment against the same finite pool.
+pub(super) fn segment_parallelism(memory: Option<&FtsSearchMemory>) -> usize {
+    if memory.is_some() {
+        1
+    } else {
+        get_num_compute_intensive_cpus()
+    }
+}
+
 pub(super) async fn merge_segment_results<D: Send + 'static>(
     mut searches: impl ExactSizeIterator<Item = SegmentSearch<D>> + Send,
     limit: usize,
@@ -956,7 +954,7 @@ pub(super) async fn merge_segment_results<D: Send + 'static>(
     }
     let mut candidates = std::collections::BinaryHeap::new();
     let heap_memory = memory.map(FtsSearchMemory::reservation);
-    let mut searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
+    let mut searches = stream::iter(searches).buffer_unordered(segment_parallelism(memory));
     while let Some((segment_ordinal, documents)) = searches.try_next().await? {
         merge_segment_hits(
             &mut candidates,
@@ -992,14 +990,61 @@ pub(super) async fn merge_segment_results<D: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use lance_index::scalar::inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, reserve_bytes};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn posting_admission_merges_before_loading_another_segment() {
+        const LIMIT: usize = 4;
+        let global = LIMIT * size_of::<RankedSegmentDoc<ScoredDoc>>();
+        let budget = 2 * global + LIMIT * size_of::<ScoredDoc>();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let searches = (0..3).map(|ordinal| -> SegmentSearch {
+            let pool = pool.clone();
+            let memory = memory.clone();
+            async move {
+                // Only the global heap may survive the previous segment.
+                assert_eq!(pool.reserved(), if ordinal == 0 { 0 } else { global });
+                let mut local = FtsRankedDocumentHeap::new(LIMIT, Some(&memory));
+                for rank in 0..LIMIT {
+                    let id = (3 * rank + ordinal) as u64;
+                    local.merge_segment(FtsSearchResults::unaccounted(vec![(
+                        ScoredDoc::new(id, 16.0 - id as f32),
+                        id,
+                    )]))?;
+                }
+                // Give the stream a chance to poll another segment while this
+                // one still owns its heap, without depending on CPU scheduling.
+                tokio::task::yield_now().await;
+                Ok((ordinal, local.into_documents()?))
+            }
+            .boxed()
+        });
+        let hits = merge_segment_results(searches, LIMIT, false, Some(&memory), |doc| doc)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|doc| (doc.row_id, doc.score.0))
+                .collect::<Vec<_>>(),
+            [(0, 16.0), (1, 15.0), (2, 14.0), (3, 13.0)]
+        );
+        assert_eq!(
+            pool.reserved(),
+            hits.rows.capacity() * size_of::<ScoredDoc>()
+        );
+        drop(hits);
+        assert_eq!(pool.reserved(), 0);
+    }
+
     #[rstest::rstest]
     #[case::all(4)]
     #[case::cutoff_tie(3)]
     #[tokio::test]
     async fn multisegment_list_element_moves_coordinate_reservations(#[case] limit: usize) {
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-        use lance_index::scalar::inverted::reserve_bytes;
-
         const COORDINATE_CAPACITY: usize = 256;
         let coordinate_bytes = COORDINATE_CAPACITY * size_of::<u32>();
         let input_bytes = 4 * size_of::<ScoredDoc>();
@@ -1111,9 +1156,6 @@ mod tests {
         let unordered = [1.0, 1.0, 1.0, 2.0];
         assert!(!super::cutoff_tie_unresolved(&unordered, Some(2), Some(4)));
     }
-
-    use super::*;
-    use lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION;
 
     fn segment(name: &str, index_version: i32) -> IndexMetadata {
         IndexMetadata {

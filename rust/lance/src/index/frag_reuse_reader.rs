@@ -110,7 +110,15 @@ pub(super) async fn load_indices(
             .into_iter()
             .zip(mapping.segment_coverage(&provenance))
         {
-            if coverage.is_empty() {
+            // FTS needs tokenizer settings when stored provenance yields no
+            // live coverage. A stored empty bitmap instead denotes withdrawn
+            // coverage, whose stale postings must stay excluded from queries.
+            let has_fts_provenance = super::segment::segment_has_inverted_details(index)
+                && index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| !bitmap.is_empty());
+            if coverage.is_empty() && !has_fts_provenance {
                 empty_segments.insert(index.uuid);
                 continue;
             }
@@ -214,8 +222,9 @@ pub(crate) async fn segment_supports_batch_remapping(
         ));
     }
     if is_inverted_details_type(&details.type_url) {
-        return super::frag_reuse_remapping::inverted_supports_batch_remapping(dataset, index)
-            .await;
+        return Ok(Some(
+            super::frag_reuse_remapping::inverted_supports_batch_remapping(dataset, index).await?,
+        ));
     }
     Ok(super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY
         .get_plugin_by_details(details)

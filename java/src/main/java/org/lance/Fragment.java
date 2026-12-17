@@ -29,18 +29,23 @@ import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.dictionary.Dictionary;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /** Fragment operations. */
 public class Fragment {
   static {
     JniLoader.ensureLoaded();
   }
+
+  private static final DictionaryProvider NO_DICTIONARIES = checkedDictionaries(null);
 
   /** Pointer to the {@link Dataset} instance in Java. */
   private final Dataset dataset;
@@ -383,7 +388,7 @@ public class Fragment {
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId) {
-    return create(datasetUri, allocator, root, params, namespaceClient, tableId, null, null);
+    return create(datasetUri, allocator, root, null, params, namespaceClient, tableId, null, null);
   }
 
   /** Create a fragment from the given arrow array and schema. */
@@ -391,6 +396,7 @@ public class Fragment {
       String datasetUri,
       BufferAllocator allocator,
       VectorSchemaRoot root,
+      DictionaryProvider dictionaryProvider,
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
@@ -402,57 +408,70 @@ public class Fragment {
     Preconditions.checkNotNull(params);
     try (Session pinnedSession = pinSession(session);
         ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
-        ArrowArray arrowArray = ArrowArray.allocateNew(allocator)) {
-      long sessionHandle = getSessionHandle(pinnedSession);
-      Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
-      if (schema != null) {
-        try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
-          Data.exportSchema(allocator, schema.asArrowSchemaWithFieldIds(), null, lanceSchema);
-          return createWithFfiArray(
-              datasetUri,
-              arrowArray.memoryAddress(),
-              arrowSchema.memoryAddress(),
-              params.getMaxRowsPerFile(),
-              params.getMaxRowsPerGroup(),
-              params.getMaxBytesPerFile(),
-              params.getMode(),
-              params.getEnableStableRowIds(),
-              params.getDataStorageVersion(),
-              params.getStorageOptions(),
-              params.getBaseStoreParams(),
-              params.getInitialBases(),
-              params.getTargetBases(),
-              namespaceClient,
-              tableId,
-              params.getAllowExternalBlobOutsideBases(),
-              params.getBlobPackFileSizeThreshold(),
-              params.getFileWriteOptions(),
-              lanceSchema.memoryAddress(),
-              sessionHandle);
+        ArrowArray arrowArray = ArrowArray.allocateNew(allocator);
+        ArrowSchema lanceSchema =
+            schema == null ? null : Utils.toFfi(schema.asArrowSchemaWithFieldIds(), allocator)) {
+      try {
+        DictionaryProvider dictionaries =
+            dictionaryProvider == null ? NO_DICTIONARIES : checkedDictionaries(dictionaryProvider);
+        Data.exportVectorSchemaRoot(allocator, root, dictionaries, arrowArray, arrowSchema);
+        return createWithFfiArray(
+            datasetUri,
+            arrowArray.memoryAddress(),
+            arrowSchema.memoryAddress(),
+            params.getMaxRowsPerFile(),
+            params.getMaxRowsPerGroup(),
+            params.getMaxBytesPerFile(),
+            params.getMode(),
+            params.getEnableStableRowIds(),
+            params.getDataStorageVersion(),
+            params.getStorageOptions(),
+            params.getBaseStoreParams(),
+            params.getInitialBases(),
+            params.getTargetBases(),
+            namespaceClient,
+            tableId,
+            params.getAllowExternalBlobOutsideBases(),
+            params.getBlobPackFileSizeThreshold(),
+            params.getFileWriteOptions(),
+            lanceSchema == null ? 0L : lanceSchema.memoryAddress(),
+            getSessionHandle(pinnedSession));
+      } catch (Throwable failure) {
+        // A failed export or import can leave some release callbacks owned by Java.
+        if (arrowArray.snapshot().release != 0) {
+          arrowArray.release();
         }
+        if (arrowSchema.snapshot().release != 0) {
+          arrowSchema.release();
+        }
+        if (lanceSchema != null && lanceSchema.snapshot().release != 0) {
+          lanceSchema.release();
+        }
+        throw failure;
       }
-      return createWithFfiArray(
-          datasetUri,
-          arrowArray.memoryAddress(),
-          arrowSchema.memoryAddress(),
-          params.getMaxRowsPerFile(),
-          params.getMaxRowsPerGroup(),
-          params.getMaxBytesPerFile(),
-          params.getMode(),
-          params.getEnableStableRowIds(),
-          params.getDataStorageVersion(),
-          params.getStorageOptions(),
-          params.getBaseStoreParams(),
-          params.getInitialBases(),
-          params.getTargetBases(),
-          namespaceClient,
-          tableId,
-          params.getAllowExternalBlobOutsideBases(),
-          params.getBlobPackFileSizeThreshold(),
-          params.getFileWriteOptions(),
-          0L,
-          sessionHandle);
     }
+  }
+
+  // Check each ID as Arrow requests it, including IDs in nested fields.
+  private static DictionaryProvider checkedDictionaries(DictionaryProvider provider) {
+    return new DictionaryProvider() {
+      @Override
+      public Dictionary lookup(long id) {
+        Dictionary dictionary = provider == null ? null : provider.lookup(id);
+        if (dictionary == null) {
+          throw new IllegalArgumentException(
+              "Missing dictionary ID "
+                  + id
+                  + " for fragment write. Use data(root, dictionaryProvider).");
+        }
+        return dictionary;
+      }
+
+      @Override
+      public Set<Long> getDictionaryIds() {
+        return provider == null ? Set.of() : provider.getDictionaryIds();
+      }
+    };
   }
 
   /** Create a fragment from the given arrow stream. */
@@ -482,8 +501,7 @@ public class Fragment {
       long sessionHandle = getSessionHandle(pinnedSession);
       if (schema != null) {
         Preconditions.checkNotNull(allocator, "allocator is required with schema");
-        try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
-          Data.exportSchema(allocator, schema.asArrowSchemaWithFieldIds(), null, lanceSchema);
+        try (ArrowSchema lanceSchema = Utils.toFfi(schema.asArrowSchemaWithFieldIds(), allocator)) {
           return createWithFfiStream(
               datasetUri,
               stream.memoryAddress(),

@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use lance_core::Result;
 use lance_core::cache::{
-    CacheBackend, CacheCodec, CacheEntry, CacheLoader, CacheTier, InternalCacheKey, LanceCache,
-    MokaCacheBackend,
+    CacheBackend, CacheCodec, CacheEntry, CacheLoader, CacheOperationContext, CacheTier,
+    InternalCacheKey, LanceCache, MokaCacheBackend,
 };
 use lance_io::read_budget::{BudgetReader, QueryId, ReadMemoryBudget};
+use tokio::sync::Semaphore;
 
 use crate::metrics::MetricsCollector;
 
@@ -31,6 +32,63 @@ pub fn budgeted() -> (Arc<ReadMemoryBudget>, Budgeted) {
     let budget = Arc::new(ReadMemoryBudget::new(64 << 20));
     let metrics = Budgeted(budget.reader(QueryId::unique()));
     (budget, metrics)
+}
+
+/// Hold cold bitmap point loads before polling their source reader.
+#[derive(Debug)]
+pub struct PausedBitmapLoads {
+    pub started: Semaphore,
+    pub resume: Semaphore,
+}
+
+impl PausedBitmapLoads {
+    pub fn new() -> Self {
+        Self {
+            started: Semaphore::new(0),
+            resume: Semaphore::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CacheBackend for PausedBitmapLoads {
+    async fn get(&self, _: &InternalCacheKey, _: Option<CacheCodec>) -> Option<CacheEntry> {
+        None
+    }
+
+    async fn insert(&self, _: &InternalCacheKey, _: CacheEntry, _: usize, _: Option<CacheCodec>) {}
+
+    async fn get_or_insert<'a>(
+        &self,
+        _: &InternalCacheKey,
+        loader: CacheLoader<'a>,
+        _: Option<CacheCodec>,
+    ) -> Result<(CacheEntry, bool)> {
+        loader.await.map(|(entry, _)| (entry, false))
+    }
+
+    async fn load_with_context<'a>(
+        &self,
+        _: &InternalCacheKey,
+        loader: CacheLoader<'a>,
+        context: CacheOperationContext,
+    ) -> Result<(CacheEntry, usize)> {
+        if context.type_name() == Some("Bitmap") {
+            self.started.add_permits(1);
+            self.resume.acquire().await.unwrap().forget();
+        }
+        loader.await
+    }
+
+    async fn clear(&self) {}
+
+    async fn num_entries(&self) -> usize {
+        0
+    }
+
+    async fn size_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Asserts, while the loaded value is held, that it keeps its load's whole

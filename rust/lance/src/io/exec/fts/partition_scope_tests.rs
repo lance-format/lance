@@ -11,6 +11,8 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::{ExecutionPlan, collect, empty::EmptyExec};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
@@ -20,8 +22,8 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::InvertedIndexParams as ScalarInvertedIndexParams;
 use lance_index::scalar::inverted::query::{
-    BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery, Occur,
-    Operator, PhraseQuery, try_collect_query_tokens,
+    BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, FtsSearchAfter, FtsSearchParams,
+    MatchQuery, Occur, Operator, PhraseQuery, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
     DocumentGranularity, FTS_SCHEMA, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexParams,
@@ -38,6 +40,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::scalar::{load_segments, open_inverted_index_partitions};
 use crate::io::exec::{AddRowIdExec, PreFilterSource};
 
+use super::search_after::{IndexedFtsLeaf, execute_indexed_fts_search_after};
 use super::segments::FTS_TIE_RERANK_BUDGET;
 use super::tests::candidate_input;
 use super::{
@@ -123,6 +126,93 @@ async fn legacy_output_ids(dataset: &Arc<Dataset>, plan: Arc<dyn ExecutionPlan>)
     ids
 }
 
+async fn index_text_per_fragment(dataset: &mut Dataset, params: &InvertedIndexParams) {
+    let mut segments = Vec::new();
+    for fragment in dataset.get_fragments() {
+        let mut builder = dataset
+            .create_index_builder(&["text"], IndexType::Inverted, params)
+            .name("text_idx".into())
+            .fragments(vec![fragment.id() as u32]);
+        segments.push(builder.execute_uncommitted().await.unwrap());
+    }
+    assert_eq!(segments.len(), 2);
+    dataset
+        .commit_existing_index_segments("text_idx", "text", segments)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn posting_admission_preserves_multisegment_order_and_pages() {
+    let mut dataset = dataset_with_moved_stable_row(8).await;
+    index_text_per_fragment(
+        &mut dataset,
+        &InvertedIndexParams::default().with_position(true),
+    )
+    .await;
+    let dataset = Arc::new(dataset);
+    let segments = load_segments(&dataset, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(segments.len(), 2);
+    let query = MatchQuery::new("quick".into())
+        .with_column(Some("text".into()))
+        .with_fuzziness(Some(0));
+    let plan = MatchQueryExec::new_with_segment_uuids_and_document_granularity(
+        dataset.clone(),
+        query.clone(),
+        FtsSearchParams::new().with_limit(Some(4)),
+        PreFilterSource::None,
+        segments.iter().map(|segment| segment.uuid).collect(),
+        DocumentGranularity::Row,
+    );
+    let pool = Arc::new(GreedyMemoryPool::new(256 << 10));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool.clone())
+        .build_arc()
+        .unwrap();
+    let context = Arc::new(TaskContext::default().with_runtime(runtime));
+    for plan in [plan.clone(), plan.with_stable_row_id_tiebreak()] {
+        let plan = Arc::new(plan);
+        let expected = run_exec(plan.clone()).await.unwrap();
+        assert_eq!(expected.len(), 4);
+        let batches = collect(plan, context.clone()).await.unwrap();
+        assert_eq!(extract_scored_rows(&batches), expected);
+        drop(batches);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    let page = async |limit, after, context| {
+        execute_indexed_fts_search_after(
+            dataset.clone(),
+            "text",
+            IndexedFtsLeaf::Match(&query),
+            &segments,
+            &PreFilterSource::None,
+            limit,
+            after,
+            None,
+            None,
+            context,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let expected = page(8, None, Arc::new(TaskContext::default())).await;
+    assert_eq!(expected.len(), 8);
+    let mut after = None;
+    for rows in expected.chunks(3) {
+        let hits = page(3, after, context.clone()).await;
+        assert_eq!(hits.rows, rows);
+        let &(address, score) = hits.last().unwrap();
+        after = Some(FtsSearchAfter::new(score, address));
+        drop(hits);
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
 #[rstest::rstest]
 #[case::two_rows(2, false)]
 #[case::tie_exceeding_widened_cutoff(FTS_TIE_RERANK_BUDGET as i32 + 4, true)]
@@ -134,19 +224,7 @@ async fn test_stable_row_id_tiebreak_keeps_legacy_page_prefix(
     let mut dataset = dataset_with_moved_stable_row(num_rows).await;
     let params = InvertedIndexParams::default().with_position(true);
     let prefilter = if multiple_segments {
-        let mut segments = Vec::new();
-        for fragment in dataset.get_fragments() {
-            let mut builder = dataset
-                .create_index_builder(&["text"], IndexType::Inverted, &params)
-                .name("text_idx".into())
-                .fragments(vec![fragment.id() as u32]);
-            segments.push(builder.execute_uncommitted().await.unwrap());
-        }
-        assert_eq!(segments.len(), 2);
-        dataset
-            .commit_existing_index_segments("text_idx", "text", segments)
-            .await
-            .unwrap();
+        index_text_per_fragment(&mut dataset, &params).await;
         candidate_input(
             (0..num_rows as u64).filter(|&row_id| row_id != 1).collect(),
             false,
@@ -338,8 +416,6 @@ fn sort_final_order(rows: &mut [(u64, f32)]) {
 #[tokio::test]
 async fn test_cold_stable_compound_obeys_address_projection_budget() {
     use datafusion::error::DataFusionError;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 
     let mut dataset = dataset_with_moved_stable_row(2).await;
     dataset
@@ -390,14 +466,9 @@ async fn test_cold_stable_compound_obeys_address_projection_budget() {
 async fn test_stable_list_element_lookups_follow_partition_scope() {
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use lance_core::ROW_ID_FIELD_ID;
-    use lance_index::progress::noop_progress;
-    use lance_index::scalar::inverted::builder::{FinalizeOptions, merge_index_files_with_options};
     use lance_index::scalar::inverted::{DOC_INDEX_COL, FtsIdentityDomain, fts_schema};
-    use lance_index::scalar::lance_format::LanceIndexStore;
     use lance_select::{RowAddrMask, RowAddrTreeMap};
     use lance_table_runtime::caches::RowIdSequenceKey;
-
-    use crate::dataset::index::LanceIndexStoreExt;
 
     let tmp = TempStrDir::default();
     let mut text = ListBuilder::new(StringBuilder::new());
@@ -447,7 +518,6 @@ async fn test_stable_list_element_lookups_follow_partition_scope() {
     let peer_address = u64::from(RowAddress::new_from_parts(first_fragment, 1));
     assert!(moved_address > peer_address);
 
-    let uuid = Uuid::new_v4();
     let granularity = DocumentGranularity::ListElement;
     let params = InvertedIndexParams::default()
         .document_granularity(granularity)
@@ -459,26 +529,15 @@ async fn test_stable_list_element_lookups_follow_partition_scope() {
                 .create_index_builder(&["text"], IndexType::Inverted, &params)
                 .name("text_idx".into())
                 .fragments(vec![fragment_id])
-                .index_uuid(uuid)
                 .execute_uncommitted()
                 .await
                 .unwrap(),
         );
     }
-    // Keep the workers' partitions disjoint even for this tiny fixture.
-    let store = Arc::new(LanceIndexStore::from_dataset_for_new(&dataset, &uuid).unwrap());
-    let files = merge_index_files_with_options(
-        &dataset.table_state.object_store,
-        &dataset.indices_dir().join(uuid.to_string()),
-        store.clone(),
-        FinalizeOptions::copy_only(),
-        noop_progress(),
-    )
-    .await
-    .unwrap();
-    let mut segment = staged.pop().unwrap();
-    segment.fragment_bitmap = Some(fragment_ids.iter().copied().collect());
-    segment.files = Some(store.enrich_table_index_files(files));
+    let segment = crate::utils::test::two_partition_fts_segment(&dataset, &staged[0], &staged[1])
+        .await
+        .unwrap();
+    let uuid = segment.uuid;
     dataset
         .commit_existing_index_segments("text_idx", "text", vec![segment])
         .await

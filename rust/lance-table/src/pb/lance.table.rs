@@ -1027,6 +1027,7 @@ pub struct Manifest {
     pub max_allocated_field_id: ::core::option::Option<i32>,
     /// Immutable definitions referenced by fragment and index segment clustering_id.
     /// IDs are unique and non-zero. Keep every referenced definition in this snapshot.
+    /// Allocating the first definition activates non-reusable field IDs in the same commit.
     /// Requires writer flag 1 << 17; no clustering reader flag.
     #[prost(message, repeated, tag = "25")]
     pub clustering: ::prost::alloc::vec::Vec<Clustering>,
@@ -1034,6 +1035,8 @@ pub struct Manifest {
     /// Allocate max_clustering_id + 1 and update this value in the same commit.
     /// Never decreases, including after definition removal or restore.
     /// u32::MAX exhausts the ID space. A nonzero value requires FLAG_OBJECT_METADATA.
+    /// A manifest with a nonzero value must also set max_allocated_field_id and
+    /// FLAG_NON_REUSABLE_FIELD_IDS, even after all definitions have been removed.
     #[prost(uint32, tag = "26")]
     pub max_clustering_id: u32,
 }
@@ -1303,8 +1306,7 @@ pub struct IndexMetadata {
     ///
     /// Requires flag 1 << 20 (FLAG_LOCAL_FRAGMENT_ALIASES) in both reader and
     /// writer feature flags while nonempty. Both bits are cleared when no
-    /// retained segment has a nonempty map. Reserved until readers and index
-    /// maintenance support aliases.
+    /// retained segment has a nonempty map.
     #[prost(map = "uint32, uint32", tag = "14")]
     pub local_fragment_aliases: ::std::collections::HashMap<u32, u32>,
     /// Capabilities a client must implement to use this index segment, as a

@@ -12,13 +12,21 @@
 use crate::format::key_existence::KeyExistenceFilter;
 use crate::format::overlay::DataOverlayFile;
 use crate::format::{BasePath, DataFile, Fragment, IndexFile, IndexMetadata};
+use crate::rowids::version::{
+    DEFAULT_ROW_VERSION, SpilledRowLineage,
+    refresh_row_latest_update_meta_for_full_frag_rewrite_cols,
+    refresh_row_latest_update_meta_for_partial_frag_rewrite_cols,
+};
 use crate::system_index::mem_wal::CompactedSsTable;
 use crate::transaction::UpdateMap;
 use crate::transaction::action::CompositeOperation;
+use crate::transaction::action::TOMBSTONED_FIELD;
+use lance_core::Result;
 use lance_core::datatypes::Schema;
 use lance_core::deepsize::DeepSizeOf;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, DeepSizeOf, PartialEq)]
@@ -299,6 +307,79 @@ impl DeepSizeOf for UpdatedFragmentOffsets {
             acc + frag_id.deep_size_of_children(context)
                 + (bitmap.len() as usize).saturating_mul(std::mem::size_of::<u32>())
         })
+    }
+}
+
+/// Physical column-rewrite output for a single existing fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FragmentColumnRewrite {
+    pub fragment_id: u64,
+    pub tombstoned_fields: Vec<i32>,
+    pub added_files: Vec<DataFile>,
+    /// Physical row offsets rewritten in this fragment (populated when stable row IDs are enabled).
+    pub updated_row_offsets: RoaringBitmap,
+    /// True when the entire deletion-free fragment was rewritten in full coverage.
+    pub full_coverage: bool,
+}
+
+impl FragmentColumnRewrite {
+    /// Apply field tombstones, added column files, and row-version refreshes to a legacy V1 fragment.
+    pub fn apply_to_fragment(
+        self,
+        fragment: &mut Fragment,
+        current_version: u64,
+        spilled_lineage: &SpilledRowLineage,
+        stable_row_ids: bool,
+    ) -> Result<()> {
+        if !self.tombstoned_fields.is_empty() {
+            for data_file in &mut fragment.files {
+                if !data_file
+                    .fields
+                    .iter()
+                    .any(|field| self.tombstoned_fields.contains(field))
+                {
+                    continue;
+                }
+                let new_fields: Arc<[i32]> = data_file
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        if self.tombstoned_fields.contains(field) {
+                            TOMBSTONED_FIELD
+                        } else {
+                            *field
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+                data_file.fields = new_fields;
+            }
+        }
+        fragment.files.extend(self.added_files);
+
+        if stable_row_ids {
+            if self.full_coverage {
+                refresh_row_latest_update_meta_for_full_frag_rewrite_cols(
+                    fragment,
+                    current_version,
+                )?;
+            } else if !self.updated_row_offsets.is_empty() {
+                let updated_offsets: Vec<usize> = self
+                    .updated_row_offsets
+                    .iter()
+                    .map(|offset| offset as usize)
+                    .collect();
+                refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
+                    fragment,
+                    &updated_offsets,
+                    current_version,
+                    DEFAULT_ROW_VERSION,
+                    spilled_lineage,
+                )?;
+            }
+        }
+
+        Ok(())
     }
 }
 

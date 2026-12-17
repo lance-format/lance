@@ -26,7 +26,10 @@ use lance_table::format::{
 };
 use lance_table::rowids::RowIdSequence;
 
-use crate::{Table, fragment::FileFragment};
+use crate::{
+    Table,
+    fragment::{FileFragment, FragmentReadContext},
+};
 
 use ordered::{MIN_ORDERED_ROWS, RowIdBuffer};
 
@@ -73,12 +76,35 @@ pub fn lineage_field(field_id: i32) -> Result<lance_core::datatypes::Field> {
     Ok(field)
 }
 
-/// Read back `fragment`'s row id sequence from the data file that carries it.
-pub async fn read_spilled_row_ids(table: &Table, fragment: &Fragment) -> Result<RowIdSequence> {
-    read_spilled_column(table, fragment, ROW_ID_FIELD_ID)
+/// Read back `fragment`'s row id sequence from the data file that carries it
+/// using a commit-free [`FragmentReadContext`].
+pub async fn read_spilled_row_ids_from_context(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+) -> Result<RowIdSequence> {
+    read_spilled_column(ctx, fragment, ROW_ID_FIELD_ID)
         .boxed()
         .await
         .map(DecodedLineage::into_row_ids)
+}
+
+/// Read back one of `fragment`'s version sequences from the data file that
+/// carries it using a commit-free [`FragmentReadContext`]; `field_id` says
+/// which of the two it is.
+pub async fn read_spilled_versions_from_context(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    field_id: i32,
+) -> Result<RowDatasetVersionSequence> {
+    let versions = read_spilled_column(ctx, fragment, field_id).boxed().await?;
+    Ok(RowDatasetVersionSequence::from_versions(
+        &versions.into_raw(),
+    ))
+}
+
+/// Read back `fragment`'s row id sequence from the data file that carries it.
+pub async fn read_spilled_row_ids(table: &Table, fragment: &Fragment) -> Result<RowIdSequence> {
+    read_spilled_row_ids_from_context(&table.read_context(), fragment).await
 }
 
 /// Read back one of `fragment`'s version sequences from the data file that
@@ -88,12 +114,7 @@ pub async fn read_spilled_versions(
     fragment: &Fragment,
     field_id: i32,
 ) -> Result<RowDatasetVersionSequence> {
-    let versions = read_spilled_column(table, fragment, field_id)
-        .boxed()
-        .await?;
-    Ok(RowDatasetVersionSequence::from_versions(
-        &versions.into_raw(),
-    ))
+    read_spilled_versions_from_context(&table.read_context(), fragment, field_id).await
 }
 
 enum DecodedLineage {
@@ -125,13 +146,13 @@ impl DecodedLineage {
 /// builds and `optimize_indices`) it makes those futures too deep for the trait
 /// solver to prove `Send`/`Sync` (E0275).
 async fn read_spilled_column(
-    table: &Table,
+    ctx: &FragmentReadContext,
     fragment: &Fragment,
     field_id: i32,
 ) -> Result<DecodedLineage> {
     let data_file = fragment.row_lineage_file(field_id)?.ok_or_else(|| {
         Error::corrupt_file(
-            table.state.base.clone(),
+            ctx.storage().base.clone(),
             format!(
                 "fragment {} marks row lineage field {field_id} as spilled but none of its \
                  data files carries it",
@@ -172,7 +193,10 @@ async fn read_spilled_column(
         column_indices: vec![column_index],
     };
 
-    let (object_store, path) = table.view().resolve_data_file_location(data_file).await?;
+    let (object_store, path) = ctx
+        .storage()
+        .resolve_data_file_location(data_file, ctx.base_paths())
+        .await?;
     let scheduler = ScanScheduler::new(
         object_store.clone(),
         SchedulerConfig::max_bandwidth(&object_store),
@@ -180,13 +204,11 @@ async fn read_spilled_column(
     let file = scheduler
         .open_file(&path, &data_file.file_size_bytes)
         .await?;
-    let mut options = table
-        .state
-        .file_reader_options
-        .as_deref()
-        .cloned()
+    let mut options = ctx
+        .file_reader_options()
+        .map(|o| o.as_ref().clone())
         .unwrap_or_default();
-    let cache = table.state.metadata_cache.file_metadata_cache(&path);
+    let cache = ctx.storage().metadata_cache.file_metadata_cache(&path);
     let io =
         Arc::new(LanceEncodingsIo::new(file.clone()).with_read_chunk_size(options.read_chunk_size));
     let file_version = data_file.file_version()?;
@@ -209,7 +231,7 @@ async fn read_spilled_column(
     if field_id == ROW_ID_FIELD_ID
         && file_version == ConcreteFileVersion::V2_2
         && object_store.scheme() == "s3"
-        && table.state.session.read_budget().is_none()
+        && ctx.read_budget().is_none()
         && let Some(metadata_size) =
             FileFragment::full_metadata_read_size(data_file, file.io_buffer_size())
                 .filter(|size| *size <= ROW_ID_METADATA_MAX_BYTES)
@@ -228,7 +250,7 @@ async fn read_spilled_column(
         );
         let direct_projection = admit_direct_page_decode(
             &mut options,
-            table.state.file_reader_options.is_some()
+            ctx.file_reader_options().is_some()
                 || std::env::var_os("LANCE_INLINE_SCHEDULING_THRESHOLD").is_some()
                 || std::env::var_os("LANCE_STRUCTURAL_BATCH_DECODE_SPAWN_MODE").is_some(),
             page_ranges.as_deref(),

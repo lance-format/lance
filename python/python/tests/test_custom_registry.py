@@ -18,6 +18,8 @@ Providers that implement the versioned C interface through
 ``__lance_object_store_provider__()`` are covered at the end of this file.
 """
 
+import gc
+
 import lance
 import pyarrow as pa
 import pytest
@@ -183,10 +185,27 @@ class _LocalDirectoryProvider:
         return _ObjectStoreProvider._local_directory_capsule(self.root)
 
 
-def _versioned_session(root) -> _Session:
-    registry = _ObjectStoreRegistry()
+class _CapsuleProvider:
+    """Hands Lance one capsule it already holds, so several registries can
+    import the same provider instance.
+    """
+
+    def __init__(self, capsule):
+        self.capsule = capsule
+
+    def __lance_object_store_provider__(self):
+        return self.capsule
+
+
+def _versioned_session(root) -> lance.Session:
+    registry = lance.ObjectStoreRegistry()
     registry.register_provider("test-ffi", _LocalDirectoryProvider(root))
-    return _Session(store_registry=registry)
+    return lance.Session(store_registry=registry)
+
+
+def test_registry_is_public():
+    assert lance.ObjectStoreRegistry is _ObjectStoreRegistry
+    assert "ObjectStoreRegistry" in lance.__all__
 
 
 def test_versioned_provider_reads_a_dataset(tmp_path):
@@ -204,6 +223,31 @@ def test_versioned_provider_reads_a_dataset(tmp_path):
     assert native.to_table().equals(table)
     native_uri = (tmp_path / "table.lance").as_uri()
     assert lance.dataset(native_uri, session=session).to_table().equals(table)
+
+
+def test_versioned_provider_capsule_on_two_registries(tmp_path):
+    """Each registry holds its own reference to a shared capsule's provider, so
+    the other registry keeps reading after one registry and the capsule go.
+    """
+    table = pa.table({"i": pa.array(range(5), type=pa.int64())})
+    lance.write_dataset(table, tmp_path / "table.lance")
+    uri = "test-ffi://bucket/table.lance"
+
+    capsule = _ObjectStoreProvider._local_directory_capsule(str(tmp_path))
+    provider = _CapsuleProvider(capsule)
+    first = lance.ObjectStoreRegistry()
+    second = lance.ObjectStoreRegistry()
+    first.register_provider("test-ffi", provider)
+    second.register_provider("test-ffi", provider)
+
+    session = lance.Session(store_registry=first)
+    assert lance.dataset(uri, session=session).to_table().equals(table)
+
+    del session, first, provider, capsule
+    gc.collect()
+
+    session = lance.Session(store_registry=second)
+    assert lance.dataset(uri, session=session).to_table().equals(table)
 
 
 def test_versioned_provider_is_read_only(tmp_path):

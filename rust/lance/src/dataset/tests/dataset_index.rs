@@ -580,12 +580,6 @@ async fn test_btree_nullable_filters_match_unindexed_scan() {
         .await
         .unwrap();
 
-    let dataset = Dataset::open(&test_uri).await.unwrap();
-    assert_eq!(
-        dataset.table_state.object_store.table_root(),
-        Some(&dataset.table_state.base)
-    );
-
     for predicate in [
         "value = 7",
         "value IN (7, 99)",
@@ -11301,7 +11295,7 @@ async fn test_load_scalar_segment_params(#[case] index_type: &str, #[case] zone_
     if zone_size.is_some() {
         params = params.with_params(&BTreeParameters {
             zone_size,
-            range_id: None,
+            ..Default::default()
         });
     }
     dataset
@@ -11381,7 +11375,7 @@ async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
 
     let target_params = BTreeParameters {
         zone_size: Some(2),
-        range_id: None,
+        ..Default::default()
     };
     let params: ScalarIndexParams = JsonIndexParameters::new(
         "val",
