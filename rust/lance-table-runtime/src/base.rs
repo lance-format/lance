@@ -153,7 +153,9 @@ impl TableStorage {
         )? {
             let default_params = self.store_params.as_deref().cloned().unwrap_or_default();
             let scoped = default_params.scoped_to_base(Some(base_path.id));
-            if base_path.path == self.uri && matches!(scoped, Cow::Borrowed(_)) {
+            if matches!(scoped, Cow::Borrowed(_))
+                && (base_path.path == self.uri || self.shares_primary_store(base_path)?)
+            {
                 return Ok(BaseBinding::Primary);
             }
             return Ok(BaseBinding::Open(Box::new(scoped.into_owned())));
@@ -171,6 +173,29 @@ impl TableStorage {
              `allow_external_blob_outside_bases=true` for trusted legacy tables.",
             base_path.path, self.uri
         )))
+    }
+
+    /// Whether a same-authority base with no base-specific parameters lies in
+    /// the primary store: the same bucket, container or file system, by the
+    /// store identity the registry caches stores under. Such a base reads
+    /// through the primary store, so any number of bases share one client,
+    /// credential provider and connection pool, and every wrapper of this
+    /// handle sees their requests. A table that keeps one base per MemWAL
+    /// generation would otherwise build all of these once per base.
+    ///
+    /// The base therefore has exactly the primary store's isolation: separate
+    /// wrapper scopes and copy-on-write clones each keep their own primary
+    /// store, and bases with their own parameters still get their own store.
+    fn shares_primary_store(&self, base_path: &BasePath) -> Result<bool> {
+        let url = uri_to_url(&base_path.path)?;
+        // A Hugging Face store pins the revision its URI resolved to.
+        if url.scheme() == "hf" {
+            return Ok(false);
+        }
+        let prefix = self
+            .store_registry
+            .calculate_object_store_prefix(url.as_str(), self.initial_storage_options())?;
+        Ok(prefix == self.object_store.store_prefix)
     }
 
     pub(crate) async fn nested_managed_base_error(
@@ -485,8 +510,8 @@ pub(crate) fn deletion_base<'a>(
     }
 }
 pub(crate) enum BaseBinding {
-    /// Same storage authority as the primary dataset with no base-specific
-    /// override: reuse `TableState::object_store` directly.
+    /// In the primary dataset's store with no base-specific override: reuse
+    /// `TableState::object_store` directly.
     Primary,
     /// Open an object store for this base using the resolved params.
     /// Cross-store bases never inherit primary credentials.
