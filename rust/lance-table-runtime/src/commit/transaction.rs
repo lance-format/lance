@@ -38,8 +38,8 @@ use super::index::{
 use super::lineage::load_attempt_lineage;
 use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
 use super::publish::{
-    CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
-    write_manifest_file_for_transaction, write_transaction_file,
+    CommitOutcome, cleanup_transaction_file, new_transaction_file_name, put_transaction_file,
+    verify_commit_outcome, write_manifest_file_for_transaction,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
 use super::transactions::{
@@ -1153,8 +1153,12 @@ async fn commit_transaction_inner(
         // copy would tie the verdict to the payload size instead.
         let may_change_schema = operation_may_change_schema(&pb_transaction);
 
+        // Only the name is needed until publication: the manifest records it,
+        // but nothing reads the file before the manifest that names it is
+        // written. Writing it just before that point means a refusal by any
+        // check in between leaves nothing behind to clean up.
         let current_transaction_file = if !build_config.disable_transaction_file() {
-            write_transaction_file(object_store, &dataset.state.base, &pb_transaction).await?
+            new_transaction_file_name(&pb_transaction)
         } else {
             String::new()
         };
@@ -1283,54 +1287,51 @@ async fn commit_transaction_inner(
         // Runs after the coverage derivation and can replace a fragment bitmap
         // while keeping its UUID, so anything it narrowed loses its position.
         Box::pin(async {
-            let checked = async {
-                let recovered = finalize_index_coverage(
-                    &dataset,
-                    &attempt_transaction.operation,
-                    &mut indices,
-                    hooks.index,
-                )
-                .await?;
-                Transaction::withdraw_coverage_invalidated_after_build(
-                    &mut indices,
-                    &recovered,
-                    target_version,
-                )?;
-                validate_frag_reuse_history(
-                    &transaction.operation,
-                    &dataset,
-                    ReadSnapshot::Loaded {
-                        dataset: &read_version_dataset,
-                        indices: read_version_indices.as_slice(),
-                    },
-                    &manifest,
-                    &indices,
-                )
-                .await?;
-                validate_new_segments(
-                    hooks.index,
-                    &dataset,
-                    &attempt_transaction.operation,
-                    &manifest,
-                    &indices,
-                )
-                .await
-            }
-            .await;
-            if checked.is_err() {
-                cleanup_transaction_file(
-                    object_store,
-                    &dataset.state.base,
-                    &current_transaction_file,
-                )
-                .await;
-            }
-            checked
+            let recovered = finalize_index_coverage(
+                &dataset,
+                &attempt_transaction.operation,
+                &mut indices,
+                hooks.index,
+            )
+            .await?;
+            Transaction::withdraw_coverage_invalidated_after_build(
+                &mut indices,
+                &recovered,
+                target_version,
+            )?;
+            validate_frag_reuse_history(
+                &transaction.operation,
+                &dataset,
+                ReadSnapshot::Loaded {
+                    dataset: &read_version_dataset,
+                    indices: read_version_indices.as_slice(),
+                },
+                &manifest,
+                &indices,
+            )
+            .await?;
+            validate_new_segments(
+                hooks.index,
+                &dataset,
+                &attempt_transaction.operation,
+                &manifest,
+                &indices,
+            )
+            .await
         })
         .await?;
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;
+        if !current_transaction_file.is_empty() {
+            put_transaction_file(
+                object_store,
+                &dataset.state.base,
+                &current_transaction_file,
+                &pb_transaction,
+            )
+            .await?;
+        }
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
         let mut submitted = false;

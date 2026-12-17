@@ -37,12 +37,12 @@ impl EncodedU64Array {
     pub fn iter(&self) -> Box<dyn DoubleEndedIterator<Item = u64> + '_> {
         match self {
             Self::U16 { base, offsets } => {
-                Box::new(offsets.iter().cloned().map(move |o| base + o as u64))
+                Box::new(offsets.iter().copied().map(move |o| base + o as u64))
             }
             Self::U32 { base, offsets } => {
-                Box::new(offsets.iter().cloned().map(move |o| base + o as u64))
+                Box::new(offsets.iter().copied().map(move |o| base + o as u64))
             }
-            Self::U64(values) => Box::new(values.iter().cloned()),
+            Self::U64(values) => Box::new(values.iter().copied()),
         }
     }
 

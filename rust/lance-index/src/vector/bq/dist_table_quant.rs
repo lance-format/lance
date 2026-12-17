@@ -515,12 +515,12 @@ mod tests {
     fn reference_min_max(values: &[f32]) -> (f32, f32) {
         let min = values
             .iter()
-            .cloned()
+            .copied()
             .min_by(|a, b| a.total_cmp(b))
             .unwrap();
         let max = values
             .iter()
-            .cloned()
+            .copied()
             .max_by(|a, b| a.total_cmp(b))
             .unwrap();
         (min, max)

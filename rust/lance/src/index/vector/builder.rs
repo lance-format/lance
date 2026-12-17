@@ -3892,6 +3892,8 @@ mod tests {
     #[rstest::rstest]
     // 50 of the old graph's 500 rows moved out and 100 rows moved in.
     #[case::rows_moved(50..600, 0..500)]
+    // 100 rows appended: inserted into the old graph.
+    #[case::rows_added(0..600, 0..500)]
     // Nothing changed: the old graph is reused as is.
     #[case::unchanged(0..500, 0..500)]
     // Most old rows moved out: rebuilt.
@@ -3901,6 +3903,8 @@ mod tests {
     fn test_merge_partition_graphs(
         #[case] final_rows: std::ops::Range<u64>,
         #[case] old_rows: std::ops::Range<u64>,
+        // Written by a version with misaligned level offsets: rebuilt.
+        #[values(false, true)] legacy_level_offsets: bool,
     ) {
         use lance_index::vector::hnsw::builder::HnswBuildParams;
 
@@ -3919,9 +3923,21 @@ mod tests {
             .unwrap()
         };
         let (old_storage, old_graph) = build(old_rows);
+        let old_batch = if legacy_level_offsets {
+            let batch = old_graph.to_legacy_batch().unwrap();
+            assert!(
+                HNSW::load(batch.clone())
+                    .unwrap()
+                    .top_level_node()
+                    .is_none()
+            );
+            batch
+        } else {
+            old_graph.to_batch().unwrap()
+        };
         let old_graphs = vec![OldPartitionGraph {
             row_ids: old_storage.row_ids().copied().map(Some).collect(),
-            graph: old_graph.to_batch().unwrap(),
+            graph: old_batch,
         }];
 
         let (storage, graph) = pipeline::merge_partition_graphs::<HNSW, FlatQuantizer>(
@@ -3939,6 +3955,12 @@ mod tests {
         row_ids.sort_unstable();
         assert_eq!(row_ids, final_rows.clone().collect::<Vec<_>>());
         assert_eq!(graph.len(), storage.len());
+        let written = graph.to_batch().unwrap();
+        assert_eq!(
+            graph.metadata().level_offsets.last().copied(),
+            Some(written.num_rows())
+        );
+        assert!(HNSW::load(written).unwrap().top_level_node().is_some());
 
         // Each partition row finds itself.
         let query_params = lance_index::vector::hnsw::builder::HnswQueryParams {

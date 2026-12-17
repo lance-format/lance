@@ -2684,6 +2684,28 @@ class LanceDataset(pa.dataset.Dataset):
         """
         raise NotImplementedError("Versioning not yet supported in Rust")
 
+    # The inherited PyArrow implementations of these methods read state that a
+    # LanceDataset never sets up: filter raises AttributeError, and sort_by and
+    # join_asof crash the interpreter.
+    def filter(self, expression):
+        """Not supported. Pass ``filter=`` to :meth:`scanner` or :meth:`to_table`."""
+        raise NotImplementedError(
+            "LanceDataset.filter is not supported. Pass filter= to scanner() "
+            "or to_table() instead."
+        )
+
+    def sort_by(self, sorting, **kwargs):
+        """Not supported. Pass ``order_by=`` to :meth:`scanner` or
+        :meth:`to_table`."""
+        raise NotImplementedError(
+            "LanceDataset.sort_by is not supported. Pass order_by= to scanner() "
+            "or to_table() instead."
+        )
+
+    def join_asof(self, right_dataset, on, by, tolerance, right_on=None, right_by=None):
+        """Not supported."""
+        raise NotImplementedError("LanceDataset.join_asof is not supported.")
+
     def alter_columns(
         self,
         *alterations: AlterColumn,
@@ -5842,7 +5864,7 @@ class LanceDataset(pa.dataset.Dataset):
             These paths provide more efficient opening of datasets with many
             versions on object stores. This parameter has no effect if the dataset
             already exists. To migrate an existing dataset, instead use the
-            :meth:`migrate_manifest_paths_v2` method. Default is False. WARNING:
+            :meth:`migrate_manifest_paths_v2` method. Default is True. WARNING:
             turning this on will make the dataset unreadable for older versions
             of Lance (prior to 0.17.0).
         detached : bool, optional
@@ -7214,6 +7236,7 @@ def write_dataset(
     if commit_lock:
         params["commit_handler"] = commit_lock
 
+    source = uri if isinstance(uri, LanceDataset) else None
     if isinstance(uri, Path):
         uri = os.fspath(uri)
     elif isinstance(uri, LanceDataset):
@@ -7229,6 +7252,7 @@ def write_dataset(
     ds._namespace_client = namespace_client
     ds._table_id = table_id
     ds._namespace_client_managed_versioning = namespace_client_managed_versioning
+    LanceDataset._inherit_connection(ds, source)
     ds._ds = inner_ds
     ds._uri = inner_ds.uri
     ds._default_scan_options = None

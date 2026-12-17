@@ -183,6 +183,12 @@ def test_bf16_array_cast():
 
         casted = lance.arrow.cast(bf16_arr, floats.type)
         assert casted == floats
+        assert lance.arrow.cast(bf16_arr, str(floats.type)) == floats
+        assert lance.arrow.cast(bf16_arr, dt.__name__) == floats
+
+    bf16_arr = lance.arrow.cast(pa.array([1.0], pa.float32()), "bfloat16")
+    with pytest.raises(ValueError, match="floating"):
+        lance.arrow.cast(bf16_arr, "int32")
 
 
 def test_bf16_array_cast_with_nulls():
@@ -473,6 +479,20 @@ def test_image_to_tensor_keeps_decoded_pixels(png_uris, as_tensor_array, transpo
     assert list(tensor_image_array.type.shape) == [2, 2, 3]
     assert tensor_image_array.type.arrow_type == pa.uint8()
     assert np.array_equal(tensor_image_array.to_numpy(), pixels)
+
+
+def test_image_array_from_permuted_tensor_array():
+    pixels = np.arange(2 * 2 * 3 * 4, dtype=np.uint8).reshape((2, 2, 3, 4))
+    # A transposed array is not contiguous, so Arrow stores it with a permutation.
+    pixels = pixels.transpose(0, 2, 1, 3)
+    tensors = pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
+    assert list(tensors.type.permutation) == [1, 0, 2]
+
+    images = ImageArray.from_array(tensors)
+
+    assert isinstance(images, FixedShapeImageTensorArray)
+    assert list(images.type.shape) == [3, 2, 4]
+    assert np.array_equal(images.to_numpy(), pixels)
 
 
 def test_image_to_tensor_keeps_singleton_axis(png_uris):

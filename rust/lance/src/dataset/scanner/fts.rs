@@ -40,7 +40,7 @@ use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
     CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery, Operator, PhraseQuery,
-    fill_fts_query_column, uses_fuzzy_expansion,
+    fill_fts_query_column,
 };
 use lance_index::scalar::inverted::{
     CombinedFieldsBM25Scorer, DocumentGranularity, FtsIdentityDomain, INVERTED_INDEX_VERSION_V2,
@@ -215,7 +215,9 @@ fn supports_compound_scorer(query: &FtsQuery) -> bool {
 
 fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
     match query {
-        FtsQuery::Match(query) => query.fuzziness == Some(0),
+        // The residual path matches exact analyzed terms. A leaf that expands
+        // its vocabulary needs the indexed plus flat fallback.
+        FtsQuery::Match(query) => !query.expands_vocabulary(),
         // MemWAL phrase matching currently collapses tokenizer position gaps.
         // Keep phrase queries on the established fallback until it can retain
         // those gaps exactly (notably when stop words are configured).
@@ -227,7 +229,7 @@ fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
         FtsQuery::MultiMatch(query) => query
             .match_queries
             .iter()
-            .all(|query| query.fuzziness == Some(0)),
+            .all(|query| !query.expands_vocabulary()),
         FtsQuery::Boolean(query) => query
             .should
             .iter()
@@ -237,6 +239,30 @@ fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
         // The compound scorer scores each leaf from one column's index, which a
         // cross-field blend cannot be expressed as.
         FtsQuery::CombinedFields(_) => false,
+    }
+}
+
+/// Whether any leaf picks its terms from the vocabulary, as fuzzy and
+/// `last_as_prefix` leaves do. Those terms come from every fragment, not only
+/// the scanned ones, so the leaf result depends on what is unindexed anywhere.
+fn has_vocabulary_expansion(query: &FtsQuery) -> bool {
+    match query {
+        FtsQuery::Match(query) => query.expands_vocabulary(),
+        FtsQuery::Phrase(_) => false,
+        FtsQuery::MultiMatch(query) => query
+            .match_queries
+            .iter()
+            .any(|query| query.expands_vocabulary()),
+        FtsQuery::CombinedFields(_) => false,
+        FtsQuery::Boost(query) => {
+            has_vocabulary_expansion(&query.positive) || has_vocabulary_expansion(&query.negative)
+        }
+        FtsQuery::Boolean(query) => query
+            .should
+            .iter()
+            .chain(&query.must)
+            .chain(&query.must_not)
+            .any(has_vocabulary_expansion),
     }
 }
 
@@ -1280,7 +1306,7 @@ impl Scanner {
         let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
         let is_fuzzy = matches!(
             leaf,
-            FtsQuery::Match(query) if uses_fuzzy_expansion(query.fuzziness)
+            FtsQuery::Match(query) if query.expands_vocabulary()
         );
         let relevant_unindexed = if is_fuzzy {
             all_unindexed
@@ -1387,6 +1413,8 @@ impl Scanner {
                 .all(|fragment| fragment.deletion_file.is_none())
             && supports_indexed_stats_residual_compound(query);
 
+        let expands_vocabulary = has_vocabulary_expansion(query);
+
         let segment_groups = futures::future::try_join_all(columns.into_iter().map(|column| {
             let phrase_columns = &phrase_columns;
             async move {
@@ -1396,12 +1424,26 @@ impl Scanner {
                     return Ok(None);
                 };
 
+                // A standalone expanding leaf builds its vocabulary from every
+                // fragment, so unindexed fragments and overlays outside the
+                // scan targets can change its terms. The compound scorer only
+                // sees indexed terms, so either one sends such a tree to the
+                // fallback.
+                let overlay_scope = if expands_vocabulary {
+                    self.dataset.fragments()
+                } else {
+                    target_fragments
+                };
                 let (unindexed_fragments, overlay_plan) = futures::future::try_join(
                     self.dataset.unindexed_fragments(&index.name),
-                    self.fts_overlay_plan(&column, document_granularity, target_fragments),
+                    self.fts_overlay_plan(&column, document_granularity, overlay_scope),
                 )
                 .await?;
-                let unindexed_fragments = self.retain_target_fragments(unindexed_fragments);
+                let unindexed_fragments = if expands_vocabulary && !self.fast_search {
+                    unindexed_fragments
+                } else {
+                    self.retain_target_fragments(unindexed_fragments)
+                };
                 let has_bounded_residual = allow_indexed_stats_residual
                     && has_bounded_query_local_residual_rows(&unindexed_fragments);
                 if !unindexed_fragments.is_empty()
@@ -2032,7 +2074,7 @@ impl Scanner {
         // The flat arm runs a phrase as an AND match of its terms that must also match
         // their positions, as `plan_phrase_query` does.
         let (phrase, match_query, match_params) = match query {
-            FtsQuery::Match(query) if query.fuzziness == Some(0) => {
+            FtsQuery::Match(query) if !query.expands_vocabulary() => {
                 (None, query.clone(), params.clone())
             }
             FtsQuery::Phrase(query)
@@ -2235,7 +2277,7 @@ impl Scanner {
             return Ok(Arc::new(EmptyExec::new(output_schema)));
         }
 
-        let is_fuzzy = uses_fuzzy_expansion(query.fuzziness);
+        let is_fuzzy = query.expands_vocabulary();
         let (match_plan, flat_match_plan, shared_scorer) = match &index {
             Some(index) => {
                 let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
@@ -2529,6 +2571,13 @@ impl Scanner {
             .is_none()
         {
             tail_scan.batch_size_bytes(16 * 1024 * 1024);
+        }
+        if candidate_filter.is_some() {
+            // The scorer sees the whole residual corpus and the candidate filter
+            // picks output rows at emission. Stale rows outside the scan targets
+            // must still be read, or an expanding leaf would choose its terms
+            // without them and change its answer with the fragment selection.
+            tail_scan.fragments = None;
         }
         let mut plan = tail_scan
             .plan_uncovered_rows_scan(

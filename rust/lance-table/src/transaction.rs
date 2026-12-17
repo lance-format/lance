@@ -42,6 +42,8 @@ mod update_map;
 mod validate;
 
 #[cfg(test)]
+mod manifest_build_lookup_tests;
+#[cfg(test)]
 mod mem_wal_schema_change_tests;
 #[cfg(test)]
 pub(crate) mod test_support;

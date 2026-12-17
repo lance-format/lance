@@ -282,26 +282,53 @@ def validate_vector_index(
     vecs = data[column].to_numpy(zero_copy_only=False)
     passes = 0
     total = len(vecs)
+    metric = _index_metric(dataset, column)
 
     for vec in vecs:
-        if np.isnan(vec).any():
+        # Null and NaN vectors are not indexed, so they cannot be found.
+        if vec is None or np.isnan(vec).any():
             total -= 1
             continue
-        distance = dataset.to_table(
-            nearest={
-                "column": column,
-                "q": vec,
-                "k": 1,
-                "nprobes": 1,
-                "refine_factor": refine_factor,
-            }
-        )["_distance"].to_pylist()[0]
-        passes += 1 if abs(distance) < 1e-6 else 0
+        nearest = {
+            "column": column,
+            "q": vec,
+            "k": 1,
+            "nprobes": 1,
+            "refine_factor": refine_factor,
+        }
+        if metric is not None:
+            # Query the index whose metric the check below expects, when the
+            # column has indices with different metrics.
+            nearest["metric"] = metric
+        distance = dataset.to_table(nearest=nearest)["_distance"].to_pylist()[0]
+        if metric == "dot":
+            # The dot distance of a vector to itself is 1 - |v|^2, not 0, and
+            # a longer vector may be nearer still. Pass when the result is at
+            # least as near as the query vector itself. The engine computes
+            # float16 and bfloat16 distances in float32, so the reference does too.
+            vec32 = vec.astype(np.float32)
+            self_distance = 1.0 - float(np.dot(vec32, vec32))
+            tolerance = 1e-5 * max(1.0, abs(self_distance))
+            passes += 1 if distance <= self_distance + tolerance else 0
+        else:
+            passes += 1 if abs(distance) < 1e-6 else 0
 
+    if total == 0:
+        return
     if passes / total < pass_threshold:
         raise ValueError(
             f"Vector index failed sanity check, only {passes}/{total} passed"
         )
+
+
+def _index_metric(dataset, column: str) -> Optional[str]:
+    """Return the lower-case metric of the vector index on ``column``, if known."""
+    for index in dataset.describe_indices():
+        if column in index.field_names:
+            metric = (index.details or {}).get("metric_type")
+            if isinstance(metric, str):
+                return metric.lower()
+    return None
 
 
 class HNSW:

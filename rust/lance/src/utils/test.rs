@@ -240,7 +240,7 @@ impl TestDatasetGenerator {
         let schema_field_ids = schema.fields_pre_order().map(|f| f.id).collect::<Vec<_>>();
         if files
             .iter()
-            .flat_map(|file| file.fields.iter().cloned())
+            .flat_map(|file| file.fields.iter().copied())
             .collect::<Vec<_>>()
             == schema_field_ids
             && files.len() > 1
@@ -775,7 +775,7 @@ mod tests {
                 .files
                 .iter()
                 .flat_map(|file| file.fields.iter())
-                .cloned()
+                .copied()
                 .collect::<Vec<_>>();
             let (mut field_ids, _) =
                 lance_file::versions::data_file_columns(data_storage_version.resolve(), &schema);

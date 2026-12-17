@@ -731,7 +731,9 @@ impl ProjectionPlan {
 mod tests {
     use super::*;
 
-    use arrow_array::{ArrayRef, Float32Array, Int64Array};
+    use arrow_array::{
+        ArrayRef, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, UInt8Array,
+    };
     use arrow_schema::Fields;
     use lance_arrow::json::{is_json_field, json_field};
     use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
@@ -865,6 +867,57 @@ mod tests {
 
             ProjectionPlan::from_expressions(base, &[("incremented", "id + 1")]).unwrap();
         }
+    }
+
+    /// A literal in arithmetic on a column that does not convert to the
+    /// column's type, such as the `1.5` in `x * 1.5`, promotes the arithmetic as
+    /// SQL does instead of failing to plan. A literal that converts keeps the
+    /// column's type, so `x * 2` is still `Int32`.
+    #[rstest::rstest]
+    #[case::float_times_int("x * 1.5", Arc::new(Float64Array::from(vec![1.5, 3.0, 4.5])) as ArrayRef)]
+    #[case::float_times_int_reversed("1.5 * x", Arc::new(Float64Array::from(vec![1.5, 3.0, 4.5])) as ArrayRef)]
+    #[case::float_divisor("x / 2.0", Arc::new(Float64Array::from(vec![0.5, 1.0, 1.5])) as ArrayRef)]
+    #[case::above_unsigned_type("u + 300", Arc::new(Int64Array::from(vec![301, 302, 550])) as ArrayRef)]
+    #[case::above_int_type(
+        "x + 3000000000",
+        Arc::new(Int64Array::from(vec![3_000_000_001, 3_000_000_002, 3_000_000_003])) as ArrayRef
+    )]
+    #[case::float_times_decimal("d * 1.5", Arc::new(Float64Array::from(vec![1.5, 3.0, 4.5])) as ArrayRef)]
+    #[case::in_type("x * 2", Arc::new(Int32Array::from(vec![2, 4, 6])) as ArrayRef)]
+    fn test_arithmetic_with_literal_outside_column_type(
+        #[case] expression: &str,
+        #[case] expected: ArrayRef,
+    ) {
+        let batch = RecordBatch::try_from_iter([
+            ("x", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+            ("u", Arc::new(UInt8Array::from(vec![1, 2, 250])) as ArrayRef),
+            (
+                "d",
+                Arc::new(
+                    Decimal128Array::from(vec![100, 200, 300])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let base = Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap());
+        let plan = ProjectionPlan::from_expressions(base, &[("y", expression)])
+            .unwrap_or_else(|error| panic!("{expression}: {error}"));
+        assert_eq!(
+            plan.output_schema().unwrap().field(0).data_type(),
+            expected.data_type(),
+            "{expression}"
+        );
+
+        let physical_exprs = plan.to_physical_exprs(batch.schema().as_ref()).unwrap();
+        let values = physical_exprs[0]
+            .0
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(&values, &expected, "{expression}");
     }
 
     #[test]

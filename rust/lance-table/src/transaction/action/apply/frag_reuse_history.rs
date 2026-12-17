@@ -102,6 +102,28 @@ impl WorkingManifest {
         self.indices.iter().any(is_tagged)
     }
 
+    /// A tagged history translates row addresses, so on a table with stable
+    /// row ids it cannot coexist with an index that stores stable row ids.
+    /// [`Self::check_transitions`] enforces the rule from the history's side.
+    pub(in crate::transaction::action) fn check_index_beside_tagged_history(
+        &self,
+        action: &str,
+        index: &IndexMetadata,
+    ) -> ApplyResult<()> {
+        if self.uses_stable_row_ids()
+            && self.carries_tagged_history()
+            && stores_stable_row_ids(index)
+        {
+            return Err(ApplyError::rejected(format!(
+                "{action} cannot extend index '{}' (segment {}) on this table: the segment stores \
+                 stable row ids rather than row addresses, and the table carries a tagged \
+                 fragment reuse history, which translates row addresses",
+                index.name, index.uuid
+            )));
+        }
+        Ok(())
+    }
+
     /// Whether finishing reads the stored history. These are the two cases
     /// [`Self::finish_frag_reuse_history`] decodes it in, so validation cannot
     /// judge such an operation from the fragments a step touched.
@@ -260,13 +282,14 @@ impl WorkingManifest {
             .flat_map(|transition| transition.destinations().iter().map(|frag| frag.id as u32))
             .collect();
         for index in self.indices.iter() {
+            let Some(added) = self.adjusted_index_coverage.get(&index.uuid) else {
+                continue;
+            };
+            self.check_index_beside_tagged_history("AdjustIndexCoverage", index)?;
             if self.current_manifest.uses_stable_row_ids() && index.can_follow_stable_row_ids() {
                 continue;
             }
-            if let (Some(added), Some(coverage)) = (
-                self.adjusted_index_coverage.get(&index.uuid),
-                index.fragment_bitmap.as_ref(),
-            ) {
+            if let Some(coverage) = index.fragment_bitmap.as_ref() {
                 let added = added & coverage;
                 if ledger.has_unsupported_transitions() || !added.is_disjoint(&destinations) {
                     return Err(ApplyError::rejected(format!(
@@ -353,7 +376,7 @@ impl WorkingManifest {
             && let Some(index) = self
                 .indices
                 .iter()
-                .find(|index| !is_system_index(index) && !index.results_are_row_addrs())
+                .find(|index| stores_stable_row_ids(index))
         {
             return Err(ApplyError::rejected(format!(
                 "AppendFragReuseTransition cannot record row moves on this table: index '{}' \
@@ -498,6 +521,12 @@ impl WorkingManifest {
             mapping: Some(staged.mapping.clone()),
         })
     }
+}
+
+/// Whether `index`, on a table with stable row ids, answers with stable row
+/// ids rather than row addresses. A system index answers no row queries.
+fn stores_stable_row_ids(index: &IndexMetadata) -> bool {
+    !is_system_index(index) && !index.results_are_row_addrs()
 }
 
 fn source_digest(fragment: &Fragment) -> ApplyResult<pb_fri::FragmentDigest> {

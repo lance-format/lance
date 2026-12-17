@@ -290,7 +290,7 @@ dataset = lance.dataset("./alice_and_bob.lance")
 for idx in range(new_table.num_rows):
   name = new_table[0][idx].as_py()
   new_age = new_table[1][idx].as_py()
-  dataset.update({"age": new_age}, where=f"name='{name}'")
+  dataset.update({"age": str(new_age)}, where=f"name='{name}'")
 ```
 
 ## Merge Insert

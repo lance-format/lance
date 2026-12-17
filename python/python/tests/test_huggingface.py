@@ -123,3 +123,17 @@ def test_write_hf_dataset_with_explicit_schema(tmp_path: Path):
     ds = lance.write_dataset(selected, tmp_path, schema=schema, mode="append")
     expected_append = pa.concat_tables([expected, expected])
     assert ds.to_table().equals(expected_append, check_metadata=True)
+
+
+def test_write_batches_from_module_named_datasets(tmp_path: Path):
+    # A project module whose name contains "datasets" is not Hugging Face.
+    class Batches:
+        __module__ = "myproject.datasets"
+
+        def __iter__(self):
+            yield pa.record_batch({"id": [0, 1]})
+            yield pa.record_batch({"id": [2]})
+
+    schema = pa.schema([pa.field("id", pa.int64())])
+    ds = lance.write_dataset(Batches(), tmp_path, schema=schema)
+    assert ds.to_table() == pa.table({"id": [0, 1, 2]})

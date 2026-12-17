@@ -4,6 +4,7 @@
 import random
 import subprocess
 import sys
+from array import array
 from collections import Counter
 from itertools import permutations, product
 from pathlib import Path
@@ -306,15 +307,16 @@ def test_randomization_effect(seed, epoch, preserve_random_state):
             seed=seed,
         )
         sampler.set_epoch(epoch)
+        # Shuffling must not reseed the caller's global generator.
+        state = random.getstate()
         assert len(sampler) == sum(1 for _ in sampler)
         # Reproduce the former eager layout and shuffle to pin seeded batch order.
         start, end = rank * 26, min((rank + 1) * 26, 101)
         expected = [list(range(i, min(i + 7, end))) for i in range(start, end, 7)]
-        rng = random.Random(seed + epoch)
-        rng.shuffle(expected)
+        random.Random(seed + epoch).shuffle(expected)
         assert list(sampler) == expected
-        assert random.getstate() == rng.getstate()
         assert list(sampler) == expected
+        assert random.getstate() == state
 
 
 @pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])
@@ -830,6 +832,72 @@ def test_maybe_sample_filtered(
     assert set(sampled) <= eligible
     if len(eligible) <= n:
         assert set(sampled) == eligible
+
+
+@pytest.mark.parametrize(
+    "rows, expected_container",
+    [(47, list), (48, array), (49, array)],
+    ids=["below-cutoff", "at-cutoff", "above-cutoff"],
+)
+def test_filtered_sample_compact_shards_preserves_seeded_order(
+    write_multifragment_dataset,
+    monkeypatch,
+    preserve_random_state,
+    rows,
+    expected_container,
+):
+    from lance import sampler
+
+    values = [i if i % 5 else None for i in range(rows)]
+    dataset = write_multifragment_dataset(pa.table({"value": values}), "compact.lance")
+    monkeypatch.setattr(sampler, "_COMPACT_SHARD_ORDER_MIN", 48, raising=False)
+    received = []
+    original_shuffle = random.shuffle
+
+    def track_shuffle(shards):
+        received.append(type(shards))
+        original_shuffle(shards)
+
+    monkeypatch.setattr(random, "shuffle", track_shuffle)
+
+    # One row per shard. Reproduce the previous eager list shuffle with an
+    # independent RNG, including consumer draws between output batches.
+    reference = random.Random(17)
+    shuffled = list(range(rows))
+    reference.shuffle(shuffled)
+    expected = [i for i in shuffled if values[i] is not None][:9]
+
+    random.seed(17)
+    batches = []
+    for batch in maybe_sample(
+        dataset,
+        9,
+        ["value"],
+        batch_size=4,
+        max_takes=9,
+        filt="value is not null",
+    ):
+        batches.append(batch["value"].to_pylist())
+        assert random.random() == reference.random()
+
+    assert received == [expected_container]
+    assert batches == [expected[:4], expected[4:8], expected[8:]]
+    assert random.getstate() == reference.getstate()
+
+
+@pytest.mark.parametrize("rows, typecode", [(16, "I"), (17, "Q")])
+def test_filtered_sample_uses_wider_shard_ids_when_needed(monkeypatch, rows, typecode):
+    from lance import sampler
+
+    # Exercise the integer-width decision with a small fixture, not a 2**32
+    # element array. The shuffle must still cover every candidate exactly once.
+    monkeypatch.setattr(sampler, "_SHARD_UINT_BITS", 4)
+    monkeypatch.setattr(sampler, "_COMPACT_SHARD_ORDER_MIN", 1)
+    monkeypatch.setattr(sampler.random, "shuffle", random.Random(0).shuffle)
+    shards = sampler._shuffled_filtered_shards(rows)
+    assert isinstance(shards, array)
+    assert shards.typecode == typecode
+    assert sorted(shards) == list(range(rows))
 
 
 def _patch_small_torch_sampler(monkeypatch, max_takes):
