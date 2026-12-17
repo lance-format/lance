@@ -57,7 +57,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
@@ -182,6 +182,50 @@ pub struct CompactByReferenceTimings {
     pub commit_ms: u64,
     /// Merging and committing the adopted index segments.
     pub adopt_indexes_ms: u64,
+    /// Measurements of each join task the pass ran or was given.
+    #[serde(default)]
+    pub join_tasks: Vec<ByReferenceTaskStats>,
+}
+
+/// Where a join task got the batch's keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeysSource {
+    /// Read once by the plan and shared by every task of the pass.
+    #[default]
+    Plan,
+    /// Read once by [`ByReferenceCompactionPlan::execute_tasks`] and shared
+    /// by the tasks of that call.
+    Call,
+    /// Read by the task itself.
+    Task,
+}
+
+/// Measurements of one join task.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByReferenceTaskStats {
+    pub task_index: usize,
+    pub fragments: usize,
+    pub scanned_rows: u64,
+    pub deleted_rows: u64,
+    pub keys_source: KeysSource,
+    /// Reading the batch's keys for this task or call: waiting on the scans.
+    pub keys_io_ms: u64,
+    /// Building the key set from the rows read.
+    pub keys_build_ms: u64,
+    /// Checking out the plan's read version.
+    pub checkout_ms: u64,
+    /// Opening the scan of the task's fragments.
+    pub scan_open_ms: u64,
+    /// Waiting on the scan for batches.
+    pub scan_wait_ms: u64,
+    /// Converting key columns and probing the key set.
+    pub probe_ms: u64,
+    pub batches: u64,
+    /// The task's wall-clock milliseconds, from start to result.
+    pub wall_ms: u64,
+    pub start_unix_us: u64,
+    pub end_unix_us: u64,
 }
 
 /// Result of [`CompactSsTablesByReference::execute`] and
@@ -297,6 +341,8 @@ struct BatchKeys {
     keys: HashSet<OwnedRow>,
     /// Hashes of the keys for the commit's exact key set; empty unless asked for.
     hashes: HashSet<u64>,
+    io_ms: u64,
+    build_ms: u64,
 }
 
 impl BatchKeys {
@@ -315,6 +361,8 @@ impl BatchKeys {
             converter: RowConverter::new(fields)?,
             keys: HashSet::new(),
             hashes: HashSet::new(),
+            io_ms: 0,
+            build_ms: 0,
         })
     }
 
@@ -439,13 +487,22 @@ impl ByReferenceCompactionPlan {
         let dataset = dataset.checkout_version(self.read_version).await?;
         let keys =
             read_batch_keys(&dataset, &self.sstable_uris(), &self.key_field_ids, false).await?;
-        join_in_process(
+        let (keys_io_ms, keys_build_ms) = (keys.io_ms, keys.build_ms);
+        let mut results = join_in_process(
             Arc::new(dataset),
             tasks.to_vec(),
             Arc::new(keys),
             concurrency,
         )
-        .await
+        .await?;
+        for result in &mut results {
+            result.stats.keys_source = KeysSource::Call;
+        }
+        if let Some(first) = results.first_mut() {
+            first.stats.keys_io_ms = keys_io_ms;
+            first.stats.keys_build_ms = keys_build_ms;
+        }
+        Ok(results)
     }
 
     fn sstable_uris(&self) -> Vec<String> {
@@ -478,9 +535,16 @@ pub struct ByReferenceTaskResult {
     deleted_rows: RoaringTreemap,
     scanned_rows: u64,
     join_ms: u64,
+    #[serde(default)]
+    stats: ByReferenceTaskStats,
 }
 
 impl ByReferenceTaskResult {
+    /// Measurements of the task.
+    pub fn stats(&self) -> &ByReferenceTaskStats {
+        &self.stats
+    }
+
     /// Base rows the task found holding a key of the batch.
     pub fn deleted_rows(&self) -> u64 {
         self.deleted_rows.len()
@@ -507,20 +571,29 @@ impl ByReferenceCompactionTask {
     /// fragments, as `dataset` was at the plan's read version.
     pub async fn execute(&self, dataset: &Dataset) -> Result<ByReferenceTaskResult> {
         let started = Instant::now();
+        let start_unix_us = unix_us();
         let dataset = if dataset.manifest().version == self.read_version {
             dataset.clone()
         } else {
             dataset.checkout_version(self.read_version).await?
         };
+        let checkout_ms = elapsed_ms(started);
         let keys =
             read_batch_keys(&dataset, &self.sstable_uris, &self.key_field_ids, false).await?;
         let mut result = self.join(&dataset, &keys).await?;
         result.join_ms = elapsed_ms(started);
+        result.stats.keys_source = KeysSource::Task;
+        result.stats.keys_io_ms = keys.io_ms;
+        result.stats.keys_build_ms = keys.build_ms;
+        result.stats.checkout_ms = checkout_ms;
+        result.stats.wall_ms = result.join_ms;
+        result.stats.start_unix_us = start_unix_us;
         Ok(result)
     }
 
     async fn join(&self, dataset: &Dataset, keys: &BatchKeys) -> Result<ByReferenceTaskResult> {
         let started = Instant::now();
+        let start_unix_us = unix_us();
         let by_id: HashMap<u64, &Fragment> = dataset
             .manifest()
             .fragments
@@ -542,15 +615,27 @@ impl ByReferenceCompactionTask {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut stats = ByReferenceTaskStats {
+            task_index: self.task_index,
+            fragments: fragments.len(),
+            start_unix_us,
+            ..Default::default()
+        };
         let (deleted_rows, scanned_rows) =
-            join_fragments(dataset, &self.key_field_ids, fragments, keys).await?;
+            join_fragments(dataset, &self.key_field_ids, fragments, keys, &mut stats).await?;
+        let join_ms = elapsed_ms(started);
+        stats.scanned_rows = scanned_rows;
+        stats.deleted_rows = deleted_rows.len();
+        stats.wall_ms = join_ms;
+        stats.end_unix_us = unix_us();
         Ok(ByReferenceTaskResult {
             plan_id: self.plan_id,
             task_index: self.task_index,
             read_version: self.read_version,
             deleted_rows,
             scanned_rows,
-            join_ms: elapsed_ms(started),
+            join_ms,
+            stats,
         })
     }
 }
@@ -1179,6 +1264,13 @@ fn row_offsets(batch: &RecordBatch) -> Result<Vec<u32>> {
         .collect())
 }
 
+fn unix_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or_default()
+}
+
 fn elapsed_ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
 }
@@ -1225,6 +1317,7 @@ async fn commit_plan(
     let mut replaced = RoaringTreemap::new();
     let mut scanned_base_rows = 0u64;
     let mut seen = vec![false; plan.tasks.len()];
+    let mut join_tasks = Vec::new();
     for result in results {
         if result.plan_id != plan.plan_id
             || result.read_version != plan.read_version
@@ -1239,6 +1332,7 @@ async fn commit_plan(
         seen[result.task_index] = true;
         replaced |= &result.deleted_rows;
         scanned_base_rows += result.scanned_rows;
+        join_tasks.push(result.stats.clone());
     }
     if let Some(missing) = seen.iter().position(|seen| !seen) {
         return Err(Error::invalid_input(format!(
@@ -1248,6 +1342,7 @@ async fn commit_plan(
 
     let mut timings = plan.timings.clone();
     timings.lookup_ms += join_ms;
+    timings.join_tasks = join_tasks;
     let mut dataset = if dataset.manifest().version == plan.read_version {
         (*dataset).clone()
     } else {
@@ -1497,6 +1592,7 @@ async fn join_fragments(
     pk_ids: &[i32],
     fragments: Vec<Fragment>,
     keys: &BatchKeys,
+    stats: &mut ByReferenceTaskStats,
 ) -> Result<(RoaringTreemap, u64)> {
     let mut replaced = RoaringTreemap::new();
     if fragments.is_empty() || keys.keys.is_empty() {
@@ -1510,9 +1606,17 @@ async fn join_fragments(
     scanner.with_fragments(fragments);
     scanner.project(&columns)?;
     scanner.with_row_address();
+    let step = Instant::now();
     let mut stream = scanner.try_into_stream().await?;
+    stats.scan_open_ms = elapsed_ms(step);
     let mut scanned = 0u64;
-    while let Some(batch) = stream.try_next().await? {
+    loop {
+        let step = Instant::now();
+        let next = stream.try_next().await?;
+        stats.scan_wait_ms += elapsed_ms(step);
+        let Some(batch) = next else { break };
+        let step = Instant::now();
+        stats.batches += 1;
         scanned += batch.num_rows() as u64;
         let key_columns: Vec<ArrayRef> =
             (0..pk_ids.len()).map(|i| batch.column(i).clone()).collect();
@@ -1526,6 +1630,7 @@ async fn join_fragments(
                 replaced.insert(addrs.value(row));
             }
         }
+        stats.probe_ms += elapsed_ms(step);
     }
     Ok((replaced, scanned))
 }
@@ -1549,6 +1654,7 @@ async fn read_batch_keys(
 ) -> Result<BatchKeys> {
     let mut keys = BatchKeys::new(base, pk_ids)?;
     for uri in uris {
+        let step = Instant::now();
         let sstable = open_sstable(base, uri).await?;
         let columns = pk_ids
             .iter()
@@ -1557,7 +1663,13 @@ async fn read_batch_keys(
         let mut scanner = sstable.scan();
         scanner.project(&columns)?;
         let mut stream = scanner.try_into_stream().await?;
-        while let Some(batch) = stream.try_next().await? {
+        keys.io_ms += elapsed_ms(step);
+        loop {
+            let step = Instant::now();
+            let next = stream.try_next().await?;
+            keys.io_ms += elapsed_ms(step);
+            let Some(batch) = next else { break };
+            let step = Instant::now();
             let key_columns: Vec<ArrayRef> =
                 (0..pk_ids.len()).map(|i| batch.column(i).clone()).collect();
             let rows = keys.converter.convert_columns(&key_columns)?;
@@ -1567,6 +1679,7 @@ async fn read_batch_keys(
                     insert_key_hash(&mut keys.hashes, &batch, row, &names)?;
                 }
             }
+            keys.build_ms += elapsed_ms(step);
         }
     }
     Ok(keys)

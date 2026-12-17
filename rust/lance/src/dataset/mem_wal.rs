@@ -292,8 +292,9 @@ pub use api::{
 };
 pub use compaction::{
     ByReferenceCompactionPlan, ByReferenceCompactionTask, ByReferenceTaskResult,
-    CompactByReferenceOutcome, CompactByReferenceStats, CompactByReferenceTimings,
-    CompactSsTablesByReference, commit_compaction_by_reference,
+    ByReferenceTaskStats, CompactByReferenceOutcome, CompactByReferenceStats,
+    CompactByReferenceTimings, CompactSsTablesByReference, KeysSource,
+    commit_compaction_by_reference,
 };
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};
 pub use manifest::ShardManifestStore;
