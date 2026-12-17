@@ -91,6 +91,9 @@ pub struct SsTable {
     /// [`Self::in_memory_bytes`], and is also `None` on a table with no primary
     /// key.
     pub primary_key_bytes: Option<u64>,
+    /// Earliest write wall-clock time covered by this SSTable, in UTC
+    /// milliseconds since the Unix epoch. `None` on legacy SSTables.
+    pub oldest_write_millis: Option<i64>,
 }
 
 impl SsTable {
@@ -102,6 +105,7 @@ impl SsTable {
             in_memory_bytes: None,
             physical_rows: None,
             primary_key_bytes: None,
+            oldest_write_millis: None,
         }
     }
 }
@@ -114,6 +118,7 @@ impl From<&SsTable> for pb::SsTable {
             in_memory_bytes: sstable.in_memory_bytes,
             physical_rows: sstable.physical_rows,
             primary_key_bytes: sstable.primary_key_bytes,
+            oldest_write_millis: sstable.oldest_write_millis,
         }
     }
 }
@@ -126,6 +131,7 @@ impl From<pb::SsTable> for SsTable {
             in_memory_bytes: sstable.in_memory_bytes,
             physical_rows: sstable.physical_rows,
             primary_key_bytes: sstable.primary_key_bytes,
+            oldest_write_millis: sstable.oldest_write_millis,
         }
     }
 }
@@ -845,16 +851,17 @@ mod tests {
             in_memory_bytes: None,
             physical_rows: None,
             primary_key_bytes: None,
+            oldest_write_millis: None,
         };
         let decoded = SsTable::from(legacy);
         assert_eq!(decoded.generation, 7);
         assert_eq!(decoded.in_memory_bytes, None);
         assert_eq!(decoded.physical_rows, None);
         assert_eq!(decoded.primary_key_bytes, None);
+        assert_eq!(decoded.oldest_write_millis, None);
     }
 
-    /// All three survive the round trip, so a reader sees what the flush
-    /// measured rather than a default.
+    /// All recorded flush metadata fields survive the round trip.
     #[test]
     fn the_recorded_size_survives_the_round_trip() {
         let recorded = SsTable {
@@ -863,11 +870,13 @@ mod tests {
             in_memory_bytes: Some(4_096),
             physical_rows: Some(10),
             primary_key_bytes: Some(80),
+            oldest_write_millis: Some(1_700_000_000_123),
         };
         let encoded = pb::SsTable::from(&recorded);
         assert_eq!(encoded.in_memory_bytes, Some(4_096));
         assert_eq!(encoded.physical_rows, Some(10));
         assert_eq!(encoded.primary_key_bytes, Some(80));
+        assert_eq!(encoded.oldest_write_millis, Some(1_700_000_000_123));
         assert_eq!(SsTable::from(encoded), recorded);
     }
 

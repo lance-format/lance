@@ -107,6 +107,7 @@ struct FlushedSize {
     in_memory_bytes: Option<u64>,
     physical_rows: Option<u64>,
     primary_key_bytes: Option<u64>,
+    oldest_write_millis: Option<i64>,
 }
 
 impl FlushedSize {
@@ -131,6 +132,7 @@ impl FlushedSize {
             // Zero means the table has no primary key, which is not a
             // measurement of one.
             primary_key_bytes: Some(memtable.pk_bytes() as u64).filter(|b| *b > 0),
+            oldest_write_millis: memtable.oldest_write_millis(),
         })
     }
 
@@ -141,6 +143,7 @@ impl FlushedSize {
             in_memory_bytes: self.in_memory_bytes,
             physical_rows: self.physical_rows,
             primary_key_bytes: self.primary_key_bytes,
+            oldest_write_millis: self.oldest_write_millis,
         }
     }
 }
@@ -1466,6 +1469,7 @@ mod tests {
             in_memory_bytes: Some(4),
             physical_rows: Some(1),
             primary_key_bytes: None,
+            oldest_write_millis: None,
         };
         let error = fixture
             .flusher
@@ -1643,6 +1647,32 @@ mod tests {
             "keys ({key_bytes}) cannot outweigh the whole MemTable ({:?})",
             entry.in_memory_bytes
         );
+    }
+
+    #[tokio::test]
+    async fn flushed_sstable_records_oldest_write_millis() {
+        use mock_instant::thread_local::MockClock;
+
+        let t1 = std::time::Duration::from_secs(1_700_000_000);
+        let t2 = t1 + std::time::Duration::from_secs(3_600);
+        MockClock::set_system_time(t1);
+
+        let fixture = FlushFixture::new().await;
+        let schema = create_test_schema();
+        let mut memtable = MemTable::new(schema.clone(), 1, vec![]).unwrap();
+        memtable
+            .insert(create_test_batch(&schema, 2))
+            .await
+            .unwrap();
+
+        MockClock::set_system_time(t2);
+        let last_pos = memtable
+            .insert(create_test_batch(&schema, 2))
+            .await
+            .unwrap();
+
+        let entry = fixture.flush_and_read_back(&memtable, last_pos + 1).await;
+        assert_eq!(entry.oldest_write_millis, Some(t1.as_millis() as i64));
     }
 
     /// A `SsTableWarmer` that counts calls and optionally fails.

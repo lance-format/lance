@@ -310,9 +310,15 @@ impl ReferencedFiles {
     }
 }
 
+/// Tagged FRI entries whose row-map references cleanup resolves.
+pub(super) fn is_tagged_frag_reuse_index(summary: &IndexSummary) -> bool {
+    summary.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME && summary.index_version != 0
+}
+
 /// Entries whose complete metadata cleanup needs later.
 pub(super) fn needs_full_index_metadata(summary: &IndexSummary) -> bool {
-    summary.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME && summary.index_version != 0
+    is_tagged_frag_reuse_index(summary)
+        || summary.name == lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME
 }
 
 /// A manifest read for cleanup, with its share of the manifest budget if one
@@ -754,7 +760,13 @@ impl<'a> CleanupTask<'a> {
 
         inspection.skip_local_data_gc |= skip_local_data_gc;
         inspection.retain_external_local_data(local_external_data);
-        Self::process_manifest(version, &indexes, in_working_set, &mut inspection)?;
+        Self::process_manifest(
+            version,
+            &indexes,
+            in_working_set,
+            !self.fast_path,
+            &mut inspection,
+        )?;
         if !in_working_set {
             inspection.old_manifests.insert(
                 location.path.clone(),
@@ -796,6 +808,7 @@ impl<'a> CleanupTask<'a> {
         version: u64,
         indexes: &[ManifestIndex],
         in_working_set: bool,
+        check_mem_wal: bool,
         inspection: &mut CleanupInspection,
     ) -> Result<()> {
         // If this part of our working set then update referenced_files.  Otherwise, just mark the
@@ -815,7 +828,7 @@ impl<'a> CleanupTask<'a> {
         // (their content is decoded later, once per unique entry). A v0 entry
         // cannot reference row maps, so v0-only datasets record nothing.
         for index in indexes {
-            if needs_full_index_metadata(&index.summary) {
+            if is_tagged_frag_reuse_index(&index.summary) {
                 let metadata = index.metadata.as_ref().ok_or_else(|| {
                     Error::internal(format!(
                         "selective index read did not decode fragment reuse entry {}",
@@ -832,6 +845,14 @@ impl<'a> CleanupTask<'a> {
                         .attached_frag_reuse_entries
                         .insert(index.summary.uuid);
                 }
+            } else if in_working_set
+                && check_mem_wal
+                && super::mem_wal::MemWalBlobsGuard::check_retained_manifest_index(
+                    inspection.inspected_mem_wal_dir_id.as_deref(),
+                    index,
+                )
+            {
+                inspection.mem_wal_skip_blobs_orphan_gc = true;
             }
         }
         Ok(())

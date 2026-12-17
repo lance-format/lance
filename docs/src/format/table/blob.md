@@ -354,6 +354,20 @@ descriptors must stop cleanup. Referencing another dataset's base does not grant
 deletion authority, and a missing source manifest does not prove descendant
 branches have released their references.
 
+On a table with a [MemWAL index](mem_wal.md), uncompacted writes may reference
+Managed payloads under `_blobs/` before those references appear in any
+base-table manifest. Before scanning base-table manifests, cleanup computes a
+`_blobs/` age watermark from the initiating snapshot's MemWAL compaction state:
+the minimum of `oldest_write_millis` across live (uncompacted) SSTables, the
+modification times of unflushed WAL entries across all shards, and the run's
+discovery start time, minus a one-hour clock-skew margin. Unverified `_blobs/`
+objects with modification time at or after this watermark are retained even when
+`delete_unverified` is enabled. If any live SSTable lacks `oldest_write_millis`,
+any shard manifest or WAL listing cannot be read, or a retained manifest
+introduces an uninspected MemWAL `dir_id`, cleanup fails closed and skips
+unverified `_blobs/` orphan collection for that run while still collecting
+verified objects from expired base-table manifests and non-`_blobs/` files.
+
 ### Clones
 
 A shallow clone preserves source locations, including kind 4's implicit base

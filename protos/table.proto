@@ -769,6 +769,19 @@ message SsTable {
 
      Absent also on a table with no primary key. */
   optional uint64 primary_key_bytes = 5;
+
+  /* Earliest write wall-clock time covered by this SSTable, in UTC
+     milliseconds since the Unix epoch.
+
+     Recorded from the writer's clock on the MemTable's first write, or
+     recovered from the oldest replayed WAL entry after a crash. Base-table
+     cleanup uses this timestamp to protect uncompacted managed blobs under
+     `_blobs/`.
+
+     Absent on an SSTable written before this field existed; cleanup treats an
+     absent value on a live SSTable conservatively and skips `_blobs/` orphan
+     collection for that run. */
+  optional int64 oldest_write_millis = 6;
 }
 
 // A pointer to the latest SSTable compacted for a shard.

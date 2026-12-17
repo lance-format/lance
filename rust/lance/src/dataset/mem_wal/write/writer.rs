@@ -1993,6 +1993,7 @@ impl ShardWriter {
             // 1. Shape the batches to the memtable's schema, spill Blob v2
             //    payloads into the active target, then keep only prepared
             //    descriptors in the memtable and WAL.
+            let write_started_millis = crate::utils::temporal::utc_now().timestamp_millis();
             let batches = incoming.shape(&state.schema)?;
             let batch_store = state.memtable.batch_store();
             let (batches, mut blob_preprocessor, shared_blob_preprocessor) = writer_state
@@ -2001,7 +2002,12 @@ impl ShardWriter {
 
             // 2. Insert all batches into memtable atomically
             let results = match state.memtable.insert_batches_only(batches).await {
-                Ok(results) => results,
+                Ok(results) => {
+                    state
+                        .memtable
+                        .record_oldest_write_millis(write_started_millis);
+                    results
+                }
                 Err(error) => {
                     if let Some(preprocessor) = blob_preprocessor.as_mut() {
                         preprocessor.abort();

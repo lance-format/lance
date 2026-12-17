@@ -95,6 +95,7 @@ mod indices;
 mod inventory;
 
 mod managed_blobs;
+mod mem_wal_blobs;
 
 tokio::task_local! {
     pub(super) static FAIL_CHILD_SPILL: Arc<tokio::sync::Notify>;

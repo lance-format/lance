@@ -1557,3 +1557,73 @@ async fn test_wal_stats_seeded_from_manifest_on_reopen() {
 
     writer2.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_replay_recovers_oldest_write_millis_from_wal_entry() {
+    use crate::dataset::mem_wal::manifest::ShardManifestStore;
+    use crate::dataset::mem_wal::wal::WalTailer;
+    use mock_instant::thread_local::MockClock;
+
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = create_test_schema();
+    let shard_id = Uuid::new_v4();
+    let config = ShardWriterConfig {
+        shard_id,
+        durable_write: true,
+        max_wal_buffer_size: 1,
+        max_wal_flush_interval: Some(Duration::from_secs(60)),
+        ..Default::default()
+    };
+
+    let writer1 = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        base_uri.clone(),
+        config.clone(),
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    writer1
+        .put(vec![create_test_batch(&schema, 0, 2)])
+        .await
+        .unwrap();
+    // Simulate a crash before flushing the memtable to an SSTable.
+    drop(writer1);
+
+    let wal_entry = WalTailer::new(store.clone(), base_path.clone(), "", shard_id)
+        .read_entry(1)
+        .await
+        .unwrap()
+        .expect("WAL entry 1 should exist");
+
+    // Advance the writer clock far past the WAL entry's write time before replay.
+    let five_days_later = Duration::from_millis(wal_entry.last_modified_millis as u64)
+        + Duration::from_secs(5 * 86_400);
+    MockClock::set_system_time(five_days_later);
+
+    let writer2 = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        base_uri,
+        config,
+        schema,
+        vec![],
+    )
+    .await
+    .unwrap();
+    let flushed = writer2.force_freeze_active().await.unwrap();
+    flushed.wait().await.unwrap();
+    writer2.close().await.unwrap();
+
+    // Read through `read_version` so the timestamp is verified on persisted protobuf.
+    let manifest_store = ShardManifestStore::new(store, &base_path, "", shard_id, 2);
+    let latest_version = manifest_store.latest().await.unwrap().unwrap().version;
+    let persisted = manifest_store.read_version(latest_version).await.unwrap();
+    assert_eq!(persisted.sstables.len(), 1);
+    assert_eq!(
+        persisted.sstables[0].oldest_write_millis,
+        Some(wal_entry.last_modified_millis),
+    );
+}
