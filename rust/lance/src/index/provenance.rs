@@ -520,6 +520,8 @@ struct History<'a, T> {
     row_id_moves: HashMap<u64, Option<CachedRowIdMoves>>,
     #[cfg(test)]
     peak_snapshots: usize,
+    #[cfg(test)]
+    checkout_count: usize,
 }
 
 impl<'a, T: TableVersion> History<'a, T> {
@@ -536,6 +538,8 @@ impl<'a, T: TableVersion> History<'a, T> {
             retained,
             #[cfg(test)]
             peak_snapshots: snapshots.len(),
+            #[cfg(test)]
+            checkout_count: 0,
             snapshots,
             row_id_moves: HashMap::new(),
         })
@@ -564,6 +568,7 @@ impl<'a, T: TableVersion> History<'a, T> {
         #[cfg(test)]
         {
             self.peak_snapshots = self.peak_snapshots.max(self.snapshots.len());
+            self.checkout_count += 1;
         }
         Ok(Some(snapshot))
     }
@@ -1233,22 +1238,18 @@ pub(super) async fn validate_srid_merge_sources(
     prove_btree_coverage: bool,
 ) -> Result<RoaringBitmap> {
     let v0 = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
-    let mut history = None;
-    let mut historical_sources = Vec::with_capacity(sources.len());
-    for source in sources.iter_mut() {
-        let historical = match &v0 {
-            Some(reuse) => {
-                staged_v0::restore_v0_merge_coverage(
-                    dataset,
-                    source,
-                    registered,
-                    reuse,
-                    &mut history,
-                )
-                .await?
-            }
-            None => None,
-        };
+    let mut historical_sources = vec![None; sources.len()];
+    if let Some(reuse) = &v0 {
+        staged_v0::restore_v0_merge_coverage(
+            dataset,
+            sources,
+            registered,
+            reuse,
+            &mut historical_sources,
+        )
+        .await?;
+    }
+    for (source, historical) in sources.iter().zip(&historical_sources) {
         // A matching historical entry proves the recovered file coverage just
         // as a current entry does. The merge still checks its freshness.
         let known = historical
@@ -1257,7 +1258,6 @@ pub(super) async fn validate_srid_merge_sources(
             .unwrap_or(registered);
         validate_srid_fri_staged_coverage(dataset, source, known, None, local_built_indices)
             .await?;
-        historical_sources.push(historical);
     }
     if v0.is_some() {
         // The caller's bitmaps can be disjoint in different fragment spaces
