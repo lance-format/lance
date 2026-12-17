@@ -545,6 +545,12 @@ fn cleanup_explanation(
     }
 }
 
+/// Whether `value` names a version number: a Python `int` or another integer
+/// type, such as a NumPy integer, that converts through `__index__`.
+fn is_version_number(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.cast::<PyInt>().is_ok() || value.hasattr(intern!(value.py(), "__index__"))?)
+}
+
 /// Extract a version number, raising `ValueError` instead of `OverflowError`
 /// for negative (or too large) integers.
 fn extract_version_number(value: &Bound<'_, PyAny>) -> PyResult<u64> {
@@ -790,7 +796,7 @@ impl Dataset {
         let mut builder = DatasetBuilder::from_uri(&uri).with_read_params(params);
 
         if let Some(ver) = version {
-            if ver.cast::<PyInt>().is_ok() {
+            if is_version_number(&ver)? {
                 builder = builder.with_version(extract_version_number(&ver)?);
             } else if let Ok(v) = ver.cast::<PyString>() {
                 let t: &str = &v.to_string_lossy();
@@ -5225,7 +5231,7 @@ struct IndexProgressHandler {
 }
 
 fn parse_explicit_ref(reference: Bound<PyAny>) -> PyResult<Ref> {
-    if reference.cast::<PyInt>().is_ok() {
+    if is_version_number(&reference)? {
         Ok(extract_version_number(&reference)?.into())
     } else if let Ok(tag_name) = reference.cast::<PyString>() {
         let tag: &str = &tag_name.to_string_lossy();
