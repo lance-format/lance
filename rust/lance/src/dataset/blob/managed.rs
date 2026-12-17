@@ -102,9 +102,16 @@ pub(in crate::dataset) async fn managed_paths(
         prefixes.iter().any(|prefix| {
             key.strip_prefix(prefix.as_ref())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        }) || key
-            .strip_prefix(root_key.as_ref())
-            .is_some_and(|rest| rest.starts_with('/') && generation_payload(rest))
+        }) || {
+            // A table at the store root has an empty key prefix.
+            let relative = if root_key.is_empty() {
+                Some(key)
+            } else {
+                key.strip_prefix(root_key.as_ref())
+                    .and_then(|rest| rest.strip_prefix('/'))
+            };
+            relative.is_some_and(generation_payload)
+        }
     };
     let mut paths = Vec::with_capacity(references.len());
     let mut resolution_by_base = HashMap::new();
