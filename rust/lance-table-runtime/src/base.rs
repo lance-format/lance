@@ -183,9 +183,13 @@ impl TableStorage {
     /// handle sees their requests. A table that keeps one base per MemWAL
     /// generation would otherwise build all of these once per base.
     ///
-    /// The base therefore has exactly the primary store's isolation: separate
-    /// wrapper scopes and copy-on-write clones each keep their own primary
-    /// store, and bases with their own parameters still get their own store.
+    /// Such a base has exactly the primary store's isolation. Each wrapper scope
+    /// keeps its own wrapped primary store, but, as for the primary store, the
+    /// scopes share the provider's client below the wrappers, including
+    /// provider-local state such as a GCS AIMD limiter for the bucket. A base
+    /// with parameters of its own, explicit or scoped to it, keeps a store of
+    /// its own, wrapped and cached per scope; so does every base of a table
+    /// whose options scope any base.
     fn shares_primary_store(&self, base_path: &BasePath) -> Result<bool> {
         let url = uri_to_url(&base_path.path)?;
         // A Hugging Face store pins the revision its URI resolved to.

@@ -1268,6 +1268,75 @@ async fn test_bases_in_the_primary_store_share_its_client() {
     }
 }
 
+/// A base shares the primary store only with no parameters of its own. A base
+/// that needs different credentials carries its own parameters, so it keeps a
+/// store of its own; a base with none rides the primary's credential provider,
+/// so vended credentials refresh once for all of them.
+#[tokio::test]
+async fn test_bases_with_their_own_params_keep_their_own_store() {
+    let root = tempfile::tempdir().unwrap();
+    let uri = file_object_store_uri(&root.path().join("table"));
+    let base_uri = |id: u32| file_object_store_uri(&root.path().join(format!("g{id}")));
+    let bases = (1..=2u32)
+        .map(|id| BasePath::new(id, base_uri(id), Some(format!("g{id}")), false))
+        .collect::<Vec<_>>();
+    let reader = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(10), BatchCount::from(1));
+    Dataset::write(
+        reader,
+        &uri,
+        Some(WriteParams {
+            initial_bases: Some(bases),
+            target_bases: Some(vec![1]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let vended = |token: &str| ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            HashMap::from([("session_token".to_string(), token.to_string())]),
+        ))),
+        ..Default::default()
+    };
+
+    // Credentials vended for the table; base 1 is granted its own.
+    let dataset = DatasetBuilder::from_uri(&uri)
+        .with_store_params(vended("table"))
+        .with_base_store_params(&base_uri(1), vended("base-1"))
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let primary = dataset.object_store(None).await.unwrap();
+    let own = dataset.object_store(Some(1)).await.unwrap();
+    assert!(!Arc::ptr_eq(&own, &primary));
+    assert!(!Arc::ptr_eq(&own.inner, &primary.inner));
+    assert!(Arc::ptr_eq(
+        &dataset.object_store(Some(2)).await.unwrap(),
+        &primary
+    ));
+    let rows = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows.num_rows(), 10);
+
+    // Options scoped to a base keep it apart too.
+    let dataset = DatasetBuilder::from_uri(&uri)
+        .with_storage_options(HashMap::from([(
+            "base_1.session_token".to_string(),
+            "base-1".to_string(),
+        )]))
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let primary = dataset.object_store(None).await.unwrap();
+    assert!(!Arc::ptr_eq(
+        &dataset.object_store(Some(1)).await.unwrap(),
+        &primary
+    ));
+}
+
 #[tokio::test]
 async fn test_base_files_share_one_scheduler_per_scan() {
     use crate::dataset::fragment::{BaseSchedulers, FragReadConfig};
