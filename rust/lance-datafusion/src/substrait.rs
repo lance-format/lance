@@ -5,7 +5,11 @@ use arrow_schema::{DataType, Schema as ArrowSchema};
 use datafusion::{
     catalog::TableProvider,
     execution::SessionState,
-    functions_aggregate::first_last::{FirstValue, LastValue},
+    functions_aggregate::{
+        array_agg::ArrayAgg,
+        first_last::{FirstValue, LastValue},
+        string_agg::StringAgg,
+    },
     logical_expr::{
         Expr, ExprSchemable, LogicalPlan, ScalarUDF, expr::ScalarFunction,
         registry::FunctionRegistry,
@@ -1510,11 +1514,14 @@ async fn parse_measures(
                     })?;
 
             // DataFusion drops aggregate options, so an IGNORE NULLS request
-            // would otherwise silently select a different row.
+            // would otherwise silently change the selected values.
             if let Some(option) = agg_func.options.first()
                 && let Expr::AggregateFunction(function) = df_expr.as_ref()
                 && (function.func.inner().is::<FirstValue>()
-                    || function.func.inner().is::<LastValue>())
+                    || function.func.inner().is::<LastValue>()
+                    || (!function.params.order_by.is_empty()
+                        && (function.func.inner().is::<ArrayAgg>()
+                            || function.func.inner().is::<StringAgg>())))
             {
                 return Err(Error::not_supported(format!(
                     "{} does not support Substrait option {} {:?}",
@@ -3241,10 +3248,22 @@ mod tests {
     #[rstest]
     #[case::first("first_value")]
     #[case::last("last_value")]
+    #[case::array("array_agg")]
+    #[case::string("string_agg")]
     #[tokio::test]
-    async fn test_parse_first_last_rejects_unsupported_options(#[case] name: &str) {
+    async fn test_ordered_aggregates_reject_unsupported_options(#[case] name: &str) {
         let mut measure = simple_agg_measure(0, 0);
         let function = measure.measure.as_mut().unwrap();
+        if name == "string_agg" {
+            function.arguments.push(FunctionArgument {
+                arg_type: Some(ArgType::Value(Expression {
+                    rex_type: Some(RexType::Literal(Literal {
+                        literal_type: Some(LiteralType::String(",".into())),
+                        ..Default::default()
+                    })),
+                })),
+            });
+        }
         function.sorts.push(SortField {
             expr: Some(agg_field_ref(0)),
             sort_kind: Some(SortKind::Direction(SortDirection::AscNullsLast as i32)),
@@ -3255,7 +3274,7 @@ mod tests {
         });
         let bytes =
             create_aggregate_plan(vec![measure], vec![], vec![], vec![agg_extension(0, name)]);
-        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Utf8, true)]));
         let err = crate::substrait::parse_substrait_aggregate(&bytes, schema, &session_state())
             .await
             .unwrap_err();

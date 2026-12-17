@@ -750,6 +750,31 @@ Split plans for these two functions do not support `DISTINCT` or sort keys
 containing Arrow unions. Ordering the whole scan remains unsupported, and
 result groups can arrive in any order.
 
+`ARRAY_AGG` and `STRING_AGG` also require an `ORDER BY` inside the aggregate.
+For example, `STRING_AGG(tag, ',' ORDER BY ts, id)` can produce `a,b,c`
+when one worker reads `a` and `c` and another reads `b` at a timestamp
+between them. Workers send values and sort keys so the coordinator can
+merge individual rows before joining the strings. Include a unique final
+key such as `id` for a repeatable order. Memory and network usage can grow
+with every row in a group, even with small splits.
+
+`ARRAY_AGG(tag ORDER BY ts, id)` keeps null elements by default.
+Use `IGNORE NULLS` in the DataFusion expression to skip them.
+`STRING_AGG` skips nulls, keeps empty strings and requires a literal
+delimiter. A null delimiter means an empty separator. Both functions
+return null if no values remain. For these ordered functions, Substrait
+plans reject function options. Use a measure's `FILTER` to exclude rows.
+
+With `DISTINCT`, order by the value expression alone. For example,
+`STRING_AGG(DISTINCT tag, ',' ORDER BY tag DESC)` includes each non-null
+tag once across all workers. The delimiter is part of the query and
+cannot be checked against the worker batch schema.
+
+Both functions use Arrow lists with 32-bit element offsets internally.
+Split plans reject values containing Arrow unions, run-end encoded arrays,
+zero-width fixed-size binary or zero-length fixed-size lists. Sort keys
+cannot contain Arrow unions.
+
 Each worker opens the same dataset version and configures the same
 scanner. It sends every batch from `execute_aggregate_split` to the
 coordinator, which calls `merge` once for the whole plan. For example,
@@ -773,9 +798,8 @@ its fields is null. These rules also apply to single-stage scans.
 
 Use `AggregateExpr::builder().count_distinct_columns("shop", "customer", [])`
 for two columns. Pass additional columns in the last argument, for example
-`["day"]` to count distinct triples. Other distinct aggregates take one
-argument. Tuple keys cannot contain Arrow unions, `FixedSizeBinary(0)`
-or fixed-size lists of length zero.
+`["day"]` to count distinct triples. Tuple keys cannot contain Arrow
+unions, `FixedSizeBinary(0)` or fixed-size lists of length zero.
 
 As in a single scan, `DISTINCT` compares values after type conversion.
 For example, `AVG` converts integers to `Float64`, so two large integers
@@ -894,6 +918,20 @@ the same result as `IGNORE NULLS` and also works for `LAST_VALUE`. Combine
 the predicate with any existing measure filter using `AND`. Filtering only
 the measure preserves other aggregates and keeps groups where every price
 is null.
+
+For ordered `ARRAY_AGG` and `STRING_AGG`, omit function options in
+Substrait plans. This also applies to single scans using Python's
+`ScannerBuilder.substrait_aggregate` or Java's
+`ScanOptions.Builder.substraitAggregate`.
+
+If your planner emits `IGNORE_NULLS` for `ARRAY_AGG(tag ORDER BY ts, id)`,
+remove the option and set `Measure.filter` to `is_not_null(tag)`.
+Combine this predicate with any existing measure filter using `AND`.
+Filtering only the measure preserves other aggregates and keeps groups
+where every tag is null.
+
+For `STRING_AGG`, simply remove `IGNORE_NULLS`. The function already
+skips null values.
 
 ### Aggregate scan splits in Java
 
