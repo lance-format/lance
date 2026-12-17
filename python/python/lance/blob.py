@@ -357,6 +357,9 @@ class BlobIterator:
     def __init__(self, binary_iter: Iterator[pa.BinaryScalar]):
         self.binary_iter = binary_iter
 
+    def __iter__(self) -> BlobIterator:
+        return self
+
     def __next__(self) -> Optional[IO[bytes]]:
         value = next(self.binary_iter).as_py()
         if value is None:
