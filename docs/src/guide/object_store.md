@@ -615,6 +615,24 @@ ds = lance.dataset(
 )
 ```
 
+To authenticate with `DefaultAzureCredential` from the `azure-identity` Python package, fetch a bearer token for Azure Storage and pass it in `azure_storage_token`. Because `storage_options` only accepts string values, pass the token string rather than the `DefaultAzureCredential` instance.
+
+```python
+from azure.identity import DefaultAzureCredential
+import lance
+
+token = DefaultAzureCredential().get_token("https://storage.azure.com/.default").token
+ds = lance.dataset(
+    "az://my-container/my-dataset",
+    storage_options={
+        "account_name": "some-account",
+        "azure_storage_token": token,
+    },
+)
+```
+
+`get_token` returns a short-lived bearer token that is not refreshed automatically by `storage_options`. For long-running workloads, fetch a fresh token before it expires and reopen the dataset.
+
 These keys can be used as both environment variables or keys in the `storage_options` parameter:
 
 | Key | Description |
