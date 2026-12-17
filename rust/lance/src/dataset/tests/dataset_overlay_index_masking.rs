@@ -3428,16 +3428,23 @@ async fn test_remapping_merge_reads_only_overlaid_rows() {
 }
 
 #[rstest]
-#[case::btree(IndexType::BTree)]
-#[case::bitmap(IndexType::Bitmap)]
-#[case::zonemap(IndexType::ZoneMap)]
-#[case::bloomfilter(IndexType::BloomFilter)]
+#[case::btree(IndexType::BTree, false, 0)]
+#[case::bitmap(IndexType::Bitmap, false, 0)]
+#[case::btree_replaced(IndexType::BTree, true, 1)]
+#[case::zonemap(IndexType::ZoneMap, false, 1)]
+#[case::zonemap_all(IndexType::ZoneMap, true, 2)]
+#[case::bloomfilter(IndexType::BloomFilter, false, 1)]
+#[case::bloomfilter_all(IndexType::BloomFilter, true, 2)]
 #[tokio::test]
 async fn test_scalar_physical_merge_refreshes_overlay(
     #[case] index_type: IndexType,
+    #[case] refresh_both: bool,
+    #[case] expected_minor: u32,
     #[values(false, true)] stable_ids: bool,
+    #[values(false, true)] optimize: bool,
 ) {
     let mut dataset = create_base_dataset_with(stable_ids).await;
+    dataset.start_tracking_index_minor_versions().await.unwrap();
     let params = scalar_params(index_type);
     let old = CreateIndexBuilder::new(&mut dataset, &["age"], index_type, &params)
         .name("age_idx".into())
@@ -3445,11 +3452,132 @@ async fn test_scalar_physical_merge_refreshes_overlay(
         .execute_uncommitted()
         .await
         .unwrap();
-    dataset = overlay_age(dataset, "old_segment", 0, &[(1, Some(999))]).await;
+    let updates = if refresh_both {
+        // Together with the deletion, these updates replace all old entries from F0.
+        dataset.delete("id = 5").await.unwrap();
+        vec![
+            (0, Some(100)),
+            (1, Some(999)),
+            (2, None),
+            (3, None),
+            (4, None),
+        ]
+    } else {
+        vec![(1, Some(999))]
+    };
+    if !optimize {
+        dataset = overlay_age(dataset, "old_segment", 0, &updates).await;
+    }
     dataset = overlay_age(dataset, "new_segment", 1, &[(1, Some(999))]).await;
+    crate::index::segment::test_minor_version::set(1);
     let fresh = CreateIndexBuilder::new(&mut dataset, &["age"], index_type, &params)
         .name("age_idx".into())
         .fragments(vec![1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let sources = vec![old, fresh];
+    if optimize {
+        // Publishing after an overlay can withdraw coverage before optimize
+        // sees the old segment. Keep both fragments indexed until the update.
+        dataset
+            .commit_existing_index_segments("age_idx", "age", sources.clone())
+            .await
+            .unwrap();
+        dataset = overlay_age(dataset, "old_segment", 0, &updates).await;
+    }
+    if refresh_both {
+        dataset = overlay_age(dataset, "refresh_second", 1, &[(2, Some(888))]).await;
+    }
+    // Only sources that supply old entries contribute their generation.
+    crate::index::segment::test_minor_version::set(2);
+    let minor_version = if optimize {
+        optimize_into_one_segment(&mut dataset, "age_idx", &OptimizeOptions::merge(2), &[0, 1])
+            .await
+            .minor_version
+    } else {
+        let merged = dataset
+            .merge_existing_index_segments(sources)
+            .await
+            .unwrap();
+        assert_eq!(merged.dataset_version, dataset.manifest.version);
+        assert_eq!(merged.fragment_bitmap, Some([0, 1].into_iter().collect()));
+        let minor_version = merged.minor_version;
+        dataset
+            .commit_existing_index_segments("age_idx", "age", vec![merged])
+            .await
+            .unwrap();
+        minor_version
+    };
+    assert_eq!(minor_version, expected_minor);
+    assert_ids_match_oracle(&dataset, "age = 999", &[1, 7]).await;
+    assert_ids_match_oracle(&dataset, "age = 10 OR age = 70", &[]).await;
+    if refresh_both {
+        assert_ids_match_oracle(&dataset, "age = 888", &[8]).await;
+        assert_ids_match_oracle(&dataset, "age IS NULL", &[2, 3, 4]).await;
+    }
+    if matches!(index_type, IndexType::BTree | IndexType::Bitmap) {
+        assert_eq!(age_hits(&dataset, 999).await, 2);
+        assert_eq!(age_hits(&dataset, 10).await, 0);
+        assert_eq!(age_hits(&dataset, 70).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn test_srid_fri_zonemap_merge_refreshes_overlay() {
+    let mut dataset = create_base_dataset_with(true).await;
+    append_age_fragment(&mut dataset, 12..18).await;
+    // Create v0 reuse history without changing the fragment that will get an overlay.
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 12,
+            excluded_fragment_ids: vec![0],
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let destination = dataset.fragments()[1].id as u32;
+    let params = scalar_params(IndexType::ZoneMap);
+    let old = CreateIndexBuilder::new(&mut dataset, &["age"], IndexType::ZoneMap, &params)
+        .name("age_idx".into())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let mut dataset = overlay_age(dataset, "new_max", 0, &[(1, Some(999))]).await;
+
+    // Raw publication has no refresh step and must still reject the same stale file.
+    let error = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new(
+            dataset.version_id(),
+            Operation::CreateIndex {
+                new_indices: vec![old.clone()],
+                removed_indices: vec![],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("unverified coverage"), "{error}");
+
+    let fresh = CreateIndexBuilder::new(&mut dataset, &["age"], IndexType::ZoneMap, &params)
+        .name("age_idx".into())
+        .fragments(vec![destination])
         .execute_uncommitted()
         .await
         .unwrap();
@@ -3457,19 +3585,24 @@ async fn test_scalar_physical_merge_refreshes_overlay(
         .merge_existing_index_segments(vec![old, fresh])
         .await
         .unwrap();
-    assert_eq!(merged.dataset_version, dataset.manifest.version);
-    assert_eq!(merged.fragment_bitmap, Some([0, 1].into_iter().collect()));
+    assert_eq!(merged.dataset_version, dataset.version_id());
+    assert_eq!(
+        merged.fragment_bitmap,
+        Some([0, destination].into_iter().collect())
+    );
     dataset
         .commit_existing_index_segments("age_idx", "age", vec![merged])
         .await
         .unwrap();
-    assert_ids_match_oracle(&dataset, "age = 999", &[1, 7]).await;
-    assert_ids_match_oracle(&dataset, "age = 10 OR age = 70", &[]).await;
-    if matches!(index_type, IndexType::BTree | IndexType::Bitmap) {
-        assert_eq!(age_hits(&dataset, 999).await, 2);
-        assert_eq!(age_hits(&dataset, 10).await, 0);
-        assert_eq!(age_hits(&dataset, 70).await, 0);
-    }
+    assert_eq!(
+        dataset
+            .statistics()
+            .column_value_range("age")
+            .await
+            .unwrap(),
+        Some((ScalarValue::Int32(Some(0)), ScalarValue::Int32(Some(999))))
+    );
+    assert_ids_match_oracle(&dataset, "age = 999", &[1]).await;
 }
 
 #[tokio::test]

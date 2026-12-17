@@ -1554,17 +1554,10 @@ async fn overlay_before_declined_merge_is_honored(#[case] kind: Kind) {
     );
 }
 
-/// Gate 2 Mandatory Item #2:
-/// When a tagged FTS merge claim is declined while unindexed fragments remain
-/// and `reference_idx` differs from the last committed segment `D`,
-/// `optimize_indices` reopens `D` through the scoped uncached reference opener.
-/// With a multi-partition last segment `D`, verify it opens at most one
-/// partition of `D` and causes zero session `index_cache` growth.
+/// A declined merge trains the delta from the last segment's metadata alone.
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
-async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth() {
-    use std::collections::BTreeSet;
-
+async fn declined_fts_merge_reads_settings_without_opening_partitions() {
     use crate::dataset::index::LanceIndexStoreExt;
     use crate::index::scalar::inverted::read_fts_partition_ids;
     use lance_index::scalar::lance_format::LanceIndexStore;
@@ -1574,8 +1567,7 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
 
     // Build a multi-partition FTS sibling `D` over destination fragment 10 so
     // `old_indices = [S, T, D]` and `OptimizeOptions::merge(2)` selects `[T, D]`
-    // (`reference_idx = T != D`), gets `MergeClaim::Declined`, and falls back to
-    // reopening `D` at `append.rs:2499`.
+    // but the declined claim must switch the reference from T to D.
     let d_params = InvertedIndexParams::default()
         .with_position(true)
         .num_workers(1)
@@ -1620,43 +1612,8 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
         .await
         .expect("fixture: D commits");
 
-    // Reopen fresh session and warm only the FRI listing/remapper metadata via
-    // segment T so any cache growth from opening multi-partition D is isolated.
     let mut dataset = fresh_session(&state.uri).await;
     let _ = dataset.load_indices().await.unwrap();
-    let _ = crate::index::scalar::inverted::open_fts_segment_for_reference(
-        &dataset,
-        "text",
-        &state.t,
-        &lance_index::metrics::NoOpMetricsCollector,
-    )
-    .await
-    .unwrap();
-    let cache_before_d_ref = dataset.index_cache_entry_count().await;
-    let direct_ref = crate::index::scalar::inverted::open_fts_segment_for_reference(
-        &dataset,
-        "text",
-        &direct,
-        &lance_index::metrics::NoOpMetricsCollector,
-    )
-    .await
-    .unwrap();
-    let direct_ref_inv = direct_ref
-        .as_any()
-        .downcast_ref::<lance_index::scalar::inverted::InvertedIndex>()
-        .expect("reference index must be InvertedIndex");
-    assert_eq!(
-        direct_ref_inv.partition_count(),
-        1,
-        "open_fts_segment_for_reference must load at most 1 partition from multi-partition D"
-    );
-    drop(direct_ref);
-    assert_eq!(
-        dataset.index_cache_entry_count().await,
-        cache_before_d_ref,
-        "open_fts_segment_for_reference on multi-partition D must cause zero session.index_cache growth"
-    );
-
     let _ = dataset.table_state.storage.io_stats_incremental();
     dataset
         .optimize_indices(&OptimizeOptions::merge(2))
@@ -1673,29 +1630,26 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
         );
     }
 
-    let d_uuid = direct.uuid.to_string();
-    let mut opened_d_partitions = BTreeSet::new();
-    for req in &io_stats.requests {
-        let path_str = req.path.as_ref();
-        if let Some(pos) = path_str.find(&d_uuid) {
-            let tail = &path_str[pos + d_uuid.len()..];
-            if let Some(rest) = tail.trim_start_matches('/').strip_prefix("part_")
-                && let Some((part_id, _)) = rest.split_once('_')
-                && let Ok(id) = part_id.parse::<u64>()
-            {
-                opened_d_partitions.insert(id);
-            }
-        }
-    }
-    assert_eq!(
-        opened_d_partitions.len(),
-        1,
-        "declined FTS merge must open at most one partition of multi-partition last segment D, opened: {opened_d_partitions:?}"
+    let partition = format!("{}/part_", direct.uuid);
+    assert!(
+        !io_stats
+            .requests
+            .iter()
+            .any(|req| req.path.as_ref().contains(&partition)),
+        "append must not open D's partitions"
     );
 
     // Verify S, T, D stayed untouched and the new segment covers the appended fragment.
     let reopened = fresh_session(&state.uri).await;
     let n = only_new_segment(&reopened, TEXT, &[state.s.uuid, state.t.uuid, direct.uuid]).await;
+    // Only D stores positions. Its metadata may already be cached.
+    let details = n
+        .index_details
+        .as_ref()
+        .unwrap()
+        .to_msg::<lance_index::pbold::InvertedIndexDetails>()
+        .unwrap();
+    assert!(details.with_position, "the delta must inherit D's settings");
     assert_eq!(
         raw_bitmaps(&reopened, TEXT).await,
         expected_bitmaps(&[

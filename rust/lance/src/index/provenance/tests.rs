@@ -1070,7 +1070,7 @@ async fn carry_under_workload(seed: u64) -> u64 {
         version,
     };
     let sources = segments.clone();
-    let remap = carry_coverage(
+    let remap = remap_and_verify_coverage(
         &latest,
         "val_idx",
         &frag_reuse_index,
@@ -1084,7 +1084,7 @@ async fn carry_under_workload(seed: u64) -> u64 {
     let carried = segments
         .iter()
         .filter_map(|s| s.fragment_bitmap.as_ref())
-        .fold(remap.rescan, |acc, coverage| acc | coverage);
+        .fold(remap.rescan_fragments, |acc, coverage| acc | coverage);
     for fragment in fragments
         .iter()
         .filter(|fragment| carried.contains(fragment.id as u32))

@@ -59,7 +59,8 @@ use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use super::segment_merge::{SegmentMerge, open_source};
+use super::merge::RowMergePlan;
+use super::segment_merge::open_source;
 use crate::{
     Dataset, Error, Result,
     dataset::index::LanceIndexStoreExt,
@@ -2005,13 +2006,46 @@ where
 
 /// A segment rebuilt entirely from rows never enters the partition stream.
 /// Read its physical settings here, including stop words absent from the manifest.
-async fn read_rebuild_params(
+async fn load_segment_training_params(
     dataset: &Dataset,
     segment: &IndexMetadata,
     granularity: DocumentGranularity,
 ) -> Result<InvertedIndexParams> {
     let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
-    InvertedIndex::load_build_params(&store, granularity).await
+    InvertedIndex::load_inverted_training_params(&store, granularity).await
+}
+
+/// Train an FTS delta or rebuild directly from rows without loading any postings.
+pub(in crate::index) async fn build_from_rows(
+    dataset: &Dataset,
+    resolved: &ResolvedFtsField,
+    reference: &IndexMetadata,
+    uuid: Uuid,
+    rows: Option<super::TrainingRows>,
+    progress: Arc<dyn IndexBuildProgress>,
+) -> Result<super::BuiltScalarIndex> {
+    let params =
+        load_segment_training_params(dataset, reference, resolved.document_granularity).await?;
+    let training_params = covering_training_params(
+        dataset,
+        crate::index::create::scalar_params_from_inverted(&params)?,
+        &reference.covering_fields,
+    )?;
+    let criteria = TrainingCriteria::new(TrainingOrdering::None).with_row_addr();
+    let data =
+        super::load_fts_training_data(dataset, resolved, &criteria, rows, true, None, &params)
+            .await?;
+    super::build_scalar_index(
+        dataset,
+        &resolved.canonical_path,
+        uuid,
+        &training_params,
+        true,
+        None,
+        Some((data, criteria)),
+        progress,
+    )
+    .await
 }
 
 pub(in crate::index) async fn covering_rebuild_params(
@@ -2024,9 +2058,9 @@ pub(in crate::index) async fn covering_rebuild_params(
     let inputs = std::iter::once(reference).chain(others.clone());
     let details = common_segment_details(dataset, column, inputs).await?;
     let granularity = details.document_granularity.try_into()?;
-    let params = read_rebuild_params(dataset, reference, granularity).await?;
+    let params = load_segment_training_params(dataset, reference, granularity).await?;
     for source in others {
-        let other = read_rebuild_params(dataset, source, granularity).await?;
+        let other = load_segment_training_params(dataset, source, granularity).await?;
         validate_tokenization(&reference.name, &params, &other)?;
     }
     let params = crate::index::create::scalar_params_from_inverted(&params)?;
@@ -2046,18 +2080,25 @@ fn validate_tokenization(
     Ok(())
 }
 
-/// Merge one caller-defined group of source FTS segments into a single segment.
-pub(in crate::index) async fn merge_segments(
+/// Promote a staged posting file only if neither its addresses nor its data changed.
+pub(in crate::index) async fn try_promote_segment(
     dataset: &Dataset,
-    segments: Vec<IndexMetadata>,
-    staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
+    segments: &[IndexMetadata],
+    staged: Option<&StagedRemappingPlans>,
     requires_rewrite: bool,
-    refresh: &super::merge::MergeRefresh,
-    progress: Arc<dyn IndexBuildProgress>,
-) -> Result<IndexMetadata> {
-    let merge = SegmentMerge::new(dataset, "Inverted", &segments)?;
-    let field_id = merge.field_id();
-    let details = match segments[0].index_details.as_ref() {
+) -> Result<Option<IndexMetadata>> {
+    let [segment] = segments else {
+        return Ok(None);
+    };
+    if segment
+        .fragment_bitmap
+        .as_ref()
+        .is_none_or(RoaringBitmap::is_empty)
+        || !single_segment_keeps_row_addresses(staged, &segment.uuid, requires_rewrite)
+    {
+        return Ok(None);
+    }
+    let details = match segment.index_details.as_ref() {
         Some(details_any) => {
             let details =
                 InvertedIndexDetails::decode(details_any.value.as_slice()).map_err(|error| {
@@ -2065,31 +2106,38 @@ pub(in crate::index) async fn merge_segments(
                         "failed to decode InvertedIndexDetails payload: {error}"
                     ))
                 })?;
-            normalize_inverted_details(&segments[0], details)?
+            normalize_inverted_details(segment, details)?
         }
-        None => normalize_inverted_details(&segments[0], InvertedIndexDetails::default())?,
+        None => normalize_inverted_details(segment, InvertedIndexDetails::default())?,
     };
-    let document_granularity = DocumentGranularity::try_from(details.document_granularity)?;
-    let resolved = resolve_fts_field_by_id(dataset.schema(), field_id, document_granularity)?;
-    load_segment_details(dataset, &resolved.canonical_path, &segments).await?;
+    let field = resolve_fts_field_by_id(
+        dataset.schema(),
+        segment.fields[0],
+        details.document_granularity.try_into()?,
+    )?;
+    load_segment_details(dataset, &field.canonical_path, segments).await?;
+    promote_segment(dataset, segment, details).await.map(Some)
+}
 
-    if let [segment] = segments.as_slice()
-        && segment
-            .fragment_bitmap
-            .as_ref()
-            .is_some_and(|covered| !covered.is_empty())
-        && refresh.is_empty()
-        && single_segment_keeps_row_addresses(staged, &segment.uuid, requires_rewrite)
-    {
-        return promote_segment(dataset, segment, details).await;
-    }
-
-    // The caller has already projected staged coverage into this snapshot.
-    let address_domain = super::shared_segment_domain(dataset, "Inverted", merge.segments())?;
-    let (fragment_bitmap, old_data_filters, selection) = refresh
-        .row_merge_inputs(dataset, merge.segments(), None, &[], address_domain)
-        .await?;
-
+/// Consume the same source filters and replacement rows for optimize and staged
+/// merges. Keep at most one partition open to recover the training settings.
+pub(in crate::index) async fn merge_postings(
+    dataset: &Dataset,
+    merge: &super::segment_merge::MergeSources<'_>,
+    plan: &mut RowMergePlan,
+    staged: Option<&StagedRemappingPlans>,
+    new_store: &LanceIndexStore,
+    progress: Arc<dyn IndexBuildProgress>,
+) -> Result<lance_index::scalar::CreatedIndex> {
+    let segments = merge.segments();
+    let details =
+        common_segment_details(dataset, merge.field_path(), segments.iter().copied()).await?;
+    let document_granularity = details.document_granularity.try_into()?;
+    let resolved =
+        &resolve_fts_field_by_id(dataset.schema(), merge.field_id(), document_granularity)?;
+    let new_store =
+        &bind_document_columns(dataset, new_store.clone(), &segments[0].covering_fields).await?;
+    let old_data_filters = std::mem::take(&mut plan.source_filters);
     let mut retained = Vec::with_capacity(segments.len());
     let mut skipped_params: Option<InvertedIndexParams> = None;
     progress
@@ -2099,14 +2147,16 @@ pub(in crate::index) async fn merge_segments(
             "segments",
         )
         .await?;
-    for (position, (segment, filter)) in segments.iter().zip(old_data_filters).enumerate() {
+    for (position, (segment, filter)) in segments.iter().copied().zip(old_data_filters).enumerate()
+    {
         let keep = !filter
             .as_ref()
             .is_some_and(OldIndexDataFilter::has_empty_allowlist);
         if keep {
             retained.push((segment, filter));
         } else {
-            let params = read_rebuild_params(dataset, segment, document_granularity).await?;
+            let params =
+                load_segment_training_params(dataset, segment, document_granularity).await?;
             if let Some(reference) = &skipped_params {
                 validate_tokenization(&segment.name, reference, &params)?;
             } else {
@@ -2132,12 +2182,10 @@ pub(in crate::index) async fn merge_segments(
     if let (Some(retained), Some(skipped)) = (retained_params, &skipped_params) {
         validate_tokenization(&segments[0].name, retained, skipped)?;
     }
-    let new_data = if refresh.is_empty() {
-        empty_inverted_update_stream(dataset, &resolved)?
-    } else {
+    let new_data = if let Some(selection) = plan.new_data.take() {
         super::load_fts_training_data(
             dataset,
-            &resolved,
+            resolved,
             &TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
             Some(selection),
             true,
@@ -2147,31 +2195,25 @@ pub(in crate::index) async fn merge_segments(
                 .ok_or_else(|| Error::internal("FTS refresh has no source parameters"))?,
         )
         .await?
+    } else {
+        empty_inverted_update_stream(dataset, resolved)?
     };
-    let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let new_store = bind_document_columns(dataset, new_store, &segments[0].covering_fields).await?;
-    let created_index = if let Some(first) = first {
+    if let Some(first) = first {
         let sources = futures::stream::iter([Ok(first)]).chain(sources).boxed();
-        InvertedIndex::merge_source_stream(sources, None, new_data, &new_store, progress).await?
+        InvertedIndex::merge_source_stream(sources, None, new_data, new_store, progress).await
     } else {
         let params = skipped_params
             .ok_or_else(|| Error::internal("FTS rebuild has no source parameters"))?;
-        let version = if address_domain {
+        let version = if segments[0].results_are_row_addrs() {
             INVERTED_ROW_ADDR_DOMAIN_VERSION
         } else {
             InvertedIndexPlugin::legacy_index_version(&params)
         };
         InvertedIndexPlugin::train_inverted_index_at_version(
-            new_data, &new_store, params, progress, version,
+            new_data, new_store, params, progress, version,
         )
-        .await?
-    };
-
-    Ok(merge.build_metadata(
-        new_uuid,
-        fragment_bitmap,
-        super::BuiltScalarIndex::from_created(created_index, &new_store),
-    ))
+        .await
+    }
 }
 
 /// Load all committed inverted-index segments that belong to the same named

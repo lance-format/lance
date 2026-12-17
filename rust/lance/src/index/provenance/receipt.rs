@@ -13,7 +13,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Snapshot, indexed_data_differs, same_physical_segment, staged_v0};
+use super::{Snapshot, StagedCoverageMode, indexed_data_differs, same_physical_segment, staged_v0};
 use crate::index::frag_reuse_with_stable_row_ids::has_frag_reuse_with_stable_row_ids;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::segment::segment_has_inverted_details;
@@ -429,7 +429,7 @@ pub(super) async fn read_staged_coverage_record(
 
 pub(super) enum CoverageComparison {
     Rebased,
-    Endpoints { overlay_watermark: Option<u64> },
+    Endpoints(StagedCoverageMode),
 }
 
 pub(super) async fn check_staged_coverage_record(
@@ -446,7 +446,7 @@ pub(super) async fn check_staged_coverage_record(
     else {
         return Ok(RoaringBitmap::new());
     };
-    let CoverageComparison::Endpoints { overlay_watermark } = comparison else {
+    let CoverageComparison::Endpoints(mode) = comparison else {
         // The recorded snapshot really supplied these files. Rebase already
         // dealt with changes after it and cannot enlarge that proven bitmap.
         return Ok(record
@@ -454,6 +454,12 @@ pub(super) async fn check_staged_coverage_record(
             .into_iter()
             .filter(|id| ambiguous.contains(*id))
             .collect());
+    };
+    // A restamped segment cannot use its declared version as a build watermark.
+    let overlay_watermark = if record.snapshot_version == segment.dataset_version {
+        mode.overlay_watermark(segment)
+    } else {
+        None
     };
     let built = Snapshot::new(built);
     let current = Snapshot::new(dataset.clone());

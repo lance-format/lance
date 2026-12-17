@@ -66,15 +66,15 @@ use crate::index::provenance::{
     record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
     restore_staged_v0_sources, validate_srid_merge_sources, with_local_optimize_coverage,
 };
+use crate::index::scalar::merge::ScalarMergePlan;
+use crate::index::scalar::segment_merge::{MergeSources, RowMergeKind};
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
     index_matches_criteria,
 };
 use crate::index::segment::{
-    index_is_usable, merged_minor_version, segment_has_bitmap_details,
-    segment_has_bloomfilter_details, segment_has_btree_details, segment_has_fmindex_details,
-    segment_has_inverted_details, segment_has_label_list_details, segment_has_minhashlsh_details,
-    segment_has_ngram_details, segment_has_rtree_details, segment_has_vector_details,
+    index_is_usable, merged_minor_version, segment_has_bloomfilter_details,
+    segment_has_btree_details, segment_has_inverted_details, segment_has_vector_details,
     segment_has_zonemap_details, validate_segment_index_details, validate_segment_metadata,
     validate_segment_params_compatible,
 };
@@ -335,32 +335,10 @@ impl Dataset {
 
     async fn merge_existing_index_segments_inner(
         &self,
-        source_segments: Vec<IndexMetadata>,
-        local_built_indices: &[IndexMetadata],
-        progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
-    ) -> Result<IndexMetadata> {
-        let copied = merged_minor_version(&source_segments);
-        let (mut merged, built_from_rows) = self
-            .merge_segments_unstamped(source_segments, local_built_indices, progress)
-            .await?;
-        // A copy holds its sources' layouts; a build from rows holds its own.
-        let generation = if built_from_rows {
-            crate::index::segment::written_minor_version(&merged)
-        } else {
-            copied
-        };
-        merged.minor_version = generation;
-        Ok(merged)
-    }
-
-    /// The merged segment, and whether it was built from the dataset's rows
-    /// rather than from its sources' contents.
-    async fn merge_segments_unstamped(
-        &self,
         mut source_segments: Vec<IndexMetadata>,
         local_built_indices: &[IndexMetadata],
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
-    ) -> Result<(IndexMetadata, bool)> {
+    ) -> Result<IndexMetadata> {
         lance_index::resources::admission::check_unscoped_index_build(
             "merge existing index segments",
         )?;
@@ -452,51 +430,25 @@ impl Dataset {
                 ));
             }
         }
-        let all_json = source_segments.iter().all(|segment| {
-            segment
-                .index_details
-                .as_deref()
-                .and_then(scalar::json::merge_target_type)
-                .is_some()
-        });
-        let all_json_ngram = all_json
-            && source_segments.iter().all(|segment| {
-                segment
-                    .index_details
-                    .as_deref()
-                    .and_then(scalar::json::merge_target_type)
-                    == Some(IndexType::NGram)
-            });
         let all_vector = source_segments.iter().all(segment_has_vector_details);
-        let all_inverted = source_segments.iter().all(segment_has_inverted_details);
-        let all_bitmap = source_segments.iter().all(segment_has_bitmap_details);
-        let all_bloomfilter = source_segments.iter().all(segment_has_bloomfilter_details);
-        let all_fmindex = source_segments.iter().all(segment_has_fmindex_details);
-        let all_zonemap = source_segments.iter().all(segment_has_zonemap_details);
-        let all_label_list = source_segments.iter().all(segment_has_label_list_details);
-        let all_list_element = source_segments.iter().all(|segment| {
-            segment
-                .index_details
-                .as_deref()
-                .is_some_and(scalar::list_element::is_list_element)
+        let row_merge = RowMergeKind::for_segment(&source_segments[0]).filter(|kind| {
+            source_segments
+                .iter()
+                .skip(1)
+                .all(|source| RowMergeKind::for_segment(source) == Some(*kind))
         });
-        let all_rtree = source_segments.iter().all(segment_has_rtree_details);
-        let all_ngram = source_segments.iter().all(segment_has_ngram_details);
-        let all_minhashlsh = source_segments.iter().all(segment_has_minhashlsh_details);
-        if !all_json
-            && !all_vector
-            && !all_inverted
-            && !all_bitmap
-            && !all_bloomfilter
-            && !all_btree
-            && !all_fmindex
-            && !all_zonemap
-            && !all_label_list
-            && !all_list_element
-            && !all_rtree
-            && !all_ngram
-            && !all_minhashlsh
-        {
+        let all_inverted = row_merge == Some(RowMergeKind::Inverted);
+        let all_bloomfilter = source_segments.iter().all(segment_has_bloomfilter_details);
+        let all_zonemap = source_segments.iter().all(segment_has_zonemap_details);
+        let ngram = row_merge == Some(RowMergeKind::NGram)
+            || (row_merge == Some(RowMergeKind::Json)
+                && source_segments.iter().all(|s| {
+                    s.index_details
+                        .as_deref()
+                        .and_then(scalar::json::merge_target_type)
+                        == Some(IndexType::NGram)
+                }));
+        if !all_vector && row_merge.is_none() && !all_bloomfilter && !all_zonemap {
             return Err(Error::invalid_input(
                 "merge_existing_index_segments requires all segments to have the same supported index type"
                     .to_string(),
@@ -507,7 +459,7 @@ impl Dataset {
 
         // Before the coverage work below, which would be wasted without `geo`.
         #[cfg(not(feature = "geo"))]
-        if all_rtree {
+        if row_merge == Some(RowMergeKind::RTree) {
             return Err(Error::not_supported(
                 "RTree segment merge requires the `geo` feature".to_string(),
             ));
@@ -522,9 +474,11 @@ impl Dataset {
             false
         };
         if all_vector {
+            let minor_version = merged_minor_version(&source_segments);
             let mut merged =
                 crate::index::vector::ivf::merge_segments(self, source_segments, coverage_withdrawn).await?;
             merged.dataset_version = source_dataset_version;
+            merged.minor_version = minor_version;
             if !source_ids.contains(&merged.uuid) {
                 if can_record_build && !in_local_optimize_scope() {
                     record_built_coverage(self, &merged).await?;
@@ -532,7 +486,7 @@ impl Dataset {
                     record_written_coverage(self, &merged).await?;
                 }
             }
-            return Ok((merged, false));
+            return Ok(merged);
         }
         // Project staged provenance into the same address space as the opened scalar indices.
         let staged = frag_reuse::plan_staged_segments(self, &source_segments).await?;
@@ -590,7 +544,7 @@ impl Dataset {
                 prune_stale_segment_coverage(
                     self,
                     &mut source_coverage,
-                    &remap.introduced,
+                    &remap.introduced_fragments,
                     StagedCoverageMode::Merge,
                 )
                 .await?;
@@ -603,7 +557,7 @@ impl Dataset {
         // Historical stable-ID updates could claim live fragments with missing postings.
         // Repair only claims in this merge before advancing the build watermark.
         if all_inverted {
-            remap.rescan |= self.verify_fts_coverage(&mut source_segments).await?;
+            remap.rescan_fragments |= self.verify_fts_coverage(&mut source_segments).await?;
         }
 
         let source_coverage_moved = source_segments
@@ -612,7 +566,12 @@ impl Dataset {
             .any(|(segment, staged)| &segment.fragment_bitmap != staged);
 
         let sources: Vec<_> = source_segments.iter().collect();
-        let refresh = scalar::merge::MergeRefresh::collect(self, &sources, None, remap.rescan)?;
+        let refresh = scalar::merge::RefreshScope::from_segments(
+            self,
+            &sources,
+            None,
+            remap.rescan_fragments,
+        )?;
         // Copied document files retain their original snapshot binding. Refresh
         // postings and stored columns together so publication can verify both.
         let covered_fts = all_inverted && !expected_covering_fields.is_empty();
@@ -625,7 +584,7 @@ impl Dataset {
             let fragments = source_segments
                 .iter()
                 .filter_map(|s| s.fragment_bitmap.as_ref())
-                .fold(refresh.fragments(), |acc, b| acc | b)
+                .fold(refresh.affected_fragments(), |acc, b| acc | b)
                 & self.fragment_bitmap().as_ref();
             // Rebuilt from rows: the output records its own minor version.
             return super::fts_covering::rebuild_segment(
@@ -635,8 +594,7 @@ impl Dataset {
                 fragments,
                 progress,
             )
-            .await
-            .map(|segment| (segment, true));
+            .await;
         }
 
         let v0_remapped = staged.is_none() && has_remapped_source_coverage;
@@ -672,7 +630,7 @@ impl Dataset {
             staged
         };
         let staged = staged.as_ref();
-        if (all_ngram || all_json_ngram)
+        if ngram
             && !has_remapped_source_coverage
             && staged_coverage
                 .iter()
@@ -685,91 +643,59 @@ impl Dataset {
                  dataset".to_string(),
             ));
         }
-        let mut built_from_rows = false;
-        let mut merged_segment = if all_json {
-            let (segment, rebuilt) =
-                scalar::json::merge_segments(self, source_segments, staged, &refresh, v0_remapped)
-                    .await?;
-            built_from_rows = rebuilt;
-            segment
-        } else if all_inverted {
-            // A v0 listing can expose the live bitmap while the file still uses old addresses.
-            let requires_rewrite = source_coverage_moved || v0_remapped;
-            crate::index::scalar::inverted::merge_segments(
+        let merge = MergeSources::new(self, &sources)?;
+        let mut merged_segment = if ngram && v0_remapped {
+            if row_merge == Some(RowMergeKind::Json) {
+                let details = sources
+                    .iter()
+                    .filter_map(|s| s.index_details.as_deref())
+                    .collect::<Vec<_>>();
+                scalar::json::validate_merge_segments(&details)?;
+            }
+            scalar::ngram::rebuild_segment(self, &merge, &refresh).await?
+        } else if row_merge == Some(RowMergeKind::Fm)
+            && let Some(result) = scalar::fmindex::try_reuse_or_rebuild(
                 self,
-                source_segments,
-                staged,
-                requires_rewrite,
-                &refresh,
-                progress,
-            )
-            .await?
-        } else if all_fmindex {
-            let (segment, rebuilt) = scalar::fmindex::merge_segments(
-                self,
-                source_segments,
+                &merge,
                 &refresh,
                 has_remapped_source_coverage || source_coverage_moved,
                 staged,
-            )
-            .await?;
-            built_from_rows = rebuilt;
-            segment
-        } else if all_bitmap {
-            crate::index::scalar::bitmap::merge_segments(self, source_segments, staged, &refresh)
-                .await?
-        } else if all_bloomfilter {
-            crate::index::scalar::bloomfilter::merge_segments(
-                self,
-                source_segments,
-                staged,
-                &refresh,
+                progress.clone(),
             )
             .await?
-        } else if all_label_list {
-            crate::index::scalar::label_list::merge_segments(
-                self,
-                source_segments,
-                staged,
-                &refresh,
-            )
-            .await?
-        } else if all_zonemap {
-            crate::index::scalar::zonemap::merge_segments(self, source_segments, staged, &refresh)
-                .await?
-        } else if all_list_element {
-            scalar::list_element::merge_segments(self, &source_segments, staged, &refresh).await?
-        } else if all_ngram {
-            let (segment, rebuilt) = crate::index::scalar::ngram::merge_segments(
-                self,
-                source_segments,
-                staged,
-                &refresh,
-                v0_remapped,
-            )
-            .await?;
-            built_from_rows = rebuilt;
-            segment
-        } else if all_minhashlsh {
-            crate::index::scalar::minhash_lsh::merge_segments(
-                self,
-                source_segments,
-                staged,
-                &refresh,
-            )
-            .await?
-        } else if all_rtree {
-            #[cfg(feature = "geo")]
-            {
-                crate::index::scalar::rtree::merge_segments(self, source_segments, staged, &refresh)
-                    .await?
-            }
-            // Refused above, before the coverage work.
-            #[cfg(not(feature = "geo"))]
-            unreachable!("an RTree merge without `geo` returns before this point")
+        {
+            result
         } else {
-            crate::index::scalar::btree::merge_segments(self, source_segments, staged, &refresh)
+            // A v0 listing may expose a live bitmap while postings still hold old addresses.
+            if all_inverted
+                && let Some(mut segment) = scalar::inverted::try_promote_segment(
+                    self,
+                    &source_segments,
+                    staged,
+                    source_coverage_moved || v0_remapped || !refresh.is_empty(),
+                )
                 .await?
+            {
+                segment.minor_version = merged_minor_version(&source_segments);
+                return Ok(segment);
+            }
+            let plan = if let Some(kind) = row_merge {
+                if kind == RowMergeKind::Fm && refresh.is_empty() {
+                    ScalarMergePlan::staged_fm_merge(self, &merge)?
+                } else {
+                    ScalarMergePlan::rows(self, &merge, &refresh, None, &[], kind).await?
+                }
+            } else {
+                ScalarMergePlan::summary(self, &merge, &refresh, &[])?
+            };
+            let uuid = Uuid::new_v4();
+            let output = plan.execute(self, staged, uuid, progress).await?;
+            merge.build_metadata(
+                uuid,
+                output.coverage,
+                output.index,
+                output.copied_minor_version,
+            )
         };
         if !source_ids.contains(&merged_segment.uuid) {
             super::fts_covering::record_population(&mut merged_segment, self);
@@ -797,7 +723,7 @@ impl Dataset {
                 record_written_coverage(self, &merged_segment).await?;
             }
         }
-        Ok((merged_segment, built_from_rows))
+        Ok(merged_segment)
     }
 
     /// Whether an otherwise empty commit would record a new MemWAL catch-up

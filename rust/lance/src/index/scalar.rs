@@ -16,8 +16,6 @@ pub(crate) mod list_element;
 pub(in crate::index) mod merge;
 pub(crate) mod minhash_lsh;
 pub(crate) mod ngram;
-#[cfg(feature = "geo")]
-pub(crate) mod rtree;
 pub(crate) mod segment_merge;
 pub(crate) mod zonemap;
 
@@ -1096,11 +1094,13 @@ pub async fn load_scalar_segment_params(
 
 async fn validate_label_list_index_compatibility(
     dataset: &Dataset,
-    column: &str,
     index: &IndexMetadata,
     index_store: &dyn IndexStore,
 ) -> Result<()> {
-    let Some(field) = dataset.schema().field(column) else {
+    let Some(field) = index
+        .keyed_field()
+        .and_then(|id| dataset.schema().field_by_id(id))
+    else {
         return Ok(());
     };
 
@@ -1422,13 +1422,8 @@ where
             let mut guard = admit_cold_load().await;
 
             if index_details.type_url.ends_with("LabelListIndexDetails") {
-                validate_label_list_index_compatibility(
-                    dataset,
-                    column,
-                    index,
-                    index_store.as_ref(),
-                )
-                .await?;
+                validate_label_list_index_compatibility(dataset, index, index_store.as_ref())
+                    .await?;
             }
 
             let index_version = u32::try_from(index.index_version).unwrap_or(0);
@@ -2932,8 +2927,8 @@ mod tests {
         source.fragment_bitmap = Some([0].into_iter().collect());
         let rescan = [1].into_iter().collect::<roaring::RoaringBitmap>();
         let refresh =
-            merge::MergeRefresh::collect(&dataset, &[&source], None, rescan.clone()).unwrap();
-        assert_eq!(refresh.fragments(), rescan);
+            merge::RefreshScope::from_segments(&dataset, &[&source], None, rescan.clone()).unwrap();
+        assert_eq!(refresh.affected_fragments(), rescan);
     }
 
     #[tokio::test]

@@ -775,16 +775,10 @@ pub struct UpdateCriteria {
 
 /// Filter used when merging existing scalar-index rows during update.
 ///
-/// When we are doing an update we have an opportunity (not a requirement) to
-/// prune fragments from the index.  This can happen because the fragment was
-/// deleted or because it was invalidated (the indexed column was modified).
-/// Pruning these rows can lead to a smaller, more efficient index.  However,
-/// we will always subtract these fragments from the result either way so this
-/// is only an optimization opportunity and not a correctness requirement.
-///
-/// Legacy indexes that store row IDs needed to use a less efficient RowAddrTreeMap
-/// for this approach.  As these indexes fade from support we can hopefully remove
-/// this branch.
+/// Pruning entries outside the output coverage saves space. Within retained
+/// fragments, a merge must exclude entries replaced by the training stream.
+/// Once the merged index advances its dataset version, queries no longer mask
+/// the old entries for overlays incorporated by the merge.
 #[derive(Debug, Clone)]
 pub enum OldIndexDataFilter {
     /// Keeps track of which fragments are still valid and which are no longer valid.
@@ -792,8 +786,8 @@ pub enum OldIndexDataFilter {
         to_keep: RoaringBitmap,
         to_remove: RoaringBitmap,
     },
-    /// Keep addresses in retained fragments except for deletion-marked positions.
-    /// The exclusion set stores only deleted offsets, not a mapping for every live row.
+    /// Keep addresses in retained fragments except for offsets in `deleted_rows`,
+    /// which include both deletions and rows replaced by overlays.
     RowAddresses {
         to_keep: RoaringBitmap,
         to_remove: RoaringBitmap,
