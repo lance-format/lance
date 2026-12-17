@@ -995,10 +995,38 @@ impl ListElementIndex {
 
     /// Merge the encoded B-trees of segments with the same recorded key field
     /// IDs and types, in order. Key names may differ after a field rename.
-    /// Pass unencoded lists and their row addresses in `new_data`, or `None`
-    /// to merge only the retained entries from the source segments.
-    /// The underlying B-tree merge does not report progress yet.
     pub async fn merge_segments(
+        segments: &[&Self],
+        dest_store: &dyn IndexStore,
+        filters: &[Option<OldIndexDataFilter>],
+    ) -> Result<CreatedIndex> {
+        Self::merge_segments_with_new_data(
+            segments,
+            None,
+            dest_store,
+            filters,
+            &crate::progress::NoopIndexBuildProgress,
+        )
+        .await
+    }
+
+    /// Like [`Self::merge_segments`], but also index unencoded lists and their
+    /// row addresses from `new_data`. Pass `None` to merge only retained entries.
+    /// The underlying B-tree merge does not report progress yet.
+    ///
+    /// ```
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # use lance_index::scalar::{IndexStore, list_element::ListElementIndex};
+    /// # use lance_index::progress::NoopIndexBuildProgress;
+    /// # async fn example(source: &ListElementIndex, rows: SendableRecordBatchStream,
+    /// #                  dest: &dyn IndexStore) -> lance_core::Result<()> {
+    /// ListElementIndex::merge_segments_with_new_data(
+    ///     &[source], Some(rows), dest, &[None], &NoopIndexBuildProgress,
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn merge_segments_with_new_data(
         segments: &[&Self],
         new_data: Option<SendableRecordBatchStream>,
         dest_store: &dyn IndexStore,
@@ -1651,7 +1679,7 @@ mod tests {
     use super::*;
 
     use crate::metrics::NoOpMetricsCollector;
-    use crate::progress::{NoopIndexBuildProgress, noop_progress};
+    use crate::progress::noop_progress;
     use crate::scalar::lance_format::LanceIndexStore;
     use crate::scalar::lookup_test_util::CompactedToFragmentOne;
     use arrow::buffer::{NullBuffer, OffsetBuffer};
@@ -1964,14 +1992,7 @@ mod tests {
         let segments = segments
             .each_ref()
             .map(|s| s.as_any().downcast_ref::<ListElementIndex>().unwrap());
-        let merged = ListElementIndex::merge_segments(
-            &segments,
-            None,
-            &dest,
-            &[None, None],
-            &NoopIndexBuildProgress,
-        )
-        .await;
+        let merged = ListElementIndex::merge_segments(&segments, &dest, &[None, None]).await;
         if let Some(expected_error) = expected_error {
             let err = merged.err().expect("incompatible key definitions merged");
             assert!(matches!(err, Error::InvalidInput { .. }), "{err}");

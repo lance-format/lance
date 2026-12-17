@@ -482,7 +482,7 @@ impl RowMergePlan {
                     .await?;
                 if self.kind == RowMergeKind::ListElement {
                     let sources = downcast_sources::<ListElementIndex>(&opened, segments, name)?;
-                    ListElementIndex::merge_segments(
+                    ListElementIndex::merge_segments_with_new_data(
                         &sources,
                         data,
                         store,
