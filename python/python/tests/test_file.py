@@ -948,6 +948,28 @@ def test_session_list_with_delimiter(tmp_path):
     assert empty.objects == []
 
 
+def test_session_list_returns_usable_paths(tmp_path):
+    # Listed paths must name the same files when passed back to the session,
+    # including characters that object store paths percent-encode.
+    session = LanceFileSession(str(tmp_path))
+    schema = pa.schema([pa.field("x", pa.int64())])
+    names = ["a#1.lance", "b%20c.lance", "d[0]/e~f.lance"]
+    for name in names:
+        with session.open_writer(name, schema=schema) as writer:
+            writer.write_batch(pa.table({"x": [1]}))
+
+    listed = sorted(session.list())
+    assert listed == sorted(names)
+    for name in listed:
+        assert session.contains(name)
+        assert session.open_reader(name).read_all().to_table().num_rows == 1
+
+    result = session.list_with_delimiter()
+    assert result.common_prefixes == ["d[0]"]
+    assert sorted(result.objects) == ["a#1.lance", "b%20c.lance"]
+    assert session.list_with_delimiter("d[0]").objects == ["d[0]/e~f.lance"]
+
+
 def test_session_contains(tmp_path):
     """Test that LanceFileSession.contains() works correctly"""
     session = LanceFileSession(str(tmp_path))

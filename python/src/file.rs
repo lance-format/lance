@@ -39,6 +39,7 @@ use lance_io::{
     utils::CachedFileSize,
 };
 use object_store::{ObjectStoreExt, path::Path};
+use percent_encoding::percent_decode_str;
 use pyo3::{
     Bound, IntoPyObjectExt, Py, PyErr, PyResult, Python,
     exceptions::{PyIOError, PyRuntimeError, PyValueError},
@@ -464,6 +465,29 @@ pub async fn object_store_from_uri_or_path_with_provider(
     Ok((object_store, path))
 }
 
+/// The path of `location` relative to `base_path`, as the session's methods take it.
+///
+/// Object store paths percent-encode characters such as `#` and `%` in each
+/// part, while the session's methods encode the paths they are given. Decoding
+/// the parts lets a listed path be passed back to them.
+fn relative_display_path(location: &Path, base_path: &Path) -> PyResult<String> {
+    let relative_parts = location.prefix_match(base_path).ok_or_else(|| {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+            "Path '{}' does not start with base path '{}'",
+            location.as_ref(),
+            base_path.as_ref()
+        ))
+    })?;
+    Ok(relative_parts
+        .map(|part| {
+            percent_decode_str(part.as_ref())
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
 #[pyclass]
 pub struct LanceFileSession {
     object_store: Arc<ObjectStore>,
@@ -647,19 +671,7 @@ impl LanceFileSession {
                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e))
                 })?;
 
-                // Strip the base_path prefix to make it relative
-                // Use prefix_match which handles path separators correctly across platforms
-                let relative_parts =
-                    meta.location.prefix_match(&self.base_path).ok_or_else(|| {
-                        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                            "Path '{}' does not start with base path '{}'",
-                            meta.location.as_ref(),
-                            self.base_path.as_ref()
-                        ))
-                    })?;
-                let relative = Path::from_iter(relative_parts).as_ref().to_string();
-
-                paths.push(relative);
+                paths.push(relative_display_path(&meta.location, &self.base_path)?);
             }
 
             Ok(paths)
@@ -693,17 +705,7 @@ impl LanceFileSession {
                 .map_err(lance_core::Error::from)
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e)))?;
 
-            // Strip the base_path prefix to make each path relative to the session.
-            let relativize = |location: &Path| -> PyResult<String> {
-                let relative_parts = location.prefix_match(&self.base_path).ok_or_else(|| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                        "Path '{}' does not start with base path '{}'",
-                        location.as_ref(),
-                        self.base_path.as_ref()
-                    ))
-                })?;
-                Ok(Path::from_iter(relative_parts).as_ref().to_string())
-            };
+            let relativize = |location: &Path| relative_display_path(location, &self.base_path);
 
             let common_prefixes = result
                 .common_prefixes
