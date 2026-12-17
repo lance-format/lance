@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 mod folded_match;
+mod leaf_prepare;
 mod should_maxscore;
 
 use std::cell::RefCell;
@@ -25,7 +26,6 @@ use super::{
         RowAddressProjectionOrderError,
     },
     index::{DocSet, InvertedPartition},
-    prepare_bm25_query_with_operator,
     query::{
         FtsQuery, FtsSearchParams, FtsStableRowIdFn, FtsStableRowIdResolver, MatchQuery, Operator,
         PhraseQuery, Tokens, try_collect_query_tokens,
@@ -4332,63 +4332,14 @@ pub async fn prepare_fts_global_statistics(
         ));
     }
 
-    let mut combined: Option<MemBM25Scorer> = None;
-    let mut query_leaves = Vec::with_capacity(leaf_queries.len());
-    for leaf in leaf_queries {
-        let effective_params = leaf.effective_params(params);
-        let tokens = tokenize_leaf(first_index, &leaf, &effective_params)?;
-        let prepared = prepare_bm25_query_with_operator(
-            indices,
-            tokens,
-            &effective_params,
-            leaf.operator(),
-            metrics,
-            None,
-        )
-        .await?;
-        let leaf_scorer = prepared.scorer().as_ref().clone();
-        match &mut combined {
-            None => combined = Some(leaf_scorer),
-            Some(combined) => {
-                if combined.total_tokens != leaf_scorer.total_tokens
-                    || combined.num_docs != leaf_scorer.num_docs
-                {
-                    return Err(Error::internal(
-                        "FTS query leaves produced inconsistent corpus statistics",
-                    ));
-                }
-                for (term, document_frequency) in leaf_scorer.token_docs {
-                    match combined.token_docs.entry(term) {
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(document_frequency);
-                        }
-                        std::collections::hash_map::Entry::Occupied(entry)
-                            if *entry.get() != document_frequency =>
-                        {
-                            return Err(Error::internal(format!(
-                                "FTS term '{}' produced inconsistent document frequencies {} and {}",
-                                entry.key(),
-                                entry.get(),
-                                document_frequency
-                            )));
-                        }
-                        std::collections::hash_map::Entry::Occupied(_) => {}
-                    }
-                }
-            }
-        }
-        query_leaves.push(match leaf {
-            LeafQuery::Match(_) => PreparedFtsQueryLeaf::Match(prepared),
-            LeafQuery::Phrase(_) => PreparedFtsQueryLeaf::Phrase(prepared),
-        });
-    }
-
-    let scorer =
-        combined.ok_or_else(|| Error::internal("FTS global scorer was not initialized"))?;
-    Ok(PreparedFtsGlobalStatistics {
-        scorer: Arc::new(scorer),
-        query_leaves,
-    })
+    leaf_prepare::prepare_fts_global_statistics_leaves(
+        indices,
+        first_index,
+        leaf_queries,
+        params,
+        metrics,
+    )
+    .await
 }
 
 struct PreparedLeaf {
@@ -4440,32 +4391,16 @@ async fn prepare_compound_query(
             leaf_queries.len()
         )));
     }
-    let mut leaves = Vec::with_capacity(leaf_queries.len());
-    for (leaf_idx, leaf) in leaf_queries.into_iter().enumerate() {
-        let effective_params = leaf.effective_params(params);
-        let prepared = match prepared_leaves {
-            Some(prepared_leaves) => prepared_leaves[leaf_idx].clone(),
-            None => {
-                let tokens = tokenize_leaf(first_index, &leaf, &effective_params)?;
-                Arc::new(
-                    prepare_bm25_query_with_operator(
-                        indices,
-                        tokens,
-                        &effective_params,
-                        leaf.operator(),
-                        Some(metrics),
-                        base_scorer.clone(),
-                    )
-                    .await?,
-                )
-            }
-        };
-        leaves.push(PreparedLeaf {
-            query: prepared,
-            params: Arc::new(effective_params),
-            operator: leaf.operator(),
-        });
-    }
+    let leaves = leaf_prepare::prepare_compound_leaves(
+        indices,
+        first_index,
+        leaf_queries,
+        params,
+        metrics,
+        base_scorer,
+        prepared_leaves,
+    )
+    .await?;
     Ok((plan, leaves))
 }
 

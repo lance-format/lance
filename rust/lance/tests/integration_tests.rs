@@ -20,6 +20,7 @@ mod clone_commit;
 mod count_pushdown;
 mod deep_clone_managed_blobs;
 mod fts_append;
+mod fts_compound_stats_batching;
 mod fts_plan_reconstruction;
 mod json_write;
 mod label_list_optimize;
