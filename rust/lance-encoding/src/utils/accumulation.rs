@@ -236,7 +236,7 @@ impl AccumulationQueue {
         self.num_rows += num_rows;
         self.current_bytes = self
             .current_bytes
-            .saturating_add(array.get_array_memory_size() as u64)
+            .saturating_add(self.accounted_bytes(array.as_ref()))
             .saturating_add(extra_bytes);
         self.buffered_arrays.push(array);
         if (is_full || self.current_bytes > self.cache_bytes)
@@ -286,7 +286,7 @@ impl AccumulationQueue {
         self.num_rows += num_rows;
         self.current_bytes = self
             .current_bytes
-            .saturating_add(array.get_array_memory_size() as u64)
+            .saturating_add(self.accounted_bytes(array.as_ref()))
             .saturating_add(extra_bytes);
         self.buffered_arrays.push(array);
         if let Some(page) = self.take_page(true) {
@@ -317,6 +317,15 @@ impl AccumulationQueue {
                 row_number,
                 num_rows,
             ))
+        }
+    }
+
+    /// A borrowed array can share an allocation with other columns, such as an
+    /// IPC message body, so it is charged for the bytes its buffers cover.
+    fn accounted_bytes(&self, array: &dyn Array) -> u64 {
+        match flat_copy_sizes(array) {
+            Some((copied_bytes, _)) if self.keep_original_array => copied_bytes as u64,
+            _ => array.get_array_memory_size() as u64,
         }
     }
 
@@ -415,6 +424,34 @@ mod tests {
         assert_ne!(
             arrays[0].to_data().buffers()[0].as_ptr(),
             compact.to_data().buffers()[0].as_ptr()
+        );
+    }
+
+    // Arrays decoded zero-copy from IPC share one allocation across columns, so
+    // charging the allocation would end a borrowed page long before its budget.
+    #[test]
+    fn test_borrowed_slices_are_charged_for_their_own_bytes() {
+        let parent: ArrayRef = Arc::new(UInt64Array::from_iter_values(0..1_048_576));
+        let slice = parent.slice(4096, 1024);
+        let mut queue = AccumulationQueue::new(64 * 1024, 0, true);
+
+        for batch in 0..7 {
+            assert!(
+                queue
+                    .insert_with_pages(slice.clone(), batch * 1024, 1024)
+                    .is_empty(),
+                "batch {batch} should fit the page budget"
+            );
+        }
+        assert!(queue.current_bytes < 64 * 1024);
+        let pages = queue.insert_with_pages(slice.clone(), 7 * 1024, 1024);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].num_rows, 8 * 1024);
+        assert!(
+            pages[0]
+                .arrays
+                .iter()
+                .all(|array| Arc::ptr_eq(array, &slice))
         );
     }
 
