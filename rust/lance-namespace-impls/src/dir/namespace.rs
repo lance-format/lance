@@ -1616,12 +1616,46 @@ impl LanceNamespace for DirectoryNamespace {
     }
 
     async fn list_all_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse> {
-        // In dir-only mode there are no child namespaces, so all tables live in the
-        // root directory. This is equivalent to listing the root namespace.
-        let mut tables = self.list_directory_tables().await?;
-        tables = self
-            .filter_declared_tables(tables, request.include_declared.unwrap_or(true))
-            .await?;
+        let mode = self.table_discovery_mode;
+        let include_declared = request.include_declared.unwrap_or(true);
+
+        if mode.has_manifest() {
+            self.ensure_read_manifest().await?;
+        }
+
+        // Tables in child namespaces only exist in the manifest. Root tables come from
+        // the same sources `list_tables` uses for the root namespace.
+        let mut tables = Vec::new();
+        let mut manifest_root_locations = std::collections::HashSet::new();
+        if let Some(manifest_ns) = self.manifest_ns_for_read() {
+            for (id, location) in manifest_ns
+                .list_all_manifest_tables(include_declared)
+                .await?
+            {
+                if id.len() == 1 {
+                    if !mode.uses_manifest_for_root() {
+                        continue;
+                    }
+                    manifest_root_locations.insert(location);
+                }
+                tables.push(super::manifest::ManifestNamespace::str_object_id(&id));
+            }
+        }
+
+        if mode.has_directory_listing() {
+            let dir_tables = self
+                .filter_declared_tables(self.list_directory_tables().await?, include_declared)
+                .await?;
+            for table_name in dir_tables {
+                let full_location = format!("{}/{}.lance", self.root, table_name);
+                let relative_location = format!("{}.lance", table_name);
+                if !manifest_root_locations.contains(&full_location)
+                    && !manifest_root_locations.contains(&relative_location)
+                {
+                    tables.push(table_name);
+                }
+            }
+        }
         let next_page_token =
             Self::apply_pagination(&mut tables, request.page_token, request.limit);
         let mut response = ListTablesResponse::new(tables);
