@@ -124,6 +124,10 @@ impl UpdateBuilder {
         &self.dataset
     }
 
+    pub(crate) fn condition(&self) -> Option<&Expr> {
+        self.condition.as_ref()
+    }
+
     fn filterable_schema(dataset_schema: &lance_core::datatypes::Schema) -> ArrowSchema {
         let extra_columns = ArrowSchema::new(vec![
             ROW_ID_FIELD.clone(),
@@ -307,6 +311,7 @@ impl UpdateBuilder {
             carry_created_at: false,
             fragments: None,
             preserve_row_lineage: true,
+            write_deletions: true,
             deletion_options: DeletionWriteOptions::default(),
             transaction_properties: self.transaction_properties,
         })
@@ -431,6 +436,7 @@ pub struct UpdateJob {
     carry_created_at: bool,
     fragments: Option<Vec<Fragment>>,
     preserve_row_lineage: bool,
+    write_deletions: bool,
     deletion_options: DeletionWriteOptions,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
@@ -734,6 +740,15 @@ impl UpdateJob {
 
     pub(in crate::dataset) fn with_preserve_row_lineage(mut self, preserve: bool) -> Self {
         self.preserve_row_lineage = preserve;
+        self
+    }
+
+    pub(in crate::dataset) fn into_fragment_copy(mut self, fragments: Vec<Fragment>) -> Self {
+        self.condition = None;
+        self.updates = Arc::new(HashMap::new());
+        self.fragments = Some(fragments);
+        self.preserve_row_lineage = true;
+        self.write_deletions = false;
         self
     }
 
@@ -1100,29 +1115,33 @@ impl UpdateJob {
                     }
                 }
 
-                // Apply deletions
-                let row_id_index = match get_row_id_index(&self.dataset).await {
-                    Ok(idx) => idx,
-                    Err(e) => {
-                        cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
-                            &new_fragments,
-                            &created_blob_payloads,
-                        )
-                        .await;
-                        return Err(e);
-                    }
-                };
-                match removed_row_ids.row_addrs(row_id_index.as_deref()) {
-                    Ok(addrs) => addrs.into_owned(),
-                    Err(e) => {
-                        cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
-                            &new_fragments,
-                            &created_blob_payloads,
-                        )
-                        .await;
-                        return Err(e);
+                if !self.write_deletions {
+                    roaring::RoaringTreemap::new()
+                } else {
+                    // Apply deletions
+                    let row_id_index = match get_row_id_index(&self.dataset).await {
+                        Ok(idx) => idx,
+                        Err(e) => {
+                            cleanup_uncommitted_update_artifacts(
+                                &self.dataset,
+                                &new_fragments,
+                                &created_blob_payloads,
+                            )
+                            .await;
+                            return Err(e);
+                        }
+                    };
+                    match removed_row_ids.row_addrs(row_id_index.as_deref()) {
+                        Ok(addrs) => addrs.into_owned(),
+                        Err(e) => {
+                            cleanup_uncommitted_update_artifacts(
+                                &self.dataset,
+                                &new_fragments,
+                                &created_blob_payloads,
+                            )
+                            .await;
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -1137,6 +1156,20 @@ impl UpdateJob {
                     new_fragments,
                     affected_rows: RowAddrTreeMap::new(),
                     rows_updated: 0,
+                    fields_for_preserving_frag_bitmap: Vec::new(),
+                    read_version,
+                },
+                blob_payloads: created_blob_payloads,
+            });
+        }
+
+        if !self.write_deletions {
+            return Ok(ExecutedUpdate {
+                uncommitted: UncommittedUpdate {
+                    deletions: DeletionArtifacts::default(),
+                    new_fragments,
+                    affected_rows: RowAddrTreeMap::new(),
+                    rows_updated: num_updated_rows,
                     fields_for_preserving_frag_bitmap: Vec::new(),
                     read_version,
                 },

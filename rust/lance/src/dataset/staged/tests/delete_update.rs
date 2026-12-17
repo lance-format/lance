@@ -915,3 +915,271 @@ async fn test_staged_update_same_uncommitted_row_twice() {
         ])
     );
 }
+
+#[tokio::test]
+async fn test_staged_delete_last_updated_at_version_conflicts_with_rewrite_columns() {
+    use crate::dataset::MergeInsertWriteMode;
+
+    // Case A: _rowid + _row_last_updated_at_version must conflict when RewriteColumns
+    // advances the row's _row_last_updated_at_version concurrently.
+    let dir = TempStrDir::default();
+    let dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(&[
+            (1, Some("a"), Some(10)),
+            (2, Some("b"), Some(20)),
+        ])])
+        .await
+        .unwrap();
+
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    assert_eq!(
+        tx.delete("_rowid = 0 AND _row_last_updated_at_version = 1")
+            .await
+            .unwrap(),
+        1
+    );
+
+    let patch_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("extra", DataType::Int32, true),
+    ]));
+    let patch = RecordBatch::try_new(
+        patch_schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(Int32Array::from(vec![99])),
+        ],
+    )
+    .unwrap();
+    let (after_mi, _) = MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap()
+        .execute(batch_stream(patch))
+        .await
+        .unwrap();
+
+    let err = tx
+        .commit_with()
+        .with_max_retries(0)
+        .execute()
+        .await
+        .expect_err(
+            "delete fencing _row_last_updated_at_version must conflict with RewriteColumns",
+        );
+    assert!(
+        matches!(
+            err,
+            Error::CommitConflict { .. }
+                | Error::RetryableCommitConflict { .. }
+                | Error::IncompatibleTransaction { .. }
+        ),
+        "unexpected error: {err:?}"
+    );
+    let latest = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(
+        read_kv_map(&latest).await,
+        BTreeMap::from([
+            (1, (Some("a".into()), Some(99))),
+            (2, (Some("b".into()), Some(20))),
+        ])
+    );
+
+    // Case B: immutable system columns (_rowid, _row_created_at_version) still rebase over append.
+    let mut tx_imm = after_mi.begin_experimental_transaction().await.unwrap();
+    assert_eq!(
+        tx_imm
+            .delete("_rowid = 0 AND _row_created_at_version = 1")
+            .await
+            .unwrap(),
+        1
+    );
+    let after_append = InsertBuilder::new(after_mi)
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(&[(3, Some("c"), Some(30))])])
+        .await
+        .unwrap();
+    let committed = tx_imm.commit().await.unwrap();
+    assert_eq!(
+        read_kv_map(&committed).await,
+        BTreeMap::from([
+            (2, (Some("b".into()), Some(20))),
+            (3, (Some("c".into()), Some(30))),
+        ])
+    );
+
+    // Case C: _rowoffset shifts when an earlier fragment loses rows and must pin base version.
+    let offset_dir = TempStrDir::default();
+    let offset_ds = InsertBuilder::new(offset_dir.as_str())
+        .with_params(&WriteParams {
+            max_rows_per_file: 1,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(&[
+            (1, Some("a"), Some(10)),
+            (2, Some("b"), Some(20)),
+        ])])
+        .await
+        .unwrap();
+    let mut tx_offset = offset_ds.begin_experimental_transaction().await.unwrap();
+    assert_eq!(tx_offset.delete("_rowoffset = 1").await.unwrap(), 1);
+    let mut concurrent = offset_ds;
+    concurrent.delete("id = 1").await.unwrap();
+    let err = tx_offset
+        .commit_with()
+        .with_max_retries(0)
+        .execute()
+        .await
+        .expect_err("delete reading _rowoffset must conflict after concurrent deletion");
+    assert!(
+        matches!(
+            err,
+            Error::CommitConflict { .. }
+                | Error::RetryableCommitConflict { .. }
+                | Error::IncompatibleTransaction { .. }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // Case D: staged update filtering on _rowoffset also pins base version.
+    let mut tx_upd_offset = after_append.begin_experimental_transaction().await.unwrap();
+    assert_eq!(
+        tx_upd_offset
+            .update()
+            .unwrap()
+            .update_where("_rowoffset = 0")
+            .unwrap()
+            .set("extra", "123")
+            .unwrap()
+            .execute()
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(tx_upd_offset.state.changes.requires_original_version());
+}
+
+#[tokio::test]
+async fn test_staged_update_partial_rewrite_of_earlier_local_update_fragment() {
+    let dir = TempStrDir::default();
+    let dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(&[
+            (1, Some("a"), Some(10)),
+            (2, Some("b"), Some(20)),
+            (3, Some("c"), Some(30)),
+        ])])
+        .await
+        .unwrap();
+    let before = read_lineage_by_id(&dataset).await;
+
+    // Case A: update all rows into one local fragment L0, then partially update one row (id = 1).
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    assert_eq!(
+        tx.update()
+            .unwrap()
+            .set("extra", "extra + 1")
+            .unwrap()
+            .execute()
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        tx.update()
+            .unwrap()
+            .update_where("id = 1")
+            .unwrap()
+            .set("val", "'a2'")
+            .unwrap()
+            .execute()
+            .await
+            .unwrap(),
+        1
+    );
+
+    let committed = tx.commit().await.unwrap();
+    committed.validate().await.unwrap();
+    assert_eq!(
+        read_kv_map(&committed).await,
+        BTreeMap::from([
+            (1, (Some("a2".into()), Some(11))),
+            (2, (Some("b".into()), Some(21))),
+            (3, (Some("c".into()), Some(31))),
+        ])
+    );
+    let after = read_lineage_by_id(&committed).await;
+    for id in [1, 2, 3] {
+        assert_eq!(after[&id].0, before[&id].0);
+        assert_eq!(after[&id].1, 1);
+        assert_eq!(after[&id].2, 2);
+    }
+
+    // Case B: chained update(all) -> delete(id = 3) -> update(id = 1) -> update(id = 2).
+    let mut tx2 = committed.begin_experimental_transaction().await.unwrap();
+    assert_eq!(
+        tx2.update()
+            .unwrap()
+            .set("extra", "extra + 10")
+            .unwrap()
+            .execute()
+            .await
+            .unwrap(),
+        3
+    );
+    assert_eq!(tx2.delete("id = 3").await.unwrap(), 1);
+    assert_eq!(
+        tx2.update()
+            .unwrap()
+            .update_where("id = 1")
+            .unwrap()
+            .set("val", "'a3'")
+            .unwrap()
+            .execute()
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        tx2.update()
+            .unwrap()
+            .update_where("id = 2")
+            .unwrap()
+            .set("val", "'b3'")
+            .unwrap()
+            .execute()
+            .await
+            .unwrap(),
+        1
+    );
+
+    let committed2 = tx2.commit().await.unwrap();
+    committed2.validate().await.unwrap();
+    assert_eq!(
+        read_kv_map(&committed2).await,
+        BTreeMap::from([
+            (1, (Some("a3".into()), Some(21))),
+            (2, (Some("b3".into()), Some(31))),
+        ])
+    );
+    let after2 = read_lineage_by_id(&committed2).await;
+    for id in [1, 2] {
+        assert_eq!(after2[&id].0, before[&id].0);
+        assert_eq!(after2[&id].1, 1);
+        assert_eq!(after2[&id].2, 3);
+    }
+}

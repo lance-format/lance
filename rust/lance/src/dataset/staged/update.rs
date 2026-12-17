@@ -59,6 +59,10 @@ impl<'a> StagedUpdateBuilder<'a> {
     pub async fn execute(self) -> Result<u64> {
         let deletion_options = self.tx.deletion_write_options();
         let target = Arc::clone(self.builder.dataset());
+        let predicate_pins_base = self
+            .builder
+            .condition()
+            .is_some_and(|expr| super::predicate_fence_fields(target.schema(), expr).1);
         let read_field_ids: Vec<i32> = target
             .schema()
             .fields
@@ -66,10 +70,13 @@ impl<'a> StagedUpdateBuilder<'a> {
             .filter(|field| field.children.is_empty() || field.is_packed_struct())
             .map(|field| field.id)
             .collect();
-        let passes = build_update_passes(
-            self.builder
-                .build()?
-                .with_deletion_options(deletion_options),
+        let base_job = self
+            .builder
+            .build()?
+            .with_deletion_options(deletion_options);
+        let carry_over_job = base_job.clone();
+        let (passes, local_committed_ids) = build_update_passes(
+            base_job,
             &target.manifest.fragments,
             &self.tx.state.changes.local_fragment_ids(),
             self.tx.base.manifest.next_row_id,
@@ -106,6 +113,73 @@ impl<'a> StagedUpdateBuilder<'a> {
             return Ok(0);
         }
 
+        // `validate_supplied_row_ids` compares raw inline row-ID sequences across
+        // fragments added in the same transaction without subtracting deletion files.
+        // When a later update partially rewrites an earlier local fragment carrying
+        // committed row IDs, carry its remaining untouched live rows into a new
+        // replacement fragment and remove the old local fragment.
+        let mut carry_over_frags = Vec::new();
+        let mut rewritten_local_ids = HashSet::new();
+        if !local_committed_ids.is_empty() {
+            for uncommitted in &uncommitted_list {
+                for entry in &uncommitted.deletions.updated {
+                    if local_committed_ids.contains(&entry.fragment_id)
+                        && entry.deletion_file.is_some()
+                        && rewritten_local_ids.insert(entry.fragment_id)
+                    {
+                        let mut frag = target
+                            .manifest
+                            .find_present_fragment(entry.fragment_id)
+                            .ok_or_else(|| {
+                                Error::internal(format!(
+                                    "Staged update touched missing local fragment {}",
+                                    entry.fragment_id
+                                ))
+                            })?
+                            .clone();
+                        frag.deletion_file = entry.deletion_file.clone();
+                        carry_over_frags.push(frag);
+                    }
+                }
+            }
+        }
+        let carry_over_fragments = if carry_over_frags.is_empty() {
+            Vec::new()
+        } else {
+            match carry_over_job
+                .into_fragment_copy(carry_over_frags)
+                .execute_uncommitted_with_artifacts()
+                .await
+            {
+                Ok(executed) => {
+                    artifacts.extend(executed.commit_artifacts());
+                    for uncommitted in &mut uncommitted_list {
+                        uncommitted.deletions.updated.retain(|entry| {
+                            if rewritten_local_ids.contains(&entry.fragment_id) {
+                                uncommitted
+                                    .deletions
+                                    .removed_fragment_ids
+                                    .push(entry.fragment_id);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    executed.uncommitted.new_fragments
+                }
+                Err(err) => {
+                    artifacts
+                        .reclaim(
+                            &self.tx.base.table_state.object_store,
+                            &self.tx.base.table_state.base,
+                        )
+                        .await;
+                    return Err(err);
+                }
+            }
+        };
+
         // Row-rewrite updates read predicates, SET expressions, and copy all unmodified
         // columns from each touched fragment into new fragments; fence every assertable
         // column on touched committed fragments against concurrent column rewrites.
@@ -119,6 +193,7 @@ impl<'a> StagedUpdateBuilder<'a> {
                     &uncommitted.deletions,
                 )?);
             }
+            let pin_base = predicate_pins_base && !fence_selections.is_empty();
             step.assert_cells_unchanged(read_field_ids, fence_selections)?;
 
             let mut total_rows_updated = 0u64;
@@ -127,7 +202,13 @@ impl<'a> StagedUpdateBuilder<'a> {
                 super::stage_deletions(&mut step, uncommitted.deletions)?;
                 step.add_fragments(uncommitted.new_fragments)?;
             }
+            if !carry_over_fragments.is_empty() {
+                step.add_fragments(carry_over_fragments)?;
+            }
             step.commit()?;
+            if pin_base {
+                self.tx.state.changes.pin_base_version();
+            }
             Ok(total_rows_updated)
         })();
         self.tx.finalize_step(artifacts, staged).await
@@ -145,14 +226,15 @@ fn build_update_passes(
     local_ids: &[u64],
     base_next_row_id: u64,
     uses_stable_row_ids: bool,
-) -> Result<Vec<UpdateJob>> {
+) -> Result<(Vec<UpdateJob>, HashSet<u64>)> {
     if !uses_stable_row_ids || local_ids.is_empty() {
-        return Ok(vec![job]);
+        return Ok((vec![job], HashSet::new()));
     }
     let local_ids: HashSet<u64> = local_ids.iter().copied().collect();
 
     let mut committed_frags = Vec::new();
     let mut uncommitted_frags = Vec::new();
+    let mut local_committed_ids = HashSet::new();
     for frag in fragments {
         if !local_ids.contains(&frag.id) {
             committed_frags.push(frag.clone());
@@ -165,8 +247,12 @@ fn build_update_passes(
                     Some(range) if *range.start() >= base_next_row_id => {
                         uncommitted_frags.push(frag.clone());
                     }
-                    None => committed_frags.push(frag.clone()),
+                    None => {
+                        local_committed_ids.insert(frag.id);
+                        committed_frags.push(frag.clone());
+                    }
                     Some(range) if *range.end() < base_next_row_id => {
+                        local_committed_ids.insert(frag.id);
                         committed_frags.push(frag.clone());
                     }
                     Some(range) => {
@@ -180,20 +266,24 @@ fn build_update_passes(
                     }
                 }
             }
-            Some(RowIdMeta::Column) => committed_frags.push(frag.clone()),
+            Some(RowIdMeta::Column) => {
+                local_committed_ids.insert(frag.id);
+                committed_frags.push(frag.clone());
+            }
             None => uncommitted_frags.push(frag.clone()),
         }
     }
 
-    if !committed_frags.is_empty() && !uncommitted_frags.is_empty() {
-        Ok(vec![
+    let passes = if !committed_frags.is_empty() && !uncommitted_frags.is_empty() {
+        vec![
             job.clone().with_fragments(committed_frags),
             job.with_fragments(uncommitted_frags)
                 .with_preserve_row_lineage(false),
-        ])
+        ]
     } else if !uncommitted_frags.is_empty() {
-        Ok(vec![job.with_preserve_row_lineage(false)])
+        vec![job.with_preserve_row_lineage(false)]
     } else {
-        Ok(vec![job])
-    }
+        vec![job]
+    };
+    Ok((passes, local_committed_ids))
 }

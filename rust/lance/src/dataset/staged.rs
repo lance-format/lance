@@ -8,6 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use datafusion::prelude::Expr;
+use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
@@ -351,32 +354,10 @@ impl StagedTransaction {
         filter_scanner.with_row_id();
         filter_scanner.filter(&predicate)?;
         let filter_expr = filter_scanner.get_expr_filter()?;
-        let predicate_field_ids: Vec<i32> = filter_expr
-            .iter()
-            .flat_map(|expr| {
-                expr.column_refs()
-                    .into_iter()
-                    .filter_map(|col| {
-                        let name = match col.relation.as_ref() {
-                            None => col.name.as_str(),
-                            Some(datafusion::common::TableReference::Bare { table }) => {
-                                table.as_ref()
-                            }
-                            Some(datafusion::common::TableReference::Partial {
-                                schema, ..
-                            }) => schema.as_ref(),
-                            Some(datafusion::common::TableReference::Full { catalog, .. }) => {
-                                catalog.as_ref()
-                            }
-                        };
-                        target
-                            .schema()
-                            .resolve_case_insensitive(name)
-                            .and_then(|path| path.first().map(|field| field.id))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let (predicate_field_ids, predicate_pins_base) = filter_expr
+            .as_ref()
+            .map(|expr| predicate_fence_fields(target.schema(), expr))
+            .unwrap_or_default();
 
         let deletion_options = self.deletion_write_options();
         let delete_builder = match filter_expr {
@@ -395,9 +376,13 @@ impl StagedTransaction {
         let staged = (|| {
             let mut step = self.state.changes.step("delete");
             let fence_selections = committed_deletion_selections(&step, &deletions)?;
+            let pin_base = predicate_pins_base && !fence_selections.is_empty();
             step.assert_cells_unchanged(predicate_field_ids, fence_selections)?;
             stage_deletions(&mut step, deletions)?;
             step.commit()?;
+            if pin_base {
+                self.state.changes.pin_base_version();
+            }
             Ok(num_deleted_rows)
         })();
         self.finalize_step(artifacts, staged).await
@@ -514,6 +499,34 @@ fn append_params() -> WriteParams {
         mode: WriteMode::Append,
         ..Default::default()
     }
+}
+
+pub(super) fn predicate_fence_fields(schema: &LanceSchema, expr: &Expr) -> (Vec<i32>, bool) {
+    let mut field_ids = Vec::new();
+    let mut pins_base_version = false;
+    for col in expr.column_refs() {
+        let name = match col.relation.as_ref() {
+            None => col.name.as_str(),
+            Some(datafusion::common::TableReference::Bare { table }) => table.as_ref(),
+            Some(datafusion::common::TableReference::Partial { schema, .. }) => schema.as_ref(),
+            Some(datafusion::common::TableReference::Full { catalog, .. }) => catalog.as_ref(),
+        };
+        if let Some(id) = schema
+            .resolve_case_insensitive(name)
+            .and_then(|path| path.first().map(|field| field.id))
+        {
+            field_ids.push(id);
+        } else if col.relation.is_none()
+            && (name.eq_ignore_ascii_case(ROW_ID)
+                || name.eq_ignore_ascii_case(ROW_ADDR)
+                || name.eq_ignore_ascii_case(ROW_CREATED_AT_VERSION))
+        {
+            continue;
+        } else {
+            pins_base_version = true;
+        }
+    }
+    (field_ids, pins_base_version)
 }
 
 pub(super) fn committed_deletion_selections(
