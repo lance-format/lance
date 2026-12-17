@@ -877,8 +877,7 @@ class ShardedFixedBatchSampler(ShardedBatchSampler):
 
         if self._randomize:
             batch_starts = list(batch_starts)
-            random.seed(self._seed + self._epoch)
-            random.shuffle(batch_starts)
+            random.Random(self._seed + self._epoch).shuffle(batch_starts)
 
         for current in batch_starts:
             yield list(range(current, min(current + self._batch_size, end)))

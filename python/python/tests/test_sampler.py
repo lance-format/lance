@@ -306,15 +306,16 @@ def test_randomization_effect(seed, epoch, preserve_random_state):
             seed=seed,
         )
         sampler.set_epoch(epoch)
+        # Shuffling must not reseed the caller's global generator.
+        state = random.getstate()
         assert len(sampler) == sum(1 for _ in sampler)
         # Reproduce the former eager layout and shuffle to pin seeded batch order.
         start, end = rank * 26, min((rank + 1) * 26, 101)
         expected = [list(range(i, min(i + 7, end))) for i in range(start, end, 7)]
-        rng = random.Random(seed + epoch)
-        rng.shuffle(expected)
+        random.Random(seed + epoch).shuffle(expected)
         assert list(sampler) == expected
-        assert random.getstate() == rng.getstate()
         assert list(sampler) == expected
+        assert random.getstate() == state
 
 
 @pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])
