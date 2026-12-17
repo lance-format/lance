@@ -37,37 +37,51 @@ async fn nested_main_name_cannot_remove_tags_or_main() {
     }
 }
 
+#[rstest::rstest]
+#[case::sibling("experiment/old", "experiment/new")]
+#[case::parent("a/data", "a")]
 #[tokio::test]
-async fn a_late_tagged_sibling_survives_the_cleanup_snapshot() {
+async fn a_late_tagged_branch_survives_the_cleanup_snapshot(
+    #[case] deleted: &str,
+    #[case] late: &str,
+) {
     let table = branch_table().await;
     let refs = &table.refs;
-    publish_branch(&table, "experiment/old").await;
-    let mut intent = BranchIntent::acquire(refs, "experiment/old", Operation::Delete)
+    publish_branch(&table, deleted).await;
+    let mut intent = BranchIntent::acquire(refs, deleted, Operation::Delete)
         .await
         .unwrap();
     refs.object_store
-        .delete(&branch_contents_path(refs.base(), "experiment/old"))
+        .delete(&branch_contents_path(refs.base(), deleted))
         .await
         .unwrap();
     let snapshot = table.branches().list().await.unwrap();
     let remaining = snapshot.keys().map(String::as_str).collect_vec();
 
-    // The sibling is reserved and tagged after the final branch listing.
-    publish_branch(&table, "experiment/new").await;
-    table
-        .tags()
-        .create("release", ("experiment/new", 1))
-        .await
-        .unwrap();
+    // A parent can own the deleted legacy branch's entire directory.
+    publish_branch(&table, late).await;
+    let data = table
+        .branch_location()
+        .find_branch(Some(late))
+        .unwrap()
+        .path
+        .join("data")
+        .join("part.lance");
+    refs.object_store.put(&data, b"retained").await.unwrap();
+    table.tags().create("release", (late, 1)).await.unwrap();
     let result = table
         .branches()
-        .cleanup_branch_directories(
-            "experiment/old",
-            &remaining,
-            CleanupMode::Remove(&mut intent),
-        )
+        .cleanup_branch_directories(deleted, &remaining, CleanupMode::Remove(&mut intent))
         .await;
     intent.finish(result).await.unwrap();
+    assert_eq!(
+        refs.object_store
+            .read_one_all(&data)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"retained"
+    );
     assert_eq!(
         table
             .checkout_version("release")

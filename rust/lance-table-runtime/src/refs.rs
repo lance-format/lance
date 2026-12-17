@@ -1102,58 +1102,34 @@ impl Branches<'_> {
         } else {
             None
         };
-        let mut has_pending_directory = false;
-        let mut unresolved_path = None;
-        let mut remaining_paths = Vec::with_capacity(remaining_branches.len() + 1);
-        for remaining in remaining_branches {
-            let path = self.refs.base_location.find_branch(Some(remaining))?.path;
-            let mut canonical_path = self.object_store().canonicalize_local_path(&path).await?;
-            let canonical_retained_dirs = if has_local_paths {
-                let retained_dirs = if canonical_path.is_some() {
-                    self.collect_canonical_retained_dirs(&path, branch).await?
-                } else if let Some(local_root) = &canonical_root {
-                    let directory =
-                        Self::locate_reserved_directory(local_root, remaining, branch).await;
-                    if !self
-                        .object_store()
-                        .exists(&self.contents_path(&root, remaining))
-                        .await?
-                    {
-                        continue;
-                    }
-                    match directory? {
-                        ReservedDirectory::Pending(directory) => {
-                            has_pending_directory = true;
-                            Some(vec![directory])
-                        }
-                        ReservedDirectory::Exists(directory) => {
-                            canonical_path = Some(directory);
-                            self.collect_canonical_retained_dirs(&path, branch).await?
-                        }
-                    }
-                } else {
-                    None
-                };
-                let Some(retained_dirs) = retained_dirs else {
-                    let remaining_ref = self.contents_path(&root, remaining);
-                    if !self.object_store().exists(&remaining_ref).await? {
-                        // Another delete finished after cleanup listed the refs.
-                        continue;
-                    }
-                    unresolved_path = Some(path);
-                    continue;
-                };
-                retained_dirs
-            } else {
-                Vec::new()
-            };
-            remaining_paths.push(RemainingBranchPath {
-                path,
-                canonical_path,
-                canonical_retained_dirs,
-                is_named_branch: true,
-            });
+        let mut retained = self
+            .retained_paths(branch, remaining_branches, &root, canonical_root.as_deref())
+            .await?;
+        if let CleanupMode::Remove(intent) = &mut mode {
+            // A reservation can become visible while we resolve pending directories.
+            // Freeze this subtree before the final listing. If a branch appeared,
+            // re-evaluate ownership as well as the physical paths it protects.
+            intent.subtree(branch, Operation::Delete).await?;
+            let paths = self.branch_paths(&root).await?;
+            let current = paths.iter().map(|(name, _)| name.as_str()).collect_vec();
+            let known = remaining_branches.iter().copied().collect::<HashSet<_>>();
+            if retained.remaining_paths.len() != remaining_branches.len()
+                || current.iter().any(|name| !known.contains(name))
+            {
+                cleanup = Self::get_cleanup_path(branch, &current, &self.refs.base_location)?;
+                if matches!(cleanup, BranchCleanup::Skip) {
+                    return Ok(());
+                }
+                retained = self
+                    .retained_paths(branch, &current, &root, canonical_root.as_deref())
+                    .await?;
+            }
         }
+        let RetainedPaths {
+            mut remaining_paths,
+            has_pending_directory,
+            mut unresolved_path,
+        } = retained;
 
         if matches!(mode, CleanupMode::Check) && !has_pending_directory {
             return Ok(());
@@ -1193,21 +1169,6 @@ impl Branches<'_> {
                 "Keeping branch directories after deleting {branch}: cannot resolve retained storage under {path}"
             );
             return Ok(());
-        }
-
-        if !has_pending_directory && let CleanupMode::Remove(intent) = &mut mode {
-            // A recursive delete may reach siblings created since the ref snapshot.
-            // Exclude new reservations before rechecking names, without rereading
-            // each branch's metadata. A late sibling requires selective cleanup.
-            intent.subtree(branch, Operation::Delete).await?;
-            let root = self.refs.root()?;
-            let first = branch.split('/').next();
-            let known = remaining_branches.iter().copied().collect::<HashSet<_>>();
-            has_pending_directory = self
-                .branch_paths(&root.path)
-                .await?
-                .iter()
-                .any(|(name, _)| name.split('/').next() == first && !known.contains(name.as_str()));
         }
 
         if has_pending_directory {
@@ -1341,6 +1302,74 @@ impl Branches<'_> {
                 Ok(())
             }
         }
+    }
+
+    async fn retained_paths(
+        &self,
+        branch: &str,
+        remaining_branches: &[&str],
+        root: &Path,
+        canonical_root: Option<&std::path::Path>,
+    ) -> Result<RetainedPaths> {
+        let has_local_paths =
+            self.object_store().is_local() || self.object_store().scheme() == "file-object-store";
+        let mut has_pending_directory = false;
+        let mut unresolved_path = None;
+        let mut remaining_paths = Vec::with_capacity(remaining_branches.len() + 1);
+        for remaining in remaining_branches {
+            let path = self.refs.base_location.find_branch(Some(remaining))?.path;
+            let mut canonical_path = self.object_store().canonicalize_local_path(&path).await?;
+            let canonical_retained_dirs = if has_local_paths {
+                let retained_dirs = if canonical_path.is_some() {
+                    self.collect_canonical_retained_dirs(&path, branch).await?
+                } else if let Some(local_root) = canonical_root {
+                    let directory =
+                        Self::locate_reserved_directory(local_root, remaining, branch).await;
+                    if !self
+                        .object_store()
+                        .exists(&self.contents_path(root, remaining))
+                        .await?
+                    {
+                        continue;
+                    }
+                    match directory? {
+                        ReservedDirectory::Pending(directory) => {
+                            has_pending_directory = true;
+                            Some(vec![directory])
+                        }
+                        ReservedDirectory::Exists(directory) => {
+                            canonical_path = Some(directory);
+                            self.collect_canonical_retained_dirs(&path, branch).await?
+                        }
+                    }
+                } else {
+                    None
+                };
+                let Some(retained_dirs) = retained_dirs else {
+                    let remaining_ref = self.contents_path(root, remaining);
+                    if !self.object_store().exists(&remaining_ref).await? {
+                        // Another delete finished after cleanup listed the refs.
+                        continue;
+                    }
+                    unresolved_path = Some(path);
+                    continue;
+                };
+                retained_dirs
+            } else {
+                Vec::new()
+            };
+            remaining_paths.push(RemainingBranchPath {
+                path,
+                canonical_path,
+                canonical_retained_dirs,
+                is_named_branch: true,
+            });
+        }
+        Ok(RetainedPaths {
+            remaining_paths,
+            has_pending_directory,
+            unresolved_path,
+        })
     }
 
     // A reservation can precede its directory. Retain the future path as well
@@ -1635,6 +1664,12 @@ impl Branches<'_> {
                 && is_dataset_dir(deleted_branch.segments[remaining.segments.len()])
         })
     }
+}
+
+struct RetainedPaths {
+    remaining_paths: Vec<RemainingBranchPath>,
+    has_pending_directory: bool,
+    unresolved_path: Option<Path>,
 }
 
 struct RemainingBranchPath {

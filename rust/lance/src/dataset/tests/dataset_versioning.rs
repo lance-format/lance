@@ -5077,11 +5077,13 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
 }
 
 #[rstest]
-#[case::local(false)]
-#[case::object_store(true)]
+#[case::child("a", "a/b")]
+#[case::legacy_parent("a/data", "a")]
 #[tokio::test]
 async fn test_delete_preserves_branch_created_during_cleanup(
-    #[case] use_object_store: bool,
+    #[case] deleted: &'static str,
+    #[case] created: &'static str,
+    #[values(false, true)] use_object_store: bool,
     #[values(false, true)] after_cleanup_listing: bool,
 ) {
     let tempdir = TempDir::default();
@@ -5102,7 +5104,11 @@ async fn test_delete_preserves_branch_created_during_cleanup(
     .await
     .unwrap();
     assert_eq!(dataset.get_fragments().len(), 2);
-    dataset.create_branch("a", 1, None).await.unwrap();
+    if deleted == "a/data" {
+        create_branch_before_name_check(&dataset, deleted).await;
+    } else {
+        dataset.create_branch(deleted, 1, None).await.unwrap();
+    }
 
     let reservation = if after_cleanup_listing {
         Some(dataset.reserve_branch("b", 1).await.unwrap())
@@ -5121,14 +5127,19 @@ async fn test_delete_preserves_branch_created_during_cleanup(
             .build()
             .unwrap()
             .block_on(async move {
-                let mut child = creator.create_branch("a/b", 1, None).await.unwrap();
+                let mut child = creator.create_branch(created, 1, None).await.unwrap();
                 child.append(id_rows(10, 2), None).await.unwrap();
+                child
+                    .tags()
+                    .create("release", child.version().version)
+                    .await
+                    .unwrap();
                 assert_eq!(child.count_rows(None).await.unwrap(), 4);
                 done_tx.send(()).unwrap();
             });
     });
 
-    let target = branch_contents_path(&dataset.table_state.base, "a");
+    let target = branch_contents_path(&dataset.table_state.base, deleted);
     let pending_ref = branch_contents_path(&dataset.table_state.base, "b");
     let unlink_started = AtomicBool::new(false);
     let pending_reads = AtomicUsize::new(0);
@@ -5174,17 +5185,19 @@ async fn test_delete_preserves_branch_created_during_cleanup(
         dataset.branch_location(),
     );
 
-    dataset.delete_branch("a").await.unwrap();
+    dataset.delete_branch(deleted).await.unwrap();
     creator_thread.join().unwrap();
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.len(), 1 + usize::from(after_cleanup_listing));
     if let Some(reservation) = reservation {
         let independent = dataset.complete_branch(reservation, None).await.unwrap();
         assert_eq!(independent.count_rows(None).await.unwrap(), 2);
-        dataset.create_branch("a", 1, None).await.unwrap();
+        if deleted == "a" {
+            dataset.create_branch(deleted, 1, None).await.unwrap();
+        }
     }
-    assert!(branches.contains_key("a/b"));
-    let child = dataset.checkout_branch("a/b").await.unwrap();
+    assert!(branches.contains_key(created));
+    let child = dataset.checkout_version("release").await.unwrap();
     let batch = child.scan().try_into_batch().await.unwrap();
     assert_eq!(
         batch["id"].as_primitive::<Int32Type>().values().as_ref(),
