@@ -607,6 +607,42 @@ def test_lsm_scanner_json_column(tmp_path):
     assert scanner().count_rows() == 2
 
 
+def test_shard_writer_flush_publishes_pending_writes(tmp_path):
+    ds = _mem_wal_dataset(tmp_path)
+    ds.initialize_mem_wal()
+
+    def read_latest():
+        return LsmScanner.latest(lance.dataset(ds.uri)).to_table().sort_by("id")
+
+    with ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        base = _lookup_table([1, 2, 3], "base")
+        batch = _lookup_table([4, 5], "first")
+        writer.put(batch)
+        expected = pa.concat_tables([base, batch])
+        assert writer.lsm_scanner().to_table().sort_by("id") == expected
+        assert read_latest() == base
+
+        writer.flush()
+        assert read_latest() == expected
+        assert len(ds.mem_wal_shard_snapshots()[0].sstables) == 1
+        writer.flush()
+        assert len(ds.mem_wal_shard_snapshots()[0].sstables) == 1
+
+        writer.delete(pa.table({"id": [4]}))
+        writer.put(_lookup_table([5, 6], "second"))
+        assert read_latest() == expected
+        writer.flush()
+        assert read_latest() == pa.concat_tables(
+            [base, _lookup_table([5, 6], "second")]
+        )
+        assert ds.count_rows() == len(base)
+
+    with pytest.raises(OSError, match="already closed"):
+        writer.flush()
+
+
 def test_shard_writer_lsm_scanner_includes_own_sstables(tmp_path):
     ds_path = str(tmp_path / "base")
     shard_id = str(uuid.uuid4())
@@ -1444,6 +1480,15 @@ def _fenced_writer(tmp_path):
     fenced.put(_lookup_table([1], "input"))
     # A second writer on the same shard fences the first one.
     return fenced, ds.mem_wal_writer(shard_id)
+
+
+def test_shard_writer_flush_reports_fencing(tmp_path):
+    fenced, successor = _fenced_writer(tmp_path)
+    with successor:
+        with pytest.raises(OSError, match="Writer fenced"):
+            fenced.flush()
+        with pytest.raises(OSError, match="Writer fenced"):
+            fenced.close()
 
 
 @pytest.mark.parametrize(
