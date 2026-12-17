@@ -779,29 +779,40 @@ manifests from Lance 0.16 and earlier can contain. A plan holds at most
 <p>Use <code>Scanner::plan_aggregate_splits</code> for <code>COUNT(*)</code>, <code>COUNT(column)</code>,
 <code>SUM</code>, <code>MIN</code>, <code>MAX</code> and <code>AVG</code>, with or without <code>GROUP BY</code>. The byte cap
 counts files needed by the group keys, aggregate inputs and filters.
-Other scan split restrictions still apply. Aggregates with multi-argument
-<code>DISTINCT</code> or <code>ORDER BY</code> are unsupported. Floating-point sums and means
-can round differently across splits.</p>
+Other scan split restrictions still apply. Aggregates with <code>ORDER BY</code>
+are unsupported. Floating-point sums and means can round differently
+across splits.</p>
 <p>Each worker opens the same dataset version and configures the same
 scanner. It sends every batch from <code>execute_aggregate_split</code> to the
 coordinator, which calls <code>merge</code> once for the whole plan. For example,
 a group with values <code>[2, 4]</code> on one worker and <code>[12]</code> on another has
 a total of 18 and a mean of 6. The intermediate batches carry the sum
 and count needed to compute that mean.</p>
-<p>You can mix ordinary aggregates with single-argument <code>DISTINCT</code> measures.
+<p>You can mix ordinary aggregates with <code>DISTINCT</code> measures.
 For example, if two workers see <code>[2, 4, 2]</code> and <code>[4, 12]</code> in one group,
 <code>SUM(price)</code> returns 24. The distinct values are <code>2</code>, <code>4</code> and <code>12</code>, so
 <code>COUNT(DISTINCT price)</code> returns 3, <code>SUM(DISTINCT price)</code> returns 18 and
 <code>AVG(DISTINCT price)</code> returns 6. Each measure applies its own filter
 before deduplication.</p>
+<p><code>COUNT(DISTINCT shop, customer)</code> counts each pair once per group across
+all workers. A row contributes only if every argument is non-null.
+For example, <code>COUNT(DISTINCT shop, customer) FILTER (WHERE paid)</code> counts
+a pair if at least one of its rows has <code>paid = true</code>. Passing a single
+struct to <code>COUNT(DISTINCT ...)</code> counts a non-null struct even when one of
+its fields is null. These rules also apply to single-stage scans.</p>
+<p>Use <code>AggregateExpr::builder().count_distinct_columns("shop", "customer", [])</code>
+for two columns. Pass additional columns in the last argument, for example
+<code>["day"]</code> to count distinct triples. Other distinct aggregates take one
+argument. Tuple keys cannot contain Arrow unions, <code>FixedSizeBinary(0)</code>
+or fixed-size lists of length zero.</p>
 <p>As in a single scan, <code>DISTINCT</code> compares values after type conversion.
 For example, <code>AVG</code> converts integers to <code>Float64</code>, so two large integers
 above 2^53 can count as one value. <code>AVG(DISTINCT duration)</code> and averages
 of decimals with a negative scale are unsupported.</p>
 <p>For distinct counts, sums and means, workers send unique values to
 the coordinator. Memory use and network traffic grow with the number
-of distinct values per group and measure. Split caps only limit the
-input. <code>MIN</code> and <code>MAX</code> send just the extrema.</p>
+and size of distinct values or tuples per group and measure. Split caps
+only limit the input. <code>MIN</code> and <code>MAX</code> send just the extrema.</p>
 <div class="language-rust highlight"><pre><span></span><code><span id="__span-37-1"><a id="__codelineno-37-1" name="__codelineno-37-1" href="#__codelineno-37-1"></a><span class="k">use</span><span class="w"> </span><span class="n">futures</span><span class="p">::{</span><span class="n">stream</span><span class="p">,</span><span class="w"> </span><span class="n">StreamExt</span><span class="p">,</span><span class="w"> </span><span class="n">TryStreamExt</span><span class="p">};</span>
 </span><span id="__span-37-2"><a id="__codelineno-37-2" name="__codelineno-37-2" href="#__codelineno-37-2"></a><span class="k">use</span><span class="w"> </span><span class="n">lance</span><span class="p">::</span><span class="n">dataset</span><span class="p">::</span><span class="n">scanner</span><span class="p">::{</span><span class="n">AggregateExpr</span><span class="p">,</span><span class="w"> </span><span class="n">SplitOptions</span><span class="p">};</span>
 </span><span id="__span-37-3"><a id="__codelineno-37-3" name="__codelineno-37-3" href="#__codelineno-37-3"></a>
