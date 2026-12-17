@@ -7651,7 +7651,7 @@ async fn cross_dataset_adoption_target_base_and_unregistered_external_policy() {
     std::fs::write(&ext_file, b"unregistered-ext").unwrap();
     let mut blobs = BlobArrayBuilder::new(1);
     blobs
-        .push_uri(&url::Url::from_file_path(&ext_file).unwrap().to_string())
+        .push_uri(url::Url::from_file_path(&ext_file).unwrap().as_str())
         .unwrap();
     let allow_p = WriteParams {
         allow_external_blob_outside_bases: true,
