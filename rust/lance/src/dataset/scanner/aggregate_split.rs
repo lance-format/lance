@@ -8,10 +8,12 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::functions_aggregate::{
+    array_agg::ArrayAgg,
     average::Avg,
     count::Count,
     first_last::{FirstValue, LastValue},
     min_max::{Max, Min},
+    string_agg::StringAgg,
     sum::Sum,
 };
 use datafusion::logical_expr::Expr;
@@ -99,9 +101,8 @@ impl Scanner {
     /// Plan a distributed [`Self::aggregate`] using the caps and pruning of
     /// [`Self::plan_splits`]. Supports COUNT, SUM, MIN, MAX and AVG with optional
     /// grouping and `DISTINCT`. `COUNT(DISTINCT a, b, ...)` counts unique tuples
-    /// in which every argument is non-null. Other distinct aggregates take one
-    /// argument. Tuple keys cannot contain Arrow unions or zero-width fixed-size
-    /// binary or list types.
+    /// in which every argument is non-null. Tuple keys cannot contain Arrow
+    /// unions or zero-width fixed-size binary or list types.
     ///
     /// As in a single scan, these functions validate an internal `ORDER BY`
     /// but do not sort their inputs. A null sort key does not exclude a row.
@@ -113,6 +114,13 @@ impl Scanner {
     /// for reproducible results. `IGNORE NULLS` skips null values, not null
     /// sort keys. Sort keys cannot contain Arrow unions. Ordering the whole
     /// scan remains unsupported.
+    ///
+    /// `ARRAY_AGG` and `STRING_AGG` also require `ORDER BY`. Workers send
+    /// values and sort keys so the coordinator can interleave rows from
+    /// different splits. Arrays keep nulls unless you specify `IGNORE NULLS`.
+    /// Strings skip nulls and use a literal delimiter (null means empty).
+    /// With `DISTINCT`, the only sort key must be the value expression.
+    /// Memory use can grow with every row in a group.
     ///
     /// Exact `DISTINCT` counts, sums and means exchange sets of values per group
     /// and measure. Split caps do not bound state size or merge memory. Values
@@ -127,7 +135,9 @@ impl Scanner {
     /// # use futures::{stream, StreamExt, TryStreamExt};
     /// # use lance::{Dataset, Result};
     /// # use lance::dataset::scanner::{AggregateExpr, SplitOptions};
-    /// use lance::deps::datafusion::functions_aggregate::{average::avg, first_last::last_value};
+    /// use lance::deps::datafusion::functions_aggregate::{
+    ///     array_agg::array_agg, average::avg, first_last::last_value,
+    /// };
     /// use lance::deps::datafusion::logical_expr::{ExprFunctionExt, col};
     /// # async fn example(dataset: &Dataset) -> Result<()> {
     /// let mut scan = dataset.scan();
@@ -136,6 +146,7 @@ impl Scanner {
     ///     vec![col("category")],
     ///     vec![
     ///         last_value(col("price"), order.clone()).alias("last_price"),
+    ///         array_agg(col("price")).order_by(order.clone()).build()?.alias("prices"),
     ///         avg(col("price")).order_by(order).build()?.alias("mean"),
     ///     ],
     /// ))?;
@@ -239,6 +250,14 @@ impl Scanner {
                 }
                 continue;
             }
+            if implementation.is::<ArrayAgg>() || implementation.is::<StringAgg>() {
+                if function.params.order_by.is_empty() {
+                    return Err(Error::not_supported(format!(
+                        "cannot split aggregate {expr}: ARRAY_AGG and STRING_AGG require ORDER BY"
+                    )));
+                }
+                continue;
+            }
             if !(implementation.is::<Count>()
                 || implementation.is::<Sum>()
                 || implementation.is::<Min>()
@@ -246,7 +265,7 @@ impl Scanner {
                 || implementation.is::<Avg>())
             {
                 return Err(Error::not_supported(format!(
-                    "cannot split aggregate {expr}: expected COUNT, SUM, MIN, MAX, AVG, or ordered FIRST_VALUE or LAST_VALUE"
+                    "cannot split aggregate {expr}: expected COUNT, SUM, MIN, MAX, AVG, or ordered FIRST_VALUE, LAST_VALUE, ARRAY_AGG or STRING_AGG"
                 )));
             }
             if function.params.distinct && arity > 1 && !implementation.is::<Count>() {
