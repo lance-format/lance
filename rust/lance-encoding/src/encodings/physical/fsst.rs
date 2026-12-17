@@ -15,8 +15,12 @@
 //!
 //! FSST encoding is transparent.
 
+use std::sync::Arc;
+
 use arrow_array::OffsetSizeTrait;
-use fsst::fsst::FsstDecompressor;
+use fsst::fsst::{FSST_SYMBOL_TABLE_SIZE, FsstDecompressor, TrainedCompressor};
+use futures::{FutureExt, future::BoxFuture, future::join_all};
+use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, Result};
 
 use crate::{
@@ -31,7 +35,7 @@ use crate::{
             fullzip::{PerValueCompressor, PerValueDataBlock},
             miniblock::{MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor},
         },
-        physical::block::BufferCompressor,
+        physical::block::{BufferCompressor, chunk_bounds},
     },
     format::{
         EncodingUtils,
@@ -316,14 +320,105 @@ impl FsstMiniBlockEncoder {
     }
 }
 
-impl MiniBlockCompressor for FsstMiniBlockEncoder {
-    fn compress(
+/// A miniblock page at least this large compresses its values in parallel ranges
+/// under one symbol table. FSST costs several times more CPU per byte than block
+/// compression, so it splits pages well below the block compressors' threshold,
+/// and its stitching copies only the compressed output.
+const PARALLEL_MIN_BYTES: usize = 2 * 1024 * 1024;
+/// Each parallel range gets at least this many input bytes.
+const PARALLEL_MIN_CHUNK_BYTES: usize = 512 * 1024;
+
+fn parallel_ranges(data: &DataBlock) -> usize {
+    match data {
+        DataBlock::VariableWidth(block) if block.data.len() >= PARALLEL_MIN_BYTES => {
+            get_num_compute_intensive_cpus().min(block.data.len() / PARALLEL_MIN_CHUNK_BYTES)
+        }
+        _ => 1,
+    }
+}
+
+impl FsstCompressed {
+    /// Produces exactly what [`Self::fsst_compress`] does, compressing `ranges`
+    /// value ranges concurrently on the CPU pool.
+    async fn fsst_compress_parallel<T>(data: VariableWidthBlock, ranges: usize) -> Result<Self>
+    where
+        T: OffsetSizeTrait,
+    {
+        let data = Arc::new(data);
+        let train_data = data.clone();
+        let (symbol_table, compressor, offsets) = spawn_cpu(move || -> Result<_> {
+            let mut symbol_table = vec![0_u8; FSST_SYMBOL_TABLE_SIZE];
+            let offsets = train_data.offsets.borrow_to_typed_slice::<T>();
+            let compressor = TrainedCompressor::train(
+                &mut symbol_table,
+                train_data.data.as_ref(),
+                offsets.as_ref(),
+            )?;
+            Ok((symbol_table, compressor, offsets))
+        })
+        .await?;
+        let Some(compressor) = compressor else {
+            let data = Arc::unwrap_or_clone(data);
+            return spawn_cpu(move || Self::fsst_compress(DataBlock::VariableWidth(data))).await;
+        };
+
+        let compressor = Arc::new(compressor);
+        let bounds = chunk_bounds(offsets.as_ref(), ranges);
+        let parts = join_all(bounds.windows(2).map(|window| {
+            let (lo, hi) = (window[0], window[1]);
+            let compressor = compressor.clone();
+            let data = data.clone();
+            let offsets = offsets.clone();
+            spawn_cpu(move || -> Result<_> {
+                Ok(compressor.compress_range(data.data.as_ref(), &offsets[lo..=hi])?)
+            })
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+
+        let (bits_per_offset, num_values) = (data.bits_per_offset, data.num_values);
+        drop(data);
+        let (values, offsets) = spawn_cpu(move || -> Result<_> {
+            let mut values = Vec::with_capacity(parts.iter().map(|(part, _)| part.len()).sum());
+            let mut offsets = Vec::with_capacity(num_values as usize + 1);
+            offsets.push(T::zero());
+            for (part, part_offsets) in parts {
+                let base = values.len();
+                values.extend_from_slice(&part);
+                for offset in &part_offsets[1..] {
+                    offsets.push(T::from_usize(base + offset.as_usize()).ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "FSST output of {} bytes does not fit in {}-bit offsets",
+                            base + offset.as_usize(),
+                            bits_per_offset
+                        ))
+                    })?);
+                }
+            }
+            Ok((values, offsets))
+        })
+        .await?;
+
+        Ok(Self {
+            data: VariableWidthBlock {
+                data: LanceBuffer::reinterpret_vec(values),
+                bits_per_offset,
+                offsets: LanceBuffer::reinterpret_vec(offsets),
+                num_values,
+                block_info: BlockInfo::new(),
+            },
+            symbol_table,
+        })
+    }
+}
+
+impl FsstMiniBlockEncoder {
+    fn compress_fsst_output(
         &self,
         context: MiniBlockCompressionContext,
-        data: DataBlock,
+        compressed: FsstCompressed,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
-        let compressed = FsstCompressed::fsst_compress(data)?;
-
         let data_block = DataBlock::VariableWidth(compressed.data);
 
         // compress the fsst compressed data using `BinaryMiniBlockEncoder`
@@ -337,6 +432,42 @@ impl MiniBlockCompressor for FsstMiniBlockEncoder {
             binary_miniblock_compressed,
             EncodingUtils::fsst(binary_array_encoding, compressed.symbol_table),
         ))
+    }
+}
+
+impl MiniBlockCompressor for FsstMiniBlockEncoder {
+    fn compress(
+        &self,
+        context: MiniBlockCompressionContext,
+        data: DataBlock,
+    ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
+        let compressed = FsstCompressed::fsst_compress(data)?;
+        self.compress_fsst_output(context, compressed)
+    }
+
+    fn prefers_async(&self, page: &DataBlock) -> bool {
+        parallel_ranges(page) > 1
+    }
+
+    fn compress_async(
+        self: Arc<Self>,
+        context: MiniBlockCompressionContext,
+        page: DataBlock,
+    ) -> BoxFuture<'static, Result<(MiniBlockCompressed, CompressiveEncoding)>> {
+        async move {
+            let ranges = parallel_ranges(&page);
+            let compressed = match page {
+                DataBlock::VariableWidth(data) if ranges > 1 && data.bits_per_offset == 32 => {
+                    FsstCompressed::fsst_compress_parallel::<i32>(data, ranges).await?
+                }
+                DataBlock::VariableWidth(data) if ranges > 1 && data.bits_per_offset == 64 => {
+                    FsstCompressed::fsst_compress_parallel::<i64>(data, ranges).await?
+                }
+                page => return spawn_cpu(move || self.compress(context, page)).await,
+            };
+            spawn_cpu(move || self.compress_fsst_output(context, compressed)).await
+        }
+        .boxed()
     }
 }
 
@@ -802,13 +933,17 @@ impl MiniBlockDecompressor for FsstMiniBlockDecompressor {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use arrow_array::StringArray;
     use fsst::fsst::{FSST_SYMBOL_TABLE_SIZE, compress, decompress};
     use lance_core::Error;
     use lance_datagen::{ByteCount, RowCount};
 
-    use super::{FsstBlockEncoder, FsstMiniBlockDecompressor, map_fsst_error};
+    use super::{
+        FsstBlockEncoder, FsstCompressed, FsstMiniBlockDecompressor, FsstMiniBlockEncoder,
+        PARALLEL_MIN_BYTES, map_fsst_error,
+    };
     use crate::{
         buffer::LanceBuffer,
         compression::{
@@ -816,10 +951,47 @@ mod tests {
             MiniBlockDecompressor, PlanarDecompressionStrategy,
         },
         data::DataBlock,
+        encodings::logical::primitive::miniblock::{
+            MiniBlockCompressionContext, MiniBlockCompressor,
+        },
         encodings::physical::{binary::BinaryMiniBlockDecompressor, value::ValueDecompressor},
         format::{EncodingUtils, metadata},
         testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data},
     };
+
+    #[tokio::test]
+    async fn a_large_miniblock_page_compresses_in_parallel_to_the_serial_bytes() {
+        let values = (0..60_000)
+            .map(|i| format!("passage {i} discussing topic {} in some detail", i % 101))
+            .collect::<Vec<_>>();
+        let page = DataBlock::from_array(StringArray::from(values));
+        let DataBlock::VariableWidth(block) = &page else {
+            unreachable!()
+        };
+        assert!(block.data.len() >= PARALLEL_MIN_BYTES);
+
+        let serial = FsstCompressed::fsst_compress(page.clone()).unwrap();
+        let parallel = FsstCompressed::fsst_compress_parallel::<i32>(block.clone(), 4)
+            .await
+            .unwrap();
+        assert_eq!(parallel.symbol_table, serial.symbol_table);
+        assert_eq!(parallel.data.data, serial.data.data);
+        assert_eq!(parallel.data.offsets, serial.data.offsets);
+
+        let encoder = Arc::new(FsstMiniBlockEncoder::default());
+        let context = MiniBlockCompressionContext::new(0, true, true);
+        let (serial, serial_encoding) = encoder.compress(context, page.clone()).unwrap();
+        let (parallel, parallel_encoding) =
+            encoder.clone().compress_async(context, page).await.unwrap();
+
+        assert_eq!(parallel_encoding, serial_encoding);
+        assert_eq!(parallel.data, serial.data);
+        assert_eq!(parallel.num_values, serial.num_values);
+        assert_eq!(
+            format!("{:?}", parallel.chunks),
+            format!("{:?}", serial.chunks)
+        );
+    }
 
     #[test]
     fn fsst_block_preserves_empty_items_and_uses_the_standard_variable_header() {
