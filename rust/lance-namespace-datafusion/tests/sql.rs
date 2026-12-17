@@ -540,3 +540,59 @@ async fn missing_table_in_default_schema_is_not_an_error() -> DFResult<()> {
     );
     Ok(())
 }
+
+/// Tables a schema has not loaded yet are still listed, so `SHOW TABLES` and
+/// `information_schema.tables` see every table of the namespace.
+#[tokio::test]
+async fn information_schema_lists_unqueried_tables() -> DFResult<()> {
+    use datafusion::prelude::SessionConfig;
+
+    let ns = setup_test_context().await?;
+    let root: Arc<dyn LanceNamespace> = Arc::new(
+        DirectoryNamespaceBuilder::new(ns.root_dir.path().to_string_lossy().to_string())
+            .manifest_enabled(true)
+            .dir_listing_enabled(true)
+            .build()
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?,
+    );
+    let ctx = SessionBuilder::new()
+        .with_root(NamespaceLevel::from_root(root))
+        .with_config(SessionConfig::new().with_information_schema(true))
+        .build()
+        .await?;
+
+    let batches = ctx
+        .sql(
+            "SELECT table_catalog, table_schema, table_name FROM information_schema.tables \
+             WHERE table_schema <> 'information_schema' \
+             ORDER BY table_catalog, table_schema, table_name",
+        )
+        .await?
+        .collect()
+        .await?;
+    let mut tables = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            tables.push(
+                (0..3)
+                    .map(|i| col::<StringArray>(batch, i).value(row).to_string())
+                    .collect::<Vec<_>>()
+                    .join("."),
+            );
+        }
+    }
+    assert_eq!(
+        tables,
+        vec![
+            "retail.sales.customers",
+            "retail.sales.orders",
+            "wholesale.sales2.orders2",
+        ]
+    );
+
+    let schema = ctx.catalog("retail").unwrap().schema("sales").unwrap();
+    assert!(schema.table_exist("orders"));
+    assert!(!schema.table_exist("no_such_table"));
+    Ok(())
+}

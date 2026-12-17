@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use datafusion::catalog::SchemaProvider;
 use datafusion::datasource::TableProvider;
 use datafusion::error::Result;
@@ -21,13 +21,25 @@ use lance_namespace::error::NamespaceError;
 #[derive(Debug, Clone)]
 pub struct LanceSchemaProvider {
     ns_level: NamespaceLevel,
+    /// Names of the tables in the namespace when this provider was created.
+    ///
+    /// Note: like the catalogs' schema lists, this may become stale over time.
+    /// A table created later is still loaded on demand by [`Self::table`].
+    table_names: DashSet<String>,
     tables: DashMap<String, Arc<LanceTableProvider>>,
 }
 
 impl LanceSchemaProvider {
     pub async fn try_new(namespace: NamespaceLevel) -> Result<Self> {
+        let table_names = namespace
+            .tables()
+            .await
+            .map_err(to_datafusion_error)?
+            .into_iter()
+            .collect();
         Ok(Self {
             ns_level: namespace,
+            table_names,
             tables: DashMap::new(),
         })
     }
@@ -45,6 +57,7 @@ impl LanceSchemaProvider {
         };
         let dataset = Arc::new(dataset);
         let table_provider = Arc::new(LanceTableProvider::new(dataset, false, false));
+        self.table_names.insert(table_name.to_string());
         self.tables
             .insert(table_name.to_string(), Arc::clone(&table_provider));
         Ok(Some(table_provider as Arc<dyn TableProvider>))
@@ -66,9 +79,9 @@ fn is_table_not_found(error: &lance::Error) -> bool {
 #[async_trait]
 impl SchemaProvider for LanceSchemaProvider {
     fn table_names(&self) -> Vec<String> {
-        self.tables
+        self.table_names
             .iter()
-            .map(|entry| entry.key().clone())
+            .map(|name| name.key().clone())
             .collect()
     }
 
@@ -94,6 +107,6 @@ impl SchemaProvider for LanceSchemaProvider {
     }
 
     fn table_exist(&self, name: &str) -> bool {
-        self.tables.contains_key(name)
+        self.table_names.contains(name)
     }
 }
