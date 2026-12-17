@@ -182,6 +182,37 @@ def test_batch_search_with_arrow_queries(vector_dataset, arrow_queries):
 
 @pytest.mark.parametrize(
     "query_type",
+    [pa.list_(pa.float32()), pa.large_list(pa.float32()), pa.list_(pa.float32(), 2)],
+    ids=["list", "large_list", "fixed_size_list"],
+)
+def test_scanner_snapshots_only_the_query_slice(vector_dataset, query_type):
+    values = np.zeros((64, 2), dtype=np.float32)
+    values[:2] = QUERIES
+    values[10:12] = QUERIES
+    queries = pa.FixedSizeListArray.from_arrays(values.ravel(), 2).cast(query_type)
+    scanner = vector_dataset.scanner(
+        nearest={
+            "column": "vector",
+            "q": queries.slice(10, 2),
+            "k": 1,
+            "use_index": False,
+            "refine_column": "refine",
+            "refine_q": queries.slice(0, 2),
+            "refine_metric": "l2",
+            "refine_factor": 2,
+        }
+    )
+    assert scanner.to_table()["id"].to_pylist() == [2, 3]
+
+    values[:] = 0
+    for name in ("q", "refine_q"):
+        saved = scanner._snapshot["_nearest"][name]
+        assert saved.to_pylist() == QUERIES
+        assert saved.values.buffers()[1].size == values[:2].nbytes
+
+
+@pytest.mark.parametrize(
+    "query_type",
     [pa.list_(pa.float64()), pa.large_list(pa.float64()), pa.list_(pa.float64(), 2)],
     ids=["list", "large_list", "fixed_size_list"],
 )
