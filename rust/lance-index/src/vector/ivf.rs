@@ -3,6 +3,7 @@
 
 //! IVF - Inverted File Index
 
+use lance_linalg::distance::l2::F32L2Kernel;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -16,7 +17,9 @@ use tracing::instrument;
 use crate::vector::bq::builder::RabitQuantizer;
 use crate::vector::bq::transform::RQTransformer;
 use crate::vector::ivf::transform::PartitionTransformer;
-use crate::vector::kmeans::{compute_partitions_arrow_array, kmeans_find_partitions_arrow_array};
+use crate::vector::kmeans::{
+    compute_partitions_arrow_array_with_l2, kmeans_find_partitions_arrow_array,
+};
 use crate::vector::{pq::ProductQuantizer, transform::Transformer};
 
 use super::flat::transform::FlatTransformer;
@@ -189,6 +192,7 @@ pub struct IvfTransformer {
 
     /// Metric type to compute pair-wise vector distance.
     distance_type: DistanceType,
+    f32_l2: F32L2Kernel,
 }
 
 impl IvfTransformer {
@@ -201,6 +205,7 @@ impl IvfTransformer {
         Self {
             centroids,
             distance_type: metric_type,
+            f32_l2: F32L2Kernel::Standard,
             transforms,
         }
     }
@@ -209,6 +214,21 @@ impl IvfTransformer {
         centroids: FixedSizeListArray,
         distance_type: DistanceType,
         vector_column: &str,
+    ) -> Self {
+        Self::new_partition_transformer_with_l2(
+            centroids,
+            distance_type,
+            vector_column,
+            F32L2Kernel::Standard,
+        )
+    }
+
+    /// Use the enclosing build's pairwise reduction for partition assignment.
+    pub fn new_partition_transformer_with_l2(
+        centroids: FixedSizeListArray,
+        distance_type: DistanceType,
+        vector_column: &str,
+        f32_l2: F32L2Kernel,
     ) -> Self {
         let mut transforms: Vec<Arc<dyn Transformer>> =
             vec![Arc::new(super::transform::Flatten::new(vector_column))];
@@ -223,13 +243,16 @@ impl IvfTransformer {
         };
         transforms.push(Arc::new(KeepFiniteVectors::new(vector_column)));
 
-        let partition_transform = Arc::new(PartitionTransformer::new(
+        let partition_transform = Arc::new(PartitionTransformer::new_with_l2(
             centroids.clone(),
             distance_type,
             vector_column,
+            f32_l2,
         ));
         transforms.push(partition_transform);
-        Self::new(centroids, distance_type, transforms)
+        let mut transformer = Self::new(centroids, distance_type, transforms);
+        transformer.f32_l2 = f32_l2;
+        transformer
     }
 
     pub fn new_flat(
@@ -238,7 +261,31 @@ impl IvfTransformer {
         vector_column: &str,
         range: Option<Range<u32>>,
     ) -> Self {
-        Self::new_flat_with_observer(centroids, distance_type, vector_column, range, None)
+        Self::new_flat_with_l2(
+            centroids,
+            distance_type,
+            vector_column,
+            range,
+            F32L2Kernel::Standard,
+        )
+    }
+
+    /// Use the enclosing build's pairwise reduction for partition assignment.
+    pub fn new_flat_with_l2(
+        centroids: FixedSizeListArray,
+        distance_type: DistanceType,
+        vector_column: &str,
+        range: Option<Range<u32>>,
+        f32_l2: F32L2Kernel,
+    ) -> Self {
+        Self::new_flat_with_l2_and_observer(
+            centroids,
+            distance_type,
+            vector_column,
+            range,
+            f32_l2,
+            None,
+        )
     }
 
     fn new_flat_with_observer(
@@ -248,53 +295,57 @@ impl IvfTransformer {
         range: Option<Range<u32>>,
         norm_observer: Option<Arc<norm_stats::NormStatsAccumulator>>,
     ) -> Self {
-        let mut transforms: Vec<Arc<dyn Transformer>> =
-            vec![Arc::new(super::transform::Flatten::new(vector_column))];
-
-        let dt = if distance_type == DistanceType::Cosine {
-            transforms.push(Arc::new(super::transform::NormalizeTransformer::new(
-                vector_column,
-            )));
-            MetricType::L2
-        } else {
-            distance_type
-        };
-        transforms.push(Arc::new(KeepFiniteVectors::new(vector_column)));
-
-        let ivf_transform = Arc::new(PartitionTransformer::new(
-            centroids.clone(),
-            dt,
+        Self::new_flat_with_l2_and_observer(
+            centroids,
+            distance_type,
             vector_column,
-        ));
-        transforms.push(ivf_transform);
+            range,
+            F32L2Kernel::Standard,
+            norm_observer,
+        )
+    }
 
+    fn new_flat_with_l2_and_observer(
+        centroids: FixedSizeListArray,
+        distance_type: DistanceType,
+        vector_column: &str,
+        range: Option<Range<u32>>,
+        f32_l2: F32L2Kernel,
+        norm_observer: Option<Arc<norm_stats::NormStatsAccumulator>>,
+    ) -> Self {
+        let mut transformer = Self::new_partition_transformer_with_l2(
+            centroids,
+            distance_type,
+            vector_column,
+            f32_l2,
+        );
         if let Some(range) = range {
-            transforms.push(Arc::new(transform::PartitionFilter::new(
-                PART_ID_COLUMN,
-                range,
-            )));
+            transformer
+                .transforms
+                .push(Arc::new(transform::PartitionFilter::new(
+                    PART_ID_COLUMN,
+                    range,
+                )));
         }
 
         if let Some(observer) = norm_observer {
-            let stage = if dt == DistanceType::Dot {
+            let stage = if transformer.distance_type == DistanceType::Dot {
                 norm_stats::VectorNormStatsObserver::with_centroids(
                     vector_column,
-                    centroids.clone(),
+                    transformer.centroids.clone(),
                     observer,
                 )
             } else {
                 norm_stats::VectorNormStatsObserver::new(vector_column, observer)
             };
-            transforms.push(Arc::new(stage));
+            transformer.transforms.push(Arc::new(stage));
         }
 
-        transforms.push(Arc::new(FlatTransformer::new(vector_column)));
+        transformer
+            .transforms
+            .push(Arc::new(FlatTransformer::new(vector_column)));
 
-        // Keep the converted metric, like the sibling constructors: the chain
-        // above normalized for cosine and assigns with L2, so the transformer's
-        // own `find_partitions` and `compute_partitions` have to measure the
-        // same way.
-        Self::new(centroids, dt, transforms)
+        transformer
     }
 
     /// Create a IVF_PQ struct.
@@ -523,10 +574,13 @@ impl IvfTransformer {
 
     #[inline]
     pub fn compute_partitions(&self, data: &FixedSizeListArray) -> Result<UInt32Array> {
-        Ok(
-            compute_partitions_arrow_array(&self.centroids, data, self.distance_type)
-                .map(|(part_ids, _)| part_ids.into())?,
+        Ok(compute_partitions_arrow_array_with_l2(
+            &self.centroids,
+            data,
+            self.distance_type,
+            self.f32_l2,
         )
+        .map(|(part_ids, _)| part_ids.into())?)
     }
 
     pub fn find_partitions(

@@ -1253,6 +1253,60 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_row_id_index_reuses_warm_spilled_sequences_after_delete() -> Result<()> {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let batch = sequence_batch(0..48);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 8,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        dataset
+            .update_config([
+                (SPILL_ROW_LINEAGE_CONFIG_KEY, "true"),
+                (INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, "0"),
+            ])
+            .await?;
+        compact(&mut dataset, 16).await;
+
+        // A cold index build should leave the sequence cache empty.
+        let mut dataset = Dataset::open(dir.as_str()).await?;
+        let store = dataset.object_store(None).await?;
+        let before = get_row_id_index(&dataset).await?.unwrap();
+        let fragments = &dataset.manifest().fragments;
+        assert_eq!(fragments.len(), 3);
+        for fragment in fragments.iter() {
+            assert!(matches!(fragment.row_id_meta, Some(RowIdMeta::Column)));
+            store.io_stats_incremental();
+            load_row_id_sequence(&dataset, fragment).await?;
+            assert!(store.io_stats_incremental().read_iops > 0);
+        }
+
+        dataset.delete("id = 1").await?;
+        for fragment in dataset.get_fragments() {
+            fragment.get_deletion_vector().await?;
+        }
+        // Only the deletion vector changed. Rebuild the index for this snapshot
+        // without rereading the cached row IDs or reusing stale visibility.
+        store.io_stats_incremental();
+        let after = get_row_id_index(&dataset).await?.unwrap();
+        let reads = store.io_stats_incremental();
+        assert!(before.get(1)?.is_some());
+        assert_eq!(after.get(1)?, None);
+        for id in [2, 17, 40] {
+            assert!(before.get(id)?.is_some());
+            assert_eq!(after.get(id)?, before.get(id)?);
+        }
+        assert_eq!(reads.read_iops, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_visibility_retries_spilled_row_id_read() {
         let batch = sequence_batch(0..8);
         let directory = lance_core::utils::tempfile::TempStrDir::default();

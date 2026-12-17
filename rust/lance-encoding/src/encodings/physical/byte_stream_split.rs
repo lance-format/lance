@@ -554,7 +554,29 @@ impl ByteStreamSplitDecompressor {
 }
 
 impl MiniBlockDecompressor for ByteStreamSplitDecompressor {
+    fn allocates_output(&self) -> bool {
+        true
+    }
+
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
+        self.decompress_range(data, num_values, 0..num_values)
+    }
+
+    fn decompress_range(
+        &self,
+        data: Vec<LanceBuffer>,
+        num_values: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<DataBlock> {
+        if range.start > range.end || range.end > num_values {
+            return Err(lance_core::Error::corrupt_file_named(
+                "byte-stream-split",
+                format!(
+                    "mini-block selection {:?} exceeds {} values in chunk",
+                    range, num_values
+                ),
+            ));
+        }
         if num_values == 0 {
             return Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
                 data: LanceBuffer::empty(),
@@ -602,26 +624,113 @@ impl MiniBlockDecompressor for ByteStreamSplitDecompressor {
             ));
         }
 
-        let mut output: Vec<u8> = Vec::with_capacity(total_bytes);
-        // SAFETY: `input_buffer` has length `total_bytes == num_values_usize * bytes_per_value`
-        // and `output` has capacity `total_bytes`. `unsplit_streams` writes every byte in
-        // `0..total_bytes` before `set_len`.
+        let selected_values = range.end - range.start;
+        if selected_values == 0 {
+            return Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+                data: LanceBuffer::empty(),
+                bits_per_value: self.bits_per_value as u64,
+                num_values: 0,
+                block_info: BlockInfo::new(),
+            }));
+        }
+
+        let range_start = range.start as usize;
+        let selected_usize = selected_values as usize;
+        let output_bytes = selected_usize * bytes_per_value;
+        let mut output: Vec<u8> = Vec::with_capacity(output_bytes);
+        // SAFETY: `input_buffer` has length `num_values_usize * bytes_per_value`,
+        // `range_start + selected_usize <= num_values_usize` with `selected_usize > 0`,
+        // and `output` has capacity `output_bytes == selected_usize * bytes_per_value`.
+        // `unsplit_streams_range` reads only within `input_buffer` and writes every byte
+        // in `0..output_bytes` before `set_len`.
         unsafe {
-            unsplit_streams(
-                input_buffer.as_ptr(),
+            unsplit_streams_range(
+                input_buffer.as_ptr().add(range_start),
                 output.as_mut_ptr(),
+                selected_usize,
                 num_values_usize,
                 bytes_per_value,
             );
-            output.set_len(total_bytes);
+            output.set_len(output_bytes);
         }
 
         Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
             data: LanceBuffer::from(output),
             bits_per_value: self.bits_per_value as u64,
-            num_values,
+            num_values: selected_values,
             block_info: BlockInfo::new(),
         }))
+    }
+
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        Some((|| {
+            if row_idx >= num_values {
+                return Err(lance_core::Error::corrupt_file_named(
+                    "byte-stream-split",
+                    format!(
+                        "row index {} exceeds {} values in chunk",
+                        row_idx, num_values
+                    ),
+                ));
+            }
+            let bytes_per_value = self.bytes_per_value();
+            if out.len() != bytes_per_value {
+                return Err(lance_core::Error::invalid_input_source(
+                    format!(
+                        "ByteStreamSplit single-value output expects {} bytes, got {}",
+                        bytes_per_value,
+                        out.len()
+                    )
+                    .into(),
+                ));
+            }
+            if buffers.len() != 1 {
+                return Err(lance_core::Error::invalid_input_source(
+                    format!(
+                        "ByteStreamSplit decompression expects 1 buffer, but got {}",
+                        buffers.len()
+                    )
+                    .into(),
+                ));
+            }
+            let num_values_usize = usize::try_from(num_values).map_err(|_| {
+                lance_core::Error::invalid_input_source(
+                    format!("ByteStreamSplit value count {num_values} overflows usize").into(),
+                )
+            })?;
+            let total_bytes = num_values_usize
+                .checked_mul(bytes_per_value)
+                .ok_or_else(|| {
+                    lance_core::Error::invalid_input_source(
+                        format!(
+                            "ByteStreamSplit byte length overflows usize for {num_values} values"
+                        )
+                        .into(),
+                    )
+                })?;
+            let src = buffers[0];
+            if src.len() != total_bytes {
+                return Err(lance_core::Error::invalid_input_source(
+                    format!(
+                        "Expected {} bytes for decompression, but got {}",
+                        total_bytes,
+                        src.len()
+                    )
+                    .into(),
+                ));
+            }
+            let row = row_idx as usize;
+            for (j, byte) in out.iter_mut().enumerate() {
+                *byte = src[j * num_values_usize + row];
+            }
+            Ok(())
+        })())
     }
 
     fn decoded_size_bytes(&self, num_values: u64) -> Option<u64> {
@@ -670,23 +779,31 @@ unsafe fn split_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes_p
     }
 }
 
-/// Reassembles `num_values` elements of `bytes_per_value` (`2`, `4`, or `8`) bytes into
-/// `dst` from `bytes_per_value` contiguous byte streams in `src`.
+/// Reassembles `count` elements of `bytes_per_value` (`2`, `4`, or `8`) bytes into
+/// `dst` from `bytes_per_value` strided byte streams starting at `src` (separated by
+/// `stream_stride` bytes).
 ///
 /// # Safety
 ///
-/// `src` must be valid for reads of `num_values * bytes_per_value` bytes, `dst` must be
-/// valid for non-overlapping writes of `num_values * bytes_per_value` bytes, and
-/// `bytes_per_value` must be `2`, `4`, or `8`.
+/// `count > 0`, `count <= stream_stride`, `src.add(j * stream_stride)` must be valid for
+/// reads of `count` bytes for each `j in 0..bytes_per_value`, `dst` must be valid for
+/// non-overlapping writes of `count * bytes_per_value` bytes, and `bytes_per_value` must
+/// be `2`, `4`, or `8`.
 #[inline]
-unsafe fn unsplit_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes_per_value: usize) {
+unsafe fn unsplit_streams_range(
+    src: *const u8,
+    dst: *mut u8,
+    count: usize,
+    stream_stride: usize,
+    bytes_per_value: usize,
+) {
     #[cfg(target_arch = "x86_64")]
     {
         if CpuFeatures::host().contains(CpuFeatures::AVX2) {
             match bytes_per_value {
-                2 => return x86_64_avx2::unsplit_w2(src, dst, num_values),
-                4 => return x86_64_avx2::unsplit_w4(src, dst, num_values),
-                8 => return x86_64_avx2::unsplit_w8(src, dst, num_values),
+                2 => return x86_64_avx2::unsplit_w2(src, dst, count, stream_stride),
+                4 => return x86_64_avx2::unsplit_w4(src, dst, count, stream_stride),
+                8 => return x86_64_avx2::unsplit_w8(src, dst, count, stream_stride),
                 _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
             }
         }
@@ -694,9 +811,9 @@ unsafe fn unsplit_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes
     #[cfg(target_arch = "aarch64")]
     {
         match bytes_per_value {
-            2 => aarch64_neon::unsplit_w2(src, dst, num_values),
-            4 => aarch64_neon::unsplit_w4(src, dst, num_values),
-            8 => aarch64_neon::unsplit_w8(src, dst, num_values),
+            2 => aarch64_neon::unsplit_w2(src, dst, count, stream_stride),
+            4 => aarch64_neon::unsplit_w4(src, dst, count, stream_stride),
+            8 => aarch64_neon::unsplit_w8(src, dst, count, stream_stride),
             _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
         }
     }
@@ -704,9 +821,9 @@ unsafe fn unsplit_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes
     // scalar fallback is unreachable there and must not be compiled.
     #[cfg(not(target_arch = "aarch64"))]
     match bytes_per_value {
-        2 => unsplit_scalar_range::<2>(src, dst, num_values, 0),
-        4 => unsplit_scalar_range::<4>(src, dst, num_values, 0),
-        8 => unsplit_scalar_range::<8>(src, dst, num_values, 0),
+        2 => unsplit_scalar_range::<2>(src, dst, count, stream_stride, 0),
+        4 => unsplit_scalar_range::<4>(src, dst, count, stream_stride, 0),
+        8 => unsplit_scalar_range::<8>(src, dst, count, stream_stride, 0),
         _ => unreachable!("ByteStreamSplit only supports 2, 4, or 8 byte values"),
     }
 }
@@ -730,13 +847,14 @@ unsafe fn split_scalar_range<const WIDTH: usize>(
 unsafe fn unsplit_scalar_range<const WIDTH: usize>(
     src: *const u8,
     dst: *mut u8,
-    num_values: usize,
+    count: usize,
+    stream_stride: usize,
     start: usize,
 ) {
-    for i in start..num_values {
+    for i in start..count {
         let dst_val = dst.add(i * WIDTH);
         for j in 0..WIDTH {
-            *dst_val.add(j) = *src.add(j * num_values + i);
+            *dst_val.add(j) = *src.add(j * stream_stride + i);
         }
     }
 }
@@ -783,12 +901,17 @@ mod x86_64_avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn unsplit_w2(src: *const u8, dst: *mut u8, num_values: usize) {
+    pub(super) unsafe fn unsplit_w2(
+        src: *const u8,
+        dst: *mut u8,
+        count: usize,
+        stream_stride: usize,
+    ) {
         let src0 = src;
-        let src1 = src.add(num_values);
+        let src1 = src.add(stream_stride);
 
         let mut i = 0usize;
-        while i + 32 <= num_values {
+        while i + 32 <= count {
             let s0 = _mm256_loadu_si256(src0.add(i).cast::<__m256i>());
             let s1 = _mm256_loadu_si256(src1.add(i).cast::<__m256i>());
 
@@ -809,7 +932,7 @@ mod x86_64_avx2 {
             i += 32;
         }
 
-        unsplit_scalar_range::<2>(src, dst, num_values, i);
+        unsplit_scalar_range::<2>(src, dst, count, stream_stride, i);
     }
 
     #[target_feature(enable = "avx2")]
@@ -862,14 +985,19 @@ mod x86_64_avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn unsplit_w4(src: *const u8, dst: *mut u8, num_values: usize) {
+    pub(super) unsafe fn unsplit_w4(
+        src: *const u8,
+        dst: *mut u8,
+        count: usize,
+        stream_stride: usize,
+    ) {
         let src0 = src;
-        let src1 = src.add(num_values);
-        let src2 = src.add(num_values * 2);
-        let src3 = src.add(num_values * 3);
+        let src1 = src.add(stream_stride);
+        let src2 = src.add(stream_stride * 2);
+        let src3 = src.add(stream_stride * 3);
 
         let mut i = 0usize;
-        while i + 32 <= num_values {
+        while i + 32 <= count {
             let s0 = _mm256_loadu_si256(src0.add(i).cast::<__m256i>());
             let s1 = _mm256_loadu_si256(src1.add(i).cast::<__m256i>());
             let s2 = _mm256_loadu_si256(src2.add(i).cast::<__m256i>());
@@ -906,7 +1034,7 @@ mod x86_64_avx2 {
             i += 32;
         }
 
-        unsplit_scalar_range::<4>(src, dst, num_values, i);
+        unsplit_scalar_range::<4>(src, dst, count, stream_stride, i);
     }
 
     #[target_feature(enable = "avx2")]
@@ -1019,17 +1147,22 @@ mod x86_64_avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn unsplit_w8(src: *const u8, dst: *mut u8, num_values: usize) {
+    pub(super) unsafe fn unsplit_w8(
+        src: *const u8,
+        dst: *mut u8,
+        count: usize,
+        stream_stride: usize,
+    ) {
         let mut i = 0usize;
-        while i + 32 <= num_values {
+        while i + 32 <= count {
             let s0 = _mm256_loadu_si256(src.add(i).cast::<__m256i>());
-            let s1 = _mm256_loadu_si256(src.add(num_values + i).cast::<__m256i>());
-            let s2 = _mm256_loadu_si256(src.add(num_values * 2 + i).cast::<__m256i>());
-            let s3 = _mm256_loadu_si256(src.add(num_values * 3 + i).cast::<__m256i>());
-            let s4 = _mm256_loadu_si256(src.add(num_values * 4 + i).cast::<__m256i>());
-            let s5 = _mm256_loadu_si256(src.add(num_values * 5 + i).cast::<__m256i>());
-            let s6 = _mm256_loadu_si256(src.add(num_values * 6 + i).cast::<__m256i>());
-            let s7 = _mm256_loadu_si256(src.add(num_values * 7 + i).cast::<__m256i>());
+            let s1 = _mm256_loadu_si256(src.add(stream_stride + i).cast::<__m256i>());
+            let s2 = _mm256_loadu_si256(src.add(stream_stride * 2 + i).cast::<__m256i>());
+            let s3 = _mm256_loadu_si256(src.add(stream_stride * 3 + i).cast::<__m256i>());
+            let s4 = _mm256_loadu_si256(src.add(stream_stride * 4 + i).cast::<__m256i>());
+            let s5 = _mm256_loadu_si256(src.add(stream_stride * 5 + i).cast::<__m256i>());
+            let s6 = _mm256_loadu_si256(src.add(stream_stride * 6 + i).cast::<__m256i>());
+            let s7 = _mm256_loadu_si256(src.add(stream_stride * 7 + i).cast::<__m256i>());
 
             let p01_lo = _mm256_unpacklo_epi8(s0, s1);
             let p01_hi = _mm256_unpackhi_epi8(s0, s1);
@@ -1047,7 +1180,7 @@ mod x86_64_avx2 {
             i += 32;
         }
 
-        unsplit_scalar_range::<8>(src, dst, num_values, i);
+        unsplit_scalar_range::<8>(src, dst, count, stream_stride, i);
     }
 }
 
@@ -1070,14 +1203,19 @@ mod aarch64_neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn unsplit_w2(src: *const u8, dst: *mut u8, num_values: usize) {
+    pub(super) unsafe fn unsplit_w2(
+        src: *const u8,
+        dst: *mut u8,
+        count: usize,
+        stream_stride: usize,
+    ) {
         let mut i = 0usize;
-        while i + 16 <= num_values {
-            let streams = uint8x16x2_t(vld1q_u8(src.add(i)), vld1q_u8(src.add(num_values + i)));
+        while i + 16 <= count {
+            let streams = uint8x16x2_t(vld1q_u8(src.add(i)), vld1q_u8(src.add(stream_stride + i)));
             vst2q_u8(dst.add(i * 2), streams);
             i += 16;
         }
-        unsplit_scalar_range::<2>(src, dst, num_values, i);
+        unsplit_scalar_range::<2>(src, dst, count, stream_stride, i);
     }
 
     #[target_feature(enable = "neon")]
@@ -1095,19 +1233,24 @@ mod aarch64_neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn unsplit_w4(src: *const u8, dst: *mut u8, num_values: usize) {
+    pub(super) unsafe fn unsplit_w4(
+        src: *const u8,
+        dst: *mut u8,
+        count: usize,
+        stream_stride: usize,
+    ) {
         let mut i = 0usize;
-        while i + 16 <= num_values {
+        while i + 16 <= count {
             let streams = uint8x16x4_t(
                 vld1q_u8(src.add(i)),
-                vld1q_u8(src.add(num_values + i)),
-                vld1q_u8(src.add(num_values * 2 + i)),
-                vld1q_u8(src.add(num_values * 3 + i)),
+                vld1q_u8(src.add(stream_stride + i)),
+                vld1q_u8(src.add(stream_stride * 2 + i)),
+                vld1q_u8(src.add(stream_stride * 3 + i)),
             );
             vst4q_u8(dst.add(i * 4), streams);
             i += 16;
         }
-        unsplit_scalar_range::<4>(src, dst, num_values, i);
+        unsplit_scalar_range::<4>(src, dst, count, stream_stride, i);
     }
 
     #[target_feature(enable = "neon")]
@@ -1131,17 +1274,22 @@ mod aarch64_neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn unsplit_w8(src: *const u8, dst: *mut u8, num_values: usize) {
+    pub(super) unsafe fn unsplit_w8(
+        src: *const u8,
+        dst: *mut u8,
+        count: usize,
+        stream_stride: usize,
+    ) {
         let mut i = 0usize;
-        while i + 16 <= num_values {
+        while i + 16 <= count {
             let s0 = vld1q_u8(src.add(i));
-            let s1 = vld1q_u8(src.add(num_values + i));
-            let s2 = vld1q_u8(src.add(num_values * 2 + i));
-            let s3 = vld1q_u8(src.add(num_values * 3 + i));
-            let s4 = vld1q_u8(src.add(num_values * 4 + i));
-            let s5 = vld1q_u8(src.add(num_values * 5 + i));
-            let s6 = vld1q_u8(src.add(num_values * 6 + i));
-            let s7 = vld1q_u8(src.add(num_values * 7 + i));
+            let s1 = vld1q_u8(src.add(stream_stride + i));
+            let s2 = vld1q_u8(src.add(stream_stride * 2 + i));
+            let s3 = vld1q_u8(src.add(stream_stride * 3 + i));
+            let s4 = vld1q_u8(src.add(stream_stride * 4 + i));
+            let s5 = vld1q_u8(src.add(stream_stride * 5 + i));
+            let s6 = vld1q_u8(src.add(stream_stride * 6 + i));
+            let s7 = vld1q_u8(src.add(stream_stride * 7 + i));
 
             let lo = uint8x16x4_t(
                 vzip1q_u8(s0, s4),
@@ -1160,7 +1308,7 @@ mod aarch64_neon {
             vst4q_u8(dst.add(i * 8 + 64), hi);
             i += 16;
         }
-        unsplit_scalar_range::<8>(src, dst, num_values, i);
+        unsplit_scalar_range::<8>(src, dst, count, stream_stride, i);
     }
 }
 
@@ -1567,6 +1715,7 @@ mod tests {
                             split.as_ptr(),
                             unsplit.as_mut_ptr(),
                             num_values,
+                            num_values,
                             0,
                         );
                     }
@@ -1576,6 +1725,7 @@ mod tests {
                             split.as_ptr(),
                             unsplit.as_mut_ptr(),
                             num_values,
+                            num_values,
                             0,
                         );
                     }
@@ -1584,6 +1734,7 @@ mod tests {
                         unsplit_scalar_range::<8>(
                             split.as_ptr(),
                             unsplit.as_mut_ptr(),
+                            num_values,
                             num_values,
                             0,
                         );
@@ -1820,5 +1971,143 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Internal { .. }));
         assert!(err.to_string().contains("injected bss compression failure"));
+    }
+
+    #[test]
+    fn test_bss_decompress_range_single_fixed_and_allocates_output() {
+        for bits_per_value in [16usize, 32, 64] {
+            let width = bits_per_value / 8;
+            let num_values = 103u64;
+            let raw: Vec<u8> = (0..(num_values as usize * width))
+                .map(|i| ((i * 37 + 11) % 251) as u8)
+                .collect();
+            let block = DataBlock::FixedWidth(FixedWidthDataBlock {
+                data: LanceBuffer::from(raw.clone()),
+                bits_per_value: bits_per_value as u64,
+                num_values,
+                block_info: BlockInfo::new(),
+            });
+            let encoder = ByteStreamSplitEncoder::new(bits_per_value);
+            let (compressed, _) = encoder
+                .compress(MiniBlockCompressionContext::new(0, true, true), block)
+                .unwrap();
+            let chunk = &compressed.chunks[0];
+            let chunk_values = chunk.num_values(0, compressed.num_values);
+            assert_eq!(chunk_values, num_values);
+            let chunk_buf = compressed.data[0].slice_with_length(0, chunk.buffer_sizes[0] as usize);
+            let input_start = chunk_buf.as_ptr() as usize;
+            let input_end = input_start + chunk_buf.len();
+
+            let decompressor = ByteStreamSplitDecompressor::new(bits_per_value);
+            assert!(decompressor.allocates_output());
+
+            // Check `decompress_range` across scalar, SIMD-aligned, and odd-tail sub-ranges.
+            let ranges = [
+                0..0,
+                19..19,
+                num_values..num_values,
+                0..1,
+                1..2,
+                (num_values - 1)..num_values,
+                3..10,
+                5..21,
+                7..24,
+                1..33,
+                13..46,
+                17..82,
+                0..num_values,
+            ];
+            for r in ranges {
+                let decoded = decompressor
+                    .decompress_range(vec![chunk_buf.clone()], num_values, r.clone())
+                    .unwrap();
+                let DataBlock::FixedWidth(fw) = decoded else {
+                    panic!("expected FixedWidthDataBlock");
+                };
+                assert_eq!(fw.bits_per_value, bits_per_value as u64);
+                assert_eq!(fw.num_values, r.end - r.start);
+                assert_eq!(
+                    fw.data.as_ref(),
+                    &raw[r.start as usize * width..r.end as usize * width],
+                    "width={width} range={r:?}"
+                );
+                let arrow_buf = fw.data.into_buffer();
+                assert_eq!(arrow_buf.capacity(), arrow_buf.len());
+                if !arrow_buf.is_empty() {
+                    let ptr = arrow_buf.as_ptr() as usize;
+                    assert!(ptr < input_start || ptr >= input_end);
+                }
+            }
+
+            // Check `decompress_single_fixed` matches every single row with zero allocation.
+            let mut single = vec![0u8; width];
+            for row in 0..num_values {
+                decompressor
+                    .decompress_single_fixed(&[chunk_buf.as_ref()], num_values, row, &mut single)
+                    .expect("BSS must support decompress_single_fixed")
+                    .unwrap();
+                assert_eq!(
+                    single.as_slice(),
+                    &raw[row as usize * width..(row as usize + 1) * width],
+                    "width={width} row={row}"
+                );
+            }
+
+            // Error contracts: out-of-bounds range, out-of-bounds single row, bad out len, short buf.
+            for bad in [
+                num_values..(num_values + 1),
+                std::ops::Range { start: 10, end: 5 },
+                0..(num_values + 1),
+            ] {
+                let err = decompressor
+                    .decompress_range(vec![chunk_buf.clone()], num_values, bad)
+                    .unwrap_err();
+                assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+            }
+            let err = decompressor
+                .decompress_single_fixed(&[chunk_buf.as_ref()], num_values, num_values, &mut single)
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+
+            let mut wrong_out = vec![0u8; width + 1];
+            let err = decompressor
+                .decompress_single_fixed(&[chunk_buf.as_ref()], num_values, 0, &mut wrong_out)
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+            let err = decompressor
+                .decompress_single_fixed(
+                    &[&chunk_buf.as_ref()[..width]],
+                    num_values,
+                    0,
+                    &mut single,
+                )
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+            // Wrapped inside GeneralMiniBlockDecompressor (Zstd) must propagate `allocates_output`
+            // and return exact sub-ranges.
+            let zstd_cfg = CompressionConfig::new(CompressionScheme::Zstd, None);
+            let mut zstd_bytes = Vec::new();
+            GeneralBufferCompressor::get_compressor(zstd_cfg)
+                .unwrap()
+                .compress(chunk_buf.as_ref(), &mut zstd_bytes)
+                .unwrap();
+            let general_dec = GeneralMiniBlockDecompressor::new(
+                Box::new(ByteStreamSplitDecompressor::new(bits_per_value)),
+                zstd_cfg,
+            );
+            assert!(general_dec.allocates_output());
+            let sub = general_dec
+                .decompress_range(vec![LanceBuffer::from(zstd_bytes)], num_values, 11..45)
+                .unwrap();
+            let DataBlock::FixedWidth(sub_fw) = sub else {
+                panic!("expected FixedWidthDataBlock");
+            };
+            assert_eq!(sub_fw.data.as_ref(), &raw[11 * width..45 * width]);
+        }
     }
 }

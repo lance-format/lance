@@ -5,7 +5,9 @@
 
 mod selection;
 pub use selection::load_segments_with_index_name;
-pub(crate) use selection::{ResolvedFtsIndex, resolve_named_fts_index};
+pub(crate) use selection::{
+    ResolvedFtsIndex, load_fts_tokenizer_params, resolve_named_fts_index, withdrawn_fts_definitions,
+};
 
 use std::{
     any::Any,
@@ -1152,7 +1154,7 @@ fn single_segment_keeps_row_addresses(
     }
     match staged.and_then(|plans| plans.get(uuid)) {
         None | Some(SegmentRemappingPlan::Identity) => true,
-        Some(SegmentRemappingPlan::Translate { .. })
+        Some(SegmentRemappingPlan::V0Merge(_) | SegmentRemappingPlan::Translate { .. })
         | Some(SegmentRemappingPlan::MissingCoverage(_)) => false,
     }
 }

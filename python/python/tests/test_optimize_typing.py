@@ -20,7 +20,13 @@ def test_compaction_json_types(tmp_path: Path) -> None:
     )
     plan = Compaction.plan(
         dataset,
-        {"target_rows_per_fragment": 4, "num_threads": 1, "data_cache_bytes": None},
+        {
+            "target_rows_per_fragment": 4,
+            "num_threads": 1,
+            "data_cache_bytes": None,
+            "commit_message": None,
+            "transaction_properties": None,
+        },
     )
 
     # Annotated locals pin the JSON helpers' return types in ty.
@@ -45,3 +51,13 @@ def test_compaction_json_types(tmp_path: Path) -> None:
 
     cleanup_result: None = dataset.optimize.cleanup_frag_reuse_index()
     assert cleanup_result is None
+
+    metrics = Compaction.commit(
+        dataset,
+        [restored_result],
+        options={
+            "commit_message": "Typed commit",
+            "transaction_properties": {"k": "v"},
+        },
+    )
+    assert metrics.fragments_added == 1

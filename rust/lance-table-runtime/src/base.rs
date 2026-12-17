@@ -11,7 +11,7 @@ use lance_io::object_store::{
     ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, ObjectStoreRegistry,
     StorageOptions, StorageOptionsAccessor, WrappingObjectStore, is_local_storage_uri,
     is_same_registered_base_authority, is_same_storage_authority, parse_base_scoped_key,
-    storage_prefix_match,
+    storage_prefix_match, uri_to_url,
 };
 use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manifest};
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
@@ -171,6 +171,73 @@ impl TableStorage {
              `allow_external_blob_outside_bases=true` for trusted legacy tables.",
             base_path.path, self.uri
         )))
+    }
+
+    pub(crate) async fn nested_managed_base_error(
+        &self,
+        base: &BasePath,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .nested_managed_base(base)
+            .await?
+            .map(|(_, reason)| reason))
+    }
+
+    // A nested base necessarily has the primary store's identity.
+    pub(crate) async fn nested_managed_base(
+        &self,
+        base: &BasePath,
+    ) -> Result<Option<(Path, String)>> {
+        // An independent provider need not be installed when a base is registered.
+        // Compare schemes before asking the registry to extract its path.
+        let scheme = crate::blob::managed::storage_scheme(self.object_store.scheme());
+        let mut url = uri_to_url(&base.path)?;
+        if scheme != crate::blob::managed::storage_scheme(url.scheme()) {
+            return Ok(None);
+        }
+        // The built-in Azure provider is registered for az and abfss. Resolve
+        // aliases only for this comparison, retaining the original URI for grants.
+        if matches!(url.scheme(), "abfs" | "azure") {
+            url.set_scheme("az")
+                .map_err(|_| Error::invalid_input(format!("Invalid Azure base {}", base.path)))?;
+        }
+        let path = ObjectStore::extract_path_from_uri(self.store_registry.clone(), url.as_str())?;
+        if path == self.base || (!path.prefix_matches(&self.base) && scheme != "file") {
+            return Ok(None);
+        }
+        // A new table can register an independent authority before the
+        // caller supplies read credentials for it. Comparing locations
+        // does not require opening or authorizing a read of that store.
+        let explicit = matching_base_params(&base.path, self.base_store_params.as_deref())?;
+        let scoped = if let Some(params) = &explicit {
+            // The registry strips scoped directives from explicit per-URI bindings.
+            Some(params.scoped_to_base(None))
+        } else if is_same_registered_base_authority(
+            &self.uri,
+            self.initial_storage_options(),
+            &base.path,
+        )? || scheme == "az"
+        {
+            // Only the prefix is computed. Never inherit a read grant across authorities.
+            self.store_params
+                .as_deref()
+                .map(|params| params.scoped_to_base(Some(base.id)))
+        } else {
+            return Ok(None);
+        };
+        let options = scoped.as_ref().and_then(|params| params.storage_options());
+        let prefix = self
+            .store_registry
+            .calculate_object_store_prefix(url.as_str(), options)?;
+        crate::blob::managed::nested_base_error(
+            &self.object_store,
+            &self.base,
+            base,
+            &prefix,
+            &path,
+        )
+        .await
+        .map(|reason| reason.map(|reason| (path, reason)))
     }
 
     pub(crate) fn validate_base_paths(&self, base_paths: &HashMap<u32, BasePath>) -> Result<()> {
@@ -801,5 +868,106 @@ pub async fn has_any_entry(object_store: &ObjectStore, prefix: &Path) -> Result<
         // return an empty listing. Neither has anything to protect.
         Err(e) if e.is_not_found() => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(all(test, feature = "azure"))]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[tokio::test]
+    async fn explicit_azure_base_ignores_scoped_account_override() {
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("account_name".into(), "account-a".into()),
+                    ("base_7.account_name".into(), "account-b".into()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let owner = "az://container/orders";
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let (store, root) = ObjectStore::from_uri_and_params(registry.clone(), owner, &params)
+            .await
+            .unwrap();
+        let storage = TableStorage::simple(store, root, owner)
+            .with_store_registry(registry)
+            .with_store_params(params.clone());
+        let base = BasePath::new(7, "az://container/orders/_blobs".into(), None, false);
+        assert!(
+            storage
+                .nested_managed_base_error(&base)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let storage = storage.with_base_store_params(HashMap::from([(base.path.clone(), params)]));
+        assert!(
+            storage
+                .nested_managed_base_error(&base)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[rstest]
+    #[case::same_account(
+        "abfss://container@account.dfs.core.windows.net/orders/_blobs",
+        None,
+        true
+    )]
+    #[case::different_account(
+        "abfss://container@other.dfs.core.windows.net/orders/_blobs",
+        None,
+        false
+    )]
+    #[case::abfs(
+        "abfs://container@account.dfs.core.windows.net/orders/_blobs",
+        None,
+        true
+    )]
+    #[case::azure("azure://container/orders/_blobs", None, true)]
+    #[case::scoped_account("az://container/orders/_blobs", Some("base_7.account_name"), false)]
+    #[case::another_base("az://container/orders/_blobs", Some("base_8.account_name"), true)]
+    #[tokio::test]
+    async fn managed_azure_base_identity(
+        #[case] uri: &str,
+        #[case] override_key: Option<&str>,
+        #[case] nested: bool,
+    ) {
+        let mut options = HashMap::from([("account_name".into(), "account".into())]);
+        if let Some(key) = override_key {
+            options.insert(key.into(), "other".into());
+        }
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        let owner = "az://container/orders";
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let (store, root) = ObjectStore::from_uri_and_params(registry.clone(), owner, &params)
+            .await
+            .unwrap();
+        let storage = TableStorage::simple(store, root, owner)
+            .with_store_registry(registry)
+            .with_store_params(params);
+        let base = BasePath::new(7, uri.into(), None, false);
+        assert_eq!(
+            storage
+                .nested_managed_base_error(&base)
+                .await
+                .unwrap()
+                .is_some(),
+            nested
+        );
+        if !uri.starts_with("az:") {
+            assert!(storage.resolve_base_binding(&base).is_err());
+        }
     }
 }

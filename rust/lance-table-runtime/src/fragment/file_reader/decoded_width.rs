@@ -2,18 +2,76 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
 use arrow_schema::DataType;
+use itertools::Itertools;
 use lance_core::cache::{CacheKey, LanceCache};
 use lance_core::datatypes::{Field, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use lance_io::ReadBatchParams;
 
-use crate::read_budget::WidthProjection;
+use crate::fragment::FileFragment;
+use crate::read_budget::{DecodedColumnWidths, WidthProjection};
+
+impl FileFragment {
+    /// Collect resident full-file measurements without resolving new stores or opening files.
+    ///
+    /// ```
+    /// # use lance_table_runtime::FileFragment;
+    /// # use lance_core::datatypes::Schema;
+    /// # fn example(fragment: &FileFragment, projection: &Schema) {
+    /// let widths = fragment.cached_decoded_column_widths(projection);
+    /// # }
+    /// ```
+    pub fn cached_decoded_column_widths(&self, projection: &Schema) -> DecodedColumnWidths {
+        let mut widths = DecodedColumnWidths::default();
+        let context = self.read_context();
+        let storage = context.storage();
+        let bases = context.base_paths();
+        let keys: Vec<_> = projection
+            .fields
+            .iter()
+            .filter(|field| may_need_width(field))
+            .map(|field| ColumnWidthKey(WidthProjection::new(field)))
+            .collect();
+        // Structural files can map only the leaves of a struct. Any mapped
+        // child identifies a candidate, but only the exact projection can hit.
+        let fields: HashMap<_, _> = keys
+            .iter()
+            .flat_map(|key| key.0.field_ids.iter().map(move |id| (*id, key)))
+            .collect();
+        for file in &self.metadata.files {
+            let mut projected = file
+                .fields
+                .iter()
+                .filter_map(|id| fields.get(id).copied())
+                .unique_by(|key| key.0.field_ids[0])
+                .peekable();
+            if projected.peek().is_none() {
+                continue;
+            }
+            let Some(store) = storage.resolved_object_store(file.base_id, bases) else {
+                continue;
+            };
+            let Ok(directory) = storage.data_file_dir_for_base(file.base_id, bases) else {
+                continue;
+            };
+            let cache = storage
+                .metadata_cache
+                .file_metadata_cache(&file.path_in(directory, &store));
+            for key in projected {
+                if let Some(width) = cache.try_get_immediate_with_key(key) {
+                    widths.insert_projection(key.0.clone(), width.0);
+                }
+            }
+        }
+        widths
+    }
+}
 
 #[derive(Debug)]
 struct ColumnWidthKey(WidthProjection);

@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use crate::Dataset;
 use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
+#[cfg(test)]
+use crate::index::frag_reuse::load_frag_reuse_index_details;
 use crate::index::frag_reuse::{
     build_frag_reuse_index_metadata, decode_frag_reuse_ledger_from_content,
-    load_frag_reuse_index_details, load_raw_frag_reuse_content,
+    load_raw_frag_reuse_content,
 };
 use crate::index::loading::DatasetIndexInternalExt;
 use lance_core::{Error, Result};
@@ -20,12 +22,13 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
 #[cfg(test)]
 use lance_table::io::manifest::read_manifest_indexes;
-use lance_table::system_index::frag_reuse::retention::compute_v0_retention;
+use lance_table::system_index::frag_reuse::history::{
+    FragReuseHistory, HistoryFormat, RetentionContext,
+};
 #[cfg(test)]
 use lance_table::system_index::frag_reuse::retention::{
     is_index_remap_caught_up, reuse_chain_frag_bitmap,
 };
-use lance_table_runtime::frag_reuse::history::trimmable_versions;
 use lance_table_runtime::frag_reuse::{
     SUPERSEDED_PRUNE_PROPERTY, SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP,
     TaggedTrimOutcome,
@@ -145,77 +148,28 @@ pub async fn cleanup_frag_reuse_index(dataset: &mut Dataset) -> lance_core::Resu
         return Ok(());
     };
 
-    if dataset.manifest.uses_stable_row_ids() && frag_reuse_index_meta.index_version == 0 {
-        return cleanup_stable_row_id_history(dataset, frag_reuse_index_meta, &indices).await;
-    }
-
-    // Hard fork by index_version: tagged histories trim per transition in
-    // fresh code below, while the v0 path stays exactly as it was.
-    if frag_reuse_index_meta.index_version != 0 {
+    let format = HistoryFormat::of(
+        frag_reuse_index_meta.index_version,
+        dataset.manifest.uses_stable_row_ids(),
+    )?;
+    // A tagged history is trimmed through its own derivation, which also prunes
+    // superseded segments and rebases onto concurrent commits.
+    if format == HistoryFormat::Tagged {
         return cleanup_tagged_frag_reuse_index(dataset).await;
     }
 
-    let frag_reuse_details = load_frag_reuse_index_details(dataset, frag_reuse_index_meta).await?;
-
-    let retained = compute_v0_retention(&frag_reuse_details.versions, &indices);
-
-    let mut retained_versions = Vec::with_capacity(frag_reuse_details.versions.len());
-    let mut fragment_bitmaps = RoaringBitmap::new();
-    for (version, keep) in frag_reuse_details.versions.iter().zip(retained) {
-        if keep {
-            fragment_bitmaps.extend(version.new_frag_bitmap());
-            retained_versions.push(version.clone());
-        }
-    }
-
-    // Return early if there is nothing to cleanup
-    if retained_versions.len() == frag_reuse_details.versions.len() {
+    // Raw content, not `FragReuseIndexDetails`: decoding the details drops
+    // records this version cannot interpret, which must refuse the trim.
+    let content = load_raw_frag_reuse_content(dataset, frag_reuse_index_meta).await?;
+    let history = FragReuseHistory::decode(format, content.into())?;
+    let live_fragments = dataset.fragment_bitmap().as_ref();
+    let Some(trimmed) = history.trim(&RetentionContext::new(&indices, live_fragments))? else {
         return Ok(());
-    }
-
-    let frag_reuse_index_details = FragReuseIndexDetails {
-        versions: retained_versions,
     };
-
-    let new_index_meta = build_frag_reuse_index_metadata(
-        dataset,
-        Some(frag_reuse_index_meta),
-        frag_reuse_index_details,
-        fragment_bitmaps,
-    )
-    .await?;
-
-    let transaction = Transaction::new(
-        dataset.manifest.version,
-        Operation::CreateIndex {
-            new_indices: vec![new_index_meta],
-            removed_indices: vec![frag_reuse_index_meta.clone()],
-        },
-        None,
-    );
-
-    dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
-        .await?;
-
-    Ok(())
-}
-
-/// The stable-row-id cleanup: removes the versions [`trimmable_versions`] counts
-/// from the front of the history and keeps the rest, the entry included, as is.
-/// The commit validates the trim against the manifest it publishes.
-async fn cleanup_stable_row_id_history(
-    dataset: &mut Dataset,
-    frag_reuse_index_meta: &IndexMetadata,
-    indices: &[IndexMetadata],
-) -> Result<()> {
-    let details = load_frag_reuse_index_details(dataset, frag_reuse_index_meta).await?;
-    let trimmed = trimmable_versions(&details.versions, indices);
-    if trimmed == 0 {
-        return Ok(());
-    }
+    // The entry is kept even when every version is removed; the commit
+    // validates the trim against the manifest it publishes.
     let retained = FragReuseIndexDetails {
-        versions: details.versions[trimmed..].to_vec(),
+        versions: trimmed.legacy_versions().cloned().collect(),
     };
     let fragment_bitmap = retained.new_frag_bitmap();
     let new_index_meta = build_frag_reuse_index_metadata(
@@ -2120,11 +2074,53 @@ pub(crate) mod tests {
             .await
             .expect_err("corrupt FRI protobuf must return an error");
         assert!(
-            matches!(err, Error::IO { .. }),
-            "expected Error::IO, got: {err}"
+            matches!(err, Error::CorruptFile { .. }),
+            "expected Error::CorruptFile, got: {err}"
         );
         assert!(
             err.to_string().contains("failed to decode"),
+            "unexpected error message: {err}"
+        );
+
+        // Case 3: a record this version cannot interpret refuses the trim
+        // rather than being dropped from the rewritten history.
+        let (mut dataset, indices, fri_entry) = deferred_dataset_with_fri().await;
+        let details = load_frag_reuse_index_details(&dataset, &fri_entry)
+            .await
+            .unwrap();
+        let mut content =
+            pb::fragment_reuse_index_details::InlineContent::from(details.as_ref()).encode_to_vec();
+        prost::encoding::bytes::encode(9, &Vec::<u8>::new(), &mut content);
+        let mut value = Vec::new();
+        prost::encoding::bytes::encode(1, &content, &mut value);
+        let unknown_record_entry = IndexMetadata {
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "/lance.table.FragmentReuseIndexDetails".into(),
+                value,
+            })),
+            ..fri_entry
+        };
+        let patched = indices
+            .into_iter()
+            .map(|idx| {
+                if idx.name == FRAG_REUSE_INDEX_NAME {
+                    unknown_record_entry.clone()
+                } else {
+                    idx
+                }
+            })
+            .collect();
+        reader_tests::persist_fixture(&mut dataset, patched).await;
+
+        let err = cleanup_frag_reuse_index(&mut dataset)
+            .await
+            .expect_err("an unknown record must refuse the trim");
+        assert!(
+            matches!(err, Error::NotSupported { .. }),
+            "expected Error::NotSupported, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("field 9"),
             "unexpected error message: {err}"
         );
     }
@@ -2590,10 +2586,10 @@ pub(crate) mod tests {
         use lance_index::scalar::ScalarIndexParams;
         use lance_table::format::Fragment;
         use lance_table::format::pb::fragment_reuse_index_details as pb_fri;
-        use lance_table::system_index::frag_reuse::ledger::Mapping;
-        use lance_table::system_index::frag_reuse::retention::{
-            TrimElement, TrimRecord, compute_tagged_retention, split_trim_elements,
+        use lance_table::system_index::frag_reuse::history::{
+            FragReuseHistory, HistoryFormat, RetentionContext,
         };
+        use lance_table::system_index::frag_reuse::ledger::Mapping;
         use lance_table::transaction::RewriteGroup;
         use uuid::Uuid;
 
@@ -2602,825 +2598,6 @@ pub(crate) mod tests {
                 id,
                 physical_rows: 4,
                 num_deleted_rows: 0,
-            }
-        }
-
-        fn transition_element(sources: &[u64], destinations: &[u64]) -> TrimElement {
-            TrimElement {
-                raw: Vec::new(),
-                record: TrimRecord::Transition(pb_fri::Transition {
-                    sources: sources.iter().copied().map(digest).collect(),
-                    destinations: destinations.iter().copied().map(digest).collect(),
-                    mapping: Some(pb_fri::transition::Mapping::StablePartition(
-                        pb_fri::StablePartition {
-                            map_id: Uuid::new_v4().to_string(),
-                            map_size_bytes: 1,
-                            base_id: None,
-                        },
-                    )),
-                }),
-            }
-        }
-
-        fn legacy_element(dataset_version: u64, old: &[u64], new: &[u64]) -> TrimElement {
-            TrimElement {
-                raw: Vec::new(),
-                record: TrimRecord::LegacyVersion(super::reuse_version(dataset_version, old, new)),
-            }
-        }
-
-        fn named_index(name: &str, dataset_version: u64, covered: &[u32]) -> IndexMetadata {
-            let mut index = super::index_covering(dataset_version, covered);
-            index.name = name.into();
-            index
-        }
-
-        fn live(fragments: &[u32]) -> RoaringBitmap {
-            fragments.iter().copied().collect()
-        }
-
-        /// The per-transition retention rule (B1-B5, B7-B9): retain iff some
-        /// logical index still derives coverage from the transition's sources
-        /// while not directly covering every destination.
-        #[test]
-        fn transition_retention_rules() {
-            let elements = vec![transition_element(&[1, 2], &[5, 6])];
-            let retain = |indices: &[IndexMetadata]| {
-                compute_tagged_retention(
-                    &elements,
-                    indices,
-                    &live(&[3, 4, 5, 6]),
-                    crate::index::segment::index_is_usable,
-                )[0]
-            };
-
-            // B1: a disjoint index does not block the trim.
-            assert!(!retain(&[named_index("a_idx", 1, &[3, 4])]));
-            // B2: still deriving from the sources, destinations uncovered.
-            assert!(retain(&[named_index("a_idx", 1, &[1, 2])]));
-            // B3: partial drain (one destination still uncovered) retains.
-            assert!(retain(&[named_index("a_idx", 1, &[1, 5])]));
-            // B4: full direct coverage across the index's segments trims,
-            // even while another segment still lists the sources.
-            assert!(!retain(&[
-                named_index("a_idx", 1, &[1, 2]),
-                named_index("a_idx", 2, &[5, 6]),
-            ]));
-            // B5: segments rebuilt onto the destinations (sources gone) trim.
-            assert!(!retain(&[named_index("a_idx", 2, &[5, 6])]));
-            // B7: one index caught up, another still hanging off the sources.
-            assert!(retain(&[
-                named_index("a_idx", 2, &[5, 6]),
-                named_index("b_idx", 1, &[1]),
-            ]));
-            // B8/B9: no indices left, nothing pins the record.
-            assert!(!retain(&[]));
-            // A missing bitmap imposes no constraint (v0 leniency).
-            let mut no_bitmap = named_index("a_idx", 1, &[]);
-            no_bitmap.fragment_bitmap = None;
-            assert!(!retain(std::slice::from_ref(&no_bitmap)));
-            // ... but a sibling segment with a bitmap still pins it.
-            assert!(retain(&[no_bitmap, named_index("a_idx", 1, &[1])]));
-            // System indices are exempt.
-            assert!(!retain(&[named_index(FRAG_REUSE_INDEX_NAME, 1, &[1, 2])]));
-        }
-
-        /// B6: chain retention. A segment hanging off the head of a chain
-        /// pins every downstream hop its translation path traverses; hops
-        /// upstream of where the segment enters are not needed.
-        #[test]
-        fn chain_retention_closes_forward() {
-            let elements = vec![
-                transition_element(&[1], &[2]),
-                transition_element(&[2], &[3]),
-            ];
-            // Enters at the head: both hops retained.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 1, &[1])],
-                    &live(&[3]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true, true]
-            );
-            // Enters mid-chain: only the downstream hop retained.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 1, &[2])],
-                    &live(&[3]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![false, true]
-            );
-            // Fully retired: both trim together.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 2, &[3])],
-                    &live(&[3]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![false, false]
-            );
-        }
-
-        /// Chain retention traverses lifted legacy groups too, and a legacy
-        /// version retains at whole-version granularity.
-        #[test]
-        fn chain_retention_spans_legacy_versions() {
-            let elements = vec![
-                legacy_element(10, &[1], &[2]),
-                transition_element(&[2], &[3]),
-            ];
-            // A stale index over the legacy sources pins the version (exact
-            // v0 predicate) and, transitively, the downstream transition.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 5, &[1])],
-                    &live(&[3]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true, true]
-            );
-            // Caught up past the legacy version and rebuilt onto the final
-            // fragments: everything trims.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 11, &[3])],
-                    &live(&[3]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![false, false]
-            );
-
-            // Whole-version granularity: a version with two groups where a
-            // transition consumes the second group's output. An index pinning
-            // the FIRST group pins the version, whose second group then pins
-            // the downstream transition.
-            let elements = vec![
-                legacy_element(10, &[1, 5], &[2, 6]),
-                transition_element(&[6], &[7]),
-            ];
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 5, &[1])],
-                    &live(&[2, 7]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true, true]
-            );
-        }
-
-        /// A retired destination is settled for an index once every
-        /// destination of the record consuming it is settled, so a stable
-        /// partition followed by a compaction onto a directly covered fragment
-        /// releases both. Settlement is per index and counts only usable
-        /// segments.
-        #[rstest::rstest]
-        #[case::chain_settled_by_direct_coverage(
-            vec![
-                named_index("a_idx", 1, &[1, 3]),
-                named_index("a_idx", 1, &[2, 4]),
-                named_index("a_idx", 3, &[30]),
-            ],
-            &[3, 4, 30],
-            vec![false, false]
-        )]
-        #[case::other_index_lacks_final_coverage(
-            vec![
-                named_index("a_idx", 1, &[1, 3]),
-                named_index("a_idx", 1, &[2, 4]),
-                named_index("a_idx", 3, &[30]),
-                named_index("b_idx", 1, &[1, 2]),
-            ],
-            &[3, 4, 30],
-            vec![true, true]
-        )]
-        #[case::final_coverage_unusable(
-            vec![
-                named_index("a_idx", 1, &[1, 3]),
-                named_index("a_idx", 1, &[2, 4]),
-                {
-                    let mut unusable = named_index("a_idx", 3, &[30]);
-                    unusable.index_details = unusable_details();
-                    unusable
-                },
-            ],
-            &[3, 4, 30],
-            vec![true, true]
-        )]
-        #[case::final_destination_live_and_uncovered(
-            vec![named_index("a_idx", 1, &[1, 3]), named_index("a_idx", 1, &[2, 4])],
-            &[3, 4, 30],
-            vec![true, true]
-        )]
-        fn chain_retention_settles_retired_destinations(
-            #[case] indices: Vec<IndexMetadata>,
-            #[case] live_fragments: &[u32],
-            #[case] expected: Vec<bool>,
-        ) {
-            let elements = vec![
-                transition_element(&[1, 2], &[10]),
-                transition_element(&[10], &[30]),
-            ];
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &indices,
-                    &live(live_fragments),
-                    crate::index::segment::index_is_usable
-                ),
-                expected
-            );
-        }
-
-        /// A sibling destination that is live and not directly covered keeps
-        /// the transition, and the forward closure keeps the settled branch's
-        /// consumer with it.
-        #[test]
-        fn live_uncovered_sibling_destination_retains_chain() {
-            let elements = vec![
-                transition_element(&[1, 2], &[10, 11]),
-                transition_element(&[10], &[30]),
-            ];
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[
-                        named_index("a_idx", 1, &[1, 3]),
-                        named_index("a_idx", 1, &[2, 4]),
-                        named_index("a_idx", 3, &[30]),
-                    ],
-                    &live(&[3, 4, 11, 30]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true, true]
-            );
-        }
-
-        /// A retired destination that no record consumes had its rows
-        /// deleted, so it leads to no live fragment and the transition is
-        /// released.
-        #[test]
-        fn retired_destination_without_consumer_is_released() {
-            let elements = vec![transition_element(&[1, 2], &[10])];
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[
-                        named_index("a_idx", 1, &[1, 3]),
-                        named_index("a_idx", 1, &[2, 4]),
-                    ],
-                    &live(&[3, 4]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![false]
-            );
-        }
-
-        /// The settledness walk treats a lifted legacy group like any other
-        /// consumer, while the legacy version itself keeps the v0 predicate.
-        #[test]
-        fn settled_chain_passes_through_legacy_group() {
-            let elements = vec![
-                transition_element(&[1], &[2]),
-                legacy_element(10, &[2], &[3]),
-            ];
-            // Rebuilt past the legacy version onto its output: settled.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 11, &[1, 3])],
-                    &live(&[3]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![false, false]
-            );
-            // The legacy output is live and uncovered: the transition stays
-            // and the forward closure keeps the legacy version it feeds.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 11, &[1])],
-                    &live(&[3]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true, true]
-            );
-        }
-
-        /// Three hops fanning out to two leaves: every hop is released once
-        /// both leaves are covered, and one live uncovered leaf retains all of
-        /// them (the settled branch through the forward closure).
-        #[test]
-        fn three_hop_chain_settles_only_when_every_leaf_is_covered() {
-            let elements = vec![
-                transition_element(&[1], &[2]),
-                transition_element(&[2], &[3, 4]),
-                transition_element(&[3], &[5]),
-            ];
-            let retain = |covered_leaves: &[u32]| {
-                compute_tagged_retention(
-                    &elements,
-                    &[
-                        named_index("a_idx", 1, &[1]),
-                        named_index("a_idx", 2, covered_leaves),
-                    ],
-                    &live(&[4, 5]),
-                    crate::index::segment::index_is_usable,
-                )
-            };
-            assert_eq!(retain(&[4, 5]), vec![false, false, false]);
-            assert_eq!(retain(&[5]), vec![true, true, true]);
-        }
-
-        /// A consumer whose rows were all deleted has no destinations and is
-        /// settled, so it does not pin the transition producing its source.
-        #[test]
-        fn consumer_without_destinations_is_settled() {
-            let elements = vec![
-                transition_element(&[1, 2], &[10, 11]),
-                transition_element(&[11], &[]),
-                transition_element(&[10], &[30]),
-            ];
-            let retain = |indices: &[IndexMetadata]| {
-                compute_tagged_retention(
-                    &elements,
-                    indices,
-                    &live(&[30]),
-                    crate::index::segment::index_is_usable,
-                )
-            };
-            assert_eq!(
-                retain(&[
-                    named_index("a_idx", 1, &[1, 2]),
-                    named_index("a_idx", 3, &[30]),
-                ]),
-                vec![false, false, false]
-            );
-            assert_eq!(
-                retain(&[named_index("a_idx", 1, &[1, 2])]),
-                vec![true, true, true]
-            );
-        }
-
-        /// A segment storing only fragment 1 forces transition `1 -> 2` to walk
-        /// the retired descendants through all hops to the live leaf, on the
-        /// heap rather than the call stack. With a second segment storing the
-        /// leaf every transition is released; without it the first transition
-        /// is needed and its forward closure retains all of them.
-        #[test]
-        fn long_chain_settles_without_deep_recursion() {
-            const HOPS: u64 = 5_000;
-            let elements: Vec<TrimElement> = (1..=HOPS)
-                .map(|hop| transition_element(&[hop], &[hop + 1]))
-                .collect();
-            let leaf = (HOPS + 1) as u32;
-            let pinner = named_index("a_idx", 1, &[1]);
-            let retain = |indices: &[IndexMetadata]| {
-                compute_tagged_retention(
-                    &elements,
-                    indices,
-                    &live(&[leaf]),
-                    crate::index::segment::index_is_usable,
-                )
-            };
-            assert!(
-                retain(&[pinner.clone(), named_index("a_idx", 2, &[leaf])])
-                    .iter()
-                    .all(|kept| !kept)
-            );
-            assert!(retain(&[pinner]).iter().all(|kept| *kept));
-        }
-
-        /// A destination deleted outright releases its transition, while a
-        /// live sibling destination outside direct coverage keeps it.
-        #[test]
-        fn deleted_destination_releases_unless_sibling_is_live() {
-            let elements = vec![transition_element(&[1, 2], &[10, 11])];
-            let indices = [named_index("a_idx", 1, &[1]), named_index("a_idx", 1, &[2])];
-            let retain = |live_fragments: &[u32]| {
-                compute_tagged_retention(
-                    &elements,
-                    &indices,
-                    &live(live_fragments),
-                    crate::index::segment::index_is_usable,
-                )
-            };
-            assert_eq!(retain(&[]), vec![false]);
-            assert_eq!(retain(&[11]), vec![true]);
-        }
-
-        /// A fan-in with only some sources in provenance stays retained: a
-        /// later segment over the other sources may complete it.
-        #[test]
-        fn fan_in_with_partial_provenance_retains() {
-            let elements = vec![transition_element(&[1, 2], &[3])];
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 1, &[1])],
-                    &live(&[3]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true]
-            );
-        }
-
-        /// The walk stops at a usable segment's retired fragment, so the hop
-        /// upstream of it is released; an unusable segment does not stop it.
-        #[test]
-        fn walk_stops_at_directly_covered_retired_fragment() {
-            let elements = vec![
-                transition_element(&[1], &[2]),
-                transition_element(&[2], &[3]),
-            ];
-            let mut unusable = named_index("a_idx", 2, &[2]);
-            unusable.index_details = unusable_details();
-            let retain = |indices: &[IndexMetadata]| {
-                compute_tagged_retention(
-                    &elements,
-                    indices,
-                    &live(&[3]),
-                    crate::index::segment::index_is_usable,
-                )
-            };
-            assert_eq!(
-                retain(&[named_index("a_idx", 1, &[1]), named_index("a_idx", 2, &[2])]),
-                vec![false, true]
-            );
-            assert_eq!(
-                retain(&[named_index("a_idx", 1, &[1]), unusable]),
-                vec![true, true]
-            );
-        }
-
-        /// A pin several hops upstream of the live fragment retains every hop
-        /// between them; direct coverage of the live fragment releases all.
-        #[test]
-        fn upstream_pin_retains_every_hop_to_the_live_fragment() {
-            let elements = vec![
-                transition_element(&[1], &[2]),
-                transition_element(&[2], &[3]),
-                transition_element(&[3], &[4]),
-            ];
-            let retain = |indices: &[IndexMetadata]| {
-                compute_tagged_retention(
-                    &elements,
-                    indices,
-                    &live(&[4]),
-                    crate::index::segment::index_is_usable,
-                )
-            };
-            assert_eq!(
-                retain(&[named_index("a_idx", 1, &[1])]),
-                vec![true, true, true]
-            );
-            assert_eq!(
-                retain(&[named_index("a_idx", 1, &[1]), named_index("a_idx", 2, &[4])]),
-                vec![false, false, false]
-            );
-        }
-
-        /// A wide transition whose destinations are all live and directly
-        /// covered is released; one uncovered destination retains it.
-        #[test]
-        fn wide_transition_releases_only_when_every_destination_is_covered() {
-            const WIDTH: u64 = 32_768;
-            let sources: Vec<u64> = (1..=WIDTH).collect();
-            let destinations: Vec<u64> = (WIDTH + 1..=2 * WIDTH).collect();
-            let elements = vec![transition_element(&sources, &destinations)];
-            let source_ids: Vec<u32> = sources.iter().map(|&id| id as u32).collect();
-            let destination_ids: Vec<u32> = destinations.iter().map(|&id| id as u32).collect();
-            let live_fragments = live(&destination_ids);
-            let retain = |covered: &[u32]| {
-                compute_tagged_retention(
-                    &elements,
-                    &[
-                        named_index("a_idx", 1, &source_ids),
-                        named_index("a_idx", 2, covered),
-                    ],
-                    &live_fragments,
-                    crate::index::segment::index_is_usable,
-                )
-            };
-            assert_eq!(retain(&destination_ids), vec![false]);
-            assert_eq!(
-                retain(&destination_ids[..destination_ids.len() - 1]),
-                vec![true]
-            );
-        }
-
-        /// Two records naming the same destination are both walked; only the
-        /// one with a pin behind it is retained.
-        #[test]
-        fn duplicate_producers_are_both_walked() {
-            let elements = vec![
-                transition_element(&[1], &[5]),
-                transition_element(&[2], &[5]),
-            ];
-            let retain = |covered: &[u32]| {
-                compute_tagged_retention(
-                    &elements,
-                    &[named_index("a_idx", 1, covered)],
-                    &live(&[5]),
-                    crate::index::segment::index_is_usable,
-                )
-            };
-            assert_eq!(retain(&[1]), vec![true, false]);
-            assert_eq!(retain(&[2]), vec![false, true]);
-            assert_eq!(retain(&[1, 2]), vec![true, true]);
-        }
-
-        /// Deterministic linear congruential generator for generated histories.
-        struct Lcg(u64);
-
-        impl Lcg {
-            fn below(&mut self, bound: u64) -> u64 {
-                self.0 = self
-                    .0
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                (self.0 >> 33) % bound
-            }
-
-            fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
-                self.below(denominator) < numerator
-            }
-        }
-
-        struct GeneratedHistory {
-            elements: Vec<TrimElement>,
-            indices: Vec<IndexMetadata>,
-            live: RoaringBitmap,
-        }
-
-        /// A valid history: acyclic, each fragment produced at most once and
-        /// consumed at most once, ids never reused. Lifted legacy versions
-        /// come first; segments are random subsets of every fragment ever
-        /// named (so fan-ins get partial provenance), some unusable, some
-        /// without a bitmap.
-        fn generate_history(rng: &mut Lcg) -> GeneratedHistory {
-            let originals = 2 + rng.below(4);
-            let mut next_id = originals + 1;
-            let mut available: Vec<u64> = (1..next_id).collect();
-            let mut elements = Vec::new();
-            let mut tagged = false;
-            for position in 0..1 + rng.below(6) {
-                if available.is_empty() {
-                    break;
-                }
-                let source_count = 1 + rng.below(available.len().min(3) as u64);
-                let sources: Vec<u64> = (0..source_count)
-                    .map(|_| available.swap_remove(rng.below(available.len() as u64) as usize))
-                    .collect();
-                let destination_count = if rng.chance(1, 8) {
-                    0
-                } else {
-                    1 + rng.below(3)
-                };
-                let destinations: Vec<u64> = (next_id..next_id + destination_count).collect();
-                next_id += destination_count;
-                available.extend(&destinations);
-                tagged |= rng.chance(3, 4);
-                elements.push(if tagged {
-                    transition_element(&sources, &destinations)
-                } else {
-                    legacy_element(10 * (position + 1), &sources, &destinations)
-                });
-            }
-            let live = available
-                .iter()
-                .filter(|_| rng.chance(3, 4))
-                .map(|&id| id as u32)
-                .collect();
-            let indices = (0..rng.below(5))
-                .map(|_| {
-                    let name = if rng.chance(1, 3) { "b_idx" } else { "a_idx" };
-                    let covered: Vec<u32> = (1..next_id)
-                        .filter(|_| rng.chance(1, 3))
-                        .map(|id| id as u32)
-                        .collect();
-                    let mut index = named_index(name, 1 + rng.below(80), &covered);
-                    if rng.chance(1, 4) {
-                        index.index_details = unusable_details();
-                    }
-                    if rng.chance(1, 10) {
-                        index.fragment_bitmap = None;
-                    }
-                    index
-                })
-                .collect();
-            GeneratedHistory {
-                elements,
-                indices,
-                live,
-            }
-        }
-
-        /// The retention rule written independently of the production walk:
-        /// a record reaches a live fragment when one of its destinations
-        /// outside direct coverage is live or consumed by a reaching record;
-        /// it is pinned when a source is in provenance or a source outside
-        /// direct coverage has a pinned producer. Seeds are the legacy
-        /// versions failing the v0 predicate and the reaching, pinned
-        /// transitions; retention is their forward closure at element
-        /// granularity.
-        fn reference_retention(
-            elements: &[TrimElement],
-            indices: &[IndexMetadata],
-            live_fragments: &RoaringBitmap,
-        ) -> Vec<bool> {
-            struct Record {
-                element: usize,
-                tagged: bool,
-                sources: Vec<u64>,
-                destinations: Vec<u64>,
-            }
-            let mut records = Vec::new();
-            let mut legacy_versions = Vec::new();
-            for (element, trim_element) in elements.iter().enumerate() {
-                match &trim_element.record {
-                    TrimRecord::LegacyVersion(version) => {
-                        legacy_versions.push((element, version.clone()));
-                        for group in &version.groups {
-                            records.push(Record {
-                                element,
-                                tagged: false,
-                                sources: group.old_frags.iter().map(|f| f.id).collect(),
-                                destinations: group.new_frags.iter().map(|f| f.id).collect(),
-                            });
-                        }
-                    }
-                    TrimRecord::Transition(transition) => records.push(Record {
-                        element,
-                        tagged: true,
-                        sources: transition.sources.iter().map(|d| d.id).collect(),
-                        destinations: transition.destinations.iter().map(|d| d.id).collect(),
-                    }),
-                }
-            }
-            let contains = |bitmap: &RoaringBitmap, id: u64| {
-                u32::try_from(id).is_ok_and(|id| bitmap.contains(id))
-            };
-
-            let mut retained = vec![false; elements.len()];
-            // Independent oracle for legacy seeds: sort legacy versions stably by
-            // dataset_version, compute each version's reach via direct set closure,
-            // and evaluate the caught-up rule without calling production helpers.
-            let mut legacy_order: Vec<usize> = (0..legacy_versions.len()).collect();
-            legacy_order.sort_by_key(|&i| legacy_versions[i].1.dataset_version);
-            for (pos, &i) in legacy_order.iter().enumerate() {
-                let (element, version) = &legacy_versions[i];
-                let mut frontier: std::collections::HashSet<u64> =
-                    version.new_frag_ids().into_iter().collect();
-                let mut reach: std::collections::HashSet<u64> =
-                    version.old_frag_ids().into_iter().collect();
-                reach.extend(frontier.iter().copied());
-                for &later_i in &legacy_order[pos + 1..] {
-                    for group in &legacy_versions[later_i].1.groups {
-                        if group.old_frags.iter().any(|f| frontier.contains(&f.id)) {
-                            for f in &group.new_frags {
-                                frontier.insert(f.id);
-                                reach.insert(f.id);
-                            }
-                        }
-                    }
-                }
-
-                let mut needs_version = false;
-                for index in indices {
-                    if is_system_index(index) {
-                        continue;
-                    }
-                    if let Some(bitmap) = &index.fragment_bitmap
-                        && reach.iter().all(|&id| !contains(bitmap, id))
-                    {
-                        continue;
-                    }
-                    if index.dataset_version <= version.dataset_version {
-                        needs_version = true;
-                        break;
-                    }
-                    let Some(bitmap) = &index.fragment_bitmap else {
-                        continue;
-                    };
-                    // Both full and straddling old-fragment overlap retain the
-                    // legacy version (the load path tolerates and heals
-                    // straddling groups).
-                    if version
-                        .groups
-                        .iter()
-                        .any(|group| group.old_frags.iter().any(|f| contains(bitmap, f.id)))
-                    {
-                        needs_version = true;
-                        break;
-                    }
-                }
-                if needs_version {
-                    retained[*element] = true;
-                }
-            }
-
-            let mut groups: HashMap<&str, (RoaringBitmap, RoaringBitmap)> = HashMap::new();
-            for index in indices {
-                let group = groups.entry(index.name.as_str()).or_default();
-                if let Some(bitmap) = &index.fragment_bitmap {
-                    group.0 |= bitmap;
-                    if crate::index::segment::index_is_usable(index) {
-                        group.1 |= bitmap;
-                    }
-                }
-            }
-            fn reaches(
-                record: usize,
-                records: &[Record],
-                direct: &RoaringBitmap,
-                live: &RoaringBitmap,
-                contains: &dyn Fn(&RoaringBitmap, u64) -> bool,
-            ) -> bool {
-                records[record].destinations.iter().any(|&d| {
-                    !contains(direct, d)
-                        && (contains(live, d)
-                            || (0..records.len()).any(|other| {
-                                records[other].sources.contains(&d)
-                                    && reaches(other, records, direct, live, contains)
-                            }))
-                })
-            }
-            fn pinned(
-                record: usize,
-                records: &[Record],
-                provenance: &RoaringBitmap,
-                direct: &RoaringBitmap,
-                contains: &dyn Fn(&RoaringBitmap, u64) -> bool,
-            ) -> bool {
-                records[record].sources.iter().any(|&s| {
-                    contains(provenance, s)
-                        || (!contains(direct, s)
-                            && (0..records.len()).any(|other| {
-                                records[other].destinations.contains(&s)
-                                    && pinned(other, records, provenance, direct, contains)
-                            }))
-                })
-            }
-            for (provenance, direct) in groups.values() {
-                for (index, record) in records.iter().enumerate() {
-                    if record.tagged
-                        && reaches(index, &records, direct, live_fragments, &contains)
-                        && pinned(index, &records, provenance, direct, &contains)
-                    {
-                        retained[record.element] = true;
-                    }
-                }
-            }
-
-            loop {
-                let mut changed = false;
-                for record in &records {
-                    if !retained[record.element] {
-                        continue;
-                    }
-                    for consumer in &records {
-                        if !retained[consumer.element]
-                            && consumer
-                                .sources
-                                .iter()
-                                .any(|s| record.destinations.contains(s))
-                        {
-                            retained[consumer.element] = true;
-                            changed = true;
-                        }
-                    }
-                }
-                if !changed {
-                    return retained;
-                }
-            }
-        }
-
-        /// The production walk agrees with the independent reference on
-        /// generated valid histories.
-        #[test]
-        fn retention_matches_reference_on_generated_histories() {
-            let mut rng = Lcg(0x5eed_f00d);
-            for case in 0..400 {
-                let history = generate_history(&mut rng);
-                assert_eq!(
-                    compute_tagged_retention(
-                        &history.elements,
-                        &history.indices,
-                        &history.live,
-                        crate::index::segment::index_is_usable
-                    ),
-                    reference_retention(&history.elements, &history.indices, &history.live),
-                    "case {case}"
-                );
             }
         }
 
@@ -4389,8 +3566,11 @@ pub(crate) mod tests {
             prost::encoding::encode_varint(6, &mut content);
             content.extend_from_slice(b"future");
 
-            let Err(error) = split_trim_elements(&content) else {
-                panic!("an unknown envelope record must refuse the splice")
+            let history =
+                FragReuseHistory::decode(HistoryFormat::Tagged, content.clone().into()).unwrap();
+            let no_fragments = RoaringBitmap::new();
+            let Err(error) = history.retention(&RetentionContext::new(&[], &no_fragments)) else {
+                panic!("an unknown envelope record must refuse the trim")
             };
             assert!(matches!(error, Error::NotSupported { .. }), "{error}");
             let ledger =
@@ -4473,37 +3653,6 @@ pub(crate) mod tests {
                 type_url: "/lance.index.FutureIndexDetails".into(),
                 value: vec![],
             }))
-        }
-
-        /// Direct coverage from a segment this build cannot serve must not
-        /// mask a transition: only usable segments count as taking over a
-        /// destination, while any segment's provenance still pins.
-        #[test]
-        fn unusable_segments_do_not_mask_transition_coverage() {
-            let elements = vec![transition_element(&[1, 2], &[5, 6])];
-            let pinner = named_index("a_idx", 1, &[1, 2]);
-            let mut unusable_taker = named_index("a_idx", 2, &[5, 6]);
-            unusable_taker.index_details = unusable_details();
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[pinner.clone(), unusable_taker],
-                    &live(&[5, 6]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![true],
-                "an unusable segment's bitmap must not stand in as direct coverage"
-            );
-            // The same takeover by a usable segment releases the transition.
-            assert_eq!(
-                compute_tagged_retention(
-                    &elements,
-                    &[pinner, named_index("a_idx", 2, &[5, 6])],
-                    &live(&[5, 6]),
-                    crate::index::segment::index_is_usable
-                ),
-                vec![false]
-            );
         }
 
         /// Integration: an unusable segment claiming the destinations

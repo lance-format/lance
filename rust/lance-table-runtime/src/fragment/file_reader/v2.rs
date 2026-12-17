@@ -375,6 +375,10 @@ fn attribute_column_bytes(owners: &BTreeMap<u32, u32>, column_sizes: &[u64]) -> 
 }
 
 impl GenericFileReader for Reader {
+    fn is_legacy_blob(&self, field_id: i32) -> bool {
+        self.legacy_blobs.contains(&field_id)
+    }
+
     fn read_range_tasks(
         &self,
         range: Range<u64>,
@@ -475,6 +479,10 @@ impl GenericFileReader for Reader {
     /// Return the number of rows in the file
     fn len(&self) -> u32 {
         self.reader.num_rows() as u32
+    }
+
+    fn footer_rows(&self) -> u64 {
+        self.reader.num_rows()
     }
 
     fn clone_box(&self) -> Box<dyn GenericFileReader> {

@@ -96,6 +96,7 @@ mod hooks;
 mod planner;
 pub mod remapping;
 
+pub use lance_table_runtime::blob::evacuation::{PackEvacuationMetrics, PackEvacuationOptions};
 pub use planner::{
     CompactionPlan, CompactionPlanWithOutputBases, CompactionPlanner, CompactionPlanningResult,
     CompactionPlanningResultWithOutputBases, DefaultCompactionPlanner, plan_compaction,

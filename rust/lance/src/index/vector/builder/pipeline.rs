@@ -5,6 +5,7 @@ use super::input::{RawVectorSource, RecordingInput, bound_raw_input, coalesce_ra
 use super::ivf_update::IvfUpdate;
 use super::*;
 use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
+use lance_linalg::distance::l2::F32L2Kernel;
 use roaring::RoaringTreemap;
 
 /// Immutable configuration shared by the stages. Models and prepared data are
@@ -33,6 +34,23 @@ pub(in crate::index::vector) struct BuildOptions<'a, S: IvfSubIndex, Q: Quantiza
 }
 
 impl<'a, S: IvfSubIndex, Q: Quantization> BuildOptions<'a, S, Q> {
+    fn f32_l2(&self) -> F32L2Kernel {
+        let kernel = build_l2::<S, Q>(self.distance_type);
+        // A supplied stream can name a vector column that only exists in its
+        // batches. Use the standard kernel when the dataset cannot supply its type.
+        if kernel == F32L2Kernel::FourAccumulators
+            && let Some(dataset) = &self.dataset
+            && matches!(
+                get_vector_type(dataset.schema(), &self.column),
+                Ok((_, DataType::Float32))
+            )
+        {
+            kernel
+        } else {
+            F32L2Kernel::Standard
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::index::vector) fn new(
         dataset: Dataset,
@@ -162,6 +180,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
                 &existing_sources,
                 &raw,
                 target,
+                options.f32_l2(),
             )
             .boxed()
             .await?;
@@ -780,6 +799,19 @@ pub(super) async fn write_partition_stream<S: IvfSubIndex + 'static, Q: Quantiza
     merge_partitions(ivf, target, layout, build_stream).await
 }
 
+/// Pairwise f32 L2 for this build. The metric here is the user's metric,
+/// before cosine training normalizes its vectors and switches to L2.
+pub(super) fn build_l2<S: IvfSubIndex, Q: Quantization>(metric: DistanceType) -> F32L2Kernel {
+    if S::name() == HNSW::name()
+        && Q::quantization_type() == QuantizationType::Flat
+        && metric == DistanceType::L2
+    {
+        F32L2Kernel::FourAccumulators
+    } else {
+        F32L2Kernel::Standard
+    }
+}
+
 pub(super) async fn train_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     options: &BuildOptions<'_, S, Q>,
 ) -> Result<IvfModel> {
@@ -847,7 +879,7 @@ pub(super) async fn train_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'stati
     let effective_ivf_params = auto_ivf_params.as_ref().unwrap_or(ivf_params);
 
     // The merge replaces the model's loss with the shuffle's.
-    crate::index::vector::ivf::build_ivf_model_with_sample_loss(
+    crate::index::vector::ivf::build_ivf_model_with_options(
         dataset,
         &options.column,
         dim,
@@ -855,7 +887,7 @@ pub(super) async fn train_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'stati
         effective_ivf_params,
         options.fragment_filter.as_deref(),
         options.progress.clone(),
-        crate::index::vector::ivf::SampleLoss::Skip,
+        crate::index::vector::ivf::IvfTraining::IndexBuild(options.f32_l2()),
     )
     .await
 }
@@ -1321,17 +1353,30 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
     let norm_observer =
         (options.distance_type == DistanceType::Dot).then(|| Arc::new(NormStatsAccumulator::new()));
 
+    let centroids = ivf
+        .centroids
+        .clone()
+        .ok_or_else(|| Error::invalid_input("IVF centroids not set before shuffling"))?;
+    let f32_l2 = options.f32_l2();
     let transformer = Arc::new(
-        lance_index::vector::ivf::new_ivf_transformer_with_quantizer_and_observer(
-            ivf.centroids
-                .clone()
-                .ok_or_else(|| Error::invalid_input("IVF centroids not set before shuffling"))?,
-            options.distance_type,
-            &options.column,
-            quantizer.clone().into(),
-            None,
-            norm_observer.clone(),
-        )?,
+        if f32_l2 == F32L2Kernel::FourAccumulators && norm_observer.is_none() {
+            IvfTransformer::new_flat_with_l2(
+                centroids,
+                options.distance_type,
+                &options.column,
+                None,
+                f32_l2,
+            )
+        } else {
+            lance_index::vector::ivf::new_ivf_transformer_with_quantizer_and_observer(
+                centroids,
+                options.distance_type,
+                &options.column,
+                quantizer.clone().into(),
+                None,
+                norm_observer.clone(),
+            )?
+        },
     );
 
     let shuffle_reader = shuffle_transformed(
@@ -1414,6 +1459,7 @@ pub(super) fn build_index<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     let storage =
         StorageBuilder::new_with_remapper(column, distance_type, quantizer, frag_reuse_index)?
             .build(batches)?;
+    let storage = storage.with_f32_l2(build_l2::<S, Q>(distance_type));
     // Only the graph build reads the rows a centroid stages.
     let sub_index = match centroid {
         Some(centroid) => S::index_vectors(
@@ -1423,7 +1469,7 @@ pub(super) fn build_index<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         None => S::index_vectors(&storage, sub_index_params)?,
     };
 
-    Ok((storage, sub_index))
+    Ok((storage.with_f32_l2(F32L2Kernel::Standard), sub_index))
 }
 
 /// The HNSW graph of partition `part_id` in each of `existing_indices` that
@@ -1527,7 +1573,9 @@ pub(super) fn merge_partition_graphs<S: IvfSubIndex + 'static, Q: Quantization +
         StorageBuilder::new_with_remapper(column.clone(), distance_type, quantizer.clone(), None)?;
     let storage_of = |positions: &[u32]| {
         let positions = UInt32Array::from(positions.to_vec());
-        storage_builder.build(vec![arrow::compute::take_record_batch(&rows, &positions)?])
+        storage_builder
+            .build(vec![arrow::compute::take_record_batch(&rows, &positions)?])
+            .map(|store| store.with_f32_l2(build_l2::<S, Q>(distance_type)))
     };
 
     let row_positions: HashMap<u64, u32> = rows[ROW_ID]
@@ -1672,7 +1720,10 @@ pub(super) fn merge_partition_graphs<S: IvfSubIndex + 'static, Q: Quantization +
             .collect();
         storage_of(&rows)
     })?;
-    Ok((merged.storage, S::load(merged.graph.to_batch()?)?))
+    Ok((
+        merged.storage.with_f32_l2(F32L2Kernel::Standard),
+        S::load(merged.graph.to_batch()?)?,
+    ))
 }
 
 pub(super) fn merge_layout<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
@@ -1736,6 +1787,30 @@ mod tests {
         Arc::new(FixedSizeListArray::try_new_from_values(Float32Array::from(values), 1).unwrap())
     }
 
+    #[test]
+    fn hnsw_build_l2_scope() {
+        assert_eq!(
+            build_l2::<HNSW, FlatQuantizer>(DistanceType::L2),
+            F32L2Kernel::FourAccumulators
+        );
+        assert_eq!(
+            build_l2::<HNSW, FlatQuantizer>(DistanceType::Cosine),
+            F32L2Kernel::Standard
+        );
+        assert_eq!(
+            build_l2::<FlatIndex, FlatQuantizer>(DistanceType::L2),
+            F32L2Kernel::Standard
+        );
+        assert_eq!(
+            build_l2::<HNSW, ProductQuantizer>(DistanceType::L2),
+            F32L2Kernel::Standard
+        );
+        assert_eq!(
+            build_l2::<HNSW, ScalarQuantizer>(DistanceType::L2),
+            F32L2Kernel::Standard
+        );
+    }
+
     async fn dataset() -> Dataset {
         let batch =
             RecordBatch::try_from_iter([("vec", vectors(vec![0.0, 1.0, 9.0, 10.0]))]).unwrap();
@@ -1791,6 +1866,37 @@ mod tests {
 
     fn model() -> IvfModel {
         IvfModel::new(vectors(vec![0.0, 10.0]).as_fixed_size_list().clone(), None)
+    }
+
+    #[tokio::test]
+    async fn hnsw_build_shuffles_a_stream_only_vector_column() -> Result<()> {
+        let dataset = dataset().await;
+        let id = Uuid::new_v4();
+        let mut builder = IvfIndexBuilder::<HNSW, FlatQuantizer>::new(
+            dataset.clone(),
+            "embedding".into(),
+            dataset.indices_dir().join(id.to_string()),
+            DistanceType::L2,
+            create_owned_ivf_shuffler(2, dataset_format_version(&dataset), None)?,
+            None,
+            None,
+            HnswBuildParams::default(),
+            None,
+        )?;
+        let batch = RecordBatch::try_from_iter([
+            (ROW_ID, Arc::new(UInt64Array::from(vec![0])) as ArrayRef),
+            ("embedding", vectors(vec![9.0])),
+        ])?;
+        builder
+            .with_ivf(model())
+            .with_quantizer(FlatQuantizer::new(1, DistanceType::L2))
+            .shuffle_data(Some(stream::iter([Ok(batch)])))
+            .await?;
+        assert_eq!(builder.build().await?.num_vectors_shuffled, 1);
+        let index = open::<HNSW>(&dataset, id).await;
+        assert_eq!(index.partition_size(0), 0);
+        assert_eq!(index.partition_size(1), 1);
+        Ok(())
     }
 
     #[derive(Debug)]

@@ -231,8 +231,10 @@ impl GcsStoreProvider {
         // Set required OpenDAL configuration
         config_map.insert("bucket".to_string(), bucket);
 
+        // Object paths already start with the URL path, so it must not also be
+        // the OpenDAL root.
         if !prefix.is_empty() {
-            config_map.insert("root".to_string(), format!("/{}", prefix));
+            config_map.insert("root".to_string(), "/".to_string());
         }
 
         let operator = Operator::from_iter::<Gcs>(config_map)
@@ -299,6 +301,7 @@ impl GcsStoreProvider {
         // Keep credential refresh on the files transport. The directory transport
         // only accepts object DELETE requests.
         let directory_store = builder
+            .with_disable_bulk_delete(true)
             .with_credentials(files_store.credentials().clone())
             .with_signing_credentials(files_store.signing_credentials().clone())
             .with_http_connector(MarkerConnector::gcs_directories(cloud_http_connector(
@@ -542,6 +545,48 @@ mod tests {
         let result = store.put(&tag, &payload).await.unwrap();
         assert_eq!(result.size, payload.len());
         assert_eq!(result.e_tag.as_deref(), Some("\"v2\""));
+    }
+
+    #[tokio::test]
+    async fn test_opendal_gcs_uses_dataset_path_once() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let options = HashMap::from([
+            ("use_opendal".into(), "true".into()),
+            ("allow_http".into(), "true".into()),
+            ("endpoint".into(), server.uri()),
+            ("token".into(), "test-token".into()),
+            ("disable_config_load".into(), "true".into()),
+            ("disable_vm_metadata".into(), "true".into()),
+        ]);
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                options,
+            ))),
+            ..Default::default()
+        };
+        let (store, base) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "gs://bucket/prefix/table.lance",
+            &params,
+        )
+        .await
+        .unwrap();
+        assert_eq!(base.as_ref(), "prefix/table.lance");
+        // The object is missing; only the key the request names matters.
+        let _ = store.exists(&base.join("probe")).await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(!requests.is_empty());
+        for request in requests {
+            let url = request.url.to_string().replace("%2F", "/");
+            assert!(url.contains("prefix/table.lance/probe"), "{url}");
+            assert!(!url.contains("table.lance/prefix"), "{url}");
+        }
     }
 
     #[rstest::rstest]

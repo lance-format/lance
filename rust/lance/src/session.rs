@@ -26,6 +26,7 @@ pub use lance_index::vector::storage::{OriginLatencyClass, ResidentColumnsSettin
 use crate::index::vector::ivf::v2::rabit_scan::RabitScanFactory;
 
 use crate::dataset::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE};
+use crate::index::optimize::ZoneMapMaintenance;
 use crate::session::caches::GlobalMetadataCache;
 use crate::session::index_caches::GlobalIndexCache;
 use lance_table_runtime::TableSession;
@@ -88,6 +89,7 @@ pub struct Session {
     /// that is also in the key prefix. This prevents collisions between different
     /// datasets and indices.
     pub(crate) index_cache: GlobalIndexCache,
+    pub(crate) vector_index_opens: Arc<crate::index::loading::VectorIndexOpens>,
 
     /// Speculative document column reads across all FTS queries sharing this session.
     /// Resident payloads are charged separately to the existing index cache.
@@ -119,6 +121,9 @@ pub struct Session {
     /// See [`Self::with_datafusion_session`]. Held type-erased so that proving
     /// `Session: Send + Sync` does not walk DataFusion's plan types.
     datafusion_session: Option<Arc<dyn Any + Send + Sync>>,
+
+    /// The optional policy and the single automatic pass shared by session clones.
+    pub(crate) zone_map_maintenance: Option<Arc<tokio::sync::Mutex<ZoneMapMaintenance>>>,
 }
 
 impl DeepSizeOf for Session {
@@ -167,6 +172,26 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
+    /// Enable bounded ZoneMap maintenance for appends in this session.
+    ///
+    /// By default, appending data leaves index maintenance to the caller.
+    /// [`Dataset::append`](crate::Dataset::append) and committed appends via
+    /// [`InsertBuilder`](crate::dataset::InsertBuilder) wait for at most one
+    /// pass and return the data commit. Call [`Dataset::checkout_latest`](crate::Dataset::checkout_latest)
+    /// to see a subsequent index commit. An active pass in this session skips
+    /// a concurrent trigger. Maintenance errors are logged and a later append
+    /// can try again. See [`ZoneMapMaintenance::run`] for explicit execution.
+    ///
+    /// ```
+    /// use lance::index::optimize::ZoneMapMaintenance;
+    /// use lance::session::Session;
+    /// let session = Session::default().with_zone_map_maintenance(ZoneMapMaintenance::default());
+    /// ```
+    pub fn with_zone_map_maintenance(mut self, policy: ZoneMapMaintenance) -> Self {
+        self.zone_map_maintenance = Some(Arc::new(tokio::sync::Mutex::new(policy)));
+        self
+    }
+
     /// Create a new session.
     ///
     /// Parameters:
@@ -552,6 +577,7 @@ impl Session {
         }
         Self {
             index_cache,
+            vector_index_opens: Default::default(),
             fts_covering_fill_bytes: Arc::default(),
             table_session: Arc::new(table_session),
             row_id_fragment_registry: Default::default(),
@@ -561,6 +587,7 @@ impl Session {
             ivf_request_planner: None,
             rabit_scan_factory: None,
             datafusion_session: None,
+            zone_map_maintenance: None,
         }
     }
 

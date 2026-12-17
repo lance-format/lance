@@ -72,6 +72,11 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
             return Ok(Vec::new());
         };
         let cur_path = context.current_path();
+        // Only struct schedulers push child indices, including the synthetic root.
+        let page_context = super::PageSchedulingContext {
+            struct_depth: cur_path.len().saturating_sub(1),
+            tile_fill_budget: Some(&self.tile_fill_budget),
+        };
 
         // Fast path: when only a single page is touched (the common case for
         // point takes and single-page reads), schedule directly into
@@ -92,10 +97,10 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 self.scheduler.column_index,
                 cur_page.page_index,
             );
-            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_context(
                 &first_mapping.ranges_in_page,
                 context.io(),
-                Some(&self.tile_fill_budget),
+                page_context,
             )?;
             let mut scan_lines = Vec::with_capacity(page_decoders.len());
             if page_decoders.len() == 1 {
@@ -157,10 +162,10 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 cur_page.page_index,
             );
 
-            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_context(
                 &cur_mapping.ranges_in_page,
                 &batch_io,
-                Some(&self.tile_fill_budget),
+                page_context,
             )?;
 
             scan_lines.extend(page_decoders.into_iter().map(|page_load_task| {
@@ -890,6 +895,24 @@ impl StructuralPrimitiveFieldScheduler {
             row_start = row_end;
         }
         Ok(page_row_ends)
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_test_pages<P: StructuralPageScheduler + 'static>(
+        pages: impl IntoIterator<Item = (Range<u64>, P)>,
+    ) -> Self {
+        let pages = pages
+            .into_iter()
+            .enumerate()
+            .map(
+                |(page_index, (row_range, scheduler))| PageInfoAndScheduler {
+                    page_index,
+                    row_range,
+                    scheduler: Box::new(scheduler),
+                },
+            )
+            .collect();
+        Self::from_page_schedulers(pages, 0, Arc::from("test"))
     }
 
     /// Wraps already-built page schedulers; nothing is built lazily.

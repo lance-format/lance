@@ -1917,7 +1917,15 @@ class LanceScanner(pa.dataset.Scanner):
             # pyarrow Scanner.take() also accepts pa.Array; list() on one
             # yields pyarrow Scalars, so normalize to python ints.
             indices = indices.to_pylist()
-        indices = list(indices)
+        elif (
+            type(indices) is getattr(sys.modules.get("numpy"), "ndarray", None)
+            and indices.ndim == 1
+            and indices.dtype.kind in "iu"
+        ):
+            # Iterating the array would box every position as a NumPy scalar.
+            indices = indices.tolist()
+        else:
+            indices = list(indices)
         if not indices:
             raise ValueError("take requires at least one index")
         if any(

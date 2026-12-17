@@ -284,6 +284,10 @@ impl VersionTagResolver for LanceNamespaceExternalManifestStore {
         )
     }
 
+    fn versions_derived_from_storage(&self) -> bool {
+        self.namespace_client.versions_derived_from_storage()
+    }
+
     async fn resolve_version_tags(
         &self,
         table_uri: &str,

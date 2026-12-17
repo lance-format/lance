@@ -79,12 +79,12 @@ pub fn validate_commit_handler(
     catalog: &dyn VersionTagResolver,
     handler: &dyn CommitHandler,
 ) -> Result<()> {
-    if handler
-        .version_tag_resolver()
-        .is_none_or(|other| other.table_identity() != catalog.table_identity())
-    {
+    if handler.version_tag_resolver().is_none_or(|other| {
+        other.table_identity() != catalog.table_identity()
+            || other.versions_derived_from_storage() != catalog.versions_derived_from_storage()
+    }) {
         return Err(Error::invalid_input(
-            "commit_handler must preserve the managed table's namespace and table identity",
+            "commit_handler must preserve the managed table's namespace and table identity and version storage semantics",
         ));
     }
     Ok(())
@@ -411,6 +411,7 @@ impl<'a> TableView<'a> {
         version_number: Option<u64>,
         branch: Option<&str>,
         pinned_branch: Option<BranchIdentifier>,
+        on_manifest_open: fn(),
     ) -> Result<Option<Table>> {
         let standardized_branch = branch.and_then(refs::standardize_branch);
         // Reject malformed names at the boundary (mirroring the branch CRUD
@@ -491,16 +492,16 @@ impl<'a> TableView<'a> {
             )
             .await?
         } else {
-            (
-                Table::get_manifest(
-                    &self.state.object_store,
-                    &manifest_location,
-                    &new_location.uri,
-                    &self.state.session,
-                )
-                .await?,
+            let (manifest, _) = Table::get_manifest_with_tail(
+                &self.state.object_store,
+                &mut manifest_location.clone(),
+                &new_location.uri,
+                &self.state.session,
                 None,
+                on_manifest_open,
             )
+            .await?;
+            (manifest, None)
         };
 
         if tagged
@@ -566,17 +567,35 @@ impl<'a> TableView<'a> {
         .await
     }
 
+    /// Check out a branch tip, notifying the caller before an uncached manifest read.
+    #[doc(hidden)]
+    pub async fn checkout_branch_with_manifest_observer(
+        &self,
+        branch: &str,
+        on_manifest_open: fn(),
+    ) -> Result<Table> {
+        Ok(self
+            .checkout_by_ref(None, Some(branch), None, on_manifest_open)
+            .await?
+            .unwrap_or_else(|| self.to_table()))
+    }
+
     /// Resolve the requested snapshot. A matching manifest needs no replacement.
     pub async fn checkout_version(&self, version: impl Into<refs::Ref>) -> Result<Option<Table>> {
         let reference: refs::Ref = version.into();
         match reference {
             refs::Ref::Version(branch, version_number) => {
-                self.checkout_by_ref(version_number, branch.as_deref(), None)
+                self.checkout_by_ref(version_number, branch.as_deref(), None, || {})
                     .await
             }
             refs::Ref::VersionNumber(version_number) => {
-                self.checkout_by_ref(Some(version_number), self.manifest.branch.as_deref(), None)
-                    .await
+                self.checkout_by_ref(
+                    Some(version_number),
+                    self.manifest.branch.as_deref(),
+                    None,
+                    || {},
+                )
+                .await
             }
             refs::Ref::Tag(tag_name) => {
                 let tag_contents = self.tags().get(tag_name.as_str()).await?;
@@ -603,6 +622,7 @@ impl<'a> TableView<'a> {
                 Some(target.version),
                 target.branch.as_deref(),
                 Some(identifier),
+                || {},
             )
             .await?;
         if target.branch.is_some() {

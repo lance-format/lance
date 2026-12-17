@@ -42,10 +42,11 @@ use serde::{Deserialize, Serialize};
 
 use super::ProductQuantizer;
 use super::distance::{
-    bounded_4bit_scores, build_distance_table_dot, build_distance_table_dot_prepared,
-    build_distance_table_l2, build_distance_table_l2_prepared, compute_pq_distance,
-    compute_pq_distance_4bit_row, compute_pq_distance_4bit_rows, compute_pq_distance_8bit_rows,
-    compute_pq_distance_into, quantize_4bit_distance_table,
+    bounded_4bit_scores, build_distance_table_dot, build_distance_table_dot_canonical,
+    build_distance_table_dot_prepared, build_distance_table_l2, build_distance_table_l2_canonical,
+    build_distance_table_l2_prepared, compute_pq_distance, compute_pq_distance_4bit_row,
+    compute_pq_distance_4bit_rows, compute_pq_distance_8bit_rows, compute_pq_distance_into,
+    quantize_4bit_distance_table,
 };
 use crate::frag_reuse::{FragReuseIndex, FragReuseIndexHandle};
 use crate::scalar::RowIdRemapper;
@@ -56,7 +57,10 @@ use crate::{
         PQ_CODE_COLUMN,
         pq::transform::PQTransformer,
         quantizer::{Quantizer, QuantizerMetadata, QuantizerStorage},
-        storage::{DistCalculator, VectorStore, accumulate_distances_into_heap},
+        storage::{
+            DistCalculator, DistanceCalculatorOptions, QueryResidual, VectorStore,
+            accumulate_distances_into_heap,
+        },
         transform::Transformer,
     },
 };
@@ -928,6 +932,29 @@ impl VectorStore for ProductQuantizationStorage {
         }
     }
 
+    fn dist_calculator_canonical_with_scratch<'a>(
+        &'a self,
+        query: ArrayRef,
+        _dist_q_c: f32,
+        _residual: Option<QueryResidual<'a>>,
+        _f32_scratch: &'a mut Vec<f32>,
+        _options: DistanceCalculatorOptions,
+    ) -> Self::DistanceCalculator<'a> {
+        let codebook = self.metadata.codebook.as_ref().unwrap();
+        let codebook_f32 = crate::vector::canonical::array_to_f32_vec(codebook.values().as_ref())
+            .expect("PQ codebook must be a float array");
+        let query_f32 = crate::vector::canonical::array_to_f32_vec(query.as_ref())
+            .expect("PQ query must be a float array");
+        PQDistCalculator::new_canonical(
+            &codebook_f32,
+            self.metadata.nbits,
+            self.metadata.num_sub_vectors,
+            self.pq_code.clone(),
+            &query_f32,
+            self.distance_type,
+        )
+    }
+
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_> {
         let codes = get_pq_code(
             self.pq_code.values(),
@@ -1034,6 +1061,32 @@ impl PQDistCalculator {
             }
             DistanceType::Dot => {
                 build_distance_table_dot(codebook, num_bits, num_sub_vectors, query)
+            }
+            _ => unimplemented!("DistanceType is not supported: {:?}", distance_type),
+        };
+        Self {
+            distance_table,
+            num_sub_vectors,
+            pq_code,
+            num_bits,
+            distance_type,
+        }
+    }
+
+    fn new_canonical(
+        codebook: &[f32],
+        num_bits: u32,
+        num_sub_vectors: usize,
+        pq_code: Arc<UInt8Array>,
+        query: &[f32],
+        distance_type: DistanceType,
+    ) -> Self {
+        let distance_table = match distance_type {
+            DistanceType::L2 | DistanceType::Cosine => {
+                build_distance_table_l2_canonical(codebook, num_bits, num_sub_vectors, query)
+            }
+            DistanceType::Dot => {
+                build_distance_table_dot_canonical(codebook, num_bits, num_sub_vectors, query)
             }
             _ => unimplemented!("DistanceType is not supported: {:?}", distance_type),
         };

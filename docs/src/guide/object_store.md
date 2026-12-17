@@ -57,23 +57,37 @@ storage option:
 
 ## General Configuration
 
+Lance's native S3, GCS, and Azure backends are built on Apache Arrow [`object_store`](https://docs.rs/object_store/latest/object_store/) and forward recognized [`ClientConfigKey`](https://docs.rs/object_store/latest/object_store/client/enum.ClientConfigKey.html) and provider-specific configuration keys from `storage_options` and environment variables (unknown keys are ignored by the `object_store` parser).
+
 These options apply to all object stores.
 
-| Key                          | Description                                                                                                                                                                                                                                                                                             |
-|------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `allow_http`                 | Allow non-TLS, i.e. non-HTTPS connections. Default, `False`.                                                                                                                                                                                                                                            |
-| `block_size`                 | Gap in bytes below which two reads of one file are merged into a single request. Default, `4096` for local files and `65536` for object stores. Larger values cut the request count of scattered reads (for example a `take` of rows spread across a file) at the cost of reading the bytes in between.                                                                                                     |
-| `download_retry_count`       | Number of times to retry a download. Default, `3`. This limit is applied when the HTTP request succeeds but the response is not fully downloaded, typically due to a violation of `timeout`. Streaming reads share this budget across request and body failures. |
-| `allow_invalid_certificates` | Skip certificate validation on https connections. Default, `False`. Warning: This is insecure and should only be used for testing.                                                                                                                                                                      |
-| `connect_timeout`            | Timeout for only the connect phase of a Client. Default, `5s`.                                                                                                                                                                                                                                          |
-| `timeout`                    | Timeout for the entire request, from connection until the response body has finished. Default, `30s`. This applies to each individual request, so on a large write it must cover one complete multipart part upload; raise it alongside `LANCE_INITIAL_UPLOAD_SIZE`.                                    |
-| `user_agent`                 | User agent string to use in requests.                                                                                                                                                                                                                                                                   |
-| `proxy_url`                  | URL of a proxy server to use for requests. Default, `None`.                                                                                                                                                                                                                                             |
-| `proxy_ca_certificate`       | PEM-formatted CA certificate for proxy connections                                                                                                                                                                                                                                                      |
-| `proxy_excludes`             | List of hosts that bypass proxy. This is a comma separated list of domains and IP masks. Any subdomain of the provided domain will be bypassed. For example, `example.com, 192.168.1.0/24` would bypass `https://api.example.com`, `https://www.example.com`, and any IP in the range `192.168.1.0/24`. |
-| `client_max_retries`         | Number of times for the object store client to retry the request. Default, `3`.                                                                                                                                                                                                                         |
-| `client_retry_timeout`       | Timeout for the object store client to retry the request in seconds. Default, `180`.                                                                                                                                                                                                                    |
-| `scheduler_error_mode`       | Scheduler error handling. `best_effort` preserves the default behavior. `fail_fast` returns the first observed error and cancels the remaining physical reads in the same logical request. Other requests are not cancelled.                                                                            |
+| Key                                  | Description                                                                                                                                                                                                                                                                                             |
+|--------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `allow_http`                         | Allow non-TLS, i.e. non-HTTPS connections. Default, `False`.                                                                                                                                                                                                                                            |
+| `allow_invalid_certificates`         | Skip certificate validation on https connections. Default, `False`. Warning: This is insecure and should only be used for testing.                                                                                                                                                                      |
+| `disable_system_certificates`        | Disable certificate validation using the operating system's certificate facilities. Default, `False`.                                                                                                                                                                                                   |
+| `block_size`                         | Gap in bytes below which two reads of one file are merged into a single request. Default, `4096` for local files and `65536` for object stores. Larger values cut the request count of scattered reads (for example a `take` of rows spread across a file) at the cost of reading the bytes in between. |
+| `download_retry_count`               | Number of times to retry a download. Default, `3`. This limit is applied when the HTTP request succeeds but the response is not fully downloaded, typically due to a violation of `timeout`. Streaming reads share this budget across request and body failures.                                          |
+| `connect_timeout`                    | Timeout for only the connect phase of a Client. Default, `5s`.                                                                                                                                                                                                                                          |
+| `read_timeout`                       | Timeout applied to each read operation, resetting after a successful read. Useful for detecting stalled connections when response size is unknown beforehand.                                                                                                                                            |
+| `timeout`                            | Timeout for the entire request, from connection until the response body has finished. Default, `30s`. This applies to each individual request, so on a large write it must cover one complete multipart part upload; raise it alongside `LANCE_INITIAL_UPLOAD_SIZE`.                                    |
+| `default_content_type`               | Default HTTP `Content-Type` header used for uploads.                                                                                                                                                                                                                                                    |
+| `http1_only`                         | Only use HTTP/1 connections.                                                                                                                                                                                                                                                                            |
+| `http2_only`                         | Only use HTTP/2 connections.                                                                                                                                                                                                                                                                            |
+| `http2_keep_alive_interval`          | Interval at which HTTP/2 ping frames are sent to keep a connection alive.                                                                                                                                                                                                                               |
+| `http2_keep_alive_timeout`           | Timeout for receiving an acknowledgement of an HTTP/2 keep-alive ping.                                                                                                                                                                                                                                  |
+| `http2_keep_alive_while_idle`        | Enable HTTP/2 keep-alive pings for idle connections.                                                                                                                                                                                                                                                    |
+| `http2_max_frame_size`               | Maximum HTTP/2 frame size to use.                                                                                                                                                                                                                                                                       |
+| `pool_idle_timeout`                  | Length of time an idle connection is kept alive in the connection pool.                                                                                                                                                                                                                                 |
+| `pool_max_idle_per_host`             | Maximum number of idle connections maintained per host.                                                                                                                                                                                                                                                 |
+| `randomize_addresses`                | Randomize the order of addresses yielded by DNS resolution to spread connections across servers.                                                                                                                                                                                                          |
+| `user_agent`                         | User agent string to use in requests.                                                                                                                                                                                                                                                                   |
+| `proxy_url`                          | URL of a proxy server to use for requests. Default, `None`.                                                                                                                                                                                                                                             |
+| `proxy_ca_certificate`               | PEM-formatted CA certificate for proxy connections.                                                                                                                                                                                                                                                     |
+| `proxy_excludes`                     | List of hosts that bypass proxy. This is a comma separated list of domains and IP masks. Any subdomain of the provided domain will be bypassed. For example, `example.com, 192.168.1.0/24` would bypass `https://api.example.com`, `https://www.example.com`, and any IP in the range `192.168.1.0/24`. |
+| `client_max_retries`                 | Number of times for the object store client to retry the request. Default, `3`.                                                                                                                                                                                                                         |
+| `client_retry_timeout`               | Timeout for the object store client to retry the request in seconds. Default, `180`.                                                                                                                                                                                                                    |
+| `scheduler_error_mode`               | Scheduler error handling. `best_effort` preserves the default behavior. `fail_fast` returns the first observed error and cancels the remaining physical reads in the same logical request. Other requests are not cancelled.                                                                            |
 | `object_store_cache_prune_threshold` | Smallest number of cached object stores at which a session's object store cache sweeps out entries for stores that are no longer in use. Default, `64`; `0` disables the sweep. The cache is shared by every dataset opened with the same session, and the last value seen applies to all of them. Mainly relevant when a shared session opens many tables with distinct storage options, such as tables opened through a namespace that vends per-table credentials. |
 
 The native S3, Azure and GCS clients also accept these retry backoff settings.
@@ -322,22 +336,34 @@ If you are using AWS SSO, set the `aws_profile` storage option or the
 over the environment variable.
 
 The following keys can be used as both environment variables or keys in the
-`storage_options` parameter:
+`storage_options` parameter (see [`AmazonS3ConfigKey`](https://docs.rs/object_store/latest/object_store/aws/enum.AmazonS3ConfigKey.html) for the full upstream reference, including encryption keys; general HTTP client options in [General Configuration](#general-configuration) can also be prefixed with `aws_`):
 
-| Key                                                                 | Description                                                                                                                                      |
-|---------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------|
-| `aws_region` / `region`                                             | The AWS region the bucket is in. This can be automatically detected when using AWS S3, but must be specified for S3-compatible stores.           |
-| `aws_profile`                                                       | The AWS shared profile used for credentials. Native S3 also uses its region and endpoint when unset. Defaults to `AWS_PROFILE`.                  |
-| `aws_access_key_id` / `access_key_id`                               | The AWS access key ID to use.                                                                                                                    |
-| `aws_secret_access_key` / `secret_access_key`                       | The AWS secret access key to use.                                                                                                                |
-| `aws_session_token` / `session_token`                               | The AWS session token to use.                                                                                                                    |
-| `aws_endpoint` / `endpoint`                                         | The endpoint to use for S3-compatible stores.                                                                                                    |
-| `aws_conditional_put` / `conditional_put`                           | Set to `etag` (default) to require `If-Match` for tag retargets and metadata replacements, or `disabled` for unconditional updates. The native S3 client also applies this setting to conditional creates. |
-| `aws_virtual_hosted_style_request` / `virtual_hosted_style_request` | Whether to use virtual hosted-style requests, where bucket name is part of the endpoint. Meant to be used with `aws_endpoint`. Default, `False`. |
-| `aws_s3_express` / `s3_express`                                     | Whether to use S3 Express One Zone endpoints. Default, `False`. See more details below.                                                          |
-| `aws_server_side_encryption`                                        | The server-side encryption algorithm to use. Must be one of `"AES256"`, `"aws:kms"`, or `"aws:kms:dsse"`. Default, `None`.                       |
-| `aws_sse_kms_key_id`                                                | The KMS key ID to use for server-side encryption. If set, `aws_server_side_encryption` must be `"aws:kms"` or `"aws:kms:dsse"`.                  |
-| `aws_sse_bucket_key_enabled`                                        | Whether to use bucket keys for server-side encryption.                                                                                           |
+| Key                                                                         | Description                                                                                                                                      |
+|-----------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------|
+| `aws_region` / `region`                                                     | The AWS region the bucket is in. This can be automatically detected when using AWS S3, but must be specified for S3-compatible stores.           |
+| `aws_profile`                                                               | The AWS shared profile used for credentials. Native S3 also uses its region and endpoint when unset. Defaults to `AWS_PROFILE`.                  |
+| `aws_access_key_id` / `access_key_id`                                       | The AWS access key ID to use.                                                                                                                    |
+| `aws_secret_access_key` / `secret_access_key`                               | The AWS secret access key to use.                                                                                                                |
+| `aws_session_token` / `aws_token` / `session_token` / `token`               | The AWS session token to use.                                                                                                                    |
+| `aws_endpoint` / `aws_endpoint_url` / `endpoint` / `endpoint_url`           | The endpoint to use for S3-compatible stores.                                                                                                    |
+| `aws_endpoint_url_s3`                                                       | Service-specific S3 endpoint URL; takes precedence over `aws_endpoint` when set.                                                                 |
+| `aws_conditional_put` / `conditional_put`                                   | Set to `etag` (default) to require `If-Match` for tag retargets and metadata replacements, or `disabled` for unconditional updates. The native S3 client also applies this setting to conditional creates. |
+| `aws_copy_if_not_exists` / `copy_if_not_exists`                             | Strategy used to perform atomic `copy_if_not_exists` operations (for example `multipart`, `header:<name>:<value>`, or `header-with-status:<name>:<value>:<status>`). |
+| `aws_virtual_hosted_style_request` / `virtual_hosted_style_request`         | Whether to use virtual hosted-style requests, where bucket name is part of the endpoint. Meant to be used with `aws_endpoint`. Default, `False`. |
+| `aws_use_dualstack_endpoint` / `use_dualstack_endpoint`                     | Whether to use AWS dual-stack (IPv4/IPv6) endpoints. Default, `False`.                                                                           |
+| `aws_s3_express` / `s3_express`                                             | Whether to use S3 Express One Zone endpoints. Default, `False`. See more details below.                                                          |
+| `aws_request_payer` / `request_payer`                                       | Set to `true` to enable S3 Requester Pays (`x-amz-request-payer: requester`).                                                                    |
+| `aws_unsigned_payload` / `unsigned_payload`                                 | Avoid computing the payload checksum when calculating SigV4 signatures (`UNSIGNED-PAYLOAD`).                                                      |
+| `aws_checksum_algorithm` / `checksum_algorithm`                             | Checksum algorithm to include in S3 upload requests (for example `sha256`).                                                                      |
+| `aws_skip_signature` / `skip_signature`                                     | Skip signing requests, useful for anonymous access to public buckets.                                                                            |
+| `aws_disable_tagging` / `disable_tagging`                                   | Ignore object tags on writes when the backing S3-compatible store does not support tagging.                                                      |
+| `aws_disable_bulk_delete` / `disable_bulk_delete`                           | Issue single-object `DELETE` requests instead of bulk `DeleteObjects` (`POST /?delete`), useful for S3-compatible providers that omit `DeleteObjects`. |
+| `aws_server_side_encryption` / `server_side_encryption`                     | The server-side encryption algorithm to use. Must be one of `"AES256"`, `"aws:kms"`, `"aws:kms:dsse"`, or `"sse-c"`. Default, `None`.          |
+| `aws_sse_kms_key_id` / `sse_kms_key_id`                                     | The KMS key ID to use for server-side encryption. If set, `aws_server_side_encryption` must be `"aws:kms"` or `"aws:kms:dsse"`.                  |
+| `aws_sse_bucket_key_enabled` / `sse_bucket_key_enabled`                     | Whether to use bucket keys for server-side encryption.                                                                                           |
+| `aws_sse_customer_key_base64` / `sse_customer_key_base64`                   | Base64-encoded 256-bit customer-provided encryption key; requires `aws_server_side_encryption="sse-c"`.                                          |
+
+Native S3 authentication uses Lance's AWS SDK credential chain rather than upstream `object_store`'s IMDS, ECS, or IRSA `storage_options` keys. Configure container, web-identity, and EC2 metadata credentials with the standard AWS SDK environment variables (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, `AWS_ROLE_SESSION_NAME`, `AWS_EC2_METADATA_SERVICE_ENDPOINT`, `AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE`, and `AWS_EC2_METADATA_DISABLED`), and use `aws_provider_scheme` when selecting a specific provider per dataset — see [Credential provider selection](#credential-provider-selection).
 
 With conditional PUT enabled, the native S3 client sends `If-None-Match: *`
 when writing an ordinary V2 dataset data file under a generated name in a
@@ -379,8 +405,8 @@ credentials).
 | Value | Behavior |
 |-------|----------|
 | `token` | Use static access-key credentials. Returns an error if `aws_access_key_id` and `aws_secret_access_key` are not set. |
-| `ecs` | Use the ECS/Pod Identity container credential endpoint. Reads `AWS_CONTAINER_CREDENTIALS_FULL_URI` or `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` from the environment. |
-| `irsa` | Use IRSA (IAM Roles for Service Accounts) web identity token credentials. Reads `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN` from the environment. |
+| `ecs` | Use the ECS/Pod Identity container credential endpoint. Reads `AWS_CONTAINER_CREDENTIALS_FULL_URI` or `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` (and `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` or `AWS_CONTAINER_AUTHORIZATION_TOKEN` if set) from the environment. |
+| `irsa` | Use IRSA (IAM Roles for Service Accounts) web identity token credentials. Reads `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, and optionally `AWS_ROLE_SESSION_NAME` from the environment. |
 
 ```python
 import lance
@@ -538,13 +564,17 @@ ds = lance.dataset(
     you can set the environment variable `HTTP1_ONLY` to `false`.
 
 The following keys can be used as both environment variables or keys in the
-`storage_options` parameter:
+`storage_options` parameter (see [`GoogleConfigKey`](https://docs.rs/object_store/latest/object_store/gcp/enum.GoogleConfigKey.html) for the full upstream reference; general HTTP client options in [General Configuration](#general-configuration) can also be prefixed with `google_`):
 
 | Key | Description |
 |-----|-------------|
-| `google_service_account` / `service_account` | Path to the service account JSON file. |
+| `google_service_account` / `google_service_account_path` / `service_account` / `service_account_path` | Path to the service account JSON file. |
 | `google_service_account_key` / `service_account_key` | The serialized service account key. |
 | `google_application_credentials` / `application_credentials` | Path to the application credentials. |
+| `google_bearer_token` / `bearer_token` | Explicit static OAuth bearer token (not refreshed automatically). |
+| `google_base_url` / `base_url` | Override the base URL used for GCS API requests (useful for emulators or Private Service Connect endpoints). |
+| `google_skip_signature` / `skip_signature` | Skip request signing, useful for anonymous access to public buckets. |
+| `google_disable_bulk_delete` / `disable_bulk_delete` | Disable JSON batch delete requests (`POST /batch/storage/v1`) and delete objects individually instead. |
 
 ## Azure Blob Storage Configuration
 
@@ -615,26 +645,52 @@ ds = lance.dataset(
 )
 ```
 
-These keys can be used as both environment variables or keys in the `storage_options` parameter:
+To authenticate with `DefaultAzureCredential` from the `azure-identity` Python package, fetch a bearer token for Azure Storage and pass it in `azure_storage_token`. Because `storage_options` only accepts string values, pass the token string rather than the `DefaultAzureCredential` instance.
+
+```python
+from azure.identity import DefaultAzureCredential
+import lance
+
+token = DefaultAzureCredential().get_token("https://storage.azure.com/.default").token
+ds = lance.dataset(
+    "az://my-container/my-dataset",
+    storage_options={
+        "account_name": "some-account",
+        "azure_storage_token": token,
+    },
+)
+```
+
+`get_token` returns a short-lived bearer token that is not refreshed automatically by `storage_options`. For long-running workloads, fetch a fresh token before it expires and reopen the dataset.
+
+These keys can be used as both environment variables or keys in the `storage_options` parameter (see [`AzureConfigKey`](https://docs.rs/object_store/latest/object_store/azure/enum.AzureConfigKey.html) for the full upstream reference; general HTTP client options in [General Configuration](#general-configuration) can also be prefixed with `azure_`):
 
 | Key | Description |
 |-----|-------------|
 | `azure_storage_account_name` / `account_name` | The name of the azure storage account. |
-| `azure_storage_account_key` / `account_key` | The serialized service account key. |
-| `azure_client_id` / `client_id` | Service principal client id for authorizing requests. |
-| `azure_client_secret` / `client_secret` | Service principal client secret for authorizing requests. |
-| `azure_tenant_id` / `tenant_id` | Tenant id used in oauth flows. |
+| `azure_storage_account_key` / `azure_storage_access_key` / `azure_storage_master_key` / `account_key` / `access_key` / `master_key` | The serialized service account key. |
+| `azure_storage_client_id` / `azure_client_id` / `client_id` | Service principal client id for authorizing requests. |
+| `azure_storage_client_secret` / `azure_client_secret` / `client_secret` | Service principal client secret for authorizing requests. |
+| `azure_storage_tenant_id` / `azure_storage_authority_id` / `azure_tenant_id` / `azure_authority_id` / `tenant_id` / `authority_id` | Tenant id used in oauth flows. |
+| `azure_storage_authority_host` / `azure_authority_host` / `authority_host` | OAuth authority host used for sovereign or private Azure clouds. |
 | `azure_storage_sas_key` / `azure_storage_sas_token` / `sas_key` / `sas_token` | Shared access signature. The signature is expected to be percent-encoded, much like they are provided in the azure storage explorer or azure portal. |
 | `azure_storage_token` / `bearer_token` / `token` | Bearer token. |
+| `azure_credential_type` / `credential_type` | Force a specific authentication method when multiple credentials are present: `auto` (default), `bearer_token`, `access_key`, `client_secret`, `workload_identity`, `sas_token`, `azure_cli`, or `managed_identity`. |
 | `azure_storage_use_emulator` / `object_store_use_emulator` / `use_emulator` | Use object store with azurite storage emulator. |
-| `azure_endpoint` / `endpoint` | Override the endpoint used to communicate with blob storage. |
+| `azure_storage_endpoint` / `azure_endpoint` / `endpoint` | Override the endpoint used to communicate with blob storage. |
 | `azure_use_fabric_endpoint` / `use_fabric_endpoint` | Use the Microsoft Fabric endpoint for native Azure requests. A qualified Fabric URI selects this endpoint automatically. |
 | `azure_msi_endpoint` / `azure_identity_endpoint` / `identity_endpoint` / `msi_endpoint` | Endpoint to request a imds managed identity token. |
 | `azure_object_id` / `object_id` | Object id for use with managed identity authentication. |
 | `azure_msi_resource_id` / `msi_resource_id` | Msi resource id for use with managed identity authentication. |
 | `azure_federated_token_file` / `federated_token_file` | File containing token for Azure AD workload identity federation. |
 | `azure_use_azure_cli` / `use_azure_cli` | Use azure cli for acquiring access token. |
-| `azure_disable_tagging` / `disable_tagging` | Disables tagging objects. This can be desirable if not supported by the backing store. | 
+| `azure_skip_signature` / `skip_signature` | Skip signing requests, useful for anonymous access to public containers. |
+| `azure_disable_tagging` / `disable_tagging` | Disables tagging objects. This can be desirable if not supported by the backing store. |
+| `azure_storage_encryption_key` / `encryption_key` | Base64-encoded customer-provided encryption key (CPK). |
+| `azure_fabric_token_service_url` / `fabric_token_service_url` | Microsoft Fabric token service URL. |
+| `azure_fabric_workload_host` / `fabric_workload_host` | Microsoft Fabric workload host. |
+| `azure_fabric_session_token` / `fabric_session_token` | Microsoft Fabric session token. |
+| `azure_fabric_cluster_identifier` / `fabric_cluster_identifier` | Microsoft Fabric cluster identifier. | 
 
 ## AliCloud Object Storage Service Configuration
 
@@ -1075,3 +1131,9 @@ ds = lance.write_dataset(
 | `secret_access_key` | Ozone S3 secret key obtained via `ozone s3 getsecret`. Required. |
 | `virtual_hosted_style_request` | Set to `false` for path-style requests (the default Ozone mode). Set to `true` when the gateway is configured with `ozone.s3g.domain.name`. Default, `false`. |
 | `allow_http` | Set to `true` for non-TLS connections. Omit when TLS is enabled. Default, `false`. |
+
+## Other Object Stores (OpenDAL)
+
+For storage backends that are not built into Lance, any backend implementing Apache Arrow's [`object_store::ObjectStore`](https://docs.rs/object_store/latest/object_store/trait.ObjectStore.html) trait can be used from Rust. In particular, all [Apache OpenDAL](https://opendal.apache.org/) storage services can be adapted via [`object_store_opendal`](https://docs.rs/object_store_opendal/latest/object_store_opendal/) and attached with `DatasetBuilder::with_object_store` or a custom `ObjectStoreRegistry` provider.
+
+Lance's built-in S3, GCS, and Azure providers also accept `use_opendal="true"` in `storage_options` to select the OpenDAL-backed implementation instead of the default native client (see the S3 and Azure notes above for provider-specific caveats).
