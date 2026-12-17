@@ -836,6 +836,7 @@ class LanceDataset(pa.dataset.Dataset):
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
+        substrait_aggregate: Optional[bytes] = None,
     ) -> LanceScanner:
         """Return a Scanner that can support various pushdowns.
 
@@ -1114,6 +1115,10 @@ class LanceDataset(pa.dataset.Dataset):
         row_addr_blocklist: bytes, default None
             Exclude these row addresses, same encoding as ``row_addr_allowlist``.
             Combined with it when both are given.
+        substrait_aggregate: bytes, default None
+            Serialized Substrait plan rooted at an aggregate. Call
+            ``scanner.to_table()`` for a single scan or
+            :meth:`LanceScanner.plan_aggregate_splits` for distributed execution.
 
 
         .. note::
@@ -1206,6 +1211,7 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.scan_in_order, scan_in_order)
         setopt(builder.with_fragments, fragments)
         setopt(builder.with_fragment_slices, fragment_slices)
+        setopt(builder.substrait_aggregate, substrait_aggregate)
         setopt(builder.with_index_segments, index_segments)
         setopt(builder.late_materialization, late_materialization)
         setopt(builder.blob_handling, blob_handling)
