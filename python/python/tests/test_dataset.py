@@ -11704,39 +11704,55 @@ def test_empty_scanner_remains_empty_after_refill(tmp_path):
 
 
 _HISTORY_WRITES = ("append", "update", "delete", "overwrite", "restore")
+_HISTORY_DRAIN_ORDERS = ("oldest-first", "newest-first")
 
 
-@pytest.mark.parametrize("first_write", _HISTORY_WRITES, ids=lambda op: f"first-{op}")
-@pytest.mark.parametrize("second_write", _HISTORY_WRITES, ids=lambda op: f"second-{op}")
-@pytest.mark.parametrize(
-    "newest_reader_first", [False, True], ids=["oldest-first", "newest-first"]
-)
-def test_streams_follow_bound_version_history(
-    tmp_path, first_write, second_write, newest_reader_first
-):
-    def table(rows):
-        return pa.table({"id": list(rows), "value": list(rows.values())})
+def _history_table(rows):
+    return pa.table({"id": list(rows), "value": list(rows.values())})
 
-    original = {key: key * 10 for key in range(5)}
-    writer = lance.write_dataset(table(original), tmp_path, max_rows_per_file=2)
-    restore_version = writer.version
-    writer.insert(table({5: 50}))
-    expected = {**original, 5: 50}
-    history = {restore_version: original, writer.version: expected}
-    reader = lance.dataset(tmp_path, session=lance.Session())
-    pending = []
 
-    # Each reader delivers a batch before the next write. Refreshing its parent
-    # must leave the outstanding Arrow reader bound to its own version.
-    for step, operation in enumerate((first_write, second_write), start=1):
-        bound = reader.checkout_version(writer.version) if step == 2 else reader
-        batches = bound.scanner(batch_size=step, scan_in_order=True).to_reader()
-        pending.append((bound.version, batches.read_next_batch(), batches))
+@pytest.fixture(scope="module")
+def reader_history_seed(tmp_path_factory):
+    path = tmp_path_factory.mktemp("reader-seed")
+    original = {0: 0, 1: 10, 2: 20}
+    seed = lance.write_dataset(_history_table(original), path, max_rows_per_file=2)
+    restore_version = seed.version
+    seed.insert(_history_table({3: 30}))
+    return path, restore_version, original
+
+
+@pytest.fixture(scope="module")
+def reader_version_history(tmp_path_factory, request, reader_history_seed):
+    seed_path, restore_version, original = reader_history_seed
+    path = tmp_path_factory.mktemp("reader-history") / "dataset"
+    shutil.copytree(seed_path, path)
+    writer = lance.dataset(path)
+    expected = {**original, 3: 30}
+    history = {
+        restore_version: _history_table(original),
+        writer.version: _history_table(expected),
+    }
+    # Share the commits across drain orders. Each order has its own session,
+    # parent handle and Arrow streams, all bound before the relevant commit.
+    readers = {
+        order: lance.dataset(path, session=lance.Session())
+        for order in _HISTORY_DRAIN_ORDERS
+    }
+    pending = {order: [] for order in readers}
+
+    for step, operation in enumerate(request.param, start=1):
+        before = writer.version
+        for order, reader in readers.items():
+            bound = reader.checkout_version(before) if step == 2 else reader
+            assert bound.version == before
+            batches = bound.scanner(batch_size=step, scan_in_order=True).to_reader()
+            first = batches.read_next_batch()
+            assert 0 < first.num_rows < len(expected)
+            pending[order].append((bound.version, first, batches))
         existing = min(expected)
         new_key = 10 * step
-        before = writer.version
         if operation == "append":
-            writer.insert(table({new_key: new_key * 10}))
+            writer.insert(_history_table({new_key: new_key * 10}))
             expected = {**expected, new_key: new_key * 10}
         elif operation == "update":
             writer.update({"value": "value + 1"}, where=f"id = {existing}")
@@ -11745,28 +11761,53 @@ def test_streams_follow_bound_version_history(
             writer.delete(f"id = {existing}")
             expected = {key: val for key, val in expected.items() if key != existing}
         elif operation == "overwrite":
-            expected = {key: -key for key in range(new_key, new_key + 5)}
+            expected = {key: -key for key in range(new_key, new_key + 3)}
             writer = lance.write_dataset(
-                table(expected), tmp_path, mode="overwrite", max_rows_per_file=2
+                _history_table(expected), path, mode="overwrite", max_rows_per_file=2
             )
         else:
             writer = writer.checkout_version(restore_version)
             writer.restore()
             expected = original
         assert writer.version == before + 1
-        history[writer.version] = expected
-        reader.checkout_latest()
-        assert reader.version == writer.version
-        assert reader.to_table().sort_by("id") == table(expected).sort_by("id")
+        history[writer.version] = _history_table(expected).sort_by("id")
+        for reader in readers.values():
+            reader.checkout_latest()
+            assert reader.version == writer.version
+            assert reader.to_table().sort_by("id") == history[writer.version]
 
-    if newest_reader_first:
-        pending.reverse()
-    for version, first, batches in pending:
-        actual = pa.Table.from_batches([first, *batches])
-        expected_table = table(history[version]).sort_by("id")
-        assert actual.sort_by("id") == expected_table
-        retained = lance.dataset(tmp_path, version=version, session=lance.Session())
-        assert retained.to_table().sort_by("id") == expected_table
+    pending["newest-first"].reverse()
+    observed = {}
+    for order, streams in pending.items():
+        observed[order] = [
+            (version, pa.Table.from_batches([first, *batches]).sort_by("id"))
+            for version, first, batches in streams
+        ]
+    for version, _ in observed["oldest-first"]:
+        retained = lance.dataset(path, version=version, session=lance.Session())
+        assert retained.to_table().sort_by("id") == history[version]
+    return history, observed
+
+
+@pytest.mark.parametrize(
+    "reader_version_history",
+    [
+        pytest.param(
+            (first, second),
+            id=f"second-{second}-first-{first}",
+            marks=pytest.mark.xdist_group(f"reader-history-{first}-{second}"),
+        )
+        for second in _HISTORY_WRITES
+        for first in _HISTORY_WRITES
+    ],
+    indirect=True,
+    scope="module",
+)
+@pytest.mark.parametrize("drain_order", _HISTORY_DRAIN_ORDERS)
+def test_streams_follow_bound_version_history(reader_version_history, drain_order):
+    history, observed = reader_version_history
+    for version, actual in observed[drain_order]:
+        assert actual == history[version], version
 
 
 @pytest.mark.parametrize("failing_hook", ["begin", "complete"])
