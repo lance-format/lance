@@ -9,7 +9,9 @@ use std::{
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
-use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, StructArray};
+use arrow_array::{
+    Array, ArrayRef, GenericListArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, StructArray,
+};
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use bytes::Bytes;
@@ -858,7 +860,13 @@ impl BlobPreprocessor {
             .expect("validated uri")
             .as_string::<i32>();
         let mut output = self.blob_writer_with_metadata(field, writer_metadata.clone())?;
+        let mut prefetched = HashMap::new();
+        let mut window_end = 0;
         for row in 0..values.len() {
+            if row == window_end {
+                (window_end, prefetched) =
+                    prefetch_packed(&context, values, kinds, ids, positions, sizes, row).await?;
+            }
             if values.is_null(row) {
                 output.push_null()?;
                 continue;
@@ -879,7 +887,10 @@ impl BlobPreprocessor {
                         continue;
                     }
                     let source = context.source(ids.value(row))?;
-                    let descriptor = if kind == BlobKind::Packed {
+                    let descriptor = if let Some(payload) = prefetched.remove(&row) {
+                        self.write_packed(pack_file_threshold, BlobWriteSource::Bytes(&payload))
+                            .await?
+                    } else if kind == BlobKind::Packed {
                         let source = BlobReaderSource {
                             reader: source.store.open(&source.path).await?,
                             start: positions.value(row),
@@ -1613,6 +1624,112 @@ impl BlobPreprocessor {
     pub fn abort(&mut self) {
         self.current_pack.take();
     }
+}
+
+/// Packed payloads that compaction reads ahead per window, in bytes.
+const PACKED_PREFETCH_BYTES: u64 = 64 * 1024 * 1024;
+/// Packed payloads above this size stream on their own instead.
+const PACKED_PREFETCH_MAX_BLOB: u64 = 8 * 1024 * 1024;
+/// Gap between two ranges of one source that one read still spans.
+const PACKED_COALESCE_GAP: u64 = 64 * 1024;
+/// Largest coalesced read.
+const PACKED_MAX_READ: u64 = 16 * 1024 * 1024;
+
+/// One coalesced read of a source object: its range and the rows it holds,
+/// as (row, position, size).
+struct PackedRead {
+    source: u32,
+    range: Range<u64>,
+    rows: Vec<(usize, u64, u64)>,
+}
+
+/// Read ahead the packed payloads of the rows from `start`, up to
+/// [`PACKED_PREFETCH_BYTES`]: nearby ranges of one source are coalesced and
+/// the reads run concurrently. Returns the end of the window and the payload
+/// of each prefetched row. Payloads over [`PACKED_PREFETCH_MAX_BLOB`] are left
+/// to stream.
+async fn prefetch_packed(
+    context: &super::SidecarRewrite,
+    values: &StructArray,
+    kinds: &PrimitiveArray<UInt8Type>,
+    ids: &PrimitiveArray<UInt32Type>,
+    positions: &PrimitiveArray<UInt64Type>,
+    sizes: &PrimitiveArray<UInt64Type>,
+    start: usize,
+) -> Result<(usize, HashMap<usize, Bytes>)> {
+    let packed = BlobKind::Packed as u8;
+    let mut rows = Vec::new();
+    let mut budget = 0u64;
+    let mut end = start;
+    while end < values.len() {
+        let size = sizes.value(end);
+        if !values.is_null(end)
+            && kinds.value(end) == packed
+            && size > 0
+            && size <= PACKED_PREFETCH_MAX_BLOB
+        {
+            if budget > 0 && budget + size > PACKED_PREFETCH_BYTES {
+                break;
+            }
+            budget += size;
+            rows.push((end, ids.value(end), positions.value(end), size));
+        }
+        end += 1;
+    }
+    rows.sort_by_key(|(_, source, position, _)| (*source, *position));
+    let mut reads: Vec<PackedRead> = Vec::new();
+    for (row, source, position, size) in rows {
+        let row_end = position + size;
+        match reads.last_mut() {
+            Some(read)
+                if read.source == source
+                    && position <= read.range.end + PACKED_COALESCE_GAP
+                    && row_end.max(read.range.end) - read.range.start <= PACKED_MAX_READ =>
+            {
+                read.range.end = read.range.end.max(row_end);
+                read.rows.push((row, position, size));
+            }
+            _ => reads.push(PackedRead {
+                source,
+                range: position..row_end,
+                rows: vec![(row, position, size)],
+            }),
+        }
+    }
+    let mut readers: HashMap<u32, Arc<dyn Reader>> = HashMap::new();
+    let mut parallelism = 1;
+    for read in &reads {
+        if !readers.contains_key(&read.source) {
+            let source = context.source(read.source)?;
+            parallelism = parallelism.max(source.store.io_parallelism());
+            readers.insert(
+                read.source,
+                Arc::from(source.store.open(&source.path).await?),
+            );
+        }
+    }
+    let fetched: Vec<(PackedRead, Bytes)> = futures::stream::iter(reads.into_iter().map(|read| {
+        let fetch = readers[&read.source].get_range_u64(read.range.clone());
+        async move { Ok::<_, Error>((read, fetch.await?)) }
+    }))
+    .buffer_unordered(parallelism)
+    .try_collect()
+    .await?;
+    let mut payloads = HashMap::new();
+    for (read, bytes) in fetched {
+        if bytes.len() as u64 != read.range.end - read.range.start {
+            return Err(Error::io(format!(
+                "Short read of a packed blob range: {} of {} bytes",
+                bytes.len(),
+                read.range.end - read.range.start
+            )));
+        }
+        for (row, position, size) in read.rows {
+            let offset = (position - read.range.start) as usize;
+            payloads.insert(row, bytes.slice(offset..offset + size as usize));
+        }
+    }
+    Ok((end, payloads))
 }
 
 #[cfg(test)]
