@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import operator
 import sys
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -35,6 +36,7 @@ from ..fragment import FragmentSlice, LanceFragment
 from ..lance import (
     PySearchFilter,
     ScanStatistics,
+    _AggregateSplitPlan,
     _format_field_path,
     _parse_field_path,
     _Scanner,
@@ -836,6 +838,24 @@ def _check_non_negative(name: str, value: Optional[int]) -> None:
         raise ValueError(f"{name} must be non-negative")
 
 
+def _slice_tuples(slices: Iterable[FragmentSlice]) -> list[tuple[int, int, int]]:
+    result = []
+    for s in slices:
+        if not isinstance(s, FragmentSlice):
+            raise TypeError(
+                f"fragment_slices must be an iterable of FragmentSlice. "
+                f"Got {type(s)} instead."
+            )
+        result.append((s.fragment_id, s.row_offset, s.row_count))
+    return result
+
+
+def _fragment_splits(
+    splits: list[list[tuple[int, int, int]]],
+) -> list[list[FragmentSlice]]:
+    return [[FragmentSlice(*s) for s in split] for split in splits]
+
+
 class ScannerBuilder:
     def __init__(self, ds: LanceDataset):
         self.ds = ds
@@ -860,7 +880,7 @@ class ScannerBuilder:
         self._fragment_readahead: Optional[int] = None
         self._scan_in_order = True
         self._fragments: Optional[list[LanceFragment]] = None
-        self._fragment_slices: Optional[list[FragmentSlice]] = None
+        self._fragment_slices: Optional[list[tuple[int, int, int]]] = None
         self._index_segments = None
         self._with_row_id = False
         self._with_row_address = False
@@ -1239,14 +1259,9 @@ class ScannerBuilder:
         An empty iterable yields no rows. See ``fragment_slices`` in
         :meth:`LanceDataset.scanner` for the semantics.
         """
-        slices = None if fragment_slices is None else list(fragment_slices)
-        for fragment_slice in slices or ():
-            if not isinstance(fragment_slice, FragmentSlice):
-                raise TypeError(
-                    f"fragment_slices must be an iterable of FragmentSlice. "
-                    f"Got {type(fragment_slice)} instead."
-                )
-        self._fragment_slices = slices
+        self._fragment_slices = (
+            None if fragment_slices is None else _slice_tuples(fragment_slices)
+        )
         return self
 
     def with_index_segments(
@@ -1623,14 +1638,6 @@ class ScannerBuilder:
             if self._fragments is None
             else [fragment._fragment for fragment in self._fragments]
         )
-        fragment_slices = (
-            None
-            if self._fragment_slices is None
-            else [
-                (s.fragment_id, s.row_offset, s.row_count)
-                for s in self._fragment_slices
-            ]
-        )
         scanner = dataset._ds.scanner(
             self._columns,
             self._columns_with_transform,
@@ -1669,9 +1676,102 @@ class ScannerBuilder:
             self._minhash_query,
             self._ordered_results,
             self._ordered_index,
-            fragment_slices,
+            self._fragment_slices,
         )
         return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
+
+
+class AggregateSplitPlan:
+    """Coordinator state created by :meth:`LanceScanner.plan_aggregate_splits`.
+
+    Keep this object in the coordinator process. Send workers the dataset URI
+    and version, the same scanner options and one entry from :attr:`splits`.
+    Workers and coordinator must use the same Lance build.
+
+    Examples
+    --------
+    For a scanner configured with ``substrait_aggregate``::
+
+        plan = scanner.plan_aggregate_splits(max_rows=100_000)
+        batches = (
+            batch
+            for split in plan.splits
+            for batch in scanner.execute_aggregate_split(split)
+        )
+        result = plan.merge(batches).read_all()
+    """
+
+    def __init__(self, plan: _AggregateSplitPlan):
+        if not isinstance(plan, _AggregateSplitPlan):
+            raise TypeError("Use LanceScanner.plan_aggregate_splits() to create a plan")
+        self._plan = plan
+
+    @property
+    def splits(self) -> list[list[FragmentSlice]]:
+        """Return a copy of the assignments, one list of slices per worker task."""
+        return _fragment_splits(self._plan.splits)
+
+    @property
+    def partial_schema(self) -> pa.Schema:
+        """Physical schema of worker batches, for example for Arrow IPC exchange."""
+        return self._plan.partial_schema
+
+    def merge(
+        self, partials: pa.RecordBatchReader | Iterable[pa.RecordBatch]
+    ) -> pa.RecordBatchReader:
+        """Stream partial batches into a single final aggregate.
+
+        Supply every batch from each successful split exactly once, in any
+        order. The caller handles retries. Matching schemas cannot detect
+        duplicate batches or a different query. Use ``plan.merge([])`` when
+        there are no splits, so a global count still produces zero.
+
+        Each call consumes a fresh input in the background. If you pass a
+        reader, the merge takes over reading and closing it. Do not reuse or
+        close it concurrently. Closing the result cancels the merge, but a
+        read in progress may still finish. Input errors can surface while
+        reading the result.
+        """
+        schema = self.partial_schema
+        fields = schema.remove_metadata()
+
+        def check_schema(actual: pa.Schema) -> None:
+            if not fields.equals(actual.remove_metadata(), check_metadata=True):
+                raise ValueError(
+                    f"aggregate split state schema mismatch: expected {schema}, "
+                    f"got {actual}"
+                )
+
+        if isinstance(partials, pa.RecordBatchReader):
+            check_schema(partials.schema)
+            source = partials
+        elif isinstance(partials, (pa.RecordBatch, pa.Table)):
+            raise TypeError(
+                "Expected a reader or an iterable of partial record batches, "
+                f"got {type(partials)}"
+            )
+        else:
+            source = nullcontext(partials)
+
+        def checked_batches() -> Iterator[Optional[pa.RecordBatch]]:
+            with source as batches:
+                yield None
+                for batch in batches:
+                    if not isinstance(batch, pa.RecordBatch):
+                        raise TypeError(
+                            f"Expected a partial RecordBatch, got {type(batch)}"
+                        )
+                    # An Arrow C stream exposes one schema for all batches.
+                    # Check each batch before export can hide a mismatched field.
+                    check_schema(batch.schema)
+                    yield batch
+
+        # Enter the reader context without fetching data. A generator closed
+        # before its first next() would never run the context manager's exit.
+        checked = checked_batches()
+        next(checked)
+        reader = pa.RecordBatchReader.from_batches(schema, checked)
+        return self._plan.merge(reader)
 
 
 class LanceScanner(pa.dataset.Scanner):
@@ -2039,10 +2139,40 @@ class LanceScanner(pa.dataset.Scanner):
         ... )
         7
         """
-        return [
-            [FragmentSlice(*slice) for slice in split]
-            for split in self._scanner.plan_splits(max_rows, max_bytes)
-        ]
+        return _fragment_splits(self._scanner.plan_splits(max_rows, max_bytes))
+
+    def plan_aggregate_splits(
+        self, max_rows: Optional[int] = None, max_bytes: Optional[int] = None
+    ) -> AggregateSplitPlan:
+        """Plan a distributed aggregate with the caps of :meth:`plan_splits`.
+
+        Configure ``substrait_aggregate`` on :meth:`LanceDataset.scanner`.
+        The byte estimate includes grouping, argument, sort and filter columns.
+        See :class:`AggregateSplitPlan` for a complete example.
+
+        Unsupported scans, including averages over negative-scale decimals,
+        raise ``NotImplementedError`` here. A single scan raises ``ValueError``
+        for those averages when opening the reader.
+        """
+        return AggregateSplitPlan(
+            self._scanner.plan_aggregate_splits(max_rows, max_bytes)
+        )
+
+    def execute_aggregate_split(
+        self, split: Iterable[FragmentSlice]
+    ) -> pa.RecordBatchReader:
+        """Open a reader of intermediate states for one aggregate split.
+
+        Pass one assignment, for example ``scanner.execute_aggregate_split(split)``,
+        on a scanner with the same dataset version and options as the planner.
+        Leave ``fragment_slices`` unset. An empty assignment selects no rows.
+        Send every batch to :meth:`AggregateSplitPlan.merge`.
+
+        Unsupported scans, including averages over negative-scale decimals,
+        raise ``NotImplementedError`` before iteration. The single-scan
+        :meth:`to_reader` raises ``ValueError`` for those averages.
+        """
+        return self._scanner.execute_aggregate_split(_slice_tuples(split))
 
     def explain_plan(self, verbose=False) -> str:
         """Return the execution plan for this scanner.

@@ -53,10 +53,19 @@ impl LanceReader {
         Ok(Self::from_stream(stream))
     }
 
-    pub fn from_stream(mut stream: DatasetRecordBatchStream) -> Self {
+    pub fn from_stream(stream: DatasetRecordBatchStream) -> Self {
+        Self::from_stream_with_cancel(stream, oneshot::channel())
+    }
+
+    pub(crate) fn from_stream_with_cancel(
+        mut stream: DatasetRecordBatchStream,
+        (cancel_sender, mut cancel_receiver): (
+            oneshot::Sender<()>,
+            impl Future + Send + Unpin + 'static,
+        ),
+    ) -> Self {
         let schema = stream.schema();
         let (sender, receiver) = mpsc::channel(READER_CHANNEL_CAPACITY);
-        let (cancel_sender, mut cancel_receiver) = oneshot::channel();
         rt().spawn_background(None, async move {
             loop {
                 let next = tokio::select! {

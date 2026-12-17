@@ -27,7 +27,7 @@ use datafusion_substrait::logical_plan::consumer::{
 };
 use datafusion_substrait::substrait::proto::{
     AggregateRel, Expression, ExpressionReference, ExtendedExpression, ExtensionLeafRel,
-    ExtensionMultiRel, ExtensionSingleRel, NamedStruct, Plan, Type,
+    ExtensionMultiRel, ExtensionSingleRel, NamedStruct, Plan, ReadRel, Type,
     expression::{
         FieldReference, Literal, ReferenceSegment, RexType, SingularOrList,
         field_reference::{ReferenceType, RootType},
@@ -41,7 +41,9 @@ use datafusion_substrait::substrait::proto::{
     expression_reference::ExprType,
     extensions::{SimpleExtensionDeclaration, simple_extension_declaration::MappingType},
     function_argument::ArgType,
+    read_rel::ReadType,
     rel::RelType,
+    rel_common::EmitKind,
     sort_field::{SortDirection, SortKind},
     r#type::{self, Kind, Struct},
 };
@@ -1304,13 +1306,65 @@ fn extract_aggregate_from_plan(plan: &Plan) -> Result<(Box<AggregateRel>, Vec<St
     }
 }
 
+// The scanner supplies the rows and resolves field indices against the dataset
+// schema. A read can name that input, but cannot change rows or remap fields.
+fn is_plain_aggregate_read(read: &ReadRel) -> bool {
+    let table_extension = match &read.read_type {
+        None => None,
+        Some(ReadType::NamedTable(table)) => table.advanced_extension.as_ref(),
+        Some(_) => return false,
+    };
+    let common = read.common.as_ref();
+    // DataFusion can emit an explicit projection even for COUNT(*) or a
+    // scan of every column. Keeping a prefix preserves every field index.
+    let projection = read.projection.as_ref().and_then(|p| p.select.as_ref());
+    if let Some(select) = projection {
+        for (index, item) in select.struct_items.iter().enumerate() {
+            if item.field as usize != index || item.child.is_some() {
+                return false;
+            }
+        }
+    }
+    if let Some(EmitKind::Emit(emit)) = common.and_then(|c| c.emit_kind.as_ref()) {
+        for (index, &field) in emit.output_mapping.iter().enumerate() {
+            if field as usize != index {
+                return false;
+            }
+        }
+    }
+    read.filter.is_none()
+        && read.best_effort_filter.is_none()
+        && [
+            table_extension,
+            read.advanced_extension.as_ref(),
+            common.and_then(|c| c.advanced_extension.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|extension| extension.enhancement.is_none())
+}
+
 /// Parse an AggregateRel proto with provided extensions.
+///
+/// The input may be omitted or a plain table read with dataset field positions.
+/// Apply row filters on the scanner.
 pub async fn parse_aggregate_rel_with_extensions(
     aggregate_rel: &AggregateRel,
     input_schema: Arc<ArrowSchema>,
     state: &SessionState,
     extensions: &Extensions,
 ) -> Result<Aggregate> {
+    if let Some(input) = &aggregate_rel.input {
+        let kind = input.rel_type.as_ref().ok_or_else(|| {
+            Error::invalid_input("Substrait AggregateRel input is missing its relation type")
+        })?;
+        if !matches!(kind, RelType::Read(read) if is_plain_aggregate_read(read)) {
+            return Err(Error::not_supported(
+                "Substrait AggregateRel input must be a plain ReadRel with unchanged field positions. \
+                 Use the scanner filter for WHERE clauses.",
+            ));
+        }
+    }
     let df_schema = DFSchema::try_from(input_schema.as_ref().clone())?;
     let state = decode_state(state)?;
     // Use checked field references for sort keys. The default consumer
@@ -2880,10 +2934,17 @@ mod tests {
     // ==================== Aggregate parsing tests ====================
 
     use datafusion_substrait::substrait::proto::{
-        AggregateFunction, AggregateRel, Plan, PlanRel, Rel, RelRoot, SortField,
+        AggregateFunction, AggregateRel, Plan, PlanRel, ReadRel, Rel, RelCommon, RelRoot,
+        SortField,
         aggregate_function::AggregationInvocation,
         aggregate_rel::{Grouping, Measure},
+        expression::{
+            MaskExpression,
+            mask_expression::{Select, StructItem, StructSelect},
+        },
+        read_rel::{NamedTable, ReadType},
         rel::RelType,
+        rel_common::{Emit, EmitKind},
         sort_field::{SortDirection, SortKind},
     };
 
@@ -2924,7 +2985,7 @@ mod tests {
     ) -> Vec<u8> {
         let aggregate_rel = AggregateRel {
             common: None,
-            input: None, // Input is ignored for pushdown
+            input: None, // The scanner supplies the input rows.
             groupings,
             measures,
             grouping_expressions,
@@ -3002,6 +3063,96 @@ mod tests {
             }),
             filter: None,
         }
+    }
+
+    fn aggregate_projection(field: i32, child: Option<Select>) -> MaskExpression {
+        MaskExpression {
+            select: Some(StructSelect {
+                struct_items: vec![StructItem { field, child }],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[rstest]
+    #[case::filter(|r: &mut ReadRel| r.filter = Some(Box::new(agg_field_ref(0))))]
+    #[case::best_effort(|r: &mut ReadRel| r.best_effort_filter = Some(Box::new(agg_field_ref(0))))]
+    #[case::projection(|r: &mut ReadRel| r.projection = Some(aggregate_projection(1, None)))]
+    #[case::nested(|r: &mut ReadRel| r.projection = Some(aggregate_projection(0, Some(Select::default()))))]
+    #[case::emit(|r: &mut ReadRel| {
+        r.common.get_or_insert_default().emit_kind = Some(EmitKind::Emit(Emit {
+            output_mapping: vec![1, 0],
+        }));
+    })]
+    #[case::values(|r: &mut ReadRel| r.read_type = Some(ReadType::VirtualTable(Default::default())))]
+    #[case::enhancement(|r: &mut ReadRel| {
+        r.advanced_extension.get_or_insert_default().enhancement = Some(Default::default());
+    })]
+    #[tokio::test]
+    async fn test_reject_unsupported_aggregate_read(#[case] change: fn(&mut ReadRel)) {
+        let mut read = ReadRel {
+            read_type: Some(ReadType::NamedTable(NamedTable {
+                names: vec!["source".into()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        change(&mut read);
+        let aggregate = AggregateRel {
+            input: Some(Box::new(Rel {
+                rel_type: Some(RelType::Read(Box::new(read))),
+            })),
+            groupings: vec![Grouping::default()],
+            ..Default::default()
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("keep", DataType::Boolean, true),
+            Field::new("x", DataType::Int32, true),
+        ]));
+        let err = super::parse_aggregate_rel(&aggregate, schema, &session_state())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::NotSupported { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("AggregateRel input"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_aggregate_missing_input_type() {
+        let aggregate = AggregateRel {
+            input: Some(Box::default()),
+            groupings: vec![Grouping::default()],
+            ..Default::default()
+        };
+        let err =
+            super::parse_aggregate_rel(&aggregate, Arc::new(Schema::empty()), &session_state())
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(err, lance_core::Error::InvalidInput { .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("missing its relation type"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_aggregate_read_preserves_field_positions() {
+        let read = ReadRel {
+            projection: Some(aggregate_projection(0, None)),
+            common: Some(RelCommon {
+                emit_kind: Some(EmitKind::Emit(Emit {
+                    output_mapping: vec![0],
+                })),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(super::is_plain_aggregate_read(&read));
     }
 
     #[tokio::test]

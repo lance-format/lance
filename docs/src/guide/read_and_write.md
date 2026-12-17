@@ -822,10 +822,47 @@ If pruning leaves no splits, merge an empty stream. A global `COUNT`
 returns zero, other global aggregates return NULL, and a grouped query
 returns no rows.
 
+### Aggregate scan splits in Python
+
+Pass the same serialized Substrait aggregate plan to each scanner. For
+example, given `aggregate_bytes` for a grouped average, run the workers
+locally as follows:
+
+```python
+import lance
+
+def run_query(uri, version, aggregate_bytes):
+    def open_scan():
+        ds = lance.dataset(uri, version=version)
+        return ds.scanner(substrait_aggregate=aggregate_bytes)
+
+    plan = open_scan().plan_aggregate_splits(max_rows=100_000)
+
+    def partial_batches():
+        for split in plan.splits:
+            with open_scan().execute_aggregate_split(split) as reader:
+                yield from reader
+
+    with plan.merge(partial_batches()) as result:
+        return result.read_all()
+```
+
+Keep the plan on the coordinator. To run workers remotely, send each one
+a split, the dataset URI and version, and the same scan options. Leave
+`fragment_slices` unset. Calling `to_reader()` on a sliced scan would
+finalize its local average and lose the counts needed for the global mean.
+
+Return every worker batch exactly once, for example via Arrow IPC with
+`plan.partial_schema`. Use the same Lance build on all processes. Pass a
+`pyarrow.RecordBatchReader` or an iterable of batches to `plan.merge`.
+The merge consumes and closes a supplied reader in the background. Avoid
+concurrent reads or closes. Propagate worker errors to the coordinator.
+If there are no splits, call `plan.merge([])` to get the empty-input result.
+
 ### Aggregate results across languages
 
 Single-stage scans in Python, Java and Rust share the following rules
-with distributed scans in Rust. These rules apply with or without
+with distributed scans in Python and Rust. These rules apply with or without
 an aggregate `ORDER BY`. Result schemas are unchanged.
 The `MIN` and `MAX` rules apply with or without `DISTINCT`.
 
@@ -840,6 +877,11 @@ The `MIN` and `MAX` rules apply with or without `DISTINCT`.
   without `GROUP BY`. Averaging two copies of the largest signed 64-bit
   duration returns that same duration without overflowing. The result
   keeps the input unit and truncates fractional units toward zero.
+- For decimals with a negative scale, both `AVG(x)` and `AVG(DISTINCT x)`
+  fail during planning. In Python, catch `ValueError` when calling
+  `to_reader()` or `to_table()` on a single scan. For a distributed scan,
+  catch `NotImplementedError` when calling `plan_aggregate_splits()` or
+  `execute_aggregate_split()`, before reading any batches.
 
 In Substrait plans, omit function options for `FIRST_VALUE` and `LAST_VALUE`
 to use the default `RESPECT NULLS` behavior. This also applies to single
