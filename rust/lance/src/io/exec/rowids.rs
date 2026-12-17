@@ -888,7 +888,7 @@ mod test {
         }
     }
 
-    /// A batch spanning many fragments should overlap deletion reads.
+    /// Deletion reads should overlap in the first batch and in later batches.
     #[tokio::test]
     async fn test_row_offset_overlaps_deletion_reads() {
         const NUM_FRAGMENTS: usize = 32;
@@ -922,20 +922,25 @@ mod test {
             }) as Arc<dyn WrappingObjectStore>]);
 
         let parallelism = dataset.object_store(None).await.unwrap().io_parallelism();
-        let addresses: ArrayRef = Arc::new(UInt64Array::from_iter_values(
-            (0..NUM_FRAGMENTS as u32).map(|id| u64::from(RowAddress::new_from_parts(id, 1))),
-        ));
-        let offsets = AddRowOffsetExec::compute_row_offset_array(&addresses, Arc::new(dataset))
-            .await
-            .unwrap();
-        let offsets = offsets.as_primitive::<UInt64Type>().values();
-        assert_eq!(offsets, &(0..NUM_FRAGMENTS as u64).collect::<Vec<_>>()[..]);
-
-        let peak = max_in_flight.load(Ordering::SeqCst);
-        assert!(
-            (parallelism.min(2)..=parallelism).contains(&peak),
-            "peak={peak}, parallelism={parallelism}"
-        );
+        let mut lookup = dataset.table_view().row_offset_lookup();
+        let half = NUM_FRAGMENTS as u32 / 2;
+        for ids in [0..half, half..NUM_FRAGMENTS as u32] {
+            max_in_flight.store(0, Ordering::SeqCst);
+            let addresses = UInt64Array::from_iter_values(
+                ids.clone()
+                    .map(|id| u64::from(RowAddress::new_from_parts(id, 1))),
+            );
+            let offsets = lookup.compute(&addresses).await.unwrap();
+            assert_eq!(
+                offsets.values(),
+                &ids.map(u64::from).collect::<Vec<_>>()[..]
+            );
+            let peak = max_in_flight.load(Ordering::SeqCst);
+            assert!(
+                (parallelism.min(2)..=parallelism).contains(&peak),
+                "peak={peak}, parallelism={parallelism}"
+            );
+        }
     }
 }
 

@@ -156,11 +156,14 @@ impl RowOffsetLookup {
                 .iter()
                 .filter(|f| f.deletion_file.is_some())
                 .map(|f| f.id as u32)
-                .filter(|id| !ids.contains(*id))
+                .filter(|id| self.offsets[id].deletion_vector.is_none())
                 .collect();
         } else {
             // Reuse the prefix sums when later batches introduce new fragments.
             ids &= &self.pending;
+            if ids.is_empty() {
+                return compute_row_offset_array(addresses, &self.offsets);
+            }
             let ctx = &self.ctx;
             let manifest = &self.manifest;
             let mut reads = stream::iter(ids)

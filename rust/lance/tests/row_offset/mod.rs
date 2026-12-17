@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashSet;
-
 use arrow_array::{
     cast::AsArray,
     types::{Int32Type, UInt64Type},
@@ -67,7 +65,7 @@ async fn row_offset_reads_only_scanned_deletions(
             .into_iter()
             .map(|request| request.path)
             .filter(|path| path.as_ref().contains("_deletions/"))
-            .collect::<HashSet<_>>()
+            .collect::<Vec<_>>()
     };
     scan.explain_plan(false).await?;
     let planned = deletion_reads().len();
