@@ -10,6 +10,7 @@ import math
 import operator
 import random
 from abc import ABC, abstractmethod
+from array import array
 from dataclasses import dataclass, field
 from heapq import heappush, heappushpop
 from pathlib import Path
@@ -25,10 +26,9 @@ from typing import (
     Union,
 )
 
+import lance
 import pyarrow as pa
 import pyarrow.compute as pc
-
-import lance
 from lance.dependencies import numpy as np
 from lance.dependencies import torch
 from lance.log import LOGGER
@@ -117,6 +117,23 @@ def _efficient_sample(
         yield load_batch()
 
 
+# Lists shuffle faster at ordinary shard counts. Above this cutoff,
+# storing shard IDs as packed integers avoids boxing millions of IDs.
+_COMPACT_SHARD_ORDER_MIN = 1 << 20
+_SHARD_UINT_BITS = array("I").itemsize * 8
+
+
+def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
+    shards: Union[list[int], array[int]]
+    if num_shards < _COMPACT_SHARD_ORDER_MIN:
+        shards = list(range(num_shards))
+    else:
+        typecode = "I" if num_shards <= (1 << _SHARD_UINT_BITS) else "Q"
+        shards = array(typecode, range(num_shards))
+    random.shuffle(shards)
+    return shards
+
+
 def _filtered_efficient_sample(
     dataset: lance.LanceDataset,
     n: int,
@@ -137,8 +154,7 @@ def _filtered_efficient_sample(
     shard_size = math.ceil(n / target_takes)
     num_shards = math.ceil(total_records / shard_size)
 
-    shards = list(range(num_shards))
-    random.shuffle(shards)
+    shards = _shuffled_filtered_shards(num_shards)
 
     tables = []
     remaining_rows = n
