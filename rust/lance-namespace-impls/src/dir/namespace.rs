@@ -295,7 +295,7 @@ impl LanceNamespace for DirectoryNamespace {
             && !skip_manifest_for_root
         {
             match manifest_ns.table_exists(request.clone()).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return self.check_table_exists_version(&request).await,
                 Err(e) if manifest_feature_flags::is_incompatible_manifest_error(&e) => {
                     // An incompatible manifest must surface "please upgrade"
                     // rather than degrading to a directory-listing view.
@@ -339,7 +339,7 @@ impl LanceNamespace for DirectoryNamespace {
             .into());
         }
 
-        Ok(())
+        self.check_table_exists_version(&request).await
     }
 
     async fn drop_table(&self, request: DropTableRequest) -> Result<DropTableResponse> {

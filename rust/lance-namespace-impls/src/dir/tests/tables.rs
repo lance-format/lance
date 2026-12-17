@@ -587,6 +587,47 @@ async fn test_table_exists() {
     assert!(result.unwrap_err().to_string().contains("Table not found"));
 }
 
+#[rstest]
+#[case::directory_only(false, vec!["t"])]
+#[case::manifest_root(true, vec!["t"])]
+#[case::manifest_child(true, vec!["n", "t"])]
+#[tokio::test]
+async fn test_table_exists_checks_requested_version(
+    #[case] manifest_enabled: bool,
+    #[case] id: Vec<&str>,
+) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let id: Vec<String> = id.into_iter().map(String::from).collect();
+    if id.len() > 1 {
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(id[..id.len() - 1].to_vec());
+        namespace.create_namespace(request).await.unwrap();
+    }
+    let mut request = CreateTableRequest::new();
+    request.id = Some(id.clone());
+    namespace
+        .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+        .await
+        .unwrap();
+
+    let exists = |version: Option<i64>| {
+        let mut request = TableExistsRequest::new();
+        request.id = Some(id.clone());
+        request.version = version;
+        namespace.table_exists(request)
+    };
+    exists(None).await.unwrap();
+    exists(Some(1)).await.unwrap();
+
+    let err = exists(Some(2)).await.unwrap_err();
+    assert_eq!(mutation_error_code(err), ErrorCode::TableVersionNotFound);
+}
+
 #[tokio::test]
 async fn test_drop_table() {
     let (namespace, _temp_dir) = create_test_namespace().await;

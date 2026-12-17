@@ -150,6 +150,20 @@ impl DirectoryNamespace {
         self.snapshot_reader().configured_builder(table_uri)
     }
 
+    /// When `table_exists` names a version, the table only exists if that version does.
+    pub(super) async fn check_table_exists_version(
+        &self,
+        request: &lance_namespace::models::TableExistsRequest,
+    ) -> Result<()> {
+        let Some(version) = request.version else {
+            return Ok(());
+        };
+        let table_uri = self.resolve_table_location(&request.id).await?;
+        self.load_dataset(&table_uri, Some(version), "table_exists")
+            .await?;
+        Ok(())
+    }
+
     pub(super) async fn load_dataset(
         &self,
         table_uri: &str,
