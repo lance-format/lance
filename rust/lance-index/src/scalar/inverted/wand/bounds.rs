@@ -179,8 +179,13 @@ pub(super) fn conservative_score_sum(scores: impl Iterator<Item = f32>) -> f32 {
     let (num_scores, exact) = scores.fold((0, 0.0_f64), |(count, sum), score| {
         (count + 1, sum + f64::from(score))
     });
-    let widened = exact * score_sum_upper_bound_factor(num_scores);
-    outward_f32_upper_bound(widened)
+    widened_score_sum(num_scores, exact)
+}
+
+/// `conservative_score_sum` of `num_scores` scores whose sum, taken in `f64`
+/// from `0.0` in their order, is `exact`.
+pub(super) fn widened_score_sum(num_scores: usize, exact: f64) -> f32 {
+    outward_f32_upper_bound(exact * score_sum_upper_bound_factor(num_scores))
 }
 
 /// Round a wide score bound to the least `f32` that still covers it.
