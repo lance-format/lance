@@ -341,6 +341,18 @@ impl PyShardWriter {
         Ok(buffer.into_batches())
     }
 
+    async fn flush_pending(inner: &TokioMutex<Option<ShardWriter>>) -> lance::Result<()> {
+        // Let other calls use the new MemTable while the captured generations flush.
+        let fence = {
+            let guard = inner.lock().await;
+            let writer = guard
+                .as_ref()
+                .ok_or_else(|| lance_core::Error::invalid_input("ShardWriter is already closed"))?;
+            writer.force_freeze_active().await?
+        };
+        fence.wait().await
+    }
+
     fn close_writer(&self, py: Python<'_>) -> PyResult<Result<(), CloseFailure>> {
         rt().block_on(
             Some(py),
@@ -455,6 +467,12 @@ impl PyShardWriter {
             }
         })?
         .map_err(|e: lance::Error| PyIOError::new_err(e.to_string()))
+    }
+
+    /// Publish pending MemTables as SSTables without closing the writer.
+    pub fn flush(&self, py: Python<'_>) -> PyResult<()> {
+        rt().block_on(Some(py), Self::flush_pending(&self.inner))?
+            .map_err(|e| PyIOError::new_err(e.to_string()))
     }
 
     /// Flush pending data and close the writer.
@@ -1322,11 +1340,69 @@ fn closed_memtable_stats(stats_before_close: MemTableStats) -> MemTableStats {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::Int32Array;
+    use arrow_array::{Int32Array, record_batch};
+    use futures::FutureExt;
     use lance::dataset::mem_wal::ShardWriterConfig;
     use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 
     use super::*;
+
+    async fn open_writer(config: ShardWriterConfig) -> (ShardWriter, RecordBatch) {
+        let batch = record_batch!(("id", Int32, [1])).unwrap();
+        let mut dataset = LanceDataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset.initialize_mem_wal().execute().await.unwrap();
+        let writer = dataset
+            .mem_wal_writer(config.shard_id, config)
+            .await
+            .unwrap();
+        (writer, batch)
+    }
+
+    #[tokio::test]
+    async fn flush_releases_writer_and_excludes_later_generations() {
+        let (writer, batch) =
+            open_writer(ShardWriterConfig::default().with_durable_write(false)).await;
+        writer.put(vec![batch.clone()]).await.unwrap();
+        let inner = TokioMutex::new(Some(writer));
+        {
+            // On this single-thread runtime the background flush cannot run until we yield.
+            let mut flush = std::pin::pin!(PyShardWriter::flush_pending(&inner));
+            tokio::task::yield_now().await;
+            assert!(futures::poll!(&mut flush).is_pending());
+            let guard = inner.try_lock().unwrap();
+            let writer = guard.as_ref().unwrap();
+            let first = writer.force_freeze_active().await.unwrap();
+            assert_eq!(first.frozen_generation(), None);
+            writer.put(vec![batch]).await.unwrap();
+            first.wait().await.unwrap();
+
+            // The original wait must finish even with another flush outstanding.
+            let second = writer.force_freeze_active().await.unwrap();
+            assert!(second.frozen_generation().is_some());
+            let mut later = std::pin::pin!(second.wait());
+            assert!(futures::poll!(&mut later).is_pending());
+            flush.now_or_never().unwrap().unwrap();
+            later.await.unwrap();
+        }
+        inner.into_inner().unwrap().close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn flush_rejects_wal_only_writer() {
+        let (writer, _) =
+            open_writer(ShardWriterConfig::default().with_enable_memtable(false)).await;
+        let inner = TokioMutex::new(Some(writer));
+        let err = PyShardWriter::flush_pending(&inner).await.unwrap_err();
+        assert!(matches!(err, lance::Error::InvalidInput { .. }));
+        assert!(err.to_string().contains("WAL-only mode"));
+        inner.into_inner().unwrap().close().await.unwrap();
+    }
 
     #[test]
     fn interrupted_close_is_reported_only_after_it_took_the_writer() {
