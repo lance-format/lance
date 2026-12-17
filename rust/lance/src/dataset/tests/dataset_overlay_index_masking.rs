@@ -3176,6 +3176,51 @@ async fn test_scalar_physical_merge_refreshes_overlay(
     }
 }
 
+#[tokio::test]
+async fn test_bitmap_merge_refreshes_unsorted_boolean_rows() {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("flag", Boolean, [Some(false), Some(true), None, Some(true)])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    commit_single_fragment_segments(&mut dataset, "flag", IndexType::Bitmap, "flag_idx").await;
+    let sources = dataset.load_indices_by_name("flag_idx").await.unwrap();
+    let mut dataset = commit_overlay(
+        dataset,
+        "flags",
+        0,
+        &[1],
+        OverlayCoverage::dense((0..3).collect()),
+        vec![Arc::new(arrow_array::BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(false),
+        ]))],
+    )
+    .await;
+    let merged = dataset
+        .merge_existing_index_segments(sources)
+        .await
+        .unwrap();
+    dataset
+        .commit_existing_index_segments("flag_idx", "flag", vec![merged])
+        .await
+        .unwrap();
+    assert_ids_match_oracle(&dataset, "flag = true", &[0, 3]).await;
+    assert_ids_match_oracle(&dataset, "flag IS NULL", &[1]).await;
+    assert_ids_match_oracle(&dataset, "flag = false", &[2]).await;
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_fmindex_merge_refreshes_overlay(#[values(false, true)] tagged: bool) {
@@ -5784,13 +5829,17 @@ async fn test_fts_merge_refreshes_overlay(
     }
 }
 
+#[rstest]
 #[tokio::test]
-async fn test_fts_merge_rebuild_keeps_tokenizer() {
+async fn test_fts_merge_rebuild_keeps_tokenizer(#[values(false, true)] covering: bool) {
     let mut dataset = create_text_dataset(true).await;
-    let params = InvertedIndexParams::default()
+    let mut params = InvertedIndexParams::default()
         .remove_stop_words(true)
         .custom_stop_words(Some(vec!["plain".into()]))
         .num_workers(1);
+    if covering {
+        params = params.with_covering_columns(vec!["id".into()]);
+    }
     let source = dataset
         .create_index_builder(&["text"], IndexType::Inverted, &params)
         .name("text_idx".into())

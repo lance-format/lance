@@ -1962,6 +1962,49 @@ where
     .boxed()
 }
 
+/// A segment rebuilt entirely from rows never enters the partition stream.
+/// Read its physical settings here, including stop words absent from the manifest.
+async fn read_rebuild_params(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    granularity: DocumentGranularity,
+) -> Result<InvertedIndexParams> {
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+    InvertedIndex::load_build_params(&store, granularity).await
+}
+
+pub(in crate::index) async fn covering_rebuild_params(
+    dataset: &Dataset,
+    column: &str,
+    reference: &IndexMetadata,
+    sources: &[&IndexMetadata],
+) -> Result<lance_index::scalar::ScalarIndexParams> {
+    let others = sources.iter().copied().filter(|s| s.uuid != reference.uuid);
+    let inputs = std::iter::once(reference).chain(others.clone());
+    let details = common_segment_details(dataset, column, inputs).await?;
+    let granularity = details.document_granularity.try_into()?;
+    let params = read_rebuild_params(dataset, reference, granularity).await?;
+    for source in others {
+        let other = read_rebuild_params(dataset, source, granularity).await?;
+        validate_tokenization(&reference.name, &params, &other)?;
+    }
+    let params = crate::index::create::scalar_params_from_inverted(&params)?;
+    covering_training_params(dataset, params, &reference.covering_fields)
+}
+
+fn validate_tokenization(
+    name: &str,
+    reference: &InvertedIndexParams,
+    params: &InvertedIndexParams,
+) -> Result<()> {
+    if !reference.same_tokenization(params) {
+        return Err(Error::invalid_input(format!(
+            "FTS index {name} has inconsistent tokenization across segments"
+        )));
+    }
+    Ok(())
+}
+
 /// Merge one caller-defined group of source FTS segments into a single segment.
 pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
@@ -2022,17 +2065,9 @@ pub(in crate::index) async fn merge_segments(
         if keep {
             retained.push((segment, filter));
         } else {
-            // These sources never enter the partition stream. Their tokenizer
-            // still governs the replacement rows, including custom stop words.
-            let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
-            let params = InvertedIndex::load_build_params(&store, document_granularity).await?;
+            let params = read_rebuild_params(dataset, segment, document_granularity).await?;
             if let Some(reference) = &skipped_params {
-                if !reference.same_tokenization(&params) {
-                    return Err(Error::invalid_input(format!(
-                        "FTS index {} has inconsistent tokenization across segments",
-                        segment.name
-                    )));
-                }
+                validate_tokenization(&segment.name, reference, &params)?;
             } else {
                 skipped_params = Some(params);
             }
@@ -2053,13 +2088,8 @@ pub(in crate::index) async fn merge_segments(
     );
     let first = sources.next().await.transpose()?;
     let retained_params = first.as_ref().map(|(index, _)| index.params());
-    if let (Some(retained), Some(skipped)) = (retained_params, &skipped_params)
-        && !retained.same_tokenization(skipped)
-    {
-        return Err(Error::invalid_input(format!(
-            "FTS index {} has inconsistent tokenization across segments",
-            segments[0].name
-        )));
+    if let (Some(retained), Some(skipped)) = (retained_params, &skipped_params) {
+        validate_tokenization(&segments[0].name, retained, skipped)?;
     }
     let new_data = if refresh.is_empty() {
         empty_inverted_update_stream(dataset, &resolved)?
@@ -2185,6 +2215,14 @@ pub async fn load_segment_details(
     dataset: &Dataset,
     column: &str,
     segments: &[IndexMetadata],
+) -> Result<InvertedIndexDetails> {
+    common_segment_details(dataset, column, segments.iter()).await
+}
+
+async fn common_segment_details<'a>(
+    dataset: &Dataset,
+    column: &str,
+    segments: impl Iterator<Item = &'a IndexMetadata>,
 ) -> Result<InvertedIndexDetails> {
     let mut expected_details: Option<InvertedIndexDetails> = None;
     for meta in segments {

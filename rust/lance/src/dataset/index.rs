@@ -1072,6 +1072,7 @@ mod tests {
         let rebuilt = crate::index::fts_covering::rebuild_segment(
             &dataset,
             &direct_idx,
+            &[&direct_idx],
             roaring::RoaringBitmap::from_iter([0]),
             noop_progress(),
         )

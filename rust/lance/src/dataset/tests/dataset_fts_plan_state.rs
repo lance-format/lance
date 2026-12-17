@@ -1814,6 +1814,61 @@ async fn needle_matches(dataset: &Dataset, fast_search: bool) -> Vec<(u64, i32)>
     matches
 }
 
+#[tokio::test]
+async fn fts_merge_rescans_unverified_legacy_coverage() {
+    let dir = TempStrDir::default();
+    let (mut dataset, _) =
+        fts_after_unrelated_update(dir.as_str(), &[Some("other"), Some("needle")], "other = 1")
+            .await;
+    // PyLance 15.0.0 claimed the update destination without indexing the moved document.
+    let mut stored = load_all_indices(&dataset).await.unwrap().as_ref().clone();
+    let index = stored.iter_mut().find(|s| s.name == "text_idx").unwrap();
+    assert!(
+        index
+            .fragment_bitmap
+            .as_mut()
+            .unwrap()
+            .insert(dataset.fragment_bitmap().max().unwrap())
+    );
+    persist_fixture(&mut dataset, stored).await;
+
+    // A refresh on the other fragment advances the merged segment's watermark.
+    dataset = commit_overlay(
+        dataset,
+        "refresh",
+        0,
+        &[0],
+        OverlayCoverage::dense([0].into_iter().collect()),
+        vec![Arc::new(StringArray::from(vec!["fresh"]))],
+    )
+    .await;
+    assert_eq!(needle_matches(&dataset, false).await, [(1, 8)]);
+    assert!(needle_matches(&dataset, true).await.is_empty());
+
+    let raw = dataset
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .find(|s| s.name == "text_idx")
+        .unwrap()
+        .clone();
+    let merged = dataset
+        .merge_existing_index_segments(vec![raw])
+        .await
+        .unwrap();
+    assert_eq!(
+        merged.fragment_bitmap.as_ref(),
+        Some(dataset.fragment_bitmap().as_ref())
+    );
+    dataset
+        .commit_existing_index_segments("text_idx", "text", vec![merged])
+        .await
+        .unwrap();
+    assert_eq!(needle_matches(&dataset, false).await, [(1, 8)]);
+    assert_eq!(needle_matches(&dataset, true).await, [(1, 8)]);
+}
+
 #[rstest]
 #[case::default_optimize("other = 1", false, [(0, 0), (1, 8)])]
 #[case::append_then_merge("other = 1", true, [(0, 0), (1, 8)])]
