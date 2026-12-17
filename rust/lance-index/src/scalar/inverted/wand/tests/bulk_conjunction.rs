@@ -1058,3 +1058,230 @@ fn test_bulk_group_matches_classic(
         assert_eq!(num_unpruned > 0, clauses[0].contains(&13));
     }
 }
+
+// A conjunction of groups only, read window by window
+// (`bulk_conjunction/group_window.rs`).
+
+/// Term ids `0..65` of `window_corpus`: 64 spread terms, each on about one
+/// document in nine, then the first dense term.
+const SIXTY_FIVE: [usize; 65] = {
+    let mut ids = [0; 65];
+    let mut id = 0;
+    while id < 65 {
+        ids[id] = id;
+        id += 1;
+    }
+    ids
+};
+const DENSE: [usize; 4] = [64, 65, 66, 67];
+const DISJOINT: [usize; 4] = [68, 69, 70, 71];
+/// `t72`, the half of its documents `t73`, and `t74` on the same as `t72`.
+const NESTED_AND_IDENTICAL: [usize; 3] = [72, 73, 74];
+const RARE: [usize; 2] = [75, 76];
+/// Two pairs of terms on a few ranges of documents only, which overlap in one.
+const EARLY_RANGES: [usize; 2] = [77, 78];
+const LATE_RANGES: [usize; 2] = [79, 80];
+/// Terms with high frequencies before document 1,200 and frequency 1 after.
+const STRONG_FIRST: [usize; 4] = [81, 82, 83, 84];
+/// Two light terms, each on nine documents in ten.
+const LIGHT: [usize; 2] = [85, 86];
+/// Two light terms as `LIGHT`, with frequency 1 before document 2,048 and up
+/// to 3 from there, and two rare terms from document 2,048 on.
+const STEPPED_LIGHT: [usize; 2] = [87, 88];
+const LATE_RARE: [usize; 2] = [89, 90];
+
+/// `num_docs` documents: 5,000 span three windows of 2,048 documents, and the
+/// ranges of the terms below are set within them.
+#[cfg_attr(coverage, coverage(off))]
+fn window_corpus(block_size: usize, num_docs: u32) -> SplitCorpus {
+    let draw = |doc: u32, salt: u32| {
+        let mixed = (doc ^ salt.wrapping_mul(0x9e37_79b9)).wrapping_mul(0x85eb_ca6b);
+        (mixed ^ (mixed >> 13)).wrapping_mul(0xc2b2_ae35) >> 7
+    };
+    let lengths = (0..num_docs).map(|doc| 1 + draw(doc, 0) % 24).collect();
+    let term = |holds: &dyn Fn(u32) -> Option<u32>| -> (Vec<u32>, Vec<u32>) {
+        (0..num_docs)
+            .filter_map(|doc| Some((doc, holds(doc)?)))
+            .unzip()
+    };
+    let mut terms = Vec::new();
+    for salt in 1..=64 {
+        terms.push(term(&|doc| {
+            (draw(doc, salt) % 9 == 0).then(|| 1 + draw(doc, salt + 100) % 3)
+        }));
+    }
+    // On three documents in four: some 1,500 postings per window, a dozen
+    // blocks of 128 that each member crosses inside one window.
+    for salt in 200..204 {
+        terms.push(term(&|doc| {
+            (draw(doc, salt) % 4 != 0).then(|| 1 + draw(doc, salt + 10) % 4)
+        }));
+    }
+    for residue in 0..4 {
+        terms.push(term(&|doc| {
+            (draw(doc, 300) % 5 == residue).then(|| 1 + draw(doc, 301 + residue) % 3)
+        }));
+    }
+    for modulus in [3, 6, 3] {
+        terms.push(term(&|doc| {
+            (draw(doc, 400) % modulus == 0).then(|| 1 + draw(doc, 400 + modulus) % 3)
+        }));
+    }
+    for salt in 500..502 {
+        terms.push(term(&|doc| (draw(doc, salt) % 150 == 0).then_some(2)));
+    }
+    let early = |doc: u32| doc < 1_500 || (2_100..2_500).contains(&doc);
+    let late = |doc: u32| (1_000..1_600).contains(&doc) || (4_600..4_700).contains(&doc);
+    for salt in 600..602 {
+        terms.push(term(&|doc| {
+            (early(doc) && draw(doc, salt) % 4 == 0).then_some(1)
+        }));
+    }
+    for salt in 610..612 {
+        terms.push(term(&|doc| {
+            (late(doc) && draw(doc, salt) % 2 == 0).then_some(1)
+        }));
+    }
+    for salt in 700..704 {
+        terms.push(term(&|doc| {
+            (draw(doc, salt) % 3 == 0).then(|| {
+                if doc < 1_200 {
+                    6 + draw(doc, salt) % 5
+                } else {
+                    1
+                }
+            })
+        }));
+    }
+    for salt in 800..802 {
+        terms.push(term(&|doc| (draw(doc, salt) % 10 != 0).then_some(1)));
+    }
+    for salt in 810..812 {
+        terms.push(term(&|doc| {
+            (draw(doc, salt) % 10 != 0).then(|| {
+                if doc < 2_048 {
+                    1
+                } else {
+                    1 + draw(doc, salt + 5) % 3
+                }
+            })
+        }));
+    }
+    for salt in 820..822 {
+        terms.push(term(&|doc| {
+            (doc >= 2_048 && draw(doc, salt) % 150 == 0).then_some(2)
+        }));
+    }
+    SplitCorpus::new(lengths, terms, block_size)
+}
+
+/// What a case of `test_group_window_matches_classic` is built to show
+/// besides equal results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowShape {
+    Read,
+    /// Under the floor of limit 1, the window bound skips a window.
+    BoundSkips,
+    /// A follower's member is moved to the shared documents, not read.
+    Probes,
+    /// Under a floor the light members are non-essential (from the second
+    /// window when the search's own floor rises), pass B takes up far fewer
+    /// documents than the groups share, and a scored document holds the second
+    /// group only through its light member.
+    Splits,
+    /// Under the floor of a limit, the windows before the rare members do not
+    /// split, so the split test is skipped in some, and a later window splits.
+    SplitsAfterStretch,
+    /// The classic loop runs instead.
+    Classic,
+}
+
+/// A conjunction of groups returns the classic loop's candidates, order,
+/// pairs, lengths, number scored and published floor, alone and under a
+/// sibling's floor (inclusive while it holds the floor up). The cases with
+/// many members read fewer documents, to keep each well under a second.
+#[rstest]
+#[case::two_members_each(&[&SIXTY_FIVE[0..2], &SIXTY_FIVE[2..4]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Read)]
+#[case::three_members_each(&[&SIXTY_FIVE[0..3], &SIXTY_FIVE[3..6]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Read)]
+#[case::five_members_each(&[&SIXTY_FIVE[0..5], &SIXTY_FIVE[5..10]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Read)]
+#[case::twenty_five_members_each(&[&SIXTY_FIVE[0..25], &SIXTY_FIVE[25..50]], LEGACY_BLOCK_SIZE, 3_000, WindowShape::Read)]
+#[case::twenty_five_members_in_blocks_of_256(&[&SIXTY_FIVE[0..25], &SIXTY_FIVE[25..50]], MAX_POSTING_BLOCK_SIZE, 3_000, WindowShape::Read)]
+#[case::three_groups(&[&SIXTY_FIVE[0..3], &SIXTY_FIVE[3..8], &SIXTY_FIVE[8..16]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Read)]
+#[case::disjoint_members(&[&DISJOINT[..], &SIXTY_FIVE[0..3]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Read)]
+#[case::nested_and_identical_members(&[&NESTED_AND_IDENTICAL[..], &SIXTY_FIVE[0..2]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Read)]
+#[case::members_cross_blocks_in_a_window(&[&DENSE[..], &SIXTY_FIVE[0..5]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Read)]
+#[case::windows_without_a_match(&[&EARLY_RANGES[..], &LATE_RANGES[..]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Read)]
+#[case::bound_skips_windows(&[&STRONG_FIRST[0..2], &STRONG_FIRST[2..4]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::BoundSkips)]
+#[case::sparse_lead_probes(&[&RARE[..], &DENSE[..]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Probes)]
+#[case::sixty_four_members(&[&SIXTY_FIVE[..64], &DENSE[1..]], LEGACY_BLOCK_SIZE, 2_100, WindowShape::Read)]
+#[case::sixty_five_members(&[&SIXTY_FIVE[..], &DENSE[1..]], LEGACY_BLOCK_SIZE, 1_200, WindowShape::Classic)]
+#[case::light_beside_rare_members(&[&[LIGHT[0], RARE[0]][..], &[LIGHT[1], RARE[1]]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Splits)]
+#[case::three_groups_one_complete(&[&[LIGHT[0], DENSE[0]][..], &[LIGHT[1], DENSE[1]], &RARE[..]], LEGACY_BLOCK_SIZE, 5_000, WindowShape::Read)]
+#[case::splits_after_a_stretch(&[&[STEPPED_LIGHT[0], LATE_RARE[0]][..], &[STEPPED_LIGHT[1], LATE_RARE[1]]], LEGACY_BLOCK_SIZE, 9_000, WindowShape::SplitsAfterStretch)]
+fn test_group_window_matches_classic(
+    #[case] clauses: &[&[usize]],
+    #[case] block_size: usize,
+    #[case] num_docs: u32,
+    #[case] shape: WindowShape,
+) {
+    let corpus = window_corpus(block_size, num_docs);
+    let sibling_floor = published_floor(&corpus, clauses, None);
+    let (mut num_skipped, mut num_probed, mut num_shared) = (0, 0, 0);
+    let mut is_held_through_light = false;
+    for shared_floor in [None, Some(sibling_floor)] {
+        for limit in [None, Some(10), Some(1)] {
+            let search =
+                |mode| split_search(&corpus, clauses, limit, None, true, shared_floor, mode);
+            let ((window, stats, _), (classic, classic_stats, _)) =
+                (search(BulkAndMode::Auto), search(BulkAndMode::Off));
+            assert!(!window.0.is_empty(), "{limit:?} {shared_floor:?}");
+            assert_eq!(window, classic, "{limit:?} {shared_floor:?}");
+            assert_eq!(stats.windows_sliced > 0, shape != WindowShape::Classic);
+            assert_eq!(classic_stats.windows_sliced, 0);
+            // Without a floor pass B takes up every document the groups share.
+            if (shared_floor, limit) == (None, None) {
+                num_shared = stats.group_window_documents;
+            }
+            if shape == WindowShape::Splits {
+                let num_split = stats.windows_with_non_essential_members;
+                assert_eq!(num_split == 0, (shared_floor, limit) == (None, None));
+                assert!(stats.group_members_non_essential >= num_split);
+                if shared_floor.is_none() && limit.is_some() {
+                    // The first window opens without a floor; the final pass reads none.
+                    assert!(num_split + 1 < stats.windows_sliced, "{limit:?}");
+                }
+                if shared_floor.is_some() {
+                    assert!(
+                        stats.group_window_documents * 4 < num_shared,
+                        "{limit:?} {} {num_shared}",
+                        stats.group_window_documents
+                    );
+                }
+                let light = clauses.len() as u32 + clauses[1][0] as u32;
+                let rare = clauses.len() as u32 + clauses[1][1] as u32;
+                let holds = |pairs: &[(u32, u32)], term| pairs.iter().any(|pair| pair.0 == term);
+                is_held_through_light |= num_split > 0
+                    && (window.0.iter())
+                        .any(|(_, pairs, _)| holds(pairs, light) && !holds(pairs, rare));
+            }
+            if shape == WindowShape::SplitsAfterStretch && shared_floor.is_none() && limit.is_some()
+            {
+                assert!(
+                    stats.split_tests_skipped_before_a_split > Some(0),
+                    "{limit:?}"
+                );
+            }
+            if limit == Some(1) {
+                num_skipped += stats.windows_skipped;
+            }
+            num_probed += stats.group_members_probed;
+        }
+    }
+    if shape == WindowShape::BoundSkips {
+        assert!(num_skipped > 0);
+    }
+    if shape == WindowShape::Probes {
+        assert!(num_probed > 0);
+    }
+    assert_eq!(is_held_through_light, shape == WindowShape::Splits);
+}
