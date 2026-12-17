@@ -1499,20 +1499,23 @@ async fn fts_explicit_segment_subset_and_fuzzy_scorer_guard() {
         std::collections::HashMap::from([("rocket".to_string(), 2)]),
     ));
     let fuzzy_params = FtsSearchParams::default().with_fuzziness(Some(1));
-    let err = target
-        .prepare_query(
-            tokens,
-            &fuzzy_params,
-            Operator::Or,
-            Some(dummy_scorer),
-            &NoOpMetricsCollector,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("fuzzy"),
-        "unexpected error: {err}"
-    );
+    let prefix_params = FtsSearchParams::default().with_last_as_prefix(true);
+    for params in [fuzzy_params, prefix_params] {
+        let err = target
+            .prepare_query(
+                tokens.clone(),
+                &params,
+                Operator::Or,
+                Some(dummy_scorer.clone()),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("fuzzy"),
+            "unexpected error: {err}"
+        );
+    }
 }
 
 #[tokio::test]

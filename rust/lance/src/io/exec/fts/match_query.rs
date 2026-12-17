@@ -25,9 +25,7 @@ use crate::Dataset;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 use lance_index::prefilter::PreFilter;
-use lance_index::scalar::inverted::query::{
-    FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
-};
+use lance_index::scalar::inverted::query::{FtsSearchParams, MatchQuery, try_collect_query_tokens};
 use lance_index::scalar::inverted::{
     DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, MemBM25Scorer, PreparedBm25Query,
     fts_schema,
@@ -228,6 +226,7 @@ impl MatchQueryExec {
             .with_fuzziness(query.fuzziness)
             .with_max_expansions(query.max_expansions)
             .with_prefix_length(query.prefix_length)
+            .with_last_as_prefix(query.last_as_prefix)
     }
 
     pub fn new(
@@ -759,7 +758,7 @@ impl ExecutionPlan for MatchQueryExec {
                 )
                 .await?;
             let scorer_only_fuzzy = preset_prepared_query.is_none()
-                && uses_fuzzy_expansion(params.fuzziness)
+                && params.expands_vocabulary()
                 && (preset_base_scorer.is_some() || shared_scorer.is_some());
             let scorer_override_covers_all = if scorer_only_fuzzy {
                 segment_selection

@@ -1056,8 +1056,8 @@ impl Transaction {
         // clustering work.
         let mut changed_clustering_references = ChangedReferences::default();
 
-        // Release builds refuse to publish a stable-row-id dataset with a fragment
-        // reuse index, and no index needs it.
+        // No index needs the fragment reuse history from before a stable-row-id
+        // migration.
         if config.migration_next_row_id().is_some() {
             final_indices.retain(|idx| idx.name != FRAG_REUSE_INDEX_NAME);
         }

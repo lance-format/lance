@@ -113,13 +113,19 @@ async fn compound_fts_batches_bm25_stats_reads() {
     let phrase: FtsQuery = PhraseQuery::new("eta theta".into())
         .with_column(Some("text".into()))
         .into();
-    // 7 leaves mixing Must, differently boosted Should, Phrase, and MustNot stay unfolded.
+    // A prefix-only leaf must expand before batching, like a fuzzy one.
+    let prefix: FtsQuery = MatchQuery::new("del".into())
+        .with_column(Some("text".into()))
+        .with_boost(1.25)
+        .with_last_as_prefix(true)
+        .into();
+    // 7 leaves mixing Must, differently boosted Should, Phrase, prefix, and MustNot stay unfolded.
     let build_clauses = || {
         vec![
             (Occur::Must, m("alpha", 1.5)),
             (Occur::Should, m("beta", 2.0)),
             (Occur::Should, m("gamma", 0.75)),
-            (Occur::Should, m("delta", 1.25)),
+            (Occur::Should, prefix.clone()),
             (Occur::Should, m("epsilon zeta", 1.1)),
             (Occur::Should, phrase.clone()),
             (Occur::MustNot, m("forbidden", 1.0)),

@@ -25,8 +25,10 @@ use super::posting::{PostingIterator, find_next_geq, find_next_geq_scalar};
 use super::{TERMINATED_DOC_ID, Wand, intersection};
 
 mod group;
+mod group_window;
 
 use group::{BulkGroup, GroupWindow};
+pub(super) use group_window::MAX_WINDOW_GROUP_MEMBERS;
 
 impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// Bulk conjunction search. The window ends at the nearest next-block

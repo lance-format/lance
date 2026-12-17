@@ -196,7 +196,7 @@ pub use search_memory::{
 };
 pub use tokenizer::*;
 
-use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
+use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 
 /// Snapshot that supplied the optional stored values. Byte copies and row remaps
 /// preserve this hint. A reader without a verifiable source can still use table Take.
@@ -378,7 +378,7 @@ pub(crate) fn final_query_tokens(
     params: &FtsSearchParams,
     operator: Operator,
 ) -> Result<Tokens> {
-    if !uses_fuzzy_expansion(params.fuzziness) {
+    if !params.expands_vocabulary() {
         return Ok(query_tokens.clone());
     }
     expand_fuzzy_vocabulary(
@@ -561,7 +561,7 @@ fn expand_query_tokens(
     params: &FtsSearchParams,
     operator: Operator,
 ) -> Result<(Arc<Tokens>, bool)> {
-    if uses_fuzzy_expansion(params.fuzziness) {
+    if params.expands_vocabulary() {
         let tokens = Arc::new(final_query_tokens(
             indices,
             &query_tokens,

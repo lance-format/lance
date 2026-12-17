@@ -29,6 +29,7 @@ mod optimize_concurrency;
 mod prefilter_union;
 #[cfg(feature = "slow_tests")]
 mod query;
+mod row_offset;
 mod scalar_merge;
 mod scan_ordering;
 mod stable_row_ids;

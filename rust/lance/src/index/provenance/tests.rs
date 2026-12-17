@@ -2712,7 +2712,6 @@ async fn test_mixed_v0_merge_rejects_restamped_overlay_on_row_addr_btree(
     }
 }
 
-#[cfg(debug_assertions)]
 #[tokio::test]
 async fn test_srid_mixed_v0_merge_rejects_restamped_overlay_on_bloomfilter() {
     use crate::dataset::WriteDestination;
