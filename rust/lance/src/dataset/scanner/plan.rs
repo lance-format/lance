@@ -2878,6 +2878,11 @@ mod tests {
             let (result, coverage) =
                 lance_select::IndexExprResult::deserialize(&batches[0]).unwrap();
             assert!(result.is_exact());
+            // The source reports its mask in whichever domain it produced it
+            // in; the oracle below is in row ids.
+            let result = crate::io::exec::scalar_index::finalize_to_row_ids(&dataset, result)
+                .await
+                .unwrap();
             assert_eq!(
                 coverage,
                 selected
