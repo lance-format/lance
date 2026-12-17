@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
 
 use arrow_array::cast::AsArray;
@@ -20,6 +20,7 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::{FieldExt, list::ListArrayExt, r#struct::StructArrayExt};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use object_store::path::Path;
+use tokio::sync::Semaphore;
 
 use super::BlobWriteSources;
 use super::external::{
@@ -1669,6 +1670,24 @@ const PACKED_COALESCE_GAP: u64 = 64 * 1024;
 /// Largest coalesced read.
 const PACKED_MAX_READ: u64 = 16 * 1024 * 1024;
 
+/// Permits for the packed sidecar reads in flight on one store, shared by every
+/// read-ahead window of every compaction task in the process, so that together
+/// they stay within the store's I/O parallelism.
+fn packed_read_permits(store: &ObjectStore) -> Arc<Semaphore> {
+    static PERMITS: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> =
+        LazyLock::new(Default::default);
+    let mut permits = PERMITS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(shared) = permits.get(&store.store_prefix).and_then(Weak::upgrade) {
+        return shared;
+    }
+    permits.retain(|_, shared| shared.strong_count() > 0);
+    let shared = Arc::new(Semaphore::new(store.io_parallelism().max(1)));
+    permits.insert(store.store_prefix.clone(), Arc::downgrade(&shared));
+    shared
+}
+
 /// One coalesced read of a source object: its range and the rows it holds,
 /// as (row, position, size).
 struct PackedRead {
@@ -1730,18 +1749,28 @@ async fn prefetch_packed(
             }),
         }
     }
-    let mut readers: HashMap<u32, Arc<dyn Reader>> = HashMap::new();
+    let mut readers: HashMap<u32, (Arc<dyn Reader>, Arc<Semaphore>)> = HashMap::new();
     let mut parallelism = 1;
     for read in &reads {
         if let std::collections::hash_map::Entry::Vacant(entry) = readers.entry(read.source) {
             let source = context.source(read.source)?;
             parallelism = parallelism.max(source.store.io_parallelism());
-            entry.insert(Arc::from(source.store.open(&source.path).await?));
+            entry.insert((
+                Arc::from(source.store.open(&source.path).await?),
+                packed_read_permits(&source.store),
+            ));
         }
     }
     let fetched: Vec<(PackedRead, Bytes)> = futures::stream::iter(reads.into_iter().map(|read| {
-        let fetch = readers[&read.source].get_range_u64(read.range.clone());
-        async move { Ok::<_, Error>((read, fetch.await?)) }
+        let (reader, permits) = readers[&read.source].clone();
+        async move {
+            let _permit = permits
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::internal("packed blob read permits closed"))?;
+            let bytes = reader.get_range_u64(read.range.clone()).await?;
+            Ok::<_, Error>((read, bytes))
+        }
     }))
     .buffer_unordered(parallelism)
     .try_collect()
@@ -1766,6 +1795,26 @@ async fn prefetch_packed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Read-ahead windows of concurrent tasks draw on one budget per store.
+    #[tokio::test]
+    async fn test_packed_reads_share_one_budget_per_store() {
+        // A prefix of its own, so other tests' reads cannot hold its permits.
+        let mut store = ObjectStore::memory();
+        store.store_prefix = "memory$packed-read-permits-test".to_string();
+        let cap = store.io_parallelism().max(1);
+        let first = packed_read_permits(&store);
+        let second = packed_read_permits(&store);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.available_permits(), cap);
+        let held = first.clone().acquire_many_owned(cap as u32).await.unwrap();
+        assert!(second.clone().try_acquire_owned().is_err());
+        drop(held);
+        assert_eq!(second.available_permits(), cap);
+        drop((first, second));
+        let fresh = packed_read_permits(&store);
+        assert_eq!(fresh.available_permits(), cap);
+    }
     use crate::blob::test_util::{RecordingRangeObjectStore, reject_empty_range_store};
     use crate::blob::{BlobArrayBuilder, blob_field};
     use arrow_schema::{Field, Schema};
