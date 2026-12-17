@@ -4450,7 +4450,7 @@ dependencies = [
  "jieba-macros",
  "phf 0.13.1",
  "regex",
- "rustc-hash 2.1.5",
+ "rustc-hash 2.1.4",
 ]
 
 [[package]]
@@ -4757,7 +4757,7 @@ dependencies = [
  "reqwest 0.13.5",
  "roaring",
  "rstest",
- "rustc-hash 2.1.5",
+ "rustc-hash 2.1.4",
  "semver",
  "serde",
  "serde_json",
@@ -7702,7 +7702,7 @@ dependencies = [
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
- "rustc-hash 2.1.5",
+ "rustc-hash 2.1.4",
  "rustls",
  "socket2",
  "thiserror 2.0.18",
@@ -7724,7 +7724,7 @@ dependencies = [
  "rand 0.10.1",
  "rand_pcg",
  "ring",
- "rustc-hash 2.1.5",
+ "rustc-hash 2.1.4",
  "rustls",
  "rustls-pki-types",
  "slab",
@@ -8507,9 +8507,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.5"
+version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
+checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
 
 [[package]]
 name = "rustc_version"
