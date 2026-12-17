@@ -1056,6 +1056,20 @@ def test_schema_metadata(tmp_path: Path):
     assert ds.schema.field("b").metadata == {b"thisis": b"b"}
 
 
+def test_unsupported_pyarrow_dataset_methods_raise(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"a": [2, 1]}), tmp_path)
+
+    with pytest.raises(NotImplementedError, match="to_table"):
+        ds.filter(pc.field("a") > 1)
+    with pytest.raises(NotImplementedError, match="order_by"):
+        ds.sort_by("a")
+    with pytest.raises(NotImplementedError):
+        ds.join_asof(ds, on="a", by=[], tolerance=1)
+
+    assert ds.to_table(filter=pc.field("a") > 1).to_pylist() == [{"a": 2}]
+    assert ds.to_table(order_by=["a"]).to_pylist() == [{"a": 1}, {"a": 2}]
+
+
 def test_get_version(tmp_path: Path):
     lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
     lance.write_dataset(pa.table({"a": range(5)}), tmp_path, mode="append")

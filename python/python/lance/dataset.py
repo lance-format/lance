@@ -2684,6 +2684,28 @@ class LanceDataset(pa.dataset.Dataset):
         """
         raise NotImplementedError("Versioning not yet supported in Rust")
 
+    # The inherited PyArrow implementations of these methods read state that a
+    # LanceDataset never sets up: filter raises AttributeError, and sort_by and
+    # join_asof crash the interpreter.
+    def filter(self, expression):
+        """Not supported. Pass ``filter=`` to :meth:`scanner` or :meth:`to_table`."""
+        raise NotImplementedError(
+            "LanceDataset.filter is not supported. Pass filter= to scanner() "
+            "or to_table() instead."
+        )
+
+    def sort_by(self, sorting, **kwargs):
+        """Not supported. Pass ``order_by=`` to :meth:`scanner` or
+        :meth:`to_table`."""
+        raise NotImplementedError(
+            "LanceDataset.sort_by is not supported. Pass order_by= to scanner() "
+            "or to_table() instead."
+        )
+
+    def join_asof(self, right_dataset, on, by, tolerance, right_on=None, right_by=None):
+        """Not supported."""
+        raise NotImplementedError("LanceDataset.join_asof is not supported.")
+
     def alter_columns(
         self,
         *alterations: AlterColumn,
