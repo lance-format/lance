@@ -426,10 +426,10 @@ impl<S> WriteParams<S> {
     /// This method stores the references in `target_base_names_or_paths` field
     /// to be resolved later at execution time when the dataset manifest is available.
     ///
-    /// At write execution time each reference must match exactly one base in
-    /// `initial_bases` or the existing manifest, by name or by path; a reference
-    /// that matches more than one base is rejected. An entry equal to the
-    /// dataset's URI targets the dataset's primary storage.
+    /// At write execution time an entry equal to the dataset's URI targets the
+    /// dataset's primary storage. Every other entry must match exactly one base
+    /// in `initial_bases` or the existing manifest, by name or by path; an entry
+    /// that matches more than one base is rejected.
     ///
     /// # Arguments
     ///
