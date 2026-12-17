@@ -2201,8 +2201,9 @@ mod tests {
         assert_eq!(scan_sorted_ids(&reopened).await, vec![0, 1]);
     }
 
-    /// Base IDs, names and paths must each be unique, or a later
-    /// `target_base_names_or_paths` reference would be ambiguous.
+    /// Initial bases may not repeat an ID, a name or a path. A repeated name
+    /// or path would make a later `target_base_names_or_paths` reference
+    /// ambiguous.
     #[rstest]
     #[case::duplicate_id(
         "duplicate_id",
