@@ -259,10 +259,10 @@ class ImageURIArray(ImageArray):
 
         Examples
         --------
-        >>> uris = ["file::///tmp/1.png"]
+        >>> uris = ["file:///tmp/1.png"]
         >>> ImageURIArray.from_uris(uris)
         <lance.arrow.ImageURIArray object at 0x...>
-        ['file::///tmp/1.png']
+        ['file:///tmp/1.png']
         """
         storage: pa.Array
         if isinstance(uris, (pa.StringArray, pa.LargeStringArray)):

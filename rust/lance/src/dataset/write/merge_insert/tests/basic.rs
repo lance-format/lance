@@ -1719,3 +1719,77 @@ async fn test_merge_insert_with_params_refuses_what_merge_insert_owns() {
         assert!(error.to_string().contains(needle), "{needle}: {error}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_merge_insert_with_transaction_properties() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("value", DataType::Int32, false),
+    ]));
+    let initial_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
+        ],
+    )
+    .unwrap();
+    let ds = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(initial_batch)], schema.clone()),
+            "memory://merge_insert_txn_props",
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let props = std::collections::HashMap::from([("reason".to_string(), "upsert".to_string())]);
+    let source_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![2, 4])),
+            Arc::new(Int32Array::from(vec![200, 400])),
+        ],
+    )
+    .unwrap();
+    let mut builder = MergeInsertBuilder::try_new(ds.clone(), vec!["id".to_string()]).unwrap();
+    builder
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .with_transaction_properties(props.clone());
+    let job = builder.try_build().unwrap();
+    let stream = reader_to_stream(Box::new(RecordBatchIterator::new(
+        [Ok(source_batch.clone())],
+        schema.clone(),
+    )));
+    let (updated_ds, stats) = job.execute(stream).await.unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 1);
+
+    let txn = updated_ds
+        .read_transaction()
+        .await
+        .unwrap()
+        .expect("expected merge_insert transaction");
+    assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
+
+    let staged_props =
+        std::collections::HashMap::from([("reason".to_string(), "staged".to_string())]);
+    let mut staged_builder =
+        MergeInsertBuilder::try_new(updated_ds, vec!["id".to_string()]).unwrap();
+    staged_builder
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .with_transaction_properties(staged_props.clone());
+    let staged_job = staged_builder.try_build().unwrap();
+    let staged_stream = reader_to_stream(Box::new(RecordBatchIterator::new(
+        [Ok(source_batch)],
+        schema,
+    )));
+    let staged = staged_job.execute_uncommitted(staged_stream).await.unwrap();
+    assert_eq!(
+        staged.transaction.transaction_properties.as_deref(),
+        Some(&staged_props)
+    );
+}

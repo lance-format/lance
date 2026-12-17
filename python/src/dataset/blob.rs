@@ -154,6 +154,18 @@ impl LanceBlobFile {
         Ok(PyBytes::new(py, &data))
     }
 
+    #[pyo3(name = "_read_up_to")]
+    fn read_up_to<'py>(&self, py: Python<'py>, size: usize) -> PyResult<Bound<'py, PyBytes>> {
+        let inner = self.inner.clone();
+        let data = rt()
+            .block_on(Some(py), inner.read_up_to(size))?
+            .infer_error()?;
+        PyBytes::new_with(py, data.len(), |buffer| {
+            buffer.copy_from_slice(&data);
+            Ok(())
+        })
+    }
+
     /// Read a blob-local byte range without changing the current cursor.
     pub fn read_range<'a>(
         &'a self,

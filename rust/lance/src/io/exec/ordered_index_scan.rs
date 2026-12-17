@@ -1123,7 +1123,7 @@ mod tests {
         .unwrap();
         let btree = BTreeParameters {
             zone_size: Some(PAGE_ROWS),
-            range_id: None,
+            ..Default::default()
         };
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree)
             .with_params(&serde_json::to_value(btree).unwrap());
@@ -2256,7 +2256,7 @@ mod tests {
         .unwrap();
         let btree = BTreeParameters {
             zone_size: keys.spans_pages().then_some(PAGE_ROWS),
-            range_id: None,
+            ..Default::default()
         };
         let btree = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree)
             .with_params(&serde_json::to_value(btree).unwrap());

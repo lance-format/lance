@@ -84,7 +84,7 @@ pub struct AnalysisScope {
     target_reads: Mutex<(Option<usize>, Option<usize>)>,
     pub materializations: Mutex<Vec<ExecutionPlanMetricsSet>>,
     pub blobs: crate::dataset::blob::BlobPayloadInventory,
-    pub patches: Mutex<Vec<lance_table::format::Fragment>>,
+    pub patches: Mutex<Vec<lance_table::format::DataFile>>,
     pub replay: Arc<ReplaySpillMetrics>,
     pub segments: Arc<Mutex<BTreeSet<String>>>,
     next_plan: AtomicUsize,

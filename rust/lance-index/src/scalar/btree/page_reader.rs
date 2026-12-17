@@ -222,6 +222,45 @@ impl CacheKey for BTreePageReaderKey<'_> {
     }
 }
 
+#[cfg(test)]
+pub async fn get_cached_page_reader(
+    cache: &lance_core::cache::LanceCache,
+    file_name: &str,
+) -> Option<Arc<dyn IndexReader>> {
+    let key = BTreePageReaderKey { file_name };
+    cache.get_with_key(&key).await.map(|c| c.reader.clone())
+}
+
+pub(super) async fn lookup_cached_page_file(
+    store: &Arc<dyn IndexStore>,
+    file_name: &str,
+    reader_cache: Option<&WeakLanceCache>,
+) -> Option<Arc<dyn IndexReader>> {
+    let cache =
+        reader_cache.filter(|cache| cache.is_enabled() && store.can_cache_readers_in(cache))?;
+    let key = BTreePageReaderKey { file_name };
+    let cached = cache.get_with_key(&key).await?;
+    store
+        .is_same_storage_binding(cached.store.as_ref())
+        .then(|| cached.reader.clone())
+}
+
+pub(super) async fn seed_prefetched_page_file(
+    store: &Arc<dyn IndexStore>,
+    file_name: &str,
+    reader: &Arc<dyn IndexReader>,
+    cache: &lance_core::cache::LanceCache,
+) {
+    let weak = WeakLanceCache::from(cache);
+    if !weak.is_enabled() || !store.can_cache_readers_in(&weak) {
+        return;
+    }
+    if let Some(entry) = CachedPageFileReader::try_new(store.clone(), reader.clone()) {
+        let key = BTreePageReaderKey { file_name };
+        cache.insert_with_key(&key, Arc::new(entry)).await;
+    }
+}
+
 async fn open_or_reuse_page_file(
     store: &Arc<dyn IndexStore>,
     file_name: &str,
@@ -233,15 +272,13 @@ async fn open_or_reuse_page_file(
         return store.open_index_file(file_name).await;
     };
 
-    let key = BTreePageReaderKey { file_name };
-    if let Some(cached) = cache.get_with_key(&key).await
-        && store.is_same_storage_binding(cached.store.as_ref())
-    {
-        return Ok(cached.reader.clone());
+    if let Some(reader) = lookup_cached_page_file(store, file_name, Some(cache)).await {
+        return Ok(reader);
     }
 
     // Open on miss or storage-binding rotation. Only admit readers that report
     // a complete retained-size estimate so legacy readers remain query scoped.
+    let key = BTreePageReaderKey { file_name };
     let reader = store.open_index_file(file_name).await?;
     if let Some(entry) = CachedPageFileReader::try_new(store.clone(), reader.clone()) {
         cache.insert_with_key(&key, Arc::new(entry)).await;
@@ -298,6 +335,29 @@ impl LazyIndexReader {
             ranges_to_files,
             reader_cache: Some(reader_cache),
         }
+    }
+
+    /// Create a request-scoped reader pre-populated with a prefetched default
+    /// page-file handle. Callers MUST only use this when `reader_cache` is
+    /// disabled (`LanceCache::no_cache()`) so cache-retained live indexes never
+    /// pin an uncharged reader.
+    pub(super) fn with_prefetched_reader(
+        store: Arc<dyn IndexStore>,
+        reader_cache: WeakLanceCache,
+        reader: Arc<dyn IndexReader>,
+    ) -> Self {
+        debug_assert!(!reader_cache.is_enabled());
+        Self {
+            index_reader: Arc::new(OnceCell::new_with(Some(reader))),
+            store,
+            ranges_to_files: None,
+            reader_cache: Some(reader_cache),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_initialized(&self) -> bool {
+        self.index_reader.initialized()
     }
 
     pub(super) async fn get(&self) -> Result<Arc<dyn IndexReader>> {

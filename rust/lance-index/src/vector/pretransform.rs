@@ -119,6 +119,16 @@ impl VectorIndex for PreTransformIndex {
         self.inner.total_partitions()
     }
 
+    fn preloads_partitions(&self) -> bool {
+        self.inner.preloads_partitions()
+    }
+
+    async fn count_cold_partitions(&self, partition_ids: &[u32], stop_at: usize) -> usize {
+        self.inner
+            .count_cold_partitions(partition_ids, stop_at)
+            .await
+    }
+
     async fn prewarm_partitions(&self, partition_ids: &[usize]) -> Result<()> {
         self.inner.prewarm_partitions(partition_ids).await
     }

@@ -555,6 +555,8 @@ impl InvertedIndex {
                 token_set_format: part.token_set_format,
                 #[cfg(test)]
                 is_same_position_union_eager: false,
+                #[cfg(test)]
+                member_split_probe: None,
             }));
         }
         Ok(Some(Self {
@@ -614,7 +616,7 @@ impl InvertedIndex {
         let inverted_list = invert_list_fut.await??;
         let docs = docs_fut.await??;
 
-        let tokenizer = tokenizer_config.build()?;
+        let tokenizer = tokenizer_config.build_for_unpartitioned_index()?;
 
         Ok(Arc::new(Self {
             params: tokenizer_config,
@@ -631,6 +633,8 @@ impl InvertedIndex {
                 token_set_format: TokenSetFormat::Arrow,
                 #[cfg(test)]
                 is_same_position_union_eager: false,
+                #[cfg(test)]
+                member_split_probe: None,
             })],
             corpus_stats: Arc::new(OnceCell::new()),
             prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
@@ -686,7 +690,7 @@ impl InvertedIndex {
         let inverted_list = invert_list_fut.await??;
         let docs = docs_fut.await??;
 
-        let tokenizer = tokenizer_config.build()?;
+        let tokenizer = tokenizer_config.build_for_unpartitioned_index()?;
 
         Ok(Arc::new(Self {
             params: tokenizer_config,
@@ -703,6 +707,8 @@ impl InvertedIndex {
                 token_set_format: TokenSetFormat::Arrow,
                 #[cfg(test)]
                 is_same_position_union_eager: false,
+                #[cfg(test)]
+                member_split_probe: None,
             })],
             corpus_stats: Arc::new(OnceCell::new()),
             prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),

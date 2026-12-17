@@ -1350,24 +1350,24 @@ async fn test_datafile_replacement_error() {
     .await
     .unwrap();
 
-    // find the datafile we want to replace
-    let new_data_file = DataFile {
-        path: "test.lance".to_string(),
-        // the second column in the dataset
-        fields: Arc::from([1]),
-        // is located in the first column of this datafile
-        column_indices: Arc::from([0]),
-        file_major_version: 2,
-        file_minor_version: 0,
-        file_size_bytes: CachedFileSize::unknown(),
-        file_metadata_size_bytes: None,
-        base_id: None,
-    };
-
-    let new_data_file = DataFile {
-        fields: Arc::from([0, 1]),
-        ..new_data_file
-    };
+    // A single replacement cannot combine a stored column with a missing one.
+    let batch =
+        arrow_array::record_batch!(("a", Int32, [4, 5, 6]), ("b", Int32, [7, 8, 9])).unwrap();
+    let output = dataset
+        .table_state
+        .object_store
+        .create(&dataset.data_dir().join("test.lance"))
+        .await
+        .unwrap();
+    let mut writer = lance_file::versions::v2_2::create_writer(
+        output,
+        dataset.schema().clone(),
+        Default::default(),
+    )
+    .unwrap();
+    writer.write_batch(&batch).await.unwrap();
+    writer.finish().await.unwrap();
+    let new_data_file = dataset.create_data_file("test.lance", None).await.unwrap();
 
     let err = Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset.clone())),
@@ -3066,7 +3066,7 @@ async fn test_data_replacement_invalidates_index_bitmap() {
     let object_writer = dataset
         .table_state
         .object_store
-        .create(&Path::from("data/replacement.lance"))
+        .create(&dataset.data_dir().join("replacement.lance"))
         .await
         .unwrap();
     let mut writer = lance_file::versions::v2_2::create_writer(
@@ -3078,11 +3078,10 @@ async fn test_data_replacement_invalidates_index_bitmap() {
     writer.write_batch(&replacement_batch).await.unwrap();
     writer.finish().await.unwrap();
 
-    // Build replacement DataFile matching the existing data file for column 'a'
-    let frag = dataset.get_fragment(0).unwrap();
-    let data_file = frag.data_file_for_field(0).unwrap();
-    let mut new_data_file = data_file.clone();
-    new_data_file.path = "replacement.lance".to_string();
+    let new_data_file = dataset
+        .create_data_file("replacement.lance", None)
+        .await
+        .unwrap();
 
     // Commit DataReplacement
     let read_version = dataset.version().version;
@@ -3302,8 +3301,6 @@ async fn test_merge_rewriting_indexed_column_keeps_index_consistent() {
 /// stale index entries are blocked at query time.
 #[tokio::test]
 async fn test_data_replacement_populates_invalidated_bitmap() {
-    use object_store::path::Path;
-
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("value", DataType::Int32, true),
@@ -3355,7 +3352,7 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
     let object_writer = dataset
         .table_state
         .object_store
-        .create(&Path::from("data/replacement_inv.lance"))
+        .create(&dataset.data_dir().join("replacement_inv.lance"))
         .await
         .unwrap();
     let mut writer = lance_file::versions::v2_2::create_writer(
@@ -3367,13 +3364,10 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
     writer.write_batch(&replacement_batch).await.unwrap();
     writer.finish().await.unwrap();
 
-    // Build replacement DataFile
-    let frag = dataset.get_fragment(0).unwrap();
-    let lance_schema: lance_core::datatypes::Schema = schema.as_ref().try_into().unwrap();
-    let value_field_id = lance_schema.field("value").unwrap().id;
-    let data_file = frag.data_file_for_field(value_field_id as u32).unwrap();
-    let mut new_data_file = data_file.clone();
-    new_data_file.path = "replacement_inv.lance".to_string();
+    let new_data_file = dataset
+        .create_data_file("replacement_inv.lance", None)
+        .await
+        .unwrap();
 
     // Commit DataReplacement
     let read_version = dataset.version().version;
