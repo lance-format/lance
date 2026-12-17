@@ -72,7 +72,9 @@ impl AggregateExpr {
         AggregateExprBuilder::new()
     }
 
-    /// Create from Substrait Plan bytes.
+    /// Create from a Substrait plan rooted at an aggregate. Omit its input
+    /// or use a read of the scanned table that preserves field positions.
+    /// Apply WHERE with [`Scanner::filter`] and keep per-measure filters in the plan.
     #[cfg(feature = "substrait")]
     pub fn substrait(bytes: impl Into<Vec<u8>>) -> Self {
         Self::Substrait(bytes.into())

@@ -37,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -495,6 +496,21 @@ class LanceScannerFragmentSliceTest {
                 Collections.singletonList(new FragmentSlice(highBitId, 3, 2))),
             splits);
 
+        ScanOptions aggregate =
+            TestUtils.aggregateScan("count").fragmentIds(List.of(highBitId)).build();
+        try (LanceScanner scanner = dataset.newScan(aggregate);
+            AggregateSplitPlan plan =
+                scanner.planAggregateSplits(SplitOptions.builder().maxRows(3).build())) {
+          assertEquals(splits, plan.getSplits());
+          assertThrows(UnsupportedOperationException.class, () -> plan.getSplits().clear());
+          assertThrows(UnsupportedOperationException.class, () -> plan.getSplits().get(0).clear());
+          try (ArrowReader result = plan.merge(scanner.executeAggregateSplit(splits.get(0)))) {
+            assertTrue(result.loadNextBatch());
+            assertEquals(3L, result.getVectorSchemaRoot().getVector(0).getObject(0));
+            assertFalse(result.loadNextBatch());
+          }
+        }
+
         List<Integer> ids = new ArrayList<>();
         for (List<FragmentSlice> split : splits) {
           ScanOptions task = new ScanOptions.Builder(scan).fragmentSlices(split).build();
@@ -504,6 +520,61 @@ class LanceScannerFragmentSliceTest {
         }
         assertEquals(Arrays.asList(0, 1, 2, 3, 4), ids);
       }
+    }
+  }
+
+  @Test
+  void testAggregateSplitValidation(@TempDir Path tempDir) throws Exception {
+    SplitOptions caps = SplitOptions.builder().build();
+    List<FragmentSlice> split = List.of(new FragmentSlice(0, 0, 1));
+    ScanOptions scan = TestUtils.aggregateScan("count").build();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createDataset(allocator, tempDir, stableStorageWriteParams(false), 5, 3);
+        LanceScanner rows = dataset.newScan(new ScanOptions.Builder().build());
+        LanceScanner scanner = dataset.newScan(scan)) {
+      assertThrows(IllegalArgumentException.class, () -> rows.planAggregateSplits(caps));
+      assertThrows(IllegalArgumentException.class, () -> rows.executeAggregateSplit(split));
+      assertThrows(UnsupportedOperationException.class, () -> scanner.planSplits(caps));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> scanner.planAggregateSplits(SplitOptions.builder().maxRows(0).build()));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> scanner.planAggregateSplits(SplitOptions.builder().maxBytes(-1).build()));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> scanner.executeAggregateSplit(Collections.singletonList(null)));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> scanner.executeAggregateSplit(List.of(new FragmentSlice(99, 0, 1))));
+      try (AggregateSplitPlan plan =
+          scanner.planAggregateSplits(SplitOptions.builder().maxBytes(1).maxRows(2).build())) {
+        assertEquals(8, plan.getSplits().size());
+      }
+      ByteBuffer noRelations = ByteBuffer.allocateDirect(2).put(new byte[] {0x78, 0x01}).flip();
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> dataset.newScan(new ScanOptions.Builder().substraitAggregate(noRelations).build()));
+      ColumnOrdering.Builder order = new ColumnOrdering.Builder();
+      order.setColumnName("id");
+      for (ScanOptions refused :
+          List.of(
+              new ScanOptions.Builder(scan).limit(1).build(),
+              new ScanOptions.Builder(scan).setColumnOrderings(List.of(order.build())).build(),
+              new ScanOptions.Builder(scan)
+                  .physicalRowAddresses(LanceScanner.serializeRowAddresses(new long[] {0}))
+                  .build(),
+              new ScanOptions.Builder(scan).fragmentSlices(split).build())) {
+        try (LanceScanner invalid = dataset.newScan(refused)) {
+          assertThrows(
+              UnsupportedOperationException.class, () -> invalid.planAggregateSplits(caps));
+          assertThrows(
+              UnsupportedOperationException.class, () -> invalid.executeAggregateSplit(split));
+        }
+      }
+      scanner.close();
+      assertThrows(IllegalArgumentException.class, () -> scanner.planAggregateSplits(caps));
+      assertThrows(IllegalArgumentException.class, () -> scanner.executeAggregateSplit(split));
     }
   }
 
