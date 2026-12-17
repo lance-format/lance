@@ -894,8 +894,62 @@ impl DisplayAs for LanceScanExec {
 }
 
 impl LanceScanExec {
-    pub(crate) fn with_decoded_column_widths(mut self, widths: Arc<DecodedColumnWidths>) -> Self {
-        self.decoded_column_widths = Some(widths);
+    /// Copies read estimates to a rebuilt node for the same dataset snapshot.
+    /// Field hints are matched at read time. The aggregate bytes per row used
+    /// for statistics transfer only when the output schema is unchanged.
+    /// If the snapshots cannot be matched, returns the rebuilt node unchanged.
+    ///
+    /// ```
+    /// # use lance::io::exec::LanceScanExec;
+    /// # fn example(source: &LanceScanExec, rebuilt: LanceScanExec) -> LanceScanExec {
+    /// source.carry_read_estimates(rebuilt)
+    /// # }
+    /// ```
+    pub fn carry_read_estimates(&self, mut rebuilt: Self) -> Self {
+        if !column_width::same_snapshot(&self.dataset, &rebuilt.dataset) {
+            return rebuilt;
+        }
+        rebuilt.decoded_column_widths = self.decoded_column_widths.clone();
+        if rebuilt.schema() == self.schema() {
+            rebuilt.bytes_per_row = self.bytes_per_row;
+        }
+        rebuilt
+    }
+
+    /// Returns the initial hints supplied to this node, excluding session measurements.
+    /// Prefer [`Self::carry_read_estimates`] when rebuilding a node. It checks
+    /// the snapshot and also preserves compatible statistics.
+    ///
+    /// ```
+    /// # use lance::io::exec::LanceScanExec;
+    /// # fn example(source: &LanceScanExec, rebuilt: LanceScanExec) -> LanceScanExec {
+    /// let hints = source.decoded_column_widths();
+    /// source.carry_read_estimates(rebuilt)
+    /// # }
+    /// ```
+    pub fn decoded_column_widths(&self) -> Option<&Arc<DecodedColumnWidths>> {
+        self.decoded_column_widths.as_ref()
+    }
+
+    /// Sets initial decoded bytes per row for the session read budget.
+    /// A matching measurement for a file takes precedence over these hints.
+    ///
+    /// ```
+    /// # use lance::io::exec::LanceScanExec;
+    /// # use lance::dataset::scanner::DecodedColumnWidths;
+    /// # fn example(scan: LanceScanExec) -> lance::Result<LanceScanExec> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// if let Some(field) = scan.projection().field("payload") {
+    ///     widths.insert(field, 1024.0)?;
+    /// }
+    /// Ok(scan.with_decoded_column_widths(widths))
+    /// # }
+    /// ```
+    pub fn with_decoded_column_widths(
+        mut self,
+        widths: impl Into<Arc<DecodedColumnWidths>>,
+    ) -> Self {
+        self.decoded_column_widths = Some(widths.into());
         self
     }
 
@@ -1217,6 +1271,7 @@ mod tests {
 
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
+    use crate::io::exec::filtered_read::{FilteredReadExec, FilteredReadOptions};
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, NoContextTestFixture};
 
     use super::*;
@@ -1768,9 +1823,51 @@ mod tests {
         )
         .await;
         let informed = build().with_measured_widths(&measured);
+        assert!(informed.decoded_column_widths().is_none());
+        let rebuilt = informed.carry_read_estimates(build());
         let stats = StatisticsContext::new()
-            .compute(&informed, &StatisticsArgs::new())
+            .compute(&rebuilt, &StatisticsArgs::new())
             .unwrap();
+
+        let filtered = || {
+            FilteredReadExec::try_new(
+                dataset.clone(),
+                FilteredReadOptions::basic_full_read(&dataset),
+                None,
+            )
+            .unwrap()
+        };
+        let read = filtered().with_measured_widths(&measured);
+        assert!(read.decoded_column_widths().is_none());
+        let rebuilt = read.carry_read_estimates(filtered());
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(&rebuilt, &StatisticsArgs::new())
+                .unwrap()
+                .total_byte_size,
+            stats.total_byte_size
+        );
+
+        // Adding the row ID changes the output width. Keep the new node's seed.
+        let with_ids = FilteredReadExec::try_new(
+            dataset.clone(),
+            FilteredReadOptions::new(dataset.full_projection().with_row_id()),
+            None,
+        )
+        .unwrap();
+        let expected = StatisticsContext::new()
+            .compute(&with_ids, &StatisticsArgs::new())
+            .unwrap()
+            .total_byte_size;
+        assert_ne!(expected, stats.total_byte_size);
+        let changed = read.carry_read_estimates(with_ids);
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(&changed, &StatisticsArgs::new())
+                .unwrap()
+                .total_byte_size,
+            expected
+        );
 
         let Precision::Inexact(measured) = stats.total_byte_size else {
             panic!("expected a byte size, got {:?}", stats.total_byte_size);

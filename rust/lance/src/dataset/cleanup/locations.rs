@@ -29,7 +29,7 @@ pub(super) fn remove_prefix(path: &Path, prefix: &Path) -> Path {
     Path::from_iter(relative_parts.unwrap())
 }
 
-pub(super) fn is_local_scheme(scheme: &str) -> bool {
+pub(in crate::dataset) fn is_local_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
         "file" | "file-object-store" | "file+uring" | "file+direct"
@@ -115,10 +115,27 @@ fn directory_identity(path: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
+/// Where [`BaseDataReferences::record_data_file`] records the paths a data file keeps.
+pub(super) trait DataFileSink {
+    fn data_path(&mut self, path: Path, size: u64);
+    fn sidecar_owner(&mut self, path: Path);
+}
+
+impl DataFileSink for ReferencedFiles {
+    fn data_path(&mut self, path: Path, size: u64) {
+        let known = self.data_paths.entry(path).or_default();
+        *known = (*known).max(size);
+    }
+
+    fn sidecar_owner(&mut self, path: Path) {
+        self.sidecar_owners.insert(path);
+    }
+}
+
 impl BaseDataReferences {
     pub(super) fn record_data_file(
         &self,
-        referenced: &mut ReferencedFiles,
+        referenced: &mut impl DataFileSink,
         file: &DataFile,
         directory: &Path,
         listing_store: &ObjectStore,
@@ -146,14 +163,14 @@ impl BaseDataReferences {
             path.extend(relative.parts());
             Ok::<_, Error>(path)
         };
-        referenced.data_paths.insert(path_in_listing(&file.path)?);
+        let path = path_in_listing(&file.path)?;
+        let size = file.file_size_bytes.get().map_or(0, |n| n.get());
+        referenced.data_path(path, size);
         if file.path.contains('/') {
             // Sidecars use the data file's basename under the base data
             // directory, including when the Lance file is in a subdirectory.
             let stem = data_file_key_from_path(&file.path);
-            referenced
-                .sidecar_owners
-                .insert(path_in_listing(&format!("{stem}.lance"))?);
+            referenced.sidecar_owner(path_in_listing(&format!("{stem}.lance"))?);
         }
         Ok(())
     }
@@ -162,7 +179,7 @@ impl BaseDataReferences {
 impl ReferencedFiles {
     pub(super) fn sidecar_directories(&self, base: &Path) -> Result<HashSet<Path>> {
         self.data_paths
-            .iter()
+            .keys()
             .chain(&self.sidecar_owners)
             .filter_map(|path| path.as_ref().strip_suffix(".lance"))
             .map(|path| Ok(Path::parse(format!("{base}/{path}"))?))
@@ -327,7 +344,7 @@ impl<'a> CleanupTask<'a> {
         let full_paths = inspection
             .referenced_files
             .data_paths
-            .iter()
+            .keys()
             .map(|path| {
                 (
                     Arc::clone(store),

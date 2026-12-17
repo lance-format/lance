@@ -7952,3 +7952,30 @@ async fn create_branch_refuses_a_nested_name_of_a_dataset_directory(#[case] segm
     let outer = root.checkout_branch("outer").await.unwrap();
     assert_eq!(outer.count_rows(None).await.unwrap(), 4);
 }
+
+#[tokio::test]
+async fn test_restore_with_transaction_properties() {
+    let tempdir = TempStrDir::default();
+    let uri = tempdir.as_str();
+    let mut dataset = Dataset::write(id_rows(0, 4), uri, None).await.unwrap();
+    dataset.delete("id >= 2").await.unwrap();
+
+    let mut v1 = dataset.checkout_version(1).await.unwrap();
+    let props = HashMap::from([("reason".to_string(), "revert delete".to_string())]);
+    v1.restore_with_transaction_properties(Some(props.clone()))
+        .await
+        .unwrap();
+    let txn = v1.read_transaction().await.unwrap().unwrap();
+    assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
+    assert_eq!(v1.count_rows(None).await.unwrap(), 4);
+
+    let mut v2 = dataset.checkout_version(2).await.unwrap();
+    let expected = v1.latest_version_id().await.unwrap();
+    let props2 = HashMap::from([("reason".to_string(), "fenced restore".to_string())]);
+    v2.restore_from_with_transaction_properties(expected, Some(props2.clone()))
+        .await
+        .unwrap();
+    let txn2 = v2.read_transaction().await.unwrap().unwrap();
+    assert_eq!(txn2.transaction_properties.as_deref(), Some(&props2));
+    assert_eq!(v2.count_rows(None).await.unwrap(), 2);
+}

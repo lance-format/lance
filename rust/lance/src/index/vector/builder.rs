@@ -480,9 +480,14 @@ async fn remap_hnsw_partition<S: IvfSubIndex + 'static, Q: Quantization>(
     let num_kept = new_ids.iter().flatten().count();
     let num_deleted = new_ids.len() - num_kept;
     // Repairing or rebuilding the graph scores rows pairwise, staged from the centroid.
-    let staged = || match index.ivf_model().centroid(partition_id) {
-        Some(centroid) => storage.clone().with_centroid(centroid.as_ref()),
-        None => Ok(storage.clone()),
+    let staged = || {
+        let storage = storage
+            .clone()
+            .with_f32_l2(pipeline::build_l2::<S, Q>(index.metric_type()));
+        match index.ivf_model().centroid(partition_id) {
+            Some(centroid) => storage.with_centroid(centroid.as_ref()),
+            None => Ok(storage),
+        }
     };
     if num_kept == storage.len() {
         let repaired = if num_deleted == 0 {
@@ -656,7 +661,7 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     // fields will be set during build
     ivf: Option<IvfModel>,
     quantizer: Option<Q>,
-    shuffle_reader: Option<Arc<dyn ShuffleReader>>,
+    shuffle_reader: Option<pipeline::PreparedShuffle>,
     // unindexed input stream attached by callers; consumed during `build`'s
     // shuffle stage so progress is reported. Wrapped in Mutex so the builder
     // remains `Sync` (the boxed dyn Stream is not Sync on its own).
@@ -1048,7 +1053,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     fn take_input(&self) -> pipeline::VectorInput {
         if let Some(reader) = &self.shuffle_reader {
-            return pipeline::VectorInput::Prepared(reader.clone());
+            return reader.clone().into_input();
         }
         match self.shuffle_data_input.lock().unwrap().take() {
             Some(input) => input,
@@ -1058,7 +1063,12 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     fn restore_input(&mut self, input: pipeline::VectorInput) {
         match input {
-            pipeline::VectorInput::Prepared(reader) => self.shuffle_reader = Some(reader),
+            pipeline::VectorInput::Prepared(reader) => {
+                self.shuffle_reader = Some(pipeline::PreparedShuffle::ordinary(reader))
+            }
+            pipeline::VectorInput::PreparedGroupedArtifact(reader) => {
+                self.shuffle_reader = Some(reader)
+            }
             input => *self.shuffle_data_input.lock().unwrap() = Some(input),
         }
     }
@@ -1523,8 +1533,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             // keeps the loss unchanged.
             shuffle_loss: self
                 .shuffle_reader
-                .as_deref()
-                .map(ShuffleReader::total_loss),
+                .as_ref()
+                .map(|shuffle| shuffle.reader.total_loss()),
             write_pipeline_depth: self.merge_write_pipeline_depth,
         };
         merge_partitions(ivf, target, layout, build_stream).await
@@ -2847,9 +2857,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use arrow_array::{Array, Float32Array, NullArray};
+    use crate::index::{DatasetIndexExt, vector::VectorIndexParams};
+    use arrow_array::{Array, Float32Array, NullArray, RecordBatchIterator};
     use lance_core::utils::tokio::{limit_compute_concurrency, with_compute_concurrency};
     use lance_index::vector::flat::index::{FlatIndex, FlatQuantizer};
+    use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::v3::shuffler::{
         ShufflePartition, ShufflePartitionWindow, ShufflePartitionWindowPlan,
     };
@@ -4550,6 +4562,94 @@ mod tests {
             .open_vector_index("vec", &indices[0].uuid, &NoOpMetricsCollector)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn hnsw_build_split_keeps_partitions_searchable_on_a_near_tie() -> Result<()> {
+        const DIM: usize = 128;
+        // The zero vector is almost equidistant from these two centroids.
+        // AVX2 pairwise and batch L2 disagree on which is closer.
+        let mut neighbor = [1.0; DIM];
+        neighbor[0] = 4096.0;
+        let mut proposal = [0.0; DIM];
+        proposal[0] = 4096.0;
+        proposal[1] = 11.0;
+        let twice_proposal = proposal.map(|v| v * 2.0);
+        let mut sample = vec![[0.0; DIM], twice_proposal];
+        sample.extend((1..=4).map(|i| [16_384.0 * i as f32; DIM]));
+        let mut rows = sample.repeat(3);
+        let mut partition_ids = vec![0_u32; rows.len()];
+        rows.extend([neighbor, twice_proposal]);
+        partition_ids.extend([1, 2]);
+
+        let vectors = |rows: &[[f32; DIM]]| {
+            FixedSizeListArray::try_new_from_values(
+                Float32Array::from_iter_values(rows.iter().flatten().copied()),
+                DIM as i32,
+            )
+        };
+        let batch = |rows: &[[f32; DIM]]| -> Result<RecordBatch> {
+            Ok(RecordBatch::try_from_iter([(
+                "vec",
+                Arc::new(vectors(rows)?) as ArrayRef,
+            )])?)
+        };
+        let reader = |batch: RecordBatch| {
+            let schema = batch.schema();
+            RecordBatchIterator::new([Ok(batch)], schema)
+        };
+        let partition_map = RecordBatch::try_from_iter([
+            (
+                "row_id",
+                Arc::new(UInt64Array::from_iter_values(0..rows.len() as u64)) as ArrayRef,
+            ),
+            (
+                "partition",
+                Arc::new(UInt32Array::from(partition_ids)) as ArrayRef,
+            ),
+        ])?;
+        let tmp = tempfile::tempdir()?;
+        let parts = tmp.path().join("partitions");
+        let parts = parts.to_str().unwrap();
+        Dataset::write(reader(partition_map), parts, None).await?;
+        let mut dataset = Dataset::write(reader(batch(&rows)?), "memory://", None).await?;
+        let mut ivf = IvfBuildParams::try_with_centroids(
+            3,
+            Arc::new(vectors(&[proposal, neighbor, twice_proposal])?),
+        )?;
+        ivf.target_partition_size = Some(4);
+        ivf.precomputed_partitions_file = Some(parts.to_owned());
+        let params = VectorIndexParams::ivf_hnsw(DistanceType::L2, ivf, HnswBuildParams::default());
+        dataset
+            .create_index(
+                &["vec"],
+                IndexType::Vector,
+                Some("idx".into()),
+                &params,
+                false,
+            )
+            .await?;
+        dataset.append(reader(batch(&[neighbor])?), None).await?;
+        dataset
+            .optimize_indices(&OptimizeOptions::default())
+            .await?;
+
+        let index = open_single_segment(&dataset).await;
+        let sizes: Vec<_> = (0..index.ivf_model().num_partitions())
+            .map(|part| index.partition_size(part))
+            .collect();
+        assert!(sizes.len() > 3, "expected a split: {sizes:?}");
+        assert!(sizes.iter().all(|&size| size > 0), "{sizes:?}");
+        assert_eq!(sizes.iter().sum::<usize>(), rows.len() + 1);
+        let query = Float32Array::from(proposal.to_vec());
+        let result = dataset
+            .scan()
+            .nearest("vec", &query, 1)?
+            .nprobes(1)
+            .try_into_batch()
+            .await?;
+        assert_eq!(result.num_rows(), 1);
+        Ok(())
     }
 
     #[tokio::test]

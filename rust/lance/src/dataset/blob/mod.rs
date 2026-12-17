@@ -4,6 +4,7 @@
 pub mod clone;
 #[cfg(test)]
 mod compaction;
+mod evacuation;
 mod managed;
 mod materialize;
 mod rewrite;

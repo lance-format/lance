@@ -560,8 +560,6 @@ impl Planner {
             return Self::balanced_binary_expr(exprs, df_op);
         }
 
-        let mut left_expr = self.parse_sql_expr(left)?;
-        let mut right_expr = self.parse_sql_expr(right)?;
         if matches!(
             df_op,
             Operator::Eq
@@ -571,15 +569,28 @@ impl Planner {
                 | Operator::Gt
                 | Operator::GtEq
         ) {
-            if let Some(decimal) = self.decimal_operand(right, &left_expr) {
-                right_expr = decimal;
-            } else if let Some(decimal) = self.decimal_operand(left, &right_expr) {
-                left_expr = decimal;
-            }
+            return self.comparison(left, df_op, right);
+        }
+        Ok(Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(self.parse_sql_expr(left)?),
+            df_op,
+            Box::new(self.parse_sql_expr(right)?),
+        )))
+    }
+
+    /// A comparison of `left` and `right`, keeping a fractional number compared
+    /// with a decimal column as an exact decimal literal.
+    fn comparison(&self, left: &SQLExpr, op: Operator, right: &SQLExpr) -> Result<Expr> {
+        let mut left_expr = self.parse_sql_expr(left)?;
+        let mut right_expr = self.parse_sql_expr(right)?;
+        if let Some(decimal) = self.decimal_operand(right, &left_expr) {
+            right_expr = decimal;
+        } else if let Some(decimal) = self.decimal_operand(left, &right_expr) {
+            left_expr = decimal;
         }
         Ok(Expr::BinaryExpr(BinaryExpr::new(
             Box::new(left_expr),
-            df_op,
+            op,
             Box::new(right_expr),
         )))
     }
@@ -1076,16 +1087,12 @@ impl Planner {
             SQLExpr::IsNotTrue(expr) => Ok(Expr::IsNotTrue(Box::new(self.parse_sql_expr(expr)?))),
             SQLExpr::IsNull(expr) => Ok(Expr::IsNull(Box::new(self.parse_sql_expr(expr)?))),
             SQLExpr::IsNotNull(expr) => Ok(Expr::IsNotNull(Box::new(self.parse_sql_expr(expr)?))),
-            SQLExpr::IsDistinctFrom(left, right) => Ok(Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(self.parse_sql_expr(left)?),
-                Operator::IsDistinctFrom,
-                Box::new(self.parse_sql_expr(right)?),
-            ))),
-            SQLExpr::IsNotDistinctFrom(left, right) => Ok(Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(self.parse_sql_expr(left)?),
-                Operator::IsNotDistinctFrom,
-                Box::new(self.parse_sql_expr(right)?),
-            ))),
+            SQLExpr::IsDistinctFrom(left, right) => {
+                self.comparison(left, Operator::IsDistinctFrom, right)
+            }
+            SQLExpr::IsNotDistinctFrom(left, right) => {
+                self.comparison(left, Operator::IsNotDistinctFrom, right)
+            }
             SQLExpr::InList {
                 expr,
                 list,

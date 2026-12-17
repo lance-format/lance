@@ -46,6 +46,7 @@ use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::IoStats;
 use lance_io::spill::SpillStore;
 use lance_linalg::distance::DistanceType;
+use lance_linalg::distance::l2::F32L2Kernel;
 use lance_select::RowAddrMask;
 use prost::Message;
 use std::{
@@ -826,6 +827,11 @@ pub trait VectorStore: Send + Sync + Sized + Clone {
 
     fn len(&self) -> usize;
 
+    /// Select the pairwise reduction for a temporary build store.
+    fn with_f32_l2(self, _kernel: F32L2Kernel) -> Self {
+        self
+    }
+
     /// Returns true if this graph is empty.
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -842,6 +848,12 @@ pub trait VectorStore: Send + Sync + Sized + Clone {
     /// Borrow row IDs in storage order when they occupy one contiguous buffer.
     /// `None` keeps iterator-based filtering for other storage layouts.
     fn row_ids_slice(&self) -> Option<&[u64]> {
+        None
+    }
+
+    /// Borrow raw float vectors for `IVF_FLAT` canonical cross-ISA scoring.
+    #[doc(hidden)]
+    fn canonical_flat_vectors(&self) -> Option<&arrow_array::FixedSizeListArray> {
         None
     }
 
@@ -866,6 +878,20 @@ pub trait VectorStore: Send + Sync + Sized + Clone {
         _options: DistanceCalculatorOptions,
     ) -> Self::DistanceCalculator<'a> {
         self.dist_calculator(query, dist_q_c)
+    }
+
+    /// Create a cross-ISA bit-identical [DistCalculator] (`CanonicalF32x8NoFma`
+    /// non-FMA portable scalar arithmetic) for deterministic cursor pagination.
+    #[doc(hidden)]
+    fn dist_calculator_canonical_with_scratch<'a>(
+        &'a self,
+        query: ArrayRef,
+        dist_q_c: f32,
+        residual: Option<QueryResidual<'a>>,
+        f32_scratch: &'a mut Vec<f32>,
+        options: DistanceCalculatorOptions,
+    ) -> Self::DistanceCalculator<'a> {
+        self.dist_calculator_with_scratch(query, dist_q_c, residual, f32_scratch, options)
     }
 
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_>;
