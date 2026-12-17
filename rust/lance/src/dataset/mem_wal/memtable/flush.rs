@@ -15,7 +15,7 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_core::cache::LanceCache;
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::deletion::DeletionVector;
-use lance_core::utils::tokio::spawn_cpu;
+use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, Result};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::ConcreteFileVersion;
@@ -189,9 +189,6 @@ impl PredecessorCommit {
         }
     }
 }
-
-/// Memtable batches whose page encodes may run ahead of the data file writes.
-const ENCODE_AHEAD_BATCHES: usize = 1024;
 
 /// Rows per training batch handed to an index builder at flush.
 const TRAINING_BATCH_SIZE: usize = 8192;
@@ -721,7 +718,9 @@ impl MemTableFlusher {
             // completes, so the writer keeps them instead of copying and
             // encodes the pages of different batches and columns in parallel.
             file_writer_options: Some(FileWriterOptions {
-                encode_ahead_batches: Some(ENCODE_AHEAD_BATCHES),
+                // One batch per compute thread keeps every thread encoding while
+                // bounding the encoded pages held before they are written.
+                encode_ahead_batches: Some(get_num_compute_intensive_cpus()),
                 keep_original_array: Some(true),
                 ..Default::default()
             }),
