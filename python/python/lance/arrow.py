@@ -217,10 +217,16 @@ class ImageArray(pa.ExtensionArray):
         elif isinstance(images, (pa.BinaryArray, pa.LargeBinaryArray)):
             return pa.ExtensionArray.from_storage(EncodedImageType(images.type), images)
         elif isinstance(images, pa.FixedShapeTensorArray):
-            shape = images.type.shape
+            permutation = images.type.permutation
+            if permutation is not None and list(permutation) != sorted(permutation):
+                # The image type has no permutation, so store each tensor in
+                # its logical order rather than reinterpreting the physical one.
+                storage, shape = _to_logical_order(images)
+            else:
+                storage, shape = images.storage, images.type.shape
             value_type = images.type.value_type
             typ = FixedShapeImageTensorType(value_type, shape)
-            return pa.ExtensionArray.from_storage(typ, images.storage)
+            return pa.ExtensionArray.from_storage(typ, storage)
         elif isinstance(
             images, (ImageURIArray, EncodedImageArray, FixedShapeImageTensorArray)
         ):

@@ -475,6 +475,20 @@ def test_image_to_tensor_keeps_decoded_pixels(png_uris, as_tensor_array, transpo
     assert np.array_equal(tensor_image_array.to_numpy(), pixels)
 
 
+def test_image_array_from_permuted_tensor_array():
+    pixels = np.arange(2 * 2 * 3 * 4, dtype=np.uint8).reshape((2, 2, 3, 4))
+    # A transposed array is not contiguous, so Arrow stores it with a permutation.
+    pixels = pixels.transpose(0, 2, 1, 3)
+    tensors = pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
+    assert list(tensors.type.permutation) == [1, 0, 2]
+
+    images = ImageArray.from_array(tensors)
+
+    assert isinstance(images, FixedShapeImageTensorArray)
+    assert list(images.type.shape) == [3, 2, 4]
+    assert np.array_equal(images.to_numpy(), pixels)
+
+
 def test_image_to_tensor_keeps_singleton_axis(png_uris):
     encoded_image_array = ImageURIArray.from_uris(png_uris[:2]).read_uris()
     # The stride of a singleton axis is never used, so these strides are
