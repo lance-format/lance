@@ -228,6 +228,8 @@ class LanceDataset(pa.dataset.Dataset):
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        *,
+        _caller_option_keys: Optional[set[str]] = None,
     ):
         uri = os.fspath(uri) if isinstance(uri, Path) else uri
         self._storage_options = storage_options
@@ -278,6 +280,7 @@ class LanceDataset(pa.dataset.Dataset):
             table_id=table_id,
             namespace_client_managed_versioning=namespace_client_managed_versioning,
             base_store_params=base_store_params,
+            caller_option_keys=_caller_option_keys,
         )
         self._uri = self._ds.uri
         self._default_scan_options = _snapshot_scan_scope_defaults(default_scan_options)
@@ -1300,6 +1303,99 @@ class LanceDataset(pa.dataset.Dataset):
         whether the current version has any fragments.
         """
         return self._ds.has_stable_row_ids
+
+    @property
+    def snapshot_identity(self) -> str | None:
+        """Immutable identity of this handle's snapshot, when available.
+
+        Unlike the numeric :attr:`version`, this distinguishes snapshots after
+        a dataset is dropped and recreated at the same location. Historical
+        manifests without sufficient immutable identity information return
+        ``None``. Reopening or checking out another version may change it.
+
+        Examples
+        --------
+        A handle stays pinned to its snapshot when another write commits:
+
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(pa.table({"value": [1]}), tmp)
+        ...     version, identity = ds.version, ds.snapshot_identity
+        ...     latest = lance.write_dataset(
+        ...         pa.table({"value": [2]}), tmp, mode="append"
+        ...     )
+        ...     assert ds.version == version
+        ...     assert ds.snapshot_identity == identity
+        ...     pinned = lance.dataset(tmp, version=version)
+        ...     assert pinned.snapshot_identity == identity
+        ...     assert latest.snapshot_identity != identity
+        """
+        return self._ds.snapshot_identity
+
+    def fts_global_statistics(
+        self, query: FullTextQuery, *, index_name: str | None = None
+    ) -> bytes:
+        """Export opaque global BM25 statistics for an indexed full-text query.
+
+        Parameters
+        ----------
+        query : FullTextQuery
+            An existing full-text query object, such as
+            :class:`lance.query.MatchQuery`.
+        index_name : str, optional
+            Logical FTS index to use. An explicit name is recommended when
+            passing statistics between processes. If omitted, native index
+            resolution is used. Invalid explicit names raise an error.
+
+        Returns
+        -------
+        bytes
+            An owning copy of the native V1 statistics payload. Treat its
+            contents as opaque rather than depending on its encoding.
+
+        Notes
+        -----
+        Statistics cover all committed indexed segments of the resolved logical
+        index; unindexed rows are excluded. This exports statistics only, not a
+        complete distributed search operation. Successful export does not imply
+        support for the query in a subsequent checked search API.
+
+        Keep the original query, pinned dataset version, :attr:`snapshot_identity`
+        and payload associated when transferring them. V1 checks do not
+        independently authenticate the original query or immutable producer
+        snapshot; a numeric dataset version is not an immutable identity.
+        The returned bytes remain valid after this dataset handle is released.
+
+        Examples
+        --------
+        Retain the original query and snapshot metadata with the opaque payload:
+
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> import tempfile
+        >>> from lance.query import MatchQuery
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"text": ["apple banana", "banana"]}), tmp
+        ...     )
+        ...     ds.create_scalar_index("text", "INVERTED", name="text_idx")
+        ...     pinned = lance.dataset(tmp, version=ds.version)
+        ...     query = MatchQuery("banana", "text")
+        ...     exported = {
+        ...         "query": query,
+        ...         "version": pinned.version,
+        ...         "snapshot_identity": pinned.snapshot_identity,
+        ...         "payload": pinned.fts_global_statistics(
+        ...             query, index_name="text_idx"
+        ...         ),
+        ...     }
+        ...     assert isinstance(exported["payload"], bytes)
+        """
+        if not isinstance(query, FullTextQuery):
+            raise TypeError("query must be a FullTextQuery")
+        return self._ds.fts_global_statistics(query.inner, index_name=index_name)
 
     def get_row_addresses(
         self, row_ids: Union[List[int], pa.Array, pa.ChunkedArray]
@@ -4142,6 +4238,7 @@ class LanceDataset(pa.dataset.Dataset):
         format_version: Optional[Union[int, str]] = None,
         document_granularity: DocumentGranularity = DocumentGranularity.ROW,
         covering_columns: Optional[list[str]] = None,
+        commit_message: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         """Create a scalar index on a column.
@@ -4256,6 +4353,9 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
+        commit_message : str, optional
+            Optional commit message to store with the transaction metadata.
+            Cannot be used with ``fragment_ids``.
         format_version: int or str, optional
             This is for the ``INVERTED`` / ``FTS`` index. Explicit on-disk FTS
             format version to write when creating a new index. Accepts ``1``,
@@ -4379,6 +4479,9 @@ class LanceDataset(pa.dataset.Dataset):
             This is for the ``INVERTED`` index with the code analyzer. If True,
             code operators such as ``::``, ``->``, and ``!=`` are indexed.
             Other punctuation is still dropped.
+        commit_message : str, optional
+            Optional commit message to store with the transaction metadata.
+            Cannot be used with ``fragment_ids``.
 
         Examples
         --------
@@ -4424,6 +4527,12 @@ class LanceDataset(pa.dataset.Dataset):
             column, index_type, kwargs
         )
 
+        if fragment_ids is not None and commit_message is not None:
+            raise ValueError(
+                "commit_message cannot be set when fragment_ids is provided because "
+                "fragment-level index builds are uncommitted; pass commit_message to "
+                "commit_existing_index_segments instead."
+            )
         if fragment_ids is not None and self._is_segment_native_scalar_index_type(
             logical_index_type
         ):
@@ -4441,7 +4550,16 @@ class LanceDataset(pa.dataset.Dataset):
             kwargs["progress_callback"] = progress_callback
         if format_version is not None:
             kwargs["format_version"] = format_version
-        self._ds.create_index([column], index_type, name, replace, train, None, kwargs)
+        self._ds.create_index(
+            [column],
+            index_type,
+            name,
+            replace,
+            train,
+            None,
+            kwargs,
+            commit_message=commit_message,
+        )
 
     def _create_index_impl(
         self,
@@ -4478,12 +4596,24 @@ class LanceDataset(pa.dataset.Dataset):
         skip_transpose: bool = False,
         rabitq_model: Optional[str] = None,
         require_commit: bool = True,
+        commit_message: Optional[str] = None,
         **kwargs,
     ) -> Index:
         if not require_commit and fragment_ids is None:
             raise ValueError(
                 "create_index_uncommitted requires fragment_ids "
                 "for distributed index build"
+            )
+        if not require_commit and commit_message is not None:
+            raise ValueError(
+                "commit_message cannot be set on create_index_uncommitted; "
+                "pass commit_message to commit_existing_index_segments instead."
+            )
+        if fragment_ids is not None and commit_message is not None:
+            raise ValueError(
+                "commit_message cannot be set when fragment_ids is provided because "
+                "fragment-level index builds are uncommitted; pass commit_message to "
+                "commit_existing_index_segments instead."
             )
 
         # Only support building index for 1 column from the API aspect, however
@@ -4939,7 +5069,14 @@ class LanceDataset(pa.dataset.Dataset):
 
             timers["final_create_index:start"] = time.time()
             index = native_dataset.create_index(
-                column, index_type, name, replace, train, storage_options, kwargs
+                column,
+                index_type,
+                name,
+                replace,
+                train,
+                storage_options,
+                kwargs,
+                commit_message=commit_message,
             )
         timers["final_create_index:end"] = time.time()
         final_create_index_time = (
@@ -4992,6 +5129,7 @@ class LanceDataset(pa.dataset.Dataset):
         kmeans_algorithm: Optional[str] = None,
         skip_transpose: bool = False,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
+        commit_message: Optional[str] = None,
         **kwargs,
     ) -> LanceDataset:
         """Create index on column.
@@ -5095,6 +5233,9 @@ class LanceDataset(pa.dataset.Dataset):
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
+        commit_message : str, optional
+            Optional commit message to store with the transaction metadata.
+            Cannot be used with ``fragment_ids``.
         target_partition_size: int, optional
             The target partition size. If set, the number of partitions will be computed
             based on the target partition size.
@@ -5272,6 +5413,7 @@ class LanceDataset(pa.dataset.Dataset):
             kmeans_algorithm=kmeans_algorithm,
             skip_transpose=skip_transpose,
             require_commit=True,
+            commit_message=commit_message,
             **kwargs,
         )
         return self
@@ -5368,6 +5510,11 @@ class LanceDataset(pa.dataset.Dataset):
         Index
             Metadata for the segment that was written by this call.
         """
+        if kwargs.pop("commit_message", None) is not None:
+            raise ValueError(
+                "commit_message cannot be set on create_index_uncommitted; "
+                "pass commit_message to commit_existing_index_segments instead."
+            )
         if covering_columns is not None:
             if not self._is_segment_native_scalar_index_type(index_type):
                 raise ValueError("covering_columns requires an FTS index")
@@ -5432,7 +5579,7 @@ class LanceDataset(pa.dataset.Dataset):
             **kwargs,
         )
 
-    def drop_index(self, name: str):
+    def drop_index(self, name: str, *, commit_message: Optional[str] = None):
         """
         Drops an index from the dataset
 
@@ -5440,8 +5587,15 @@ class LanceDataset(pa.dataset.Dataset):
         name. If you did not specify a name when you created the index then a name was
         generated for you.  You can use the `describe_indices` method to get the names
         of the indices.
+
+        Parameters
+        ----------
+        name: str
+            The name of the index to drop.
+        commit_message: str, optional
+            Optional commit message to store with the transaction metadata.
         """
-        return self._ds.drop_index(name)
+        return self._ds.drop_index(name, commit_message=commit_message)
 
     def prewarm_index(
         self,
@@ -5512,12 +5666,30 @@ class LanceDataset(pa.dataset.Dataset):
         return self._ds.merge_existing_index_segments(segments)
 
     def commit_existing_index_segments(
-        self, index_name: str, column: str, segments: List[Union[IndexSegment, Index]]
+        self,
+        index_name: str,
+        column: str,
+        segments: List[Union[IndexSegment, Index]],
+        *,
+        commit_message: Optional[str] = None,
     ) -> LanceDataset:
         """
         Commit built index segments as one logical index.
+
+        Parameters
+        ----------
+        index_name: str
+            Name of the logical index.
+        column: str
+            Indexed column name.
+        segments: list of IndexSegment or Index
+            Built uncommitted index segments to commit.
+        commit_message: str, optional
+            Optional commit message to store with the transaction metadata.
         """
-        self._ds.commit_existing_index_segments(index_name, column, segments)
+        self._ds.commit_existing_index_segments(
+            index_name, column, segments, commit_message=commit_message
+        )
         return self
 
     def session(self) -> Session:
@@ -7045,9 +7217,11 @@ def write_dataset(
         References to base paths where data should be written. Can be
         specified in all modes.
 
-        Each string is resolved by trying to match:
-        1. Base name (e.g., "primary", "archive") from registered bases
-        2. Base path URI (e.g., "s3://bucket1/data")
+        A string equal to the dataset URI targets the dataset's primary
+        storage. Every other string must match exactly one registered base,
+        either by its name (e.g., "hot", "archive") or by its path URI (e.g.,
+        "s3://bucket1/data"). A string that matches more than one base is
+        rejected.
 
         **CREATE mode**: References must match bases in `initial_bases`
         **APPEND/OVERWRITE modes**: References must match bases in the existing manifest

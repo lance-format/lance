@@ -541,6 +541,21 @@ pub(super) enum FlatMatchFilter<'a> {
     AtEmission(PreFilterSource),
 }
 
+fn page_search_limit(limit: Option<i64>, offset: Option<i64>) -> Result<Option<usize>> {
+    let Some(limit) = limit else {
+        return Ok(None);
+    };
+    let search_limit = limit
+        .checked_add(offset.unwrap_or(0))
+        .and_then(|search_limit| usize::try_from(search_limit).ok())
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "FTS search limit {limit} plus offset {offset:?} is out of range",
+            ))
+        })?;
+    Ok(Some(search_limit))
+}
+
 impl Scanner {
     /// Return opaque protobuf-encoded global BM25 statistics for this scanner's
     /// full-text query.
@@ -775,7 +790,7 @@ impl Scanner {
                     self.fts(
                         &filter_plan.expr_filter_plan,
                         query,
-                        self.fts_page_params(query),
+                        self.fts_page_params(query)?,
                     )
                     .await?
                 }
@@ -789,7 +804,7 @@ impl Scanner {
             let params = if filter_plan.vector_filter().is_some() {
                 query.params()
             } else {
-                self.fts_page_params(query)
+                self.fts_page_params(query)?
             };
             filter_plan.make_refine_only();
             self.fts(&ExprFilterPlan::default(), query, params).await
@@ -1269,19 +1284,14 @@ impl Scanner {
     /// An FTS query combined with a vector search (as its filter, re-ranking its
     /// candidates, or re-ranked by it) must use [`FullTextSearchQuery::params`]
     /// instead: the vector search bounds the candidates the page is taken from.
-    fn fts_page_params(&self, query: &FullTextSearchQuery) -> FtsSearchParams {
+    fn fts_page_params(&self, query: &FullTextSearchQuery) -> Result<FtsSearchParams> {
         let params = query.params();
         // A column sort must select the page before relevance can truncate its candidates.
         if params.limit.is_some() || self.ordering.is_some() {
-            return params;
+            return Ok(params);
         }
-        let search_limit = match (self.limit, self.offset) {
-            (Some(limit), Some(offset)) => Some((limit + offset) as usize),
-            (Some(limit), None) => Some(limit as usize),
-            (None, Some(_)) => None, // No limit but has offset - fetch all and let limit_node handle
-            (None, None) => None,
-        };
-        params.with_limit(search_limit)
+        let search_limit = page_search_limit(self.limit, self.offset)?;
+        Ok(params.with_limit(search_limit))
     }
 
     async fn can_unwrap_root_boolean_to_single_leaf(&self, leaf: &FtsQuery) -> Result<bool> {
@@ -3369,6 +3379,22 @@ mod tests {
     use crate::io::exec::fts::search_after::{
         last_indexed_search_after_stats_for_column, reset_indexed_search_after_stats_for_column,
     };
+
+    #[test]
+    fn test_page_search_limit_rejects_overflow() {
+        let error = page_search_limit(Some(i64::MAX), Some(1)).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        let message = error.to_string();
+        assert!(message.contains("limit"));
+        assert!(message.contains(&i64::MAX.to_string()));
+        assert!(message.contains("offset"));
+        assert!(message.contains("out of range"));
+
+        assert_eq!(page_search_limit(Some(2), Some(1)).unwrap(), Some(3));
+        assert_eq!(page_search_limit(Some(2), None).unwrap(), Some(2));
+        assert_eq!(page_search_limit(None, Some(1)).unwrap(), None);
+        assert_eq!(page_search_limit(None, None).unwrap(), None);
+    }
 
     #[test]
     fn test_fts_query_contract_rejects_invalid_values() {

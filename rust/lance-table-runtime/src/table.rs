@@ -20,8 +20,9 @@ use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
+use lance_table::io::commit::{ManifestNamingScheme, list_canonical_manifests};
 use lance_table::io::{
-    commit::{CommitHandler, ManifestLocation, VERSIONS_DIR, VersionTagResolver},
+    commit::{CommitHandler, ManifestLocation, VersionTagResolver},
     manifest::read_manifest,
 };
 use lance_table::transaction::Transaction;
@@ -30,7 +31,7 @@ use prost::Message;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-use crate::base::{BaseObjectStores, has_any_entry, log_unregistered_base_scoped_options};
+use crate::base::{BaseObjectStores, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
 use crate::manifest::TaggedManifest;
@@ -836,36 +837,18 @@ impl<'a> TableView<'a> {
     ) -> Result<BranchReservation> {
         refs::check_new_branch(branch)?;
 
-        let (source_branch, version_number) = self.resolve_reference(version.into()).await?;
-        // Before the reservation is written, so a rejected source leaves no ref behind.
-        refs::ensure_clone_source_attached(version_number)?;
-        let root = self.refs.root()?;
-        let branch_location = self.branch_location().find_branch(Some(branch))?;
-        let branch_file = self.branches().contents_path(&root.path, branch);
-        if self.state.object_store.exists(&branch_file).await? {
-            return Err(Error::RefConflict {
-                message: format!("branch {branch} already exists"),
-            });
-        }
-        let versions_path = branch_location.path.clone().join(VERSIONS_DIR);
-        if has_any_entry(&self.state.object_store, &versions_path).await? {
-            return Err(Error::RefConflict {
-                message: format!(
-                    "Cannot create branch {branch}: {versions_path} contains leftover version data. \
-                     Use force_delete_branch to clean up the unused branch before retrying"
-                ),
-            });
-        }
-
-        // Claim the name before the clone can write into another creator's branch.
         let contents = self
             .branches()
-            .create_with_metadata(branch, version_number, source_branch.as_deref(), metadata)
+            .create_with_metadata(
+                branch,
+                version.into(),
+                refs::BranchCreation::Reserve(metadata),
+            )
             .await?;
         Ok(BranchReservation {
             branch: branch.to_string(),
-            source_branch,
-            source_version: version_number,
+            source_branch: contents.parent_branch,
+            source_version: contents.parent_version,
             identifier: contents.identifier,
         })
     }
@@ -961,25 +944,49 @@ impl TableState {
         &self,
         mut matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
     ) -> Result<std::result::Result<Option<u64>, E>> {
-        // Keep the cost of recent lookups within the existing 16-version fast path.
-        const RECENT_VERSIONS: usize = 16;
-        // External stores can list detached versions alongside branch history.
-        let mut locations = self
+        let registered = self
             .commit_handler
-            .list_manifest_locations(&self.base, &self.object_store, true)
-            .try_filter(|location| {
-                std::future::ready(!lance_table::format::is_detached_version(location.version))
+            .version_tag_resolver()
+            .and_then(|catalog| {
+                catalog
+                    .registered_timestamps(
+                        &self.base,
+                        &self.uri,
+                        &self.object_store,
+                        self.session.store_registry(),
+                        self.store_params.as_deref(),
+                    )
+                    .map(|timestamps| (catalog, timestamps))
+            });
+        let branch = registered
+            .as_ref()
+            .map(|(catalog, _)| {
+                BranchLocation::branch_of(catalog.table_identity().2.as_ref(), self.base.as_ref())
             })
-            .fuse();
-        let recent: Vec<ManifestLocation> = locations
-            .by_ref()
-            .take(RECENT_VERSIONS)
-            .try_collect()
-            .await?;
-
+            .transpose()?;
+        let branch = branch.as_ref();
+        let managed = registered.is_some();
+        let mut physical = None;
         let read = |location: Result<ManifestLocation>| async move {
             let location = location?;
+            // Match numbered checkout during a V1 to V2 naming migration. A
+            // stale V1 copy must never supply the timestamp of a V2 snapshot.
+            if managed
+                && location.naming_scheme == ManifestNamingScheme::V1
+                && self
+                    .object_store
+                    .exists(&ManifestNamingScheme::V2.manifest_path(&self.base, location.version))
+                    .await?
+            {
+                return Ok(None);
+            }
             match read_manifest(&self.object_store, &location.path, location.size).await {
+                Ok(manifest) if branch.is_some_and(|expected| *expected != manifest.branch) => {
+                    Err(Error::corrupt_file(
+                        location.path,
+                        format!("expected branch {branch:?}, found {:?}", manifest.branch),
+                    ))
+                }
                 Ok(manifest) if manifest.version == location.version => {
                     Ok(Some((location.version, manifest.timestamp())))
                 }
@@ -995,24 +1002,80 @@ impl TableState {
                 Err(error) => Err(error),
             }
         };
-        let window = self.object_store.io_parallelism();
-        // Keep the original listing cursor even if cleanup removes versions from the recent page.
-        let mut candidates = stream::iter(recent.into_iter().map(Ok))
-            .map(read)
-            .buffered(window.min(RECENT_VERSIONS))
-            .chain(locations.map(read).buffered(window));
-
-        while let Some(candidate) = candidates.try_next().await? {
-            let Some((version, timestamp)) = candidate else {
-                continue;
+        // Numbered checkout can register individual older versions, leaving gaps.
+        // Keep one descending storage cursor for all gaps and unregistered history.
+        // The first registration caps the search. Never read its physical duplicate.
+        let mut before = None;
+        let mut registered = registered.map(|(_, timestamps)| timestamps);
+        loop {
+            let next = match &mut registered {
+                Some(timestamps) => timestamps.try_next().await?,
+                None => None,
             };
-            match matches_timestamp(timestamp) {
+            let lower = next.as_ref().map_or(0, |(version, _)| *version);
+            if before.map_or(next.is_none(), |upper| lower + 1 < upper) {
+                let locations = physical.get_or_insert_with(|| {
+                    if managed {
+                        list_canonical_manifests(&self.base, &self.object_store, before)
+                    } else {
+                        self.commit_handler.list_manifest_locations(
+                            &self.base,
+                            &self.object_store,
+                            true,
+                        )
+                    }
+                    .try_filter(|location| {
+                        std::future::ready(!lance_table::format::is_detached_version(
+                            location.version,
+                        ))
+                    })
+                    .peekable()
+                });
+                // Leave the first entry at or below the boundary for the next gap.
+                let mut locations = stream::poll_fn(|cx| {
+                    let cursor = std::pin::Pin::new(&mut *locations);
+                    if matches!(std::task::ready!(cursor.poll_peek(cx)), Some(Ok(m)) if m.version <= lower) {
+                        return std::task::Poll::Ready(None);
+                    }
+                    locations.poll_next_unpin(cx)
+                })
+                .try_filter(|m| std::future::ready(before.is_none_or(|upper| m.version < upper)))
+                .fuse();
+
+                const RECENT_VERSIONS: usize = 16;
+                let recent: Vec<ManifestLocation> = locations
+                    .by_ref()
+                    .take(RECENT_VERSIONS)
+                    .try_collect()
+                    .await?;
+                let window = self.object_store.io_parallelism();
+                // Keep the original listing cursor even if cleanup removes versions from the recent page.
+                let mut candidates = stream::iter(recent.into_iter().map(Ok))
+                    .map(read)
+                    .buffered(window.min(RECENT_VERSIONS))
+                    .chain(locations.map(read).buffered(window));
+
+                while let Some(candidate) = candidates.try_next().await? {
+                    let Some((version, timestamp)) = candidate else {
+                        continue;
+                    };
+                    match matches_timestamp(timestamp) {
+                        Ok(true) => return Ok(Ok(Some(version))),
+                        Ok(false) => (),
+                        Err(error) => return Ok(Err(error)),
+                    }
+                }
+            }
+            let Some((version, timestamp)) = next else {
+                return Ok(Ok(None));
+            };
+            match matches_timestamp(timestamp?) {
                 Ok(true) => return Ok(Ok(Some(version))),
-                Ok(false) => (),
+                Ok(false) if version == 1 => return Ok(Ok(None)),
+                Ok(false) => before = Some(version),
                 Err(error) => return Ok(Err(error)),
             }
         }
-        Ok(Ok(None))
     }
 
     /// Get one page of versions in the current version history.
@@ -1217,7 +1280,8 @@ impl Table {
 
     /// Assemble a snapshot using the matching parts returned by into_parts.
     #[doc(hidden)]
-    pub fn from_parts(mut state: TableState, manifest: Arc<Manifest>, refs: Refs) -> Self {
+    pub fn from_parts(mut state: TableState, manifest: Arc<Manifest>, mut refs: Refs) -> Self {
+        refs.opened = Some(state.branch_identifier.clone());
         // Bind newly built state. Existing state must retain its identity
         // when an embedder assembles a table with a replacement manifest.
         state

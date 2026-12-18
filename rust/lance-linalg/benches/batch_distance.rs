@@ -5,7 +5,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{Array, FixedSizeListArray, Float16Array, ListArray};
+use arrow_array::{Array, FixedSizeListArray, Float16Array, Int8Array, ListArray};
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::Field;
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -127,6 +127,44 @@ fn bench_batch_distance(c: &mut Criterion) {
                 )
             })
         });
+    }
+
+    const INT8_ROWS: usize = 16_384;
+    for &dim in &[50usize, 128, 130, 384, 1024, 1536] {
+        let mk = |n, seed: u32| {
+            let mut state = 0xC0FFEE_u32.wrapping_add(seed.wrapping_mul(7919));
+            Int8Array::from(
+                (0..n)
+                    .map(|_| {
+                        state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                        (state >> 16) as i8
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let query = mk(dim, 0);
+        let values = Arc::new(mk(INT8_ROWS * dim, 1));
+        let vectors = FixedSizeListArray::new(
+            Arc::new(Field::new("item", values.data_type().clone(), false)),
+            dim as i32,
+            values,
+            None,
+        );
+        for (label, metric) in [
+            ("l2", DistanceType::L2),
+            ("cosine", DistanceType::Cosine),
+            ("dot", DistanceType::Dot),
+        ] {
+            c.bench_function(&format!("Arrow batch {label} i8 dim {dim}"), |bn| {
+                bn.iter(|| {
+                    black_box(
+                        metric
+                            .batch(black_box(&query), black_box(&vectors))
+                            .unwrap(),
+                    )
+                })
+            });
+        }
     }
 }
 

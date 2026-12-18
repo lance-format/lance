@@ -20,13 +20,16 @@ use crate::{Table, TableSession, base::log_unregistered_base_scoped_options};
 /// carry no base id, exactly like a write without target bases.
 pub const PRIMARY_BASE_ID: u32 = 0;
 
-/// Assign IDs to initial bases whose ID is zero.
+/// Validate initial base uniqueness and assign IDs to bases whose ID is zero.
 ///
 /// Zero is both the automatic-assignment marker for `initial_bases` and the
 /// ID that selects primary storage in `target_bases`, so a registered base
 /// must never take it. Explicit IDs are reserved before any automatic ID is
 /// chosen, which keeps the result independent of the order the caller lists
 /// the bases in. Existing manifest bindings are reserved for the same reason.
+///
+/// A new base may not reuse the name (when set) or the path of another new
+/// base or of an existing one, the same rule `AddBase` applies.
 ///
 /// Automatic IDs start after the highest existing ID, or at 1 when there are
 /// no existing bases, so previously valid requests keep the IDs they received.
@@ -42,20 +45,66 @@ fn assign_initial_base_ids(
     used_ids.insert(PRIMARY_BASE_ID);
 
     let mut explicit_ids = BTreeSet::new();
+    let mut seen_names: HashMap<&str, &str> = HashMap::with_capacity(initial_bases.len());
+    let mut seen_paths: HashMap<&str, Option<&str>> = HashMap::with_capacity(initial_bases.len());
     for base_path in initial_bases.iter() {
-        if base_path.id == PRIMARY_BASE_ID {
-            continue;
+        if base_path.id != PRIMARY_BASE_ID {
+            if let Some(existing) = existing_base_paths.and_then(|bases| bases.get(&base_path.id)) {
+                return Err(Error::invalid_input(format!(
+                    "Cannot register base ID {} for '{}': it is already bound to '{}'",
+                    base_path.id, base_path.path, existing.path
+                )));
+            }
+            if !explicit_ids.insert(base_path.id) {
+                return Err(Error::invalid_input(format!(
+                    "Duplicate explicit base ID {} in initial_bases. Base IDs must be unique.",
+                    base_path.id
+                )));
+            }
         }
-        if let Some(existing) = existing_base_paths.and_then(|bases| bases.get(&base_path.id)) {
+
+        if let Some(name) = base_path.name.as_deref() {
+            if let Some(existing) = existing_base_paths.and_then(|bases| {
+                bases
+                    .values()
+                    .filter(|existing| existing.name.as_deref() == Some(name))
+                    .min_by_key(|existing| existing.id)
+            }) {
+                return Err(Error::invalid_input(format!(
+                    "Cannot register base name '{}' for '{}': it is already used by base ID {} ('{}')",
+                    name, base_path.path, existing.id, existing.path
+                )));
+            }
+            if let Some(previous_path) = seen_names.insert(name, base_path.path.as_str()) {
+                return Err(Error::invalid_input(format!(
+                    "Duplicate base name '{}' in initial_bases (used by '{}' and '{}'). Base names must be unique.",
+                    name, previous_path, base_path.path
+                )));
+            }
+        }
+
+        if let Some(existing) = existing_base_paths.and_then(|bases| {
+            bases
+                .values()
+                .filter(|existing| existing.path == base_path.path)
+                .min_by_key(|existing| existing.id)
+        }) {
             return Err(Error::invalid_input(format!(
-                "Cannot register base ID {} for '{}': it is already bound to '{}'",
-                base_path.id, base_path.path, existing.path
+                "Cannot register base path '{}' ({}): it is already registered as base ID {} ({})",
+                base_path.path,
+                describe_base_name(base_path.name.as_deref()),
+                existing.id,
+                describe_base_name(existing.name.as_deref())
             )));
         }
-        if !explicit_ids.insert(base_path.id) {
+        if let Some(previous_name) =
+            seen_paths.insert(base_path.path.as_str(), base_path.name.as_deref())
+        {
             return Err(Error::invalid_input(format!(
-                "Duplicate explicit base ID {} in initial_bases. Base IDs must be unique.",
-                base_path.id
+                "Duplicate base path '{}' in initial_bases ({} and {}). Base paths must be unique.",
+                base_path.path,
+                describe_base_name(previous_name),
+                describe_base_name(base_path.name.as_deref())
             )));
         }
     }
@@ -84,6 +133,11 @@ fn assign_initial_base_ids(
         used_ids.insert(id);
     }
     Ok(())
+}
+
+/// Render an optional base name for error messages.
+fn describe_base_name(name: Option<&str>) -> String {
+    name.map_or_else(|| "unnamed".to_string(), |name| format!("name '{name}'"))
 }
 
 /// Find the first ID at or above `start` that is not in `used_ids`.
@@ -140,24 +194,40 @@ pub async fn validate_and_resolve_target_bases<S: AsRef<TableSession> + Clone>(
 
     // Step 3: Resolve target_base_names_or_paths to IDs
     let target_base_ids = if let Some(ref names_or_paths) = params.target_base_names_or_paths {
-        let mut resolved_ids = Vec::new();
+        let mut resolved_ids = Vec::with_capacity(names_or_paths.len());
         for reference in names_or_paths {
             let ref_str = reference.as_str();
-            let id = all_bases
+            let mut matching: Vec<(&u32, &BasePath)> = all_bases
                 .iter()
-                .find(|(_, base)| {
-                    base.name.as_ref().map(|n| n == ref_str).unwrap_or(false)
-                        || base.path == ref_str
-                })
-                .map(|(&id, _)| id)
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
+                .filter(|(_, base)| base.name.as_deref() == Some(ref_str) || base.path == ref_str)
+                .collect();
+            match matching.as_slice() {
+                [] => {
+                    return Err(Error::invalid_input(format!(
                         "Base reference '{}' not found in available bases",
                         ref_str
-                    ))
-                })?;
-
-            resolved_ids.push(id);
+                    )));
+                }
+                [(id, _)] => resolved_ids.push(**id),
+                _ => {
+                    matching.sort_unstable_by_key(|(id, _)| **id);
+                    let candidates = matching
+                        .iter()
+                        .map(|(id, base)| {
+                            format!(
+                                "{id} -> '{}' ({})",
+                                base.path,
+                                describe_base_name(base.name.as_deref())
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(Error::invalid_input(format!(
+                        "Ambiguous base reference '{}' matches multiple bases: {}",
+                        ref_str, candidates
+                    )));
+                }
+            }
         }
         Some(resolved_ids)
     } else {
@@ -442,4 +512,211 @@ pub struct TargetBaseInfo {
     /// If true, /data will be added when creating file paths.
     /// If false, files will be written directly to base_dir.
     pub is_dataset_root: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::duplicate_name_in_existing_manifest(
+        HashMap::from([
+            (
+                3,
+                BasePath::new(
+                    3,
+                    "memory://analytics-a".to_string(),
+                    Some("analytics".to_string()),
+                    true,
+                ),
+            ),
+            (
+                7,
+                BasePath::new(
+                    7,
+                    "memory://analytics-b".to_string(),
+                    Some("analytics".to_string()),
+                    true,
+                ),
+            ),
+            (
+                9,
+                BasePath::new(
+                    9,
+                    "memory://unique".to_string(),
+                    Some("unique".to_string()),
+                    true,
+                ),
+            ),
+        ]),
+        "analytics",
+        &[
+            "3 -> 'memory://analytics-a' (name 'analytics')",
+            "7 -> 'memory://analytics-b' (name 'analytics')",
+        ],
+    )]
+    #[case::duplicate_path_in_existing_manifest(
+        HashMap::from([
+            (
+                3,
+                BasePath::new(
+                    3,
+                    "memory://shared".to_string(),
+                    Some("first".to_string()),
+                    true,
+                ),
+            ),
+            (
+                7,
+                BasePath::new(
+                    7,
+                    "memory://shared".to_string(),
+                    Some("second".to_string()),
+                    true,
+                ),
+            ),
+        ]),
+        "memory://shared",
+        &[
+            "3 -> 'memory://shared' (name 'first')",
+            "7 -> 'memory://shared' (name 'second')",
+        ],
+    )]
+    #[case::name_matches_other_base_path(
+        HashMap::from([
+            (
+                3,
+                BasePath::new(
+                    3,
+                    "memory://a".to_string(),
+                    Some("memory://b".to_string()),
+                    true,
+                ),
+            ),
+            (
+                7,
+                BasePath::new(
+                    7,
+                    "memory://b".to_string(),
+                    Some("other".to_string()),
+                    true,
+                ),
+            ),
+        ]),
+        "memory://b",
+        &[
+            "3 -> 'memory://a' (name 'memory://b')",
+            "7 -> 'memory://b' (name 'other')",
+        ],
+    )]
+    #[tokio::test]
+    async fn test_target_base_resolution_rejects_ambiguous_reference(
+        #[case] existing: HashMap<u32, BasePath>,
+        #[case] reference: &str,
+        #[case] expected_candidates: &[&str],
+    ) {
+        let mut params = WriteParams {
+            mode: WriteMode::Append,
+            target_base_names_or_paths: Some(vec![reference.to_string()]),
+            ..Default::default()
+        };
+
+        let result = validate_and_resolve_target_bases(&mut params, Some(&existing)).await;
+        let Err(err) = result else {
+            panic!("expected ambiguous base reference '{reference}' to be rejected");
+        };
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("Ambiguous base reference"), "{msg}");
+        assert!(msg.contains(reference), "{msg}");
+        // Candidates are listed in ID order, whatever order the map yields.
+        assert!(msg.contains(&expected_candidates.join(", ")), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_unambiguous_bases_and_unnamed_bases_succeed() {
+        // Multiple unnamed bases with distinct paths must not collide.
+        let mut create_params = WriteParams {
+            mode: WriteMode::Create,
+            initial_bases: Some(vec![
+                BasePath::new(0, "memory://unnamed-a".to_string(), None, true),
+                BasePath::new(0, "memory://unnamed-b".to_string(), None, true),
+                // Single base whose name matches its own path is unambiguous.
+                BasePath::new(
+                    0,
+                    "memory://self-named".to_string(),
+                    Some("memory://self-named".to_string()),
+                    true,
+                ),
+            ]),
+            target_base_names_or_paths: Some(vec![
+                "memory://unnamed-b".to_string(),
+                "memory://self-named".to_string(),
+            ]),
+            ..Default::default()
+        };
+        let resolved = validate_and_resolve_target_bases(&mut create_params, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let ids: Vec<u32> = resolved.iter().map(|b| b.base_id).collect();
+        assert_eq!(ids, vec![2, 3]);
+
+        // Pre-existing manifests with duplicate names can still target unambiguous
+        // names or explicit IDs in Append mode.
+        let existing = HashMap::from([
+            (
+                3,
+                BasePath::new(
+                    3,
+                    "memory://analytics-a".to_string(),
+                    Some("analytics".to_string()),
+                    true,
+                ),
+            ),
+            (
+                7,
+                BasePath::new(
+                    7,
+                    "memory://analytics-b".to_string(),
+                    Some("analytics".to_string()),
+                    true,
+                ),
+            ),
+            (
+                9,
+                BasePath::new(
+                    9,
+                    "memory://unique".to_string(),
+                    Some("unique".to_string()),
+                    true,
+                ),
+            ),
+        ]);
+
+        let mut by_name = WriteParams {
+            mode: WriteMode::Append,
+            target_base_names_or_paths: Some(vec!["unique".to_string()]),
+            ..Default::default()
+        };
+        let resolved = validate_and_resolve_target_bases(&mut by_name, Some(&existing))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].base_id, 9);
+
+        let mut by_id = WriteParams {
+            mode: WriteMode::Append,
+            target_bases: Some(vec![7]),
+            ..Default::default()
+        };
+        let resolved = validate_and_resolve_target_bases(&mut by_id, Some(&existing))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].base_id, 7);
+    }
 }

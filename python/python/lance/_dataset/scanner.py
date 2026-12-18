@@ -166,6 +166,20 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
             return value
         if key == "_fragments":
             return tuple(value)
+        if (
+            key == "_fragment_slices"
+            and type(value) is list
+            and all(
+                type(span) is tuple
+                and len(span) == 3
+                and type(span[0]) is type(span[1]) is type(span[2]) is int
+                for span in value
+            )
+        ):
+            # The builder stores (fragment_id, row_offset, row_count) triples.
+            # Plain integer triples are immutable; only the outer list needs
+            # its own copy. Other field types keep the deepcopy fallback below.
+            return value.copy()
         try:
             if key == "_nearest":
                 # Arrow's deepcopy copies the whole backing buffer of a slice.

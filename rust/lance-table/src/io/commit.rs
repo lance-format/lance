@@ -863,6 +863,29 @@ pub(crate) fn default_list_manifest_locations<'a>(
     }
 }
 
+/// Physical candidates for numbered checkout before namespace registration.
+/// Filter before inferring the order. A nested V2 registration can sort ahead
+/// of a V1 history, whose filenames require numeric sorting.
+#[doc(hidden)]
+pub fn list_canonical_manifests<'a>(
+    base_path: &'a Path,
+    object_store: &'a ObjectStore,
+    before: Option<u64>,
+) -> BoxStream<'a, Result<ManifestLocation>> {
+    let locations = list_manifests(base_path, &object_store.inner)
+        .try_filter(move |location| {
+            future::ready(
+                before.is_none_or(|upper| location.version < upper)
+                    && location.path
+                        == location
+                            .naming_scheme
+                            .manifest_path(base_path, location.version),
+            )
+        })
+        .boxed();
+    latest_first(locations, object_store.list_is_lexically_ordered)
+}
+
 fn latest_first(
     locations: BoxStream<'_, Result<ManifestLocation>>,
     list_is_lexically_ordered: bool,
@@ -961,6 +984,12 @@ pub enum InitialManifestPublication {
     Published,
 }
 
+/// Registered versions and their manifest timestamps, newest version first.
+/// A listing error stops traversal immediately. A manifest read error only
+/// applies once lookup reaches that version, after any newer storage-only gap.
+#[doc(hidden)]
+pub type VersionTimestamps<'a> = BoxStream<'a, Result<(u64, Result<DateTime<Utc>>)>>;
+
 /// Catalog responsible for protecting a table's tagged snapshots.
 #[lance_derive::async_trait]
 pub trait VersionTagResolver: Send + Sync {
@@ -978,6 +1007,21 @@ pub trait VersionTagResolver: Send + Sync {
     /// ```
     fn versions_derived_from_storage(&self) -> bool {
         false
+    }
+
+    /// Stream independently registered snapshots in descending version order
+    /// for timestamp lookup. None retains the handler's physical listing.
+    /// This read-only view must never be used as a maintenance inventory.
+    #[doc(hidden)]
+    fn registered_timestamps<'a>(
+        &'a self,
+        _base: &'a Path,
+        _uri: &'a str,
+        _store: &'a ObjectStore,
+        _registry: Arc<ObjectStoreRegistry>,
+        _params: Option<&'a ObjectStoreParams>,
+    ) -> Option<VersionTimestamps<'a>> {
+        None
     }
 
     /// Merge catalog tags into the storage inventory and resolve each pinned

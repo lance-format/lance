@@ -23,10 +23,13 @@ use lance_core::datatypes::OnMissing;
 use lance_index::IndexCriteria;
 use lance_index::scalar::minhash_lsh::{MinHashLshIndexParams, MinHashQuery};
 use lance_index::vector::DIST_COL;
-use lance_table::format::Fragment;
+use lance_table::format::{Fragment, IndexMetadata};
+use roaring::RoaringBitmap;
 
 use crate::index::DatasetIndexExt;
+use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::segment::validate_segment_params_compatible;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::knn_empty_result_schema;
 use crate::io::exec::{
@@ -155,6 +158,7 @@ impl Scanner {
             let prefilter_source = self
                 .prefilter_source(filter_plan, self.get_indexed_frags(&segments))
                 .await?;
+            let segments = self.prune_minhash_segments(segments).await;
             Some(Arc::new(MinHashSearchExec::new(
                 self.dataset.clone(),
                 query.clone(),
@@ -218,6 +222,46 @@ impl Scanner {
         Ok(Arc::new(
             SortExec::new(sort_exprs.into(), plan).with_fetch(Some(search_limit)),
         ))
+    }
+
+    /// Avoid opening segments that cannot contain hits in an explicit scan scope.
+    /// The prefilter and overlay/flat plans still use the original segment set.
+    async fn prune_minhash_segments(&self, segments: Vec<IndexMetadata>) -> Vec<IndexMetadata> {
+        let Some(fragments) = &self.fragments else {
+            return segments;
+        };
+        if segments.len() < 2 {
+            return segments;
+        }
+        let target: RoaringBitmap = fragments
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        if target == *self.dataset.table_state.fragment_bitmap
+            || validate_segment_params_compatible(&[], &segments).is_err()
+        {
+            // Keep the full set so the execution node still reports mismatched parameters.
+            return segments;
+        }
+
+        let refs = segments.iter().collect::<Vec<_>>();
+        match resolve_query_segment_coverages(&self.dataset, &refs).await {
+            Ok(coverages)
+                if coverages
+                    .iter()
+                    .any(|coverage| !coverage.is_disjoint(&target)) =>
+            {
+                segments
+                    .into_iter()
+                    .zip(coverages)
+                    .filter_map(|(segment, coverage)| {
+                        (!coverage.is_disjoint(&target)).then_some(segment)
+                    })
+                    .collect()
+            }
+            // Do not interpret missing or unverifiable coverage as an empty segment.
+            _ => segments,
+        }
     }
 
     /// One plan over the rows an index does not cover: whole unindexed

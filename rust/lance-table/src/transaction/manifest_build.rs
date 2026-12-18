@@ -50,8 +50,8 @@ use crate::system_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, is_frag_reuse_index
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
     CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, MemWalIndexDetails,
-    check_mem_wal_dir_id, check_schema_change, load_mem_wal_index_details, new_mem_wal_index_meta,
-    update_mem_wal_index_compacted_sstables,
+    check_mem_wal_dir_id, check_schema_change, load_mem_wal_for_dir, load_mem_wal_index_details,
+    new_mem_wal_index_meta, update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::action::{ApplyError, refresh_reserved_key_positions};
@@ -67,7 +67,7 @@ use crate::transaction::{
 };
 use lance_core::datatypes::{
     LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, LANCE_UNENFORCED_PRIMARY_KEY,
-    LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
+    LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
 };
 use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
@@ -424,7 +424,9 @@ impl Transaction {
 
     /// Checks a `CreateIndex` writing the MemWAL index: a rewrite must keep the
     /// current `dir_id`; an initialization must find no MemWAL index.
+    /// A concurrent projection may have removed a source since planning.
     fn check_mem_wal_create_index(
+        schema: &Schema,
         indices: &[IndexMetadata],
         new_indices: &[IndexMetadata],
         removed_indices: &[IndexMetadata],
@@ -435,19 +437,21 @@ impl Transaction {
         else {
             return Ok(());
         };
+        let details = load_mem_wal_index_details(new_mem_wal.clone())?;
         if removed_indices
             .iter()
             .any(|idx| idx.name == MEM_WAL_INDEX_NAME)
         {
-            let dir_id = load_mem_wal_index_details(new_mem_wal.clone())?.dir_id;
-            return check_mem_wal_dir_id(indices, &dir_id);
-        }
-        if indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME) {
+            let current = load_mem_wal_for_dir(indices, &details.dir_id)?;
+            if details.preserves_sharding(&current) {
+                return Ok(());
+            }
+        } else if indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME) {
             return Err(Error::invalid_input(
                 "MemWAL is already initialized on this dataset.",
             ));
         }
-        Ok(())
+        details.check_sharding_sources(None, schema)
     }
 
     /// Apply MemWAL index-coverage rules once the final index list is known.
@@ -1561,7 +1565,12 @@ impl Transaction {
                 removed_indices,
                 ..
             } => {
-                Self::check_mem_wal_create_index(&final_indices, new_indices, removed_indices)?;
+                Self::check_mem_wal_create_index(
+                    &schema,
+                    &final_indices,
+                    new_indices,
+                    removed_indices,
+                )?;
                 final_fragments.extend(maybe_existing_fragments?.clone());
                 let removed_uuids = removed_indices
                     .iter()

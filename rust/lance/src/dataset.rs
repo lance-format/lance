@@ -678,8 +678,8 @@ impl Dataset {
     /// Use [`Self::force_delete_branch`] to explicitly clean up the leftover data before
     /// retrying. If cloning fails or is interrupted, the name remains reserved: the
     /// clone may have succeeded, and releasing the reservation cannot atomically
-    /// verify that it still belongs to this attempt. Use [`Self::force_delete_branch`]
-    /// to explicitly remove a failed creation before retrying.
+    /// verify that it still belongs to this attempt. See [`Self::force_delete_branch`]
+    /// for cleanup once the outcome is known.
     ///
     /// `"main"` is reserved for the default branch and cannot be used as a new branch name.
     /// A segment after the first cannot be a reserved dataset directory.
@@ -724,8 +724,7 @@ impl Dataset {
             .table_view()
             .reserve_branch_with_metadata(branch, version, metadata)
             .await?;
-        // The reservation was just written, so skip complete_branch's ref reread.
-        self.clone_reserved_branch(reservation, store_params).await
+        self.complete_branch(reservation, store_params).await
     }
 
     /// Reserve a branch name at an exact source version without creating the branch dataset.
@@ -768,55 +767,22 @@ impl Dataset {
     /// This is the second phase of [`Self::create_branch`]. Because a reservation can be held
     /// across other work, it first rereads the branch metadata and refuses to clone if the
     /// reservation was deleted ([`Error::RefNotFound`]) or the name was deleted and reserved
-    /// again ([`Error::RefConflict`]). That check is not atomic with the clone commit.
+    /// again ([`Error::RefConflict`]). Cooperating writers cannot delete the reservation
+    /// between validation and the clone commit.
     ///
     /// The clone commits through this dataset's object store and commit handler, so any
     /// handle of the same dataset can complete the reservation. `store_params` defaults to
     /// this dataset's store parameters. As with [`Self::create_branch`], a failed or
-    /// interrupted clone keeps the reservation because the clone may have succeeded. Use
-    /// [`Self::force_delete_branch`] to remove the failed creation before retrying.
+    /// interrupted clone keeps the reservation because the clone may have succeeded.
+    /// See [`Self::force_delete_branch`] for cleanup once the outcome is known.
     pub async fn complete_branch(
         &self,
         reservation: BranchReservation,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
-        let branch = reservation.branch();
-        let contents = self
-            .branches()
-            .get(branch)
-            .await
-            .map_err(|error| match error {
-                Error::RefNotFound { .. } => Error::RefNotFound {
-                    message: format!("branch {branch} was deleted after it was reserved"),
-                },
-                error => error,
-            })?;
-        if &contents.identifier != reservation.identifier() {
-            return Err(Error::RefConflict {
-                message: format!("branch {branch} was deleted and recreated after it was reserved"),
-            });
-        }
-        self.clone_reserved_branch(reservation, store_params).await
-    }
-
-    async fn clone_reserved_branch(
-        &self,
-        reservation: BranchReservation,
-        store_params: Option<ObjectStoreParams>,
-    ) -> Result<Self> {
-        let branch = reservation.branch();
-        let source_branch = reservation.source_branch();
-        let source_version = reservation.source_version();
-        let branch_location = self.branch_location().find_branch(Some(branch))?;
-        let source_location = self.branch_location().find_branch(source_branch)?;
-        let clone_op = Operation::Clone {
-            is_shallow: true,
-            ref_name: source_branch.map(ToOwned::to_owned),
-            ref_version: source_version,
-            ref_path: source_location.uri,
-            branch_name: Some(branch.to_owned()),
-        };
-        let transaction = Transaction::new(source_version, clone_op, None);
+        let branch_location = self
+            .branch_location()
+            .find_branch(Some(reservation.branch()))?;
 
         let mut branch_ds = CommitBuilder::new(WriteDestination::Uri(branch_location.uri.as_str()))
             // Fall back to the dataset's own store params
@@ -835,7 +801,7 @@ impl Dataset {
             .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
-            .execute(transaction)
+            .execute_branch_clone(self.branches(), &reservation)
             .await?;
         branch_ds.table_state.allow_external_blob_outside_bases =
             self.table_state.allow_external_blob_outside_bases;
@@ -856,7 +822,9 @@ impl Dataset {
     }
 
     /// Delete the branch even if the BranchContents is not found.
-    /// This could be useful when we have zombie branches and want to clean them up immediately.
+    /// An outstanding operation still blocks deletion. If a clone may be in flight,
+    /// stop writers and verify its outcome before removing any abandoned intent
+    /// reported by the conflict.
     pub async fn force_delete_branch(&mut self, branch: &str) -> Result<()> {
         self.branches().delete(branch, true).await
     }
@@ -2248,6 +2216,10 @@ impl Dataset {
         cloned
             .table_state
             .set_object_store(object_store, store_params);
+        cloned.refs.rebind(
+            cloned.table_state.object_store.clone(),
+            cloned.table_state.commit_handler.clone(),
+        );
         cloned
     }
 
@@ -2332,19 +2304,14 @@ impl Dataset {
             ds.table_state.store_params = store_params.map(Box::new);
         }
 
-        let commit_handler_replaced = config.commit_handler.is_some();
-        if commit_handler_replaced {
+        if config.commit_handler.is_some() {
             ds.table_state.commit_handler = ds
                 .table_state
                 .resolve_commit_handler(config.commit_handler.as_ref())?;
             ds.table_state.clear_loaded_index_metadata();
-        }
-        if accessor_replaced || config.block_size.is_some() || commit_handler_replaced {
-            // Refs binds the primary store and commit handler when it is built.
-            ds.refs = Refs::new(
+            ds.refs.rebind(
                 ds.table_state.object_store.clone(),
                 ds.table_state.commit_handler.clone(),
-                ds.branch_location(),
             );
         }
 
@@ -2859,7 +2826,11 @@ impl Dataset {
     /// Return the highest retained version ID on the current branch whose commit
     /// timestamp is strictly earlier than `cutoff`.
     ///
-    /// Detached versions and manifests removed during the lookup are skipped.
+    /// Detached versions are skipped. Storage listings skip manifests removed
+    /// during lookup. Independently managed tables prefer registered versions
+    /// and use storage for gaps and history predating registration. A missing
+    /// or staged registered manifest is an error. Keep the table registration
+    /// stable through lookup and checkout.
     /// Returns `None` if no retained version qualifies. Concurrent cleanup can
     /// also remove the returned version before it is checked out.
     /// Returns [`Error::RefNotFound`] if the handle's branch has been deleted or
@@ -4048,14 +4019,13 @@ impl Dataset {
     /// call [optimize::compact_files()] to rewrite the data without the removed columns and
     /// then call [cleanup::cleanup_old_versions()] to remove the old files.
     /// The schema a [`Self::drop_columns`] of `columns` would project to,
-    /// with every validation that drop performs and no mutation of its own.
+    /// validated against the manifest without modifying the dataset.
     ///
     /// For a caller that must not write anything until the whole projection
     /// is known to be valid against this revision.
     ///
-    /// The one check left to [`Self::drop_columns`] is its refusal to drop a
-    /// primary key column on a table with a MemWAL attached, which needs an
-    /// index read.
+    /// [`Self::drop_columns`] also checks the MemWAL index before committing.
+    /// It refuses to drop primary keys or columns used for sharding.
     pub fn plan_drop_columns(&self, columns: &[&str]) -> Result<Schema> {
         schema_evolution::plan_drop_columns(self, columns)
     }

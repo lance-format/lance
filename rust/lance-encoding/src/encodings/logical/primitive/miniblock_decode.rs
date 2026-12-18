@@ -35,6 +35,7 @@ mod decoder;
 mod load;
 mod repdef_cursor;
 mod scheduler;
+mod single_fixed;
 mod structure;
 
 use decoder::MiniBlockDecoder;
@@ -1396,6 +1397,16 @@ impl DecodePageTask for DecodeMiniBlockTask {
                     )),
                 };
             }
+        }
+
+        if self.rep_decompressor.is_none()
+            && self.structural_projection.is_none()
+            && self.num_buffers > 0
+            && self.num_buffers <= single_fixed::MAX_SINGLE_FIXED_BUFFERS as u64
+            && let Some(value_bytes) = self.value_decompressor.single_fixed_value_bytes()
+            && self.has_single_fixed_work()
+        {
+            return self.decode_single_fixed_values(value_bytes);
         }
 
         let mut repbuf: Option<LevelBuffer> = None;

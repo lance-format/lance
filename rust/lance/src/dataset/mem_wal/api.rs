@@ -16,7 +16,9 @@
 //! calls [`DatasetMemWalExt::refresh_mem_wal_index_configs`].
 //!
 //! A rename reaches every MemTable, flushed generation and replayed entry: each
-//! is read by field id.
+//! is read by field id. A column used for sharding cannot be dropped. If the
+//! drop commits first, MemWAL initialization checks the source field ids
+//! against the latest schema and fails if any are missing.
 //!
 //! # Upgrading
 //!
@@ -27,10 +29,6 @@
 //! name.
 //!
 //! # Known gaps
-//!
-//! A schema change started on a handle opened before the MemWAL was installed
-//! still commits: the refusals below read MemWAL state from the caller's
-//! handle, and the conflict resolver accepts both commits in either order.
 //!
 //! Adding a non-nullable column is not refused, which leaves rows in older
 //! generations with no value for it.
