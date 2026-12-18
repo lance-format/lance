@@ -1007,8 +1007,15 @@ on that ordering to identify them.</p>
 <td><code>_rowid</code></td>
 <td>uint64</td>
 <td>true</td>
-<td>always</td>
-<td>Row identifier (a physical row address from 4 onward; a row id in a segment persisted at version &lt;= 3)</td>
+<td>version &lt;= 3</td>
+<td>Row identifier</td>
+</tr>
+<tr>
+<td><code>_rowaddr</code></td>
+<td>uint64</td>
+<td>true</td>
+<td>version &gt;= 4</td>
+<td>Row address</td>
 </tr>
 <tr>
 <td><code>_rabit_codes</code></td>
