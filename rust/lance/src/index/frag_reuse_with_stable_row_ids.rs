@@ -1392,14 +1392,7 @@ mod tests {
         );
 
         opt_into_row_addr_domain(&mut dataset).await;
-        create_index(
-            &mut dataset,
-            "vec",
-            IndexType::IvfFlat,
-            &VectorIndexParams::ivf_flat(1, MetricType::L2),
-        )
-        .await
-        .unwrap();
+        create_ivf_flat(&mut dataset).await;
         let bitmap = index_with(
             "category_idx",
             details(&pbold::BitmapIndexDetails::default()),
