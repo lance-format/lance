@@ -24,7 +24,7 @@ Manifest fragments (ordered by fragment ID)
 6. Source-budget admission ──► admit whole tasks in order (hard or soft mode)
   │
   ▼
-7. Execute & commit ──► Operation::Rewrite, then Operation::DataReplacement
+7. Execute & commit ──► optional ReserveFragments, Rewrite, then DataReplacement
 ```
 
 ## Fragment rewrite planning
@@ -43,7 +43,7 @@ Each non-excluded fragment is evaluated in strict priority order:
 
 ### 2. Adjacency and hard boundaries
 
-To preserve the dataset's logical row ordering, Lance only combines **contiguous runs** of adjacent candidate fragments. Several hard boundaries terminate the current run:
+In whole-dataset planning, Lance only combines **contiguous runs** of adjacent candidate fragments. Row order is preserved within each rewritten task, though global fragment order can change: rewritten outputs receive fresh IDs at the end of the manifest, and the manifest orders fragments by ID (for example, merging fragments `0` and `1` into `3` while keeping fragment `2` produces `[2, 3]`). Several hard boundaries terminate the current run:
 
 - **Non-candidates**: Any skipped fragment ends the active run. For example, if fragments have `5,000,000`, `100`, and `5,000,000` rows, the middle 100-row fragment is left uncompacted because neither neighbor needs compaction.
 - **Excluded fragment IDs** (`excluded_fragment_ids`): Excluded fragments are skipped and act as boundaries so fragments on opposite sides are never combined into one task.
@@ -120,7 +120,7 @@ Page-level binary copy (`can_use_binary_copy`) bypasses decoding and re-encoding
 Rewriting fragments changes physical row addresses (`_rowaddr`), whereas repacking columns does not.
 
 - **Eager vs. deferred remapping**: By default (`defer_index_remap=False`), compaction remaps existing indices before committing. `index_remap_mode` controls how the address map is built (`"compact"` default stores per-fragment rank structures for lower peak memory; `"direct"` materializes per-row mappings). Eager compaction is rejected if the dataset's fragment reuse index still has pending remaps from an earlier deferred run.
-- **Deferred remapping** (`defer_index_remap=True`): Records old-to-new row moves in the fragment reuse index instead of remapping indices inline, so indices can be updated later.
-- **Two-phase commit**: Completed fragment rewrites publish first as a single `Operation::Rewrite` (assigning fresh fragment IDs at the end of the manifest), and column repacks publish next as an `Operation::DataReplacement`. A run containing both kinds of tasks therefore creates two dataset versions; if the repack commit fails, the rewrite version remains committed and any remaining tasks must be replanned.
-- **Distributed execution**: Callers can serialize a `CompactionPlan`, execute its tasks on workers, and commit results via `commit_compaction`. Committing a subset of completed tasks is valid, after which any remaining tasks from that plan conflict with the new version and must be replanned.
-- **Table config defaults**: Manifest config entries prefixed with `lance.compaction.` (such as `lance.compaction.target_rows_per_fragment` or `lance.compaction.max_overlays_per_fragment`) supply dataset-wide defaults. Explicit call arguments take precedence over manifest config values, which in turn override the built-in defaults.
+- **Deferred remapping** (`defer_index_remap=True`): Records old-to-new row moves in the fragment reuse index instead of remapping indices inline, so indices can be updated later. On tables with stable row IDs, deferred remapping for fragment rewrites is gated behind a debug-only feature flag and rejected in release builds.
+- **Commit phases**: Completed fragment rewrites publish first as a single `Operation::Rewrite` (preceded by a separate `ReserveFragments` commit to reserve output fragment IDs when address-style row moves are tracked), and column repacks publish next as an `Operation::DataReplacement`. A run containing both rewrites and repacks can therefore create two or three dataset versions rather than a fixed delta; if the repack commit fails, the rewrite version remains committed and any remaining tasks must be replanned.
+- **Distributed execution**: Callers can serialize a `CompactionPlan`, execute its tasks on workers, and commit results via `commit_compaction`. Committing a subset of completed tasks is valid: remaining tasks from the same plan whose source fragments are disjoint from already-committed rewrites can still be committed in subsequent batches without replanning, whereas tasks touching fragments modified by intervening commits must be replanned.
+- **Table config defaults**: Manifest config entries prefixed with `lance.compaction.` (such as `lance.compaction.target_rows_per_fragment` or `lance.compaction.max_overlays_per_fragment`) can store dataset-wide compaction defaults. The Python binding loads these keys automatically via `CompactionOptions::from_dataset_config` (explicit call arguments override manifest config, which overrides built-in defaults); Rust's `compact_files` uses the supplied `CompactionOptions` directly (`Default::default()` ignores manifest settings unless the caller explicitly loads them with `CompactionOptions::from_dataset_config`).
