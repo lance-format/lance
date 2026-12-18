@@ -41,7 +41,7 @@ use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
 use crate::dataset::rowids::{
-    DomainMask, translate_row_id_plain_mask_to_row_addrs, translate_row_id_treemap_to_row_addrs,
+    DomainMask, translate_mask_to_domain, translate_row_id_treemap_to_row_addrs,
 };
 use crate::dataset::{row_offsets_to_row_addresses, versions};
 use crate::datatypes::Schema;
@@ -735,7 +735,7 @@ impl Scanner {
             return Ok(None);
         };
         Ok(Some(
-            translate_row_id_plain_mask_to_row_addrs(&self.dataset, external.clone()).await?,
+            translate_mask_to_domain(&self.dataset, external, MaskDomain::RowAddress).await?,
         ))
     }
 

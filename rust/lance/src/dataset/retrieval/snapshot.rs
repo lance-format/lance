@@ -264,44 +264,24 @@ impl ResolvedVectorTarget {
         let dataset = &self.dataset;
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
         let translates_to_row_ids = !self.address_domain && stable_row_ids;
-        let filter = match (filter, domain, stable_row_ids) {
-            // An address predicate against row-id-domain segments.
-            (Some(filter), MaskDomain::RowAddress, true) if !self.address_domain => {
-                let dataset = dataset.clone();
-                Some(
-                    async move {
-                        let mask = filter.await?;
-                        let ids = match mask.as_ref() {
-                            RowAddrMask::AllowList(rows) => RowAddrMask::from_allowed(
-                                translate_addr_treemap_to_row_ids(&dataset, rows).await?,
-                            ),
-                            RowAddrMask::BlockList(rows) => RowAddrMask::from_block(
-                                translate_addr_treemap_to_row_ids(&dataset, rows).await?,
-                            ),
-                        };
-                        Ok(Arc::new(ids))
-                    }
-                    .boxed(),
-                )
-            }
-            // A row-id predicate against address-domain segments. Left
-            // untranslated it is compared with the addresses a partition
-            // stores and selects whatever happens to collide: nothing, for
-            // every row past the first fragment.
-            (Some(filter), MaskDomain::RowId, true) if self.address_domain => {
-                let dataset = dataset.clone();
-                Some(
-                    async move {
-                        let mask = filter.await?;
-                        DomainMask::row_ids(mask)
-                            .into_domain(&dataset, MaskDomain::RowAddress)
-                            .await
-                    }
-                    .boxed(),
-                )
-            }
-            (filter, _, _) => filter,
+        let target = if self.address_domain {
+            MaskDomain::RowAddress
+        } else {
+            MaskDomain::RowId
         };
+        // Left untranslated, a mask in the other domain is compared with the
+        // rows a partition stores and selects whatever happens to collide:
+        // nothing, for every row past the first fragment.
+        let filter = filter.map(|filter| {
+            let dataset = dataset.clone();
+            async move {
+                let mask = filter.await?;
+                DomainMask { mask, domain }
+                    .into_domain(&dataset, target)
+                    .await
+            }
+            .boxed()
+        });
         let all_segments_owned = !self.segments.is_empty()
             && self
                 .segments

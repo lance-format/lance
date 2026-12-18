@@ -727,46 +727,50 @@ fn filter_in_domain(
         Some(overlay) => (None, Some(Arc::unwrap_or_clone(overlay.mask))),
         None => (None, None),
     };
-    if source.is_none() && external_mask.is_none() && overlay_to_translate.is_none() {
-        return (None, overlay_block);
-    }
-    let filter = async move {
-        let filter = match (source, external_mask) {
-            (Some(source), external) => {
-                let SourceMask { mask, translations } = source.await?;
-                let translates =
-                    needs_translation(&mask) || external.as_ref().is_some_and(&needs_translation);
-                Some(match translations {
-                    Some(translations) if translates => {
-                        let ds = ds.clone();
-                        let combine = {
-                            let external = external.clone();
-                            move || source_in_domain(mask, external, ds, target).boxed()
-                        };
-                        translations
-                            .get_or_translate(target, external.as_ref(), combine)
-                            .await?
+    let filter: Option<MaskFuture> = match (source, external_mask) {
+        (Some(source), external) => {
+            let ds = ds.clone();
+            Some(
+                async move {
+                    let SourceMask { mask, translations } = source.await?;
+                    let translates = needs_translation(&mask)
+                        || external.as_ref().is_some_and(&needs_translation);
+                    match translations {
+                        Some(translations) if translates => {
+                            let combine = {
+                                let external = external.clone();
+                                move || source_in_domain(mask, external, ds, target).boxed()
+                            };
+                            translations
+                                .get_or_translate(target, external.as_ref(), combine)
+                                .await
+                        }
+                        _ => source_in_domain(mask, external, ds, target).await,
                     }
-                    _ => source_in_domain(mask, external, ds.clone(), target).await?,
-                })
-            }
-            (None, Some(external)) => Some(external.into_domain(&ds, target).await?),
-            (None, None) => None,
-        };
-        let overlay = match overlay_to_translate {
-            Some(overlay) => Some(overlay.into_domain(&ds, target).await?),
-            None => None,
-        };
-        match (filter, overlay) {
-            (Some(filter), Some(overlay)) => Ok(Arc::new(filter.intersect_ref(&overlay))),
-            (Some(mask), None) | (None, Some(mask)) => Ok(mask),
-            (None, None) => Err(Error::internal(
-                "a prefilter future was built with nothing to filter by",
-            )),
+                }
+                .boxed(),
+            )
         }
-    }
-    .boxed();
-    (Some(filter), overlay_block)
+        (None, Some(external)) => {
+            let ds = ds.clone();
+            Some(async move { external.into_domain(&ds, target).await }.boxed())
+        }
+        (None, None) => None,
+    };
+    let overlay: Option<MaskFuture> = overlay_to_translate
+        .map(|overlay| async move { overlay.into_domain(&ds, target).await }.boxed());
+    let filter = match (filter, overlay) {
+        (Some(filter), Some(overlay)) => Some(
+            async move {
+                let filter = filter.await?;
+                let overlay = overlay.await?;
+                Ok(Arc::new(filter.intersect_ref(&overlay)))
+            }
+            .boxed(),
+        ),
+        (filter, overlay) => filter.or(overlay),
+    };
+    (filter, overlay_block)
 }
 
 /// A source's mask intersected with the external mask, in `target`.
