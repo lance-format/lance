@@ -12385,6 +12385,40 @@ def test_migrate_manifest(tmp_path: Path):
     assert not manifest_needs_migration(ds)
 
 
+def test_snapshot_identity(tmp_path: Path):
+    table = pa.table({"value": [1, 2]})
+    ds = lance.write_dataset(table, tmp_path)
+    identity = ds.snapshot_identity
+    version = ds.version
+    assert isinstance(identity, str)
+    assert identity == ds._ds.snapshot_identity
+    assert ds.snapshot_identity == identity
+    assert lance.dataset(tmp_path, version=version).snapshot_identity == identity
+    with pytest.raises(AttributeError):
+        ds.snapshot_identity = "replacement"
+
+    latest = lance.write_dataset(table, tmp_path, mode="append")
+    assert latest.snapshot_identity != identity
+    assert ds.snapshot_identity == identity
+    assert latest.checkout_version(version).snapshot_identity == identity
+    ds.checkout_latest()
+    assert ds.snapshot_identity == latest.snapshot_identity
+
+    # Recreating numeric version 1 at the same URI is a different snapshot.
+    del ds, latest
+    shutil.rmtree(tmp_path)
+    recreated = lance.write_dataset(table, tmp_path)
+    assert recreated.version == version
+    assert recreated.snapshot_identity != identity
+
+
+def test_snapshot_identity_historical_manifest():
+    fixture = Path(__file__).resolve().parents[3] / "test_data/v0.5.9/no_fragments"
+    ds = lance.dataset(fixture)
+    assert ds.snapshot_identity is None
+    assert ds._ds.snapshot_identity is None
+
+
 def test_legacy_dataset(tmp_path: Path):
     table = pa.table({"a": range(100), "b": range(100)})
     dataset = lance.write_dataset(table, tmp_path, data_storage_version="stable")

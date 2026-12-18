@@ -1304,6 +1304,99 @@ class LanceDataset(pa.dataset.Dataset):
         """
         return self._ds.has_stable_row_ids
 
+    @property
+    def snapshot_identity(self) -> str | None:
+        """Immutable identity of this handle's snapshot, when available.
+
+        Unlike the numeric :attr:`version`, this distinguishes snapshots after
+        a dataset is dropped and recreated at the same location. Historical
+        manifests without sufficient immutable identity information return
+        ``None``. Reopening or checking out another version may change it.
+
+        Examples
+        --------
+        A handle stays pinned to its snapshot when another write commits:
+
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(pa.table({"value": [1]}), tmp)
+        ...     version, identity = ds.version, ds.snapshot_identity
+        ...     latest = lance.write_dataset(
+        ...         pa.table({"value": [2]}), tmp, mode="append"
+        ...     )
+        ...     assert ds.version == version
+        ...     assert ds.snapshot_identity == identity
+        ...     pinned = lance.dataset(tmp, version=version)
+        ...     assert pinned.snapshot_identity == identity
+        ...     assert latest.snapshot_identity != identity
+        """
+        return self._ds.snapshot_identity
+
+    def fts_global_statistics(
+        self, query: FullTextQuery, *, index_name: str | None = None
+    ) -> bytes:
+        """Export opaque global BM25 statistics for an indexed full-text query.
+
+        Parameters
+        ----------
+        query : FullTextQuery
+            An existing full-text query object, such as
+            :class:`lance.query.MatchQuery`.
+        index_name : str, optional
+            Logical FTS index to use. An explicit name is recommended when
+            passing statistics between processes. If omitted, native index
+            resolution is used. Invalid explicit names raise an error.
+
+        Returns
+        -------
+        bytes
+            An owning copy of the native V1 statistics payload. Treat its
+            contents as opaque rather than depending on its encoding.
+
+        Notes
+        -----
+        Statistics cover all committed indexed segments of the resolved logical
+        index; unindexed rows are excluded. This exports statistics only, not a
+        complete distributed search operation. Successful export does not imply
+        support for the query in a subsequent checked search API.
+
+        Keep the original query, pinned dataset version, :attr:`snapshot_identity`
+        and payload associated when transferring them. V1 checks do not
+        independently authenticate the original query or immutable producer
+        snapshot; a numeric dataset version is not an immutable identity.
+        The returned bytes remain valid after this dataset handle is released.
+
+        Examples
+        --------
+        Retain the original query and snapshot metadata with the opaque payload:
+
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> import tempfile
+        >>> from lance.query import MatchQuery
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"text": ["apple banana", "banana"]}), tmp
+        ...     )
+        ...     ds.create_scalar_index("text", "INVERTED", name="text_idx")
+        ...     pinned = lance.dataset(tmp, version=ds.version)
+        ...     query = MatchQuery("banana", "text")
+        ...     exported = {
+        ...         "query": query,
+        ...         "version": pinned.version,
+        ...         "snapshot_identity": pinned.snapshot_identity,
+        ...         "payload": pinned.fts_global_statistics(
+        ...             query, index_name="text_idx"
+        ...         ),
+        ...     }
+        ...     assert isinstance(exported["payload"], bytes)
+        """
+        if not isinstance(query, FullTextQuery):
+            raise TypeError("query must be a FullTextQuery")
+        return self._ds.fts_global_statistics(query.inner, index_name=index_name)
+
     def get_row_addresses(
         self, row_ids: Union[List[int], pa.Array, pa.ChunkedArray]
     ) -> pa.UInt64Array:

@@ -1274,6 +1274,35 @@ impl Dataset {
             })
     }
 
+    #[getter]
+    fn snapshot_identity(&self) -> Option<String> {
+        self.ds
+            .snapshot_identity()
+            .map(|identity| identity.to_string())
+    }
+
+    #[pyo3(signature = (query, *, index_name = None))]
+    fn fts_global_statistics<'py>(
+        &self,
+        py: Python<'py>,
+        query: PyFullTextQuery,
+        index_name: Option<String>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let dataset = self.ds.clone();
+        let query = FullTextSearchQuery::new_query(query.inner);
+        let statistics = rt()
+            .block_on(Some(py), async move {
+                let mut scanner = dataset.scan();
+                scanner.full_text_search(query)?;
+                if let Some(index_name) = index_name {
+                    scanner.with_fts_index_name(index_name)?;
+                }
+                scanner.fts_global_statistics().await
+            })?
+            .infer_error()?;
+        Ok(PyBytes::new(py, &statistics))
+    }
+
     /// Remap row addresses across compactions still recorded in the
     /// fragment-reuse index. Rows a compaction dropped become null. The index
     /// retains only recent rounds (older ones are pruned as index remap catches
