@@ -591,7 +591,9 @@ def _coerce_query_vector(
         if isinstance(query, pa.ExtensionScalar):
             # If it's an extension scalar then convert to storage
             query = query.value
-        if isinstance(query.type, pa.FixedSizeListType):
+        if isinstance(
+            query.type, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+        ):
             query = query.values
     elif isinstance(query, (list, tuple)):
         query_type = None if is_int8_target else pa.float32()

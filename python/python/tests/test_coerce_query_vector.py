@@ -174,6 +174,20 @@ def test_nearest_series_with_integer_labels(vector_dataset, values):
     assert actual.equals(expected)
 
 
+@pytest.mark.parametrize(
+    "query_type",
+    [pa.list_(pa.float32()), pa.large_list(pa.float32()), pa.list_(pa.float32(), 2)],
+    ids=["list", "large_list", "fixed_size_list"],
+)
+def test_nearest_with_one_arrow_list_scalar(vector_dataset, query_type):
+    query = pa.array(QUERIES, type=query_type)[1]
+    result = vector_dataset.to_table(
+        nearest={"column": "vector", "q": query, "k": 1, "use_index": False}
+    )
+    assert result["id"].to_pylist() == [4]
+    assert "query_index" not in result.column_names
+
+
 def test_batch_search_with_arrow_queries(vector_dataset, arrow_queries):
     options = {"column": "vector", "k": 2, "use_index": False}
     reference = pa.array(QUERIES, type=arrow_queries.type)
