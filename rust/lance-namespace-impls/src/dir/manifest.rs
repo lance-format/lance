@@ -2627,6 +2627,17 @@ impl ManifestNamespace {
                 }
                 .into());
             }
+            // The URL parser drops tabs and line breaks, so a segment made of them
+            // would resolve to its parent directory.
+            if segment.chars().any(char::is_control) {
+                return Err(NamespaceError::InvalidInput {
+                    message: format!(
+                        "Table location must not contain control characters, got {:?}",
+                        location
+                    ),
+                }
+                .into());
+            }
             if !canonical.is_empty() {
                 canonical.push('/');
             }
@@ -4258,6 +4269,9 @@ impl LanceNamespace for ManifestNamespace {
             }
             .into());
         }
+
+        // Rejects control characters, which would resolve to another directory.
+        self.join_location(&location)?;
 
         let (namespace, table_name) = Self::split_object_id(table_id);
         let object_id = Self::build_object_id(&namespace, &table_name);
