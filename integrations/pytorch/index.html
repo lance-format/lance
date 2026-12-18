@@ -408,7 +408,9 @@ The safe dataloader uses the spawning method.</p>
 </span></code></pre></div>
 <p><code>lance.torch.data.LanceDataset</code> can composite with the <code>lance.sampler.Sampler</code> classes
 to control the sampling strategy. For example, you can use <code>lance.sampler.ShardedFragmentSampler</code>
-to use it in a distributed training environment. If not specified, it is a full scan.</p>
+to use it in a distributed training environment. If not specified, it is a full scan, unless
+<code>torch.distributed</code> is initialized: then each rank reads a subset of the fragments with
+<code>ShardedFragmentSampler</code>.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">lance.sampler</span><span class="w"> </span><span class="kn">import</span> <span class="n">ShardedFragmentSampler</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">lance.torch.data</span><span class="w"> </span><span class="kn">import</span> <span class="n">LanceDataset</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
@@ -430,6 +432,16 @@ to use it in a distributed training environment. If not specified, it is a full 
 <li><code>lance.sampler.ShardedFragmentSampler</code></li>
 <li><code>lance.sampler.ShardedBatchSampler</code></li>
 </ul>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Ranks must run the same number of batches, because a rank that runs out first stops
+joining collective calls such as all-reduce and the others wait until the process group
+times out. <code>ShardedFragmentSampler</code> gives each rank whole fragments, so tables built by
+appends can have very uneven fragments and rank batch counts. <code>ShardedBatchSampler</code> is
+closer, but one rank can still get an extra batch. Pass <code>even_batches=False</code> to
+<code>ShardedBatchSampler</code> to drop at most <code>world_size - 1</code> trailing batches per epoch so every
+rank yields the same count. This option does not support filtered reads.</p>
+</div>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
 <p>For multiprocessing you should probably not use fork as lance is
