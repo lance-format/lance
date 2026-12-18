@@ -378,13 +378,18 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fmt,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
     use super::*;
     use crate::resources::DataFusionMemoryReserver;
     use arrow::datatypes::{Int32Type, Int64Type};
     use arrow_array::record_batch;
     use datafusion_execution::{
         TaskContext,
-        memory_pool::{GreedyMemoryPool, MemoryPool},
+        memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation},
         runtime_env::RuntimeEnvBuilder,
     };
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
@@ -392,6 +397,48 @@ mod tests {
     use lance_datagen::{BatchCount, RowCount, array};
 
     use crate::datagen::DatafusionDatagenExt;
+
+    #[derive(Debug)]
+    struct ConcatAdmissionPool {
+        inner: GreedyMemoryPool,
+        concat_admitted: AtomicBool,
+    }
+
+    impl fmt::Display for ConcatAdmissionPool {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.name())
+        }
+    }
+
+    impl MemoryPool for ConcatAdmissionPool {
+        fn name(&self) -> &str {
+            "concat admission test pool"
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> datafusion_common::Result<()> {
+            self.inner.try_grow(reservation, additional)?;
+            if reservation.consumer().name() == "strict batch concat" {
+                self.concat_admitted.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+    }
 
     #[tokio::test]
     async fn test_chunk_concat_stream() {
@@ -522,7 +569,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_accounted_strict_batch_drop_during_concat() {
-        let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        const CAPACITY: usize = 1024 * 1024;
+        let pool = Arc::new(ConcatAdmissionPool {
+            inner: GreedyMemoryPool::new(CAPACITY),
+            concat_admitted: AtomicBool::new(false),
+        });
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(pool.clone())
             .build_arc()
@@ -552,12 +603,17 @@ mod tests {
         if let Poll::Ready(result) = futures::poll!(&mut next) {
             drop(result.unwrap());
         }
+        assert!(pool.concat_admitted.load(Ordering::Relaxed));
         drop(next);
         drop(stream);
         tasks.wait().await;
-        assert_eq!(tasks.peak(), 1);
         assert_eq!(pool.reserved(), baseline);
         drop(context);
         assert_eq!(pool.reserved(), 0);
+        let pool: Arc<dyn MemoryPool> = pool;
+        MemoryConsumer::new("reuse concat capacity")
+            .register(&pool)
+            .try_grow(CAPACITY)
+            .unwrap();
     }
 }

@@ -2762,7 +2762,7 @@ impl DecodeResources {
     /// # use lance_core::{Result, utils::memory::MemoryReserver};
     /// # use lance_encoding::decoder::DecodeResources;
     /// # fn resources(pool: Arc<dyn MemoryReserver>) -> Result<DecodeResources> {
-    /// let backing = Arc::new(pool.reserve_lease("decoded backing", 1024)?);
+    /// let backing = Arc::new(pool.reserve("decoded backing", 1024)?);
     /// Ok(DecodeResources::new(pool, backing))
     /// # }
     /// ```
