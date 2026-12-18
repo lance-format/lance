@@ -511,7 +511,7 @@ async fn test_merge_plans_have_no_repartition(#[values(false, true)] build_targe
     assert!(!rendered.contains("RepartitionExec"), "{rendered}");
     assert!(rendered.contains("mode=CollectLeft"), "{rendered}");
 
-    let stats = MergeInsertJob::execute_planned(&planned)
+    let stats = MergeInsertJob::execute_planned(planned)
         .await
         .unwrap()
         .stats;
@@ -620,7 +620,7 @@ async fn test_source_build_exhaustion_retries_with_target() {
         }
     );
     assert_eq!(planned.budget.build_side, BuildSide::Source);
-    let error = MergeInsertJob::execute_planned(&planned).await.unwrap_err();
+    let error = MergeInsertJob::execute_planned(planned).await.unwrap_err();
     assert!(is_hash_join_resource_exhausted(&error), "{error}");
 
     // Both kinds of analysis follow the same fallback and report the target
@@ -876,7 +876,7 @@ async fn test_target_build_fallback_ignores_underestimated_source() {
         }
     );
     assert_eq!(planned.budget.build_side, BuildSide::Source);
-    let error = MergeInsertJob::execute_planned(&planned).await.unwrap_err();
+    let error = MergeInsertJob::execute_planned(planned).await.unwrap_err();
     assert!(is_hash_join_resource_exhausted(&error), "{error}");
 
     // The fallback keeps the target on the build side.
@@ -966,7 +966,7 @@ async fn test_delete_unmatched_targets_in_both_orientations(
         (true, false) => "join_type=Right,",
     };
     assert!(rendered.contains(join_type), "{rendered}");
-    let stats = MergeInsertJob::execute_planned(&planned)
+    let stats = MergeInsertJob::execute_planned(planned)
         .await
         .unwrap()
         .stats;
@@ -1066,7 +1066,7 @@ async fn test_source_estimate_covers_the_build() {
         .unwrap();
     assert!(!builds_on_target(planned.plan.as_ref()));
     let plan = planned.plan.clone();
-    MergeInsertJob::execute_planned(&planned).await.unwrap();
+    MergeInsertJob::execute_planned(planned).await.unwrap();
     let used = build_mem_used(plan.as_ref());
     assert!(
         used <= estimate,
@@ -1137,7 +1137,7 @@ async fn test_known_target_over_threshold_with_unknown_source(
     assert_eq!(planned.build_plan.falls_back_to_target(), replayable);
     if !replayable {
         let plan = planned.plan.clone();
-        let stats = MergeInsertJob::execute_planned(&planned)
+        let stats = MergeInsertJob::execute_planned(planned)
             .await
             .unwrap()
             .stats;

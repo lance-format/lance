@@ -1586,7 +1586,7 @@ impl MergeInsertJob {
                 prepared_source,
                 Self::execute_planned,
                 source_build_exhausted_pool,
-                async |_: &PlannedMerge| {},
+                |_| std::future::ready(()),
             )
             .await?;
         output
@@ -1599,15 +1599,24 @@ impl MergeInsertJob {
     /// as the build side and runs that plan instead.
     ///
     /// Returns the plan that ran last and what `run` returned for it.
-    async fn run_with_target_fallback<T>(
+    ///
+    /// `run` and `before_retry` take the plan by value and return futures
+    /// that borrow nothing from it: a future borrowing its argument (an async
+    /// closure over `&PlannedMerge`) is not provably `Send` for every
+    /// lifetime, and callers such as the Python bindings spawn these merges.
+    async fn run_with_target_fallback<T, RunFuture, RetryFuture>(
         &self,
         provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         prepared_source: Option<&PreparedSource>,
-        mut run: impl AsyncFnMut(&PlannedMerge) -> T,
+        mut run: impl FnMut(PlannedMerge) -> RunFuture,
         exhausted_pool: impl Fn(&T) -> bool,
-        before_retry: impl AsyncFnOnce(&PlannedMerge),
-    ) -> Result<(PlannedMerge, T)> {
+        before_retry: impl FnOnce(PlannedMerge) -> RetryFuture,
+    ) -> Result<(PlannedMerge, T)>
+    where
+        RunFuture: Future<Output = T>,
+        RetryFuture: Future<Output = ()>,
+    {
         let planned = self
             .clone_for_retry()
             .create_plan_with_source(
@@ -1617,7 +1626,7 @@ impl MergeInsertJob {
                 BuildSideChoice::Auto,
             )
             .await?;
-        let outcome = run(&planned).await;
+        let outcome = run(planned.clone()).await;
         if !(planned.build_plan.falls_back_to_target() && exhausted_pool(&outcome)) {
             return Ok((planned, outcome));
         }
@@ -1628,7 +1637,7 @@ impl MergeInsertJob {
         // `CollectLeft` join, which emits no row until its build completes.
         // The failed attempt therefore passed nothing to the writer and wrote
         // no data files or blob payloads: the retry has nothing to clean up.
-        before_retry(&planned).await;
+        before_retry(planned).await;
         let planned = self
             .clone_for_retry()
             .create_plan_with_source(
@@ -1638,11 +1647,11 @@ impl MergeInsertJob {
                 BuildSideChoice::Target,
             )
             .await?;
-        let outcome = run(&planned).await;
+        let outcome = run(planned.clone()).await;
         Ok((planned, outcome))
     }
 
-    async fn execute_planned(planned: &PlannedMerge) -> Result<MergeInsertOutput> {
+    async fn execute_planned(planned: PlannedMerge) -> Result<MergeInsertOutput> {
         let PlannedMerge { plan, budget, .. } = planned;
 
         // Execute the plan
@@ -2597,27 +2606,24 @@ impl MergeInsertJob {
             // source build that exhausts the pool retries once with the target.
             // The report describes only that retry, so the failed attempt's
             // target reads and pool peak are left out.
+            let (options_ref, memory_pool_ref) = (&options, &memory_pool);
             let (planned, analysis) = job
                 .run_with_target_fallback(
                     provider,
                     source_mode,
                     prepared.as_ref(),
-                    async |planned: &PlannedMerge| {
-                        analyze_plan_report_with_error(
-                            planned.plan.clone(),
-                            options.clone(),
-                            planned.budget.session_ctx.task_ctx(),
-                        )
-                        .await
+                    move |planned| {
+                        let context = planned.budget.session_ctx.task_ctx();
+                        analyze_plan_report_with_error(planned.plan, options_ref.clone(), context)
                     },
                     |analysis| {
                         analysis.as_ref().is_ok_and(|(_, error)| {
                             error.as_ref().is_some_and(is_hash_join_resource_exhausted)
                         })
                     },
-                    async |failed: &PlannedMerge| {
+                    move |failed| async move {
                         self.discard_analyzed_attempt(failed.plan.as_ref()).await;
-                        if let Some(pool) = PeakRecordingPool::from_pool(memory_pool.as_ref()) {
+                        if let Some(pool) = PeakRecordingPool::from_pool(memory_pool_ref.as_ref()) {
                             pool.reset_peak();
                         }
                     },
@@ -2895,15 +2901,16 @@ impl MergeInsertJob {
         // Report the plan that completes the merge: like execution, a source
         // build that exhausts the pool retries once with the target.
         let prepared = (source_mode == SourceProviderMode::RetryReplay).then(PreparedSource::new);
+        let job_ref = &job;
         let (_, full_analysis) = job
             .run_with_target_fallback(
                 provider,
                 source_mode,
                 prepared.as_ref(),
-                async |planned: &PlannedMerge| job.analyze_and_clean_up(planned).await,
+                move |planned| job_ref.analyze_and_clean_up(planned),
                 source_build_exhausted_pool,
                 // Every analyzed attempt is already discarded.
-                async |_: &PlannedMerge| {},
+                |_| std::future::ready(()),
             )
             .await?;
         let full_analysis = full_analysis?;
@@ -2923,7 +2930,7 @@ impl MergeInsertJob {
 
     /// Runs `planned` under analysis, in the session its merge would execute
     /// in, and removes what it wrote, whether or not the analysis succeeded.
-    async fn analyze_and_clean_up(&self, planned: &PlannedMerge) -> Result<String> {
+    async fn analyze_and_clean_up(&self, planned: PlannedMerge) -> Result<String> {
         // The join and the write draw on one pool and one disk quota, as they
         // do when the merge executes.
         let analysis_result = analyze_plan_with_context(
@@ -3110,6 +3117,7 @@ struct MergePlanInputs {
 }
 
 /// A merge plan and the budget whose session must execute it.
+#[derive(Clone)]
 struct PlannedMerge {
     plan: Arc<dyn ExecutionPlan>,
     budget: MergeBudget,
@@ -3139,6 +3147,7 @@ struct PlannedMerge {
 ///
 /// `build_bytes`, half the pool, is the threshold for choosing the build
 /// side; the hash join itself may reserve more of the pool.
+#[derive(Clone)]
 struct MergeBudget {
     session_ctx: SessionContext,
     scan: TargetScanBudget,
