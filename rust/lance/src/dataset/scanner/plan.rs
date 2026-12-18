@@ -1785,6 +1785,7 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::scanner::minhash::UncoveredRowIdentity;
 
     use std::collections::BTreeSet;
 
@@ -2813,6 +2814,7 @@ mod tests {
                     .iter()
                     .map(|fragment| fragment.id as u32)
                     .collect(),
+                UncoveredRowIdentity::RowAddr,
             )
             .await
             .unwrap();
@@ -2864,15 +2866,21 @@ mod tests {
                 .collect(),
         );
         oracle.filter(predicate).unwrap();
-        oracle.use_scalar_index(false).with_row_id();
+        oracle
+            .use_scalar_index(false)
+            .with_row_id()
+            .with_row_address();
         oracle.project::<&str>(&[]).unwrap();
-        let expected = oracle.try_into_batch().await.unwrap();
-        let expected: BTreeSet<_> = expected[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values()
-            .iter()
-            .copied()
-            .collect();
+        let oracle = oracle.try_into_batch().await.unwrap();
+        let expected_in = |identity: &str| -> BTreeSet<_> {
+            oracle[identity]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied()
+                .collect()
+        };
+        let expected = expected_in(ROW_ID);
         if plan.schema() == *IndexExprResultWireFormat::ThreeVariant.schema() {
             assert_eq!(batches.len(), 1);
             let (result, coverage) =
@@ -2898,17 +2906,18 @@ mod tests {
                 ))
             );
         } else {
+            // A scanned source identifies rows the way its consumer asked.
             let actual: BTreeSet<_> = batches
                 .iter()
                 .flat_map(|batch| {
-                    batch[ROW_ID]
+                    batch[ROW_ADDR]
                         .as_primitive::<UInt64Type>()
                         .values()
                         .iter()
                         .copied()
                 })
                 .collect();
-            assert_eq!(actual, expected);
+            assert_eq!(actual, expected_in(ROW_ADDR));
         }
     }
 

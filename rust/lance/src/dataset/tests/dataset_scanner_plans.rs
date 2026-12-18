@@ -1963,7 +1963,7 @@ CoalesceBatchesExec: target_batch_size=8192
 MatchQuery: column=s, query=[hello]
   PrefilterUnion: scalar_fragments=4, evaluated_fragments=5
     ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
-    LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)"#
+    LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=i > Int32(10), refine_filter=i > Int32(10)"#
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -2084,10 +2084,10 @@ MatchCorpus
         MatchQuery: column=s, query=[hello]
           PrefilterUnion: scalar_fragments=4, evaluated_fragments=5
             ScalarIndexQuery: query=[i > 10]@i_idx(BTree)
-            LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)
+            LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=i > Int32(10), refine_filter=i > Int32(10)
         FlatMatchQuery: column=s, query=hello
           LanceRead: uri=..., projection=[s], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=--, refine_filter=--
-          LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=false, full_filter=i > Int32(10), refine_filter=i > Int32(10)"#
+          LanceRead: uri=..., projection=[], num_fragments=1, range_before=None, range_after=None, row_id=false, row_addr=true, full_filter=i > Int32(10), refine_filter=i > Int32(10)"#
     };
     assert_plan_equals(
         &dataset.dataset,
