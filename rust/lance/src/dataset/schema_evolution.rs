@@ -7213,6 +7213,64 @@ mod test {
         Ok(())
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_cast_nested_columns_with_swapped_names(
+        #[values(LanceFileVersion::V2_0, LanceFileVersion::Stable)]
+        data_storage_version: LanceFileVersion,
+        #[values(false, true)] reverse_alterations: bool,
+    ) -> Result<()> {
+        let children = record_batch!(
+            ("first", Int32, [Some(12), None, Some(34)]),
+            ("second", Int32, [Some(98), Some(76), None]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let batch = RecordBatch::try_from_iter(vec![(
+            "parent",
+            Arc::new(StructArray::from(children)) as ArrayRef,
+        )])?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                data_storage_version: Some(data_storage_version),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.fragments().len(), 2);
+
+        let mut alterations = [
+            ColumnAlteration::new("parent.first".into())
+                .rename("second".into())
+                .cast_to(DataType::Int64),
+            ColumnAlteration::new("parent.second".into())
+                .rename("first".into())
+                .cast_to(DataType::Int64),
+        ];
+        if reverse_alterations {
+            alterations.reverse();
+        }
+        dataset.alter_columns(&alterations).await?;
+
+        let expected = record_batch!(
+            ("second", Int64, [Some(12), None, Some(34)]),
+            ("first", Int64, [Some(98), Some(76), None]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let expected = RecordBatch::try_from_iter(vec![(
+            "parent",
+            Arc::new(StructArray::from(expected)) as ArrayRef,
+        )])?;
+        let dataset = Dataset::open(&test_dir).await?;
+        assert_eq!(dataset.version().version, 2);
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        dataset.validate().await?;
+        Ok(())
+    }
+
     async fn list_element_schema_dataset() -> Result<Dataset> {
         let values = record_batch!(
             ("age", Int32, [25, 35, 40, 28]),
