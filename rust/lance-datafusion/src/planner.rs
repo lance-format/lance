@@ -79,7 +79,7 @@ fn encode_jsonb(json_str: &str) -> Result<Expr> {
 /// decimal holding exactly its digits. `None` when its digits, counting the
 /// zeros after the decimal point, are more than a 256-bit decimal holds, or
 /// its exponent puts the scale outside `i8`; such a number stays a float.
-fn parse_decimal(number: &str, negative: bool) -> Option<ScalarValue> {
+pub(crate) fn parse_decimal(number: &str, negative: bool) -> Option<ScalarValue> {
     let (mantissa, exponent) = match number.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
         None => (number, 0),
@@ -586,9 +586,9 @@ impl Planner {
     fn comparison(&self, left: &SQLExpr, op: Operator, right: &SQLExpr) -> Result<Expr> {
         let mut left_expr = self.parse_sql_expr(left)?;
         let mut right_expr = self.parse_sql_expr(right)?;
-        if let Some(decimal) = self.decimal_operand(right, &left_expr) {
+        if let Some(decimal) = self.decimal_operand(right, &left_expr)? {
             right_expr = decimal;
-        } else if let Some(decimal) = self.decimal_operand(left, &right_expr) {
+        } else if let Some(decimal) = self.decimal_operand(left, &right_expr)? {
             left_expr = decimal;
         }
         Ok(Expr::BinaryExpr(BinaryExpr::new(
@@ -624,7 +624,7 @@ impl Planner {
     /// such as `0.05` and `column` is a decimal column. Parsed as a float, its
     /// digits would no longer be known, so a comparison with the column could
     /// neither be exact nor use an index on it.
-    fn decimal_operand(&self, operand: &SQLExpr, column: &Expr) -> Option<Expr> {
+    fn decimal_operand(&self, operand: &SQLExpr, column: &Expr) -> Result<Option<Expr>> {
         let (number, negative) = match operand {
             SQLExpr::Value(ValueWithSpan {
                 value: Value::Number(number, _),
@@ -638,10 +638,10 @@ impl Planner {
                     value: Value::Number(number, _),
                     ..
                 }) => (number, true),
-                _ => return None,
+                _ => return Ok(None),
             },
             SQLExpr::Nested(inner) => return self.decimal_operand(inner, column),
-            _ => return None,
+            _ => return Ok(None),
         };
         // Integers keep the integer literal the planner builds for them, which
         // the lowering compares exactly. A negative literal past `i64` is
@@ -649,18 +649,28 @@ impl Planner {
         let is_integer =
             number.parse::<i64>().is_ok() || (!negative && number.parse::<u64>().is_ok());
         if is_integer {
-            return None;
+            return Ok(None);
         }
         if !matches!(
-            self.column_type(column)?,
-            ArrowDataType::Decimal32(..)
-                | ArrowDataType::Decimal64(..)
-                | ArrowDataType::Decimal128(..)
-                | ArrowDataType::Decimal256(..)
+            self.column_type(column),
+            Some(
+                ArrowDataType::Decimal32(..)
+                    | ArrowDataType::Decimal64(..)
+                    | ArrowDataType::Decimal128(..)
+                    | ArrowDataType::Decimal256(..)
+            )
         ) {
-            return None;
+            return Ok(None);
         }
-        Some(Expr::Literal(parse_decimal(number, negative)?, None))
+        // Parsed as a float, such a number would round, and the lowering would
+        // compare the rounded value as if it were exact.
+        let decimal = parse_decimal(number, negative).ok_or_else(|| {
+            let sign = if negative { "-" } else { "" };
+            Error::invalid_input(format!(
+                "Cannot compare a decimal column with {sign}{number}: its digits as written do not fit a 256-bit decimal"
+            ))
+        })?;
+        Ok(Some(Expr::Literal(decimal, None)))
     }
 
     fn unary_expr(&self, op: &UnaryOperator, expr: &SQLExpr) -> Result<Expr> {
@@ -1104,7 +1114,7 @@ impl Planner {
                 let value_expr = self.parse_sql_expr(expr)?;
                 let list_exprs = list
                     .iter()
-                    .map(|e| match self.decimal_operand(e, &value_expr) {
+                    .map(|e| match self.decimal_operand(e, &value_expr)? {
                         Some(decimal) => Ok(decimal),
                         None => self.parse_sql_expr(e),
                     })
@@ -1323,11 +1333,11 @@ impl Planner {
             } => {
                 // Parse the main expression and bounds
                 let expr = self.parse_sql_expr(expr)?;
-                let low = match self.decimal_operand(low, &expr) {
+                let low = match self.decimal_operand(low, &expr)? {
                     Some(decimal) => decimal,
                     None => self.parse_sql_expr(low)?,
                 };
-                let high = match self.decimal_operand(high, &expr) {
+                let high = match self.decimal_operand(high, &expr)? {
                     Some(decimal) => decimal,
                     None => self.parse_sql_expr(high)?,
                 };
