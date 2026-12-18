@@ -1755,12 +1755,15 @@ fn fill_pairwise_l2_f32<const FMA: bool>(
 }
 
 #[inline(always)]
-fn fill_pairwise_dot_or_cosine_f32<const FMA: bool, const COSINE: bool>(
+fn fill_pairwise_dot_or_cosine_f32<const COSINE: bool>(
     transposed: &[f32],
     num_centroids: usize,
     norms: &[f32],
     sub_table: &mut [f32],
 ) {
+    // Keep multiply and add separate (non-FMA) so opposite-sign products round
+    // identically before summation instead of leaving asymmetric FMA residuals
+    // on cancelling orthogonal codewords.
     for i in 0..num_centroids {
         let out = &mut sub_table[i * num_centroids..(i + 1) * num_centroids];
         let mut j = i & !15;
@@ -1770,7 +1773,7 @@ fn fill_pairwise_dot_or_cosine_f32<const FMA: bool, const COSINE: bool>(
                 let q = dim_row[i];
                 let targets: &[f32; 16] = dim_row[j..j + 16].try_into().unwrap();
                 for k in 0..16 {
-                    acc[k] = fma_or_mul_add::<FMA>(q, targets[k], acc[k]);
+                    acc[k] += q * targets[k];
                 }
             }
             if COSINE {
@@ -1789,7 +1792,7 @@ fn fill_pairwise_dot_or_cosine_f32<const FMA: bool, const COSINE: bool>(
         for jj in j.max(i)..num_centroids {
             let mut acc = 0.0_f32;
             for dim_row in transposed.chunks_exact(num_centroids) {
-                acc = fma_or_mul_add::<FMA>(dim_row[i], dim_row[jj], acc);
+                acc += dim_row[i] * dim_row[jj];
             }
             out[jj] = if COSINE {
                 1.0 - acc / norms[i] / norms[jj]
@@ -1814,16 +1817,11 @@ fn fill_pairwise_subvector_f32_impl<const FMA: bool>(
     match *distance_type {
         DistanceType::L2 => fill_pairwise_l2_f32::<FMA>(transposed, num_centroids, sub_table),
         DistanceType::Dot => {
-            fill_pairwise_dot_or_cosine_f32::<FMA, false>(transposed, num_centroids, &[], sub_table)
+            fill_pairwise_dot_or_cosine_f32::<false>(transposed, num_centroids, &[], sub_table)
         }
         DistanceType::Cosine => {
             assert_eq!(norms.len(), num_centroids);
-            fill_pairwise_dot_or_cosine_f32::<FMA, true>(
-                transposed,
-                num_centroids,
-                norms,
-                sub_table,
-            );
+            fill_pairwise_dot_or_cosine_f32::<true>(transposed, num_centroids, norms, sub_table);
         }
         other => unimplemented!("Unsupported distance type for pairwise table: {other}"),
     }
@@ -3401,6 +3399,60 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_pairwise_distance_table_dot_orthogonal_cancellation() {
+        // Orthogonal codewords [4097, 4097, 0, ...] and [-4097, 4097, 0, ...]
+        // have products +/-16785409 that round to +/-16785408 in f32. Serial
+        // FMA leaves a +1.0 residual (Dot distance 0.0 instead of 1.0);
+        // separate multiply and add cancels symmetrically to exact 0.0.
+        for (num_bits, sub_width) in [(8u32, 16usize), (3, 16)] {
+            let num_centroids = 2_usize.pow(num_bits);
+            let mut codebook = vec![0.0_f32; num_centroids * sub_width];
+            codebook[0] = 4097.0;
+            codebook[1] = 4097.0;
+            codebook[sub_width] = -4097.0;
+            codebook[sub_width + 1] = 4097.0;
+
+            let dot_table =
+                build_pairwise_distance_table(&codebook, num_bits, 1, sub_width, DistanceType::Dot);
+            assert_eq!(dot_table[1], 1.0);
+            assert_eq!(dot_table[num_centroids], 1.0);
+
+            let cosine_table = build_pairwise_distance_table(
+                &codebook,
+                num_bits,
+                1,
+                sub_width,
+                DistanceType::Cosine,
+            );
+            assert_eq!(cosine_table[1], 1.0);
+            assert_eq!(cosine_table[num_centroids], 1.0);
+
+            // Also verify every host-supported f32 dispatch candidate directly.
+            let mut transposed = vec![0.0_f32; num_centroids * sub_width];
+            for c in 0..num_centroids {
+                for d in 0..sub_width {
+                    transposed[d * num_centroids + c] = codebook[c * sub_width + d];
+                }
+            }
+            for candidate in PAIRWISE_SUBVECTOR_F32.candidates() {
+                let Some(kernel) = candidate.kernel() else {
+                    continue;
+                };
+                let mut table = vec![f32::NAN; num_centroids * num_centroids];
+                kernel.call(
+                    &transposed,
+                    &[],
+                    num_centroids,
+                    &DistanceType::Dot,
+                    &mut table,
+                );
+                assert_eq!(table[1], 1.0, "{}", candidate.name());
+                assert_eq!(table[num_centroids], 1.0, "{}", candidate.name());
             }
         }
     }
