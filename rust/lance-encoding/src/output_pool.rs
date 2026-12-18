@@ -20,13 +20,42 @@ use arrow_schema::DataType;
 
 /// A buffer on loan from a pool. `release` is called exactly once when the last Arrow
 /// reference to the buffer is dropped.
+///
+/// The fields are private: a buffer can only be created through [`OutputBuf::new`], whose
+/// safety contract is the one described on [`DecodeOutputAllocator`].
 pub struct OutputBuf {
-    /// Start of the buffer; must be aligned to at least 64 bytes.
-    pub ptr: NonNull<u8>,
-    pub release: Box<dyn FnOnce() + Send + Sync>,
+    ptr: NonNull<u8>,
+    release: Box<dyn FnOnce() + Send + Sync>,
 }
 
-pub trait DecodeOutputAllocator: Send + Sync {
+impl OutputBuf {
+    /// Wraps `ptr` and the `release` callback that gives it back to the pool.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be aligned to at least 64 bytes and point to an allocation of at least the
+    /// `len` that was passed to [`DecodeOutputAllocator::alloc`]. The allocation must stay
+    /// valid, and must not be read or written through any other pointer, from now until
+    /// `release` has been called, even if the allocator has been uninstalled or replaced in
+    /// the meantime. `release` is called exactly once, after the last Arrow reference to the
+    /// buffer is dropped, and is what gives the memory back.
+    pub unsafe fn new(ptr: NonNull<u8>, release: Box<dyn FnOnce() + Send + Sync>) -> Self {
+        Self { ptr, release }
+    }
+}
+
+/// Supplies the contiguous destination buffer for a decoded batch.
+///
+/// # Safety
+///
+/// Lance copies page data into the returned buffer and then exposes it as an Arrow buffer,
+/// so an implementation must uphold the contract of [`OutputBuf::new`] for every buffer it
+/// returns from `alloc(len)`: the buffer is aligned to at least 64 bytes, spans at least
+/// `len` bytes, is exclusively lance's until its `release` callback runs, and stays valid
+/// until then. That holds through the final release, including after
+/// [`set_decode_output_allocator`] has installed a different allocator or `None`; the
+/// callback must therefore own, or keep alive, whatever it needs to free the memory.
+pub unsafe trait DecodeOutputAllocator: Send + Sync {
     /// A buffer of at least `len` bytes, or `None` to fall back to the heap.
     fn alloc(&self, len: usize) -> Option<OutputBuf>;
 }
@@ -134,7 +163,9 @@ mod tests {
         live: Arc<AtomicUsize>,
     }
 
-    impl DecodeOutputAllocator for HeapAllocator {
+    // SAFETY: the buffer is 4096-aligned, `len` bytes long, owned by the caller until `release`
+    // runs, and `release` frees it with the layout it was allocated with.
+    unsafe impl DecodeOutputAllocator for HeapAllocator {
         fn alloc(&self, len: usize) -> Option<OutputBuf> {
             let layout = std::alloc::Layout::from_size_align(len, 4096).unwrap();
             // SAFETY: non-zero size (callers pass at least 1 MiB).
@@ -142,14 +173,13 @@ mod tests {
             self.live.fetch_add(1, Ordering::SeqCst);
             let live = self.live.clone();
             let addr = ptr.as_ptr() as usize;
-            Some(OutputBuf {
-                ptr,
-                release: Box::new(move || {
-                    // SAFETY: allocated above with the same layout.
-                    unsafe { std::alloc::dealloc(addr as *mut u8, layout) };
-                    live.fetch_sub(1, Ordering::SeqCst);
-                }),
-            })
+            let release = Box::new(move || {
+                // SAFETY: allocated above with the same layout.
+                unsafe { std::alloc::dealloc(addr as *mut u8, layout) };
+                live.fetch_sub(1, Ordering::SeqCst);
+            });
+            // SAFETY: see the impl; `ptr` stays valid until the release callback runs.
+            Some(unsafe { OutputBuf::new(ptr, release) })
         }
     }
 
