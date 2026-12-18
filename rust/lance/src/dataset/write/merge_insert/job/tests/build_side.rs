@@ -47,59 +47,59 @@ fn stream_provider(batch: RecordBatch) -> Arc<dyn TableProvider> {
 
 #[test]
 fn test_choose_build_side() {
-    use BuildSide::{Source, Target};
+    const SOURCE: BuildPlan = BuildPlan::Source {
+        fallback_to_target: false,
+    };
+    const SOURCE_WITH_FALLBACK: BuildPlan = BuildPlan::Source {
+        fallback_to_target: true,
+    };
+    const PINNED_TARGET: BuildPlan = BuildPlan::Target { pinned: true };
+    const REORDERABLE_TARGET: BuildPlan = BuildPlan::Target { pinned: false };
     let budget = 100;
-    // Both sizes known: the smaller side, final; the source on a tie.
-    assert_eq!(
-        choose_build_side(Some(50), Some(50), budget, true),
-        (Source, false)
-    );
-    assert_eq!(
-        choose_build_side(Some(500), Some(10), budget, true),
-        (Source, false)
-    );
+    // Both sizes known: the smaller side, final; the source on a tie. A target
+    // chosen by comparing sizes is pinned.
+    assert_eq!(choose_build_side(Some(50), Some(50), budget, true), SOURCE);
+    assert_eq!(choose_build_side(Some(500), Some(10), budget, true), SOURCE);
     assert_eq!(
         choose_build_side(Some(10), Some(500), budget, true),
-        (Target, false)
+        PINNED_TARGET
     );
-    // Only the target known: it builds when it fits. Otherwise a stable source
-    // builds and may fall back to the target; any other source cannot be read
-    // again with the same rows, so the target builds.
+    // Only the target known: it builds, pinned, when it fits. Otherwise a
+    // stable source builds and may fall back to the target; any other source
+    // cannot be read again with the same rows, so the target builds, and
+    // DataFusion may still swap the inputs.
     assert_eq!(
         choose_build_side(Some(100), None, budget, true),
-        (Target, false)
+        PINNED_TARGET
     );
     assert_eq!(
         choose_build_side(Some(101), None, budget, true),
-        (Source, true)
+        SOURCE_WITH_FALLBACK
     );
     assert_eq!(
         choose_build_side(Some(101), None, budget, false),
-        (Target, false)
+        REORDERABLE_TARGET
     );
     // An unknown target: a known source that fits builds, final, even one-shot.
-    assert_eq!(
-        choose_build_side(None, Some(10), budget, true),
-        (Source, false)
-    );
-    assert_eq!(
-        choose_build_side(None, Some(100), budget, false),
-        (Source, false)
-    );
+    assert_eq!(choose_build_side(None, Some(10), budget, true), SOURCE);
+    assert_eq!(choose_build_side(None, Some(100), budget, false), SOURCE);
     // ... a stable source that does not fit, or is unknown, builds and may fall back.
     assert_eq!(
         choose_build_side(None, Some(101), budget, true),
-        (Source, true)
+        SOURCE_WITH_FALLBACK
     );
-    assert_eq!(choose_build_side(None, None, budget, true), (Source, true));
+    assert_eq!(
+        choose_build_side(None, None, budget, true),
+        SOURCE_WITH_FALLBACK
+    );
     // ... and any other source cannot be replayed for that fallback.
     assert_eq!(
         choose_build_side(None, None, budget, false),
-        (Target, false)
+        REORDERABLE_TARGET
     );
     assert_eq!(
         choose_build_side(None, Some(101), budget, false),
-        (Target, false)
+        REORDERABLE_TARGET
     );
 }
 
@@ -191,14 +191,19 @@ async fn test_merge_budget_shares_the_job_pool() {
 
     let job = update_job(Arc::new(wide));
     let pool_bytes = job.spill_execution_options.mem_pool_size();
-    let budget = MergeBudget::new(&job, None, true);
-    assert!(budget.build_source);
+    let budget = MergeBudget::new(
+        &job,
+        BuildPlan::Source {
+            fallback_to_target: false,
+        },
+    );
+    assert_eq!(budget.build_side, BuildSide::Source);
     assert_eq!(
-        budget.scan_io_bytes,
+        budget.scan.io_bytes,
         Some(scan_io_bytes(pool_bytes, *DEFAULT_IO_BUFFER_SIZE))
     );
     assert_eq!(budget.build_bytes, pool_bytes / 2);
-    assert!(budget.batch_rows.is_some());
+    assert!(budget.scan.batch_rows.is_some());
     let config = budget.session_ctx.state().config().clone();
     assert!(!config.options().optimizer.join_reordering);
     assert!(!config.options().optimizer.repartition_joins);
@@ -218,25 +223,24 @@ async fn test_merge_budget_shares_the_job_pool() {
     assert!(reservation.try_grow(pool_bytes as usize + 1).is_err());
 
     assert_eq!(
-        MergeBudget::new(&job, Some(1), true)
-            .session_ctx
+        merge_session_context(&job, Some(1), false)
             .state()
             .config()
             .target_partitions(),
         1
     );
-    // Only an unconstrained target build lets DataFusion swap the inputs.
-    let target_build = MergeBudget::new(&job, None, false);
-    assert!(!target_build.build_source);
+    // Only a target build that is not pinned lets DataFusion swap the inputs.
+    let target_build = MergeBudget::new(&job, BuildPlan::Target { pinned: false });
+    assert_eq!(target_build.build_side, BuildSide::Target);
     let target_config = target_build.session_ctx.state().config().clone();
     let optimizer = &target_config.options().optimizer;
     assert!(optimizer.join_reordering);
     assert!(!optimizer.repartition_joins);
     assert!(!optimizer.enable_round_robin_repartition);
-    let fixed = MergeBudget::fixed_target(&job);
-    assert!(!fixed.build_source);
-    let fixed_config = fixed.session_ctx.state().config().clone();
-    assert!(!fixed_config.options().optimizer.join_reordering);
+    let pinned = MergeBudget::new(&job, BuildPlan::Target { pinned: true });
+    assert_eq!(pinned.build_side, BuildSide::Target);
+    let pinned_config = pinned.session_ctx.state().config().clone();
+    assert!(!pinned_config.options().optimizer.join_reordering);
 
     let narrow = lance_datagen::gen_batch()
         .col("key", array::step::<UInt32Type>())
@@ -244,7 +248,7 @@ async fn test_merge_budget_shares_the_job_pool() {
         .await
         .unwrap();
     assert_eq!(
-        MergeBudget::new(&update_job(Arc::new(narrow)), None, false).batch_rows,
+        TargetScanBudget::new(&update_job(Arc::new(narrow))).batch_rows,
         None
     );
 }
@@ -304,8 +308,8 @@ async fn test_fixed_width_target_against_unknown_and_smaller_sources(
         !in_memory,
         "{rendered}"
     );
-    assert_eq!(planned.budget.build_source, in_memory);
-    assert!(!planned.can_retry_target_build);
+    assert_eq!(planned.budget.build_side == BuildSide::Source, in_memory);
+    assert!(!planned.build_plan.falls_back_to_target());
     // The target build reads only the key.
     if kind == SourceKind::Dataset {
         assert!(
@@ -340,7 +344,7 @@ async fn test_variable_width_target_builds_on_replayable_source() {
         .await
         .unwrap();
     assert!(!builds_on_target(planned.plan.as_ref()));
-    assert!(planned.can_retry_target_build);
+    assert!(planned.build_plan.falls_back_to_target());
     assert_plan_node_equals(
         planned.plan,
         "MergeInsert: on=[key], when_matched=UpdateAll, when_not_matched=DoNothing, when_not_matched_by_source=Keep
@@ -364,7 +368,7 @@ async fn test_variable_width_target_builds_on_replayable_source() {
         .await
         .unwrap();
     assert!(builds_on_target(planned.plan.as_ref()));
-    assert!(!planned.can_retry_target_build);
+    assert!(!planned.build_plan.falls_back_to_target());
 }
 
 /// A string key leaves the target size unknown and this small target skips
@@ -438,7 +442,7 @@ async fn test_measured_one_shot_source_builds_on_unknown_size_target() {
         .await
         .unwrap();
     assert!(!builds_on_target(planned.plan.as_ref()));
-    assert!(!planned.can_retry_target_build);
+    assert!(!planned.build_plan.falls_back_to_target());
     let rendered = datafusion::physical_plan::displayable(planned.plan.as_ref())
         .indent(true)
         .to_string();
@@ -496,7 +500,10 @@ async fn test_merge_plans_have_no_repartition(#[values(false, true)] build_targe
         )
         .await
         .unwrap();
-    assert_eq!(planned.budget.build_source, !build_target);
+    assert_eq!(
+        planned.budget.build_side == BuildSide::Source,
+        !build_target
+    );
     assert_eq!(builds_on_target(planned.plan.as_ref()), build_target);
     let rendered = datafusion::physical_plan::displayable(planned.plan.as_ref())
         .indent(true)
@@ -504,7 +511,7 @@ async fn test_merge_plans_have_no_repartition(#[values(false, true)] build_targe
     assert!(!rendered.contains("RepartitionExec"), "{rendered}");
     assert!(rendered.contains("mode=CollectLeft"), "{rendered}");
 
-    let stats = MergeInsertJob::execute_planned(planned)
+    let stats = MergeInsertJob::execute_planned(&planned)
         .await
         .unwrap()
         .stats;
@@ -606,9 +613,14 @@ async fn test_source_build_exhaustion_retries_with_target() {
         )
         .await
         .unwrap();
-    assert!(planned.budget.build_source);
-    assert!(planned.can_retry_target_build);
-    let error = MergeInsertJob::execute_planned(planned).await.unwrap_err();
+    assert_eq!(
+        planned.build_plan,
+        BuildPlan::Source {
+            fallback_to_target: true
+        }
+    );
+    assert_eq!(planned.budget.build_side, BuildSide::Source);
+    let error = MergeInsertJob::execute_planned(&planned).await.unwrap_err();
     assert!(is_hash_join_resource_exhausted(&error), "{error}");
 
     // Both kinds of analysis follow the same fallback and report the target
@@ -780,7 +792,7 @@ async fn test_target_build_with_underestimated_source(#[case] within_budget: boo
         "{}",
         render(planned.plan.as_ref())
     );
-    assert!(!planned.can_retry_target_build);
+    assert!(!planned.build_plan.falls_back_to_target());
 }
 
 /// The fallback after a source build exhausted the pool builds the target,
@@ -857,9 +869,14 @@ async fn test_target_build_fallback_ignores_underestimated_source() {
         )
         .await
         .unwrap();
-    assert!(planned.budget.build_source);
-    assert!(planned.can_retry_target_build);
-    let error = MergeInsertJob::execute_planned(planned).await.unwrap_err();
+    assert_eq!(
+        planned.build_plan,
+        BuildPlan::Source {
+            fallback_to_target: true
+        }
+    );
+    assert_eq!(planned.budget.build_side, BuildSide::Source);
+    let error = MergeInsertJob::execute_planned(&planned).await.unwrap_err();
     assert!(is_hash_join_resource_exhausted(&error), "{error}");
 
     // The fallback keeps the target on the build side.
@@ -949,7 +966,7 @@ async fn test_delete_unmatched_targets_in_both_orientations(
         (true, false) => "join_type=Right,",
     };
     assert!(rendered.contains(join_type), "{rendered}");
-    let stats = MergeInsertJob::execute_planned(planned)
+    let stats = MergeInsertJob::execute_planned(&planned)
         .await
         .unwrap()
         .stats;
@@ -1049,7 +1066,7 @@ async fn test_source_estimate_covers_the_build() {
         .unwrap();
     assert!(!builds_on_target(planned.plan.as_ref()));
     let plan = planned.plan.clone();
-    MergeInsertJob::execute_planned(planned).await.unwrap();
+    MergeInsertJob::execute_planned(&planned).await.unwrap();
     let used = build_mem_used(plan.as_ref());
     assert!(
         used <= estimate,
@@ -1117,10 +1134,10 @@ async fn test_known_target_over_threshold_with_unknown_source(
         .await
         .unwrap();
     assert_eq!(builds_on_target(planned.plan.as_ref()), !replayable);
-    assert_eq!(planned.can_retry_target_build, replayable);
+    assert_eq!(planned.build_plan.falls_back_to_target(), replayable);
     if !replayable {
         let plan = planned.plan.clone();
-        let stats = MergeInsertJob::execute_planned(planned)
+        let stats = MergeInsertJob::execute_planned(&planned)
             .await
             .unwrap()
             .stats;
@@ -1199,7 +1216,7 @@ async fn test_update_condition_keeps_target_columns_out_of_the_build() {
         .unwrap();
     let rendered = render(planned.plan.as_ref());
     assert!(builds_on_target(planned.plan.as_ref()), "{rendered}");
-    assert!(!planned.can_retry_target_build);
+    assert!(!planned.build_plan.falls_back_to_target());
     assert!(
         rendered.contains("LanceRead: uri=data, projection=[key],"),
         "{rendered}"
@@ -1300,9 +1317,9 @@ async fn test_read_memory_limit_replaces_the_io_cap() {
         .await
         .unwrap();
         let job = update_job(Arc::new(ds));
-        let budget = MergeBudget::new(&job, None, true);
-        assert_eq!(budget.scan_io_bytes.is_some(), limit.is_none());
-        batch_rows.push(budget.batch_rows);
+        let scan = TargetScanBudget::new(&job);
+        assert_eq!(scan.io_bytes.is_some(), limit.is_none());
+        batch_rows.push(scan.batch_rows);
 
         let source = record_batch!(("key", UInt32, [2]), ("value", Utf8, ["z"])).unwrap();
         let reader = RecordBatchIterator::new([Ok(source.clone())], source.schema());
