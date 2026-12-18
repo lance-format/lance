@@ -49,18 +49,21 @@ pub(super) fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[i32]) -> V
 }
 
 /// Reject caller input whose columns or types differ from the logical schema,
-/// or that holds a null in a non-nullable column.
+/// or that holds a null in a non-nullable column, and return batches normalized
+/// to `logical_schema` so differing caller field metadata cannot split or fail
+/// grouped WAL IPC serialization.
 ///
 /// This is the only nullability check: nothing later rejects a bad null. It
 /// must run before the WAL append, or a bad batch would fail every replay.
 pub(super) fn validate_against_logical_schema(
     logical_schema: &Arc<ArrowSchema>,
     batches: &[RecordBatch],
-) -> Result<()> {
-    for (i, batch) in batches.iter().enumerate() {
-        validate_logical_batch(logical_schema, i, batch)?;
-    }
-    Ok(())
+) -> Result<Vec<RecordBatch>> {
+    batches
+        .iter()
+        .enumerate()
+        .map(|(i, batch)| validate_logical_batch(logical_schema, i, batch))
+        .collect()
 }
 
 fn validate_logical_batch(

@@ -1,0 +1,1206 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Unit and fault-injection tests for the double-buffered WAL flush pipeline.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use arrow_array::{Int32Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::pipeline::{WalFlushLoop, WalPipelineConfig, WalPipelineMemoryBudget};
+use super::{
+    TriggerWalFlush, WalAppender, WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig,
+    WalTailer, WriterCursors, estimate_ipc_bytes, serialize_appender_batches,
+};
+use crate::dataset::mem_wal::manifest::ShardManifestStore;
+use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+use crate::dataset::mem_wal::test_util::failing_memory_store;
+use crate::dataset::mem_wal::util::{WatchableOnceCell, shard_wal_path, wal_entry_filename};
+use crate::dataset::mem_wal::write::stats::new_shared_stats;
+use crate::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig};
+
+fn test_schema() -> Arc<Schema> {
+    let mut id_field = Field::new("id", DataType::Int32, false);
+    id_field.set_metadata(
+        [(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    Arc::new(Schema::new(vec![
+        id_field,
+        Field::new("payload", DataType::Utf8, false),
+    ]))
+}
+
+fn make_batch(
+    schema: &Arc<Schema>,
+    start_id: i32,
+    count: usize,
+    payload_len: usize,
+) -> RecordBatch {
+    let ids: Vec<i32> = (start_id..start_id + count as i32).collect();
+    let val = "x".repeat(payload_len);
+    let payloads: Vec<&str> = (0..count).map(|_| val.as_str()).collect();
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(StringArray::from(payloads)),
+        ],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_double_buffer_overlaps_encode_with_held_put() {
+    let (store, base, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let dir_id = "dir_overlap";
+    let manifest_store = Arc::new(ShardManifestStore::new(
+        Arc::clone(&store),
+        &base,
+        dir_id,
+        shard_id,
+        2,
+    ));
+    let (epoch, _) = manifest_store.claim_epoch(1).await.unwrap();
+    let appender = Arc::new(WalAppender::with_claimed_epoch(
+        Arc::clone(&store),
+        base.clone(),
+        dir_id,
+        shard_id,
+        Arc::clone(&manifest_store),
+        epoch,
+        1,
+        WalRetryConfig::default(),
+    ));
+    let cursors = Arc::new(WriterCursors::new(true));
+    let flusher = Arc::new(WalFlusher::with_cursors(appender, cursors));
+    let wal_only = Arc::new(WalOnlyState::default());
+
+    let schema = test_schema();
+    // Each batch is ~128 KiB (> BLOCKING_ENCODE_THRESHOLD_BYTES and > max_wal_buffer_size).
+    let b1 = make_batch(&schema, 0, 128, 1024);
+    let b2 = make_batch(&schema, 128, 128, 1024);
+    let batch_bytes = b1.get_array_memory_size();
+
+    let wal_entry_1 = shard_wal_path(&base, dir_id, &shard_id).join(wal_entry_filename(1));
+    let (entered_put1, release_put1) = controls.hold_next_put(wal_entry_1);
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let budget = WalPipelineMemoryBudget::with_custom_limits(4 * 1024 * 1024, 16 * 1024 * 1024);
+    let overlap_counter = Arc::new(AtomicUsize::new(0));
+    let wal_loop = WalFlushLoop::new(
+        Arc::clone(&flusher),
+        None,
+        Some(Arc::clone(&wal_only)),
+        WalPipelineConfig {
+            flush_interval: None,
+            max_wal_buffer_size: batch_bytes,
+            memory_budget: budget.clone(),
+        },
+        new_shared_stats(),
+        None,
+        rx,
+    )
+    .with_overlap_counter(Arc::clone(&overlap_counter));
+
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(wal_loop.run(cancel.clone()));
+
+    // Push batch #1 and start PUT #1 (held inside the object store).
+    wal_only.push(vec![b1]);
+    tx.send(TriggerWalFlush {
+        source: WalFlushSource::WalOnly {
+            state: Arc::clone(&wal_only),
+        },
+        end_batch_position: 1,
+        done: None,
+    })
+    .unwrap();
+
+    // Wait until PUT #1 is actively blocked inside the object store.
+    tokio::time::timeout(Duration::from_secs(5), entered_put1)
+        .await
+        .expect("PUT #1 should start")
+        .unwrap();
+
+    // Now push batch #2 with a completion barrier while PUT #1 is still held.
+    wal_only.push(vec![b2]);
+    let done = WatchableOnceCell::new();
+    let mut done_reader = done.reader();
+    tx.send(TriggerWalFlush {
+        source: WalFlushSource::WalOnly {
+            state: Arc::clone(&wal_only),
+        },
+        end_batch_position: 2,
+        done: Some(done),
+    })
+    .unwrap();
+
+    // While PUT #1 is still held, Stage 1 must finish encoding slice #2 into
+    // `ready_encoded` (`overlapped_encodes >= 1`).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while overlap_counter.load(Ordering::Relaxed) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Stage 1 failed to overlap encode of slice #2 while PUT #1 was held"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        budget.shard_in_flight_bytes() > 0,
+        "in-flight + encoded reservations should be accounted while PUT #1 is held"
+    );
+
+    // Release PUT #1; slice #2 should immediately promote and complete.
+    release_put1.send(()).unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(5), done_reader.await_value())
+        .await
+        .expect("both slices should finish after releasing PUT #1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.entry.unwrap().position, 2);
+    assert_eq!(flusher.durable(), 2);
+    assert_eq!(wal_only.batch_count(), 0);
+    assert_eq!(
+        budget.shard_in_flight_bytes(),
+        0,
+        "all transient buffer reservations must release after PUT completion"
+    );
+
+    // Verify both WAL entries replay in exact order with all 256 rows.
+    let tailer = WalTailer::new(store, base, dir_id, shard_id);
+    let mut total_ids: Vec<i32> = Vec::new();
+    let mut pos = 1u64;
+    while let Some(entry) = tailer.read_entry(pos).await.unwrap() {
+        for batch in entry.batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            total_ids.extend(ids.values());
+        }
+        pos += 1;
+    }
+    assert_eq!(total_ids, (0..256).collect::<Vec<i32>>());
+
+    cancel.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_write_group_atomicity_never_splits_multi_batch_put() {
+    let schema = test_schema();
+    // 3 batches in one atomic write group; total exceeds max_wal_buffer_size.
+    let group = vec![
+        make_batch(&schema, 0, 10, 64),
+        make_batch(&schema, 10, 10, 64),
+        make_batch(&schema, 20, 10, 64),
+    ];
+    let single_batch_bytes = group[0].get_array_memory_size();
+
+    // Verify BatchStore records write-group boundaries privately without
+    // changing StoredBatch's public fields.
+    let batch_store = BatchStore::with_capacity(16);
+    batch_store.append_batches(group.clone()).unwrap();
+    assert!(!batch_store.is_end_of_write(0));
+    assert!(!batch_store.is_end_of_write(1));
+    assert!(batch_store.is_end_of_write(2));
+
+    // Verify WalOnlyState::snapshot_from returns the complete 3-batch write
+    // group even when `max_bytes` is smaller than 1 batch.
+    let wal_only = WalOnlyState::default();
+    wal_only.push(group);
+    wal_only.push(vec![make_batch(&schema, 30, 10, 64)]);
+
+    let slice1 = wal_only
+        .snapshot_from(0, 4, single_batch_bytes / 2)
+        .expect("should yield full write group");
+    assert_eq!(slice1.batches.len(), 3);
+    assert_eq!(slice1.global_end, 3);
+
+    // Even before `commit_flushed(3)` runs (simulating slice1 still in-flight),
+    // `snapshot_from(3, 4, ...)` must index by `from_global - head_batch_position`
+    // and return the second write group cleanly.
+    let slice2 = wal_only
+        .snapshot_from(3, 4, single_batch_bytes / 2)
+        .expect("should yield second write group while first is still in flight");
+    assert_eq!(slice2.batches.len(), 1);
+    assert_eq!(slice2.global_end, 4);
+}
+
+#[tokio::test]
+async fn test_memory_budget_clamp_ordering_and_primary_forward_progress() {
+    // Tiny `max_unflushed_memtable_bytes` must NOT panic inside `.clamp(...)`.
+    let tiny = WalPipelineMemoryBudget::for_double_buffer(1024, 1024);
+    assert_eq!(tiny.shard_in_flight_bytes(), 0);
+
+    // Zero global speculative pool blocks speculative overlap, but a shard's
+    // primary slot (`in_flight == 0`) still makes forward progress.
+    let (store, base, _) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let dir_id = "dir_zero_pool";
+    let manifest_store = Arc::new(ShardManifestStore::new(
+        Arc::clone(&store),
+        &base,
+        dir_id,
+        shard_id,
+        2,
+    ));
+    let (epoch, _) = manifest_store.claim_epoch(1).await.unwrap();
+    let appender = Arc::new(WalAppender::with_claimed_epoch(
+        Arc::clone(&store),
+        base.clone(),
+        dir_id,
+        shard_id,
+        manifest_store,
+        epoch,
+        1,
+        WalRetryConfig::default(),
+    ));
+    let flusher = Arc::new(WalFlusher::with_cursors(
+        appender,
+        Arc::new(WriterCursors::new(true)),
+    ));
+    let wal_only = Arc::new(WalOnlyState::default());
+
+    let schema = test_schema();
+    let b1 = make_batch(&schema, 0, 32, 512);
+    let b2 = make_batch(&schema, 32, 32, 512);
+    let b_size = b1.get_array_memory_size();
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let overlap_counter = Arc::new(AtomicUsize::new(0));
+    let wal_loop = WalFlushLoop::new(
+        Arc::clone(&flusher),
+        None,
+        Some(Arc::clone(&wal_only)),
+        WalPipelineConfig {
+            flush_interval: None,
+            max_wal_buffer_size: b_size,
+            // 0-byte per-shard and 0-byte global pool: speculative encode must
+            // be rejected, yet primary slots must still complete both slices.
+            memory_budget: WalPipelineMemoryBudget::with_custom_limits(0, 0),
+        },
+        new_shared_stats(),
+        None,
+        rx,
+    )
+    .with_overlap_counter(Arc::clone(&overlap_counter));
+
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(wal_loop.run(cancel.clone()));
+
+    wal_only.push(vec![b1]);
+    wal_only.push(vec![b2]);
+    let done = WatchableOnceCell::new();
+    let mut reader = done.reader();
+    tx.send(TriggerWalFlush {
+        source: WalFlushSource::WalOnly {
+            state: Arc::clone(&wal_only),
+        },
+        end_batch_position: 2,
+        done: Some(done),
+    })
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), reader.await_value())
+        .await
+        .expect("primary forward-progress floor must drain even with 0 speculative budget")
+        .unwrap()
+        .unwrap();
+    assert_eq!(flusher.durable(), 2);
+    assert_eq!(
+        overlap_counter.load(Ordering::Relaxed),
+        0,
+        "0-byte speculative pool must suppress speculative overlap"
+    );
+
+    cancel.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_next_pending_advances_active_trigger_while_frozen_flushing() {
+    let (store, base, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let schema = test_schema();
+    let sample_batch = make_batch(&schema, 0, 16, 256);
+    let batch_bytes = sample_batch.get_array_memory_size();
+
+    let config = ShardWriterConfig {
+        shard_id,
+        dir_id: "dir_active_trigger".to_string(),
+        durable_write: false,
+        // Use the maximum allowed interval (60s) so the ticker never fires
+        // during the test and flushing is driven purely by `NextPending`.
+        max_wal_flush_interval: Some(Duration::from_secs(60)),
+        max_wal_buffer_size: batch_bytes,
+        // Keep memtable large enough to hold several batches before freezing.
+        max_memtable_size: batch_bytes * 100,
+        max_memtable_rows: 10_000,
+        max_memtable_batches: 100,
+        max_unflushed_memtable_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    };
+
+    let writer = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        config,
+        Arc::clone(&schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // Hold WAL entry #1 so the frozen memtable's flush stays in-flight.
+    let wal_entry_1 =
+        shard_wal_path(&base, "dir_active_trigger", &shard_id).join(wal_entry_filename(1));
+    let (entered_put1, release_put1) = controls.hold_next_put(wal_entry_1);
+
+    // Write into G1 and freeze it (triggers WAL entry #1).
+    writer
+        .put(vec![make_batch(&schema, 0, 16, 256)])
+        .await
+        .unwrap();
+    writer.force_freeze_active().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), entered_put1)
+        .await
+        .expect("G1 WAL flush should start")
+        .unwrap();
+
+    // While G1 is still flushing (`G1` is the oldest pending store), write into
+    // active G2 crossing `max_wal_buffer_size` (sending `NextPending`).
+    writer
+        .put(vec![make_batch(&schema, 100, 32, 256)])
+        .await
+        .unwrap();
+
+    // Release G1's WAL PUT. Because `NextPending` advanced
+    // `triggered_target_global_end` to active G2's `global_end`, G2's batches
+    // must flush automatically WITHOUT any ticker or `close()`.
+    release_put1.send(()).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while writer.stats().wal_flush_count < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "active memtable size trigger was dropped while frozen memtable was flushing (wal_flush_count={})",
+            writer.stats().wal_flush_count
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    writer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_tickerless_multi_slice_close_drain() {
+    let (store, base, _) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let schema = test_schema();
+    let sample_batch = make_batch(&schema, 0, 16, 512);
+    let batch_bytes = sample_batch.get_array_memory_size();
+
+    let config = ShardWriterConfig {
+        shard_id,
+        dir_id: "dir_tickerless".to_string(),
+        durable_write: false,
+        // Use the maximum allowed interval (60s) so the ticker never fires
+        // during the test and flushing is driven purely by `NextPending`.
+        max_wal_flush_interval: Some(Duration::from_secs(60)),
+        max_wal_buffer_size: batch_bytes,
+        max_memtable_size: batch_bytes * 100,
+        max_memtable_rows: 10_000,
+        max_memtable_batches: 100,
+        max_unflushed_memtable_bytes: 64 * 1024 * 1024,
+        ..Default::default()
+    };
+
+    let writer = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        config,
+        Arc::clone(&schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    for i in 0..4 {
+        writer
+            .put(vec![make_batch(&schema, i * 16, 16, 512)])
+            .await
+            .unwrap();
+    }
+    writer.close().await.unwrap();
+
+    let tailer = WalTailer::new(store, base, "dir_tickerless", shard_id);
+    let mut rows = 0usize;
+    let mut entries = 0usize;
+    let mut pos = 1u64;
+    while let Some(entry) = tailer.read_entry(pos).await.unwrap() {
+        entries += 1;
+        rows += entry
+            .batches
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>();
+        pos += 1;
+    }
+    assert_eq!(rows, 64);
+    assert!(entries >= 1);
+}
+
+#[tokio::test]
+async fn test_pipeline_flush_updates_wal_entry_position_before_durable() {
+    let (store, base, _) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let dir_id = "dir_pipeline_pos";
+    let manifest_store = Arc::new(ShardManifestStore::new(
+        Arc::clone(&store),
+        &base,
+        dir_id,
+        shard_id,
+        2,
+    ));
+    let (epoch, _) = manifest_store.claim_epoch(1).await.unwrap();
+    let appender = Arc::new(WalAppender::with_claimed_epoch(
+        store,
+        base,
+        dir_id,
+        shard_id,
+        manifest_store,
+        epoch,
+        1,
+        WalRetryConfig::default(),
+    ));
+    let flusher = Arc::new(WalFlusher::with_cursors(
+        appender,
+        Arc::new(WriterCursors::new(true)),
+    ));
+    let wal_only = Arc::new(WalOnlyState::default());
+
+    let schema = test_schema();
+    wal_only.push(vec![make_batch(&schema, 0, 8, 32)]);
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let wal_loop = WalFlushLoop::new(
+        Arc::clone(&flusher),
+        None,
+        Some(Arc::clone(&wal_only)),
+        WalPipelineConfig {
+            flush_interval: None,
+            max_wal_buffer_size: 1024,
+            memory_budget: WalPipelineMemoryBudget::for_double_buffer(1024, 64 * 1024),
+        },
+        new_shared_stats(),
+        None,
+        rx,
+    );
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(wal_loop.run(cancel.clone()));
+
+    let done = WatchableOnceCell::new();
+    let mut reader = done.reader();
+    tx.send(TriggerWalFlush {
+        source: WalFlushSource::WalOnly {
+            state: Arc::clone(&wal_only),
+        },
+        end_batch_position: 1,
+        done: Some(done),
+    })
+    .unwrap();
+
+    let res = tokio::time::timeout(Duration::from_secs(5), reader.await_value())
+        .await
+        .expect("pipeline flush should finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.entry.unwrap().position, 1);
+    assert_eq!(flusher.last_flushed_wal_entry_position(), 1);
+    assert_eq!(flusher.durable(), 1);
+
+    cancel.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_channel_closed_exits_cleanly() {
+    let (store, base, _) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let dir_id = "dir_closed_rx";
+    let manifest_store = Arc::new(ShardManifestStore::new(
+        Arc::clone(&store),
+        &base,
+        dir_id,
+        shard_id,
+        2,
+    ));
+    let (epoch, _) = manifest_store.claim_epoch(1).await.unwrap();
+    let appender = Arc::new(WalAppender::with_claimed_epoch(
+        store,
+        base,
+        dir_id,
+        shard_id,
+        manifest_store,
+        epoch,
+        1,
+        WalRetryConfig::default(),
+    ));
+    let flusher = Arc::new(WalFlusher::with_cursors(
+        appender,
+        Arc::new(WriterCursors::new(true)),
+    ));
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let wal_loop = WalFlushLoop::new(
+        flusher,
+        None,
+        Some(Arc::new(WalOnlyState::default())),
+        WalPipelineConfig {
+            flush_interval: Some(Duration::from_millis(20)),
+            max_wal_buffer_size: 1024,
+            memory_budget: WalPipelineMemoryBudget::for_double_buffer(1024, 64 * 1024),
+        },
+        new_shared_stats(),
+        None,
+        rx,
+    );
+
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(wal_loop.run(cancel));
+    drop(tx);
+
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("WalFlushLoop must exit promptly when flush_rx closes")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_external_poison_drains_queued_done_waiters() {
+    let (store, base, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let dir_id = "dir_ext_poison";
+    let manifest_store = Arc::new(ShardManifestStore::new(
+        Arc::clone(&store),
+        &base,
+        dir_id,
+        shard_id,
+        2,
+    ));
+    let (epoch, _) = manifest_store.claim_epoch(1).await.unwrap();
+    let appender = Arc::new(WalAppender::with_claimed_epoch(
+        Arc::clone(&store),
+        base.clone(),
+        dir_id,
+        shard_id,
+        manifest_store,
+        epoch,
+        1,
+        WalRetryConfig::default(),
+    ));
+    let flusher = Arc::new(WalFlusher::with_cursors(
+        appender,
+        Arc::new(WriterCursors::new(true)),
+    ));
+    let wal_only = Arc::new(WalOnlyState::default());
+
+    let schema = test_schema();
+    wal_only.push(vec![make_batch(&schema, 0, 8, 64)]);
+
+    let wal_entry_1 = shard_wal_path(&base, dir_id, &shard_id).join(wal_entry_filename(1));
+    let (entered_put1, _release_put1) = controls.hold_next_put(wal_entry_1);
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    let wal_loop = WalFlushLoop::new(
+        Arc::clone(&flusher),
+        None,
+        Some(Arc::clone(&wal_only)),
+        WalPipelineConfig {
+            flush_interval: None,
+            max_wal_buffer_size: 1024,
+            memory_budget: WalPipelineMemoryBudget::for_double_buffer(1024, 64 * 1024),
+        },
+        new_shared_stats(),
+        None,
+        rx,
+    );
+    let cancel = CancellationToken::new();
+    let handle = tokio::spawn(wal_loop.run(cancel.clone()));
+
+    let done = WatchableOnceCell::new();
+    let mut reader = done.reader();
+    tx.send(TriggerWalFlush {
+        source: WalFlushSource::WalOnly {
+            state: Arc::clone(&wal_only),
+        },
+        end_batch_position: 1,
+        done: Some(done),
+    })
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), entered_put1)
+        .await
+        .expect("PUT #1 should start")
+        .unwrap();
+
+    // Poison externally (e.g., IndexApplyHandler or MemTableFlushHandler)
+    // WITHOUT sending any subsequent WAL trigger.
+    flusher.poison(&lance_core::Error::writer_poisoned(
+        "external index failure",
+    ));
+
+    let res = tokio::time::timeout(Duration::from_secs(5), reader.await_value())
+        .await
+        .expect("external poison must immediately wake queued done waiters")
+        .unwrap();
+    assert!(
+        res.is_err(),
+        "queued done waiter must observe terminal poison error"
+    );
+
+    cancel.cancel();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn test_wal_only_differing_field_metadata_normalizes_and_flushes() {
+    let (store, base, _) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let base_schema = test_schema();
+
+    let config = ShardWriterConfig {
+        shard_id,
+        dir_id: "dir_meta_norm".to_string(),
+        enable_memtable: false,
+        durable_write: true,
+        max_wal_flush_interval: Some(Duration::from_millis(20)),
+        max_wal_buffer_size: 64 * 1024,
+        ..Default::default()
+    };
+
+    let writer = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        config,
+        Arc::clone(&base_schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // Construct a second batch with identical logical columns/types but custom
+    // field metadata on `payload`. Admission must normalize it to the shard's
+    // logical schema so grouped IPC validation succeeds without spinning.
+    let mut custom_payload_field = Field::new("payload", DataType::Utf8, false);
+    custom_payload_field.set_metadata(
+        [("custom_meta".to_string(), "v1".to_string())]
+            .into_iter()
+            .collect(),
+    );
+    let custom_schema = Arc::new(Schema::new(vec![
+        base_schema.field(0).clone(),
+        custom_payload_field,
+    ]));
+
+    let b1 = make_batch(&base_schema, 0, 4, 32);
+    let b2 = make_batch(&custom_schema, 4, 4, 32);
+
+    tokio::time::timeout(Duration::from_secs(5), writer.put(vec![b1, b2]))
+        .await
+        .expect("WAL-only put with differing field metadata must not spin")
+        .unwrap();
+    writer.close().await.unwrap();
+
+    let tailer = WalTailer::new(store, base, "dir_meta_norm", shard_id);
+    let entry = tailer.read_entry(1).await.unwrap().unwrap();
+    let rows: usize = entry.batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(rows, 8);
+}
+
+#[test]
+fn test_zero_copy_slice_ipc_estimate_does_not_inflate_shared_parent_buffer() {
+    let schema = test_schema();
+    // 10,000 rows × 1 KiB payload ≈ 10 MiB parent buffer.
+    let parent = make_batch(&schema, 0, 10_000, 1024);
+    let slices: Vec<RecordBatch> = (0..100).map(|i| parent.slice(i, 1)).collect();
+    let est = estimate_ipc_bytes(&slices);
+    // 100 slices × ~1 KiB + per-batch overhead (~4 KiB) ≈ 500 KiB — MUST be
+    // orders of magnitude smaller than 100 × 10 MiB (1 GiB).
+    assert!(
+        est < 2 * 1024 * 1024,
+        "slice-aware IPC estimate should not double-count shared parent buffers (got {est} bytes)"
+    );
+}
+
+#[test]
+fn test_wide_schema_many_tiny_batches_ipc_estimate_covers_actual_wire_size() {
+    // 1,024 one-row batches with 256 Int32 columns: 64-byte Arrow IPC buffer
+    // alignment (16 MiB) + FlatBuffers FieldNode/Buffer metadata (~12+ MiB)
+    // produces ~28+ MiB on the wire even though raw row data is only 1 MiB.
+    let fields: Vec<Field> = (0..256)
+        .map(|i| Field::new(format!("c{i}"), DataType::Int32, false))
+        .collect();
+    let schema = Arc::new(Schema::new(fields));
+    let cols: Vec<Arc<dyn arrow_array::Array>> = (0..256)
+        .map(|i| Arc::new(Int32Array::from(vec![i])) as Arc<dyn arrow_array::Array>)
+        .collect();
+    let one_row = RecordBatch::try_new(schema, cols).unwrap();
+    let batches: Vec<RecordBatch> = (0..1024).map(|_| one_row.clone()).collect();
+
+    let actual_bytes = serialize_appender_batches(&batches, 1, None, None)
+        .unwrap()
+        .len();
+    let estimated_bytes = estimate_ipc_bytes(&batches);
+    assert!(
+        estimated_bytes >= actual_bytes,
+        "IPC wire estimate ({estimated_bytes} B) must cover actual wide-schema aligned wire size ({actual_bytes} B)"
+    );
+
+    // Must be rejected as a speculative overlap slice under a 20 MiB
+    // per-shard speculative budget.
+    let budget = WalPipelineMemoryBudget::with_custom_limits(20 * 1024 * 1024, 256 * 1024 * 1024);
+    assert!(
+        !budget.try_reserve_speculative_for_test(estimated_bytes),
+        "wide-schema slice ({estimated_bytes} B) must not bypass the 20 MiB per-shard speculative cap"
+    );
+}
+
+#[test]
+fn test_dictionary_replacement_ipc_estimate_covers_actual_wire_size() {
+    use arrow_array::{DictionaryArray, types::Int32Type};
+
+    let dict_field = Field::new(
+        "d",
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        false,
+    );
+    let schema = Arc::new(Schema::new(vec![dict_field]));
+
+    // 64 batches where every batch introduces a distinct dictionary so
+    // `arrow_ipc` emits a replacement `DictionaryBatch` message per batch.
+    let batches: Vec<RecordBatch> = (0..64)
+        .map(|i| {
+            let values: Vec<String> = (0..32).map(|j| format!("dict_{i}_val_{j:04}")).collect();
+            let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+            let dict: DictionaryArray<Int32Type> = refs.into_iter().collect();
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(dict)]).unwrap()
+        })
+        .collect();
+
+    let actual_bytes = serialize_appender_batches(&batches, 1, None, None)
+        .unwrap()
+        .len();
+    let estimated_bytes = estimate_ipc_bytes(&batches);
+    assert!(
+        estimated_bytes >= actual_bytes,
+        "IPC estimate ({estimated_bytes} B) must cover dictionary-replacement wire size ({actual_bytes} B)"
+    );
+}
+
+#[tokio::test]
+async fn test_abort_cancels_in_flight_blob_v2_stage1_pack_before_returning() {
+    use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
+    use std::num::NonZeroUsize;
+
+    let (store, base, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let dir_id = "dir_blob_abort";
+
+    let mut id_field = Field::new("id", DataType::Int32, false);
+    id_field.set_metadata(
+        [(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let blob_field = blob_field_with_options(
+        "blob",
+        true,
+        BlobFieldOptions {
+            inline_size_threshold: Some(4),
+            dedicated_size_threshold: NonZeroUsize::new(8),
+        },
+    );
+    let schema = Arc::new(Schema::new(vec![id_field, blob_field]));
+
+    let config = ShardWriterConfig {
+        shard_id,
+        dir_id: dir_id.to_string(),
+        durable_write: true,
+        max_wal_flush_interval: Some(Duration::from_millis(20)),
+        max_wal_buffer_size: 1,
+        ..Default::default()
+    };
+
+    let writer = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        config,
+        Arc::clone(&schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    // Hold the `.blob` sidecar PUT that Stage 1 triggers inside `finish_blob_pack()`.
+    let (entered_blob_put, release_blob_put) = controls.hold_next_blob_put();
+
+    // 6-byte blob sits between inline (4) and dedicated (8), so `put_no_wait`
+    // buffers it into the shared Blob v2 pack and Stage 1 finalizes the `.blob`
+    // sidecar asynchronously.
+    let mut blobs = BlobArrayBuilder::new(1);
+    blobs.push_bytes(b"packed").unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(blobs.finish().unwrap()),
+        ],
+    )
+    .unwrap();
+    let _ = writer.put_no_wait(vec![batch]).await.unwrap();
+
+    // Wait until Stage 1 is actively suspended inside the `.blob` sidecar PUT.
+    tokio::time::timeout(Duration::from_secs(5), entered_blob_put)
+        .await
+        .expect("Stage 1 must start finish_blob_pack() .blob PUT")
+        .unwrap();
+
+    // `abort()` must cancel and join the spawned Stage-1 task before returning.
+    tokio::time::timeout(Duration::from_secs(5), writer.abort())
+        .await
+        .expect("abort() must not hang on a blocked Stage-1 Blob v2 upload")
+        .unwrap();
+
+    // The `.blob` PUT future must already be dropped (receiver closed) so no
+    // background upload can land after `abort()` returns.
+    assert!(
+        release_blob_put.send(()).is_err(),
+        "Stage-1 Blob v2 upload task was still alive after ShardWriter::abort() returned"
+    );
+}
+
+#[test]
+fn test_wal_encode_buffer_pool_reuses_bounds_and_clears() {
+    use super::pipeline::{PooledWalBytes, SpeculativePool, WalEncodeBufferPool};
+    use tokio::sync::Semaphore;
+
+    // 1 MiB custom semaphore (16 permits of 64 KiB each).
+    let sem = Arc::new(Semaphore::new(16));
+    let pool = WalEncodeBufferPool::new(
+        SpeculativePool::Custom(Arc::clone(&sem)),
+        2,
+        256 * 1024,
+        512 * 1024,
+    );
+    assert_eq!(pool.pooled_len(), 0);
+    assert_eq!(sem.available_permits(), 16);
+
+    // First buffer returns to the pool when its `Bytes` owner drops, charges
+    // exact semaphore permits for its capacity, and is reused for a matching
+    // estimated size without reallocating.
+    let mut buf1 = Vec::with_capacity(128 * 1024);
+    buf1.extend_from_slice(b"hello-wal");
+    let ptr1 = buf1.as_ptr();
+    let bytes1 = PooledWalBytes::into_bytes(buf1, &pool);
+    assert_eq!(bytes1.as_ref(), b"hello-wal");
+    assert_eq!(pool.pooled_len(), 0);
+    drop(bytes1);
+    assert_eq!(pool.pooled_len(), 1);
+    assert!(pool.pooled_capacity_bytes() >= 128 * 1024);
+    assert_eq!(
+        sem.available_permits(),
+        14,
+        "128 KiB buffer must hold 2 permits"
+    );
+
+    // A tiny entry must NOT check out a much larger 128 KiB buffer? Wait:
+    // min_cap = est/2, max_cap = max(256 KiB, 1.25 * est), so test with a
+    // 16 MiB-equivalent cap ratio using a 512 KiB buffer vs 4 KiB estimate.
+    let reused = pool.checkout(128 * 1024);
+    assert_eq!(reused.len(), 0);
+    assert_eq!(reused.as_ptr(), ptr1);
+    assert_eq!(pool.pooled_len(), 0);
+    assert_eq!(
+        sem.available_permits(),
+        16,
+        "checkout releases idle pool permits"
+    );
+
+    // Oversized buffers exceeding `max_single_buffer_cap` are dropped instead
+    // of retained in the pool.
+    let huge = Vec::with_capacity(512 * 1024);
+    drop(PooledWalBytes::into_bytes(huge, &pool));
+    assert_eq!(pool.pooled_len(), 0);
+    assert_eq!(sem.available_permits(), 16);
+
+    // Total pooled capacity cannot exceed `max_total_pooled_bytes` (512 KiB),
+    // and pressure eviction immediately releases permits back to the semaphore.
+    let b1 = Vec::with_capacity(256 * 1024);
+    let b2 = Vec::with_capacity(256 * 1024);
+    let b3 = Vec::with_capacity(256 * 1024);
+    drop(PooledWalBytes::into_bytes(b1, &pool));
+    drop(PooledWalBytes::into_bytes(b2, &pool));
+    drop(PooledWalBytes::into_bytes(b3, &pool));
+    assert_eq!(pool.pooled_len(), 2);
+    assert_eq!(
+        sem.available_permits(),
+        8,
+        "512 KiB pooled must hold 8 permits"
+    );
+
+    pool.evict_bytes(256 * 1024);
+    assert_eq!(pool.pooled_len(), 1);
+    assert_eq!(sem.available_permits(), 12);
+
+    // `clear()` releases all remaining buffers and permits, and a `Bytes`
+    // outliving the pool drops cleanly via its `Weak` reference.
+    pool.clear();
+    assert_eq!(pool.pooled_len(), 0);
+    assert_eq!(sem.available_permits(), 16);
+    let surviving = PooledWalBytes::into_bytes(reused, &pool);
+    drop(pool);
+    drop(surviving);
+    assert_eq!(sem.available_permits(), 16);
+}
+
+#[tokio::test]
+async fn test_multi_shard_global_buffer_pool_bounded_and_charged() {
+    use super::pipeline::{
+        GLOBAL_ENCODE_POOL_MAX_BYTES, GLOBAL_WAL_ENCODE_BUFFER_POOL, GLOBAL_WAL_PIPELINE_BUDGET,
+        WalFlushLoop, WalPipelineConfig, WalPipelineMemoryBudget,
+    };
+    use crate::dataset::mem_wal::manifest::ShardManifestStore;
+    use crate::dataset::mem_wal::util::WatchableOnceCell;
+    use crate::dataset::mem_wal::wal::{
+        TriggerWalFlush, WalAppender, WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig,
+        WriterCursors,
+    };
+    use crate::dataset::mem_wal::write::stats::new_shared_stats;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    let (store, base, _) = failing_memory_store().await;
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    // ~16 MiB single-column batch (same scale as Gatekeeper's 17-shard reproducer).
+    let large_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![1; 4 * 1024 * 1024]))],
+    )
+    .unwrap();
+    let tiny_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(vec![42]))],
+    )
+    .unwrap();
+
+    // Verify 17 idle shards sequentially flushing 16 MiB entries cannot
+    // accumulate unbounded retained capacity outside `GLOBAL_WAL_PIPELINE_BUDGET`.
+    let mut idle_shards = Vec::new();
+    for _ in 0..17 {
+        let shard_id = Uuid::new_v4();
+        let manifest = Arc::new(ShardManifestStore::new(
+            Arc::clone(&store),
+            &base,
+            "pool_repro",
+            shard_id,
+            2,
+        ));
+        let (epoch, _) = manifest.claim_epoch(1).await.unwrap();
+        let appender = Arc::new(WalAppender::with_claimed_epoch(
+            Arc::clone(&store),
+            base.clone(),
+            "pool_repro",
+            shard_id,
+            manifest,
+            epoch,
+            1,
+            WalRetryConfig::default(),
+        ));
+        let flusher = Arc::new(WalFlusher::with_cursors(
+            appender,
+            Arc::new(WriterCursors::new(true)),
+        ));
+        let queue = Arc::new(WalOnlyState::default());
+        let budget =
+            WalPipelineMemoryBudget::for_double_buffer(10 * 1024 * 1024, 1024 * 1024 * 1024);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let wal_loop = WalFlushLoop::new(
+            flusher,
+            None,
+            Some(Arc::clone(&queue)),
+            WalPipelineConfig {
+                flush_interval: Some(Duration::from_secs(60)),
+                max_wal_buffer_size: 10 * 1024 * 1024,
+                memory_budget: budget.clone(),
+            },
+            new_shared_stats(),
+            None,
+            rx,
+        );
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(wal_loop.run(cancel.clone()));
+        queue.push(vec![large_batch.clone()]);
+        let done = WatchableOnceCell::new();
+        let mut reader = done.reader();
+        tx.send(TriggerWalFlush {
+            source: WalFlushSource::NextPending,
+            end_batch_position: 1,
+            done: Some(done),
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), reader.await_value())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(budget.shard_in_flight_bytes(), 0);
+        idle_shards.push((tx, cancel, handle, queue));
+    }
+
+    let retained = GLOBAL_WAL_ENCODE_BUFFER_POOL.pooled_capacity_bytes();
+    assert!(
+        retained <= GLOBAL_ENCODE_POOL_MAX_BYTES,
+        "global pool retained {retained} bytes > cap {GLOBAL_ENCODE_POOL_MAX_BYTES}"
+    );
+    // Every retained byte in the global pool must hold permits from
+    // `GLOBAL_WAL_PIPELINE_BUDGET` (no uncharged retention).
+    let expected_min_permits = retained.div_ceil(64 * 1024);
+    assert!(
+        GLOBAL_WAL_PIPELINE_BUDGET.available_permits() <= 4096 - expected_min_permits,
+        "retained pool bytes ({retained}) were not charged against GLOBAL_WAL_PIPELINE_BUDGET"
+    );
+
+    // A tiny write must NOT check out a 16 MiB buffer from the global pool.
+    let small_buf = GLOBAL_WAL_ENCODE_BUFFER_POOL.checkout(tiny_batch.get_array_memory_size());
+    assert!(
+        small_buf.capacity() <= 256 * 1024,
+        "tiny write unexpectedly checked out oversized buffer capacity={}",
+        small_buf.capacity()
+    );
+
+    for (_tx, cancel, handle, _queue) in idle_shards {
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+    }
+    GLOBAL_WAL_ENCODE_BUFFER_POOL.clear();
+}
+
+#[test]
+fn test_pool_does_not_reuse_undersized_buffer_or_exceed_per_shard_cap() {
+    use super::pipeline::WalPipelineMemoryBudget;
+
+    let mib = 1024 * 1024;
+    let budget = WalPipelineMemoryBudget::with_custom_limits(60 * mib, 128 * mib);
+    let pool = budget.encode_buffer_pool();
+
+    // Case 1 (28 / 28 / 29 MiB): slice 1 returns a 28 MiB buffer to the pool;
+    // slice 2 holds 28 MiB in flight; slice 3 needs 29 MiB. Slice 3 must NOT
+    // check out the undersized 28 MiB buffer (which would double to 56 MiB via
+    // amortized growth) and must keep total shard bytes <= 60 MiB.
+    pool.checkin(Vec::with_capacity(28 * mib));
+    assert_eq!(pool.pooled_len(), 1);
+
+    let r2 = budget.reserve_primary_raw(28 * mib);
+    let mut r3 = budget
+        .try_reserve_speculative_raw(29 * mib)
+        .expect("28 + 29 = 57 MiB fits within 60 MiB cap");
+    let mut v3 = pool.checkout_for_reservation(29 * mib, &mut r3);
+    assert_eq!(
+        v3.capacity(),
+        0,
+        "29 MiB slice must not check out undersized 28 MiB pooled buffer"
+    );
+    assert_eq!(pool.pooled_len(), 1, "28 MiB buffer stays in pool");
+    v3.reserve_exact(29 * mib);
+    assert_eq!(v3.capacity(), 29 * mib);
+    assert_eq!(budget.shard_in_flight_bytes(), 57 * mib);
+    drop((v3, r3));
+
+    // Case 2 (over-cap reuse headroom): a 32 MiB buffer fits 1.25 * 29 MiB and
+    // is within the 32 MiB single-buffer pool cap, but 29 + 32 = 61 MiB > 60 MiB
+    // per-shard cap, so checkout must reject it and leave it untouched in the pool.
+    drop(r2);
+    let r2b = budget.reserve_primary_raw(29 * mib);
+    pool.clear();
+    pool.checkin(Vec::with_capacity(32 * mib));
+    assert_eq!(pool.pooled_len(), 1);
+    let mut r3b = budget
+        .try_reserve_speculative_raw(29 * mib)
+        .expect("29 + 29 = 58 MiB fits within 60 MiB cap");
+    let v3b = pool.checkout_for_reservation(29 * mib, &mut r3b);
+    assert_eq!(
+        v3b.capacity(),
+        0,
+        "checkout must reject pooled buffer whose extra headroom exceeds per-shard cap"
+    );
+    assert_eq!(pool.pooled_len(), 1);
+    assert_eq!(budget.shard_in_flight_bytes(), 58 * mib);
+    drop((v3b, r3b, r2b));
+    pool.clear();
+}
+
+#[test]
+fn test_reused_resident_capacity_stays_fully_charged_under_contention() {
+    use super::pipeline::WalPipelineMemoryBudget;
+
+    let mib = 1024 * 1024;
+    let budget = WalPipelineMemoryBudget::with_custom_limits(64 * mib, 48 * mib);
+    let sem = budget.custom_semaphore_for_test().unwrap();
+    let pool = budget.encode_buffer_pool();
+
+    // Pool holds a 24 MiB buffer (384 permits of 64 KiB).
+    pool.checkin(Vec::with_capacity(24 * mib));
+    assert_eq!(sem.available_permits(), 24 * 16);
+
+    // Reserve 20 MiB (320 permits), then check out the 24 MiB buffer.
+    // `checkout_for_reservation` transfers the 24 MiB permit directly into `r`
+    // before dropping the 20 MiB permit, so a competing thread can NEVER grab
+    // more than the remaining 24 MiB (never 28 MiB).
+    let mut r = budget.try_reserve_speculative_raw(20 * mib).unwrap();
+    let v = pool.checkout_for_reservation(20 * mib, &mut r);
+    assert_eq!(v.capacity(), 24 * mib);
+    assert_eq!(budget.shard_in_flight_bytes(), 24 * mib);
+    assert_eq!(
+        r.global_permit_units(),
+        24 * 16,
+        "reused 24 MiB buffer must carry full 24 MiB global permit charge immediately"
+    );
+    assert_eq!(sem.available_permits(), 24 * 16);
+
+    // Competing acquirer cannot obtain 28 MiB (would breach 48 MiB total cap).
+    assert!(
+        sem.try_acquire_many(28 * 16).is_err(),
+        "must not admit 28 MiB while 24 MiB reused buffer is active in 48 MiB pool"
+    );
+    let other = sem.try_acquire_many(24 * 16).unwrap();
+    assert_eq!(sem.available_permits(), 0);
+    drop(other);
+    drop((v, r));
+    pool.clear();
+    assert_eq!(sem.available_permits(), 48 * 16);
+}

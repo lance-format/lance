@@ -41,8 +41,13 @@ use super::memtable::batch_store::{BatchStore, StoredBatch};
 mod prefetch;
 pub(super) use prefetch::WalReplayReader;
 
+pub(super) mod pipeline;
+
 #[cfg(test)]
 mod lost_ack_tests;
+
+#[cfg(test)]
+mod pipeline_tests;
 
 /// Key for storing writer epoch in Arrow IPC file schema metadata.
 pub const WRITER_EPOCH_KEY: &str = "writer_epoch";
@@ -79,7 +84,7 @@ fn is_fence_error(error: &Error) -> bool {
 
 /// True if `error` is terminal for the writer (either fence kind): the WAL will
 /// never advance, so durability waiters must be woken and later writes rejected.
-fn is_terminal_failure(error: &Error) -> bool {
+pub(super) fn is_terminal_failure(error: &Error) -> bool {
     error.fence_reason().is_some()
 }
 
@@ -546,14 +551,17 @@ pub struct WalOnlyState {
 
 #[derive(Debug, Default)]
 pub struct PendingWalBatches {
-    /// Batches accumulated since the last successful flush. Each entry
-    /// pairs the `RecordBatch` with its memory footprint so we can keep
-    /// `estimated_bytes` accurate when the front of the queue is committed
-    /// after a successful append.
-    batches: Vec<(RecordBatch, usize)>,
+    /// Batches accumulated since the last successful flush. Each entry pairs
+    /// the `RecordBatch` with its memory footprint and whether it terminates
+    /// an atomic `push` write group (`end_of_write`) so WAL slicing never tears
+    /// a multi-batch write across two WAL entries.
+    batches: Vec<(RecordBatch, usize, bool)>,
     /// Sum of memory footprints of batches currently in `batches`. Drives
-    /// the size-based flush trigger.
+    /// backpressure accounting (`queue_bytes`).
     estimated_bytes: usize,
+    /// Monotonic cumulative bytes pushed since the writer was opened. Drives
+    /// size-based flush triggers without drain/push aliasing.
+    total_pushed_bytes: usize,
     /// Cumulative count of batches pushed since the writer was opened.
     /// Drives the monotonic batch positions returned in `WriteResult`.
     next_batch_position: usize,
@@ -570,6 +578,15 @@ pub struct WalOnlySnapshot {
     pub count: usize,
 }
 
+/// A contiguous write-group-aligned slice snapshotted from [`WalOnlyState`]
+/// starting at an arbitrary writer-global batch position (allowing Stage 1
+/// encode-ahead / Stage 2 pipelining ahead of `commit_flushed`).
+#[derive(Debug)]
+pub(super) struct WalOnlySlice {
+    pub(super) batches: Vec<RecordBatch>,
+    pub(super) global_end: usize,
+}
+
 impl WalOnlyState {
     /// Push batches and return the assigned `[start, end)` position range.
     /// Holds the lock for the entire push so position assignment is atomic.
@@ -580,10 +597,12 @@ impl WalOnlyState {
             .expect("WalOnlyState pending mutex poisoned");
         let start = pending.next_batch_position;
         let count = batches.len();
-        for batch in batches.into_iter() {
+        for (i, batch) in batches.into_iter().enumerate() {
             let bytes = batch.get_array_memory_size();
+            let end_of_write = i + 1 == count;
             pending.estimated_bytes += bytes;
-            pending.batches.push((batch, bytes));
+            pending.total_pushed_bytes = pending.total_pushed_bytes.saturating_add(bytes);
+            pending.batches.push((batch, bytes, end_of_write));
         }
         pending.next_batch_position += count;
         start..pending.next_batch_position
@@ -599,9 +618,75 @@ impl WalOnlyState {
             .pending
             .lock()
             .expect("WalOnlyState pending mutex poisoned");
-        let batches: Vec<RecordBatch> = pending.batches.iter().map(|(b, _)| b.clone()).collect();
+        let batches: Vec<RecordBatch> = pending.batches.iter().map(|(b, _, _)| b.clone()).collect();
         let count = batches.len();
         WalOnlySnapshot { batches, count }
+    }
+
+    /// Snapshot a contiguous, write-group-aligned slice starting at writer-global
+    /// position `from_global` up to `target_global_end` (exclusive) and soft byte
+    /// cap `max_bytes`. Always includes at least one complete write group when
+    /// any batch in `[from_global, target_global_end)` is present.
+    pub(super) fn snapshot_from(
+        &self,
+        from_global: usize,
+        target_global_end: usize,
+        max_bytes: usize,
+    ) -> Option<WalOnlySlice> {
+        let pending = self
+            .pending
+            .lock()
+            .expect("WalOnlyState pending mutex poisoned");
+        let head = pending
+            .next_batch_position
+            .saturating_sub(pending.batches.len());
+        let start_global = from_global.max(head);
+        let end_global_limit = target_global_end.min(pending.next_batch_position);
+        if start_global >= end_global_limit {
+            return None;
+        }
+        let start_idx = start_global - head;
+        let end_idx_limit = end_global_limit - head;
+
+        let mut batches = Vec::new();
+        let mut estimated_bytes = 0usize;
+        let mut idx = start_idx;
+        let mut groups_taken = 0usize;
+        while idx < end_idx_limit {
+            // Find the end of the complete write group starting at `idx`.
+            let mut group_end = idx;
+            let mut group_bytes = 0usize;
+            while group_end < pending.batches.len() {
+                let (_, bytes, end_of_write) = &pending.batches[group_end];
+                group_bytes = group_bytes.saturating_add(*bytes);
+                group_end += 1;
+                if *end_of_write {
+                    break;
+                }
+            }
+            if groups_taken > 0
+                && max_bytes > 0
+                && estimated_bytes.saturating_add(group_bytes) > max_bytes
+            {
+                break;
+            }
+            for (batch, _, _) in &pending.batches[idx..group_end] {
+                batches.push(batch.clone());
+            }
+            estimated_bytes = estimated_bytes.saturating_add(group_bytes);
+            idx = group_end;
+            groups_taken += 1;
+            if max_bytes > 0 && estimated_bytes >= max_bytes {
+                break;
+            }
+        }
+        if batches.is_empty() {
+            return None;
+        }
+        Some(WalOnlySlice {
+            batches,
+            global_end: head + idx,
+        })
     }
 
     /// Remove the first `count` batches from the pending queue and decrement
@@ -616,7 +701,11 @@ impl WalOnlyState {
             .lock()
             .expect("WalOnlyState pending mutex poisoned");
         let take = count.min(pending.batches.len());
-        let bytes_removed: usize = pending.batches.drain(0..take).map(|(_, bytes)| bytes).sum();
+        let bytes_removed: usize = pending
+            .batches
+            .drain(0..take)
+            .map(|(_, bytes, _)| bytes)
+            .sum();
         pending.estimated_bytes = pending.estimated_bytes.saturating_sub(bytes_removed);
     }
 
@@ -629,12 +718,21 @@ impl WalOnlyState {
             .unwrap_or(0)
     }
 
-    /// Pending bytes (for size-based flush trigger).
+    /// Pending bytes (for backpressure).
     pub fn queue_bytes(&self) -> usize {
         self.pending
             .lock()
             .ok()
             .map(|p| p.estimated_bytes)
+            .unwrap_or(0)
+    }
+
+    /// Monotonic cumulative bytes pushed since writer open (for size-based flush triggers).
+    pub(crate) fn total_pushed_bytes(&self) -> usize {
+        self.pending
+            .lock()
+            .ok()
+            .map(|p| p.total_pushed_bytes)
             .unwrap_or(0)
     }
 
@@ -672,6 +770,10 @@ pub struct WalFlusher {
     /// Created at construction and recreated after each flush.
     /// Used by backpressure to wait for WAL flushes.
     wal_flush_cell: std::sync::Mutex<Option<WatchableOnceCell<super::write::DurabilityResult>>>,
+    /// Highest durable WAL entry position committed by this writer (`0` if none).
+    /// Updated via `fetch_max(..., Release)` before `advance_durable` so
+    /// `rotate_memtable` reads it lock-free without contending on `WriterState`.
+    last_flushed_wal_entry_position: AtomicU64,
 }
 
 impl WalFlusher {
@@ -695,6 +797,7 @@ impl WalFlusher {
             shard_id,
             flush_tx: None,
             wal_flush_cell: std::sync::Mutex::new(Some(wal_flush_cell)),
+            last_flushed_wal_entry_position: AtomicU64::new(0),
         }
     }
 
@@ -751,10 +854,27 @@ impl WalFlusher {
         self.cursors.advance_durable(global_count);
     }
 
+    /// Seed the highest committed WAL entry position on writer open (post-replay).
+    pub(crate) fn seed_last_flushed_wal_entry_position(&self, position: u64) {
+        self.last_flushed_wal_entry_position
+            .fetch_max(position, Ordering::Release);
+    }
+
+    /// Record a durable WAL entry position. Monotonic (`fetch_max` with Release).
+    pub(crate) fn record_flushed_wal_entry_position(&self, position: u64) {
+        self.last_flushed_wal_entry_position
+            .fetch_max(position, Ordering::Release);
+    }
+
+    /// Highest durable WAL entry position recorded by this flusher.
+    pub(crate) fn last_flushed_wal_entry_position(&self) -> u64 {
+        self.last_flushed_wal_entry_position.load(Ordering::Acquire)
+    }
+
     /// Latch a terminal flush failure and wake every waiter (no cursor will
     /// advance again, so they must observe the error rather than block).
     /// Idempotent: only the first failure is retained.
-    fn mark_terminal_failure(&self, error: &Error) {
+    pub(crate) fn mark_terminal_failure(&self, error: &Error) {
         self.cursors.mark_terminal_failure(error);
     }
 
@@ -776,7 +896,7 @@ impl WalFlusher {
     /// Signal that a WAL flush has completed and create a new cell for the next flush.
     ///
     /// Called after each successful WAL flush to notify backpressure waiters.
-    fn signal_wal_flush_complete(&self) {
+    pub(crate) fn signal_wal_flush_complete(&self) {
         let mut guard = self.wal_flush_cell.lock().unwrap();
         // Signal the current cell
         if let Some(cell) = guard.take() {
@@ -920,6 +1040,10 @@ impl WalFlusher {
         // lifted into the writer's coordinate space before it is published —
         // otherwise a fresh memtable's small local end would be compared against a
         // cursor carrying a previous memtable's larger one.
+        //
+        // Direct `WalFlusher::flush` intentionally leaves writer-state WAL entry
+        // position bookkeeping to the flush pipeline (`WalFlushLoop`), matching
+        // `append_active_without_state_update` in replay tests.
         self.advance_durable(batch_store.global_offset() + end_batch_position);
         self.signal_wal_flush_complete();
 
@@ -947,13 +1071,9 @@ impl WalFlusher {
         let append_result = self.wal_appender.append(snapshot.batches).await?;
         let wal_io_duration = start.elapsed();
 
-        // Append succeeded — remove the flushed batches from the front of the
-        // queue, then advance the writer-global durability cursor so durable
-        // `put_wal_only` callers waiting on their `BatchDurableWatcher` wake.
-        // The queue is strict FIFO with contiguous positions and its front
-        // always sits at the current watermark, so the newly-durable suffix
-        // ends at `durable + count`. Flushes are serialized on the single
-        // handler task, so this read-then-advance cannot race another flush.
+        // Append succeeded — record durable position, remove flushed batches
+        // from the front of the queue, then advance the durability cursor.
+        self.record_flushed_wal_entry_position(append_result.entry_position);
         state.commit_flushed(snapshot.count);
         self.advance_durable(self.durable() + snapshot.count);
 
@@ -1309,9 +1429,20 @@ impl WalAppender {
             target,
             generation,
         )?);
-        let wal_bytes = wal_data.len();
         let num_batches = batches.len();
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
+        self.append_encoded(wal_data, num_batches, num_rows).await
+    }
+
+    /// Persist a pre-serialized Arrow IPC WAL payload at the next available
+    /// WAL position (with conflict resolution, retry, and lost-ack recovery).
+    pub(crate) async fn append_encoded(
+        &self,
+        wal_data: Bytes,
+        num_batches: usize,
+        num_rows: usize,
+    ) -> Result<WalAppendResult> {
+        let wal_bytes = wal_data.len();
 
         let mut position = self.next_entry_position.lock().await;
         let mut pos = self.resolve_append_position(*position).await?;
@@ -1681,7 +1812,7 @@ impl WalTailer {
 
 // --- helpers ---
 
-fn validate_appender_batches(batches: &[RecordBatch]) -> Result<()> {
+pub(super) fn validate_appender_batches(batches: &[RecordBatch]) -> Result<()> {
     if batches.is_empty() {
         return Err(Error::invalid_input(
             "cannot append an empty batch list to WAL",
@@ -1705,12 +1836,100 @@ fn validate_appender_batches(batches: &[RecordBatch]) -> Result<()> {
     Ok(())
 }
 
-fn serialize_appender_batches(
+/// Count recursive Arrow IPC `FieldNode`s, body buffers, and dictionary
+/// columns (each of which may emit a `DictionaryBatch` message on replacement)
+/// for one array node.
+fn count_ipc_nodes_and_buffers(data: &arrow::array::ArrayData) -> (usize, usize, usize) {
+    let mut nodes = 1usize;
+    let mut buffers = data
+        .buffers()
+        .len()
+        .saturating_add(usize::from(data.nulls().is_some()));
+    let mut dict_messages = usize::from(matches!(
+        data.data_type(),
+        arrow_schema::DataType::Dictionary(_, _)
+    ));
+    for child in data.child_data() {
+        let (child_nodes, child_buffers, child_dicts) = count_ipc_nodes_and_buffers(child);
+        nodes = nodes.saturating_add(child_nodes);
+        buffers = buffers.saturating_add(child_buffers);
+        dict_messages = dict_messages.saturating_add(child_dicts);
+    }
+    (nodes, buffers, dict_messages)
+}
+
+/// Upper bound on upfront `Vec::with_capacity` pre-allocation for IPC encoding
+/// so an oversized write never causes an unnecessary upfront allocation spike.
+pub(super) const MAX_IPC_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+
+/// Conservative wire-size estimate for uncompressed Arrow IPC serialization.
+///
+/// Combines:
+/// 1. Slice-aware payload bytes via [`StoredBatch::estimate_batch_size`] (so
+///    zero-copy slices sharing a large parent buffer do not double-count it).
+/// 2. Worst-case 64-byte Arrow IPC buffer alignment padding per buffer
+///    (`arrow_ipc::writer` pads every emitted body buffer to 64 bytes).
+/// 3. Per-batch FlatBuffers `RecordBatch` and `DictionaryBatch` metadata
+///    (`FieldNode` + `Buffer` descriptors, including empty validity descriptors
+///    per field node).
+pub(super) fn estimate_ipc_bytes(batches: &[RecordBatch]) -> usize {
+    const IPC_ALIGNMENT_BYTES: usize = 64;
+    const IPC_SCHEMA_BASE_OVERHEAD_BYTES: usize = 16 * 1024;
+    const IPC_SCHEMA_PER_FIELD_BYTES: usize = 256;
+    const IPC_BATCH_MSG_OVERHEAD_BYTES: usize = 256;
+    // FlatBuffers metadata per FieldNode (16 B FieldNode + up to 16 B validity
+    // Buffer descriptor + vtable/alignment headroom) and per emitted Buffer (16 B
+    // Buffer descriptor + headroom).
+    const IPC_METADATA_PER_NODE_BYTES: usize = 40;
+    const IPC_METADATA_PER_BUFFER_BYTES: usize = 24;
+
+    let schema_fields = batches.first().map_or(0, |b| b.num_columns());
+    let mut total = IPC_SCHEMA_BASE_OVERHEAD_BYTES
+        .saturating_add(schema_fields.saturating_mul(IPC_SCHEMA_PER_FIELD_BYTES));
+
+    for batch in batches {
+        let payload = StoredBatch::estimate_batch_size(batch);
+        let mut nodes = 0usize;
+        let mut buffers = 0usize;
+        let mut dict_messages = 0usize;
+        for col in batch.columns() {
+            let (col_nodes, col_buffers, col_dicts) = count_ipc_nodes_and_buffers(&col.to_data());
+            nodes = nodes.saturating_add(col_nodes);
+            buffers = buffers.saturating_add(col_buffers);
+            dict_messages = dict_messages.saturating_add(col_dicts);
+        }
+        let alignment_padding = buffers.saturating_mul(IPC_ALIGNMENT_BYTES);
+        let metadata_bytes = IPC_BATCH_MSG_OVERHEAD_BYTES
+            .saturating_mul(1usize.saturating_add(dict_messages))
+            .saturating_add(nodes.saturating_mul(IPC_METADATA_PER_NODE_BYTES))
+            .saturating_add(buffers.saturating_mul(IPC_METADATA_PER_BUFFER_BYTES));
+        total = total
+            .saturating_add(payload)
+            .saturating_add(alignment_padding)
+            .saturating_add(metadata_bytes);
+    }
+
+    total
+}
+
+pub(super) fn serialize_appender_batches(
     batches: &[RecordBatch],
     writer_epoch: u64,
     target: Option<&MemTableDataTarget>,
     generation: Option<u64>,
 ) -> Result<Vec<u8>> {
+    let mut buffer = Vec::with_capacity(estimate_ipc_bytes(batches).min(MAX_IPC_PREALLOC_BYTES));
+    serialize_appender_batches_into(&mut buffer, batches, writer_epoch, target, generation)?;
+    Ok(buffer)
+}
+
+pub(super) fn serialize_appender_batches_into(
+    buffer: &mut Vec<u8>,
+    batches: &[RecordBatch],
+    writer_epoch: u64,
+    target: Option<&MemTableDataTarget>,
+    generation: Option<u64>,
+) -> Result<()> {
     let schema = batches[0].schema();
     let mut metadata = schema.metadata().clone();
     // Only the writer sets these keys. Drop any the caller's schema carries.
@@ -1747,9 +1966,15 @@ fn serialize_appender_batches(
         schema.fields().to_vec(),
         metadata,
     ));
-    let mut buffer = Vec::new();
+    buffer.clear();
+    let target_cap = estimate_ipc_bytes(batches).min(MAX_IPC_PREALLOC_BYTES);
+    if buffer.capacity() < target_cap {
+        // Use `reserve_exact` rather than amortized `reserve` so growing a
+        // slightly smaller buffer never doubles capacity past per-shard caps.
+        buffer.reserve_exact(target_cap - buffer.len());
+    }
     {
-        let mut writer = StreamWriter::try_new(&mut buffer, &ipc_schema)
+        let mut writer = StreamWriter::try_new(&mut *buffer, &ipc_schema)
             .map_err(|e| Error::io(format!("failed to create Arrow IPC stream writer: {}", e)))?;
         for batch in batches {
             writer.write(batch).map_err(|e| {
@@ -1760,7 +1985,7 @@ fn serialize_appender_batches(
             .finish()
             .map_err(|e| Error::io(format!("failed to finish WAL IPC stream: {}", e)))?;
     }
-    Ok(buffer)
+    Ok(())
 }
 
 /// Data-less sentinel: an empty-schema Arrow IPC stream with the writer epoch
