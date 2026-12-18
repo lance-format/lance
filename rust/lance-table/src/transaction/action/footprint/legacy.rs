@@ -41,6 +41,7 @@ impl Footprint {
             } => {
                 for fragment in updated_fragments {
                     footprint.restate_with_deletions_added(fragment.id);
+                    footprint.record_deletion_change(read, fragment);
                 }
                 for fragment in deleted_fragment_ids {
                     footprint.remove_fragment(*fragment);
@@ -66,6 +67,7 @@ impl Footprint {
                 }
                 for fragment in updated_fragments {
                     footprint.restate_with_deletions_added(fragment.id);
+                    footprint.record_deletion_change(read, fragment);
                     if moves_rows {
                         footprint.relocate_rows_out_of(fragment.id);
                     }
@@ -222,6 +224,15 @@ impl Footprint {
         self.touch(Part::Overlays(fragment));
         self.touch(Part::RowVersions(fragment));
         self.touch(Part::Deletions(fragment));
+    }
+
+    fn record_deletion_change(&mut self, read: &Manifest, fragment: &Fragment) {
+        if read
+            .fragment_by_id(fragment.id)
+            .is_none_or(|before| before.deletion_file != fragment.deletion_file)
+        {
+            self.did.modified_deletions.insert(fragment.id);
+        }
     }
 
     /// Fragments added with rows that were not in the dataset before. Their

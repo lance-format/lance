@@ -2515,3 +2515,101 @@ fn test_empty_key_assertion_and_key_schema_evolution_conflicts() {
         ConflictCause::Changed(Part::FieldDefinition(A))
     );
 }
+
+#[test]
+fn test_aba_deletion_cycle_conflicts_via_modified_deletions() {
+    let read = table();
+    let v1_delete_frag0 = |at: &Manifest| -> Operation {
+        let mut deleted = at.fragments[0].clone();
+        deleted.deletion_file = Some(deletion_file(1));
+        Operation::Delete {
+            updated_fragments: vec![deleted],
+            deleted_fragment_ids: vec![],
+            predicate: String::new(),
+        }
+    };
+    let restore_frag0 = |at: &Manifest| -> Operation {
+        let mut restored = at.fragments[0].clone();
+        restored.deletion_file = None;
+        Operation::Delete {
+            updated_fragments: vec![restored],
+            deleted_fragment_ids: vec![],
+            predicate: String::new(),
+        }
+    };
+
+    // Pending V2 SetDeletionFile over fragment 0 sees an intermediate SetDeletionFile -> restore cycle.
+    let v2_pending = delete_rows(0);
+    let Verdict::Conflict(v2_conflict) =
+        verdict_over(&read, &v2_pending, &[|_| delete_rows(0), restore_frag0])
+    else {
+        panic!("V2 SetDeletionFile must conflict on ABA deletion cycle");
+    };
+    assert_eq!(
+        v2_conflict.cause,
+        ConflictCause::Changed(Part::Deletions(0))
+    );
+
+    // Pending V2 SetDeletionFile over fragment 0 also sees a V1 Delete -> V1 restore cycle.
+    let Verdict::Conflict(v1_aba_conflict) =
+        verdict_over(&read, &v2_pending, &[v1_delete_frag0, restore_frag0])
+    else {
+        panic!("V2 SetDeletionFile must conflict on V1 delete -> V1 restore ABA cycle");
+    };
+    assert_eq!(
+        v1_aba_conflict.cause,
+        ConflictCause::Changed(Part::Deletions(0))
+    );
+
+    // Pending V1 Update restating fragment 0 also sees the ABA deletion cycle.
+    let v1_pending = Operation::Update {
+        removed_fragment_ids: vec![],
+        updated_fragments: vec![read.fragments[0].clone()],
+        new_fragments: vec![],
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode: Some(UpdateMode::RewriteRows),
+        inserted_rows_filter: None,
+        compacted_sstables: vec![],
+        fields_modified: vec![],
+        mem_wal_dir_id: None,
+        updated_fragment_offsets: None,
+    };
+    let Verdict::Conflict(v1_conflict) =
+        verdict_over(&read, &v1_pending, &[|_| delete_rows(0), restore_frag0])
+    else {
+        panic!("V1 Update restating fragment 0 must conflict on ABA deletion cycle");
+    };
+    assert_eq!(
+        v1_conflict.cause,
+        ConflictCause::Changed(Part::Deletions(0))
+    );
+
+    // Non-conflict guarantees:
+    // 1. Pending V2 SetDeletionFile(0) commutes with a committed V1 column-only RewriteColumns update.
+    let v1_col_only = |at: &Manifest| -> Operation {
+        let mut updated = at.fragments[0].clone();
+        updated.files[1].path = "c-v1-reencoded-0.lance".into();
+        Operation::Update {
+            removed_fragment_ids: vec![],
+            updated_fragments: vec![updated],
+            new_fragments: vec![],
+            fields_for_preserving_frag_bitmap: vec![],
+            update_mode: Some(UpdateMode::RewriteColumns),
+            inserted_rows_filter: None,
+            compacted_sstables: vec![],
+            fields_modified: vec![C as u32],
+            mem_wal_dir_id: None,
+            updated_fragment_offsets: None,
+        }
+    };
+    assert!(matches!(
+        verdict_over(&read, &delete_rows(0), &[v1_col_only]),
+        Verdict::Compatible(_)
+    ));
+
+    // 2. Pending V2 column-only rewrite commutes over an ABA deletion cycle on the same fragment.
+    assert!(matches!(
+        verdict_over(&read, &reencode_c(0), &[|_| delete_rows(0), restore_frag0]),
+        Verdict::Compatible(_)
+    ));
+}
