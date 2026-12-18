@@ -253,6 +253,26 @@ def test_from_pydantic_model_append_mixed_tuple(tmp_path: Path, dtype, pair):
     assert ds.to_table()["result"].to_pylist() == [[1, 2], list(pair)]
 
 
+def test_from_pydantic_model_append_reordered_fields(tmp_path: Path):
+    class Reading(BaseModel):
+        sensor: str
+        score: float
+
+    schema = pa.schema([("score", pa.float32()), ("sensor", pa.string())])
+    ds = lance.write_dataset(
+        pa.table({"score": [1.0], "sensor": ["a"]}, schema), tmp_path
+    )
+    ds = lance.LanceDataset.from_pydantic_model(
+        Reading,
+        [Reading(sensor="b", score=2.5)],
+        tmp_path,
+        mode="append",
+        schema=ds.schema,
+    )
+    expected = pa.table({"score": [1.0, 2.5], "sensor": ["a", "b"]}, schema)
+    assert ds.to_table().equals(expected, check_metadata=True)
+
+
 def test_from_pydantic_model_explicit_nested_tuple_schema(tmp_path: Path):
     from lance.pydantic import Vector
 
