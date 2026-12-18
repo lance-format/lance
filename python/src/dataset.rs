@@ -3070,18 +3070,28 @@ impl Dataset {
         Ok(())
     }
 
-    fn cleanup_frag_reuse_index(&mut self, py: Python<'_>) -> PyResult<()> {
+    #[pyo3(signature = (*, commit_message = None))]
+    fn cleanup_frag_reuse_index(
+        &mut self,
+        py: Python<'_>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         rt().block_on(
             Some(py),
-            lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut new_self),
+            lance::dataset::index::frag_reuse::cleanup_frag_reuse_index_with_transaction_properties(
+                &mut new_self,
+                props,
+            ),
         )?
         .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
-    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None))]
+    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None))]
     #[allow(clippy::too_many_arguments)]
     fn create_index(
         &mut self,
@@ -3092,6 +3102,7 @@ impl Dataset {
         train: Option<bool>,
         storage_options: Option<HashMap<String, String>>,
         kwargs: Option<&Bound<PyDict>>,
+        commit_message: Option<String>,
     ) -> PyResult<PyLance<IndexMetadata>> {
         // An external encoder can release Python while it reads a pinned snapshot.
         if let Some(kwargs) = kwargs
@@ -3343,6 +3354,11 @@ impl Dataset {
 
         // Add fragment_ids and index_uuid support
         let has_fragment_ids = fragment_ids.is_some();
+        if has_fragment_ids && commit_message.is_some() {
+            return Err(PyValueError::new_err(
+                "commit_message cannot be set when fragment_ids is provided because fragment-level index builds are uncommitted; pass commit_message to commit_existing_index_segments instead.",
+            ));
+        }
         if let Some(fragment_ids) = fragment_ids {
             builder = builder.fragments(fragment_ids);
         }
@@ -3351,6 +3367,12 @@ impl Dataset {
         }
         if let Some(progress_handler) = progress_handler.as_ref() {
             builder = builder.progress(progress_handler.progress.clone());
+        }
+        if let Some(message) = commit_message {
+            builder = builder.transaction_properties(HashMap::from([(
+                LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                message,
+            )]));
         }
 
         use std::future::IntoFuture;
@@ -3387,27 +3409,39 @@ impl Dataset {
         Ok(PyLance(merged))
     }
 
+    #[pyo3(signature = (index_name, column, segments, *, commit_message = None))]
     fn commit_existing_index_segments(
         &mut self,
         index_name: &str,
         column: &str,
         segments: &Bound<'_, PyAny>,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let segments = extract_index_segments(segments)?;
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         rt().block_on(
             None,
-            new_self.commit_existing_index_segments(index_name, column, segments),
+            new_self.commit_existing_index_segments_with_transaction_properties(
+                index_name, column, segments, props,
+            ),
         )?
         .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
-    fn drop_index(&mut self, name: &str) -> PyResult<()> {
+    #[pyo3(signature = (name, *, commit_message = None))]
+    fn drop_index(&mut self, name: &str, commit_message: Option<String>) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
-        rt().block_on(None, new_self.drop_index(name))?
-            .infer_error()?;
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
+        rt().block_on(
+            None,
+            new_self.drop_index_with_transaction_properties(name, props),
+        )?
+        .infer_error()?;
         self.ds = Arc::new(new_self);
 
         Ok(())

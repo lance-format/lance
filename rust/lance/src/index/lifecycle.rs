@@ -40,7 +40,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use crate::dataset::index::LanceIndexStoreExt;
-use crate::dataset::transaction::{Operation, ReadVersionState, Transaction};
+use crate::dataset::transaction::{Operation, ReadVersionState, Transaction, TransactionBuilder};
 use crate::dataset::write::{CommitBuilder, CommitDecision, PreparedCommit};
 use crate::index::api::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
 use crate::index::append;
@@ -1870,6 +1870,15 @@ impl DatasetIndexExt for Dataset {
     }
 
     async fn drop_index(&mut self, name: &str) -> Result<()> {
+        self.drop_index_with_transaction_properties(name, None)
+            .await
+    }
+
+    async fn drop_index_with_transaction_properties(
+        &mut self,
+        name: &str,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         // Removal never opens the index, so an index this build cannot read is
         // still droppable - and has to be, since it is otherwise unremovable.
         let indices = load_all_indices_by_name(self, name).await?;
@@ -1877,14 +1886,15 @@ impl DatasetIndexExt for Dataset {
             return Err(Error::index_not_found(format!("name={}", name)));
         }
 
-        let transaction = Transaction::new(
+        let transaction = TransactionBuilder::new(
             self.manifest.version,
             Operation::CreateIndex {
                 new_indices: vec![],
                 removed_indices: indices.clone(),
             },
-            None,
-        );
+        )
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
 
         self.apply_commit(transaction, &Default::default(), &Default::default())
             .await?;
@@ -2129,10 +2139,24 @@ impl DatasetIndexExt for Dataset {
         column: &str,
         segments: Vec<impl IntoIndexSegment + Send>,
     ) -> Result<()> {
+        self.commit_existing_index_segments_with_transaction_properties(
+            index_name, column, segments, None,
+        )
+        .await
+    }
+
+    async fn commit_existing_index_segments_with_transaction_properties(
+        &mut self,
+        index_name: &str,
+        column: &str,
+        segments: Vec<impl IntoIndexSegment + Send>,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         let segments = segments
             .into_iter()
             .map(IntoIndexSegment::into_index_segment)
             .collect::<Result<Vec<_>>>()?;
+        let transaction_properties = transaction_properties.map(Arc::new);
         let commit_config = CommitConfig::default();
         let budget = commit_attempt_budget(&commit_config);
         let attempts = std::sync::atomic::AtomicU32::new(0);
@@ -2148,9 +2172,11 @@ impl DatasetIndexExt for Dataset {
                         std::sync::atomic::Ordering::Relaxed,
                     );
                     let segments = segments.clone();
+                    let transaction_properties = transaction_properties.clone();
                     async move {
-                        let (transaction, requires_unchanged_version) =
+                        let (mut transaction, requires_unchanged_version) =
                             decide_segment_commit(&dataset, index_name, column, segments).await?;
+                        transaction.transaction_properties = transaction_properties;
                         let prepared = PreparedCommit::new(transaction);
                         if requires_unchanged_version {
                             Ok(CommitDecision::PinnedToReadVersion(prepared))
