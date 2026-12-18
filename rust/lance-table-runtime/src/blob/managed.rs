@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use lance_core::{
 };
 use lance_file::blob_ref_summary::{ManagedBlobExtent, ManagedBlobObject};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::{ObjectStore, canonical_storage_scheme};
+use lance_io::object_store::{ObjectStore, canonical_storage_scheme, uri_to_url};
 use lance_io::stream::SendableRecordBatchStream;
 use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
 use object_store::path::Path;
@@ -751,7 +752,13 @@ async fn visit_managed_references(
 /// `None` for primary storage, or `Some(id)` for a registered base. Write the
 /// returned array only to that base, using the same base registry. Reusing
 /// primary-storage objects in a registered base requires a registered base
-/// whose URI matches the dataset URI; otherwise this function returns an error.
+/// whose path is spelled exactly like the dataset URI, or resolves to the same
+/// object store and path with the same effective store params (so a trailing
+/// slash or scheme case is tolerated). With a storage options provider each
+/// base gets its own scoped provider, so only the exact spelling matches.
+/// If several match, a base marked `is_dataset_root` wins, then an exact
+/// spelling, then the lowest ID. If none matches, this function returns an
+/// error.
 ///
 /// ```
 /// # use std::sync::Arc;
@@ -819,12 +826,7 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
         )));
     }
     dataset.view().blob_base_path(target_base_id)?;
-    let primary_base_id = dataset
-        .manifest
-        .base_paths
-        .values()
-        .find(|base| base.path == dataset.uri())
-        .map(|base| base.id);
+    let primary_base_id = target_base_id.and_then(|_| find_primary_base_id(dataset));
     let preserve_base = |source_base_id: Option<u32>| -> Result<Option<u32>> {
         match (source_base_id, target_base_id) {
             (None, Some(target)) => primary_base_id.map(Some).ok_or_else(|| {
@@ -947,4 +949,279 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
         }
     }
     Ok(builder.finish()?.into_parts().1)
+}
+
+/// Find the registered base ID that refers to `dataset`'s primary root.
+///
+/// A base matches when its path is spelled exactly like `dataset.uri()`, or
+/// when its provider-extracted path, store prefix and effective store params
+/// equal the dataset's, so spellings the provider normalizes (a trailing slash,
+/// scheme case, a local path vs `file://`) still match. Store params are part
+/// of the check because base-scoped options, such as an endpoint, can point a
+/// base with the same bucket and path at another store. Among matches, a base
+/// marked `is_dataset_root` wins, then an exact spelling, then the lowest ID.
+fn find_primary_base_id(dataset: &Table) -> Option<u32> {
+    let registry = dataset.session().store_registry();
+    let primary_path = &dataset.state.base;
+    let primary_store_prefix = &dataset.state.object_store.store_prefix;
+    let primary_store_params = dataset.state.store_params_for_base(None);
+
+    let mut best_match: Option<(bool, bool, u32)> = None;
+    for base in dataset.manifest.base_paths.values() {
+        let exact_match = base.path == dataset.uri();
+        let location_match = exact_match || {
+            let Ok(url) = uri_to_url(&base.path) else {
+                continue;
+            };
+            let Some(provider) = registry.get_provider(url.scheme()) else {
+                continue;
+            };
+            let Ok(extracted_path) = provider.extract_path(&url) else {
+                continue;
+            };
+            if &extracted_path != primary_path {
+                continue;
+            }
+            let store_params = dataset.state.store_params_for_base(Some(base));
+            store_params == primary_store_params
+                && matches!(
+                    provider.calculate_object_store_prefix_for_match(
+                        &url,
+                        store_params.storage_options()
+                    ),
+                    Ok(Some(prefix)) if prefix == *primary_store_prefix
+                )
+        };
+        if !location_match {
+            continue;
+        }
+        // Prefer an explicit dataset-root entry, then an exact URI match, then
+        // the smallest base ID for deterministic selection across HashMap order.
+        let candidate = (base.is_dataset_root, exact_match, Reverse(base.id));
+        if best_match.is_none_or(|current| candidate > (current.0, current.1, Reverse(current.2))) {
+            best_match = Some((base.is_dataset_root, exact_match, base.id));
+        }
+    }
+    best_match.map(|(_, _, id)| id)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::types::UInt32Type;
+    use arrow_schema::Schema as ArrowSchema;
+    use lance_core::utils::tempfile::TempDir;
+    use lance_file::version::LanceFileVersion;
+    use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
+    use rstest::rstest;
+    use url::Url;
+
+    use super::*;
+    use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
+    use crate::{InsertBuilder, TableBuilder, WriteParams};
+
+    fn blob_input() -> (ArrowField, RecordBatch) {
+        let field = blob_field_with_options(
+            "blob",
+            true,
+            BlobFieldOptions::default().with_inline_size_threshold(0),
+        );
+        let mut builder = BlobArrayBuilder::new(1);
+        builder.push_bytes(b"hello").unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![field.clone()]));
+        let batch = RecordBatch::try_new(schema, vec![builder.finish().unwrap()]).unwrap();
+        (field, batch)
+    }
+
+    async fn write_with_bases(uri: &str, bases: Vec<BasePath>) -> (Table, ArrowField) {
+        let (field, batch) = blob_input();
+        let params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            initial_bases: Some(bases),
+            ..Default::default()
+        };
+        let table = InsertBuilder::new(uri)
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        (table, field)
+    }
+
+    /// Preserve row 0 of the `blob` column into `target_base_id`.
+    async fn preserve_row0(table: &Table, field: &ArrowField, target: u32) -> Result<ArrayRef> {
+        let field_id = u32::try_from(table.schema().field("blob").unwrap().id).unwrap();
+        let projection = table
+            .schema()
+            .project_preserve_system_columns(&["blob", ROW_ADDR])
+            .unwrap();
+        let batch = table.take(&[0], &projection).await.unwrap();
+        let row_addrs = batch[ROW_ADDR].as_primitive::<UInt64Type>().values();
+        preserve_managed_descriptors(
+            table,
+            field_id,
+            batch["blob"].as_struct(),
+            row_addrs,
+            field,
+            Some(target),
+        )
+        .await
+    }
+
+    fn blob_id(prepared: &ArrayRef) -> u32 {
+        prepared
+            .as_struct()
+            .column_by_name("blob_id")
+            .unwrap()
+            .as_primitive::<UInt32Type>()
+            .value(0)
+    }
+
+    fn base(id: u32, path: impl Into<String>, is_dataset_root: bool) -> BasePath {
+        BasePath::new(id, path.into(), Some(format!("base{id}")), is_dataset_root)
+    }
+
+    #[rstest]
+    #[case::trailing_slash("memory:///ds", "memory:///ds/")]
+    #[case::scheme_case("memory:///ds", "MEMORY:///ds")]
+    #[tokio::test]
+    async fn test_primary_base_matches_normalized_memory_uri(
+        #[case] registered_uri: &str,
+        #[case] open_uri: &str,
+    ) {
+        let (table, field) = write_with_bases(
+            open_uri,
+            vec![
+                base(1, registered_uri, true),
+                base(2, "memory:///other", false),
+            ],
+        )
+        .await;
+        let prepared = preserve_row0(&table, &field, 2).await.unwrap();
+        assert_eq!(blob_id(&prepared), 1);
+    }
+
+    /// The root is registered as an encoded `file://` URL. Opening by plain path
+    /// and by a trailing-slash URL must both resolve to it.
+    #[tokio::test]
+    async fn test_primary_base_matches_local_path_and_file_url() {
+        let root = TempDir::default();
+        let ds_path = root.std_path().join("my ds");
+        std::fs::create_dir_all(&ds_path).unwrap();
+        let other_path = root.std_path().join("other");
+        std::fs::create_dir_all(&other_path).unwrap();
+        let registered = Url::from_file_path(&ds_path).unwrap().to_string();
+        assert!(registered.contains("%20"), "{registered}");
+
+        let (written, field) = write_with_bases(
+            ds_path.to_str().unwrap(),
+            vec![
+                base(1, registered, true),
+                base(
+                    2,
+                    Url::from_file_path(&other_path).unwrap().to_string(),
+                    false,
+                ),
+            ],
+        )
+        .await;
+        let reopened = TableBuilder::from_uri(Url::from_directory_path(&ds_path).unwrap().as_str())
+            .load()
+            .await
+            .unwrap();
+        for table in [&written, &reopened] {
+            let prepared = preserve_row0(table, &field, 2).await.unwrap();
+            assert_eq!(blob_id(&prepared), 1, "opened as {}", table.uri());
+        }
+    }
+
+    /// When several registered bases resolve to the root, a base marked
+    /// `is_dataset_root` wins, then the one spelled like the dataset URI, then
+    /// the lowest ID.
+    #[rstest]
+    #[case::root_flag_over_exact_spelling(
+        vec![(1, "memory:///ds", false), (3, "memory:///ds/", true)],
+        3
+    )]
+    #[case::lowest_id_among_roots(
+        vec![(5, "MEMORY:///ds", true), (3, "memory:///ds/", true)],
+        3
+    )]
+    #[case::exact_spelling_over_lower_id(
+        vec![(1, "memory:///ds/", false), (4, "memory:///ds", false)],
+        4
+    )]
+    #[tokio::test]
+    async fn test_primary_base_tie_break(
+        #[case] roots: Vec<(u32, &str, bool)>,
+        #[case] expected: u32,
+    ) {
+        let mut bases: Vec<_> = roots
+            .into_iter()
+            .map(|(id, path, is_root)| base(id, path, is_root))
+            .collect();
+        bases.push(base(2, "memory:///other", false));
+        let (table, field) = write_with_bases("memory:///ds", bases).await;
+        let prepared = preserve_row0(&table, &field, 2).await.unwrap();
+        assert_eq!(blob_id(&prepared), expected);
+    }
+
+    /// A base-scoped option such as an endpoint makes a base a different store
+    /// even when its path and store prefix match, so only the exact spelling
+    /// may refer to the root.
+    #[tokio::test]
+    async fn test_primary_base_rejects_normalized_base_with_scoped_options() {
+        let (field, batch) = blob_input();
+        let params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(HashMap::from([(
+                        "base_3.aws_endpoint".to_string(),
+                        "http://independent".to_string(),
+                    )])),
+                )),
+                ..Default::default()
+            }),
+            initial_bases: Some(vec![
+                base(1, "memory:///ds", false),
+                base(2, "memory:///other", false),
+                base(3, "memory:///ds/", true),
+            ]),
+            ..Default::default()
+        };
+        let table = InsertBuilder::new("memory:///ds")
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let prepared = preserve_row0(&table, &field, 2).await.unwrap();
+        assert_eq!(blob_id(&prepared), 1);
+    }
+
+    #[tokio::test]
+    async fn test_primary_base_rejects_same_path_on_another_store() {
+        let root = TempDir::default();
+        let ds_path = root.std_path().join("ds");
+        std::fs::create_dir_all(&ds_path).unwrap();
+        let other_path = root.std_path().join("other");
+        std::fs::create_dir_all(&other_path).unwrap();
+        // Same extracted path as the root but on `memory://`, plus a root base
+        // at another location: neither is the dataset's own root.
+        let ds_url_path = Url::from_file_path(&ds_path).unwrap().path().to_string();
+        let (table, field) = write_with_bases(
+            ds_path.to_str().unwrap(),
+            vec![
+                base(1, format!("memory://{ds_url_path}"), true),
+                base(
+                    2,
+                    Url::from_file_path(&other_path).unwrap().to_string(),
+                    true,
+                ),
+            ],
+        )
+        .await;
+        let err = preserve_row0(&table, &field, 2).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("has no registered base"), "{err}");
+    }
 }
