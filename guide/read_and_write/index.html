@@ -1251,7 +1251,9 @@ column.</p>
 <code>decimal_col &lt; 0.055</code>, is compared exactly with the digits as written; it is not
 rounded to the column's scale or converted to a float. A number whose digits as
 written do not fit a 256-bit decimal, such as <code>1e-80</code> or <code>1e200</code>, is not
-supported.</p>
+supported. Arithmetic on plain numbers, such as <code>decimal_col &gt; 0.1 + 0.2</code>, is
+evaluated in floating point first and then compared as the shortest decimal
+that rounds to the result.</p>
 <p>For timestamp columns, the precision can be specified as a number in the type
 parameter. Microsecond precision (6) is the default.</p>
 <table>
