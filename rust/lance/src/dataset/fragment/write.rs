@@ -8,8 +8,8 @@ use lance_table_runtime::fragment::FragmentCreateBuilder as RuntimeFragmentCreat
 
 use crate::dataset::WriteParams;
 use crate::dataset::write::{DataFusionWriteSource, into_runtime_write_params};
-
-pub(crate) use lance_table_runtime::fragment::generate_random_filename;
+#[cfg(test)]
+use lance_table_runtime::fragment::generate_random_filename;
 
 /// Builder for writing a new fragment.
 ///

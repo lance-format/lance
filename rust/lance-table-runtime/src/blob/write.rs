@@ -564,21 +564,21 @@ impl BlobPreprocessor {
         self
     }
 
-    /// Create a preprocessor using a MemWAL generation's shared blob IDs.
+    /// Create a preprocessor that writes a MemWAL generation's Blob v2 payloads
+    /// as managed objects under `{managed_root}/_blobs/` referencing `managed_base_id`.
     #[doc(hidden)]
     pub fn for_mem_wal(
         object_store: ObjectStore,
-        data_dir: Path,
-        data_file_key: String,
+        managed_base_id: u32,
+        managed_root: Path,
         schema: &lance_core::datatypes::Schema,
         source_store_registry: Arc<ObjectStoreRegistry>,
         source_store_params: ObjectStoreParams,
-        blob_id_allocator: BlobIdAllocator,
     ) -> Result<Self> {
         let mut preprocessor = Self::new(
             object_store,
-            data_dir,
-            data_file_key,
+            managed_root.clone(),
+            String::new(),
             schema,
             None,
             true,
@@ -588,8 +588,7 @@ impl BlobPreprocessor {
             None,
         )?;
         preprocessor.summary = None;
-        preprocessor.blob_id_allocator = blob_id_allocator;
-        Ok(preprocessor)
+        Ok(preprocessor.with_managed_base(Some(managed_base_id), managed_root))
     }
 
     fn blob_writer_with_metadata(
@@ -788,6 +787,11 @@ impl BlobPreprocessor {
                             )
                             .await?;
                         output.push(descriptor)?;
+                    } else if self.managed_base.is_some() {
+                        return Err(Error::invalid_input(format!(
+                            "Blob field '{}' row {row} carries a Packed sidecar descriptor (blob_id={id}), which cannot be written into a managed-blob output without registered write sources",
+                            field.name()
+                        )));
                     } else {
                         output.push_packed(id, BlobRange { offset, size })?;
                     }
@@ -797,6 +801,13 @@ impl BlobPreprocessor {
                         return Err(Error::invalid_input(format!(
                             "Blob field '{}' row {row} must register existing Dedicated payloads as a write source",
                             field.name()
+                        )));
+                    }
+                    if self.managed_base.is_some() {
+                        return Err(Error::invalid_input(format!(
+                            "Blob field '{}' row {row} carries a Dedicated sidecar descriptor (blob_id={}), which cannot be written into a managed-blob output without registered write sources",
+                            field.name(),
+                            blob_ids.value(row)
                         )));
                     }
                     output.push_dedicated(blob_ids.value(row), sizes.value(row))?;

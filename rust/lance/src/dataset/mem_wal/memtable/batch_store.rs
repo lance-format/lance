@@ -53,7 +53,6 @@ use arrow_schema::DataType;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::dataset::blob::BlobPreprocessor;
-use crate::dataset::mem_wal::MemTableDataTarget;
 
 #[derive(Default)]
 pub(crate) struct BlobPreprocessorState {
@@ -285,9 +284,6 @@ pub struct BatchStore {
     /// particular store.
     global_offset: usize,
 
-    /// Final generation/data-file identity for batches in this store.
-    target: Option<MemTableDataTarget>,
-
     /// The memtable generation these batches belong to. Recorded in each WAL
     /// entry so replay keeps the writer's generation boundaries, even if the
     /// shard is reopened with a different size limit.
@@ -335,13 +331,12 @@ impl BatchStore {
     /// batch sequence. Used by `freeze_memtable` for every memtable after the
     /// first; the first starts at 0.
     pub fn with_capacity_at(capacity: usize, global_offset: usize) -> Self {
-        Self::with_capacity_at_target(capacity, global_offset, None, 0)
+        Self::with_capacity_at_generation(capacity, global_offset, 0)
     }
 
-    pub(crate) fn with_capacity_at_target(
+    pub(crate) fn with_capacity_at_generation(
         capacity: usize,
         global_offset: usize,
-        target: Option<MemTableDataTarget>,
         generation: u64,
     ) -> Self {
         assert!(capacity > 0, "capacity must be > 0");
@@ -362,7 +357,6 @@ impl BatchStore {
             retained_bytes: AtomicUsize::new(0),
             retained_buffers: Mutex::new(HashSet::new()),
             global_offset,
-            target,
             generation,
             blob_preprocessor: AsyncMutex::new(BlobPreprocessorState::default()),
         }
@@ -662,10 +656,6 @@ impl BatchStore {
     #[inline]
     pub fn global_offset(&self) -> usize {
         self.global_offset
-    }
-
-    pub(crate) fn target(&self) -> Option<&MemTableDataTarget> {
-        self.target.as_ref()
     }
 
     pub(crate) fn blob_preprocessor(&self) -> &AsyncMutex<BlobPreprocessorState> {
