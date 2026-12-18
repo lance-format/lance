@@ -9,6 +9,7 @@ import shutil
 import signal
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -19,6 +20,7 @@ import numpy as np
 import psutil
 import pyarrow as pa
 import pytest
+from lance_namespace import DescribeTableResponse, LanceNamespace
 
 torch = pytest.importorskip("torch")
 
@@ -80,6 +82,82 @@ def test_multiprocess_loading(temp_lance_dataset, capsys, num_workers):
 
     # Validate complete dataset loading
     assert total_samples == 96, "Should load all samples"
+
+
+@pytest.mark.parametrize(
+    "num_workers,dataset_options",
+    [
+        pytest.param(0, None, id="in-process"),
+        pytest.param(2, None, id="spawn"),
+        pytest.param(0, {"asof": datetime.max}, id="as-of"),
+    ],
+)
+def test_safe_loader_reads_construction_snapshot(
+    tmp_path, num_workers, dataset_options
+):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": [0, 1, 2, 3]}), uri)
+    dataset = SafeLanceDataset(uri, dataset_options=dataset_options)
+
+    lance.write_dataset(pa.table({"id": [10, 11]}), uri, mode="overwrite")
+
+    loader = get_safe_loader(
+        dataset, batch_size=2, num_workers=num_workers, persistent_workers=False
+    )
+    assert len(dataset) == 4
+    assert [value for batch in loader for value in batch["id"].tolist()] == [0, 1, 2, 3]
+    fresh = SafeLanceDataset(uri)
+    assert len(fresh) == 2
+    assert fresh.__getitems__([0, 1]) == [{"id": 10}, {"id": 11}]
+
+
+class _LocalSnapshotNamespace(LanceNamespace):
+    def __init__(self, location):
+        self.location = str(location)
+
+    def namespace_id(self):
+        return "safe-lance-dataset-snapshot-test"
+
+    def describe_table(self, request):
+        return DescribeTableResponse(
+            location=self.location, storage_options={"test_credential": "vended"}
+        )
+
+
+@pytest.mark.parametrize("via_namespace", [False, True], ids=["uri", "namespace"])
+def test_safe_lance_dataset_preserves_tagged_branch_snapshot(tmp_path, via_namespace):
+    uri = tmp_path / "data.lance"
+    main = lance.write_dataset(pa.table({"id": [0]}), uri)
+    branch = main.create_branch("train")
+    branch = lance.write_dataset(pa.table({"id": [1]}), branch, mode="overwrite")
+    main = lance.write_dataset(pa.table({"id": [2]}), main, mode="overwrite")
+    assert main.version == branch.version
+
+    main.tags.create("training-data", ("train", branch.version))
+    options = {
+        "version": "training-data",
+        "storage_options": {"scheduler_error_mode": "fail_fast"},
+    }
+    if via_namespace:
+        options.update(
+            namespace_client=_LocalSnapshotNamespace(uri), table_id=["training"]
+        )
+        uri = None
+    dataset = SafeLanceDataset(uri, dataset_options=options)
+    main.tags.update("training-data", ("main", main.version))
+
+    assert dataset[0] == {"id": 1}
+    assert dataset._ds.initial_storage_options["scheduler_error_mode"] == "fail_fast"
+    if via_namespace:
+        assert dataset._ds.storage_options_accessor.has_provider()
+    assert options["version"] == "training-data"
+    assert SafeLanceDataset(uri, dataset_options=options)[0] == {"id": 2}
+
+    # Even if the parent already read from the dataset, spawned workers
+    # must open their own handle to the original snapshot.
+    restored = pickle.loads(pickle.dumps(dataset))
+    assert restored._ds is None
+    assert restored[0] == {"id": 1}
 
 
 def _creator_failure():
