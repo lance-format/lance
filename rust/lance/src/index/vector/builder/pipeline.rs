@@ -2990,10 +2990,10 @@ pub(in crate::index::vector) mod tests {
             ))
             .await
         } else {
-            check_join_storage::<FlatIndex, _>(
+            Box::pin(check_join_storage::<FlatIndex, _>(
                 lance_index::vector::sq::ScalarQuantizer::with_bounds(8, 8, 0.0..25.0),
                 (),
-            )
+            ))
             .await
         }
     }
