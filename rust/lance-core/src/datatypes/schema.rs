@@ -1646,14 +1646,22 @@ impl Projection {
                 // IDs. Select the physical blob and its ancestors, not a descriptor child.
                 return Some(fields);
             }
-            // Past a map, the rest of the path is map keys, such as `k` in
-            // `m['k']`, which the planner writes as the path `m.k`. A key can
-            // also match a map child, as `entries` in `m['entries'].x` on a map
-            // whose value has no field `x`: the prefix then resolves into the
-            // map and the rest names no field. A key is not a field, so the
-            // innermost map is read as a whole.
-            let map = fields.iter().rposition(|f| f.logical_type.is_map())?;
-            Some(fields[..=map].to_vec())
+            // Past a map the rest of the path is a key lookup, read below.
+            fields
+                .iter()
+                .any(|f| f.logical_type.is_map())
+                .then_some(fields)
+        });
+        // A map is read as a whole: the rest of a path through it is a key
+        // lookup, such as `m.k` for `m['k']`, and a lookup needs the keys and
+        // the values even when the key spells a child, as `m['entries'].key`
+        // spells `m.entries.key`. The outermost map is read, as `Field::project`
+        // does.
+        let fields = fields.map(|mut fields| {
+            if let Some(map) = fields.iter().position(|f| f.logical_type.is_map()) {
+                fields.truncate(map + 1);
+            }
+            fields
         });
         if let Some(fields) = fields {
             self.field_ids.extend(fields.iter().map(|f| f.id));
@@ -2226,6 +2234,11 @@ mod tests {
     #[case::in_struct("s.m", "s.m.k")]
     #[case::key_named_like_entries("ms", "ms.entries.x")]
     #[case::key_named_like_entries_in_struct("s.ms", "s.ms.entries.x")]
+    // `ms['entries'].x` on a value with field `x`, and `m['entries'].key`,
+    // spell real paths through the map but are lookups all the same.
+    #[case::key_spells_value_child("ms", "ms.entries.value.x")]
+    #[case::key_spells_map_key("m", "m.entries.key")]
+    #[case::key_spells_map_key_in_struct("s.ms", "s.ms.entries.key")]
     fn test_map_key_path_projects_map(#[case] map_path: &str, #[case] key_path: &str) {
         let entries = ArrowField::new(
             "entries",
@@ -2280,11 +2293,12 @@ mod tests {
             schema.project(&[map_path]).unwrap()
         );
 
-        // A path to a real child of the map selects only that child.
-        let value_path = format!("{map_path}.entries.value");
-        let value = schema.project(&[value_path.as_str()]).unwrap();
-        assert!(value.field(&value_path).is_some());
-        assert!(value.field(&format!("{map_path}.entries.key")).is_none());
+        // Selecting by id still names only the field: dropping a map child
+        // uses it.
+        let key_id = schema.field(&format!("{map_path}.entries.key")).unwrap().id;
+        let key = schema.project_by_ids(&[key_id], true);
+        assert!(key.field(&format!("{map_path}.entries.key")).is_some());
+        assert!(key.field(&format!("{map_path}.entries.value")).is_none());
 
         // A path past a struct field still has to name a field.
         let missing = format!("s.missing.{}", key_path);

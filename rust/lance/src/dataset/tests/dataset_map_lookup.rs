@@ -136,7 +136,8 @@ async fn test_map_key_lookup_in_add_columns() {
     assert_eq!(int32_column(&batch, "k"), vec![Some(1), Some(2), None]);
 }
 
-/// Row: `{entries: {x: 1, y: 2}, k: {x: 3, y: 4}}`, in a map named with the
+/// Row: `{entries: {x: 1, y: 2, key: 5}, k: {x: 3, y: 4, key: 6}}`, in a map
+/// named with the
 /// `entries`, `key` and `value` field names Lance writes.
 async fn struct_map_dataset() -> Dataset {
     use arrow_array::builder::{MapFieldNames, StructBuilder};
@@ -145,6 +146,7 @@ async fn struct_map_dataset() -> Dataset {
     let value_fields = Fields::from(vec![
         ArrowField::new("x", DataType::Int32, true),
         ArrowField::new("y", DataType::Int32, true),
+        ArrowField::new("key", DataType::Int32, true),
     ]);
     let names = MapFieldNames {
         entry: "entries".to_string(),
@@ -156,7 +158,7 @@ async fn struct_map_dataset() -> Dataset {
         StringBuilder::new(),
         StructBuilder::from_fields(value_fields, 2),
     );
-    for (key, x, y) in [("entries", 1, 2), ("k", 3, 4)] {
+    for (key, x, y, z) in [("entries", 1, 2, 5), ("k", 3, 4, 6)] {
         builder.keys().append_value(key);
         let values = builder.values();
         values
@@ -167,6 +169,10 @@ async fn struct_map_dataset() -> Dataset {
             .field_builder::<Int32Builder>(1)
             .unwrap()
             .append_value(y);
+        values
+            .field_builder::<Int32Builder>(2)
+            .unwrap()
+            .append_value(z);
         values.append(true);
     }
     builder.append(true).unwrap();
@@ -209,6 +215,32 @@ async fn test_map_key_named_like_entries_field() {
         .unwrap();
     assert_eq!(int32_column(&batch, "x"), vec![Some(1)]);
     assert_eq!(int32_column(&batch, "y"), vec![Some(4)]);
+}
+
+/// `m['entries'].key` spells the map's own key path `m.entries.key`, but it is
+/// a lookup, so `add_columns` reads the whole map to evaluate it.
+#[tokio::test]
+async fn test_map_key_lookup_spelling_a_map_child_in_add_columns() {
+    let mut dataset = struct_map_dataset().await;
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![(
+                "z".to_string(),
+                "m['entries'].key".to_string(),
+            )]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let batch = dataset
+        .scan()
+        .project(&["z"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(int32_column(&batch, "z"), vec![Some(5)]);
 }
 
 /// A path to a real child of a map, unlike a key lookup, names that child:
