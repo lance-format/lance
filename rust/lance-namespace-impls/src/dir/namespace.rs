@@ -444,6 +444,16 @@ impl LanceNamespace for DirectoryNamespace {
         let (reader, _num_rows) =
             Self::ipc_reader_from_request_data(&request_data, "create_table")?;
 
+        // A deregistered table keeps its data at this location but stays hidden,
+        // so no create mode may claim it: `exist_ok` would report a table that
+        // cannot be loaded, and `overwrite` would replace the retained data.
+        if status.is_deregistered {
+            return Err(NamespaceError::TableAlreadyExists {
+                message: format!("{} (location holds a deregistered table)", table_name),
+            }
+            .into());
+        }
+
         let table_exists = status.exists && self.table_has_actual_manifests(&table_name).await?;
         if table_exists {
             match create_mode {

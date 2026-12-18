@@ -1046,6 +1046,55 @@ async fn test_create_table_v1_mode_honors_mode() {
 }
 
 #[tokio::test]
+async fn test_create_table_v1_rejects_deregistered_table_in_every_mode() {
+    use lance_namespace::models::{CreateTableRequest, DeregisterTableRequest, TableExistsRequest};
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let create = |mode: Option<&str>| {
+        let mut request = CreateTableRequest::new();
+        request.id = Some(vec!["test_table".to_string()]);
+        request.mode = mode.map(str::to_string);
+        namespace.create_table(
+            request,
+            bytes::Bytes::from(create_single_row_test_ipc_data()),
+        )
+    };
+
+    let mut request = CreateTableRequest::new();
+    request.id = Some(vec!["test_table".to_string()]);
+    namespace
+        .create_table(
+            request,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    let mut deregister = DeregisterTableRequest::new();
+    deregister.id = Some(vec!["test_table".to_string()]);
+    namespace.deregister_table(deregister).await.unwrap();
+
+    let table_uri = temp_dir.join("test_table.lance");
+    let table_uri = table_uri.to_str().unwrap();
+    for mode in [None, Some("create"), Some("exist_ok"), Some("overwrite")] {
+        let err = create(mode).await.unwrap_err();
+        assert!(err.to_string().contains("deregistered"), "{mode:?}: {err}");
+
+        // The retained data is untouched and the table stays hidden.
+        let dataset = Dataset::open(table_uri).await.unwrap();
+        assert_eq!(dataset.version().version, 1, "{mode:?}");
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 2, "{mode:?}");
+        let mut exists = TableExistsRequest::new();
+        exists.id = Some(vec!["test_table".to_string()]);
+        assert!(namespace.table_exists(exists).await.is_err(), "{mode:?}");
+    }
+}
+
+#[tokio::test]
 async fn test_merge_insert_into_declared_table_v1_mode_creates_table() {
     use lance_namespace::models::{
         DeclareTableRequest, DescribeTableRequest, ListTablesRequest, MergeInsertIntoTableRequest,
