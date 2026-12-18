@@ -925,7 +925,9 @@ pub async fn transform_blob_v2_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
+    use crate::blob::{
+        BlobArrayBuilder, BlobFieldOptions, blob_field_with_options, preserve_managed_descriptors,
+    };
     use crate::{InsertBuilder, TableBuilder, WriteParams};
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::ROW_ADDR;
