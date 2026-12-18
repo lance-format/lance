@@ -4019,14 +4019,13 @@ impl Dataset {
     /// call [optimize::compact_files()] to rewrite the data without the removed columns and
     /// then call [cleanup::cleanup_old_versions()] to remove the old files.
     /// The schema a [`Self::drop_columns`] of `columns` would project to,
-    /// with every validation that drop performs and no mutation of its own.
+    /// validated against the manifest without modifying the dataset.
     ///
     /// For a caller that must not write anything until the whole projection
     /// is known to be valid against this revision.
     ///
-    /// The one check left to [`Self::drop_columns`] is its refusal to drop a
-    /// primary key column on a table with a MemWAL attached, which needs an
-    /// index read.
+    /// [`Self::drop_columns`] also checks the MemWAL index before committing.
+    /// It refuses to drop primary keys or columns used for sharding.
     pub fn plan_drop_columns(&self, columns: &[&str]) -> Result<Schema> {
         schema_evolution::plan_drop_columns(self, columns)
     }
