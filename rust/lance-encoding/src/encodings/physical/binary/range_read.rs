@@ -8,7 +8,15 @@ use lance_core::{Error, Result};
 
 use super::{BinaryMiniBlockDecompressor, BinaryMiniBlockLayout};
 use crate::{
-    EncodingsIo, buffer::LanceBuffer, compression::MiniBlockDecompressor, data::DataBlock,
+    EncodingsIo,
+    buffer::LanceBuffer,
+    compression::MiniBlockDecompressor,
+    data::DataBlock,
+    decoder::{PageEncoding, PageInfo},
+    format::metadata::{
+        RepDefLayer, compressive_encoding::Compression, full_zip_layout::Details,
+        page_layout::Layout,
+    },
 };
 
 // This is an optional fast path. Wider offset tables keep the ordinary reader.
@@ -64,6 +72,78 @@ impl std::fmt::Debug for PreparedBinaryValue {
 }
 
 impl PreparedBinaryValue {
+    /// Prepare the payload of a plain single-value full-zip page from its
+    /// length prefix. Used by bounded reads of single-row FST dictionaries.
+    #[doc(hidden)]
+    pub async fn try_from_plain_full_zip(
+        page: &PageInfo,
+        io: Arc<dyn EncodingsIo>,
+    ) -> Result<Option<Self>> {
+        let PageEncoding::Structural(layout) = &page.encoding else {
+            return Ok(None);
+        };
+        let Some(Layout::FullZipLayout(layout)) = &layout.layout else {
+            return Ok(None);
+        };
+        let Some(Details::BitsPerOffset(bits @ (32 | 64))) = layout.details else {
+            return Ok(None);
+        };
+        let Some(Compression::Variable(variable)) = layout
+            .value_compression
+            .as_ref()
+            .and_then(|codec| codec.compression.as_ref())
+        else {
+            return Ok(None);
+        };
+        if page.num_rows != 1
+            || layout.num_items != 1
+            || layout.num_visible_items != 1
+            || layout.bits_rep != 0
+            || layout.bits_def != 0
+            || layout.layers != [RepDefLayer::RepdefAllValidItem as i32]
+            || !matches!(variable.offsets.as_deref().and_then(|codec| codec.compression.as_ref()), Some(Compression::Flat(flat)) if matches!(flat.bits_per_value, 32 | 64))
+        {
+            return Ok(None);
+        }
+        let &(start, size) = page.buffer_offsets_and_sizes.first().ok_or_else(|| {
+            Error::corrupt_file_named("full-zip binary", "value buffer is missing")
+        })?;
+        let header_bytes = u64::from(bits / 8);
+        let end = start
+            .checked_add(size)
+            .filter(|_| size >= header_bytes)
+            .ok_or_else(|| {
+                Error::corrupt_file_named("full-zip binary", "invalid value buffer bounds")
+            })?;
+        let header_end = start + header_bytes;
+        let header = io
+            .submit_request(vec![start..header_end], page.priority)
+            .await?;
+        let len = match header.as_slice() {
+            [header] if header_bytes == 4 && header.len() == 4 => {
+                u32::from_le_bytes(header[..].try_into().unwrap()) as u64
+            }
+            [header] if header_bytes == 8 && header.len() == 8 => {
+                u64::from_le_bytes(header[..].try_into().unwrap())
+            }
+            _ => {
+                return Err(Error::corrupt_file_named(
+                    "full-zip binary",
+                    "short length prefix",
+                ));
+            }
+        };
+        if len != end - header_end {
+            // A legacy padded layout or unsupported framing needs its ordinary decoder.
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            range: header_end..end,
+            io,
+            priority: page.priority,
+        }))
+    }
+
     /// Length of the binary value, available without reading its payload.
     pub fn len(&self) -> u64 {
         self.range.end - self.range.start
@@ -147,6 +227,78 @@ impl PreparedBinaryValue {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod full_zip_tests {
+    use std::sync::Mutex;
+
+    use futures::future::{BoxFuture, ready};
+
+    use super::*;
+    use crate::format::metadata::{CompressiveEncoding, Flat, FullZipLayout, PageLayout, Variable};
+
+    #[derive(Debug)]
+    struct RecordingIo {
+        bytes: Bytes,
+        requests: Mutex<Vec<Range<u64>>>,
+    }
+
+    impl EncodingsIo for RecordingIo {
+        fn submit_request(
+            &self,
+            ranges: Vec<Range<u64>>,
+            _priority: u64,
+        ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+            let buffers = ranges
+                .iter()
+                .map(|range| self.bytes.slice(range.start as usize..range.end as usize))
+                .collect();
+            self.requests.lock().unwrap().extend(ranges);
+            Box::pin(ready(Ok(buffers)))
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_full_zip_sizes_one_binary_value_without_reading_it() {
+        let io = Arc::new(RecordingIo {
+            bytes: Bytes::from_static(b"\x04\0\0\0abcd"),
+            requests: Mutex::default(),
+        });
+        let page = PageInfo {
+            num_rows: 1,
+            priority: 0,
+            encoding: PageLayout {
+                layout: Some(Layout::FullZipLayout(FullZipLayout {
+                    details: Some(Details::BitsPerOffset(32)),
+                    num_items: 1,
+                    num_visible_items: 1,
+                    value_compression: Some(CompressiveEncoding {
+                        compression: Some(Compression::Variable(Box::new(Variable {
+                            offsets: Some(Box::new(CompressiveEncoding {
+                                compression: Some(Compression::Flat(Flat { bits_per_value: 64 })),
+                            })),
+                        }))),
+                    }),
+                    layers: vec![RepDefLayer::RepdefAllValidItem as i32],
+                    ..Default::default()
+                })),
+            }
+            .into(),
+            buffer_offsets_and_sizes: Arc::from([(0, 8)]),
+        };
+        let value = PreparedBinaryValue::try_from_plain_full_zip(&page, io.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(value.len(), 4);
+        assert_eq!(*io.requests.lock().unwrap(), vec![0..4]);
+        assert_eq!(
+            value.read_slices(&[2..4]).await.unwrap(),
+            vec![Bytes::from_static(b"cd")]
+        );
+        assert_eq!(*io.requests.lock().unwrap(), vec![0..4, 6..8]);
     }
 }
 

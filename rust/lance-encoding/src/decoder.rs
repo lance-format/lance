@@ -276,6 +276,11 @@ use crate::{BufferScheduler, EncodingsIo, SubmittedIoRequest};
 pub(crate) mod byte_views;
 pub use byte_views::schema as byte_view_schema;
 mod late_reads;
+mod reservation;
+
+#[doc(hidden)]
+pub use reservation::retain_batch_reservation;
+use reservation::run_batch_decode;
 
 pub(crate) use late_reads::LateReadGuard;
 use late_reads::{Charge, LateWindow};
@@ -2677,7 +2682,11 @@ impl<T: RootDecoderType> BatchDecodeIterator<T> {
             self.root_decoder.view_schema(),
         )?;
 
-        Ok(Some(batch))
+        let reservation = self
+            ._io_keepalive
+            .as_ref()
+            .and_then(|io| io.decode_reservation());
+        Ok(Some(retain_batch_reservation(batch, reservation)?))
     }
 }
 
@@ -3144,16 +3153,17 @@ impl StructuralBatchDecodeStream {
             let spawn_batch_decode_tasks = slf.spawn_batch_decode_tasks;
             let has_variable_width = slf.has_variable_width;
             let view_schema = slf.root_decoder.view_schema();
+            let reservation = slf
+                ._io_keepalive
+                .as_ref()
+                .and_then(|io| io.decode_reservation());
             let task = async move {
-                let (batch, data_size) = if spawn_batch_decode_tasks {
-                    lance_core::utils::tokio::spawn(async move {
-                        next_task.into_batch(emitted_batch_size_warning, view_schema)
-                    })
-                    .await
-                    .map_err(|err| Error::wrapped(err.into()))??
-                } else {
-                    next_task.into_batch(emitted_batch_size_warning, view_schema)?
-                };
+                let (batch, data_size) = run_batch_decode(
+                    move || next_task.into_batch(emitted_batch_size_warning, view_schema),
+                    reservation,
+                    spawn_batch_decode_tasks,
+                )
+                .await?;
                 // Dictionary blocks can expand when materialized as Arrow
                 // strings. Budget the buffers handed to the consumer instead
                 // of the smaller intermediate representation.
@@ -3232,7 +3242,7 @@ impl StructuralBatchDecodeStream {
             let view_schema = slf.root_decoder.view_schema();
             let result = next_task
                 .into_batch(emitted_batch_size_warning, view_schema)
-                .map(|(batch, data_size)| {
+                .and_then(|(batch, data_size)| {
                     if slf.batch_size_bytes.is_some() {
                         let data_size = if slf.has_variable_width {
                             batch
@@ -3255,7 +3265,11 @@ impl StructuralBatchDecodeStream {
                                 .store(next.max(1), Ordering::Relaxed);
                         }
                     }
-                    batch
+                    let reservation = slf
+                        ._io_keepalive
+                        .as_ref()
+                        .and_then(|io| io.decode_reservation());
+                    retain_batch_reservation(batch, reservation)
                 });
             Some((result, slf))
         })
@@ -4035,6 +4049,12 @@ async fn create_scheduler_decoder(
     let is_range_request = matches!(&requested_rows, RequestedRows::Ranges(_));
 
     let is_structural = column_infos[0].is_structural();
+    let admitted_io = config.io.decode_reservation().map(|_| config.io.clone());
+    if admitted_io.is_some() && !is_structural {
+        return Err(Error::not_supported(
+            "pre-admitted decoding requires structural encoding",
+        ));
+    }
     let spawn_structural_batch_decode_tasks = should_spawn_structural_batch_decode_tasks(
         is_range_request,
         num_rows,
@@ -4117,7 +4137,7 @@ async fn create_scheduler_decoder(
             spawn_structural_batch_decode_tasks,
             config.batch_size_bytes,
             config.decoder_config.batch_size_bytes_mode,
-            None,
+            admitted_io,
         )
         .into_stream_with_probe(is_range_request && filter.is_noop()));
     }
@@ -4142,7 +4162,7 @@ async fn create_scheduler_decoder(
             spawn_structural_batch_decode_tasks,
             config.batch_size_bytes,
             config.decoder_config.batch_size_bytes_mode,
-            None,
+            admitted_io,
         )
         .into_stream_with_probe(probe_width)
     } else {
