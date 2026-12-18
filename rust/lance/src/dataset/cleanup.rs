@@ -53,6 +53,7 @@ mod locations;
 pub(super) use locations::is_local_scheme;
 pub(super) use managed_blobs::payload_key;
 mod managed_blobs;
+mod mem_wal;
 mod policy;
 pub mod retention;
 mod telemetry;
@@ -269,6 +270,7 @@ struct CleanupRunResult {
     candidate_files: Vec<CleanupCandidateFile>,
     candidate_files_truncated: bool,
     unresolved_local_reference: bool,
+    mem_wal_blobs_orphan_gc_skipped: bool,
     referenced_branches: Vec<CleanupReferencedBranch>,
 }
 
@@ -287,6 +289,11 @@ impl CleanupRunResult {
         if self.unresolved_local_reference {
             warnings.push(
                 "Skipped managed .blob and .payload deletions because a retained version has an unresolved local reference".to_string(),
+            );
+        }
+        if self.mem_wal_blobs_orphan_gc_skipped {
+            warnings.push(
+                "Skipped unverified _blobs/ orphan deletions because MemWAL live blob protection could not be bounded".to_string(),
             );
         }
         warnings
@@ -316,6 +323,7 @@ impl CleanupRunResult {
     fn merge(&mut self, other: Self, candidate_file_limit: Option<usize>) {
         self.stats.merge(&other.stats);
         self.unresolved_local_reference |= other.unresolved_local_reference;
+        self.mem_wal_blobs_orphan_gc_skipped |= other.mem_wal_blobs_orphan_gc_skipped;
         self.removed_manifests.extend(other.removed_manifests);
         self.referenced_branches.extend(other.referenced_branches);
         if let Some(limit) = candidate_file_limit {
@@ -507,6 +515,15 @@ struct CleanupInspection {
     /// `_fri/` garbage collection is skipped for the run rather than risking
     /// row maps the branch references invisibly.
     skip_frag_reuse_gc: bool,
+    /// MemWAL `dir_id` inspected on the initiating snapshot before scanning manifests.
+    inspected_mem_wal_dir_id: Option<String>,
+    /// Unverified `_blobs/` objects at or after this watermark are kept, overriding `delete_unverified`.
+    mem_wal_blobs_watermark: Option<DateTime<Utc>>,
+    /// Fail-closed veto: skip unverified `_blobs/` orphan collection for this run.
+    mem_wal_skip_blobs_orphan_gc: bool,
+    /// MemWAL index entry UUIDs already verified to match `inspected_mem_wal_dir_id`,
+    /// avoiding repeated protobuf decodes across retained manifests.
+    verified_mem_wal_uuids: HashSet<uuid::Uuid>,
     /// The earliest timestamp of all retained manifests.
     earliest_retained_manifest_time: Option<DateTime<Utc>>,
     /// The latest timestamp of all manifests that will be removed.
@@ -1188,6 +1205,17 @@ impl<'a> CleanupTask<'a> {
             inspection.cached_reference_bytes = self.payload_merge.memory_budget_bytes / 4;
         }
         inspection.payloads.lock().await.config = self.payload_merge;
+        if !self.fast_path {
+            let guard = mem_wal::MemWalBlobsGuard::inspect(
+                self.dataset,
+                self.discovery_start,
+                self.unverified_min_age,
+            )
+            .await;
+            inspection.inspected_mem_wal_dir_id = guard.dir_id;
+            inspection.mem_wal_blobs_watermark = guard.watermark;
+            inspection.mem_wal_skip_blobs_orphan_gc = guard.skip_orphan_gc;
+        }
         if !referenced_branches.is_empty() {
             let _phase = telemetry::PhaseTimer::start("branch_lineage");
             inspection = self
@@ -1242,6 +1270,10 @@ pub struct CleanupPolicy {
     /// If true, delete files that no manifest references, such as the data,
     /// transaction and deletion files of a failed commit, even if they are recent.
     /// Only safe when no other operation is in progress on the dataset.
+    ///
+    /// Exception: on a table with a MemWAL, objects under `_blobs/` that may
+    /// belong to data not yet compacted into the table are kept regardless of
+    /// this flag. Compact the MemWAL and run cleanup again to reclaim them.
     pub delete_unverified: bool,
     /// If true, return an Error if a tagged version is old
     pub error_if_tagged_old_versions: bool,

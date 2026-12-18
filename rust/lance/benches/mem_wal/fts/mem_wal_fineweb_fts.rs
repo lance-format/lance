@@ -420,19 +420,13 @@ fn shard_writer_config(args: &Args, shard_id: Uuid, disable_auto_flush: bool) ->
             (args.max_memtable_size / 2048).clamp(args.batch_rows.max(1), 16_000_000)
         })
     };
-    let mut config = ShardWriterConfig::new(shard_id)
+    ShardWriterConfig::new(shard_id)
         .with_durable_write(args.mode.durable_write())
         .with_max_memtable_size(args.max_memtable_size)
         .with_max_unflushed_memtable_bytes(args.max_unflushed_memtable_bytes)
         .with_max_memtable_rows(max_rows)
-        .with_max_memtable_batches(max_rows.div_ceil(args.batch_rows).saturating_add(64));
-    if args.max_wal_flush_interval_ms == 0 {
-        config.max_wal_flush_interval = None;
-    } else {
-        config = config
-            .with_max_wal_flush_interval(Duration::from_millis(args.max_wal_flush_interval_ms));
-    }
-    config
+        .with_max_memtable_batches(max_rows.div_ceil(args.batch_rows).saturating_add(64))
+        .with_max_wal_flush_interval(Duration::from_millis(args.max_wal_flush_interval_ms))
 }
 
 fn percentile(values: &[f64], pct: f64) -> f64 {

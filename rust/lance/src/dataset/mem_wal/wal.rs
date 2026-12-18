@@ -1149,6 +1149,8 @@ pub struct WalReadEntry {
     pub(crate) target: Option<MemTableDataTarget>,
     /// Generation the batches belong to, when the entry records one.
     pub(crate) generation: Option<u64>,
+    /// WAL entry object modification time in UTC millis.
+    pub(crate) last_modified_millis: i64,
     pub batches: Vec<RecordBatch>,
 }
 
@@ -1600,6 +1602,7 @@ impl WalTailer {
                 )));
             }
         };
+        let last_modified_millis = data.meta.last_modified.timestamp_millis();
         let bytes = data.bytes().await.map_err(|e| {
             Error::io(format!(
                 "failed to read WAL entry bytes at {} for shard {}: {}",
@@ -1607,13 +1610,14 @@ impl WalTailer {
             ))
         })?;
         let len = bytes.len() as u64;
-        self.decode_entry(entry_position, Cursor::new(bytes))
+        self.decode_entry(entry_position, last_modified_millis, Cursor::new(bytes))
             .map(|entry| Some((entry, len)))
     }
 
     fn decode_entry(
         &self,
         entry_position: u64,
+        last_modified_millis: i64,
         reader: impl std::io::Read,
     ) -> Result<WalReadEntry> {
         let DecodedEntry {
@@ -1632,6 +1636,7 @@ impl WalTailer {
             writer_epoch,
             target,
             generation,
+            last_modified_millis,
             batches,
         })
     }

@@ -3843,6 +3843,10 @@ class LanceDataset(pa.dataset.Dataset):
             is currently working on this dataset.  Otherwise the dataset could be put
             into a corrupted state.
 
+            Exception: on a table with a MemWAL, objects under ``_blobs/`` that may
+            belong to data not yet compacted into the table are kept regardless of
+            this flag. Compact the MemWAL and run cleanup again to reclaim them.
+
         error_if_tagged_old_versions: bool, default True
             Some versions may have tags associated with them. Tagged versions will
             not be cleaned up, regardless of how old they are. If this argument
@@ -6983,7 +6987,8 @@ class LanceDataset(pa.dataset.Dataset):
         max_wal_buffer_size : int, optional
             Maximum WAL buffer size in bytes (default: 10 MB).
         max_wal_flush_interval_ms : int, optional
-            Maximum WAL flush interval in milliseconds (default: 100).
+            Maximum WAL flush interval in milliseconds (default: 100). Must be
+            between 1 and 60000; opening the writer fails otherwise.
         max_memtable_size : int, optional
             Maximum MemTable size in bytes (default: 256 MB).
         max_memtable_rows : int, optional

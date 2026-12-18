@@ -302,6 +302,7 @@ pub use wal::{
     WalFlushResult, WalFlusher, WalReadEntry, WalTailer, fence_shard,
 };
 pub use write::FreezeFence;
+pub use write::MAX_WAL_FLUSH_INTERVAL;
 pub use write::ShardWriter;
 pub use write::ShardWriterConfig;
 pub use write::WriteResult;
