@@ -171,10 +171,7 @@ impl ANNIvfBatchExec {
             &self.prefilter_source,
             self.dataset.clone(),
             &self.indices,
-            PreFilterMasks {
-                overlay_block: None,
-                external_mask: None,
-            },
+            PreFilterMasks::row_ids(None, None),
             &self.metrics,
             // A vector search consults the prefilter against the identifiers
             // its partitions actually store, before anything translates them
@@ -421,10 +418,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
             ds.clone(),
             &indices,
             // Batch queries have no overlay or external row-address mask.
-            PreFilterMasks {
-                overlay_block: None,
-                external_mask: None,
-            },
+            PreFilterMasks::row_ids(None, None),
             &self.metrics,
             // A vector search consults the prefilter against the identifiers
             // its partitions actually store, before anything translates them

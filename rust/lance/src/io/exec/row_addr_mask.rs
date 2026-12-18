@@ -5,9 +5,9 @@
 //!
 //! An externally supplied [`RowAddrMask`] is applied to a KNN search through two
 //! pieces, because the two search branches consume a prefilter differently:
-//!   - [`MaskAndLoader`] folds the mask into the index-side prefilter loader
-//!     (ANN / IVF branch). The mask, any filter-derived selection vector, and
-//!     the deletion vector are all combined (logical AND) by DatasetPreFilter.
+//!   - `build_prefilter` folds the mask into the index-side prefilter (ANN /
+//!     IVF branch). The mask, any filter-derived selection vector, and the
+//!     deletion vector are all combined (logical AND) by DatasetPreFilter.
 //!   - [`RowAddrMaskFilterExec`] applies the mask to the flat-KNN branch, which
 //!     scans fragments not covered by the vector index and so never reaches the
 //!     index-side prefilter.
@@ -27,37 +27,8 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 use lance_core::error::DataFusionResult;
-use lance_core::{ROW_ADDR, ROW_ID, Result};
-use lance_derive::async_trait;
-use lance_index::prefilter::FilterLoader;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_select::RowAddrMask;
-
-/// FilterLoader that combines an external RowAddrMask (logical AND) with an
-/// optional inner loader.
-///
-/// With an inner loader present the two masks are intersected; otherwise the
-/// external mask is used alone. DatasetPreFilter later intersects the result
-/// with the dataset deletion vector.
-pub struct MaskAndLoader {
-    mask: Arc<RowAddrMask>,
-    inner: Option<Box<dyn FilterLoader>>,
-}
-
-impl MaskAndLoader {
-    pub fn new(mask: Arc<RowAddrMask>, inner: Option<Box<dyn FilterLoader>>) -> Self {
-        Self { mask, inner }
-    }
-}
-
-#[async_trait]
-impl FilterLoader for MaskAndLoader {
-    async fn load(self: Box<Self>) -> Result<Arc<RowAddrMask>> {
-        match self.inner {
-            Some(inner) => Ok(Arc::new(self.mask.intersect_ref(&*inner.load().await?))),
-            None => Ok(self.mask),
-        }
-    }
-}
 
 /// Execution node that drops rows whose identity is not selected by `mask`.
 ///
@@ -297,78 +268,5 @@ mod tests {
             msg.contains("UInt64") && msg.contains("Int32"),
             "unexpected: {msg}"
         );
-    }
-
-    struct FixedLoader(RowAddrMask);
-
-    #[async_trait]
-    impl FilterLoader for FixedLoader {
-        async fn load(self: Box<Self>) -> Result<Arc<RowAddrMask>> {
-            Ok(Arc::new(self.0))
-        }
-    }
-
-    #[tokio::test]
-    async fn mask_and_loader_without_inner_returns_mask() {
-        let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1u64, 2, 3]));
-        let loaded = Box::new(MaskAndLoader::new(Arc::new(mask), None))
-            .load()
-            .await
-            .unwrap();
-        assert!(loaded.selected(2));
-        assert!(!loaded.selected(4));
-    }
-
-    #[tokio::test]
-    async fn mask_and_loader_with_inner_intersects() {
-        // {1,2,3,4} AND inner {2,4,6} = {2,4}.
-        let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1u64, 2, 3, 4]));
-        let inner = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([2u64, 4, 6]));
-        let loaded = Box::new(MaskAndLoader::new(
-            Arc::new(mask),
-            Some(Box::new(FixedLoader(inner))),
-        ))
-        .load()
-        .await
-        .unwrap();
-        assert!(loaded.selected(2));
-        assert!(loaded.selected(4));
-        assert!(!loaded.selected(1));
-        assert!(!loaded.selected(6));
-    }
-
-    #[tokio::test]
-    async fn mask_and_loader_block_and_allow() {
-        // block{2} AND allow{1,2,3} = allow({1,2,3} - {2}) = allow{1,3}.
-        let mask = RowAddrMask::from_block(RowAddrTreeMap::from_iter([2u64]));
-        let inner = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1u64, 2, 3]));
-        let loaded = Box::new(MaskAndLoader::new(
-            Arc::new(mask),
-            Some(Box::new(FixedLoader(inner))),
-        ))
-        .load()
-        .await
-        .unwrap();
-        assert!(loaded.selected(1));
-        assert!(loaded.selected(3));
-        assert!(!loaded.selected(2));
-        assert!(!loaded.selected(4));
-    }
-
-    #[tokio::test]
-    async fn mask_and_loader_block_and_block() {
-        // block{1} AND block{2} = block{1,2}: everything except 1 and 2 is selected.
-        let mask = RowAddrMask::from_block(RowAddrTreeMap::from_iter([1u64]));
-        let inner = RowAddrMask::from_block(RowAddrTreeMap::from_iter([2u64]));
-        let loaded = Box::new(MaskAndLoader::new(
-            Arc::new(mask),
-            Some(Box::new(FixedLoader(inner))),
-        ))
-        .load()
-        .await
-        .unwrap();
-        assert!(!loaded.selected(1));
-        assert!(!loaded.selected(2));
-        assert!(loaded.selected(3));
     }
 }

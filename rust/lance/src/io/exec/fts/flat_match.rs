@@ -28,16 +28,14 @@ use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
+use crate::dataset::rowids::DomainMask;
 use crate::index::scalar::inverted::{
     ResolvedFtsField, load_fts_tokenizer_params, load_segment_details,
     load_segments_with_index_name, resolve_fts_field,
 };
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::row_addr_mask::apply_mask;
-use crate::io::exec::utils::{
-    FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter,
-    row_id_mask_to_row_addr_domain,
-};
+use crate::io::exec::utils::{FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter};
 use lance_index::prefilter::FilterLoader;
 use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
@@ -49,6 +47,7 @@ use lance_index::scalar::inverted::{
     MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
     flat_bm25_search_stream_with_fuzzy_and_scorer, fts_schema,
 };
+use lance_select::MaskDomain;
 use tracing::instrument;
 
 use super::corpus::{SharedFtsScorer, SharedFtsScorerProducer};
@@ -1299,7 +1298,9 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     // the row addresses the FTS path ranks on -- the same
                     // translation `build_prefilter` does for the
                     // indexed sibling's masks.
-                    let mask = row_id_mask_to_row_addr_domain(&ds, mask).await?;
+                    let mask = DomainMask::row_ids(mask)
+                        .into_domain(&ds, MaskDomain::RowAddress)
+                        .await?;
                     let schema = stream.schema();
                     let stream = stream.map(move |batch| {
                         let _timer = metrics.baseline_metrics.elapsed_compute().timer();
