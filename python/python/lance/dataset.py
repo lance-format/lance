@@ -29,6 +29,7 @@ from typing import (
     Tuple,
     Union,
 )
+from uuid import UUID
 
 import pyarrow as pa
 import pyarrow.dataset
@@ -115,8 +116,6 @@ from .util import (
 )
 
 if TYPE_CHECKING:
-    import uuid
-
     from pyarrow._compute import Expression
 
     from lance.namespace import LanceNamespace
@@ -814,7 +813,7 @@ class LanceDataset(pa.dataset.Dataset):
         fragment_readahead: Optional[int] = None,
         scan_in_order: Optional[bool] = None,
         fragments: Optional[Iterable[LanceFragment]] = None,
-        index_segments: Optional[Iterable[Union[str, uuid.UUID]]] = None,
+        index_segments: Optional[Iterable[Union[str, UUID]]] = None,
         full_text_query: Optional[Union[str, Dict[str, Any], FullTextQuery]] = None,
         *,
         prefilter: Optional[bool] = None,
@@ -2223,7 +2222,7 @@ class LanceDataset(pa.dataset.Dataset):
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
         fragments: Optional[Iterable[LanceFragment]] = None,
-        index_segments: Optional[Iterable[Union[str, uuid.UUID]]] = None,
+        index_segments: Optional[Iterable[Union[str, UUID]]] = None,
         fast_search: Optional[bool] = None,
         include_deleted_rows: Optional[bool] = None,
         scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
@@ -3458,6 +3457,26 @@ class LanceDataset(pa.dataset.Dataset):
         Use :attr:`latest_version` instead when only the latest version is needed.
         """
         return self._ds.version_refs()
+
+    @property
+    def uuid(self) -> Optional[UUID]:
+        """Return the table UUID, or None if the table was created without one.
+
+        Versions and branches share the UUID. Independent clones have their
+        own UUID. This reads the opened snapshot without accessing storage.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"a": [1]}), "memory://", enable_table_uuid=True
+        ... )
+        >>> ds.uuid is not None
+        True
+        """
+        value = self._ds.uuid()
+        return UUID(value) if value is not None else None
 
     @property
     def version(self) -> int:
@@ -5602,7 +5621,7 @@ class LanceDataset(pa.dataset.Dataset):
         name: str,
         *,
         with_position: bool = False,
-        index_segments: Optional[Iterable[Union[str, uuid.UUID]]] = None,
+        index_segments: Optional[Iterable[Union[str, UUID]]] = None,
     ):
         """
         Prewarm an index
@@ -5754,6 +5773,7 @@ class LanceDataset(pa.dataset.Dataset):
         *,
         commit_message: Optional[str] = None,
         enable_stable_row_ids: Optional[bool] = None,
+        enable_table_uuid: bool = False,
         namespace_client: Optional["LanceNamespace"] = None,
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
@@ -5826,6 +5846,9 @@ class LanceDataset(pa.dataset.Dataset):
             its lifetime: compaction, update and merge insert relocate or rewrite
             the row without changing its id.  This option is ignored for existing
             datasets.
+        enable_table_uuid : bool, default False
+            Assign a persistent UUID when creating a dataset. Existing datasets
+            keep their setting. See :func:`write_dataset` for writer compatibility.
         namespace_client : LanceNamespace, optional
             A namespace client. Must be provided together with table_id.
             Use lance.namespace.connect() to create a namespace.
@@ -5946,6 +5969,7 @@ class LanceDataset(pa.dataset.Dataset):
                 detached=detached,
                 max_retries=max_retries,
                 enable_stable_row_ids=enable_stable_row_ids,
+                enable_table_uuid=enable_table_uuid,
                 namespace_client=namespace_client,
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
@@ -5970,6 +5994,7 @@ class LanceDataset(pa.dataset.Dataset):
                 max_retries=max_retries,
                 commit_message=commit_message,
                 enable_stable_row_ids=enable_stable_row_ids,
+                enable_table_uuid=enable_table_uuid,
                 namespace_client=namespace_client,
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
@@ -7074,6 +7099,7 @@ def write_dataset(
     use_legacy_format: Optional[bool] = None,
     enable_v2_manifest_paths: bool = True,
     enable_stable_row_ids: bool = False,
+    enable_table_uuid: bool = False,
     enable_non_reusable_field_ids: bool = False,
     auto_cleanup_options: Optional[AutoCleanupConfig] = None,
     disable_transaction_file: bool = False,
@@ -7173,6 +7199,10 @@ def write_dataset(
         insert relocate or rewrite the row without changing its id. This only
         applies to new datasets; a write to an existing dataset keeps that
         dataset's own setting.
+    enable_table_uuid : bool, default False
+        Assign a persistent UUID when creating a dataset. Existing datasets keep
+        their setting. Upgrade all writers, including maintenance jobs, before
+        enabling this feature. Older writers may refuse writes or lose the UUID.
     enable_non_reusable_field_ids : bool, default False
         If True, and this creates a new dataset, field IDs are never reused: a
         field added after another is dropped gets an ID above every ID the
@@ -7384,6 +7414,7 @@ def write_dataset(
         "data_storage_version": data_storage_version,
         "enable_v2_manifest_paths": enable_v2_manifest_paths,
         "enable_stable_row_ids": enable_stable_row_ids,
+        "enable_table_uuid": enable_table_uuid,
         "enable_non_reusable_field_ids": enable_non_reusable_field_ids,
         "auto_cleanup_options": auto_cleanup_options,
         "disable_transaction_file": disable_transaction_file,
