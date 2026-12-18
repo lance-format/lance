@@ -125,6 +125,35 @@ class _LocalSnapshotNamespace(LanceNamespace):
 
 
 @pytest.mark.parametrize("via_namespace", [False, True], ids=["uri", "namespace"])
+def test_safe_loader_rejects_recreated_snapshot(tmp_path, via_namespace):
+    uri = tmp_path / "data.lance"
+    original = lance.write_dataset(pa.table({"id": [0, 1]}), uri)
+    version, identity = original.version, original.snapshot_identity
+    options = None
+    if via_namespace:
+        options = {
+            "namespace_client": _LocalSnapshotNamespace(uri),
+            "table_id": ["training"],
+        }
+    reader_uri = None if via_namespace else uri
+    dataset = SafeLanceDataset(reader_uri, dataset_options=options)
+
+    del original
+    shutil.rmtree(uri)
+    replacement = lance.write_dataset(pa.table({"id": [10, 11]}), uri)
+    assert replacement.version == version
+    assert replacement.count_rows() == len(dataset)
+    assert identity is not None and replacement.snapshot_identity != identity
+
+    loader = get_safe_loader(
+        dataset, batch_size=2, num_workers=1, persistent_workers=False
+    )
+    with pytest.raises(RuntimeError, match="snapshot identity changed"):
+        next(iter(loader))
+    assert SafeLanceDataset(reader_uri, dataset_options=options)[0] == {"id": 10}
+
+
+@pytest.mark.parametrize("via_namespace", [False, True], ids=["uri", "namespace"])
 def test_safe_lance_dataset_preserves_tagged_branch_snapshot(tmp_path, via_namespace):
     uri = tmp_path / "data.lance"
     main = lance.write_dataset(pa.table({"id": [0]}), uri)

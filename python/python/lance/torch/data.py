@@ -618,6 +618,7 @@ class SafeLanceDataset(torch.utils.data.Dataset):
         ds = lance.dataset(self.uri, **self.dataset_options)
         self._snapshot_uri = ds.uri
         self._version = ds.version
+        self._snapshot_identity = ds.snapshot_identity
         self._len = ds.count_rows()
         self._ds = None
         selector = self.dataset_options.get("version")
@@ -639,17 +640,26 @@ class SafeLanceDataset(torch.utils.data.Dataset):
         options = {**self.dataset_options, "version": self._version}
         if self.uri is not None:
             # Tags can name another branch with the same version number.
-            return lance.dataset(self._snapshot_uri, **options)
-
-        # Namespace opens must keep resolving credentials through the catalog.
-        # When a tag selected a branch, check out its concrete version there.
-        if self._namespace_ref is not None:
-            options.update(version=None, asof=None)
-            ds = lance.dataset(None, **options).checkout_version(self._namespace_ref)
+            ds = lance.dataset(self._snapshot_uri, **options)
         else:
-            ds = lance.dataset(None, **options)
-        if ds.uri != self._snapshot_uri:
-            raise RuntimeError("The namespace resolved a different snapshot location")
+            # Namespace opens must keep resolving credentials through the catalog.
+            # When a tag selected a branch, check out its concrete version there.
+            if self._namespace_ref is not None:
+                options.update(version=None, asof=None)
+                ds = lance.dataset(None, **options).checkout_version(
+                    self._namespace_ref
+                )
+            else:
+                ds = lance.dataset(None, **options)
+            if ds.uri != self._snapshot_uri:
+                raise RuntimeError(
+                    "The namespace resolved a different snapshot location"
+                )
+        if (
+            self._snapshot_identity is not None
+            and ds.snapshot_identity != self._snapshot_identity
+        ):
+            raise RuntimeError("The Lance dataset snapshot identity changed")
         return ds
 
     def __len__(self):
