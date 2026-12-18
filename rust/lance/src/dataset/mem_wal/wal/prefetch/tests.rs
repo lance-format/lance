@@ -253,11 +253,11 @@ mod s3 {
         let ids = Arc::new(Int32Array::from(vec![position as i32])) as ArrayRef;
         if payload_bytes == 0 {
             let batch = RecordBatch::try_from_iter([("id", ids)]).unwrap();
-            return serialize_appender_batches(&[batch], 1, None, None).unwrap();
+            return serialize_appender_batches(&[batch], 1, None, None, None).unwrap();
         }
         let text = Arc::new(StringArray::from(vec!["x".repeat(payload_bytes)])) as ArrayRef;
         let batch = RecordBatch::try_from_iter([("id", ids), ("text", text)]).unwrap();
-        serialize_appender_batches(&[batch], 1, None, None).unwrap()
+        serialize_appender_batches(&[batch], 1, None, None, None).unwrap()
     }
 
     fn id(entry: &WalReadEntry) -> i32 {
