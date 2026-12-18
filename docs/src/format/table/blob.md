@@ -367,8 +367,8 @@ upload and persisting its referencing WAL entry; MemWAL writers emitting
 5-minute window. Unverified `_blobs/` objects with modification time at or after
 this watermark are retained even when `delete_unverified` is enabled. If any
 live SSTable lacks `oldest_write_millis`, any shard manifest or unflushed WAL
-entry cannot be inspected, or a retained manifest introduces an uninspected
-MemWAL `dir_id`, cleanup fails closed and skips unverified `_blobs/` orphan
+entry cannot be inspected, or a retained manifest newer than the initiating
+snapshot introduces an uninspected MemWAL `dir_id`, cleanup fails closed and skips unverified `_blobs/` orphan
 collection for that run while still collecting verified objects from expired
 base-table manifests and non-`_blobs/` files.
 

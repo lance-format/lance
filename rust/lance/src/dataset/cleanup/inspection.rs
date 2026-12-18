@@ -760,11 +760,17 @@ impl<'a> CleanupTask<'a> {
 
         inspection.skip_local_data_gc |= skip_local_data_gc;
         inspection.retain_external_local_data(local_external_data);
+        // Only a manifest newer than the inspected snapshot can name a MemWAL
+        // that is still accepting writes. An older one with a different
+        // `dir_id` belongs to a replaced or removed MemWAL, which can take no
+        // new writes because `check_mem_wal_dir_id` rejects commits built for it.
+        let check_mem_wal =
+            !self.fast_path && version > self.read_version && !is_detached_version(version);
         Self::process_manifest(
             version,
             &indexes,
             in_working_set,
-            !self.fast_path,
+            check_mem_wal,
             &mut inspection,
         )?;
         if !in_working_set {

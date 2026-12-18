@@ -368,12 +368,12 @@ async fn test_freeze_dispatch_failure_retains_rows_and_poisons() {
     let schema = schema_with_pk();
     let shard_id = Uuid::new_v4();
 
-    // Non-durable + no ticker: the put is read-your-writes (waits for its
-    // index apply) but nothing is WAL-flushed, so the freeze below still owes
-    // a WAL append.
+    // Non-durable + a ticker that does not fire during the test: the put is
+    // read-your-writes (waits for its index apply) but nothing is WAL-flushed,
+    // so the freeze below still owes a WAL append.
     let config = ShardWriterConfig {
         durable_write: false,
-        max_wal_flush_interval: None,
+        max_wal_flush_interval: Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL),
         ..memtable_config_with_pk(shard_id)
     };
     let writer = ShardWriter::open(store, base_path, base_uri, config, schema.clone(), vec![])
@@ -956,28 +956,37 @@ async fn test_replay_does_not_reappend_or_reindex() {
     writer_b.close().await.unwrap();
 }
 
-/// A durable writer with no flush interval cannot guarantee progress in
-/// either mode: a small put may not cross the size threshold, and without an
-/// interval neither the write path nor ticker drives its WAL append.
+/// A writer with no flush interval cannot bound when a put reaches the WAL,
+/// in either mode: a small put may not cross the size threshold, and without
+/// an interval neither the write path nor ticker drives its WAL append. A
+/// durable put would hang; a non-durable put would sit outside the WAL longer
+/// than cleanup's MemWAL `_blobs/` margin.
 #[rstest]
-#[case::memtable(true)]
-#[case::wal_only(false)]
+#[case::durable_memtable(true, true, None)]
+#[case::durable_wal_only(true, false, None)]
+#[case::non_durable_memtable(false, true, None)]
+#[case::non_durable_wal_only(false, false, None)]
+#[case::zero_interval(false, true, Some(Duration::ZERO))]
 #[tokio::test]
-async fn test_open_rejects_durable_write_without_a_ticker(#[case] enable_memtable: bool) {
+async fn test_open_rejects_writer_without_a_ticker(
+    #[case] durable_write: bool,
+    #[case] enable_memtable: bool,
+    #[case] max_wal_flush_interval: Option<Duration>,
+) {
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let schema = schema_with_pk();
     let shard_id = Uuid::new_v4();
 
     let config = ShardWriterConfig {
-        durable_write: true,
+        durable_write,
         enable_memtable,
-        max_wal_flush_interval: None,
+        max_wal_flush_interval,
         ..memtable_config_with_pk(shard_id)
     };
 
     let Err(err) = ShardWriter::open(store, base_path, base_uri, config, schema, vec![]).await
     else {
-        panic!("durable_write with no ticker must be rejected");
+        panic!("a writer with no flush ticker must be rejected");
     };
     assert!(
         err.to_string().contains("max_wal_flush_interval"),
@@ -1276,10 +1285,11 @@ async fn test_reopen_after_flush_with_stale_covered_position() {
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let schema = schema_with_pk();
     let shard_id = Uuid::new_v4();
-    // Appends happen only when the test drives them.
+    // Appends happen only when the test drives them: the ticker does not
+    // fire during the test.
     let config = ShardWriterConfig {
         durable_write: false,
-        max_wal_flush_interval: None,
+        max_wal_flush_interval: Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL),
         max_memtable_rows: COVERED_TEST_ROW_CAP,
         ..memtable_config_with_pk(shard_id)
     };

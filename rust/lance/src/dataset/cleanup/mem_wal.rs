@@ -213,8 +213,9 @@ impl MemWalBlobsGuard {
         }
     }
 
-    /// Check a retained manifest's MemWAL index entry against the `dir_id`
-    /// inspected before manifest scanning. Returns `true` to fail closed if the
+    /// Check the MemWAL index entry of a retained manifest newer than the
+    /// inspected snapshot against the `dir_id` inspected before manifest
+    /// scanning. Returns `true` to fail closed if the
     /// index cannot be decoded or introduces an uninspected `dir_id`.
     pub(super) fn check_retained_manifest_index(
         inspected_dir_id: Option<&str>,

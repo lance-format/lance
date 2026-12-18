@@ -6716,7 +6716,8 @@ class LanceDataset(pa.dataset.Dataset):
         max_wal_buffer_size : int, optional
             Maximum WAL buffer size in bytes (default: 10 MB).
         max_wal_flush_interval_ms : int, optional
-            Maximum WAL flush interval in milliseconds (default: 100).
+            Maximum WAL flush interval in milliseconds (default: 100). Must be
+            between 1 and 60000; opening the writer fails otherwise.
         max_memtable_size : int, optional
             Maximum MemTable size in bytes (default: 256 MB).
         max_memtable_rows : int, optional

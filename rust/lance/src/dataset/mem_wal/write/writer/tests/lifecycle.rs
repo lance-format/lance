@@ -493,7 +493,7 @@ async fn test_close_propagates_final_wal_persistence_failure(#[case] enable_memt
         durable_write: false,
         enable_memtable,
         max_wal_buffer_size: usize::MAX,
-        max_wal_flush_interval: None,
+        max_wal_flush_interval: Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL),
         max_wal_persist_retries: 0,
         max_memtable_size: usize::MAX,
         max_unflushed_memtable_bytes: usize::MAX,

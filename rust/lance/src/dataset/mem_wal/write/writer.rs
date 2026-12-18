@@ -1171,19 +1171,21 @@ impl ShardWriter {
             ));
         }
 
-        // A durable writer needs a flush ticker to make progress, in either
-        // mode. With `durable_write` on, a put becomes durable only once its WAL
-        // append lands, and neither mode self-triggers that append per put — the
-        // background ticker drives it. Without an interval (or with a zero one,
-        // which tokio cannot schedule), a small put that never fills the
-        // size-triggered buffer would block until close. Reject the config here
-        // rather than let a put hang.
-        if config.durable_write && config.max_wal_flush_interval.is_none_or(|d| d.is_zero()) {
-            return Err(Error::invalid_input(
-                "durable_write requires a positive max_wal_flush_interval: with no \
-                 flush ticker a durable put has nothing to drive its WAL append and \
-                 would block until close",
-            ));
+        // Every writer needs a flush ticker, in either mode. Neither mode
+        // self-triggers a WAL append per put — the background ticker drives it.
+        // Without an interval (or with a zero one, which tokio cannot schedule),
+        // a small put that never fills the size-triggered buffer has nothing to
+        // persist it. A durable put would block until close. A non-durable put
+        // is acknowledged anyway and can stay out of the WAL for an unbounded
+        // time, where base-table cleanup's MemWAL `CLOCK_SKEW_MARGIN` cannot
+        // protect the `_blobs/` payloads it references. Reject the config here
+        // rather than let a put hang or outlive its payload.
+        if config.max_wal_flush_interval.is_none_or(|d| d.is_zero()) {
+            return Err(Error::invalid_input(format!(
+                "max_wal_flush_interval ({:?}) must be a positive duration: with no \
+                 flush ticker nothing bounds how long a put waits for its WAL append",
+                config.max_wal_flush_interval,
+            )));
         }
 
         // Enforce the upper bound on `max_wal_flush_interval` so WAL persistence

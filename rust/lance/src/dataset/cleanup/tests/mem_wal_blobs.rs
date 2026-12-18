@@ -407,6 +407,58 @@ async fn stale_handle_protects_compacted_and_late_mem_wal_blobs() -> Result<()> 
     Ok(())
 }
 
+/// A tagged version from a replaced MemWAL does not disable unverified
+/// `_blobs/` orphan collection: only manifests newer than the inspected
+/// snapshot can name a MemWAL that still takes writes.
+#[tokio::test]
+async fn tagged_version_of_replaced_mem_wal_does_not_block_blob_gc() -> Result<()> {
+    let (_fixture, ds) = new_mem_wal_dataset("d_old", vec![]).await?;
+    ds.tags().create("old", ds.version().version).await?;
+    let orphan = put_object(&ds, "_blobs/orphan.blob").await?;
+
+    // Re-initialize the way a disable then enable does: remove, then create.
+    let read_version = ds.version().version;
+    let removed_indices = crate::index::loading::load_all_indices(&ds)
+        .await?
+        .iter()
+        .filter(|idx| idx.name == MEM_WAL_INDEX_NAME)
+        .cloned()
+        .collect();
+    let ds = CommitBuilder::new(Arc::new(ds))
+        .execute(Transaction::new(
+            read_version,
+            Operation::CreateIndex {
+                new_indices: vec![],
+                removed_indices,
+            },
+            None,
+        ))
+        .await?;
+    let ds = commit_mem_wal_index(ds, "d_new", vec![]).await?;
+
+    set_time(12 * DAY);
+    let report = ds
+        .cleanup(
+            CleanupPolicyBuilder::default()
+                .delete_unverified(true)
+                .error_if_tagged_old_versions(false)
+                .build(),
+        )
+        .execute_with_report()
+        .await?;
+
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|w| w.contains("MemWAL live blob protection")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(!exists(&ds, &orphan).await?);
+    Ok(())
+}
+
 /// Inventory and distributed cleanup (listing, inventory, and late-dir fail-closed)
 /// enforce the same MemWAL `_blobs/` watermark as single-node cleanup.
 #[rstest]

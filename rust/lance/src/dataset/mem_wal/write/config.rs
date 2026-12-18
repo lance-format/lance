@@ -77,9 +77,9 @@ pub struct ShardWriterConfig {
     /// Must not exceed [`MAX_WAL_FLUSH_INTERVAL`] (60s), which MUST stay well
     /// below base-table `_blobs/` cleanup's `CLOCK_SKEW_MARGIN` (5 minutes) so
     /// WAL persistence completes within the cleanup watermark margin after any
-    /// `_blobs/` upload. Setting `None` disables the flush timer (only allowed
-    /// when `durable_write` is `false` and must not be used on tables emitting
-    /// managed `_blobs/` payloads).
+    /// `_blobs/` upload. `None` and a zero duration would disable the flush
+    /// timer and leave that delay unbounded, so `ShardWriter::open` rejects
+    /// both.
     /// Default: 100ms
     pub max_wal_flush_interval: Option<Duration>,
 
