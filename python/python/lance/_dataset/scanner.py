@@ -2062,6 +2062,8 @@ class LanceScanner(pa.dataset.Scanner):
         ):
             # Iterating the array would box every position as a NumPy scalar.
             indices = indices.tolist()
+        elif isinstance(indices, getattr(sys.modules.get("numpy"), "integer", ())):
+            indices = [operator.index(indices)]
         else:
             indices = list(indices)
         if not indices:

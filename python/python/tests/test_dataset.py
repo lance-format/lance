@@ -15969,7 +15969,7 @@ class TestLanceScannerTake:
     def test_take_filtered_relative_positions(self, tmp_path):
         # issue #9142: take() positions are within the scanner's output, i.e.
         # after the filter is applied — not absolute dataset row numbers.
-        ds = self._make_dataset(tmp_path)
+        ds = self._make_dataset(tmp_path, max_rows_per_file=4)
         scanner = ds.scanner(filter="id % 2 = 0")  # matches id = 0, 2, 4, ...
 
         # index i selects the i-th matching row: id = 2*i.
@@ -15978,6 +15978,9 @@ class TestLanceScannerTake:
 
         result = scanner.take([0, 2, 4]).to_pylist()
         assert [r["id"] for r in result] == [0, 4, 8]
+
+        position = scanner.to_table()["id"].to_numpy().argmax()
+        assert scanner.take(position)["id"].to_pylist() == [18]
 
     def test_take_without_filter_matches_dataset_take(self, tmp_path):
         ds = self._make_dataset(tmp_path)
