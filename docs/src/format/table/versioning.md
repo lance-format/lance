@@ -49,7 +49,7 @@ they should return an "unsupported" error on any read or write operation.
 | `2^23`   | `FLAG_DECIMAL32_AND_DECIMAL64` | Yes            | Yes             | The schema contains, or a snapshot this one derives from contained, a `decimal:32` or `decimal:64` field, or a `fixed_size_list`, possibly nested, of them. A client that does not implement these [logical types](schema.md#decimal32-and-decimal64) cannot parse the schema. Both bits are set in every commit whose schema contains such a field and remain set in derived snapshots, including clones and restores. |
 | `2^24`   | `FLAG_INDEX_FEATURE_FLAGS`     | Yes             | Yes             | Some retained index segment declares a nonzero `IndexMetadata.index_feature_flags`, the segment-level word naming the capabilities a client needs to use that segment.  See [Index feature flags](../index/index.md#index-feature-flags). |
 | `2^25`   | `FLAG_INDEX_MINOR_VERSIONS`    | No              | Yes             | The table records index [minor versions](../index/index.md#minor-version) (`IndexMetadata.minor_version`). Set only on request, never cleared. Writers that do not record minor versions could leave a stale value on a rewritten segment. Readers ignore minor versions. |
-| `2^26`   | `FLAG_TABLE_UUID`              | No              | Yes             | The table opted into a persistent [table UUID](index.md#table-uuid) at creation. |
+| `2^26`   | `FLAG_TABLE_UUID`              | No              | Yes             | The table opted into a persistent [table UUID](index.md#table-uuid) at creation. A writer that does not preserve `table_uuid` would make the table look like one created without a UUID. |
 
 </div>
 
