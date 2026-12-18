@@ -7018,7 +7018,7 @@ class LanceDataset(pa.dataset.Dataset):
             - **path** (utf8): file path relative to ``base_uri``
             - **type** (dictionary<int8, utf8>): one of ``manifest``,
               ``data file``, ``deletion file``, ``transaction file``,
-              ``index file``
+              ``index file``, ``blob file``
 
             Output order is non-deterministic.
         """

@@ -4,7 +4,7 @@
 //! Dataset file inspection APIs.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -16,8 +16,12 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use either::Either;
 use futures::{StreamExt, TryStreamExt};
-use lance_table::format::IndexMetadata;
+use lance_file::version::ConcreteFileVersion;
+use lance_table::format::{DataFile, IndexMetadata, Manifest};
 use lance_table::utils::LanceIteratorExtension;
+use lance_table_runtime::blob::locate::data_file_key_from_path;
+use lance_table_runtime::blob::{ColumnBlobReferences, blob_leaf_paths, column_blob_references};
+use lance_table_runtime::{FragmentReadContext, TableStorage};
 use object_store::path::Path;
 use uuid::Uuid;
 
@@ -26,7 +30,8 @@ use crate::dataset::files::arrow::{TRACKED_FILES_SCHEMA, TrackedFileBatch};
 use crate::dataset::files::file_types::FileType;
 use crate::dataset::files::scan::{ManifestScan, scan_manifests};
 use crate::dataset::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
-use lance_core::Result;
+use lance_core::utils::blob::blob_path;
+use lance_core::{Error, Result};
 use lance_table::io::deletion::relative_deletion_file_path;
 
 mod arrow;
@@ -252,6 +257,164 @@ async fn index_file_batch(version: u64, base_uri: &str, paths: &[Path]) -> Resul
     builder.finish()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BlobColumnCacheKey {
+    base_uri: String,
+    is_dataset_root: bool,
+    file_path: String,
+    field_id: i32,
+    column_index: Option<i32>,
+}
+
+fn resolve_blob_base<'a>(
+    manifest: &'a Manifest,
+    base_id: Option<u32>,
+    base_uri: &'a str,
+) -> Result<ResolvedFileBase<'a>> {
+    match base_id {
+        Some(id) => {
+            let base_path = manifest.base_paths.get(&id).ok_or_else(|| {
+                Error::invalid_input(format!("Blob file references unknown base_id {id}"))
+            })?;
+            Ok(ResolvedFileBase {
+                uri: base_path.path.as_str(),
+                is_dataset_root: base_path.is_dataset_root,
+            })
+        }
+        None => Ok(ResolvedFileBase {
+            uri: base_uri,
+            is_dataset_root: true,
+        }),
+    }
+}
+
+async fn get_manifest_blob_files(
+    manifest: &Arc<Manifest>,
+    base_uri: &str,
+    storage: &Arc<TableStorage>,
+    parallelism: usize,
+    cache: &mut HashMap<BlobColumnCacheKey, ColumnBlobReferences>,
+) -> Result<Vec<(String, String)>> {
+    let blob_field_ids: HashSet<i32> = blob_leaf_paths(&manifest.schema)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if blob_field_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut columns = Vec::new();
+    for (frag_idx, fragment) in manifest.fragments.iter().enumerate() {
+        for data_file in fragment.referenced_lance_files() {
+            match data_file.file_version()? {
+                ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
+                    continue;
+                }
+                ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {}
+            }
+            let resolved_base = resolve_blob_base(manifest, data_file.base_id, base_uri)?;
+            for (slot, &field_id) in data_file.fields.iter().enumerate() {
+                if !blob_field_ids.contains(&field_id) {
+                    continue;
+                }
+                let key = BlobColumnCacheKey {
+                    base_uri: resolved_base.uri.to_string(),
+                    is_dataset_root: resolved_base.is_dataset_root,
+                    file_path: data_file.path.clone(),
+                    field_id,
+                    column_index: data_file.column_indices.get(slot).copied(),
+                };
+                columns.push((frag_idx, data_file.clone(), field_id, key));
+            }
+        }
+    }
+
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen_uncached = HashSet::new();
+    let uncached: Vec<(usize, DataFile, i32, BlobColumnCacheKey)> = columns
+        .iter()
+        .filter(|(_, _, _, key)| !cache.contains_key(key) && seen_uncached.insert(key.clone()))
+        .cloned()
+        .collect();
+
+    if !uncached.is_empty() {
+        let context = Arc::new(FragmentReadContext::from_manifest(
+            storage.clone(),
+            manifest.clone(),
+        ));
+        let manifest_ref = manifest.clone();
+        let scanned: Vec<(BlobColumnCacheKey, ColumnBlobReferences)> =
+            futures::stream::iter(uncached)
+                .map(|(frag_idx, data_file, field_id, key)| {
+                    let context = context.clone();
+                    let manifest = manifest_ref.clone();
+                    async move {
+                        let fragment = &manifest.fragments[frag_idx];
+                        let refs = column_blob_references(&context, fragment, &data_file, field_id)
+                            .await?;
+                        Ok::<_, Error>((key, refs))
+                    }
+                })
+                .buffer_unordered(parallelism)
+                .try_collect()
+                .await?;
+        cache.extend(scanned);
+    }
+
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+    for (_, data_file, _, key) in &columns {
+        let refs = &cache[key];
+        for (desc_base_id, blob_uri) in &refs.managed {
+            let resolved_base =
+                resolve_blob_base(manifest, desc_base_id.or(data_file.base_id), base_uri)?;
+            let entry = (resolved_base.uri.to_string(), blob_uri.clone());
+            if seen.insert(entry.clone()) {
+                results.push(entry);
+            }
+        }
+        if !refs.sidecars.is_empty() {
+            let resolved_base = resolve_blob_base(manifest, data_file.base_id, base_uri)?;
+            let data_file_key = data_file_key_from_path(&data_file.path);
+            let dir = if resolved_base.is_dataset_root {
+                Path::from(DATA_DIR)
+            } else {
+                Path::ROOT
+            };
+            for blob_id in &refs.sidecars {
+                let path = blob_path(&dir, data_file_key, blob_id).to_string();
+                let entry = (resolved_base.uri.to_string(), path);
+                if seen.insert(entry.clone()) {
+                    results.push(entry);
+                }
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+fn blob_file_batches(
+    version: u64,
+    entries: &[(String, String)],
+) -> impl Iterator<Item = Result<RecordBatch>> + '_ {
+    entries.chunks(BATCH_SIZE).map(move |chunk| {
+        let mut builder = TrackedFileBatch::with_capacity(chunk.len());
+        for (row_base_uri, path) in chunk {
+            builder.append(&FileRow {
+                version,
+                base_uri: Cow::Borrowed(row_base_uri.as_str()),
+                path: Cow::Borrowed(path.as_str()),
+                file_type: FileType::BlobFile,
+            });
+        }
+        builder.finish()
+    })
+}
+
 /// Progress update for [`Dataset::tracked_files_with_options`].
 #[derive(Debug, Clone)]
 pub struct TrackedFilesProgress {
@@ -287,7 +450,11 @@ impl Dataset {
     /// | `version`  | `Int64` (non-null)                | Manifest version number |
     /// | `base_uri` | `Dictionary(Int32, Utf8)` (non-null) | Storage root for this file |
     /// | `path`     | `Utf8` (non-null)                 | Relative to `base_uri` |
-    /// | `type`     | `Dictionary(Int8, Utf8)` (non-null)  | One of: `data file`, `manifest`, `deletion file`, `transaction file`, `index file` |
+    /// | `type`     | `Dictionary(Int8, Utf8)` (non-null)  | One of: `data file`, `manifest`, `deletion file`, `transaction file`, `index file`, `blob file` |
+    ///
+    /// `blob file` rows cover Lance-owned out-of-line Blob v2 files (managed blobs and
+    /// packed/dedicated sidecar files). Inline blobs live inside data files, and externally
+    /// owned blob references are not included.
     ///
     /// Output order is non-deterministic.
     pub async fn tracked_files(&self) -> SendableRecordBatchStream {
@@ -304,26 +471,31 @@ impl Dataset {
         let uri = self.uri().to_string();
         let object_store = self.table_state.object_store.clone();
         let base = self.table_state.base.clone();
+        let storage = Arc::new(self.table_state.to_storage());
 
         // Pipeline architecture:
         //
         // scan_manifests ──► Emitter ──┬──► tx (output)
-        //                              └──► tx_indexes ──► IndexLister ──► tx (output)
+        //                              ├──► tx_indexes ──► IndexLister ──► tx (output)
+        //                              └──► tx_blobs   ──► BlobScanner ──► tx (output)
         //
         // The Lister and Reader stages live in `scan::scan_manifests`, shared
         // with the keep-set walk.
         let ManifestScan { stream, total, .. } = scan_manifests(self, options.min_version);
 
-        // Output channel: Emitter and IndexLister both send batches here.
+        // Output channel: Emitter, IndexLister, and BlobScanner all send batches here.
         let (tx, rx) = tokio::sync::mpsc::channel::<datafusion::error::Result<RecordBatch>>(4);
         // Index channel: Emitter -> IndexLister.
         let (tx_indexes, mut rx_indexes) =
             tokio::sync::mpsc::channel::<(u64, Vec<IndexMetadata>)>(8);
+        // Blob channel: Emitter -> BlobScanner (only receives manifests with Blob v2 fields).
+        let (tx_blobs, mut rx_blobs) = tokio::sync::mpsc::channel::<Arc<Manifest>>(4);
 
         // --- Emitter task ---
         // Converts scanned manifests into file-row batches, forwards index
-        // metadata to the IndexLister, and reports progress. Dropping each
-        // `ScannedManifest` releases its share of the scan's memory budget.
+        // metadata to the IndexLister and blob-bearing manifests to the
+        // BlobScanner, and reports progress. Dropping each `ScannedManifest`
+        // releases its share of the scan's memory budget.
         let tx_emitter = tx.clone();
         let uri_emitter = uri.clone();
         let progress_cb = options.progress;
@@ -350,15 +522,23 @@ impl Dataset {
                     }
                 }
 
-                // Fan out to the index lister only after this manifest's rows
-                // are out and its memory is released. Doing it earlier would
-                // block file-row output on a full index channel while still
-                // holding the manifest's share of the scan's memory budget.
+                // Fan out to the index lister and blob scanner only after this
+                // manifest's rows are out and its scan memory permit is released.
+                // Doing it earlier would block file-row output on a full
+                // downstream channel while still holding the manifest's share
+                // of the scan's memory budget.
                 let version = scanned.manifest.version;
                 let indexes = std::mem::take(&mut scanned.indexes);
+                let blob_manifest = (!blob_leaf_paths(&scanned.manifest.schema).is_empty())
+                    .then(|| Arc::clone(&scanned.manifest));
                 drop(scanned);
 
                 if !indexes.is_empty() && tx_indexes.send((version, indexes)).await.is_err() {
+                    return;
+                }
+                if let Some(manifest) = blob_manifest
+                    && tx_blobs.send(manifest).await.is_err()
+                {
                     return;
                 }
 
@@ -374,9 +554,9 @@ impl Dataset {
 
         // --- IndexLister task ---
         // Lists index directories and emits index file batches.
-        let tx_idx = tx;
-        let uri_idx = uri;
-        let os_idx = object_store;
+        let tx_idx = tx.clone();
+        let uri_idx = uri.clone();
+        let os_idx = object_store.clone();
         let base_idx = base;
         lance_core::utils::tokio::spawn(async move {
             let mut uuid_cache: HashMap<Uuid, Vec<object_store::ObjectMeta>> = HashMap::new();
@@ -400,6 +580,44 @@ impl Dataset {
                     }
                     Err(e) => {
                         let _ = tx_idx
+                            .send(Err(datafusion::error::DataFusionError::from(e)))
+                            .await;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // --- BlobScanner task ---
+        // Scans Blob v2 descriptor columns (cached per physical column across
+        // manifests) and emits deduplicated blob file batches.
+        let tx_blob = tx;
+        let uri_blob = uri;
+        let blob_parallelism = object_store.io_parallelism();
+        lance_core::utils::tokio::spawn(async move {
+            let mut blob_cache: HashMap<BlobColumnCacheKey, ColumnBlobReferences> = HashMap::new();
+            while let Some(manifest) = rx_blobs.recv().await {
+                match get_manifest_blob_files(
+                    &manifest,
+                    &uri_blob,
+                    &storage,
+                    blob_parallelism,
+                    &mut blob_cache,
+                )
+                .await
+                {
+                    Ok(blob_entries) if !blob_entries.is_empty() => {
+                        for batch_result in blob_file_batches(manifest.version, &blob_entries) {
+                            let df_result =
+                                batch_result.map_err(datafusion::error::DataFusionError::from);
+                            if tx_blob.send(df_result).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx_blob
                             .send(Err(datafusion::error::DataFusionError::from(e)))
                             .await;
                         return;
@@ -1122,5 +1340,523 @@ mod tests {
             schema.field(3).data_type(),
             DataType::Timestamp(TimeUnit::Microsecond, _)
         ));
+    }
+
+    #[tokio::test]
+    async fn test_tracked_files_managed_blobs() {
+        use crate::BlobArrayBuilder;
+        use crate::dataset::WriteParams;
+        use lance_arrow::{
+            BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
+        };
+        use lance_file::version::LanceFileVersion;
+
+        let uri = "memory://test_tracked_files_managed_blobs";
+        let blob_field = crate::blob_field("blob", true).with_metadata(HashMap::from([
+            ("ARROW:extension:name".into(), "lance.blob.v2".into()),
+            (BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "8".into()),
+            (BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.into(), "24".into()),
+        ]));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            blob_field,
+        ]));
+
+        // Two packed blobs (16B each -> 1 pack file), one dedicated blob (32B -> 1 file),
+        // one inline blob (4B -> no blob file), one empty blob, and one null blob.
+        let mut blobs = BlobArrayBuilder::new(6);
+        blobs.push_bytes(vec![1u8; 16]).unwrap();
+        blobs.push_bytes(vec![2u8; 16]).unwrap();
+        blobs.push_bytes(vec![3u8; 32]).unwrap();
+        blobs.push_bytes(vec![4u8; 4]).unwrap();
+        blobs.push_empty().unwrap();
+        blobs.push_null().unwrap();
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+                blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(ds.manifest.has_managed_blobs());
+
+        let all = collect_rows(ds.all_files().await).await;
+        let disk_blobs: HashSet<String> = all
+            .iter()
+            .flat_map(|b| {
+                let col = b
+                    .column_by_name("path")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                (0..col.len())
+                    .map(|i| col.value(i).to_string())
+                    .filter(|p| p.ends_with(".blob"))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(disk_blobs.len(), 2, "expected 1 pack + 1 dedicated .blob");
+
+        let tracked = collect_rows(ds.tracked_files().await).await;
+        let mut tracked_blobs = Vec::new();
+        for batch in &tracked {
+            let paths = batch
+                .column_by_name("path")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let types = batch.column_by_name("type").unwrap();
+            for i in 0..batch.num_rows() {
+                if dict_value_at(types.as_ref(), i) == "blob file" {
+                    tracked_blobs.push(paths.value(i).to_string());
+                }
+            }
+        }
+        assert_eq!(
+            tracked_blobs.len(),
+            disk_blobs.len(),
+            "expected one deduplicated tracked blob row per .blob file, got {tracked_blobs:?}"
+        );
+        let tracked_blob_set: HashSet<String> = tracked_blobs.into_iter().collect();
+        assert_eq!(tracked_blob_set, disk_blobs);
+        assert!(
+            tracked_blob_set
+                .iter()
+                .all(|p| p.starts_with("_blobs/") && p.ends_with(".blob")),
+            "expected managed blob paths under _blobs/, got {tracked_blob_set:?}"
+        );
+    }
+
+    fn collect_blob_rows(batches: &[RecordBatch]) -> Vec<(i64, String, String)> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let versions = batch
+                .column_by_name("version")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            let base_uris = batch.column_by_name("base_uri").unwrap();
+            let paths = batch
+                .column_by_name("path")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let types = batch.column_by_name("type").unwrap();
+            for i in 0..batch.num_rows() {
+                if dict_value_at(types.as_ref(), i) == "blob file" {
+                    rows.push((
+                        versions.value(i),
+                        dict_value_at(base_uris.as_ref(), i),
+                        paths.value(i).to_string(),
+                    ));
+                }
+            }
+        }
+        rows
+    }
+
+    fn collect_disk_blob_paths(batches: &[RecordBatch]) -> HashSet<String> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                let col = b
+                    .column_by_name("path")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                (0..col.len())
+                    .map(|i| col.value(i).to_string())
+                    .filter(|p| p.ends_with(".blob"))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_tracked_files_unmanaged_sidecar_blobs() {
+        use crate::BlobArrayBuilder;
+        use crate::dataset::WriteParams;
+        use lance_arrow::{
+            BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
+        };
+        use lance_file::version::LanceFileVersion;
+
+        let uri = "memory://test_tracked_files_unmanaged_sidecar_blobs";
+        let blob_field = crate::blob_field("blob", true).with_metadata(HashMap::from([
+            ("ARROW:extension:name".into(), "lance.blob.v2".into()),
+            (BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "8".into()),
+            (BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.into(), "24".into()),
+        ]));
+        let schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![Field::new("id", DataType::Int32, false), blob_field],
+            HashMap::from([(
+                lance_table::feature_flags::MANAGED_BLOBS_META_KEY.to_string(),
+                "false".to_string(),
+            )]),
+        ));
+
+        // 4 rows across 2 fragments: fragment 0 has 2 packed blobs (1 sidecar),
+        // fragment 1 has 1 dedicated blob (1 sidecar) + 1 inline blob (0 sidecars).
+        let mut blobs = BlobArrayBuilder::new(4);
+        blobs.push_bytes(vec![1u8; 16]).unwrap();
+        blobs.push_bytes(vec![2u8; 16]).unwrap();
+        blobs.push_bytes(vec![3u8; 32]).unwrap();
+        blobs.push_bytes(vec![4u8; 4]).unwrap();
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!ds.manifest.has_managed_blobs());
+        assert_eq!(ds.get_fragments().len(), 2);
+
+        let disk_blobs = collect_disk_blob_paths(&collect_rows(ds.all_files().await).await);
+        assert_eq!(disk_blobs.len(), 2, "expected 2 sidecar .blob files");
+
+        let tracked_rows = collect_blob_rows(&collect_rows(ds.tracked_files().await).await);
+        assert_eq!(tracked_rows.len(), disk_blobs.len());
+        let tracked_paths: HashSet<String> = tracked_rows.into_iter().map(|(_, _, p)| p).collect();
+        assert_eq!(tracked_paths, disk_blobs);
+        assert!(
+            tracked_paths
+                .iter()
+                .all(|p| p.starts_with("data/") && p.ends_with(".blob")),
+            "expected sidecar paths under data/, got {tracked_paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tracked_files_nested_and_external_blobs() {
+        use crate::BlobArrayBuilder;
+        use crate::dataset::WriteParams;
+        use arrow_array::{ListArray, StructArray};
+        use arrow_buffer::{NullBuffer, OffsetBuffer};
+        use lance_arrow::{
+            BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
+        };
+        use lance_file::version::LanceFileVersion;
+
+        let uri = "memory://test_tracked_files_nested_and_external_blobs";
+        let blob_meta = HashMap::from([
+            ("ARROW:extension:name".into(), "lance.blob.v2".into()),
+            (BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "8".into()),
+            (BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.into(), "24".into()),
+        ]);
+        let struct_blob_field =
+            Arc::new(crate::blob_field("inner", true).with_metadata(blob_meta.clone()));
+        let list_item_field = Arc::new(crate::blob_field("item", true).with_metadata(blob_meta));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "wrapped",
+                DataType::Struct(vec![struct_blob_field.clone()].into()),
+                true,
+            ),
+            Field::new("items", DataType::List(list_item_field.clone()), true),
+        ]));
+
+        // Row 0: struct has dedicated blob (32B), list has [packed 16B, external URI].
+        // Row 1: struct is NULL (must suppress child), list is empty.
+        // Row 2: struct has inline blob (4B), list is NULL.
+        let mut struct_blobs = BlobArrayBuilder::new(3);
+        struct_blobs.push_bytes(vec![1u8; 32]).unwrap();
+        struct_blobs.push_bytes(vec![9u8; 32]).unwrap();
+        struct_blobs.push_bytes(vec![2u8; 4]).unwrap();
+        let wrapped = StructArray::new(
+            vec![struct_blob_field].into(),
+            vec![struct_blobs.finish().unwrap()],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+
+        let mut list_blobs = BlobArrayBuilder::new(2);
+        list_blobs.push_bytes(vec![3u8; 16]).unwrap();
+        list_blobs
+            .push_uri("s3://external-bucket/object.bin")
+            .unwrap();
+        let items = ListArray::new(
+            list_item_field,
+            OffsetBuffer::new(vec![0i32, 2, 2, 2].into()),
+            list_blobs.finish().unwrap(),
+            Some(NullBuffer::from(vec![true, true, false])),
+        );
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(wrapped),
+                Arc::new(items),
+            ],
+        )
+        .unwrap();
+
+        let ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                allow_external_blob_outside_bases: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let disk_blobs = collect_disk_blob_paths(&collect_rows(ds.all_files().await).await);
+        assert_eq!(
+            disk_blobs.len(),
+            2,
+            "expected 2 managed .blob files on disk"
+        );
+
+        let tracked_rows = collect_blob_rows(&collect_rows(ds.tracked_files().await).await);
+        assert_eq!(tracked_rows.len(), disk_blobs.len());
+        let tracked_paths: HashSet<String> = tracked_rows.into_iter().map(|(_, _, p)| p).collect();
+        assert_eq!(tracked_paths, disk_blobs);
+        assert!(
+            !tracked_paths.iter().any(|p| p.contains("external-bucket")),
+            "external blob URIs should not be emitted as tracked blob files"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_tracked_files_blobs_versions_delete_and_drop_column() {
+        use crate::BlobArrayBuilder;
+        use crate::dataset::WriteParams;
+        use lance_arrow::{
+            BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
+        };
+        use lance_file::version::LanceFileVersion;
+
+        let uri = "memory://test_tracked_files_blobs_versions_delete_and_drop_column";
+        let blob_field = crate::blob_field("blob", true).with_metadata(HashMap::from([
+            ("ARROW:extension:name".into(), "lance.blob.v2".into()),
+            (BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "8".into()),
+            (BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.into(), "24".into()),
+        ]));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            blob_field,
+        ]));
+
+        let mut blobs = BlobArrayBuilder::new(2);
+        blobs.push_bytes(vec![1u8; 16]).unwrap();
+        blobs.push_bytes(vec![2u8; 32]).unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                blobs.finish().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        // Version 1: 2 managed blob files.
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Version 2: soft-delete row 2; deletion vector does not release blob payloads.
+        ds.delete("id = 2").await.unwrap();
+        // Version 3: drop the blob column; v3 no longer tracks blob files.
+        ds.drop_columns(&["blob"]).await.unwrap();
+
+        let rows = collect_blob_rows(&collect_rows(ds.tracked_files().await).await);
+        let mut by_version: HashMap<i64, HashSet<String>> = HashMap::new();
+        for (v, _, p) in rows {
+            by_version.entry(v).or_default().insert(p);
+        }
+        assert_eq!(by_version.get(&1).map(HashSet::len), Some(2));
+        assert_eq!(by_version.get(&2), by_version.get(&1));
+        assert!(!by_version.contains_key(&3));
+
+        // Verify min_version filtering skips version 1's blob rows.
+        let filtered = collect_blob_rows(
+            &collect_rows(
+                ds.tracked_files_with_options(TrackedFilesOptions {
+                    min_version: Some(2),
+                    ..Default::default()
+                })
+                .await,
+            )
+            .await,
+        );
+        let filtered_versions: HashSet<i64> = filtered.iter().map(|(v, _, _)| *v).collect();
+        assert_eq!(filtered_versions, HashSet::from([2]));
+        assert_eq!(filtered.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_tracked_files_blobs_shallow_clone() {
+        use crate::BlobArrayBuilder;
+        use crate::dataset::WriteParams;
+        use lance_arrow::{
+            BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY,
+        };
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_file::version::LanceFileVersion;
+
+        let source_dir = TempStrDir::default();
+        let clone_dir = TempStrDir::default();
+        let blob_field = crate::blob_field("blob", true).with_metadata(HashMap::from([
+            ("ARROW:extension:name".into(), "lance.blob.v2".into()),
+            (BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "8".into()),
+            (BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.into(), "24".into()),
+        ]));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            blob_field,
+        ]));
+
+        let make_batch = |id: i32, byte: u8| {
+            let mut blobs = BlobArrayBuilder::new(1);
+            blobs.push_bytes(vec![byte; 32]).unwrap();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![id])),
+                    blobs.finish().unwrap(),
+                ],
+            )
+            .unwrap();
+            RecordBatchIterator::new(vec![Ok(batch)], schema.clone())
+        };
+
+        let mut source = Dataset::write(
+            make_batch(1, 1),
+            source_dir.as_str(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let source_blobs = collect_disk_blob_paths(&collect_rows(source.all_files().await).await);
+        assert_eq!(source_blobs.len(), 1);
+
+        let mut cloned = source
+            .shallow_clone(clone_dir.as_str(), 1u64, None)
+            .await
+            .unwrap();
+        cloned.append(make_batch(2, 2), None).await.unwrap();
+        let clone_own_blobs =
+            collect_disk_blob_paths(&collect_rows(cloned.all_files().await).await);
+        assert_eq!(clone_own_blobs.len(), 1);
+
+        let rows = collect_blob_rows(&collect_rows(cloned.tracked_files().await).await);
+        // Version 1 of clone references source's blob under source's base_uri;
+        // Version 2 references both source's blob (under source's base_uri) and
+        // clone's newly appended blob (under clone's base_uri).
+        let v2_rows: HashSet<(String, String)> = rows
+            .iter()
+            .filter(|(v, _, _)| *v == 2)
+            .map(|(_, base_uri, path)| (base_uri.clone(), path.clone()))
+            .collect();
+        let source_base_uri = cloned
+            .manifest
+            .base_paths
+            .values()
+            .next()
+            .expect("shallow clone should record parent base_path")
+            .path
+            .clone();
+        let expected_v2: HashSet<(String, String)> = source_blobs
+            .into_iter()
+            .map(|p| (source_base_uri.clone(), p))
+            .chain(
+                clone_own_blobs
+                    .into_iter()
+                    .map(|p| (cloned.uri().to_string(), p)),
+            )
+            .collect();
+        assert_eq!(v2_rows, expected_v2);
+    }
+
+    #[tokio::test]
+    async fn test_tracked_files_legacy_blob_v1() {
+        use crate::dataset::WriteParams;
+        use arrow_array::LargeBinaryArray;
+        use lance_arrow::BLOB_META_KEY;
+        use lance_file::version::LanceFileVersion;
+
+        let uri = "memory://test_tracked_files_legacy_blob_v1";
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("blob", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(LargeBinaryArray::from_opt_vec(vec![
+                    Some(b"legacy blob payload".as_slice()),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let tracked = collect_rows(ds.tracked_files().await).await;
+        let blob_rows = collect_blob_rows(&tracked);
+        assert!(
+            blob_rows.is_empty(),
+            "legacy Blob v1 stores payloads inside data files, expected 0 blob file rows, got {blob_rows:?}"
+        );
     }
 }

@@ -25,6 +25,7 @@ use roaring::RoaringBitmap;
 use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;
 use super::{BlobDescriptor, BlobDescriptorArrayBuilder};
+use crate::fragment::GenericFileReader;
 use crate::optimize::budget::ActiveBatchReservation;
 use crate::{FileFragment, FragReadConfig, FragmentReadContext, Table, TableStorage};
 
@@ -443,12 +444,24 @@ pub async fn managed_column_extents<'a>(
     .boxed())
 }
 
-async fn managed_batches<'a>(
-    context: &'a FragmentReadContext,
+/// Out-of-line Lance-owned blob file references found in one physical descriptor column.
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ColumnBlobReferences {
+    /// Raw Managed references: `(descriptor_base_id, blob_uri)`.
+    /// `None` is Kind 4 (inherits owning `DataFile.base_id`);
+    /// `Some(id)` is Kind 5 (explicit base in `manifest.base_paths`, including `0`).
+    pub managed: Vec<(Option<u32>, String)>,
+    /// Sidecar `blob_id` values from Kind 1 (`Packed`) and Kind 2 (`Dedicated`) descriptors.
+    pub sidecars: RoaringBitmap,
+}
+
+async fn open_blob_descriptor_reader(
+    context: &FragmentReadContext,
     fragment: &Fragment,
     file: &DataFile,
     field_id: i32,
-) -> Result<BoxStream<'a, Result<ReferenceBatch>>> {
+) -> Result<Option<(Box<dyn GenericFileReader>, Schema)>> {
     let mut projection = context.schema().project_by_ids(&[field_id], true);
     projection.fields = projection
         .fields
@@ -456,7 +469,7 @@ async fn managed_batches<'a>(
         .map(|field| BlobHandling::BlobsDescriptions.unload_if_needed(field))
         .collect();
     // The session cache is scoped by URI and path, which can name different
-    // layouts on different stores. Cleanup deduplicates by store separately.
+    // layouts on different stores. Callers deduplicate by store separately.
     let reader = context
         .without_metadata_cache()
         .open_reader(
@@ -471,8 +484,81 @@ async fn managed_batches<'a>(
             Error::invalid_input(format!("Missing Blob field {field_id} in {}", file.path))
         })?;
     if reader.is_legacy_blob(field_id) {
-        return Ok(stream::empty().boxed());
+        return Ok(None);
     }
+    Ok(Some((reader, projection)))
+}
+
+/// Stream every physical slot in one Blob v2 descriptor column and collect all
+/// deduplicated Lance-owned out-of-line blob references (Managed and Packed/Dedicated sidecars).
+///
+/// Bypasses deletion vectors and overlay merging so every blob file referenced by
+/// the data file's descriptors is discovered. Inline, Empty, Null, External, and
+/// legacy Blob v1 values produce no entries.
+#[doc(hidden)]
+pub async fn column_blob_references(
+    context: &FragmentReadContext,
+    fragment: &Fragment,
+    file: &DataFile,
+    field_id: i32,
+) -> Result<ColumnBlobReferences> {
+    let Some((reader, projection)) =
+        open_blob_descriptor_reader(context, fragment, file, field_id).await?
+    else {
+        return Ok(ColumnBlobReferences::default());
+    };
+    let leaves = blob_leaf_paths(&projection);
+    let [(_, ancestry)] = leaves.as_slice() else {
+        return Err(Error::internal(format!(
+            "Expected one Blob leaf for field {field_id}"
+        )));
+    };
+    let tasks = reader
+        .read_all_tasks(1024, reader.projection().clone())
+        .await?;
+    let mut batches = tasks.then(|task| task.task).boxed();
+    let mut managed = HashSet::new();
+    let mut sidecars = RoaringBitmap::new();
+    let base_id = file.base_id;
+    while let Some(batch) = batches.try_next().await? {
+        for slot in stored_blob_slots(
+            &batch,
+            ancestry,
+            0..batch.num_rows() as u64,
+            Some((context, base_id)),
+        )? {
+            match slot? {
+                (_, StoredBlob::Managed { base_id, uri, .. }) => {
+                    managed.insert((base_id, uri.to_owned()));
+                }
+                (_, StoredBlob::Packed { blob_id, .. })
+                | (_, StoredBlob::Dedicated { blob_id, .. }) => {
+                    sidecars.insert(blob_id);
+                }
+                (
+                    _,
+                    StoredBlob::Empty | StoredBlob::Inline { .. } | StoredBlob::External { .. },
+                ) => {}
+            }
+        }
+    }
+    Ok(ColumnBlobReferences {
+        managed: managed.into_iter().collect(),
+        sidecars,
+    })
+}
+
+async fn managed_batches<'a>(
+    context: &'a FragmentReadContext,
+    fragment: &Fragment,
+    file: &DataFile,
+    field_id: i32,
+) -> Result<BoxStream<'a, Result<ReferenceBatch>>> {
+    let Some((reader, projection)) =
+        open_blob_descriptor_reader(context, fragment, file, field_id).await?
+    else {
+        return Ok(stream::empty().boxed());
+    };
     let tasks = reader
         .read_all_tasks(1024, reader.projection().clone())
         .await?;
