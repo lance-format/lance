@@ -61,6 +61,7 @@ use lance::dataset::{
     transaction::{Operation, Transaction},
 };
 use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
 };
@@ -1322,6 +1323,36 @@ impl Dataset {
             .map(|id| id.and_then(|_| addrs.next().flatten()))
             .collect();
         Ok(PyArrowType(result.to_data()))
+    }
+
+    /// Translate the identifiers a vector index stores into live row ids,
+    /// exactly as a search's hits are translated. An identifier whose row has
+    /// been deleted, or whose fragment is gone, comes back as null, since no
+    /// search reports such a row either. For an index that stores row ids the
+    /// input is returned unchanged.
+    fn vector_index_row_addrs_to_row_ids(
+        &self,
+        py: Python,
+        index_name: String,
+        row_addrs: PyArrowType<ArrayData>,
+    ) -> PyResult<PyArrowType<ArrayData>> {
+        let array = make_array(row_addrs.0);
+        let row_addrs = array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "row addresses must be uint64, got {}",
+                    array.data_type()
+                ))
+            })?;
+        let ids = rt()
+            .block_on(
+                Some(py),
+                vector_index_row_addrs_to_row_ids(self.ds.as_ref(), &index_name, row_addrs.iter()),
+            )?
+            .infer_error()?;
+        Ok(PyArrowType(UInt64Array::from_iter(ids).to_data()))
     }
 
     fn serialized_manifest(&self, py: Python) -> Py<PyAny> {

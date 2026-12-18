@@ -474,6 +474,9 @@ impl Prepared {
         let deletion_mask = match DatasetPreFilter::create_restricted_deletion_mask(
             dataset.clone(),
             spec.key.coverage.clone(),
+            // Only indices whose results are row ids reach this mask.
+            /*address_domain=*/
+            false,
         ) {
             Some(mask) => Some(mask.await?),
             None => None,
