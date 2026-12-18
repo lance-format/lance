@@ -327,7 +327,15 @@ impl TrackedDictionary {
                     }
                     _ => return None,
                 },
-                PathStep::Entries => Arc::new(array.as_map_opt()?.entries().clone()),
+                // A sliced map keeps its whole entries array, as a sliced list keeps
+                // its child; trim it to the entries within the slice.
+                PathStep::Entries => {
+                    let map = array.as_map_opt()?;
+                    let offsets = map.value_offsets();
+                    let start = *offsets.first()? as usize;
+                    let end = *offsets.last()? as usize;
+                    Arc::new(map.entries().slice(start, end - start))
+                }
             };
         }
         Some(array)
@@ -657,6 +665,33 @@ mod tests {
         let batches = VecDeque::from([first, map_batch("w", 1)]);
         let full = Admission {
             rows: 128,
+            is_full: true,
+        };
+        assert_eq!(budget.admit(&batches, usize::MAX).unwrap(), full);
+    }
+
+    #[test]
+    fn counts_only_the_entries_of_a_sliced_map() {
+        // As with a sliced list, the slice's entries reference v64..v127 and, as the
+        // first value of their chunk, v0: 65 values, leaving room for the next batch's
+        // 63. The map's whole entries array holds all 128.
+        let sliced = map_batch("v", 128).slice(64, 64);
+        let mut budget = DictionaryValueBudget::try_new(&sliced.schema())
+            .unwrap()
+            .unwrap();
+        let batches = VecDeque::from([sliced.clone(), map_batch("w", 63)]);
+        let admitted = Admission {
+            rows: usize::MAX,
+            is_full: false,
+        };
+        assert_eq!(budget.admit(&batches, usize::MAX).unwrap(), admitted);
+
+        let mut budget = DictionaryValueBudget::try_new(&sliced.schema())
+            .unwrap()
+            .unwrap();
+        let batches = VecDeque::from([sliced, map_batch("w", 64)]);
+        let full = Admission {
+            rows: 64,
             is_full: true,
         };
         assert_eq!(budget.admit(&batches, usize::MAX).unwrap(), full);
