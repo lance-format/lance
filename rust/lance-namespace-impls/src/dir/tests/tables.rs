@@ -4,6 +4,7 @@
 use super::*;
 
 mod table_stats;
+mod transaction_lookup;
 
 #[tokio::test]
 async fn test_create_table() {
@@ -585,6 +586,79 @@ async fn test_table_exists() {
     let result = namespace.table_exists(request).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().to_string().contains("Table not found"));
+}
+
+#[rstest]
+#[case::directory_only(false, vec!["t"])]
+#[case::manifest_root(true, vec!["t"])]
+#[case::manifest_child(true, vec!["n", "t"])]
+#[tokio::test]
+async fn test_table_exists_checks_requested_version(
+    #[case] manifest_enabled: bool,
+    #[case] id: Vec<&str>,
+) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let id: Vec<String> = id.into_iter().map(String::from).collect();
+    if id.len() > 1 {
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(id[..id.len() - 1].to_vec());
+        namespace.create_namespace(request).await.unwrap();
+    }
+    let mut request = CreateTableRequest::new();
+    request.id = Some(id.clone());
+    namespace
+        .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+        .await
+        .unwrap();
+
+    let exists = |version: Option<i64>| {
+        let mut request = TableExistsRequest::new();
+        request.id = Some(id.clone());
+        request.version = version;
+        namespace.table_exists(request)
+    };
+    exists(None).await.unwrap();
+    exists(Some(1)).await.unwrap();
+
+    let err = exists(Some(2)).await.unwrap_err();
+    assert_eq!(mutation_error_code(err), ErrorCode::TableVersionNotFound);
+}
+
+#[rstest]
+#[case::directory_only(false)]
+#[case::manifest(true)]
+#[tokio::test]
+async fn test_table_exists_finds_a_readable_version_under_an_unreadable_head(
+    #[case] manifest_enabled: bool,
+) {
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let mut request = CreateTableRequest::new();
+    request.id = Some(vec!["t".to_string()]);
+    namespace
+        .create_table(request, Bytes::from(create_scalar_table_ipc_data()))
+        .await
+        .unwrap();
+    let dataset = open_dataset(&namespace, "t").await;
+    let head = append_unreadable_manifest(&namespace, &dataset).await;
+
+    let exists = |version: i64| {
+        let mut request = TableExistsRequest::new();
+        request.id = Some(vec!["t".to_string()]);
+        request.version = Some(version);
+        namespace.table_exists(request)
+    };
+    exists(1).await.unwrap();
+    exists(head).await.unwrap_err();
 }
 
 #[tokio::test]

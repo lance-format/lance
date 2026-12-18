@@ -863,6 +863,29 @@ pub(crate) fn default_list_manifest_locations<'a>(
     }
 }
 
+/// Physical candidates for numbered checkout before namespace registration.
+/// Filter before inferring the order. A nested V2 registration can sort ahead
+/// of a V1 history, whose filenames require numeric sorting.
+#[doc(hidden)]
+pub fn list_canonical_manifests<'a>(
+    base_path: &'a Path,
+    object_store: &'a ObjectStore,
+    before: Option<u64>,
+) -> BoxStream<'a, Result<ManifestLocation>> {
+    let locations = list_manifests(base_path, &object_store.inner)
+        .try_filter(move |location| {
+            future::ready(
+                before.is_none_or(|upper| location.version < upper)
+                    && location.path
+                        == location
+                            .naming_scheme
+                            .manifest_path(base_path, location.version),
+            )
+        })
+        .boxed();
+    latest_first(locations, object_store.list_is_lexically_ordered)
+}
+
 fn latest_first(
     locations: BoxStream<'_, Result<ManifestLocation>>,
     list_is_lexically_ordered: bool,
@@ -961,6 +984,12 @@ pub enum InitialManifestPublication {
     Published,
 }
 
+/// Registered versions and their manifest timestamps, newest version first.
+/// A listing error stops traversal immediately. A manifest read error only
+/// applies once lookup reaches that version, after any newer storage-only gap.
+#[doc(hidden)]
+pub type VersionTimestamps<'a> = BoxStream<'a, Result<(u64, Result<DateTime<Utc>>)>>;
+
 /// Catalog responsible for protecting a table's tagged snapshots.
 #[lance_derive::async_trait]
 pub trait VersionTagResolver: Send + Sync {
@@ -978,6 +1007,21 @@ pub trait VersionTagResolver: Send + Sync {
     /// ```
     fn versions_derived_from_storage(&self) -> bool {
         false
+    }
+
+    /// Stream independently registered snapshots in descending version order
+    /// for timestamp lookup. None retains the handler's physical listing.
+    /// This read-only view must never be used as a maintenance inventory.
+    #[doc(hidden)]
+    fn registered_timestamps<'a>(
+        &'a self,
+        _base: &'a Path,
+        _uri: &'a str,
+        _store: &'a ObjectStore,
+        _registry: Arc<ObjectStoreRegistry>,
+        _params: Option<&'a ObjectStoreParams>,
+    ) -> Option<VersionTimestamps<'a>> {
+        None
     }
 
     /// Merge catalog tags into the storage inventory and resolve each pinned
@@ -1272,6 +1316,50 @@ pub trait CommitHandler: Debug + Send + Sync {
             manifest_writer,
             naming_scheme,
             transaction,
+        )
+        .await
+    }
+
+    /// Commit a manifest whose referenced data files are still uploading behind
+    /// `durability_barrier`.
+    ///
+    /// Implementations MUST NOT publish `manifest` (make it visible to readers)
+    /// unless `durability_barrier` resolves to `Ok(())`.
+    ///
+    /// The default implementation awaits `durability_barrier` first and then
+    /// delegates to [`Self::commit_with_transaction_id`], preserving strict
+    /// durability for all commit handlers (including single-PUT handlers like
+    /// [`ConditionalPutCommitHandler`], which still benefit from overlapping the
+    /// data upload with pre-commit `_versions/` catch-up).
+    ///
+    /// Two-step handlers such as [`RenameCommitHandler`] may override this to
+    /// overlap staging the temporary manifest with `durability_barrier`, gating
+    /// the final atomic publish on both succeeding.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_with_barrier(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+        durability_barrier: futures::future::BoxFuture<'static, Result<()>>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        durability_barrier.await.map_err(CommitError::OtherError)?;
+        self.commit_with_transaction_id(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+            transaction_uuid,
+            read_version,
         )
         .await
     }
@@ -2160,6 +2248,76 @@ impl CommitHandler for RenameCommitHandler {
             Err(e) => {
                 // Something else went wrong
                 return Err(CommitError::OtherError(e.into()));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_with_barrier(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        _transaction_uuid: &str,
+        _read_version: u64,
+        durability_barrier: futures::future::BoxFuture<'static, Result<()>>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        let path = naming_scheme.manifest_path(base_path, manifest.version);
+        let tmp_path = make_staging_manifest_path(&path)?;
+
+        // Stage the temporary manifest concurrently with awaiting data-file
+        // durability. Wait for BOTH futures so neither leaks and no atomic
+        // rename happens unless both succeed.
+        let (barrier_res, stage_res) = tokio::join!(
+            durability_barrier,
+            manifest_writer(object_store, manifest, indices, &tmp_path, transaction),
+        );
+
+        let res = match (barrier_res, stage_res) {
+            (Ok(()), Ok(res)) => res,
+            (Err(barrier_err), Ok(_)) => {
+                let _ = object_store.delete(&tmp_path).await;
+                return Err(CommitError::OtherError(barrier_err));
+            }
+            (Err(barrier_err), Err(_)) => {
+                let _ = object_store.delete(&tmp_path).await;
+                return Err(CommitError::OtherError(barrier_err));
+            }
+            (Ok(()), Err(stage_err)) => {
+                let _ = object_store.delete(&tmp_path).await;
+                return Err(stage_err.into());
+            }
+        };
+
+        match object_store.rename_if_not_exists(&tmp_path, &path).await {
+            Ok(_) => {
+                write_version_hint(object_store, base_path, manifest.version).await;
+                let published = object_store
+                    .inner
+                    .head(&path)
+                    .await
+                    .map_err(|error| CommitError::OtherError(error.into()))?;
+                Ok(ManifestLocation {
+                    version: manifest.version,
+                    path,
+                    size: Some(res.size as u64),
+                    naming_scheme,
+                    e_tag: published.e_tag,
+                    identity: None,
+                    last_modified: None,
+                })
+            }
+            Err(ObjectStoreError::AlreadyExists { .. }) => {
+                let _ = object_store.delete(&tmp_path).await;
+                Err(CommitError::CommitConflict)
+            }
+            Err(e) => {
+                let _ = object_store.delete(&tmp_path).await;
+                Err(CommitError::OtherError(e.into()))
             }
         }
     }

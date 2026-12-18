@@ -1048,6 +1048,56 @@ def _get_ops_metric(ns_client, metric_name: str) -> int:
     return metrics.get(metric_name, 0)
 
 
+@pytest.mark.parametrize(
+    "initial,current,relocated",
+    [
+        pytest.param(None, None, False, id="caller-only"),
+        pytest.param(None, "other", True, id="changed"),
+        pytest.param("catalog", None, True, id="withdrawn"),
+        pytest.param("caller", None, True, id="same-value-withdrawn"),
+        pytest.param("catalog", "catalog", False, id="namespace-override"),
+    ],
+)
+def test_managed_asof_endpoint_origin(tmp_path, initial, current, relocated):
+    # A local table exercises the same option comparison without an S3 service.
+    inner = lance.namespace.DirectoryNamespace(
+        root=str(tmp_path),
+        table_version_tracking_enabled="true",
+        manifest_enabled="true",
+    )
+    table_id = ["items"]
+    data = pa.table({"id": [1, 2]})
+    ds = lance.write_dataset(
+        data, namespace_client=inner, table_id=table_id, max_rows_per_file=1
+    )
+    cutoff = ds.versions()[0]["timestamp"] + timedelta(seconds=1)
+
+    class Catalog(CustomNamespace):
+        endpoint = initial
+
+        def describe_table(self, request):
+            response = super().describe_table(request)
+            options = {"user_agent": "catalog"}
+            if self.endpoint is not None:
+                options["endpoint"] = self.endpoint
+            self.endpoint = current
+            return response.model_copy(update={"storage_options": options})
+
+    context = (
+        pytest.raises(ValueError, match="opened location")
+        if relocated
+        else nullcontext()
+    )
+    with context:
+        snapshot = lance.dataset(
+            namespace_client=Catalog(inner),
+            table_id=table_id,
+            storage_options={"endpoint": "caller"},
+            asof=cutoff,
+        )
+        assert snapshot.to_table() == data
+
+
 @pytest.mark.parametrize("use_custom", [False, True], ids=["DirectoryNS", "CustomNS"])
 def test_external_manifest_store_invokes_namespace_apis(use_custom):
     """Test that namespace APIs are invoked correctly for managed versioning.

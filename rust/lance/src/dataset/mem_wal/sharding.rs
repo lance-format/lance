@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::cast::as_primitive_array;
+use arrow_array::cast::{AsArray, as_primitive_array};
 use arrow_array::types::{
     Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
     Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType,
@@ -16,7 +16,9 @@ use arrow_array::types::{
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Int32Array, LargeStringArray, RecordBatch, StringArray,
 };
+use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use arrow_select::nullif::nullif;
 use lance_core::{Error, Result, datatypes::Schema as LanceSchema};
 use lance_index::mem_wal::{ShardingField, ShardingSpec};
 
@@ -31,15 +33,15 @@ const MURMUR3_SEED: i32 = 0;
 ///
 /// The returned batch has one column per [`ShardingField`] in `spec`, with the
 /// column names taken from `field_id`. Bucket sharding returns `Int32` bucket
-/// IDs. Identity sharding returns the source column unchanged. Unsharded
-/// sharding returns `Int32` zeros.
+/// IDs. Identity sharding returns the source values. A null parent struct
+/// makes its child null for both transforms. Unsharded sharding returns
+/// `Int32` zeros.
 pub fn evaluate_sharding_spec(
     batch: &RecordBatch,
     spec: &ShardingSpec,
     schema: &LanceSchema,
 ) -> Result<RecordBatch> {
-    let source_id_to_column = source_id_to_column_map(schema);
-    evaluate_sharding_spec_with_source_columns(batch, spec, &source_id_to_column)
+    evaluate_with_sources(batch, spec, Sources::Schema(schema))
 }
 
 /// Evaluate a MemWAL sharding specification that embeds source column names.
@@ -56,18 +58,66 @@ pub fn evaluate_sharding_spec_with_embedded_columns(
 /// Evaluate a MemWAL sharding specification with an explicit field-id mapping.
 ///
 /// Prefer [`evaluate_sharding_spec`] for table-bound evaluation. This helper is
-/// intended for binding layers that have already derived the mapping from a
-/// table schema.
+/// for literal top-level names. For nested fields use
+/// [`evaluate_sharding_spec_with_source_paths`].
 pub fn evaluate_sharding_spec_with_source_columns(
     batch: &RecordBatch,
     spec: &ShardingSpec,
     source_id_to_column: &HashMap<i32, String>,
 ) -> Result<RecordBatch> {
+    evaluate_with_sources(batch, spec, Sources::Columns(source_id_to_column))
+}
+
+/// Evaluate a sharding spec with paths resolved by a language binding.
+///
+/// Each path lists the root column followed by its struct children. A dot
+/// within a component is part of the name.
+///
+/// ```
+/// # use std::collections::HashMap;
+/// # use arrow_array::RecordBatch;
+/// # use lance::dataset::mem_wal::evaluate_sharding_spec_with_source_paths;
+/// # use lance_index::mem_wal::ShardingSpec;
+/// # fn example(batch: &RecordBatch, spec: &ShardingSpec) -> lance::Result<RecordBatch> {
+/// let paths = HashMap::from([(7, vec!["user".into(), "region".into()])]);
+/// evaluate_sharding_spec_with_source_paths(batch, spec, &paths)
+/// # }
+/// ```
+pub fn evaluate_sharding_spec_with_source_paths(
+    batch: &RecordBatch,
+    spec: &ShardingSpec,
+    paths: &HashMap<i32, Vec<String>>,
+) -> Result<RecordBatch> {
+    evaluate_with_sources(batch, spec, Sources::Paths(paths))
+}
+
+enum Sources<'a> {
+    Schema(&'a LanceSchema),
+    Columns(&'a HashMap<i32, String>),
+    Paths(&'a HashMap<i32, Vec<String>>),
+}
+
+fn evaluate_with_sources(
+    batch: &RecordBatch,
+    spec: &ShardingSpec,
+    sources: Sources<'_>,
+) -> Result<RecordBatch> {
     let mut fields = Vec::with_capacity(spec.fields.len());
     let mut columns = Vec::with_capacity(spec.fields.len());
 
     for field in &spec.fields {
-        let column = evaluate_sharding_field(batch, field, source_id_to_column)?;
+        let source = || source_column(batch, field, &sources);
+        let column: ArrayRef = match field.transform.as_deref() {
+            Some(BUCKET_TRANSFORM) => evaluate_bucket_sharding(source()?.as_ref(), field)?,
+            Some(IDENTITY_TRANSFORM) => source()?,
+            Some(UNSHARDED_TRANSFORM) => Arc::new(Int32Array::from(vec![0; batch.num_rows()])),
+            other => {
+                return Err(Error::invalid_input(format!(
+                    "Unsupported MemWAL sharding transform for field '{}': {:?}",
+                    field.field_id, other
+                )));
+            }
+        };
         fields.push(Field::new(
             field.field_id.clone(),
             column.data_type().clone(),
@@ -82,63 +132,90 @@ pub fn evaluate_sharding_spec_with_source_columns(
     )?)
 }
 
-fn source_id_to_column_map(schema: &LanceSchema) -> HashMap<i32, String> {
-    schema
-        .fields_pre_order()
-        .map(|field| {
-            let column = schema
-                .field_ancestry_by_id(field.id)
-                .map(|path| {
-                    path.iter()
-                        .map(|field| field.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(".")
-                })
-                .unwrap_or_else(|| field.name.clone());
-            (field.id, column)
-        })
-        .collect()
-}
-
-fn evaluate_sharding_field(
+fn source_column(
     batch: &RecordBatch,
     field: &ShardingField,
-    source_id_to_column: &HashMap<i32, String>,
+    sources: &Sources<'_>,
 ) -> Result<ArrayRef> {
-    match field.transform.as_deref() {
-        Some(BUCKET_TRANSFORM) => evaluate_bucket_sharding(batch, field, source_id_to_column),
-        Some(IDENTITY_TRANSFORM) => evaluate_identity_sharding(batch, field, source_id_to_column),
-        Some(UNSHARDED_TRANSFORM) => Ok(Arc::new(Int32Array::from(vec![0; batch.num_rows()]))),
-        other => Err(Error::invalid_input(format!(
-            "Unsupported MemWAL sharding transform for field '{}': {:?}",
-            field.field_id, other
-        ))),
+    if let Some(name) = field.parameters.get(COLUMN_PARAM)
+        && !name.trim().is_empty()
+    {
+        return top_level_column(batch, name).cloned();
+    }
+    let Some(&source_id) = field.source_ids.first() else {
+        return Err(Error::invalid_input(format!(
+            "MemWAL sharding field '{}' has no source column",
+            field.field_id
+        )));
+    };
+    let unmapped = || {
+        Error::invalid_input(format!(
+            "MemWAL sharding field '{}' source id {} was not mapped to a batch column",
+            field.field_id, source_id
+        ))
+    };
+
+    match sources {
+        Sources::Columns(columns) => {
+            top_level_column(batch, columns.get(&source_id).ok_or_else(unmapped)?).cloned()
+        }
+        Sources::Schema(schema) => {
+            let path = schema
+                .field_ancestry_by_id(source_id)
+                .ok_or_else(unmapped)?;
+            column_by_path(
+                batch,
+                source_id,
+                path.into_iter().map(|field| field.name.as_str()),
+            )
+        }
+        Sources::Paths(paths) => {
+            let path = paths.get(&source_id).ok_or_else(unmapped)?;
+            column_by_path(batch, source_id, path.iter().map(String::as_str))
+        }
     }
 }
 
-fn evaluate_identity_sharding(
-    batch: &RecordBatch,
-    field: &ShardingField,
-    source_id_to_column: &HashMap<i32, String>,
-) -> Result<ArrayRef> {
-    let column_name = source_column_name(field, source_id_to_column)?;
-    Ok(batch
-        .column_by_name(&column_name)
-        .ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Sharding source column '{}' not found in batch",
-                column_name
-            ))
-        })?
-        .clone())
+fn top_level_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ArrayRef> {
+    batch.column_by_name(name).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "Sharding source column '{name}' not found in batch"
+        ))
+    })
 }
 
-fn evaluate_bucket_sharding(
+fn column_by_path<'a>(
     batch: &RecordBatch,
-    field: &ShardingField,
-    source_id_to_column: &HashMap<i32, String>,
+    source_id: i32,
+    mut path: impl Iterator<Item = &'a str>,
 ) -> Result<ArrayRef> {
-    let column_name = source_column_name(field, source_id_to_column)?;
+    let root = path.next().ok_or_else(|| {
+        Error::invalid_input(format!("Empty path for sharding source id {source_id}"))
+    })?;
+    let mut column = top_level_column(batch, root)?;
+    let mut parent_nulls = None;
+    for child in path {
+        parent_nulls = NullBuffer::union(parent_nulls.as_ref(), column.nulls());
+        column = column
+            .as_struct_opt()
+            .and_then(|parent| parent.column_by_name(child))
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Sharding source id {source_id} requires struct child '{child}' in batch"
+                ))
+            })?;
+    }
+    // Arrow may store a valid child value under a null struct.
+    match parent_nulls {
+        Some(nulls) if nulls.null_count() > 0 => Ok(nullif(
+            column.as_ref(),
+            &BooleanArray::new(!nulls.inner(), None),
+        )?),
+        _ => Ok(column.clone()),
+    }
+}
+
+fn evaluate_bucket_sharding(column: &dyn Array, field: &ShardingField) -> Result<ArrayRef> {
     let num_buckets = field
         .parameters
         .get(NUM_BUCKETS_PARAM)
@@ -162,41 +239,12 @@ fn evaluate_bucket_sharding(
         )));
     }
 
-    let column = batch.column_by_name(&column_name).ok_or_else(|| {
-        Error::invalid_input(format!(
-            "Sharding source column '{}' not found in batch",
-            column_name
-        ))
-    })?;
-    let mut bucket_ids = Vec::with_capacity(batch.num_rows());
-    for row_idx in 0..batch.num_rows() {
-        let hash = hash_array_value(column.as_ref(), row_idx, MURMUR3_SEED)?;
+    let mut bucket_ids = Vec::with_capacity(column.len());
+    for row_idx in 0..column.len() {
+        let hash = hash_array_value(column, row_idx, MURMUR3_SEED)?;
         bucket_ids.push((hash & i32::MAX) % num_buckets);
     }
     Ok(Arc::new(Int32Array::from(bucket_ids)))
-}
-
-fn source_column_name(
-    field: &ShardingField,
-    source_id_to_column: &HashMap<i32, String>,
-) -> Result<String> {
-    if let Some(column) = field.parameters.get(COLUMN_PARAM)
-        && !column.trim().is_empty()
-    {
-        return Ok(column.clone());
-    }
-    let Some(source_id) = field.source_ids.first() else {
-        return Err(Error::invalid_input(format!(
-            "MemWAL sharding field '{}' has no source column",
-            field.field_id
-        )));
-    };
-    source_id_to_column.get(source_id).cloned().ok_or_else(|| {
-        Error::invalid_input(format!(
-            "MemWAL sharding field '{}' source id {} was not mapped to a batch column",
-            field.field_id, source_id
-        ))
-    })
 }
 
 fn hash_array_value(array: &dyn Array, row_idx: usize, seed: i32) -> Result<i32> {
@@ -374,10 +422,11 @@ mod tests {
     use super::*;
 
     use arrow_array::{
-        BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, StringArray,
+        BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, StringArray, StructArray,
     };
     use lance_core::datatypes::Schema as LanceSchema;
     use lance_index::mem_wal::ShardingField;
+    use rstest::rstest;
 
     fn single_field_spec(field: ShardingField) -> ShardingSpec {
         ShardingSpec {
@@ -521,10 +570,56 @@ mod tests {
         assert_eq!(result.column(0).as_ref(), batch.column(0).as_ref());
     }
 
+    #[rstest]
+    #[case::nested("other")]
+    #[case::same_named_top_level_column("s.key")]
+    fn test_sharding_by_struct_child(#[case] other_name: &str) {
+        // The second child value is hidden by its parent. The third is itself null.
+        let parent = StructArray::new(
+            vec![Field::new("key", DataType::Int32, true)].into(),
+            vec![Arc::new(Int32Array::from(vec![Some(1), Some(2), None]))],
+            Some(vec![true, false, true].into()),
+        );
+        let batch = RecordBatch::try_from_iter([
+            ("s", Arc::new(parent) as ArrayRef),
+            (
+                other_name,
+                Arc::new(Int32Array::from(vec![98, 99, 100])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        // Only the struct belongs to the table. The input may have extra columns.
+        let schema = lance_schema(&batch.project(&[0]).unwrap());
+        let source_id = schema.field_id("s.key").unwrap();
+        let spec = ShardingSpec {
+            spec_id: 1,
+            fields: vec![
+                ShardingField {
+                    field_id: "identity".into(),
+                    source_ids: vec![source_id],
+                    transform: Some(IDENTITY_TRANSFORM.into()),
+                    expression: None,
+                    result_type: "int32".into(),
+                    parameters: HashMap::new(),
+                },
+                bucket_field_for_source(source_id, 8),
+            ],
+        };
+        let result = evaluate_sharding_spec(&batch, &spec, &schema).unwrap();
+        assert_eq!(
+            as_primitive_array::<Int32Type>(result["identity"].as_ref()),
+            &Int32Array::from(vec![Some(1), None, None])
+        );
+        assert_eq!(
+            as_primitive_array::<Int32Type>(result["bucket"].as_ref()),
+            &Int32Array::from(vec![2, 0, 0])
+        );
+    }
+
     #[test]
     fn test_evaluate_bucket_sharding_embedded_column() {
         let batch = RecordBatch::try_from_iter([(
-            "key",
+            "s.key",
             Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])) as ArrayRef,
         )])
         .unwrap();
@@ -532,7 +627,7 @@ mod tests {
         field.source_ids = Vec::new();
         field
             .parameters
-            .insert(COLUMN_PARAM.to_string(), "key".to_string());
+            .insert(COLUMN_PARAM.to_string(), "s.key".to_string());
         let result =
             evaluate_sharding_spec_with_embedded_columns(&batch, &single_field_spec(field))
                 .unwrap();

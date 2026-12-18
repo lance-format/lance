@@ -295,7 +295,7 @@ pub use memtable::scanner::MemTableScanner;
 pub use scanner::{LsmDataSource, LsmGeneration, LsmScanner, ShardSnapshot};
 pub use sharding::{
     evaluate_sharding_spec, evaluate_sharding_spec_with_embedded_columns,
-    evaluate_sharding_spec_with_source_columns,
+    evaluate_sharding_spec_with_source_columns, evaluate_sharding_spec_with_source_paths,
 };
 pub use wal::{
     BatchDurableWatcher, WalAppendResult, WalAppender, WalEntry, WalEntryData, WalFlushFailure,

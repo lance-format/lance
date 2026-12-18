@@ -179,6 +179,11 @@ def tokenize(
 
 class CleanupStats:
     bytes_removed: int
+    """Estimated bytes removed. May be a lower bound when
+    ``bytes_removed_is_estimate`` is true."""
+    bytes_removed_is_estimate: bool
+    """True when ``bytes_removed`` may undercount: the fast path derives some
+    sizes without listing."""
     old_versions: int
     data_files_removed: int
     transaction_files_removed: int
@@ -568,6 +573,11 @@ class _Dataset:
     def data_storage_version(self) -> str: ...
     @property
     def has_stable_row_ids(self) -> bool: ...
+    @property
+    def snapshot_identity(self) -> str | None: ...
+    def fts_global_statistics(
+        self, query: PyFullTextQuery, *, index_name: Optional[str] = None
+    ) -> bytes: ...
     def index_statistics(self, index_name: str) -> str: ...
     def index_scan_statistics(
         self,
@@ -840,17 +850,22 @@ class _Dataset:
     ) -> None: ...
     def optimize_indices(self, **kwargs): ...
     def start_tracking_index_minor_versions(self) -> None: ...
-    def cleanup_frag_reuse_index(self) -> None: ...
+    def cleanup_frag_reuse_index(
+        self, *, commit_message: Optional[str] = None
+    ) -> None: ...
     def create_index(
         self,
         columns: List[str],
         index_type: str,
         name: Optional[str] = None,
         replace: Optional[bool] = None,
+        train: Optional[bool] = None,
         storage_options: Optional[Dict[str, str]] = None,
         kwargs: Optional[Dict[str, Any]] = None,
+        *,
+        commit_message: Optional[str] = None,
     ): ...
-    def drop_index(self, name: str): ...
+    def drop_index(self, name: str, *, commit_message: Optional[str] = None): ...
     def prewarm_index(
         self,
         name: str,
@@ -860,7 +875,12 @@ class _Dataset:
     ): ...
     def merge_existing_index_segments(self, segments: List[Index]) -> Index: ...
     def commit_existing_index_segments(
-        self, index_name: str, column: str, segments: List[Union[IndexSegment, Index]]
+        self,
+        index_name: str,
+        column: str,
+        segments: List[Union[IndexSegment, Index]],
+        *,
+        commit_message: Optional[str] = None,
     ) -> None: ...
     def count_fragments(self) -> int: ...
     def fragment_ids(self, filter: Optional[Union[str, bytes]] = None) -> Bitmap: ...

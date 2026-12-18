@@ -215,19 +215,19 @@ pub(super) fn collect_external_blob_uris(
             }
             let has_data = data_column.is_valid(row_idx);
             let has_uri = uri_column.is_valid(row_idx);
-            let has_position = position_column
-                .as_ref()
-                .is_some_and(|column| column.is_valid(row_idx));
-            let has_size = size_column
-                .as_ref()
-                .is_some_and(|column| column.is_valid(row_idx));
-            if has_position != has_size {
+            let position = position_column
+                .filter(|column| column.is_valid(row_idx))
+                .map(|column| column.value(row_idx));
+            let size = size_column
+                .filter(|column| column.is_valid(row_idx))
+                .map(|column| column.value(row_idx));
+            if position.is_some() != size.is_some() {
                 return Err(Error::invalid_input(format!(
                     "Blob v2 field '{}' row {row_idx} must set both `position` and `size`, or neither",
                     field_path
                 )));
             }
-            if has_position && !has_uri {
+            if position.is_some() && !has_uri {
                 return Err(Error::invalid_input(format!(
                     "Blob v2 field '{}' row {row_idx} sets `position` and `size` but `uri` is null",
                     field_path
@@ -239,15 +239,17 @@ pub(super) fn collect_external_blob_uris(
                     field_path
                 )));
             }
-            if has_size
-                && size_column
-                    .as_ref()
-                    .is_some_and(|column| column.value(row_idx) == 0)
-            {
-                return Err(Error::invalid_input(format!(
-                    "Blob v2 field '{}' row {row_idx} external range `size` must be greater than zero",
-                    field_path
-                )));
+            if let (Some(position), Some(size)) = (position, size) {
+                if size == 0 {
+                    return Err(Error::invalid_input(format!(
+                        "Blob v2 field '{field_path}' row {row_idx} external range `size` must be greater than zero"
+                    )));
+                }
+                if position.checked_add(size).is_none() {
+                    return Err(Error::invalid_input(format!(
+                        "Blob v2 field '{field_path}' row {row_idx} external range overflows u64: position={position}, size={size}"
+                    )));
+                }
             }
             if has_uri {
                 external_uris.push((

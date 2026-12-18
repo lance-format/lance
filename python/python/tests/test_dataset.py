@@ -41,7 +41,11 @@ import pytest
 from helper import ProgressForTest
 from lance._dataset.optimize import AutoCleanupConfig
 from lance._dataset.refs import _timestamp_from_nanos
-from lance._dataset.scanner import ScannerBuilder
+from lance._dataset.scanner import (
+    ScannerBuilder,
+    _scanner_from_snapshot,
+    _snapshot_scanner_builder,
+)
 from lance._dataset.sharded_batch_iterator import ShardedBatchIterator
 from lance.bitmap import Bitmap
 from lance.dataset import LANCE_COMMIT_MESSAGE_KEY
@@ -247,6 +251,26 @@ def test_from_pydantic_model_append_mixed_tuple(tmp_path: Path, dtype, pair):
         schema=ds.schema,
     )
     assert ds.to_table()["result"].to_pylist() == [[1, 2], list(pair)]
+
+
+def test_from_pydantic_model_append_reordered_fields(tmp_path: Path):
+    class Reading(BaseModel):
+        sensor: str
+        score: float
+
+    schema = pa.schema([("score", pa.float32()), ("sensor", pa.string())])
+    ds = lance.write_dataset(
+        pa.table({"score": [1.0], "sensor": ["a"]}, schema), tmp_path
+    )
+    ds = lance.LanceDataset.from_pydantic_model(
+        Reading,
+        [Reading(sensor="b", score=2.5)],
+        tmp_path,
+        mode="append",
+        schema=ds.schema,
+    )
+    expected = pa.table({"score": [1.0, 2.5], "sensor": ["a", "b"]}, schema)
+    assert ds.to_table().equals(expected, check_metadata=True)
 
 
 def test_from_pydantic_model_explicit_nested_tuple_schema(tmp_path: Path):
@@ -3590,6 +3614,7 @@ def test_cleanup_old_versions(tmp_path):
     # Ok, defaults to two weeks ago
     stats = dataset.cleanup_old_versions()
     assert stats.bytes_removed == 0
+    assert stats.bytes_removed_is_estimate is False
     assert stats.old_versions == 0
 
     # Ok, can accept timedelta
@@ -3603,6 +3628,7 @@ def test_cleanup_old_versions(tmp_path):
     # Now this call will actually delete the old version
     stats = dataset.cleanup_old_versions(older_than=(datetime.now() - moment))
     assert stats.bytes_removed > 0
+    assert stats.bytes_removed_is_estimate is False
     assert stats.old_versions == 1
 
 
@@ -5956,6 +5982,53 @@ def test_scan_fragment_slices(tmp_path: Path, filter_options, expected_ids):
     )
     assert defaults.to_table() == sliced
     assert defaults.to_table() == sliced
+
+
+def test_fragment_slice_snapshot_reuses_immutable_ranges(tmp_path, monkeypatch):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(12)}), tmp_path, max_rows_per_file=6
+    )
+    first, second = dataset.get_fragments()
+    initial = [
+        lance.FragmentSlice(first.fragment_id, 1, 2),
+        lance.FragmentSlice(second.fragment_id, 0, 2),
+    ]
+    builder = ScannerBuilder(dataset).with_fragment_slices(initial)
+    ranges = builder._fragment_slices
+    assert ranges is not None
+    deepcopy = copy.deepcopy
+
+    def checked_deepcopy(value, memo=None):
+        assert value is not ranges, "immutable fragment ranges should not deep-copy"
+        return deepcopy(value, memo)
+
+    monkeypatch.setattr(copy, "deepcopy", checked_deepcopy)
+    snapshot = _snapshot_scanner_builder(builder)
+    assert snapshot["_fragment_slices"] == ranges
+    assert snapshot["_fragment_slices"] is not ranges
+    initial.clear()
+    ranges.clear()
+    assert _scanner_from_snapshot(dataset, snapshot).to_table()["id"].to_pylist() == [
+        1,
+        2,
+        6,
+        7,
+    ]
+
+
+def test_fragment_slice_snapshot_copies_int_subclass(tmp_path):
+    class Count(int):
+        notes: list[str]
+
+    dataset = lance.write_dataset(pa.table({"id": range(2)}), tmp_path)
+    count = Count(1)
+    count.notes = ["original"]
+    builder = ScannerBuilder(dataset).with_fragment_slices(
+        [lance.FragmentSlice(0, 0, count)]
+    )
+    snapshot = _snapshot_scanner_builder(builder)
+    count.notes.append("changed")
+    assert snapshot["_fragment_slices"][0][2].notes == ["original"]
 
 
 @pytest.mark.parametrize(
@@ -12385,6 +12458,40 @@ def test_migrate_manifest(tmp_path: Path):
     assert not manifest_needs_migration(ds)
 
 
+def test_snapshot_identity(tmp_path: Path):
+    table = pa.table({"value": [1, 2]})
+    ds = lance.write_dataset(table, tmp_path)
+    identity = ds.snapshot_identity
+    version = ds.version
+    assert isinstance(identity, str)
+    assert identity == ds._ds.snapshot_identity
+    assert ds.snapshot_identity == identity
+    assert lance.dataset(tmp_path, version=version).snapshot_identity == identity
+    with pytest.raises(AttributeError):
+        ds.snapshot_identity = "replacement"
+
+    latest = lance.write_dataset(table, tmp_path, mode="append")
+    assert latest.snapshot_identity != identity
+    assert ds.snapshot_identity == identity
+    assert latest.checkout_version(version).snapshot_identity == identity
+    ds.checkout_latest()
+    assert ds.snapshot_identity == latest.snapshot_identity
+
+    # Recreating numeric version 1 at the same URI is a different snapshot.
+    del ds, latest
+    shutil.rmtree(tmp_path)
+    recreated = lance.write_dataset(table, tmp_path)
+    assert recreated.version == version
+    assert recreated.snapshot_identity != identity
+
+
+def test_snapshot_identity_historical_manifest():
+    fixture = Path(__file__).resolve().parents[3] / "test_data/v0.5.9/no_fragments"
+    ds = lance.dataset(fixture)
+    assert ds.snapshot_identity is None
+    assert ds._ds.snapshot_identity is None
+
+
 def test_legacy_dataset(tmp_path: Path):
     table = pa.table({"a": range(100), "b": range(100)})
     dataset = lance.write_dataset(table, tmp_path, data_storage_version="stable")
@@ -15935,7 +16042,7 @@ class TestLanceScannerTake:
     def test_take_filtered_relative_positions(self, tmp_path):
         # issue #9142: take() positions are within the scanner's output, i.e.
         # after the filter is applied — not absolute dataset row numbers.
-        ds = self._make_dataset(tmp_path)
+        ds = self._make_dataset(tmp_path, max_rows_per_file=4)
         scanner = ds.scanner(filter="id % 2 = 0")  # matches id = 0, 2, 4, ...
 
         # index i selects the i-th matching row: id = 2*i.
@@ -15944,6 +16051,9 @@ class TestLanceScannerTake:
 
         result = scanner.take([0, 2, 4]).to_pylist()
         assert [r["id"] for r in result] == [0, 4, 8]
+
+        position = scanner.to_table()["id"].to_numpy().argmax()
+        assert scanner.take(position)["id"].to_pylist() == [18]
 
     def test_take_without_filter_matches_dataset_take(self, tmp_path):
         ds = self._make_dataset(tmp_path)
@@ -16351,3 +16461,94 @@ def test_schema_evolution_and_merge_commit_message(tmp_path: Path):
     ds.drop_columns(["reader_col"])
     reopened = lance.dataset(tmp_path / "dataset")
     assert reopened.read_transaction(reopened.version).transaction_properties == {}
+
+
+def test_index_commit_message(tmp_path: Path):
+    base = pa.table(
+        {
+            "id": range(16),
+            "vec": pa.FixedSizeListArray.from_arrays(
+                pa.array([float(i) for i in range(16 * 4)], type=pa.float32()), 4
+            ),
+        }
+    )
+    ds = lance.write_dataset(base, tmp_path / "dataset", max_rows_per_file=8)
+
+    ds.create_scalar_index("id", "BTREE", name="id_idx", commit_message="Create btree")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Create btree"
+    }
+
+    ds.create_scalar_index("id", "BTREE", name="id_idx_none", commit_message=None)
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {}
+
+    ds.drop_index("id_idx_none", commit_message="Drop btree")
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Drop btree"
+    }
+
+    ds.create_index(
+        "vec",
+        "IVF_FLAT",
+        name="vec_idx",
+        num_partitions=2,
+        commit_message="Create vector index",
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Create vector index"
+    }
+
+    with pytest.raises(ValueError, match="commit_message"):
+        ds.create_index(
+            "vec",
+            "IVF_FLAT",
+            num_partitions=2,
+            fragment_ids=[0],
+            commit_message="Should fail",
+        )
+    with pytest.raises(ValueError, match="commit_message"):
+        ds.create_index(
+            "vec",
+            "IVF_FLAT",
+            num_partitions=2,
+            fragment_ids=[0],
+            use_torch=True,
+            commit_message="Should fail",
+        )
+    with pytest.raises(ValueError, match="commit_message"):
+        ds.create_scalar_index(
+            "id", "BTREE", fragment_ids=[0], commit_message="Should fail"
+        )
+    with pytest.raises(ValueError, match="commit_message"):
+        ds.create_index_uncommitted(
+            "vec",
+            "IVF_FLAT",
+            num_partitions=2,
+            fragment_ids=[0],
+            commit_message="Should fail",
+        )
+    with pytest.raises(ValueError, match="commit_message"):
+        ds.create_index_uncommitted(
+            "id",
+            "ZONEMAP",
+            fragment_ids=[0],
+            commit_message="Should fail",
+        )
+
+    segments = [
+        ds.create_index_uncommitted(
+            "id", "ZONEMAP", name="id_zm", fragment_ids=[fragment.fragment_id]
+        )
+        for fragment in ds.get_fragments()
+    ]
+    ds.commit_existing_index_segments(
+        "id_zm", "id", segments, commit_message="Commit index segments"
+    )
+    reopened = lance.dataset(tmp_path / "dataset")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Commit index segments"
+    }

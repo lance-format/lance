@@ -25,7 +25,7 @@ use lance_file::{
     },
 };
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
-use lance_io::object_writer::WriteResult;
+use lance_io::object_writer::{PendingSinglePutCollector, WriteResult};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Writer;
 use lance_io::utils::CachedFileSize;
@@ -537,6 +537,7 @@ pub struct WriterOptions {
     pub(super) file_writer_options: FileWriterOptions,
     pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
     pub(super) sidecar_rewrite: Option<Arc<SidecarRewrite>>,
+    pub(super) pending_single_puts: Option<PendingSinglePutCollector>,
 }
 
 impl WriterOptions {
@@ -628,6 +629,7 @@ where
         base_id,
         preassigned_data_file_name,
         file_writer_options,
+        pending_single_puts,
         ..
     } = options;
     let (_data_file_key, filename, data_dir, final_path) = prepare_data_file_path(
@@ -638,7 +640,9 @@ where
     let (writer_path, promotion_target) =
         staged_writer_path(data_dir, final_path, preassigned_data_file_name.is_some());
     let writer = if promotion_target.is_none() {
-        object_store.create_new_data_file(&writer_path).await?
+        object_store
+            .create_new_data_file_with_pending_collector(&writer_path, pending_single_puts)
+            .await?
     } else {
         object_store.create(&writer_path).await?
     };
@@ -772,6 +776,7 @@ where
         file_writer_options,
         created_blob_payloads,
         sidecar_rewrite,
+        pending_single_puts: _,
     } = options;
     let (data_file_key, filename, data_dir, final_path) = prepare_data_file_path(
         base_dir,

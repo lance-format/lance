@@ -9,13 +9,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use lance_core::Error;
 use lance_core::datatypes::{Field, LANCE_UNENFORCED_PRIMARY_KEY, Schema};
 use rstest::rstest;
 
 use crate::format::{DataStorageFormat, IndexMetadata, Manifest};
-use crate::system_index::mem_wal::{MemWalIndexDetails, new_mem_wal_index_meta};
+use crate::system_index::mem_wal::{
+    MemWalIndexDetails, ShardingField, ShardingSpec, load_mem_wal_index_details,
+    new_mem_wal_index_meta,
+};
 use crate::transaction::action::{
-    Action, AddField, AlterField, CompositeOperation, DropField, FieldRef, UserStep,
+    Action, AddField, AddIndexSegment, AlterField, CompositeOperation, DropField, FieldRef,
+    RemoveIndexSegment, UserStep,
 };
 use crate::transaction::test_support::default_build_config;
 use crate::transaction::{Operation, ReadVersionState, Transaction};
@@ -168,19 +173,66 @@ fn test_a_schema_change_a_mem_wal_takes(#[case] change: Operation) {
     build(change, mem_wal()).unwrap();
 }
 
-/// A cast planned against a version without a MemWAL, landing on one that
-/// gained it since.
+fn sharded_by_x(version: u64) -> IndexMetadata {
+    let details = MemWalIndexDetails {
+        sharding_specs: vec![ShardingSpec {
+            spec_id: 1,
+            fields: vec![ShardingField {
+                field_id: "shard".into(),
+                source_ids: vec![X],
+                transform: Some("identity".into()),
+                expression: None,
+                result_type: "int64".into(),
+                parameters: HashMap::new(),
+            }],
+        }],
+        ..Default::default()
+    };
+    new_mem_wal_index_meta(version, details).unwrap()
+}
+
 #[rstest]
-#[case::legacy(legacy_cast_x())]
-#[case::action_set(action_cast_x())]
-fn test_a_cast_replayed_onto_a_mem_wal(#[case] cast: Operation) {
-    let read = table();
-    let mut current = table();
-    current.version = 2;
-    let error = Transaction::new(read.version, cast, None)
-        .build_manifest_with_read_version(
+#[case::legacy(|old, new| Operation::CreateIndex {
+    new_indices: vec![new],
+    removed_indices: vec![old],
+})]
+#[case::action(|old: IndexMetadata, new: IndexMetadata| set(vec![
+    Action::RemoveIndexSegment(RemoveIndexSegment::try_new(old.uuid, old.name).unwrap()),
+    Action::AddIndexSegment(AddIndexSegment::try_new_unchecked(new.try_into().unwrap()).unwrap()),
+]))]
+fn test_rewriting_a_mem_wal_with_a_previously_dropped_source(
+    #[case] rewrite: fn(IndexMetadata, IndexMetadata) -> Operation,
+) {
+    // Older writers allowed dropping x while the MemWAL still referenced it.
+    let index = sharded_by_x(table().version);
+    let current = build(action_drop(X), vec![]).unwrap();
+    let replace = |details| {
+        let new = new_mem_wal_index_meta(current.version, details).unwrap();
+        Transaction::new(current.version, rewrite(index.clone(), new), None).build_manifest(
             Some(&current),
-            mem_wal(),
+            vec![index.clone()],
+            "tx.txn",
+            &default_build_config(),
+        )
+    };
+
+    let mut details = load_mem_wal_index_details(index.clone()).unwrap();
+    details.maintain_all_indexes = true;
+    replace(details.clone()).unwrap();
+
+    // A replacement cannot introduce a different invalid spec.
+    details.sharding_specs[0].fields[0].source_ids = vec![X + 1];
+    let error = replace(details).unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("missing field id 2"), "{error}");
+}
+
+fn replay_error(operation: Operation, current: &Manifest, indices: Vec<IndexMetadata>) -> Error {
+    let read = table();
+    let error = Transaction::new(read.version, operation, None)
+        .build_manifest_with_read_version(
+            Some(current),
+            indices,
             "tx.txn",
             &default_build_config(),
             Some(ReadVersionState {
@@ -189,8 +241,42 @@ fn test_a_cast_replayed_onto_a_mem_wal(#[case] cast: Operation) {
             }),
         )
         .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    error
+}
+
+#[rstest]
+#[case::same_commit(table(), vec![Action::DropField(DropField::new(FieldRef::Committed(X)))])]
+#[case::prior_commit(build(action_drop(X), vec![]).unwrap(), vec![])]
+fn test_adding_a_mem_wal_whose_source_was_dropped(
+    #[case] current: Manifest,
+    #[case] remaining: Vec<Action>,
+) {
+    let index = sharded_by_x(table().version);
+    let mut actions = vec![Action::AddIndexSegment(
+        AddIndexSegment::try_new_unchecked(index.try_into().unwrap()).unwrap(),
+    )];
+    actions.extend(remaining);
+    let error = replay_error(set(actions), &current, vec![]);
     assert!(
-        error.to_string().contains("cannot change a column's type"),
+        error.to_string().contains("MemWAL sharding spec"),
+        "{error}"
+    );
+}
+
+/// A change planned against a version without a MemWAL, landing on one that
+/// gained it since.
+#[rstest]
+#[case::legacy_cast(legacy_cast_x(), "change a column's type")]
+#[case::action_cast(action_cast_x(), "change a column's type")]
+#[case::legacy_drop(legacy(|schema| drop_field(schema, X)), "drop column 'x'")]
+#[case::action_drop(action_drop(X), "drop column 'x'")]
+fn test_schema_change_replayed_onto_a_mem_wal(#[case] change: Operation, #[case] refused: &str) {
+    let mut current = table();
+    current.version = 2;
+    let error = replay_error(change, &current, vec![sharded_by_x(current.version)]);
+    assert!(
+        error.to_string().contains(&format!("cannot {refused}")),
         "{error}"
     );
 }

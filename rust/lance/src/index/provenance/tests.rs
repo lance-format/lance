@@ -3026,3 +3026,403 @@ async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
         assert_eq!(indexed, expected, "unexpected rows for age={age}");
     }
 }
+
+/// Two BTree segments staged on one snapshot and merged on it, then
+/// `later` concurrent commits. Returns the table at the merge and the merge.
+async fn merged_at_build(uri: &str, later: impl AsyncFnOnce(Dataset)) -> (Dataset, IndexMetadata) {
+    let (dataset, staged) = staged_at_build(uri).await;
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    assert_eq!(merged.dataset_version, dataset.manifest.version);
+    later(Dataset::open(uri).await.unwrap()).await;
+    (dataset, merged)
+}
+
+/// Two BTree segments staged on a two-fragment table's current snapshot.
+async fn staged_at_build(uri: &str) -> (Dataset, Vec<IndexMetadata>) {
+    let params = WriteParams {
+        max_rows_per_file: 10,
+        ..Default::default()
+    };
+    let reader = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_reader_rows(
+            lance_datagen::RowCount::from(20),
+            lance_datagen::BatchCount::from(1),
+        );
+    let mut dataset = Dataset::write(reader, uri, Some(params)).await.unwrap();
+    let staged = crate::utils::test::stage_index_segments(
+        &mut dataset,
+        "id",
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+        "id_idx",
+        vec![0, 1],
+    )
+    .await;
+    (dataset, staged)
+}
+
+async fn append_rows(mut dataset: Dataset) {
+    for start in [100, 200, 300] {
+        let reader = gen_batch()
+            .col("id", array::step_custom::<Int32Type>(start, 1))
+            .into_reader_rows(
+                lance_datagen::RowCount::from(5),
+                lance_datagen::BatchCount::from(1),
+            );
+        dataset.append(reader, None).await.unwrap();
+    }
+}
+
+/// Optimize merges keep to written coverage, even with every input built
+/// on the merge snapshot.
+#[tokio::test]
+async fn test_a_merge_inside_optimize_writes_no_coverage_record() {
+    let test_dir = TempStrDir::default();
+    let (dataset, staged) = staged_at_build(&test_dir).await;
+    let recorded = with_local_optimize_coverage(async {
+        let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+        assert_eq!(merged.dataset_version, dataset.manifest.version);
+        read_staged_coverage_record(&dataset, &merged)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert!(!recorded);
+}
+
+/// An input built on an earlier snapshot is not proven built on this one,
+/// even when the merge is stamped with this snapshot's version.
+#[cfg(feature = "geo")]
+#[tokio::test]
+async fn test_a_merge_of_inputs_from_different_snapshots_writes_no_coverage_record() {
+    use crate::utils::test::geo;
+
+    let test_dir = TempStrDir::default();
+    let (schema, mut batches) = geo::batches(10, 3);
+    let appended = batches.pop().unwrap();
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
+    let params = WriteParams {
+        max_rows_per_file: 10,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(reader, &test_dir, Some(params))
+        .await
+        .unwrap();
+    let index_params = ScalarIndexParams::for_builtin(BuiltinIndexType::RTree);
+    let mut staged = geo::stage_rtree_segments(&mut dataset, &index_params, vec![0]).await;
+    dataset
+        .append(RecordBatchIterator::new([Ok(appended)], schema), None)
+        .await
+        .unwrap();
+    staged.extend(geo::stage_rtree_segments(&mut dataset, &index_params, vec![1]).await);
+    assert_eq!(staged[0].dataset_version + 1, staged[1].dataset_version);
+
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    assert_eq!(merged.dataset_version, dataset.manifest.version);
+    assert!(
+        read_staged_coverage_record(&dataset, &merged)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A merge on its inputs' own snapshot leaves a coverage record, so its
+/// rebased commit check reads no table history.
+#[tokio::test]
+async fn test_a_merge_at_its_build_version_commits_without_reading_history() {
+    let test_dir = TempStrDir::default();
+    let (read, merged) = merged_at_build(&test_dir, append_rows).await;
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(latest.manifest.version, read.manifest.version + 3);
+
+    latest.table_state.object_store.io_stats_incremental();
+    let unverified = unverified_coverage_at_commit(
+        &latest,
+        &merged,
+        Some(&read),
+        Some(read.manifest.version),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(unverified.is_empty(), "{unverified:?}");
+    let history_reads = latest
+        .table_state
+        .object_store
+        .io_stats_incremental()
+        .requests
+        .into_iter()
+        .filter(|request| {
+            request.method.starts_with("list") || request.path.as_ref().contains("_versions")
+        })
+        .count();
+    assert_eq!(history_reads, 0);
+}
+
+/// Committing the merge keeps the coverage decisions: appended fragments
+/// stay unindexed, and rows a concurrent update moved are not served stale.
+#[tokio::test]
+async fn test_a_merge_at_its_build_version_commits_the_same_coverage() {
+    let test_dir = TempStrDir::default();
+    let (mut read, merged) = merged_at_build(&test_dir, append_rows).await;
+    read.commit_existing_index_segments("id_idx", "id", vec![merged])
+        .await
+        .unwrap();
+    let covered = read.load_indices_by_name("id_idx").await.unwrap()[0]
+        .fragment_bitmap
+        .clone()
+        .unwrap();
+    assert_eq!(covered, RoaringBitmap::from_iter([0, 1]));
+
+    let test_dir = TempStrDir::default();
+    let (mut read, merged) = merged_at_build(&test_dir, async |dataset| {
+        UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id < 5")
+            .unwrap()
+            .set("id", "id + 1000")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+    })
+    .await;
+    read.commit_existing_index_segments("id_idx", "id", vec![merged])
+        .await
+        .unwrap();
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    // The update deleted the moved rows from fragment 0, which stays covered.
+    let covered = latest.load_indices_by_name("id_idx").await.unwrap()[0]
+        .fragment_bitmap
+        .clone()
+        .unwrap();
+    assert_eq!(covered, RoaringBitmap::from_iter([0, 1]));
+    for (filter, expected) in [("id < 5", 0), ("id >= 1000", 5), ("id < 20", 15)] {
+        let rows = latest
+            .scan()
+            .filter(filter)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap()
+            .num_rows();
+        assert_eq!(rows, expected, "{filter}");
+    }
+}
+
+/// Counts the HEAD requests made under `_indices/`, and the most in flight at once.
+#[derive(Debug, Default)]
+struct IndexHeadProbe {
+    heads: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl IndexHeadProbe {
+    fn take(&self) -> (usize, usize) {
+        (
+            self.heads.swap(0, Ordering::SeqCst),
+            self.peak.swap(0, Ordering::SeqCst),
+        )
+    }
+}
+
+#[derive(Debug)]
+struct IndexHeadProbeWrapper(Arc<IndexHeadProbe>);
+
+impl lance_io::object_store::WrappingObjectStore for IndexHeadProbeWrapper {
+    fn wrap(
+        &self,
+        _prefix: &str,
+        inner: Arc<dyn object_store::ObjectStore>,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(IndexHeadProbeStore {
+            inner,
+            probe: self.0.clone(),
+        })
+    }
+    fn wrap_paginated(
+        &self,
+        _prefix: &str,
+        original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        Some(original)
+    }
+}
+
+#[derive(Debug)]
+struct IndexHeadProbeStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    probe: Arc<IndexHeadProbe>,
+}
+
+impl std::fmt::Display for IndexHeadProbeStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "IndexHeadProbeStore")
+    }
+}
+
+#[lance_derive::async_trait]
+impl object_store::ObjectStore for IndexHeadProbeStore {
+    async fn put_opts(
+        &self,
+        path: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        options: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(path, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        path: &object_store::path::Path,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, options).await
+    }
+
+    async fn get_opts(
+        &self,
+        path: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if !options.head || !path.as_ref().contains("_indices/") {
+            return self.inner.get_opts(path, options).await;
+        }
+        let probe = &self.probe;
+        probe.heads.fetch_add(1, Ordering::SeqCst);
+        let in_flight = probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        probe.peak.fetch_max(in_flight, Ordering::SeqCst);
+        // Long enough for concurrent requests to overlap.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let result = self.inner.get_opts(path, options).await;
+        probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    fn delete_stream(
+        &self,
+        paths: futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(paths)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Checking a coverage record makes one HEAD per index file, a bounded number
+/// at a time, and still refuses a file changed since the build.
+#[tokio::test]
+async fn test_coverage_record_file_checks_are_bounded() {
+    use arrow_array::StringArray;
+    use lance_index::scalar::InvertedIndexParams;
+
+    const ROWS: i32 = 2000;
+    let test_dir = TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("text", DataType::Utf8, false),
+    ]));
+    // Unique tokens per row, so a small memory limit spills many partitions.
+    let text = (0..ROWS).map(|id| {
+        (0..64)
+            .map(|word| format!("t{id}w{word}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..ROWS)),
+            Arc::new(StringArray::from_iter_values(text)),
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new([Ok(batch)], schema);
+    let probe = Arc::new(IndexHeadProbe::default());
+    let mut dataset = Dataset::write(reader, &test_dir, None)
+        .await
+        .unwrap()
+        .with_object_store_wrappers([Arc::new(IndexHeadProbeWrapper(probe.clone()))
+            as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+    let params = InvertedIndexParams::default()
+        .num_workers(1)
+        .memory_limit_mb(1);
+    let segment = dataset
+        .create_index_builder(&["text"], IndexType::Inverted, &params)
+        .name("fts".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let files = segment
+        .files
+        .iter()
+        .flatten()
+        .filter(|file| file.path != STAGED_COVERAGE_FILE)
+        .collect::<Vec<_>>();
+    assert!(
+        files.len() > receipt::FILE_IDENTITY_CONCURRENCY,
+        "{files:?}"
+    );
+
+    let (record, snapshot) = read_staged_coverage_record(&dataset, &segment)
+        .await
+        .unwrap()
+        .unwrap();
+    probe.take();
+    let validated = receipt::validate_staged_coverage_record(
+        &dataset,
+        &segment,
+        &record,
+        snapshot.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(validated.is_some());
+    let (heads, peak) = probe.take();
+    assert_eq!(heads, files.len());
+    assert!(
+        peak > 1 && peak <= receipt::FILE_IDENTITY_CONCURRENCY,
+        "peak {peak}"
+    );
+
+    let changed = dataset
+        .indices_dir()
+        .join(segment.uuid.to_string())
+        .join(files[0].path.as_str());
+    dataset
+        .table_state
+        .object_store
+        .put(&changed, b"changed".as_slice())
+        .await
+        .unwrap();
+    let after_change =
+        receipt::validate_staged_coverage_record(&dataset, &segment, &record, snapshot, None).await;
+    assert!(!matches!(after_change, Ok(Some(_))));
+}

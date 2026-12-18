@@ -2297,3 +2297,56 @@ def test_compaction_commit_message(tmp_path: Path):
     )
     reopened5 = lance.dataset(tmp_path / "ds5")
     assert reopened5.read_transaction(reopened5.version).transaction_properties == {}
+
+
+def test_optimize_indices_and_cleanup_frag_reuse_commit_message(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table({"i": range(20)}), tmp_path / "ds", max_rows_per_file=10
+    )
+    ds.create_scalar_index("i", "BTREE")
+    lance.write_dataset(pa.table({"i": range(20, 30)}), tmp_path / "ds", mode="append")
+    ds.checkout_latest()
+
+    # 1. optimize_indices: commit_message overrides transaction_properties
+    ds.optimize.optimize_indices(
+        commit_message="Optimize indices",
+        transaction_properties={
+            "job": "idx-1",
+            LANCE_COMMIT_MESSAGE_KEY: "Ignored",
+        },
+    )
+    reopened = lance.dataset(tmp_path / "ds")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        "job": "idx-1",
+        LANCE_COMMIT_MESSAGE_KEY: "Optimize indices",
+    }
+
+    # 2. Distributed OptimizeIndices.commit with commit_message
+    lance.write_dataset(pa.table({"i": range(30, 40)}), tmp_path / "ds", mode="append")
+    ds.checkout_latest()
+    plan = OptimizeIndices.plan(ds)
+    built = [OptimizeIndexTask.execute(task, ds) for task in plan.tasks]
+    merged = [OptimizeIndexMerge.execute(merge, ds, built) for merge in plan.merges]
+    OptimizeIndices.commit(
+        ds, merged, {"commit_message": "Distributed optimize indices"}
+    )
+    reopened = lance.dataset(tmp_path / "ds")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Distributed optimize indices"
+    }
+
+    # 3. cleanup_frag_reuse_index with commit_message
+    ds.optimize.compact_files(
+        target_rows_per_fragment=100,
+        defer_index_remap=True,
+        num_threads=1,
+    )
+    ds.create_scalar_index("i", "BTREE", replace=True)
+    ds.optimize.cleanup_frag_reuse_index(commit_message="Cleanup frag reuse")
+    reopened = lance.dataset(tmp_path / "ds")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Cleanup frag reuse"
+    }
+
+    # No-op cleanup when nothing remains to trim succeeds without error
+    ds.optimize.cleanup_frag_reuse_index(commit_message="No-op cleanup")
