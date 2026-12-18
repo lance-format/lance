@@ -913,9 +913,13 @@ pub struct PromoteField {
     /// Required committed field. Local and reserved references are invalid.
     #[prost(message, optional, tag = "1")]
     pub field: ::core::option::Option<FieldRef>,
-    /// Required pair. Its source must match the field at read and at apply.
+    /// Required conversion. The source type must match at read and at apply.
     #[prost(enumeration = "crate::format::pb::TypePromotion", tag = "2")]
     pub promotion: i32,
+    /// Required only for a decimal precision increase and absent otherwise.
+    /// Must exceed the read precision and fit the same decimal bit width.
+    #[prost(uint32, optional, tag = "3")]
+    pub target_precision: ::core::option::Option<u32>,
 }
 impl ::prost::Name for PromoteField {
     const NAME: &'static str = "PromoteField";

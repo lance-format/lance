@@ -820,6 +820,12 @@ pub struct Manifest {
     #[prost(map = "string, bytes", tag = "5")]
     pub schema_metadata:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::vec::Vec<u8>>,
+    /// At most one entry per live field. Order is immaterial. An entry permits
+    /// the source type in existing data files and index segments for this ID.
+    /// It may be removed once neither retains the source type. A nonempty
+    /// list requires bit 27 in both feature words.
+    #[prost(message, repeated, tag = "28")]
+    pub field_promotions: ::prost::alloc::vec::Vec<FieldPromotion>,
     /// Fragments of the dataset.
     #[prost(message, repeated, tag = "2")]
     pub fragments: ::prost::alloc::vec::Vec<DataFragment>,
@@ -1052,12 +1058,6 @@ pub struct Manifest {
     /// This field must be present if and only if writer bit 26 is set.
     #[prost(message, optional, tag = "27")]
     pub table_uuid: ::core::option::Option<Uuid>,
-    /// One entry per live promoted field. Order is immaterial. An entry permits
-    /// the specified source type in existing files for that field only. Keep it
-    /// until the field is dropped, even after rewriting all of its files.
-    /// A nonempty list requires bit 27 in both feature words.
-    #[prost(message, repeated, tag = "28")]
-    pub field_promotions: ::prost::alloc::vec::Vec<FieldPromotion>,
 }
 /// Nested message and enum types in `Manifest`.
 pub mod manifest {
@@ -1160,6 +1160,10 @@ pub struct FieldPromotion {
     /// The target must match the field's logical type in this manifest.
     #[prost(enumeration = "TypePromotion", tag = "2")]
     pub promotion: i32,
+    /// Required only for a decimal precision increase and absent otherwise.
+    /// The manifest field supplies the target precision, bit width and scale.
+    #[prost(uint32, optional, tag = "3")]
+    pub source_precision: ::core::option::Option<u32>,
 }
 impl ::prost::Name for FieldPromotion {
     const NAME: &'static str = "FieldPromotion";
@@ -2001,14 +2005,16 @@ impl ::prost::Name for ShardingField {
         "/lance.table.ShardingField".into()
     }
 }
-/// A source and target logical type for an identity-preserving table schema
-/// change. Unspecified and unknown pairs are invalid.
+/// A widening that preserves field identity. Readers and writers must reject
+/// unspecified or unknown conversions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum TypePromotion {
     Unspecified = 0,
     Int32ToInt64 = 1,
     Float32ToFloat64 = 2,
+    /// Increase precision within the same decimal bit width and scale.
+    DecimalPrecisionIncrease = 3,
 }
 impl TypePromotion {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2020,6 +2026,7 @@ impl TypePromotion {
             Self::Unspecified => "TYPE_PROMOTION_UNSPECIFIED",
             Self::Int32ToInt64 => "TYPE_PROMOTION_INT32_TO_INT64",
             Self::Float32ToFloat64 => "TYPE_PROMOTION_FLOAT32_TO_FLOAT64",
+            Self::DecimalPrecisionIncrease => "TYPE_PROMOTION_DECIMAL_PRECISION_INCREASE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2028,6 +2035,7 @@ impl TypePromotion {
             "TYPE_PROMOTION_UNSPECIFIED" => Some(Self::Unspecified),
             "TYPE_PROMOTION_INT32_TO_INT64" => Some(Self::Int32ToInt64),
             "TYPE_PROMOTION_FLOAT32_TO_FLOAT64" => Some(Self::Float32ToFloat64),
+            "TYPE_PROMOTION_DECIMAL_PRECISION_INCREASE" => Some(Self::DecimalPrecisionIncrease),
             _ => None,
         }
     }

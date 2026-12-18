@@ -409,50 +409,58 @@ transaction history expires.
 
 #### Supported conversions
 
-The table format defines two valid `TypePromotion` values.
+Each conversion in the initial set of `TypePromotion` values accepts
+every value of its source type.
 
 - `TYPE_PROMOTION_INT32_TO_INT64` (1). Sign-extend each `int32` value to `int64`.
 - `TYPE_PROMOTION_FLOAT32_TO_FLOAT64` (2). Convert each finite `float` exactly
   to `double`, including subnormal values. Preserve the sign of zero and
-  infinity. For a NaN, preserve its sign, set all 11 exponent bits and
-  copy the 23 fraction bits into the high bits of the 52-bit fraction,
-  filling the remaining 29 bits with zeros.
+  infinity. Convert a NaN to a NaN with the same sign.
+- `TYPE_PROMOTION_DECIMAL_PRECISION_INCREASE` (3). Widen
+  `decimal:W:P:S` to `decimal:W:Q:S` with `1 <= P < Q`. Both types must meet
+  the [decimal rules](#decimal-types), including the version and flag
+  requirements for Decimal32 and Decimal64. Keep the unscaled integer,
+  bit width and scale unchanged.
 
-Both conversions preserve nulls. They produce no row changes. A promotion
+All conversions preserve nulls. They produce no row changes. A promotion
 does not advance the field ID allocator or change row versions.
+
+Changing timestamp resolution is not a promotion. Finer units can
+overflow the timestamp's integer range and coarser units can lose precision.
+Each new conversion needs a distinct enum value and conversion rules.
+Unknown values must be rejected, so a new conversion alone needs no new
+feature flag. A change to how existing values are interpreted requires
+a separate compatibility flag.
 
 #### Publishing a promotion
 
 The table must already use [non-reusable field IDs](#field-id-assignment).
-Before promoting a field, the writer must verify that its logical type
-and the stored type of each live binding match the source type.
+The writer must verify that the field has the source logical type and
+no active promotion entry. Check each fragment using the
+[file mapping rules](#reading-and-writing-files) below. Every live
+binding of this field must select a top-level primitive of the source
+type in a data file of version 2.1 or later. Files that do not bind
+the field impose no version requirement on the promotion.
 
-Check every existing index segment whose metadata declares the field
-as a [key or covering field](../index/index.md#covering-field-contracts).
-The writer must reject the transaction unless it can verify that the
-index format permits retaining each such segment across this conversion.
-Currently, only [Bitmap](../index/scalar/bitmap.md#promoted-integer-keys)
-defines how to retain segments, and only for `int32` to `int64`.
-Promotion leaves data files and index segments in place. Readers can
-skip scanning fragments covered by an index, so narrowing a range
-bound to the old key type could silently exclude matching rows.
-
-In one atomic commit, the writer must change the field's logical type to
-the target, add its entry to `Manifest.field_promotions` and set
-`FLAG_TYPE_PROMOTION` in both [feature words](versioning.md#current-feature-flags).
-For the promoted field, only files and segments carried over from the
-preceding snapshot may use the source type. New bindings for this field
-in the same commit must use the target type. After promotion, a writer
-must not add data or index segments prepared for this field under the
-old type, even if the field ID and file paths are unchanged.
+In one atomic commit, the writer must change the logical type to the
+target, add the field's entry to `Manifest.field_promotions`, set
+`FLAG_TYPE_PROMOTION` in both [feature words](versioning.md#current-feature-flags)
+and apply the [index coverage rules](../index/index.md#type-promotion).
+Only files and segments carried over from the preceding snapshot may
+use the source type. New data and index segments must use the field's
+logical type in the resulting snapshot. Reject writes to the field
+prepared before an intervening promotion, even if the entry has since
+been removed and the field ID and file paths are unchanged.
 
 #### Manifest invariants
 
-`Manifest.field_promotions` records one `FieldPromotion` per live promoted
-field. Each entry requires a distinct, present, nonnegative `field_id`
-and a known, nonzero `promotion`. The field must exist in the manifest
-schema with the pair's target type. The entry permits the source type
-only for that ID. Reject a manifest that violates these rules or the
+Each `FieldPromotion` requires a distinct, present, nonnegative `field_id`
+and a known, nonzero `promotion`. The ID must name a top-level primitive
+of the target type in the manifest. A decimal precision increase requires
+`source_precision` (`P`). The manifest field supplies `W`, `Q` and `S`.
+The two types must form a [supported conversion](#supported-conversions).
+For all other conversions, `source_precision` must be absent. Readers
+and writers must reject a manifest that violates these rules or the
 [feature flag requirements](versioning.md#current-feature-flags).
 
 <details>
@@ -464,35 +472,40 @@ only for that ID. Reject a manifest that violates these rules or the
 
 </details>
 
-The field must have a plain primitive logical type. Dictionary types and
-metadata keys beginning with `ARROW:extension:` or `lance-encoding:` are
-invalid for this field. It must have `unenforced_primary_key` false and
-`unenforced_clustering_key_position` zero. No clustering definition or
-live overlay mapping may reference it. The table must have no MemWAL
-state. These restrictions apply to subsequent commits as well as the
-promotion itself.
+#### Writer restrictions and entry lifetime
 
-Keep the entry across renames, reordering and rewrites, even after the
-last source file is gone. Remove it when the field is dropped or replaced,
-including by an overwrite. Never transfer it by name. A clone or restore
-takes the selected snapshot's schema, entries, files and indices together.
+When publishing or retaining an entry, the writer must ensure the table
+has no MemWAL state. The field must have no metadata keys beginning with
+`ARROW:extension:` or `lance-encoding:`. It must have `unenforced_primary_key`
+false and `unenforced_clustering_key_position` zero. No clustering definition
+or live overlay mapping may reference it. Readers must not reject a
+manifest solely for violating these writer restrictions.
+
+Track the entry by ID across renames, reordering and rewrites. A writer
+may remove it once it verifies that no live data file binding or retained
+index segment for that field still uses the source type. This includes
+segments with empty coverage. If the writer cannot verify a segment,
+it must keep the entry or drop the segment. Removing the entry lifts
+these writer restrictions for the field. The MemWAL restriction ends
+when the last entry is removed. Both feature bits remain set.
+
+Remove the entry when dropping or replacing the field, including on
+overwrite. Never transfer it by name. A clone or restore inherits the
+selected snapshot's schema, entries, files and indices together. Its
+files and segments count as carried over from the selected snapshot.
 Restore still obeys the [field ID rules](#field-id-assignment) and retains
 the required feature bits. Reading an earlier version uses its own schema.
 
 #### Reading and writing files
 
+Apply the following steps to each entry in `Manifest.field_promotions`.
+
 1. For each fragment, find the live binding of the promoted ID in
    `DataFile.fields`. A missing binding still yields a column of nulls
    in the target type. Reject duplicate live bindings.
-2. For a bound field, require a data file of version 2.1, 2.2 or 2.3.
-   Take the corresponding nonnegative `column_indices` entry. It indexes
-   the physical columns of the file's own `FileDescriptor.schema` in global
-   buffer 0. Starting at zero, traverse the schema depth first in field
-   order. Count a leaf, packed struct or Blob as one column and skip its
-   descendants. For other containers count only their children recursively.
-   Reject a missing descriptor, an out-of-range index or a selected field
-   that is not a top-level primitive. The file-local ID, name and schema
-   position need not match those in the manifest.
+2. For a bound field, require a data file of version 2.1 or later.
+   Reject the binding unless the [field-to-column mapping](index.md#field-to-column-mapping)
+   unambiguously selects a top-level primitive.
 3. Decode using the stored type. Widen source values as specified above
    and use target values directly. Reject any other type or an invalid
    mapping. Without an entry, no such widening is permitted. Files with
@@ -502,7 +515,9 @@ the required feature bits. Reading an earlier version uses its own schema.
    type proves that no matching row can be skipped. Otherwise read the
    candidate rows. Never narrow a predicate operand to the source type.
 
-New and rewritten data for the promoted field must use the target type.
+While the entry is present, writers must enforce the same version and
+mapping requirements for new and rewritten files. New and rewritten
+data for the promoted field must use the target type.
 Copying encoded source pages under a target-type descriptor is invalid.
 Compaction must decode and widen such pages before writing them.
 
@@ -510,9 +525,8 @@ Compaction must decode and widen such pages before writing them.
 
 A new index may use the field as a key or covering field under the same
 rules as if the field had been created with the target type. This applies
-in the promotion commit and in later commits. Only segments
-[retained across the promotion](#publishing-a-promotion) may still use
-the source type under their index format's rules.
+in the promotion commit and in later commits. For existing segments,
+apply the [index coverage rules](../index/index.md#type-promotion).
 
 For new and rewritten segments, use the field's target type when
 computing keys, carried values and statistics, even when a data file
@@ -521,6 +535,13 @@ still stores the source type. Reuse source statistics such as
 writer can verify that the converted statistics satisfy the index
 format's rules for the target type. Otherwise recompute them from the
 widened values.
+
+Converting the same `float` NaN can produce different `double` NaN bit
+patterns. A reader may use statistics or an index to skip or serve rows
+only if the result is correct for every allowed NaN of that sign. This
+also applies to indices built for the target type. Otherwise scan the
+affected rows. When rewriting data, invalidate or rebuild any coverage
+that would disagree with the stored values.
 
 ### Blob Identity Namespace
 

@@ -22,19 +22,14 @@ The bitmap index consists of a single file `bitmap_page_lookup.lance` that store
 
 ## Promoted Integer Keys
 
-A writer may retain a Bitmap index that depends on the promoted field
-only when widening `int32` to `int64`. Every segment in the index must
-have that field as its sole key and declare no covering fields.
-Before promotion, the writer must verify each segment's type, version
-and feature flags and confirm that its stored keys are `int32`. If any
-check fails, the writer must
-[reject the transaction](../../table/schema.md#publishing-a-promotion).
-Promotion leaves the segment files, UUIDs, row sets and coverage unchanged.
+Under the [type promotion rules](../index.md#type-promotion), a Bitmap
+segment can keep coverage for `int32` to `int64` if the promoted field is
+its sole key and it has no covering fields. The writer must recognize
+`BitmapIndexDetails`, support the segment's `index_version` and every set
+bit in `index_feature_flags`, and verify that `keys` in
+`bitmap_page_lookup.lance` has type `int32`.
 
-For a key promoted from `int32` to `int64`, readers follow the usual
-[index compatibility rules](../index.md#index-compatibility) and
-scan uncovered fragments when a segment is unsupported. For each
-usable segment, read the type of `keys` from `bitmap_page_lookup.lance`.
+For each usable segment, read the type of `keys` from `bitmap_page_lookup.lance`.
 Sign-extend `int32` keys to `int64` and use `int64` keys directly. Reject
 other types. Preserve the null entry and each key's bitmap. Evaluate
 lookups and range bounds in `int64`, including bounds outside the

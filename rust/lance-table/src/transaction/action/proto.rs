@@ -207,6 +207,7 @@ mod tests {
     use super::*;
     use crate::format::key_existence::{FilterType, KeyExistenceFilter};
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use crate::format::pb::TypePromotion;
     use crate::format::{BasePath, DataFile, DeletionFile, DeletionFileType, IndexFile, RowIdMeta};
     use crate::rowids::version::RowDatasetVersionMeta;
     use crate::system_index::mem_wal::CompactedSsTable;
@@ -506,13 +507,20 @@ mod tests {
         assert_eq!(round_tripped, operation);
     }
 
-    #[test]
-    fn test_promote_field_is_rejected_until_implemented() {
+    #[rstest]
+    #[case::integer(TypePromotion::Int32ToInt64, None)]
+    #[case::float(TypePromotion::Float32ToFloat64, None)]
+    #[case::decimal(TypePromotion::DecimalPrecisionIncrease, Some(18))]
+    fn test_promote_field_is_rejected_until_implemented(
+        #[case] promotion: TypePromotion,
+        #[case] target_precision: Option<u32>,
+    ) {
         let message = pb_actions::Action {
             action: Some(pb_actions::action::Action::PromoteField(
                 pb_actions::PromoteField {
                     field: Some(FieldRef::Committed(0).into()),
-                    promotion: crate::format::pb::TypePromotion::Int32ToInt64 as i32,
+                    promotion: promotion as i32,
+                    target_precision,
                 },
             )),
         };
@@ -520,7 +528,9 @@ mod tests {
             "promote a field",
             all_actions(None, Arc::default()),
         ));
-        step.actions.insert(1, message);
+        let decoded = pb_actions::Action::decode(message.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, message);
+        step.actions.insert(1, decoded);
         let error =
             CompositeOperation::try_from(pb_actions::CompositeOperation { steps: vec![step] })
                 .unwrap_err();

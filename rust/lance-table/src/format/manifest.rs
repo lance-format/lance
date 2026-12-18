@@ -1520,12 +1520,12 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             .iter()
             .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
             .collect(),
+        field_promotions: Vec::new(),
         version: m.version,
         branch: m.branch.clone(),
         clustering: m.clustering.iter().map(pb::Clustering::from).collect(),
         max_clustering_id: m.max_clustering_id,
         table_uuid: m.table_uuid.as_ref().map(Into::into),
-        field_promotions: Vec::new(),
         writer_version: m
             .writer_version
             .as_ref()
@@ -1647,16 +1647,25 @@ mod tests {
     use lance_core::datatypes::Field;
     use roaring::RoaringBitmap;
 
-    #[test]
-    fn field_promotions_cannot_be_silently_discarded() {
+    #[rstest::rstest]
+    #[case::integer(pb::TypePromotion::Int32ToInt64, None)]
+    #[case::float(pb::TypePromotion::Float32ToFloat64, None)]
+    #[case::decimal(pb::TypePromotion::DecimalPrecisionIncrease, Some(9))]
+    fn field_promotions_cannot_be_silently_discarded(
+        #[case] promotion: pb::TypePromotion,
+        #[case] source_precision: Option<u32>,
+    ) {
         let manifest = pb::Manifest {
             field_promotions: vec![pb::FieldPromotion {
                 field_id: Some(0),
-                promotion: pb::TypePromotion::Int32ToInt64 as i32,
+                promotion: promotion as i32,
+                source_precision,
             }],
             ..Default::default()
         };
-        let error = Manifest::try_from(manifest).unwrap_err();
+        let decoded = pb::Manifest::decode(manifest.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.field_promotions, manifest.field_promotions);
+        let error = Manifest::try_from(decoded).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
         assert!(error.to_string().contains("Field promotions"), "{error}");
     }

@@ -819,7 +819,10 @@ and it only ever loses coverage; it is never a conflict.
 
 `PromoteField` requests a [table-level type promotion](schema.md#table-level-type-promotion)
 in a `CompositeOperation`. Its `field` identifies the column and
-`promotion` selects the source and target pair defined by the table format.
+`promotion` selects a [supported conversion](schema.md#supported-conversions).
+For a decimal precision increase, require `target_precision` and record
+the precision at the read version in `FieldPromotion.source_precision`.
+For other conversions, `target_precision` must be absent.
 A decoder that does not recognize this action must reject the entire
 operation. An optional facet of `AlterField` could be silently ignored.
 
@@ -835,34 +838,32 @@ operation. An optional facet of `AlterField` could be silently ignored.
 #### Applying the action
 
 The read version must already use non-reusable field IDs. Require a
-committed reference to the same live top-level field with the specified
-source type at read and at apply. Reject local or reserved references,
-a missing field, an unknown or unspecified pair, and repeated promotion.
+committed reference to the same live top-level field with the same source
+type at read and at apply, including any decimal width, precision and
+scale. Reject local or reserved references, a missing field, an unknown or
+unspecified conversion, and a second promotion while an entry is active.
 
 On each commit attempt, resolve the field in the target snapshot as
 modified by preceding actions. Apply the [table's promotion rules](schema.md#publishing-a-promotion)
-to that state. An earlier `DropIndex` can remove an incompatible index.
-If any segment that depends on the field is incompatible, `PromoteField`
-fails and the writer must reject the entire `CompositeOperation`.
-`PromoteField` never drops or repairs an index and emits no row changes.
-
-Subsequent actions see the promoted type. For example, after `DropIndex`
-and `PromoteField`, an `AddIndexSegment` in the same operation can
-publish a [replacement index built for the target type](schema.md#indexing-a-promoted-field).
+to that state, including [withdrawing coverage](../index/index.md#type-promotion)
+from incompatible segments. This does not require a preceding `DropIndex`.
+`PromoteField` emits no row changes. Subsequent actions see the promoted
+type and updated coverage. An `AddIndexSegment` can immediately publish
+a [replacement built for the target type](schema.md#indexing-a-promoted-field).
 
 Validate the entire operation before publishing its manifest. Reject
 any action that introduces a source-typed file or index segment for the
 promoted field, including an action preceding `PromoteField`. Later actions
-must preserve the [manifest invariants](schema.md#manifest-invariants)
-for all live promoted fields.
+must satisfy the [manifest invariants](schema.md#manifest-invariants)
+and [writer restrictions](schema.md#writer-restrictions-and-entry-lifetime).
 
 #### Conflicts on replay
 
-When an incompatible index blocks `PromoteField`, report a
-[retryable conflict](#terminology) if the submitted operation was valid
-at the read version and a concurrent commit introduced the incompatibility.
-If the operation also fails validation at the read version, report the
-validation error.
+Recompute coverage from the segments present on each attempt. A concurrent
+index build alone does not block promotion. If a concurrent commit breaks
+a promotion precondition that held at the read version, report a
+[retryable conflict](#terminology). If the operation was already invalid
+at the read version, report the validation error.
 
 A writer that read the old type must conflict if an intervening promotion
 changes a field whose data, overlays or old definition it would publish.
@@ -872,7 +873,9 @@ rewrites marked `data_unchanged`. Check intervening versions even when
 paths and IDs match.
 Conversely, a promotion can follow an append if the newly committed files
 also satisfy the source requirements. A concurrent drop, replacement or
-promotion of the same field conflicts. A rename alone preserves identity.
+promotion of the same field conflicts. A rename or move alone preserves
+identity. Promotion leaves the order of field IDs unchanged and does not
+conflict with a move.
 
 ### Isolation
 

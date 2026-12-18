@@ -50,7 +50,7 @@ they should return an "unsupported" error on any read or write operation.
 | `2^24`   | `FLAG_INDEX_FEATURE_FLAGS`     | Yes             | Yes             | Some retained index segment declares a nonzero `IndexMetadata.index_feature_flags`, the segment-level word naming the capabilities a client needs to use that segment.  See [Index feature flags](../index/index.md#index-feature-flags). |
 | `2^25`   | `FLAG_INDEX_MINOR_VERSIONS`    | No              | Yes             | The table records index [minor versions](../index/index.md#minor-version) (`IndexMetadata.minor_version`). Set only on request, never cleared. Writers that do not record minor versions could leave a stale value on a rewritten segment. Readers ignore minor versions. |
 | `2^26`   | `FLAG_TABLE_UUID`              | No              | Yes             | The table opted into a persistent [table UUID](index.md#table-uuid) at creation. A writer that does not preserve `table_uuid` would make the table look like one created without a UUID. |
-| `2^27`   | `FLAG_TYPE_PROMOTION`         | Yes             | Yes             | The snapshot or an ancestor uses [type promotion](schema.md#table-level-type-promotion). Existing files and Bitmap keys can use a narrower type than the manifest field. |
+| `2^27`   | `FLAG_TYPE_PROMOTION`         | Yes             | Yes             | The snapshot or an ancestor uses [type promotion](schema.md#table-level-type-promotion). Existing data files and index segments can use a narrower type than the manifest field. |
 
 </div>
 

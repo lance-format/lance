@@ -540,8 +540,12 @@ message AlterField {
 message PromoteField {
   // Required committed field. Local and reserved references are invalid.
   FieldRef field = 1;
-  // Required pair. Its source must match the field at read and at apply.
+  // Required conversion. The source type must match at read and at apply.
   lance.table.TypePromotion promotion = 2;
+  /* Required only for a decimal precision increase and absent otherwise.
+   * Must exceed the read precision and fit the same decimal bit width.
+   */
+  optional uint32 target_precision = 3;
 }
 
 /*

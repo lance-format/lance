@@ -109,10 +109,10 @@ Index segments are created and updated through a transactional process:
      to committed fragment IDs. An empty map means no mapping
      (see [Local fragment aliases](#local-fragment-aliases)).
    - `index_details`: Index-specific configuration and parameters
-   - `version`: The format version of this index type
+   - `index_version`: The format version of this index type
    - `index_feature_flags`: The capabilities a client needs to use this segment that are
      independent of its version.
-   - `minor_version`: The segment's [minor version](#minor-version) within `version`
+   - `minor_version`: The segment's [minor version](#minor-version) within `index_version`
    - See the full protobuf definition in [table.proto](https://github.com/lance-format/lance/blob/main/protos/table.proto).
 
 3. **Commit the transaction**: Write a new manifest that includes the new index segment
@@ -133,10 +133,9 @@ Before using an index segment, engines must verify they support it:
    whose type URL identifies the index type (e.g., B-tree, IVF, HNSW). If the engine
    does not recognize the type, it should skip this index segment.
 
-2. **Check the version**: The `version` field in `IndexMetadata` indicates the format
-   version of the index segment. If the engine does not support this version, it should
-   skip this index segment. This allows index formats to evolve over time while
-   maintaining backwards compatibility. Readers do not check `minor_version`.
+2. **Check the version**: `IndexMetadata.index_version` is the segment's
+   format version and defaults to zero. An engine that does not support it
+   should skip the segment. Readers do not check `minor_version`.
 
 3. **Check the feature flags**: The `index_feature_flags` field in `IndexMetadata` is a
    bitmap of capabilities the segment requires that are independent of its version. If
@@ -145,6 +144,32 @@ Before using an index segment, engines must verify they support it:
 
 When an engine cannot use an index segment, it should fall back to scanning the
 fragments that would have been covered by that segment.
+
+### Type promotion
+
+On [type promotion](../table/schema.md#table-level-type-promotion), check
+each existing segment that declares the field as a [key or covering
+field](#covering-field-contracts). A segment can keep its coverage only
+if the coverage is known, the writer supports its type, version and
+feature flags, and the index format explicitly supports the conversion
+for that segment. The format must define how to identify and interpret
+source-typed keys, carried values and statistics under the target type.
+See [Bitmap](scalar/bitmap.md#promoted-integer-keys) for an example.
+
+Otherwise, withdraw the segment's entire coverage in the promotion commit.
+All its entries were built under the old schema, even for fragments where
+the field was missing. Store a serialized empty Roaring bitmap in
+`fragment_bitmap`. Zero bytes mean unknown coverage. If the writer does
+not recognize every set bit in `index_feature_flags`, it must drop the
+segment from the new snapshot because it cannot modify it. Leave
+unrelated segments unchanged.
+
+Never extend or reuse a segment whose coverage was withdrawn, including
+through merges or fragment reuse. Rebuild from the data in the target
+type. While a field has a promotion entry, readers may use a dependent
+segment only if they can verify that it uses the target type or apply
+the index format's conversion. Skip empty or unusable segments and scan
+the fragments left uncovered.
 
 ### Index feature flags
 

@@ -42,6 +42,13 @@ message Manifest {
   // Schema metadata.
   map<string, bytes> schema_metadata = 5;
 
+  /* At most one entry per live field. Order is immaterial. An entry permits
+   * the source type in existing data files and index segments for this ID.
+   * It may be removed once neither retains the source type. A nonempty
+   * list requires bit 27 in both feature words.
+   */
+  repeated FieldPromotion field_promotions = 28;
+
   // Fragments of the dataset.
   repeated DataFragment fragments = 2;
 
@@ -348,23 +355,17 @@ message Manifest {
    * This field must be present if and only if writer bit 26 is set.
    */
   optional UUID table_uuid = 27;
-
-  /* One entry per live promoted field. Order is immaterial. An entry permits
-   * the specified source type in existing files for that field only. Keep it
-   * until the field is dropped, even after rewriting all of its files.
-   * A nonempty list requires bit 27 in both feature words.
-   */
-  repeated FieldPromotion field_promotions = 28;
-
 } // Manifest
 
-/* A source and target logical type for an identity-preserving table schema
- * change. Unspecified and unknown pairs are invalid.
+/* A widening that preserves field identity. Readers and writers must reject
+ * unspecified or unknown conversions.
  */
 enum TypePromotion {
   TYPE_PROMOTION_UNSPECIFIED = 0;
   TYPE_PROMOTION_INT32_TO_INT64 = 1;
   TYPE_PROMOTION_FLOAT32_TO_FLOAT64 = 2;
+  // Increase precision within the same decimal bit width and scale.
+  TYPE_PROMOTION_DECIMAL_PRECISION_INCREASE = 3;
 }
 
 /* Snapshot state for one promoted field. Together with the file schema,
@@ -376,6 +377,10 @@ message FieldPromotion {
   optional int32 field_id = 1;
   // The target must match the field's logical type in this manifest.
   TypePromotion promotion = 2;
+  /* Required only for a decimal precision increase and absent otherwise.
+   * The manifest field supplies the target precision, bit width and scale.
+   */
+  optional uint32 source_precision = 3;
 }
 
 // external dataset base path
