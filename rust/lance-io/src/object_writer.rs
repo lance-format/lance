@@ -4,6 +4,7 @@
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Instant;
@@ -29,26 +30,59 @@ use tokio::runtime::Handle;
 /// Start at 5MB.
 const INITIAL_UPLOAD_STEP: usize = 1024 * 1024 * 5;
 
-/// Maximum buffered single-PUT object size eligible for deferred upload behind
-/// a [`PendingSinglePutCollector`].
+/// Maximum aggregate in-flight single-PUT payload bytes eligible for deferred
+/// upload behind a single [`PendingSinglePutCollector`]. Once this budget is
+/// exhausted, subsequent single-PUT writes fall back to the normal awaited PUT
+/// to preserve streaming backpressure.
 const MAX_DEFERRED_SINGLE_PUT_BYTES: usize = 16 * 1024 * 1024;
 
 tokio::task_local! {
     static PENDING_SINGLE_PUTS: PendingSinglePutCollector;
 }
 
+/// RAII reservation against a [`PendingSinglePutCollector`]'s aggregate byte
+/// budget. Dropped automatically when the spawned upload task completes,
+/// errors, or is cancelled.
+struct DeferredUploadReservation {
+    reserved_bytes: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for DeferredUploadReservation {
+    fn drop(&mut self) {
+        self.reserved_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// Collects background single-PUT uploads started during [`ObjectWriter`]
 /// shutdown so a caller can overlap data-file upload latency with pre-commit
 /// catch-up and manifest staging, then enforce a strict durability barrier
 /// before publishing the manifest.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PendingSinglePutCollector {
     tasks: Arc<Mutex<Vec<JoinHandle<Result<()>>>>>,
+    reserved_bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+}
+
+impl Default for PendingSinglePutCollector {
+    fn default() -> Self {
+        Self::with_budget(MAX_DEFERRED_SINGLE_PUT_BYTES)
+    }
 }
 
 impl PendingSinglePutCollector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a collector with an explicit aggregate in-flight byte budget.
+    pub fn with_budget(max_bytes: usize) -> Self {
+        Self {
+            tasks: Arc::new(Mutex::new(Vec::new())),
+            reserved_bytes: Arc::new(AtomicUsize::new(0)),
+            max_bytes,
+        }
     }
 
     /// Returns `true` if no deferred single-PUT uploads were registered.
@@ -57,6 +91,36 @@ impl PendingSinglePutCollector {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
+    }
+
+    /// Returns the number of payload bytes currently reserved by in-flight
+    /// deferred uploads.
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes.load(Ordering::Acquire)
+    }
+
+    fn try_reserve(&self, bytes: usize) -> Option<DeferredUploadReservation> {
+        let mut current = self.reserved_bytes.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(bytes)?;
+            if next > self.max_bytes {
+                return None;
+            }
+            match self.reserved_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(DeferredUploadReservation {
+                        reserved_bytes: self.reserved_bytes.clone(),
+                        bytes,
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     fn push(&self, handle: JoinHandle<Result<()>>) {
@@ -847,9 +911,9 @@ impl AsyncWrite for ObjectWriter {
                     let path = mut_self.path.clone();
                     let mode = std::mem::take(&mut mut_self.single_put_mode);
                     let diagnostics = mut_self.diagnostics.clone();
-                    if part.len() <= MAX_DEFERRED_SINGLE_PUT_BYTES
-                        && let Some(collector) = current_pending_single_put_collector()
+                    if let Some(collector) = current_pending_single_put_collector()
                         && let Ok(handle) = Handle::try_current()
+                        && let Some(reservation) = collector.try_reserve(part.len())
                     {
                         let size = part.len();
                         let this = std::mem::replace(
@@ -864,6 +928,7 @@ impl AsyncWrite for ObjectWriter {
                         let span = tracing::Span::current();
                         let join = handle.spawn(
                             async move {
+                                let _reservation = reservation;
                                 diagnostics
                                     .run(
                                         CopyOperation::SinglePut,
@@ -2532,5 +2597,106 @@ mod tests {
         assert_eq!(stored.len(), expected_len);
         assert!(stored[..written].iter().all(|&b| b == 0x3c));
         assert!(stored[written..].iter().all(|&b| b == 0x7e));
+    }
+
+    #[tokio::test]
+    async fn test_deferred_upload_respects_aggregate_memory_budget() {
+        let store = LanceObjectStore::memory();
+        let pending = PendingSinglePutCollector::new();
+        let bytes = vec![0xab_u8; 1024 * 1024];
+
+        with_pending_single_put_collector(pending.clone(), async {
+            for i in 0..32 {
+                let mut writer = ObjectWriter::with_upload_parallelism(
+                    &store,
+                    &Path::from(format!("data/{i}.lance")),
+                    1,
+                )
+                .unwrap();
+                writer.write_all(&bytes).await.unwrap();
+                Writer::shutdown(&mut writer).await.unwrap();
+                assert!(
+                    pending.reserved_bytes() <= MAX_DEFERRED_SINGLE_PUT_BYTES,
+                    "reserved bytes {} exceeded budget {}",
+                    pending.reserved_bytes(),
+                    MAX_DEFERRED_SINGLE_PUT_BYTES
+                );
+            }
+        })
+        .await;
+
+        let in_flight = pending
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|task| !task.is_finished())
+            .count();
+        pending.wait_all().await.unwrap();
+
+        assert!(
+            in_flight * bytes.len() <= MAX_DEFERRED_SINGLE_PUT_BYTES,
+            "in-flight deferred bytes {} exceeded budget {}",
+            in_flight * bytes.len(),
+            MAX_DEFERRED_SINGLE_PUT_BYTES
+        );
+        assert_eq!(pending.reserved_bytes(), 0);
+
+        for i in 0..32 {
+            let meta = store
+                .inner
+                .head(&Path::from(format!("data/{i}.lance")))
+                .await
+                .unwrap();
+            assert_eq!(meta.size, bytes.len() as u64);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_deferred_upload_falls_back_to_awaited_put_when_budget_exhausted() {
+        let store = LanceObjectStore::memory();
+        let pending = PendingSinglePutCollector::with_budget(2048);
+        let payload = vec![0xcd_u8; 1024];
+
+        // Hold the entire 2048-byte budget with a manual reservation to simulate
+        // stalled background uploads.
+        let held = pending.try_reserve(2048).unwrap();
+        assert_eq!(pending.reserved_bytes(), 2048);
+
+        with_pending_single_put_collector(pending.clone(), async {
+            let path = Path::from("data/awaited_fallback.lance");
+            let mut writer = ObjectWriter::with_upload_parallelism(&store, &path, 1).unwrap();
+            writer.write_all(&payload).await.unwrap();
+            Writer::shutdown(&mut writer).await.unwrap();
+
+            // Because the budget was exhausted, the write must have fallen back
+            // to a synchronous awaited PUT instead of spawning a deferred task.
+            assert!(pending.is_empty());
+            let meta = store.inner.head(&path).await.unwrap();
+            assert_eq!(meta.size, payload.len() as u64);
+        })
+        .await;
+
+        // Releasing the reservation restores deferred capacity for future writes.
+        drop(held);
+        assert_eq!(pending.reserved_bytes(), 0);
+
+        with_pending_single_put_collector(pending.clone(), async {
+            let path = Path::from("data/deferred_after_release.lance");
+            let mut writer = ObjectWriter::with_upload_parallelism(&store, &path, 1).unwrap();
+            writer.write_all(&payload).await.unwrap();
+            Writer::shutdown(&mut writer).await.unwrap();
+            assert!(!pending.is_empty());
+        })
+        .await;
+
+        pending.wait_all().await.unwrap();
+        assert_eq!(pending.reserved_bytes(), 0);
+        let meta = store
+            .inner
+            .head(&Path::from("data/deferred_after_release.lance"))
+            .await
+            .unwrap();
+        assert_eq!(meta.size, payload.len() as u64);
     }
 }
