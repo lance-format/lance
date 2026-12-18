@@ -63,8 +63,17 @@ pub unsafe trait DecodeOutputAllocator: Send + Sync {
 static ALLOCATOR: RwLock<Option<Arc<dyn DecodeOutputAllocator>>> = RwLock::new(None);
 
 /// Installs (or, with `None`, removes) the allocator used for decoded batch buffers.
+///
+/// No internal lock is held while an allocator runs or is dropped, so an allocator may call
+/// this function from `alloc` or from its destructor.
 pub fn set_decode_output_allocator(allocator: Option<Arc<dyn DecodeOutputAllocator>>) {
-    *ALLOCATOR.write().unwrap_or_else(|e| e.into_inner()) = allocator;
+    let previous = std::mem::replace(
+        &mut *ALLOCATOR.write().unwrap_or_else(|e| e.into_inner()),
+        allocator,
+    );
+    // The write guard above is a temporary that is gone by now, so a destructor that calls
+    // this function again does not deadlock.
+    drop(previous);
 }
 
 /// Owner handed to Arrow: returns the buffer to its pool on drop.
@@ -183,6 +192,47 @@ mod tests {
         }
     }
 
+    // The allocator is process-global, so tests that install one must not overlap.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Runs `f` on its own thread and reports whether it finished, so a deadlock fails the test
+    /// instead of hanging it.
+    fn finishes(f: impl FnOnce() + Send + 'static) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok()
+    }
+
+    /// Uninstalls itself from `alloc`, as a depleted pool might.
+    struct DisablesItself;
+
+    // SAFETY: never returns a buffer.
+    unsafe impl DecodeOutputAllocator for DisablesItself {
+        fn alloc(&self, _len: usize) -> Option<OutputBuf> {
+            set_decode_output_allocator(None);
+            None
+        }
+    }
+
+    /// Uninstalls whatever is installed when it is dropped.
+    struct UninstallsOnDrop;
+
+    impl Drop for UninstallsOnDrop {
+        fn drop(&mut self) {
+            set_decode_output_allocator(None);
+        }
+    }
+
+    // SAFETY: never returns a buffer.
+    unsafe impl DecodeOutputAllocator for UninstallsOnDrop {
+        fn alloc(&self, _len: usize) -> Option<OutputBuf> {
+            None
+        }
+    }
+
     fn fsl(start: f32, rows: usize, dim: i32) -> ArrayRef {
         let values =
             Float32Array::from_iter_values((0..rows * dim as usize).map(|i| start + i as f32));
@@ -196,6 +246,7 @@ mod tests {
 
     #[test]
     fn pooled_concat_matches_concat_and_releases() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let live = Arc::new(AtomicUsize::new(0));
         set_decode_output_allocator(Some(Arc::new(HeapAllocator { live: live.clone() })));
         let dim = 128;
@@ -212,6 +263,29 @@ mod tests {
         assert_eq!(live.load(Ordering::SeqCst), 1);
         drop(pooled);
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn allocator_can_uninstall_itself_during_alloc() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_decode_output_allocator(Some(Arc::new(DisablesItself)));
+        let arrays = [fsl(0.0, 2000, 128), fsl(1.0e6, 2000, 128)];
+        assert!(finishes(move || {
+            let refs = arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+            assert!(try_pooled_concat(&refs).is_none());
+        }));
+        let installed = ALLOCATOR
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        assert!(!installed, "the allocator should have removed itself");
+    }
+
+    #[test]
+    fn replacing_an_allocator_drops_it_outside_the_lock() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_decode_output_allocator(Some(Arc::new(UninstallsOnDrop)));
+        assert!(finishes(|| set_decode_output_allocator(None)));
     }
 
     #[test]

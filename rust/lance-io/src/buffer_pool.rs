@@ -55,8 +55,18 @@ pub unsafe trait DirectBufAllocator: Send + Sync {
 static ALLOCATOR: RwLock<Option<Arc<dyn DirectBufAllocator>>> = RwLock::new(None);
 
 /// Installs (or, with `None`, removes) the allocator used for large direct reads.
+///
+/// No internal lock is held while an allocator runs or is dropped, so an allocator may call
+/// this function from `alloc` (for example to disable itself once its pool is depleted) or
+/// from its destructor.
 pub fn set_direct_buf_allocator(allocator: Option<Arc<dyn DirectBufAllocator>>) {
-    *ALLOCATOR.write().unwrap_or_else(|e| e.into_inner()) = allocator;
+    let previous = std::mem::replace(
+        &mut *ALLOCATOR.write().unwrap_or_else(|e| e.into_inner()),
+        allocator,
+    );
+    // The write guard above is a temporary that is gone by now, so a destructor that calls
+    // this function again does not deadlock.
+    drop(previous);
 }
 
 pub(crate) fn try_alloc(len: usize) -> Option<PoolBuf> {
@@ -64,6 +74,78 @@ pub(crate) fn try_alloc(len: usize) -> Option<PoolBuf> {
     if len < (1 << 20) {
         return None;
     }
-    let guard = ALLOCATOR.read().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().and_then(|a| a.alloc(len))
+    // Clone the `Arc` and release the lock before calling the allocator, which may itself call
+    // `set_direct_buf_allocator`.
+    let allocator = ALLOCATOR
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    allocator.alloc(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    // The allocator is process-global, so tests that install one must not overlap.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Runs `f` on its own thread and reports whether it finished, so a deadlock fails the test
+    /// instead of hanging it.
+    fn finishes(f: impl FnOnce() + Send + 'static) -> bool {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(10)).is_ok()
+    }
+
+    /// Uninstalls itself from `alloc`, as a depleted pool might.
+    struct DisablesItself;
+
+    // SAFETY: never returns a buffer.
+    unsafe impl DirectBufAllocator for DisablesItself {
+        fn alloc(&self, _len: usize) -> Option<PoolBuf> {
+            set_direct_buf_allocator(None);
+            None
+        }
+    }
+
+    /// Uninstalls whatever is installed when it is dropped.
+    struct UninstallsOnDrop;
+
+    impl Drop for UninstallsOnDrop {
+        fn drop(&mut self) {
+            set_direct_buf_allocator(None);
+        }
+    }
+
+    // SAFETY: never returns a buffer.
+    unsafe impl DirectBufAllocator for UninstallsOnDrop {
+        fn alloc(&self, _len: usize) -> Option<PoolBuf> {
+            None
+        }
+    }
+
+    #[test]
+    fn allocator_can_uninstall_itself_during_alloc() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_direct_buf_allocator(Some(Arc::new(DisablesItself)));
+        assert!(finishes(|| assert!(try_alloc(2 << 20).is_none())));
+        let installed = ALLOCATOR
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        assert!(!installed, "the allocator should have removed itself");
+    }
+
+    #[test]
+    fn replacing_an_allocator_drops_it_outside_the_lock() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        set_direct_buf_allocator(Some(Arc::new(UninstallsOnDrop)));
+        assert!(finishes(|| set_direct_buf_allocator(None)));
+    }
 }
