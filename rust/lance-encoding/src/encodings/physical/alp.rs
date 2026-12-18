@@ -2777,6 +2777,22 @@ impl MiniBlockDecompressor for AlpMiniBlockDecompressor {
     }
 
     #[cfg(feature = "bitpacking")]
+    fn single_fixed_value_bytes(&self) -> Option<usize> {
+        matches!(self.bits_per_value, 32 | 64).then_some((self.bits_per_value / 8) as usize)
+    }
+
+    #[cfg(feature = "bitpacking")]
+    fn single_fixed_is_random_access(&self, buffers: &[&[u8]]) -> bool {
+        // ALP-DELTA chunks with packed residuals (non-zero bit width or a raw tail) sum
+        // the prefix from index 0 on each single-row call, so multi-row takes should use
+        // `decompress_range` instead of repeating prefix accumulation per row.
+        !(buffers.len() == 4
+            && buffers[1].len() >= 4
+            && (buffers[1][0] & MODE_DELTA) != 0
+            && (buffers[1][3] != 0 || !buffers[0].is_empty()))
+    }
+
+    #[cfg(feature = "bitpacking")]
     fn decompress_single_fixed(
         &self,
         buffers: &[&[u8]],
