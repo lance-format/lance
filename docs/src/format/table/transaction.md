@@ -171,12 +171,14 @@ Creates or completely overwrites the table with new data, schema, and configurat
 An overwrite operation completely overwrites the table. Generally, we do not care what has happened since
 the read version.
 
-However, the overwrite does not necessarily rewrite the table config. As a result, we consider the following
-to be retryable conflicts:
+An overwrite preserves config keys it does not upsert. When a pending overwrite rebases,
+the following named operations can conflict with it.
 
-- UpdateConfig (only if the two operations modify the same config key)
-- Overwrite (always)
-- UpdateMemWalState (always)
+- An UpdateConfig that makes a conflicting edit to a config key the overwrite upserts is incompatible.
+  An overwrite without config upserts can proceed after a config update.
+- Concurrent overwrites are retryable unless they upsert the same config key,
+  in which case they are incompatible.
+- A concurrent UpdateMemWalState is incompatible.
 
 ### CreateIndex
 
@@ -470,7 +472,8 @@ Modifies table configuration, table metadata, schema metadata, or field metadata
 An UpdateConfig operation does not change data and tends to be compatible with other operations. Here
 are the operations that conflict with UpdateConfig:
 
-- Overwrite
+- Overwrite (if the pending UpdateConfig changes schema or field metadata, or its dataset
+  config edits conflict with keys upserted by the overwrite)
 - Restore (only if the UpdateConfig changes schema or field metadata, or changes table
   metadata by setting `table_metadata_updates.replace` or providing an `update_entries`
   entry)
