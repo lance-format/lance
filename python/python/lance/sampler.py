@@ -553,6 +553,15 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     This option only affects filtered scans. Each rank stores all matching
     IDs in memory and fetches the projected columns for its own batches.
 
+    Ranks can receive different numbers of batches when the number of batches
+    is not a multiple of the world size. In distributed training the rank that
+    runs out first stops joining collective calls such as all-reduce, and the
+    other ranks wait until the process group times out. Set
+    ``even_batches=False`` to keep only complete groups of ``world_size``
+    batches, so every rank yields the same number of batches. Each epoch then
+    drops at most ``world_size - 1`` trailing batches. This option does not
+    support filtered reads.
+
     Examples
     --------
     >>> import lance
@@ -567,6 +576,8 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
 
     # Samplers pickled before this option was added use the streaming path.
     _materialize_row_ids = False
+    # Samplers pickled before this option was added keep every batch.
+    _even_batches = True
 
     def __init__(
         self,
@@ -576,8 +587,10 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         seed: int = 0,
         *,
         materialize_row_ids: bool = False,
+        even_batches: bool = True,
     ):
         self._materialize_row_ids = materialize_row_ids
+        self._even_batches = even_batches
         self._rank = rank
         self._world_size = world_size
         self._randomize = randomize
@@ -589,7 +602,11 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
 
     @staticmethod
     def from_torch(
-        randomize: bool = False, seed: int = 0, *, materialize_row_ids: bool = False
+        randomize: bool = False,
+        seed: int = 0,
+        *,
+        materialize_row_ids: bool = False,
+        even_batches: bool = True,
     ) -> ShardedBatchSampler:
         """Use it from a PyTorch distributed environment.
 
@@ -600,7 +617,12 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         rank = torch.distributed.get_rank()
         world_size = torch.distributed.get_world_size()
         return ShardedBatchSampler(
-            rank, world_size, randomize, seed, materialize_row_ids=materialize_row_ids
+            rank,
+            world_size,
+            randomize,
+            seed,
+            materialize_row_ids=materialize_row_ids,
+            even_batches=even_batches,
         )
 
     # Performs a filtered scan of the dataset and then throws away all but the Nth
@@ -740,8 +762,15 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         batch_readahead: int,
     ) -> Generator[pa.RecordBatch, None, None]:
         total = dataset.count_rows()
+        stop = total
+        if not self._even_batches:
+            num_batches = -(-total // batch_size)
+            # Keep complete groups of world_size batches so every rank gets the
+            # same count; the last kept batch may still be shorter than batch_size.
+            kept_batches = num_batches - num_batches % self._world_size
+            stop = min(total, kept_batches * batch_size)
         starts: Union[range, List[int]] = range(
-            self._rank * batch_size, total, self._world_size * batch_size
+            self._rank * batch_size, stop, self._world_size * batch_size
         )
         if self._randomize:
             starts = list(starts)
@@ -773,6 +802,11 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         with_row_id: Optional[bool] = None,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
+        if filter is not None and not self._even_batches:
+            raise ValueError(
+                "even_batches=False is not supported with a filter, "
+                f"got filter={filter!r}"
+            )
         if filter is not None and not self._materialize_row_ids:
             return self._sample_filtered(
                 dataset, batch_size, columns, batch_readahead, filter, bool(with_row_id)

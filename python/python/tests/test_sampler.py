@@ -389,6 +389,58 @@ def test_sharded_batch_sampler_unfiltered_order(
         assert [batch["id"].to_pylist() for batch in batches] == expected
 
 
+def _rank_batches(ds, world_size, batch_size, **kwargs):
+    per_rank = []
+    for rank in range(world_size):
+        sampler = ShardedBatchSampler(rank, world_size, **kwargs)
+        with sampler(ds, columns=["id"], batch_size=batch_size) as batches:
+            per_rank.append([batch["id"].to_pylist() for batch in batches])
+    return per_rank
+
+
+def test_sharded_batch_sampler_uneven_batches_by_default(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(96)}), tmp_path / "data.lance")
+    per_rank = _rank_batches(ds, world_size=2, batch_size=32)
+    assert [len(batches) for batches in per_rank] == [2, 1]
+
+
+@pytest.mark.parametrize("randomize", [False, True])
+@pytest.mark.parametrize(
+    "num_rows, batch_size, world_size",
+    [(96, 32, 2), (100, 32, 2), (96, 32, 4), (10, 4, 3), (5, 4, 3)],
+)
+def test_sharded_batch_sampler_even_batches_false(
+    tmp_path: Path, num_rows, batch_size, world_size, randomize
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(num_rows)}),
+        tmp_path / "data.lance",
+        max_rows_per_file=40,
+    )
+    per_rank = _rank_batches(
+        ds,
+        world_size,
+        batch_size,
+        randomize=randomize,
+        seed=3,
+        even_batches=False,
+    )
+
+    batches_per_rank = -(-num_rows // batch_size) // world_size
+    assert [len(batches) for batches in per_rank] == [batches_per_rank] * world_size
+    # Only the trailing batches that do not fill a group of world_size are dropped.
+    kept_rows = min(num_rows, batches_per_rank * world_size * batch_size)
+    ids = [i for batches in per_rank for batch in batches for i in batch]
+    assert sorted(ids) == list(range(kept_rows))
+
+
+def test_sharded_batch_sampler_even_batches_false_rejects_filter(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(10)}), tmp_path / "data.lance")
+    sampler = ShardedBatchSampler(0, 2, even_batches=False)
+    with pytest.raises(ValueError, match="even_batches=False.*filter"):
+        sampler(ds, batch_size=2, filter="id >= 0")
+
+
 @pytest.mark.parametrize("world_size", [3, 4])
 def test_sharded_batch_sampler_filter_small_batches(tmp_path: Path, world_size):
     # One scan batch per fragment, each smaller than the world size, so ranks
