@@ -2515,3 +2515,121 @@ fn test_empty_key_assertion_and_key_schema_evolution_conflicts() {
         ConflictCause::Changed(Part::FieldDefinition(A))
     );
 }
+
+fn v1_delete_frag0(at: &Manifest, df: Option<DeletionFile>) -> Operation {
+    let mut frag = at.fragments[0].clone();
+    frag.deletion_file = df;
+    Operation::Delete {
+        updated_fragments: vec![frag],
+        deleted_fragment_ids: vec![],
+        predicate: String::new(),
+    }
+}
+
+#[test]
+fn test_aba_deletion_cycle_conflicts() {
+    let read = table();
+    let set_frag0 = |at: &Manifest| v1_delete_frag0(at, Some(deletion_file(1)));
+    let restore_frag0 = |at: &Manifest| v1_delete_frag0(at, None);
+
+    let v2_pending = delete_rows(0);
+    let Verdict::Conflict(v2_conflict) =
+        verdict_over(&read, &v2_pending, &[|_| delete_rows(0), restore_frag0])
+    else {
+        panic!("expected conflict on V2 delete -> V1 restore cycle");
+    };
+    assert_eq!(
+        v2_conflict.cause,
+        ConflictCause::Changed(Part::Deletions(0))
+    );
+
+    let Verdict::Conflict(v1_aba_conflict) =
+        verdict_over(&read, &v2_pending, &[set_frag0, restore_frag0])
+    else {
+        panic!("expected conflict on V1 delete -> V1 restore cycle");
+    };
+    assert_eq!(
+        v1_aba_conflict.cause,
+        ConflictCause::Changed(Part::Deletions(0))
+    );
+
+    let v1_pending = Operation::Update {
+        removed_fragment_ids: vec![],
+        updated_fragments: vec![read.fragments[0].clone()],
+        new_fragments: vec![],
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode: Some(UpdateMode::RewriteRows),
+        inserted_rows_filter: None,
+        compacted_sstables: vec![],
+        fields_modified: vec![],
+        mem_wal_dir_id: None,
+        updated_fragment_offsets: None,
+    };
+    let Verdict::Conflict(v1_conflict) =
+        verdict_over(&read, &v1_pending, &[|_| delete_rows(0), restore_frag0])
+    else {
+        panic!("expected conflict for V1 Update over ABA deletion cycle");
+    };
+    assert_eq!(
+        v1_conflict.cause,
+        ConflictCause::Changed(Part::Deletions(0))
+    );
+
+    // Column-only rewrites still commute with deletion changes on the same fragment.
+    let v1_col_only = |at: &Manifest| -> Operation {
+        let mut updated = at.fragments[0].clone();
+        updated.files[1].path = "c-v1-reencoded-0.lance".into();
+        Operation::Update {
+            removed_fragment_ids: vec![],
+            updated_fragments: vec![updated],
+            new_fragments: vec![],
+            fields_for_preserving_frag_bitmap: vec![],
+            update_mode: Some(UpdateMode::RewriteColumns),
+            inserted_rows_filter: None,
+            compacted_sstables: vec![],
+            fields_modified: vec![C as u32],
+            mem_wal_dir_id: None,
+            updated_fragment_offsets: None,
+        }
+    };
+    assert!(matches!(
+        verdict_over(&read, &delete_rows(0), &[v1_col_only]),
+        Verdict::Compatible(_)
+    ));
+    assert!(matches!(
+        verdict_over(&read, &reencode_c(0), &[|_| delete_rows(0), restore_frag0]),
+        Verdict::Compatible(_)
+    ));
+}
+
+#[test]
+fn test_merge_aba_deletion_cycle_conflicts() {
+    fn merge_frag0(at: &Manifest, df: Option<DeletionFile>) -> Operation {
+        let mut fragments = (*at.fragments).clone();
+        fragments[0].deletion_file = df;
+        Operation::Merge {
+            fragments,
+            schema: at.schema.clone(),
+            preserves_nullability: true,
+        }
+    }
+
+    let read = table();
+    let Verdict::Conflict(conflict) = verdict_over(
+        &read,
+        &delete_rows(0),
+        &[
+            |at| merge_frag0(at, Some(deletion_file(1))),
+            |at| merge_frag0(at, None),
+        ],
+    ) else {
+        panic!("expected conflict on Merge ABA deletion cycle");
+    };
+    assert_eq!(conflict.cause, ConflictCause::Changed(Part::Deletions(0)));
+
+    // A Merge that leaves deletion_file unchanged still commutes with SetDeletionFile.
+    assert!(matches!(
+        verdict_over(&read, &delete_rows(0), &[|at| merge_frag0(at, None)]),
+        Verdict::Compatible(_)
+    ));
+}
