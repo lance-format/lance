@@ -39,7 +39,7 @@ impl DirectoryNamespace {
             .write_manifest_ns
             .get_or_try_init(|| async {
                 manifest::ManifestNamespace::from_directory(
-                    self.root.clone(),
+                    self.manifest_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
                     self.object_store.clone(),
@@ -77,7 +77,7 @@ impl DirectoryNamespace {
             .manifest_ns
             .get_or_try_init(|| async {
                 manifest::ManifestNamespace::open_from_directory(
-                    self.root.clone(),
+                    self.manifest_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
                     self.object_store.clone(),
