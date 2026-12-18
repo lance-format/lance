@@ -5522,6 +5522,7 @@ fn prepare_vector_index_params(
     let mut rq_params = RQBuildParams::default();
     let mut index_file_version = IndexFileVersion::V3;
     let mut skip_transpose = false;
+    let mut merge_write_pipeline_depth: usize = 0;
 
     if let Some(kwargs) = kwargs {
         // Parse metric type
@@ -5711,6 +5712,10 @@ fn prepare_vector_index_params(
         if let Some(value) = kwargs.get_item("skip_transpose")? {
             skip_transpose = value.extract()?;
         }
+
+        if let Some(value) = kwargs.get_item("merge_write_pipeline_depth")? {
+            merge_write_pipeline_depth = extract_in_range("merge_write_pipeline_depth", &value)?;
+        }
     }
 
     let mut params = match index_type {
@@ -5763,6 +5768,7 @@ fn prepare_vector_index_params(
     }?;
     params.version(index_file_version);
     params.skip_transpose(skip_transpose);
+    params.merge_write_pipeline_depth(merge_write_pipeline_depth);
     if let Some(kwargs) = kwargs
         && let Some(acc) = kwargs.get_item("accelerator")?
     {

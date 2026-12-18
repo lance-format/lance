@@ -645,6 +645,12 @@ pub struct VectorIndexParams {
     /// Skip transpose / packing for PQ and RQ storage.
     pub skip_transpose: bool,
 
+    /// Number of storage batches whose page writes the merge step may leave pending while the
+    /// next batches are encoded. 0 (the default) writes each batch before starting the next.
+    /// A deeper pipeline holds roughly this many partitions of encoded pages in memory.
+    /// Applies to single-node builds only.
+    pub merge_write_pipeline_depth: usize,
+
     /// Runtime hints: optional build preferences stored in the index manifest.
     /// Keys use reverse-DNS namespacing (e.g., "lance.ivf.max_iters").
     /// Populated by the build path and merged into VectorIndexDetails at creation time.
@@ -662,6 +668,11 @@ impl VectorIndexParams {
         self
     }
 
+    pub fn merge_write_pipeline_depth(&mut self, depth: usize) -> &mut Self {
+        self.merge_write_pipeline_depth = depth;
+        self
+    }
+
     pub fn ivf_flat(num_partitions: usize, metric_type: MetricType) -> Self {
         let ivf_params = IvfBuildParams::new(num_partitions);
         let stages = vec![StageParams::Ivf(ivf_params)];
@@ -670,6 +681,7 @@ impl VectorIndexParams {
             metric_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -681,6 +693,7 @@ impl VectorIndexParams {
             metric_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -716,6 +729,7 @@ impl VectorIndexParams {
             metric_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -743,6 +757,7 @@ impl VectorIndexParams {
             metric_type: distance_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -759,6 +774,7 @@ impl VectorIndexParams {
             metric_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -774,6 +790,7 @@ impl VectorIndexParams {
             metric_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -789,6 +806,7 @@ impl VectorIndexParams {
             metric_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -804,6 +822,7 @@ impl VectorIndexParams {
             metric_type: distance_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -826,6 +845,7 @@ impl VectorIndexParams {
             metric_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -848,6 +868,7 @@ impl VectorIndexParams {
             metric_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -869,6 +890,7 @@ impl VectorIndexParams {
             metric_type,
             version: IndexFileVersion::V3,
             skip_transpose: false,
+            merge_write_pipeline_depth: 0,
             runtime_hints: HashMap::new(),
         }
     }
@@ -1900,6 +1922,7 @@ async fn build_vector_index_impl(
                     &BuildOptions::<FlatIndex, FlatQuantizer> {
                         fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                         progress: progress.clone(),
+                        merge_write_pipeline_depth: params.merge_write_pipeline_depth,
                         ..BuildOptions::new(
                             dataset.clone(),
                             column.to_owned(),
@@ -1934,6 +1957,7 @@ async fn build_vector_index_impl(
                     &BuildOptions::<FlatIndex, FlatBinQuantizer> {
                         fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                         progress: progress.clone(),
+                        merge_write_pipeline_depth: params.merge_write_pipeline_depth,
                         ..BuildOptions::new(
                             dataset.clone(),
                             column.to_owned(),
@@ -2016,6 +2040,7 @@ async fn build_vector_index_impl(
                             transpose_codes: !params.skip_transpose,
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
+                            merge_write_pipeline_depth: params.merge_write_pipeline_depth,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -2059,6 +2084,7 @@ async fn build_vector_index_impl(
                 &BuildOptions::<FlatIndex, ScalarQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
+                    merge_write_pipeline_depth: params.merge_write_pipeline_depth,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2101,6 +2127,7 @@ async fn build_vector_index_impl(
                     transpose_codes: !params.skip_transpose,
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
+                    merge_write_pipeline_depth: params.merge_write_pipeline_depth,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2143,6 +2170,7 @@ async fn build_vector_index_impl(
                         &BuildOptions::<HNSW, FlatBinQuantizer> {
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
+                            merge_write_pipeline_depth: params.merge_write_pipeline_depth,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -2177,6 +2205,7 @@ async fn build_vector_index_impl(
                         &BuildOptions::<HNSW, FlatQuantizer> {
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
+                            merge_write_pipeline_depth: params.merge_write_pipeline_depth,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -2225,6 +2254,7 @@ async fn build_vector_index_impl(
                 &BuildOptions::<HNSW, ProductQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
+                    merge_write_pipeline_depth: params.merge_write_pipeline_depth,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2271,6 +2301,7 @@ async fn build_vector_index_impl(
                 &BuildOptions::<HNSW, ScalarQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
+                    merge_write_pipeline_depth: params.merge_write_pipeline_depth,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2315,6 +2346,7 @@ async fn build_vector_index_impl(
                 &BuildOptions::<HNSW, RabitQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
+                    merge_write_pipeline_depth: params.merge_write_pipeline_depth,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -3716,6 +3748,14 @@ mod tests {
         let err = params.validate_quantizer_params().unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
         assert!(err.to_string().contains("IVF_RQ num_bits"), "{err}");
+    }
+
+    #[test]
+    fn test_vector_params_merge_write_pipeline_depth() {
+        let mut params = VectorIndexParams::ivf_pq(4, 8, 2, MetricType::L2, 50);
+        assert_eq!(params.merge_write_pipeline_depth, 0);
+        params.merge_write_pipeline_depth(8);
+        assert_eq!(params.merge_write_pipeline_depth, 8);
     }
 
     /// Reads of the dataset's store between the start and end of the

@@ -2746,6 +2746,7 @@ pub async fn test_scan_planning_io(
                 ],
                 version: crate::index::vector::IndexFileVersion::Legacy,
                 skip_transpose: false,
+                merge_write_pipeline_depth: 0,
                 runtime_hints: Default::default(),
             },
             false,
