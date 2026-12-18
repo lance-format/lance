@@ -161,6 +161,11 @@ UNFIT = r"column 'meta' has values that do not fit its "
             UNFIT + r"type date32\[day\],",
         ),
         (np.float32(0.5), 1e40, UNFIT + r"type float,"),
+        (
+            {"a": {"b": 0}},
+            ({"b": 1, "payload": 42},),
+            r"gained fields \['meta.a.payload'\]",
+        ),
     ],
     ids=[
         "struct_field",
@@ -170,6 +175,7 @@ UNFIT = r"column 'meta' has values that do not fit its "
         "fraction_in_list_of_tuple_structs",
         "time_of_day_in_date_column",
         "overflow_in_float32_column",
+        "struct_field_in_tuple_struct",
     ],
 )
 def test_iterable_dataset_without_features_rejects_lossy_later_rows(
@@ -185,6 +191,39 @@ def test_iterable_dataset_without_features_rejects_lossy_later_rows(
     source = datasets.IterableDataset.from_generator(gen)
     with pytest.raises(OSError, match=error):
         lance.write_dataset(source, tmp_path / "later.lance")
+
+
+@pytest.mark.parametrize("prefix_rows", [0, 1000])
+def test_iterable_dataset_without_features_rejects_time_lost_in_a_batch(
+    tmp_path: Path, prefix_rows
+):
+    # A date before a datetime in the same batch makes Arrow infer a date
+    # column for both, in the batch that sets the schema or in a later one.
+    # The first batch is read before the Rust reader, so its error is raised
+    # as is.
+    def gen():
+        for _ in range(prefix_rows):
+            yield {"meta": date(2025, 1, 1)}
+        yield {"meta": date(2025, 1, 1)}
+        yield {"meta": datetime(2025, 1, 1, 12, 30)}
+
+    source = datasets.IterableDataset.from_generator(gen)
+    error = ValueError if prefix_rows == 0 else OSError
+    with pytest.raises(error, match=UNFIT + r"type date32\[day\],"):
+        lance.write_dataset(source, tmp_path / "dates.lance")
+
+
+def test_iterable_dataset_without_features_keeps_later_empty_rows(tmp_path: Path):
+    def gen():
+        for i in range(1000):
+            yield {"id": i}
+        yield {}
+        yield {}
+
+    ds = lance.write_dataset(
+        datasets.IterableDataset.from_generator(gen), tmp_path / "empty.lance"
+    )
+    assert ds.to_table().slice(1000).to_pylist() == [{"id": None}, {"id": None}]
 
 
 def test_iterable_dataset_without_features_fills_later_sparse_rows(tmp_path: Path):

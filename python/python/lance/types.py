@@ -353,8 +353,14 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
             # Callers can supply their own reader to control the batch size.
             while batch := list(itertools.islice(rows, 1000)):
                 if batch_schema is None:
-                    batch = _fill_missing_keys(batch)
-                elif inferred:
+                    # The first batch sets the schema, and is checked against it
+                    # like the rest: Arrow infers one type for a column and
+                    # converts every value to it.
+                    batch_schema = pa.RecordBatch.from_pylist(
+                        _fill_missing_keys(batch)
+                    ).schema
+                    inferred = True
+                if inferred:
                     yield _conform_to_inferred_schema(batch, batch_schema)
                     continue
                 yield pa.RecordBatch.from_pylist(batch, schema=batch_schema)
@@ -384,53 +390,47 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
     )
 
 
-def _conform_to_inferred_schema(rows: list[object], schema: pa.Schema):
-    """Convert rows to a schema that earlier rows inferred, without losing data.
+def _conform_to_inferred_schema(rows: list[dict[str, Any]], schema: pa.Schema):
+    """Convert rows to the schema the first 1000 rows inferred, without losing data.
 
-    Arrow drops fields outside ``schema``, and converting a value to a column
-    type can change it without an error: ``1.5`` becomes ``1`` in an integer
+    Converting a value to a column type can change it without an error: Arrow
+    drops struct fields the type lacks, ``1.5`` becomes ``1`` in an integer
     column, a timestamp loses its time of day in a date column, and ``1e40``
-    becomes ``inf`` in a float32 column. Convert the rows on their own first,
-    and fail if a field would be dropped or a value would change.
+    becomes ``inf`` in a float32 column. Compare every converted value with the
+    row's own value, and fail if a field was dropped or a value changed.
     """
-    rows = _fill_missing_keys(rows)
-    try:
-        own = pa.RecordBatch.from_pylist(rows)
-    except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
-        raise ValueError(
-            "Cannot check Hugging Face IterableDataset rows after the first 1000 "
-            f"against the schema those rows inferred ({e}); pass a schema or "
-            "declare the dataset's features"
-        ) from e
-    new = _fields_outside(pa.struct(list(own.schema)), pa.struct(list(schema)))
+    new = list(dict.fromkeys(k for row in rows for k in row if k not in schema.names))
+    columns = []
+    unfit = None
+    for field in schema:
+        values = [row.get(field.name) for row in rows]
+        try:
+            column = pa.array(values, type=field.type)
+        except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError):
+            # Arrow converts some values, such as a date for a timestamp
+            # column, only by casting their own inferred type.
+            try:
+                column = pa.array(values).cast(field.type)
+            except (
+                pa.ArrowInvalid,
+                pa.ArrowTypeError,
+                pa.ArrowNotImplementedError,
+            ) as e:
+                raise _unfit_column_error(field) from e
+        changed = []
+        for value, converted in zip(values, column.to_pylist()):
+            _find_changes(value, converted, field.name, new, changed)
+        if changed and unfit is None:
+            unfit = field
+        columns.append(column)
     if new:
         raise ValueError(
-            f"Hugging Face IterableDataset rows gained fields {new} after the "
-            "first 1000 rows, which set the inferred schema; pass a schema or "
-            "declare the dataset's features"
+            f"Hugging Face IterableDataset rows gained fields {new} that the "
+            "schema inferred from the first 1000 rows does not have; pass a "
+            "schema or declare the dataset's features"
         )
-    columns = []
-    for field in schema:
-        if field.name not in own.schema.names:
-            columns.append(pa.nulls(own.num_rows, field.type))
-            continue
-        column = own.column(field.name)
-        if column.type != field.type:
-            try:
-                column = column.cast(field.type)
-            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
-                # A struct written as a tuple is inferred as a list, which
-                # Arrow does not cast to a struct, so convert the rows' values.
-                try:
-                    column = pa.array(
-                        [row[field.name] for row in rows], type=field.type
-                    )
-                except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
-                    raise _unfit_column_error(field) from e
-            own_values = own.column(field.name).to_pylist()
-            if not _same_value(own_values, column.to_pylist()):
-                raise _unfit_column_error(field)
-        columns.append(column)
+    if unfit is not None:
+        raise _unfit_column_error(unfit)
     return pa.RecordBatch.from_arrays(columns, schema=schema)
 
 
@@ -442,65 +442,69 @@ def _unfit_column_error(field: pa.Field) -> ValueError:
     )
 
 
-def _same_value(own, converted) -> bool:
-    """Return whether ``converted`` holds the same data as ``own``.
+def _find_changes(value, converted, path: str, dropped: list, changed: list):
+    """Record where ``converted`` lost a field or a value of ``value``.
 
-    ``own`` is a value read back from the rows' own inferred type, so a struct
-    written as a tuple is a list, and a dict for a map column is a dict.
-    Widening an int to a float or a date to a timestamp keeps the data.
+    ``value`` is a row's own Python value and ``converted`` the same value read
+    back from its column. A struct may be written as a tuple, a dict, or a
+    sequence of fields; widening an int to a float or a date to a timestamp
+    keeps the value.
     """
-    if isinstance(converted, dict):
-        if isinstance(own, dict):
-            return all(_same_value(own.get(k), v) for k, v in converted.items())
-        converted = list(converted.values())
-    elif isinstance(converted, (list, tuple)) and isinstance(own, dict):
-        own = list(own.items())
-    if isinstance(converted, (list, tuple)):
-        return (
-            isinstance(own, (list, tuple))
-            and len(own) == len(converted)
-            and all(map(_same_value, own, converted))
-        )
-    if isinstance(own, float) and math.isnan(own):
-        return isinstance(converted, float) and math.isnan(converted)
-    if isinstance(own, _NUMBERS) and isinstance(converted, _NUMBERS):
-        return own == converted
-    if type(own) is datetime.date and type(converted) is datetime.datetime:
-        return converted.time() == datetime.time() and converted.date() == own
-    return type(own) is type(converted) and own == converted
+    if hasattr(value, "tolist") and type(value).__module__ == "numpy":
+        value = value.tolist()
+    if value is None or converted is None:
+        if value is not converted:
+            changed.append(path)
+        return
+    if isinstance(value, dict):
+        if isinstance(converted, dict):
+            for key, item in value.items():
+                if key in converted:
+                    _find_changes(
+                        item, converted[key], f"{path}.{key}", dropped, changed
+                    )
+                elif f"{path}.{key}" not in dropped:
+                    dropped.append(f"{path}.{key}")
+            return
+        value = list(value.items())
+    if isinstance(value, (list, tuple)):
+        if isinstance(converted, dict):
+            if len(value) != len(converted):
+                changed.append(path)
+                return
+            for item, (key, new_item) in zip(value, converted.items()):
+                _find_changes(item, new_item, f"{path}.{key}", dropped, changed)
+        elif isinstance(converted, (list, tuple)) and len(value) == len(converted):
+            for item, new_item in zip(value, converted):
+                _find_changes(item, new_item, f"{path}[]", dropped, changed)
+        else:
+            changed.append(path)
+        return
+    if not _same_scalar(value, converted):
+        changed.append(path)
+
+
+def _same_scalar(value, converted) -> bool:
+    if isinstance(value, bool) or isinstance(converted, bool):
+        return type(value) is type(converted) and value == converted
+    if isinstance(value, _NUMBERS) and isinstance(converted, _NUMBERS):
+        if isinstance(value, float) and math.isnan(value):
+            return isinstance(converted, float) and math.isnan(converted)
+        return value == converted
+    if isinstance(value, datetime.datetime) or isinstance(converted, datetime.datetime):
+        if type(value) is datetime.date:
+            return (
+                converted.tzinfo is None
+                and converted.time() == datetime.time()
+                and converted.date() == value
+            )
+        return isinstance(value, datetime.datetime) and value == converted
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return isinstance(converted, bytes) and bytes(value) == converted
+    return type(value) is type(converted) and value == converted
 
 
 _NUMBERS = (int, float, decimal.Decimal)
-
-
-def _fields_outside(src: pa.DataType, dst: pa.DataType, path: str = "") -> list:
-    """Return the paths of fields in ``src`` that ``dst`` does not have."""
-    if pa.types.is_struct(src) and pa.types.is_struct(dst):
-        names = {dst.field(i).name: dst.field(i).type for i in range(dst.num_fields)}
-        outside = []
-        for i in range(src.num_fields):
-            child = src.field(i)
-            child_path = f"{path}.{child.name}" if path else child.name
-            if child.name not in names:
-                outside.append(child_path)
-            else:
-                outside += _fields_outside(child.type, names[child.name], child_path)
-        return outside
-    if pa.types.is_map(src) and pa.types.is_map(dst):
-        return _fields_outside(src.key_type, dst.key_type, path) + _fields_outside(
-            src.item_type, dst.item_type, path
-        )
-    if _is_list_type(src) and _is_list_type(dst):
-        return _fields_outside(src.value_type, dst.value_type, path + "[]")
-    return []
-
-
-def _is_list_type(t: pa.DataType) -> bool:
-    return (
-        pa.types.is_list(t)
-        or pa.types.is_large_list(t)
-        or pa.types.is_fixed_size_list(t)
-    )
 
 
 def _undecoded_iterable(data_obj):
