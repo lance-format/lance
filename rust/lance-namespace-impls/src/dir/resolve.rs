@@ -799,13 +799,43 @@ impl DirectoryNamespace {
         self.table_path(table_name).join(".lance-deregistered")
     }
 
+    /// The directory releases before the provider-derived [`Self::table_path`]
+    /// used for a table's `.lance-reserved` and `.lance-deregistered` markers,
+    /// when it differs from `table_path`. Those releases joined the name to
+    /// `base_path`, which percent-encodes characters such as `[` (`t%5B1%5D.lance`
+    /// for `t[1]`), while the table's data was written under the raw name.
+    pub(super) fn legacy_marker_dir(&self, table_name: &str) -> Option<Path> {
+        let legacy = self
+            .base_path
+            .clone()
+            .join(format!("{}.lance", table_name).as_str());
+        (legacy != self.table_path(table_name)).then_some(legacy)
+    }
+
     /// Atomically check table existence and deregistration status.
     ///
     /// This performs a single directory listing to get a consistent snapshot of the
     /// table's state, avoiding race conditions between checking existence and
     /// checking deregistration status.
+    ///
+    /// Markers that an earlier release wrote to [`Self::legacy_marker_dir`] are
+    /// counted too, so a table declared or deregistered before an upgrade keeps
+    /// that state. Only the marker files are read there: other files under that
+    /// name belong to a different table.
     pub(crate) async fn check_table_status(&self, table_name: &str) -> Result<TableStatus> {
-        let table_path = self.table_path(table_name);
+        let mut status = self
+            .read_table_dir_status(self.table_path(table_name))
+            .await?;
+        if let Some(legacy) = self.legacy_marker_dir(table_name) {
+            let legacy = self.read_table_dir_status(legacy).await?;
+            status.is_deregistered |= legacy.is_deregistered;
+            status.has_reserved_file |= legacy.has_reserved_file;
+            status.exists |= legacy.is_deregistered || legacy.has_reserved_file;
+        }
+        Ok(status)
+    }
+
+    async fn read_table_dir_status(&self, table_path: Path) -> Result<TableStatus> {
         match self.object_store.read_dir(table_path).await {
             Ok(entries) => {
                 let exists = !entries.is_empty();

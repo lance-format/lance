@@ -769,6 +769,51 @@ async fn test_table_name_with_path_escaped_characters(
     }
 }
 
+/// Releases before the provider-derived table path wrote the markers of `t[1]`
+/// to `t%5B1%5D.lance`. A table declared there before an upgrade must stay
+/// declared: it exists, cannot be declared again, and is gone after a drop,
+/// which leaves other files under the legacy name alone.
+#[tokio::test]
+async fn test_table_declared_by_an_earlier_release_stays_declared() {
+    let temp_dir = TempStdDir::default();
+    let legacy_dir = temp_dir.join("t%5B1%5D.lance");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join(".lance-reserved"), b"").unwrap();
+    std::fs::write(legacy_dir.join("sentinel"), b"keep").unwrap();
+
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .session(Arc::new(Session::default()))
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let id = Some(vec!["t[1]".to_string()]);
+
+    let mut exists_request = TableExistsRequest::new();
+    exists_request.id = id.clone();
+    namespace
+        .table_exists(exists_request.clone())
+        .await
+        .unwrap();
+
+    let mut declare_request = DeclareTableRequest::new();
+    declare_request.id = id.clone();
+    let msg = namespace
+        .declare_table(declare_request)
+        .await
+        .expect_err("a table declared by an earlier release must not be declared again")
+        .to_string();
+    assert!(msg.contains("already exists"), "{msg}");
+    assert!(!temp_dir.join("t[1].lance").exists());
+
+    let mut drop_request = DropTableRequest::new();
+    drop_request.id = id;
+    namespace.drop_table(drop_request).await.unwrap();
+    assert!(namespace.table_exists(exists_request).await.is_err());
+    assert!(!legacy_dir.join(".lance-reserved").exists());
+    assert_eq!(std::fs::read(legacy_dir.join("sentinel")).unwrap(), b"keep");
+}
+
 /// A relative root resolves against the current directory each time it is
 /// read. Pointing `root` at another relative path after the build stands in
 /// for a change of directory: a table's path, which drop deletes, must stay
