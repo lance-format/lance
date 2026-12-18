@@ -338,13 +338,21 @@ If a SET names any protected existing column, the entire statement is rejected.
 Concurrent column additions can cause a commit conflict. Retry only if the columns named by
 the schema or encoding properties still do not exist; otherwise, SET is rejected.</p>
 <p>The <code>enable_stable_row_ids</code> property also can only be set at table creation;
-both SET and UNSET through <code>ALTER TABLE</code> are rejected.</p>
+both SET and UNSET through <code>ALTER TABLE</code> are rejected. Reading the <code>_row_created_at_version</code>
+and <code>_row_last_updated_at_version</code> metadata columns requires stable row IDs, so set it when
+creating a table whose row versions you will read.</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1">-- Correct: set at creation time</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="p">(</span><span class="n">id</span><span class="w"> </span><span class="nb">BIGINT</span><span class="p">,</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="n">STRING</span><span class="p">)</span>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">    </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'enable_stable_row_ids'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'true'</span><span class="p">);</span>
 </span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>
-</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="c1">-- Rejected: this property is creation-only</span>
-</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'enable_stable_row_ids'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'true'</span><span class="p">);</span>
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="c1">-- Existing table: copy it into a new one, whose</span>
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="c1">-- row versions start over with the copy</span>
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users_v2</span>
+</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="w">    </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'enable_stable_row_ids'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'true'</span><span class="p">)</span>
+</span><span id="__span-5-9"><a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a><span class="w">    </span><span class="k">AS</span><span class="w"> </span><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">users</span><span class="p">;</span>
+</span><span id="__span-5-10"><a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a>
+</span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a><span class="c1">-- Rejected: this property is creation-only</span>
+</span><span id="__span-5-12"><a id="__codelineno-5-12" name="__codelineno-5-12" href="#__codelineno-5-12"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'enable_stable_row_ids'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'true'</span><span class="p">);</span>
 </span></code></pre></div>
 <h2 id="rename-table">Rename Table<a class="headerlink" href="#rename-table" title="Permanent link">&para;</a></h2>
 <p>Rename a table within the same namespace:</p>
@@ -353,11 +361,15 @@ both SET and UNSET through <code>ALTER TABLE</code> are rejected.</p>
 <p>Rename a table to a different namespace:</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">ns1</span><span class="p">.</span><span class="n">users</span><span class="w"> </span><span class="k">RENAME</span><span class="w"> </span><span class="k">TO</span><span class="w"> </span><span class="n">ns2</span><span class="p">.</span><span class="n">new_users</span><span class="p">;</span>
 </span></code></pre></div>
+<p>The target name is resolved relative to the catalog, so do not prefix it with
+the catalog name.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
+<p>Rename requires a namespace-based catalog. Directory catalogs support rename
+only in manifest mode, and with the default settings not for root-level
+tables, such as tables of a <code>single_level_ns</code> catalog. Path-based tables
+cannot be renamed.</p>
 </div>
-<p>Rename is only supported when using a namespace-based catalog (<code>impl=rest</code>).
-Directory-based catalogs do not support table renames.</p>
 <h2 id="error-behavior">Error Behavior<a class="headerlink" href="#error-behavior" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -373,10 +385,10 @@ Directory-based catalogs do not support table renames.</p>
 </tr>
 <tr>
 <td>Target table name already exists</td>
-<td><code>TABLE_ALREADY_EXISTS</code></td>
+<td><code>TABLE_OR_VIEW_ALREADY_EXISTS</code></td>
 </tr>
 <tr>
-<td>Directory-based catalog</td>
+<td>Catalog or table does not support rename</td>
 <td><code>UnsupportedOperationException</code></td>
 </tr>
 </tbody>

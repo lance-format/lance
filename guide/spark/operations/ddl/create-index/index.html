@@ -756,6 +756,7 @@ in a new table version so readers see the entire index atomically.</p>
 <li><strong>Index Methods</strong>: The <code>zonemap</code>, <code>bitmap</code>, <code>label_list</code>, <code>ngram</code>, <code>bloomfilter</code>, <code>rtree</code>, <code>btree</code>, and <code>fts</code> (or <code>inverted</code>) methods are supported for index creation.</li>
 <li><strong>Indexed Column Count</strong>: All supported index methods currently support exactly one indexed column.</li>
 <li><strong>Index Replacement</strong>: If you create an index with the same name as an existing one, the old index will be replaced by the new one.</li>
+<li><strong>Writers on Older Lance Versions</strong>: Once Lance 15 writes a table with <code>enable_stable_row_ids = true</code> that has an index storing row addresses, earlier Lance versions can no longer write it, whichever client created the index. Lance 15 builds every method above except <code>fts</code> this way. Upgrade every writer of the table first.</li>
 <li><strong>Deferred Training</strong>: With <code>train = false</code> the index is registered empty and is populated later, either by re-running <code>CREATE INDEX</code> (a full distributed build that replaces the empty index) or through <code>ALTER TABLE ... OPTIMIZE INDEX</code> for driver-side incremental maintenance. The table-level <code>OPTIMIZE</code> command compacts fragments and does not train deferred indexes.</li>
 </ul>
       </article>

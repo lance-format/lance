@@ -1014,7 +1014,7 @@ HMS address is set, you can set it in the session before the catalog is first us
 Most users treat Spark as a 3 level hierarchy with 1 level namespace.</p>
 <h3 id="for-namespaces-with-less-than-3-levels">For Namespaces with Less Than 3 Levels<a class="headerlink" href="#for-namespaces-with-less-than-3-levels" title="Permanent link">&para;</a></h3>
 <p>Some namespace implementations have a flat 2-level hierarchy of <strong>root namespace → table</strong>. The <code>LanceNamespaceSparkCatalog</code> provides a configuration <code>single_level_ns</code> to enable single-level mode with a virtual "default" namespace.</p>
-<p><strong>DirectoryNamespace</strong>: By default, uses multi-level namespace mode with manifest-based storage. Tables are stored with hash-prefixed paths for better scalability.</p>
+<p><strong>DirectoryNamespace</strong>: By default, uses multi-level namespace mode with manifest-based storage. Tables are stored with hash-prefixed paths for better scalability. A table can only be created in a namespace that exists, so create the namespace first.</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="8:2"><input checked="checked" id="__tabbed_8_1" name="__tabbed_8" type="radio" /><input id="__tabbed_8_2" name="__tabbed_8" type="radio" /><div class="tabbed-labels"><label for="__tabbed_8_1">Multi-level namespace (default, recommended)</label><label for="__tabbed_8_2">Single-level with virtual namespace</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -1041,6 +1041,14 @@ Most users treat Spark as a 3 level hierarchy with 1 level namespace.</p>
 </span></code></pre></div>
 </div>
 </div>
+</div>
+<div class="admonition warning">
+<p class="admonition-title">Names with <code>$</code> or <code>%</code> can lock out earlier Lance versions</p>
+<p>Once Lance 15 or later creates, drops or renames a table or namespace in a directory catalog that
+has or gets a name containing <code>$</code> or <code>%</code>, earlier Lance versions may no longer be able to open the
+catalog, even after that name is gone. Upgrade every client of such a catalog first. A table that
+Lance 14 named <code>db.`a$b`</code> appears to Lance 15 as <code>db.a.b</code>; once every client is upgraded,
+rename it back with <code>ALTER TABLE db.a.b RENAME TO db.`a$b`</code>.</p>
 </div>
 <p><strong>RestNamespace</strong>: If <code>ListNamespaces</code> returns an error, <code>single_level_ns=true</code> is automatically enabled.</p>
 <h3 id="for-namespaces-with-more-than-3-levels">For Namespaces with More Than 3 Levels<a class="headerlink" href="#for-namespaces-with-more-than-3-levels" title="Permanent link">&para;</a></h3>

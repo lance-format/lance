@@ -357,8 +357,8 @@ are accepted as well, and are applied to the segments this command builds. See
 </div>
 <h3 id="refresh-after-compacting">Refresh after compacting<a class="headerlink" href="#refresh-after-compacting" title="Permanent link">&para;</a></h3>
 <p><a href="../optimize/">OPTIMIZE</a> replaces compacted fragments with new ones. A <code>zonemap</code> or <code>bloomfilter</code>
-index records physical row addresses, which a rewrite invalidates, so its coverage drops and a
-refresh restores it:</p>
+index loses its coverage of the replaced fragments, and an <code>rtree</code> index can too; a refresh restores
+it:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="3:1"><input checked="checked" id="__tabbed_3_1" name="__tabbed_3" type="radio" /><div class="tabbed-labels"><label for="__tabbed_3_1">SQL</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -490,22 +490,19 @@ rebuild is the fix there.</p>
   has no fragment bitmap, so its coverage cannot be determined. <code>REFRESH INDEX</code> rejects such an
   index rather than silently rebuilding the whole table; rebuild it with <code>CREATE INDEX</code>.</li>
 <li><strong>Multi-Field Indexes</strong>: an index keyed on more than one field, or carrying columns beyond its key,
-  is rejected — a refreshed segment would declare only the key. Rebuild it with <code>CREATE INDEX</code>.</li>
+  is rejected — a refreshed segment would declare only the key. Rebuilding it with <code>CREATE INDEX</code>
+  replaces it with an index on one column that carries no other columns.</li>
 <li><strong>System Indexes</strong>: Lance-maintained indexes, including fragment-reuse and MemWAL indexes, cannot
   be refreshed.</li>
 <li><strong>Compaction</strong>: <a href="../optimize/">OPTIMIZE</a> replaces the fragments it compacts with new ones. Whether
   that costs the index its coverage depends on what the index stores. <code>zonemap</code> and <code>bloomfilter</code>
   record physical row addresses, which the rewrite invalidates, so they lose coverage and need a
-  refresh afterwards. <code>btree</code>, <code>bitmap</code>, <code>label_list</code>, <code>ngram</code>, <code>rtree</code> and <code>fts</code> record row ids,
-  which follow their rows, or, for <code>btree</code> on tables with stable row ids, row addresses that
-  compaction remaps, so compaction carries their coverage over and a refresh reports
-  <code>fragments_indexed = 0</code>.</li>
-<li><strong>Upgrading <code>btree</code> Indexes on Stable-Row-ID Tables to Lance 14+</strong>: on tables with
-  <code>enable_stable_row_ids = true</code>, BTree segments built before Lance 14 store row ids while Lance 14+
-  segments store physical row addresses. Existing indexes remain readable, but <code>REFRESH INDEX</code> fails
-  with <code>mixes row-ID and row-address segments</code>. Rebuild each such index once under the same name with
-  <a href="../create-index/">CREATE INDEX</a> (which scans the entire table) before resuming incremental
-  <code>REFRESH INDEX</code>.</li>
+  refresh afterwards, and <code>rtree</code> can too. The other methods keep their coverage, and a refresh
+  reports <code>fragments_indexed = 0</code>.</li>
+<li><strong>Upgrading Indexes on Stable-Row-ID Tables</strong>: on tables with <code>enable_stable_row_ids = true</code>,
+  refreshing a <code>btree</code> index built before Lance 14, or a <code>bitmap</code>, <code>label_list</code>, <code>ngram</code> or <code>rtree</code>
+  index built before Lance 15, fails with <code>mixes row-ID and row-address segments</code>. Rebuild it once
+  under the same name with <a href="../create-index/">CREATE INDEX</a>, which scans the entire table.</li>
 <li><strong>Stale <code>zonemap</code> Coverage</strong>: a partially covered <code>zonemap</code> index falls back to scanning uncovered
   fragments in full, so query results stay complete but filtered queries do more I/O than a fully
   covered index. Refresh after appending or compacting to restore selective reads.</li>
@@ -517,12 +514,8 @@ rebuild is the fix there.</p>
   will either fail with a version conflict or succeed and add duplicate segment coverage over the same
   fragments. <code>SHOW INDEXES</code> makes duplicate coverage visible via <code>num_segments</code>; merge segments with
   <a href="../optimize-index/">OPTIMIZE INDEX</a> or rebuild with <a href="../create-index/">CREATE INDEX</a>.</li>
-<li><strong>Concurrent <code>DROP INDEX</code></strong>: do not drop an index while a refresh of it is in flight. The refresh
-  re-resolves its target immediately before committing and fails if it is gone, but the check and the
-  commit are separate transactions and Lance does not currently treat a concurrent same-name drop as
-  a conflict. A <code>DROP INDEX</code> landing in that window is undone: the index reappears covering only the
-  fragments the refresh built. Tracked upstream in
-  <a href="https://github.com/lance-format/lance/pull/6806">lance#6806</a>.</li>
+<li><strong>Concurrent <code>DROP INDEX</code></strong>: do not drop or re-create an index while a refresh of it is in
+  flight. If the index is dropped and not re-created, the refresh fails without committing.</li>
 <li><strong>Segment Growth</strong>: each refresh adds segments to the index, and Lance can only compact fragments
   that are covered by the identical set of index segments. So accumulated refreshes progressively
   narrow what <a href="../optimize/">OPTIMIZE</a> can group: run <code>OPTIMIZE</code> before <code>REFRESH INDEX</code> rather than
