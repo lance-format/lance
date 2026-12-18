@@ -43,12 +43,13 @@ use lance_index::scalar::inverted::query::{
     FtsQuery, FtsQueryNode, FtsSearchParams, Tokens, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FTS_SCHEMA, FtsSearchMemory, InvertedIndex, MemBM25Scorer,
-    PreparedBm25Query, SCORE_COL, Scorer, build_global_bm25_scorer, compound_search,
+    CrossColumnScorerOverride, DocumentGranularity, FTS_SCHEMA, FtsSearchMemory, InvertedIndex,
+    MemBM25Scorer, PreparedBm25Query, SCORE_COL, Scorer, build_global_bm25_scorer, compound_search,
     compound_search_prepared_leaves, compound_search_prepared_match,
     compound_search_prepared_match_with_score_floor, compound_search_with_base_scorer,
     compound_search_with_stable_row_ids, cross_column_compound_search,
-    cross_column_compound_search_with_stable_row_ids, exclusive_scaled_score_floor,
+    cross_column_compound_search_prepared_leaves, cross_column_compound_search_with_base_scorers,
+    cross_column_compound_search_with_stable_row_ids_and_override, exclusive_scaled_score_floor,
     materialized_compound_top_k, materialized_compound_top_k_with_tiebreak,
 };
 use tracing::instrument;
@@ -1895,6 +1896,94 @@ struct CompoundColumnSelection {
     segments: Arc<[IndexMetadata]>,
 }
 
+#[derive(Debug, Clone)]
+enum CrossColumnPreparedOverride {
+    BaseScorers(Arc<HashMap<String, Arc<MemBM25Scorer>>>),
+    PreparedLeaves(Arc<[Arc<PreparedBm25Query>]>),
+}
+
+impl CrossColumnPreparedOverride {
+    fn as_search_override(&self) -> CrossColumnScorerOverride<'_> {
+        match self {
+            Self::BaseScorers(scorers) => CrossColumnScorerOverride::BaseScorers(scorers.as_ref()),
+            Self::PreparedLeaves(leaves) => {
+                CrossColumnScorerOverride::PreparedLeaves(leaves.as_ref())
+            }
+        }
+    }
+}
+
+fn collect_fuzzy_expansion_columns<'a>(query: &'a FtsQuery, columns: &mut HashSet<&'a str>) {
+    match query {
+        FtsQuery::Match(query) => {
+            if query.expands_vocabulary()
+                && let Some(column) = query.column.as_deref()
+            {
+                columns.insert(column);
+            }
+        }
+        FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => {}
+        FtsQuery::Boost(query) => {
+            collect_fuzzy_expansion_columns(&query.positive, columns);
+            collect_fuzzy_expansion_columns(&query.negative, columns);
+        }
+        FtsQuery::MultiMatch(query) => {
+            for match_query in &query.match_queries {
+                if match_query.expands_vocabulary()
+                    && let Some(column) = match_query.column.as_deref()
+                {
+                    columns.insert(column);
+                }
+            }
+        }
+        FtsQuery::Boolean(query) => {
+            for child in query
+                .should
+                .iter()
+                .chain(&query.must)
+                .chain(&query.must_not)
+            {
+                collect_fuzzy_expansion_columns(child, columns);
+            }
+        }
+    }
+}
+
+async fn run_cross_column_compound_search(
+    columns: &[(String, Vec<Arc<InvertedIndex>>)],
+    query: &FtsQuery,
+    params: &FtsSearchParams,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: Arc<FtsIndexMetrics>,
+    scorer_override: Option<CrossColumnScorerOverride<'_>>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    match scorer_override {
+        Some(CrossColumnScorerOverride::BaseScorers(base_scorers)) => {
+            cross_column_compound_search_with_base_scorers(
+                columns,
+                query,
+                params,
+                prefilter,
+                metrics,
+                base_scorers,
+            )
+            .await
+        }
+        Some(CrossColumnScorerOverride::PreparedLeaves(prepared_leaves)) => {
+            cross_column_compound_search_prepared_leaves(
+                columns,
+                query,
+                params,
+                prefilter,
+                metrics,
+                prepared_leaves,
+            )
+            .await
+        }
+        None => cross_column_compound_search(columns, query, params, prefilter, metrics).await,
+    }
+}
+
 /// One DataFusion boundary around a cross-column posting-backed scorer tree.
 ///
 /// Each column keeps its own ordered segment selection and tokenizer. The
@@ -1909,6 +1998,10 @@ pub struct CrossColumnCompoundQueryExec {
     stable_row_id_tiebreak: bool,
     prefilter_source: PreFilterSource,
     columns: Arc<[CompoundColumnSelection]>,
+    /// Optional corpus-wide scorer or canonical per-leaf prepared query
+    /// override supplied by a distributed planner. When `None`, each column
+    /// computes BM25 statistics locally from its selected segments.
+    scorer_override: Option<CrossColumnPreparedOverride>,
     /// Combined into the prefilter so only masked rows are scored (see
     /// [`MatchQueryExec::with_external_mask`]).
     external_mask: Option<Arc<RowAddrMask>>,
@@ -1996,6 +2089,7 @@ impl CrossColumnCompoundQueryExec {
             stable_row_id_tiebreak: false,
             prefilter_source,
             columns: Arc::from(columns),
+            scorer_override: None,
             external_mask: None,
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(FTS_SCHEMA.clone()),
@@ -2011,6 +2105,50 @@ impl CrossColumnCompoundQueryExec {
     pub fn with_external_mask(mut self, mask: Option<Arc<RowAddrMask>>) -> Self {
         self.external_mask = mask;
         self
+    }
+
+    /// Override locally computed per-column BM25 statistics with corpus-wide
+    /// scorers keyed by column name.
+    ///
+    /// Every column in [`Self::column_segments`] must be present, and each
+    /// scorer must cover every token used by that column's query leaves.
+    /// Clears any [`Self::with_prepared_leaves`] override. For fuzzy or
+    /// prefix-expanding queries over a segment subset, use
+    /// [`Self::with_prepared_leaves`] so the globally selected vocabulary is
+    /// preserved.
+    pub fn with_base_scorers(mut self, scorers: HashMap<String, Arc<MemBM25Scorer>>) -> Self {
+        self.scorer_override = Some(CrossColumnPreparedOverride::BaseScorers(Arc::new(scorers)));
+        self
+    }
+
+    /// Override preparation for every leaf of the cross-column compound query
+    /// (in DFS traversal order) with canonical vocabulary/scorer pairs built
+    /// against each column's complete corpus.
+    ///
+    /// Clears any [`Self::with_base_scorers`] override.
+    pub fn with_prepared_leaves(mut self, prepared: Vec<Arc<PreparedBm25Query>>) -> Self {
+        self.scorer_override = Some(CrossColumnPreparedOverride::PreparedLeaves(Arc::from(
+            prepared,
+        )));
+        self
+    }
+
+    /// Per-column corpus-wide BM25 scorers, or `None` for local statistics or
+    /// per-leaf prepared overrides.
+    pub fn base_scorers(&self) -> Option<&HashMap<String, Arc<MemBM25Scorer>>> {
+        match &self.scorer_override {
+            Some(CrossColumnPreparedOverride::BaseScorers(scorers)) => Some(scorers.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Canonical per-leaf vocabulary and scorer pairs in DFS traversal order,
+    /// or `None` for native preparation or scorer-only overrides.
+    pub fn prepared_leaves(&self) -> Option<&[Arc<PreparedBm25Query>]> {
+        match &self.scorer_override {
+            Some(CrossColumnPreparedOverride::PreparedLeaves(leaves)) => Some(leaves.as_ref()),
+            _ => None,
+        }
     }
 
     pub fn dataset(&self) -> &Arc<Dataset> {
@@ -2037,16 +2175,30 @@ impl CrossColumnCompoundQueryExec {
     /// still validates the selected segments' document granularity before search.
     ///
     /// ```
+    /// # use std::sync::Arc;
     /// # use lance::{io::exec::fts::CrossColumnCompoundQueryExec, Result};
+    /// # use lance_index::scalar::inverted::PreparedBm25Query;
     /// # fn rebuild(exec: &CrossColumnCompoundQueryExec)
     /// #     -> Result<CrossColumnCompoundQueryExec> {
     /// let columns = exec.column_segments()
     ///     .map(|(column, segments)| (column.to_owned(), segments.to_vec()))
     ///     .collect();
-    /// Ok(CrossColumnCompoundQueryExec::new_with_segments(
+    /// let mut rebuilt = CrossColumnCompoundQueryExec::new_with_segments(
     ///     exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
     ///     exec.prefilter_source().clone(), columns,
-    /// )?.with_external_mask(exec.external_mask().cloned()))
+    /// )?.with_external_mask(exec.external_mask().cloned());
+    /// if let Some(scorers) = exec.base_scorers() {
+    ///     rebuilt = rebuilt.with_base_scorers(scorers.clone());
+    /// }
+    /// if let Some(prepared) = exec.prepared_leaves() {
+    ///     rebuilt = rebuilt.with_prepared_leaves(
+    ///         prepared.iter().map(|leaf| Arc::new(PreparedBm25Query::from_parts(
+    ///             leaf.tokens().clone(), leaf.scorer().clone(),
+    ///             leaf.has_all_query_positions(),
+    ///         ))).collect(),
+    ///     );
+    /// }
+    /// Ok(rebuilt)
     /// # }
     /// ```
     pub fn column_segments(&self) -> impl ExactSizeIterator<Item = (&str, &[IndexMetadata])> {
@@ -2081,6 +2233,7 @@ impl CrossColumnCompoundQueryExec {
             prefilter_source: self.prefilter_source.clone(),
             stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             columns: self.columns.clone(),
+            scorer_override: self.scorer_override.clone(),
             external_mask: self.external_mask.clone(),
             properties: self.properties.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -2155,6 +2308,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             prefilter_source,
             stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             columns: self.columns.clone(),
+            scorer_override: self.scorer_override.clone(),
             external_mask: self.external_mask.clone(),
             properties: self.properties.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -2181,6 +2335,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             .flatten();
         let prefilter_source = self.prefilter_source.clone();
         let columns = self.columns.clone();
+        let scorer_override = self.scorer_override.clone();
         let external_mask = self.external_mask.clone();
         let metrics_set = self.metrics.clone();
         let metrics = Arc::new(
@@ -2190,6 +2345,44 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
 
         let stream = stream::once(async move {
             let _timer = metrics.baseline_metrics.elapsed_compute().timer();
+            match &scorer_override {
+                Some(CrossColumnPreparedOverride::BaseScorers(base_scorers)) => {
+                    for selection in columns.iter() {
+                        if !base_scorers.contains_key(selection.column.as_str()) {
+                            return Err(DataFusionError::Execution(format!(
+                                "injected BM25 scorers are missing column '{}'",
+                                selection.column
+                            )));
+                        }
+                    }
+                    let mut fuzzy_columns = HashSet::new();
+                    collect_fuzzy_expansion_columns(&query, &mut fuzzy_columns);
+                    if !fuzzy_columns.is_empty() {
+                        for selection in columns.iter() {
+                            if fuzzy_columns.contains(selection.column.as_str())
+                                && !FtsSegmentSelection::exact_resolved(selection.segments.clone())
+                                    .covers_all_committed(&dataset, &selection.segments)
+                                    .await?
+                            {
+                                return Err(DataFusionError::Execution(format!(
+                                    "fuzzy CrossColumnCompoundQueryExec cannot use a scorer-only override over a segment subset for column '{}'; prepare the canonical vocabulary with prepare_bm25_query_with_operator and pass it with with_prepared_leaves",
+                                    selection.column
+                                )));
+                            }
+                        }
+                    }
+                }
+                Some(CrossColumnPreparedOverride::PreparedLeaves(prepared)) => {
+                    let expected_leaf_count = count_fts_leaves(&query);
+                    if prepared.len() != expected_leaf_count {
+                        return Err(DataFusionError::Execution(format!(
+                            "CrossColumnCompoundQueryExec prepared leaves count ({}) does not match query leaf count ({expected_leaf_count})",
+                            prepared.len()
+                        )));
+                    }
+                }
+                None => {}
+            }
             let selected_segments = columns
                 .iter()
                 .flat_map(|selection| selection.segments.iter().cloned())
@@ -2307,26 +2500,31 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             }
 
             let search_columns = opened_columns;
+            let search_override = scorer_override
+                .as_ref()
+                .map(CrossColumnPreparedOverride::as_search_override);
             let (row_ids, scores) = if stable_bounded {
                 let rank_key =
                     indexed_stable_row_id_resolver(dataset.clone(), address_domain, memory.clone());
-                cross_column_compound_search_with_stable_row_ids(
+                cross_column_compound_search_with_stable_row_ids_and_override(
                     &search_columns,
                     &query,
                     &params,
                     prefilter.clone(),
                     metrics.clone(),
+                    search_override,
                     rank_key,
                 )
                 .await
                 .map_err(native_search_error)?
             } else {
-                cross_column_compound_search(
+                run_cross_column_compound_search(
                     &search_columns,
                     &query,
                     &params,
                     prefilter.clone(),
                     metrics.clone(),
+                    search_override,
                 )
                 .await?
             };
@@ -2337,12 +2535,13 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 // This collector rejects an unbounded limit, so bound the
                 // replay by every row the dataset holds instead.
                 exact_params.limit = Some(exhaustive_limit(&dataset));
-                cross_column_compound_search(
+                run_cross_column_compound_search(
                     &search_columns,
                     &query,
                     &exact_params,
                     prefilter,
                     metrics.clone(),
+                    search_override,
                 )
                 .await?
             } else {

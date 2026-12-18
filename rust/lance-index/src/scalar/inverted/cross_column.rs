@@ -534,10 +534,12 @@ async fn build_column_scorer(
 
 async fn prepare_column_leaves(
     column_ordinal: usize,
+    column_name: &str,
     indices: &[Arc<InvertedIndex>],
     leaf_queries: &[(usize, LeafQuery)],
     params: &FtsSearchParams,
     metrics: Arc<dyn MetricsCollector>,
+    base_scorer: Option<Arc<MemBM25Scorer>>,
 ) -> Result<Vec<(usize, PreparedCrossColumnLeaf)>> {
     let first_index = indices.first().ok_or_else(|| {
         Error::invalid_input("cross-column compound FTS requires at least one index segment")
@@ -574,9 +576,21 @@ async fn prepare_column_leaves(
         ));
     }
 
-    // One union-term scorer per column preserves the existing metadata-I/O
-    // boundary while every leaf keeps its own canonical vocabulary budget.
-    let scorer = build_column_scorer(indices, union_terms, metrics).await?;
+    let scorer = if let Some(base_scorer) = base_scorer {
+        if let Some(missing) = union_terms
+            .iter()
+            .find(|term| !base_scorer.token_docs.contains_key(term.as_str()))
+        {
+            return Err(Error::invalid_input(format!(
+                "injected BM25 scorer for column '{column_name}' is missing compound FTS token '{missing}'"
+            )));
+        }
+        base_scorer
+    } else {
+        // One union-term scorer per column preserves the existing metadata-I/O
+        // boundary while every leaf keeps its own canonical vocabulary budget.
+        build_column_scorer(indices, union_terms, metrics).await?
+    };
     Ok(leaf_metadata
         .into_iter()
         .map(
@@ -1377,6 +1391,21 @@ fn score_cross_column_sources(
     Ok((addresses, scores))
 }
 
+/// External scoring override for cross-column compound FTS.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum CrossColumnScorerOverride<'a> {
+    /// Per-column corpus-wide BM25 scorers keyed by column name.
+    ///
+    /// Every column referenced by the query must have an entry, and each scorer
+    /// must cover every token used by that column's leaves (including fuzzy
+    /// expansions).
+    BaseScorers(&'a HashMap<String, Arc<MemBM25Scorer>>),
+    /// Canonical per-leaf vocabulary and scorer pairs in DFS traversal order
+    /// (`collect_leaf_queries`).
+    PreparedLeaves(&'a [Arc<PreparedBm25Query>]),
+}
+
 /// Internal cross-crate hook for a bounded compound FTS query over multiple
 /// indexed columns.
 ///
@@ -1399,7 +1428,58 @@ pub async fn cross_column_compound_search(
     prefilter: Arc<dyn PreFilter>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
-    cross_column_compound_search_impl(columns, query, params, prefilter, metrics, None).await
+    cross_column_compound_search_impl(columns, query, params, prefilter, metrics, None, None).await
+}
+
+/// Search cross-column compound FTS with caller-supplied per-column corpus-wide
+/// BM25 scorers.
+///
+/// `base_scorers` must contain an entry for every column in `columns`, and each
+/// scorer must contain an entry for every token used by that column's query
+/// leaves (including terms produced by fuzzy expansion). Missing columns or
+/// tokens are rejected instead of falling back to local statistics or zero DF.
+#[doc(hidden)]
+pub async fn cross_column_compound_search_with_base_scorers(
+    columns: &[(String, Vec<Arc<InvertedIndex>>)],
+    query: &FtsQuery,
+    params: &FtsSearchParams,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: Arc<dyn MetricsCollector>,
+    base_scorers: &HashMap<String, Arc<MemBM25Scorer>>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    cross_column_compound_search_impl(
+        columns,
+        query,
+        params,
+        prefilter,
+        metrics,
+        Some(CrossColumnScorerOverride::BaseScorers(base_scorers)),
+        None,
+    )
+    .await
+}
+
+/// Execute cross-column compound FTS using one canonical prepared
+/// vocabulary/scorer pair per leaf in DFS traversal order.
+#[doc(hidden)]
+pub async fn cross_column_compound_search_prepared_leaves(
+    columns: &[(String, Vec<Arc<InvertedIndex>>)],
+    query: &FtsQuery,
+    params: &FtsSearchParams,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: Arc<dyn MetricsCollector>,
+    prepared_leaves: &[Arc<PreparedBm25Query>],
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    cross_column_compound_search_impl(
+        columns,
+        query,
+        params,
+        prefilter,
+        metrics,
+        Some(CrossColumnScorerOverride::PreparedLeaves(prepared_leaves)),
+        None,
+    )
+    .await
 }
 
 /// Use stable row IDs to break score ties before the cross-column cutoff.
@@ -1418,6 +1498,31 @@ pub async fn cross_column_compound_search_with_stable_row_ids(
         params,
         prefilter,
         metrics,
+        None,
+        Some(stable_row_id),
+    )
+    .await
+}
+
+/// Use stable row IDs to break score ties before the cross-column cutoff, with
+/// an optional external scorer or prepared-leaves override.
+#[doc(hidden)]
+pub async fn cross_column_compound_search_with_stable_row_ids_and_override(
+    columns: &[(String, Vec<Arc<InvertedIndex>>)],
+    query: &FtsQuery,
+    params: &FtsSearchParams,
+    prefilter: Arc<dyn PreFilter>,
+    metrics: Arc<dyn MetricsCollector>,
+    scorer_override: Option<CrossColumnScorerOverride<'_>>,
+    stable_row_id: FtsStableRowIdResolver,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    cross_column_compound_search_impl(
+        columns,
+        query,
+        params,
+        prefilter,
+        metrics,
+        scorer_override,
         Some(stable_row_id),
     )
     .await
@@ -1429,6 +1534,7 @@ async fn cross_column_compound_search_impl(
     params: &FtsSearchParams,
     prefilter: Arc<dyn PreFilter>,
     metrics: Arc<dyn MetricsCollector>,
+    scorer_override: Option<CrossColumnScorerOverride<'_>>,
     stable_resolver: Option<FtsStableRowIdResolver>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
     let mut leaf_queries = Vec::new();
@@ -1458,6 +1564,32 @@ async fn cross_column_compound_search_impl(
         )));
     }
 
+    let column_base_scorers = match scorer_override {
+        Some(CrossColumnScorerOverride::BaseScorers(base_scorers)) => {
+            let mut resolved = Vec::with_capacity(columns.len());
+            for (column, _) in columns {
+                let scorer = base_scorers.get(column.as_str()).cloned().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "injected BM25 scorers are missing column '{column}'"
+                    ))
+                })?;
+                resolved.push(Some(scorer));
+            }
+            Some(resolved)
+        }
+        Some(CrossColumnScorerOverride::PreparedLeaves(prepared)) => {
+            if prepared.len() != leaf_queries.len() {
+                return Err(Error::invalid_input(format!(
+                    "prepared cross-column compound FTS leaves count ({}) does not match query leaf count ({})",
+                    prepared.len(),
+                    leaf_queries.len()
+                )));
+            }
+            None
+        }
+        None => None,
+    };
+
     // The prefilter owns potentially asynchronous deletion/filter work. It is
     // shared by every column but reaches readiness exactly once here. An empty
     // filter avoids all token-statistics and posting I/O.
@@ -1467,73 +1599,101 @@ async fn cross_column_compound_search_impl(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let mut queries_by_column = (0..columns.len())
-        .map(|_| Vec::<(usize, LeafQuery)>::new())
-        .collect::<Vec<_>>();
-    for (leaf_ordinal, (leaf, column_ordinal)) in
-        leaf_queries.into_iter().zip(leaf_columns).enumerate()
-    {
-        queries_by_column[column_ordinal].push((leaf_ordinal, leaf));
-    }
+    let prepared_leaves =
+        if let Some(CrossColumnScorerOverride::PreparedLeaves(prepared)) = scorer_override {
+            leaf_queries
+                .into_iter()
+                .zip(leaf_columns)
+                .zip(prepared.iter().cloned())
+                .map(|((leaf, column_ordinal), query)| PreparedCrossColumnLeaf {
+                    column_ordinal,
+                    query,
+                    params: Arc::new(leaf.effective_params(params)),
+                    operator: leaf.operator(),
+                })
+                .collect::<Vec<_>>()
+        } else {
+            let mut queries_by_column = (0..columns.len())
+                .map(|_| Vec::<(usize, LeafQuery)>::new())
+                .collect::<Vec<_>>();
+            for (leaf_ordinal, (leaf, column_ordinal)) in
+                leaf_queries.into_iter().zip(leaf_columns).enumerate()
+            {
+                queries_by_column[column_ordinal].push((leaf_ordinal, leaf));
+            }
 
-    // Own the work items before building the stream. Besides keeping this
-    // future `Send`, it prevents borrowed iterator closure types from leaking
-    // into callers that box their execution stream.
-    let preparation_work = columns
-        .iter()
-        .enumerate()
-        .map(|(column_ordinal, (_, indices))| {
-            (
-                column_ordinal,
-                indices.clone(),
-                queries_by_column[column_ordinal].clone(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let preparation_parallelism = get_num_compute_intensive_cpus()
-        .clamp(1, MAX_CONCURRENT_SOURCE_LOADS)
-        .min(preparation_work.len());
-    let prepared_by_column = stream::iter(preparation_work.into_iter().map(
-        |(column_ordinal, indices, leaf_queries)| {
-            let params = params.clone();
-            let metrics = metrics.clone();
-            async move {
-                prepare_column_leaves(column_ordinal, &indices, &leaf_queries, &params, metrics)
-                    .await
+            // Own the work items before building the stream. Besides keeping this
+            // future `Send`, it prevents borrowed iterator closure types from leaking
+            // into callers that box their execution stream.
+            let preparation_work = columns
+                .iter()
+                .enumerate()
+                .map(|(column_ordinal, (column_name, indices))| {
+                    let base_scorer = column_base_scorers
+                        .as_ref()
+                        .and_then(|scorers| scorers[column_ordinal].clone());
+                    (
+                        column_ordinal,
+                        column_name.clone(),
+                        indices.clone(),
+                        queries_by_column[column_ordinal].clone(),
+                        base_scorer,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let preparation_parallelism = get_num_compute_intensive_cpus()
+                .clamp(1, MAX_CONCURRENT_SOURCE_LOADS)
+                .min(preparation_work.len());
+            let prepared_by_column = stream::iter(preparation_work.into_iter().map(
+                |(column_ordinal, column_name, indices, leaf_queries, base_scorer)| {
+                    let params = params.clone();
+                    let metrics = metrics.clone();
+                    async move {
+                        prepare_column_leaves(
+                            column_ordinal,
+                            &column_name,
+                            &indices,
+                            &leaf_queries,
+                            &params,
+                            metrics,
+                            base_scorer,
+                        )
+                        .await
+                    }
+                },
+            ))
+            .buffer_unordered(preparation_parallelism)
+            .try_collect::<Vec<_>>()
+            .await?;
+            let mut prepared_leaves = (0..num_plan_leaves)
+                .map(|_| None)
+                .collect::<Vec<Option<PreparedCrossColumnLeaf>>>();
+            for column_leaves in prepared_by_column {
+                for (leaf_ordinal, leaf) in column_leaves {
+                    let slot = prepared_leaves.get_mut(leaf_ordinal).ok_or_else(|| {
+                        Error::internal(format!(
+                            "cross-column FTS prepared unexpected leaf {leaf_ordinal}"
+                        ))
+                    })?;
+                    if slot.replace(leaf).is_some() {
+                        return Err(Error::internal(format!(
+                            "cross-column FTS prepared leaf {leaf_ordinal} more than once"
+                        )));
+                    }
+                }
             }
-        },
-    ))
-    .buffer_unordered(preparation_parallelism)
-    .try_collect::<Vec<_>>()
-    .await?;
-    let mut prepared_leaves = (0..num_plan_leaves)
-        .map(|_| None)
-        .collect::<Vec<Option<PreparedCrossColumnLeaf>>>();
-    for column_leaves in prepared_by_column {
-        for (leaf_ordinal, leaf) in column_leaves {
-            let slot = prepared_leaves.get_mut(leaf_ordinal).ok_or_else(|| {
-                Error::internal(format!(
-                    "cross-column FTS prepared unexpected leaf {leaf_ordinal}"
-                ))
-            })?;
-            if slot.replace(leaf).is_some() {
-                return Err(Error::internal(format!(
-                    "cross-column FTS prepared leaf {leaf_ordinal} more than once"
-                )));
-            }
-        }
-    }
-    let prepared_leaves = prepared_leaves
-        .into_iter()
-        .enumerate()
-        .map(|(leaf_ordinal, leaf)| {
-            leaf.ok_or_else(|| {
-                Error::internal(format!(
-                    "cross-column FTS did not prepare leaf {leaf_ordinal}"
-                ))
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+            prepared_leaves
+                .into_iter()
+                .enumerate()
+                .map(|(leaf_ordinal, leaf)| {
+                    leaf.ok_or_else(|| {
+                        Error::internal(format!(
+                            "cross-column FTS did not prepare leaf {leaf_ordinal}"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
     let plan_inputs = prepared_leaves
         .iter()
         .map(leaf_plan_input)
@@ -1780,20 +1940,31 @@ async fn cross_column_compound_search_impl(
 
 #[cfg(test)]
 mod tests {
+    use arrow::array::{RecordBatch, StringArray, UInt64Array};
     use arrow::buffer::ScalarBuffer;
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+    use lance_core::ROW_ADDR;
+    use lance_core::cache::LanceCache;
+    use lance_io::object_store::ObjectStore;
+    use object_store::path::Path;
 
     use super::*;
     use crate::metrics::NoOpMetricsCollector;
     use crate::prefilter::NoFilter;
+    use crate::scalar::inverted::builder::InvertedIndexBuilder;
     use crate::scalar::inverted::encoding::compress_posting_list;
     use crate::scalar::inverted::query::{
-        BooleanQuery, MatchQuery, MultiMatchQuery, Occur, PhraseQuery, Tokens,
+        BooleanQuery, FtsStableRowIdResolver, MatchQuery, MultiMatchQuery, Occur, PhraseQuery,
+        Tokens,
     };
+    use crate::scalar::inverted::tokenizer::InvertedIndexParams;
     use crate::scalar::inverted::tokenizer::document_tokenizer::DocType;
     use crate::scalar::inverted::{
         CompressedPostingList, DocumentGranularity, LEGACY_BLOCK_SIZE, PlainPostingList,
-        PostingList, PostingTailCodec,
+        PostingList, PostingTailCodec, build_global_bm25_scorer, prepare_bm25_query_with_operator,
     };
+    use crate::scalar::lance_format::LanceIndexStore;
 
     fn match_query(column: Option<&str>, terms: &str) -> FtsQuery {
         FtsQuery::Match(
@@ -2289,5 +2460,376 @@ mod tests {
         let error =
             resolve_leaf_columns(&["title".to_owned(), "body".to_owned()], &leaves).unwrap_err();
         assert!(error.to_string().contains("no supplied index"));
+    }
+
+    async fn build_memory_segment(docs: &[&str], row_addrs: &[u64]) -> Arc<InvertedIndex> {
+        let cache = Arc::new(LanceCache::with_capacity(16 * 1024 * 1024));
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            Path::from("cross_column_test_idx"),
+            cache.clone(),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("text", DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(docs.to_vec())),
+                Arc::new(UInt64Array::from(row_addrs.to_vec())),
+            ],
+        )
+        .unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::iter(vec![Ok(batch)]),
+        ));
+        InvertedIndexBuilder::new(InvertedIndexParams::default())
+            .update(stream, store.as_ref(), None)
+            .await
+            .unwrap();
+        InvertedIndex::load(store, None, &cache).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn base_scorers_match_full_corpus_across_segment_subsets() {
+        // Two shards with skewed term frequencies so local-segment BM25 scores
+        // differ from global scores.
+        let shard0_addrs = [0_u64, 1, 2];
+        let shard1_addrs = [(1_u64 << 32), (1_u64 << 32) + 1, (1_u64 << 32) + 2];
+
+        let title_s0 =
+            build_memory_segment(&["alpha", "alpha extra", "noise"], &shard0_addrs).await;
+        let title_s1 =
+            build_memory_segment(&["noise", "noise filler", "alpha"], &shard1_addrs).await;
+        let body_s0 =
+            build_memory_segment(&["gamma", "noise", "noise filler"], &shard0_addrs).await;
+        let body_s1 = build_memory_segment(&["gamma", "gamma", "gamma extra"], &shard1_addrs).await;
+
+        let title_all = vec![title_s0.clone(), title_s1.clone()];
+        let body_all = vec![body_s0.clone(), body_s1.clone()];
+
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (
+                Occur::Should,
+                MatchQuery::new("alpha".to_owned())
+                    .with_column(Some("title".to_owned()))
+                    .with_fuzziness(Some(0))
+                    .into(),
+            ),
+            (
+                Occur::Should,
+                MatchQuery::new("gamma".to_owned())
+                    .with_column(Some("body".to_owned()))
+                    .with_fuzziness(Some(0))
+                    .into(),
+            ),
+        ]));
+        let params = FtsSearchParams::new().with_limit(Some(6));
+
+        let (full_ids, full_scores) = cross_column_compound_search(
+            &[
+                ("title".to_owned(), title_all.clone()),
+                ("body".to_owned(), body_all.clone()),
+            ],
+            &query,
+            &params,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await
+        .unwrap();
+        let expected: Vec<(u64, f32)> = full_ids.into_iter().zip(full_scores).collect();
+
+        let title_scorer = Arc::new(
+            build_global_bm25_scorer(
+                &title_all,
+                &Tokens::new(vec!["alpha".to_owned()], DocType::Text),
+                &FtsSearchParams::new().with_fuzziness(Some(0)),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let body_scorer = Arc::new(
+            build_global_bm25_scorer(
+                &body_all,
+                &Tokens::new(vec!["gamma".to_owned()], DocType::Text),
+                &FtsSearchParams::new().with_fuzziness(Some(0)),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let base_scorers = HashMap::from([
+            ("title".to_owned(), title_scorer.clone()),
+            ("body".to_owned(), body_scorer.clone()),
+        ]);
+
+        // Without injected scorers, shard 0 produces local-only scores that differ.
+        let (local_ids, local_scores) = cross_column_compound_search(
+            &[
+                ("title".to_owned(), vec![title_s0.clone()]),
+                ("body".to_owned(), vec![body_s0.clone()]),
+            ],
+            &query,
+            &params,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await
+        .unwrap();
+        let (s0_ids, s0_scores) = cross_column_compound_search_with_base_scorers(
+            &[
+                ("title".to_owned(), vec![title_s0.clone()]),
+                ("body".to_owned(), vec![body_s0.clone()]),
+            ],
+            &query,
+            &params,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &base_scorers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(local_ids.len(), s0_ids.len());
+        assert_ne!(
+            local_scores, s0_scores,
+            "local-segment scoring should diverge from global-scorer injection"
+        );
+
+        let (s1_ids, s1_scores) = cross_column_compound_search_with_base_scorers(
+            &[
+                ("title".to_owned(), vec![title_s1]),
+                ("body".to_owned(), vec![body_s1]),
+            ],
+            &query,
+            &params,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &base_scorers,
+        )
+        .await
+        .unwrap();
+        let mut merged: Vec<(u64, f32)> = s0_ids
+            .into_iter()
+            .zip(s0_scores)
+            .chain(s1_ids.into_iter().zip(s1_scores))
+            .collect();
+        merged.sort_unstable_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        assert_eq!(merged, expected);
+
+        // Missing column is rejected before search.
+        let missing_col = HashMap::from([("title".to_owned(), title_scorer.clone())]);
+        let err = cross_column_compound_search_with_base_scorers(
+            &[
+                ("title".to_owned(), title_all.clone()),
+                ("body".to_owned(), body_all.clone()),
+            ],
+            &query,
+            &params,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &missing_col,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(&err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("missing column 'body'"), "{err}");
+
+        // Missing token in one column's scorer is rejected.
+        let incomplete_body = Arc::new(MemBM25Scorer::new(10, 6, HashMap::new()));
+        let missing_tok = HashMap::from([
+            ("title".to_owned(), title_scorer),
+            ("body".to_owned(), incomplete_body),
+        ]);
+        let err = cross_column_compound_search_with_base_scorers(
+            &[
+                ("title".to_owned(), title_all),
+                ("body".to_owned(), body_all),
+            ],
+            &query,
+            &params,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &missing_tok,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(&err, Error::InvalidInput { .. }), "{err}");
+        assert!(
+            err.to_string()
+                .contains("column 'body' is missing compound FTS token 'gamma'"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_leaves_and_stable_row_id_override_work_on_segment_subsets() {
+        let shard0_addrs = [0_u64, 1];
+        let shard1_addrs = [(1_u64 << 32), (1_u64 << 32) + 1];
+
+        // "cat" with fuzziness=1, max_expansions=1: globally "bat" (lexicographically
+        // first) wins over "hat", even though shard 0 only contains "hat".
+        let title_s0 = build_memory_segment(&["hat", "hat"], &shard0_addrs).await;
+        let title_s1 = build_memory_segment(&["bat", "noise"], &shard1_addrs).await;
+        let body_s0 = build_memory_segment(&["gamma", "gamma"], &shard0_addrs).await;
+        let body_s1 = build_memory_segment(&["gamma", "noise"], &shard1_addrs).await;
+
+        let title_all = vec![title_s0.clone(), title_s1.clone()];
+        let body_all = vec![body_s0.clone(), body_s1.clone()];
+
+        let title_leaf = MatchQuery::new("cat".to_owned())
+            .with_column(Some("title".to_owned()))
+            .with_fuzziness(Some(1))
+            .with_max_expansions(1);
+        let body_leaf = MatchQuery::new("gamma".to_owned())
+            .with_column(Some("body".to_owned()))
+            .with_fuzziness(Some(0));
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Should, title_leaf.into()),
+            (Occur::Should, body_leaf.into()),
+        ]));
+        let params = FtsSearchParams::new().with_limit(Some(4));
+
+        let (full_ids, full_scores) = cross_column_compound_search(
+            &[
+                ("title".to_owned(), title_all.clone()),
+                ("body".to_owned(), body_all.clone()),
+            ],
+            &query,
+            &params,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await
+        .unwrap();
+        let expected: Vec<(u64, f32)> = full_ids.into_iter().zip(full_scores).collect();
+
+        let prepared_title = Arc::new(
+            prepare_bm25_query_with_operator(
+                &title_all,
+                Tokens::new(vec!["cat".to_owned()], DocType::Text),
+                &FtsSearchParams::new()
+                    .with_fuzziness(Some(1))
+                    .with_max_expansions(1),
+                Operator::Or,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let prepared_body = Arc::new(
+            prepare_bm25_query_with_operator(
+                &body_all,
+                Tokens::new(vec!["gamma".to_owned()], DocType::Text),
+                &FtsSearchParams::new().with_fuzziness(Some(0)),
+                Operator::Or,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let prepared_leaves = vec![prepared_title.clone(), prepared_body.clone()];
+
+        let (s0_ids, s0_scores) = cross_column_compound_search_prepared_leaves(
+            &[
+                ("title".to_owned(), vec![title_s0.clone()]),
+                ("body".to_owned(), vec![body_s0.clone()]),
+            ],
+            &query,
+            &params,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &prepared_leaves,
+        )
+        .await
+        .unwrap();
+        let (s1_ids, s1_scores) = cross_column_compound_search_prepared_leaves(
+            &[
+                ("title".to_owned(), vec![title_s1.clone()]),
+                ("body".to_owned(), vec![body_s1.clone()]),
+            ],
+            &query,
+            &params,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &prepared_leaves,
+        )
+        .await
+        .unwrap();
+        let s0_top_score = s0_scores[0];
+        let mut merged: Vec<(u64, f32)> = s0_ids
+            .into_iter()
+            .zip(s0_scores)
+            .chain(s1_ids.into_iter().zip(s1_scores))
+            .collect();
+        merged.sort_unstable_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        assert_eq!(merged, expected);
+
+        // Wrong prepared leaves length is rejected.
+        let err = cross_column_compound_search_prepared_leaves(
+            &[
+                ("title".to_owned(), title_all.clone()),
+                ("body".to_owned(), body_all.clone()),
+            ],
+            &query,
+            &params,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            std::slice::from_ref(&prepared_title),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(&err, Error::InvalidInput { .. }), "{err}");
+        assert!(
+            err.to_string()
+                .contains("leaves count (1) does not match query leaf count (2)"),
+            "{err}"
+        );
+
+        // Stable row ID tie-breaker with prepared leaves override breaks equal
+        // scores on shard 0 (rows 0 and 1 both score identically for "gamma")
+        // in reverse address order when row 1 has the smaller stable row ID.
+        let resolver = FtsStableRowIdResolver::RowAddresses(Arc::new(|_fragments| {
+            Box::pin(async {
+                Ok(Arc::new(|addr: u64| match addr {
+                    0 => Ok(Some(20)),
+                    1 => Ok(Some(10)),
+                    other => Ok(Some(other)),
+                }) as FtsStableRowIdFn)
+            })
+        }));
+        let (stable_ids, stable_scores) =
+            cross_column_compound_search_with_stable_row_ids_and_override(
+                &[
+                    ("title".to_owned(), vec![title_s0]),
+                    ("body".to_owned(), vec![body_s0]),
+                ],
+                &query,
+                &FtsSearchParams::new().with_limit(Some(1)),
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                Some(CrossColumnScorerOverride::PreparedLeaves(&prepared_leaves)),
+                resolver,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stable_ids, vec![1]);
+        assert_eq!(stable_scores.len(), 1);
+        assert_eq!(stable_scores[0], s0_top_score);
     }
 }

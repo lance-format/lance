@@ -8,15 +8,23 @@ use crate::io::exec::fts::CrossColumnCompoundQueryExec;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::physical_plan::ExecutionPlan;
 use lance_datafusion::exec::execute_plan;
-use lance_index::scalar::inverted::query::FtsSearchParams;
+use lance_index::scalar::inverted::query::{
+    FtsSearchParams, Operator, Tokens, try_collect_query_tokens,
+};
+use lance_index::scalar::inverted::tokenizer::document_tokenizer::DocType;
+use lance_index::scalar::inverted::{
+    InvertedIndex, MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
+    prepare_bm25_query_with_operator,
+};
 use lance_select::{RowAddrMask, RowAddrTreeMap};
+use lance_table::format::IndexMetadata;
 
 fn reconstruct(exec: &CrossColumnCompoundQueryExec) -> CrossColumnCompoundQueryExec {
     let columns = exec
         .column_segments()
         .map(|(column, segments)| (column.to_owned(), segments.to_vec()))
         .collect();
-    CrossColumnCompoundQueryExec::new_with_segments(
+    let mut rebuilt = CrossColumnCompoundQueryExec::new_with_segments(
         exec.dataset().clone(),
         exec.query().clone(),
         exec.params().clone(),
@@ -27,7 +35,66 @@ fn reconstruct(exec: &CrossColumnCompoundQueryExec) -> CrossColumnCompoundQueryE
     .with_external_mask(
         exec.external_mask()
             .map(|mask| Arc::new(mask.as_ref().clone())),
-    )
+    );
+    if let Some(scorers) = exec.base_scorers() {
+        rebuilt = rebuilt.with_base_scorers(
+            scorers
+                .iter()
+                .map(|(column, scorer)| {
+                    (
+                        column.clone(),
+                        Arc::new(MemBM25Scorer::new(
+                            scorer.total_tokens,
+                            scorer.num_docs,
+                            scorer.token_docs.clone(),
+                        )),
+                    )
+                })
+                .collect(),
+        );
+    }
+    if let Some(prepared) = exec.prepared_leaves() {
+        rebuilt = rebuilt.with_prepared_leaves(
+            prepared
+                .iter()
+                .map(|leaf| {
+                    let scorer = leaf.scorer();
+                    Arc::new(PreparedBm25Query::from_parts(
+                        leaf.tokens().clone(),
+                        Arc::new(MemBM25Scorer::new(
+                            scorer.total_tokens,
+                            scorer.num_docs,
+                            scorer.token_docs.clone(),
+                        )),
+                        leaf.has_all_query_positions(),
+                    ))
+                })
+                .collect(),
+        );
+    }
+    rebuilt
+}
+
+async fn open_column_indices(
+    dataset: &Dataset,
+    column: &str,
+    segments: &[IndexMetadata],
+) -> Vec<Arc<InvertedIndex>> {
+    let mut indices = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let index = dataset
+            .open_scalar_index(column, &segment.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        indices.push(Arc::new(
+            index
+                .as_any()
+                .downcast_ref::<InvertedIndex>()
+                .unwrap()
+                .clone(),
+        ));
+    }
+    indices
 }
 
 async fn execute(exec: Arc<dyn ExecutionPlan>) -> datafusion::error::Result<Vec<(u64, f32)>> {
@@ -254,5 +321,540 @@ async fn composition_cross_column_keeps_granularity_validation() {
     assert!(
         error.to_string().contains("ListElement") && error.to_string().contains("Row"),
         "{error}"
+    );
+}
+
+#[rstest]
+#[case::boolean_physical(false, false)]
+#[case::boost_physical(true, false)]
+#[case::boolean_stable(false, true)]
+#[case::boost_stable(true, true)]
+#[tokio::test]
+async fn composition_cross_column_base_scorers_distributed_parity(
+    #[case] is_boost: bool,
+    #[case] enable_stable_row_ids: bool,
+) {
+    let batch = arrow_array::record_batch!(
+        (
+            "title",
+            Utf8,
+            [
+                "alpha quick brown fox",
+                "alpha quick fox brown",
+                "quick brown fox",
+                "tie",
+                "alpha blocked",
+                "noise",
+                "alpha quick brown",
+                "tie",
+                "alpha",
+                "noise"
+            ]
+        ),
+        (
+            "body",
+            Utf8,
+            [
+                "gamma",
+                "gamma gamma optional",
+                "gamma",
+                "tiebody",
+                "gamma blocked",
+                "gamma optional",
+                "noise",
+                "tiebody",
+                "optional",
+                "blocked"
+            ]
+        ),
+        ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 5,
+            enable_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = dataset
+        .fragments()
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect::<Vec<_>>();
+    assert_eq!(fragments.len(), 2);
+
+    create_fragmented_fts_index_with_groups(
+        &mut dataset,
+        "title",
+        true,
+        vec![vec![fragments[0]], vec![fragments[1]]],
+    )
+    .await;
+    create_fragmented_fts_index_with_groups(
+        &mut dataset,
+        "body",
+        true,
+        vec![vec![fragments[0]], vec![fragments[1]]],
+    )
+    .await;
+
+    let title_segments = load_segments(&dataset, "title", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let body_segments = load_segments(&dataset, "body", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(title_segments.len(), 2);
+    assert_eq!(body_segments.len(), 2);
+
+    let title_indices = open_column_indices(&dataset, "title", &title_segments).await;
+    let body_indices = open_column_indices(&dataset, "body", &body_segments).await;
+    let exact_params = FtsSearchParams::default().with_fuzziness(Some(0));
+    let mut title_tokenizer = title_indices[0].tokenizer();
+    let mut body_tokenizer = body_indices[0].tokenizer();
+    let title_tokens = try_collect_query_tokens("alpha", &mut title_tokenizer).unwrap();
+    let body_tokens = try_collect_query_tokens("gamma optional", &mut body_tokenizer).unwrap();
+    let title_scorer = Arc::new(
+        build_global_bm25_scorer(&title_indices, &title_tokens, &exact_params, None)
+            .await
+            .unwrap(),
+    );
+    let body_scorer = Arc::new(
+        build_global_bm25_scorer(&body_indices, &body_tokens, &exact_params, None)
+            .await
+            .unwrap(),
+    );
+    let base_scorers = HashMap::from([
+        ("title".to_owned(), title_scorer),
+        ("body".to_owned(), body_scorer),
+    ]);
+
+    let positive: FtsQuery = BooleanQuery::new([
+        (Occur::Should, compound_match_query("alpha", "title", 2.0)),
+        (Occur::Should, compound_match_query("gamma", "body", 3.0)),
+    ])
+    .into();
+    let query = if is_boost {
+        BoostQuery::new(
+            positive,
+            compound_match_query("optional", "body", 1.0),
+            Some(0.5),
+        )
+        .into()
+    } else {
+        positive
+    };
+
+    let dataset = Arc::new(dataset);
+    let limit = 10;
+    let mut full_exec = CrossColumnCompoundQueryExec::new_with_segments(
+        dataset.clone(),
+        query.clone(),
+        FtsSearchParams::default().with_limit(Some(limit)),
+        PreFilterSource::None,
+        vec![
+            ("title".to_owned(), title_segments.clone()),
+            ("body".to_owned(), body_segments.clone()),
+        ],
+    )
+    .unwrap();
+    if enable_stable_row_ids {
+        full_exec = full_exec.with_stable_row_id_tiebreak();
+    }
+    let expected = execute(Arc::new(full_exec)).await.unwrap();
+    assert!(!expected.is_empty());
+
+    // Run each worker on one fragment's segment per column with injected global
+    // scorers, preserving the override through reconstruction and `with_limit`.
+    let mut merged = Vec::new();
+    for shard in 0..2 {
+        let mut worker = CrossColumnCompoundQueryExec::new_with_segments(
+            dataset.clone(),
+            query.clone(),
+            FtsSearchParams::default().with_limit(Some(2)),
+            PreFilterSource::None,
+            vec![
+                ("title".to_owned(), vec![title_segments[shard].clone()]),
+                ("body".to_owned(), vec![body_segments[shard].clone()]),
+            ],
+        )
+        .unwrap()
+        .with_base_scorers(base_scorers.clone());
+        let mut rebuilt = reconstruct(&worker).with_limit(limit);
+        if enable_stable_row_ids {
+            worker = worker.with_stable_row_id_tiebreak();
+            rebuilt = rebuilt.with_stable_row_id_tiebreak();
+        }
+        assert!(rebuilt.base_scorers().is_some());
+        assert!(rebuilt.prepared_leaves().is_none());
+
+        let shard_rows = execute(Arc::new(rebuilt)).await.unwrap();
+        let worker_rows = execute(Arc::new(worker.with_limit(limit))).await.unwrap();
+        assert_eq!(shard_rows, worker_rows);
+
+        if shard == 0 {
+            let local_only = CrossColumnCompoundQueryExec::new_with_segments(
+                dataset.clone(),
+                query.clone(),
+                FtsSearchParams::default().with_limit(Some(limit)),
+                PreFilterSource::None,
+                vec![
+                    ("title".to_owned(), vec![title_segments[0].clone()]),
+                    ("body".to_owned(), vec![body_segments[0].clone()]),
+                ],
+            )
+            .unwrap();
+            let local_rows = execute(Arc::new(local_only)).await.unwrap();
+            assert_ne!(
+                local_rows, shard_rows,
+                "injected global scorers must change shard-local BM25 scores"
+            );
+        }
+        merged.extend(shard_rows);
+    }
+
+    merged.sort_unstable_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    merged.truncate(limit);
+    assert_eq!(merged, expected);
+}
+
+#[tokio::test]
+async fn composition_cross_column_prepared_leaves_fuzzy_segment_subset() {
+    // Fragment 0 has "hat" (edit distance 1 from "cat"); fragment 1 has "bat"
+    // (edit distance 1 from "cat", lexicographically before "hat"). With
+    // max_expansions=1, global expansion selects ["bat"], while shard 0 alone
+    // would select ["hat"].
+    let batch = arrow_array::record_batch!(
+        ("title", Utf8, ["hat", "hat", "bat", "noise"]),
+        ("body", Utf8, ["gamma", "noise", "gamma", "gamma"]),
+        ("id", Int32, [0, 1, 2, 3])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = dataset
+        .fragments()
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect::<Vec<_>>();
+    assert_eq!(fragments.len(), 2);
+
+    create_fragmented_fts_index_with_groups(
+        &mut dataset,
+        "title",
+        true,
+        vec![vec![fragments[0]], vec![fragments[1]]],
+    )
+    .await;
+    create_fragmented_fts_index_with_groups(
+        &mut dataset,
+        "body",
+        true,
+        vec![vec![fragments[0]], vec![fragments[1]]],
+    )
+    .await;
+
+    let title_segments = load_segments(&dataset, "title", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let body_segments = load_segments(&dataset, "body", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let title_indices = open_column_indices(&dataset, "title", &title_segments).await;
+    let body_indices = open_column_indices(&dataset, "body", &body_segments).await;
+
+    let title_leaf = MatchQuery::new("cat".to_owned())
+        .with_column(Some("title".to_owned()))
+        .with_fuzziness(Some(1))
+        .with_max_expansions(1);
+    let body_leaf = MatchQuery::new("gamma".to_owned())
+        .with_column(Some("body".to_owned()))
+        .with_fuzziness(Some(0));
+    let query: FtsQuery = BooleanQuery::new([
+        (Occur::Should, title_leaf.into()),
+        (Occur::Should, body_leaf.into()),
+    ])
+    .into();
+
+    let prepared_title = Arc::new(
+        prepare_bm25_query_with_operator(
+            &title_indices,
+            Tokens::new(vec!["cat".to_owned()], DocType::Text),
+            &FtsSearchParams::default()
+                .with_fuzziness(Some(1))
+                .with_max_expansions(1),
+            Operator::Or,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let prepared_body = Arc::new(
+        prepare_bm25_query_with_operator(
+            &body_indices,
+            Tokens::new(vec!["gamma".to_owned()], DocType::Text),
+            &FtsSearchParams::default().with_fuzziness(Some(0)),
+            Operator::Or,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let prepared_leaves = vec![prepared_title.clone(), prepared_body.clone()];
+
+    let dataset = Arc::new(dataset);
+    let params = FtsSearchParams::default().with_limit(Some(4));
+    let full_exec = CrossColumnCompoundQueryExec::new_with_segments(
+        dataset.clone(),
+        query.clone(),
+        params.clone(),
+        PreFilterSource::None,
+        vec![
+            ("title".to_owned(), title_segments.clone()),
+            ("body".to_owned(), body_segments.clone()),
+        ],
+    )
+    .unwrap();
+    let expected = execute(Arc::new(full_exec)).await.unwrap();
+
+    // Scorer-only override on a fuzzy segment subset must be rejected.
+    let scorer_only_subset = CrossColumnCompoundQueryExec::new_with_segments(
+        dataset.clone(),
+        query.clone(),
+        params.clone(),
+        PreFilterSource::None,
+        vec![
+            ("title".to_owned(), vec![title_segments[0].clone()]),
+            ("body".to_owned(), vec![body_segments[0].clone()]),
+        ],
+    )
+    .unwrap()
+    .with_base_scorers(HashMap::from([
+        ("title".to_owned(), prepared_title.scorer().clone()),
+        ("body".to_owned(), prepared_body.scorer().clone()),
+    ]));
+    let error = execute(Arc::new(scorer_only_subset)).await.unwrap_err();
+    assert!(
+        matches!(error, datafusion::error::DataFusionError::Execution(_)),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("fuzzy CrossColumnCompoundQueryExec cannot use a scorer-only override over a segment subset for column 'title'"),
+        "{error}"
+    );
+
+    // Prepared leaves preserve the canonical vocabulary ("bat") on both shards.
+    let mut merged = Vec::new();
+    for shard in 0..2 {
+        let worker = CrossColumnCompoundQueryExec::new_with_segments(
+            dataset.clone(),
+            query.clone(),
+            params.clone(),
+            PreFilterSource::None,
+            vec![
+                ("title".to_owned(), vec![title_segments[shard].clone()]),
+                ("body".to_owned(), vec![body_segments[shard].clone()]),
+            ],
+        )
+        .unwrap()
+        .with_prepared_leaves(prepared_leaves.clone());
+        let rebuilt = reconstruct(&worker);
+        assert!(rebuilt.prepared_leaves().is_some());
+        assert!(rebuilt.base_scorers().is_none());
+        merged.extend(execute(Arc::new(rebuilt)).await.unwrap());
+    }
+    merged.sort_unstable_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    assert_eq!(merged, expected);
+}
+
+#[tokio::test]
+async fn composition_cross_column_scorer_override_validation_and_tie_replay() {
+    let mut dataset = write_cross_column_compound_dataset().await;
+    let fragments = dataset
+        .fragments()
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect::<Vec<_>>();
+    create_fragmented_fts_index_with_groups(
+        &mut dataset,
+        "title",
+        true,
+        vec![vec![fragments[0]], vec![fragments[1]]],
+    )
+    .await;
+    create_fragmented_fts_index_with_groups(
+        &mut dataset,
+        "body",
+        true,
+        vec![vec![fragments[0]], vec![fragments[1]]],
+    )
+    .await;
+
+    let title_segments = load_segments(&dataset, "title", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let body_segments = load_segments(&dataset, "body", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let query: FtsQuery = BooleanQuery::new([
+        (Occur::Should, compound_match_query("tie", "title", 1.0)),
+        (Occur::Should, compound_match_query("tiebody", "body", 1.0)),
+    ])
+    .into();
+    let dataset = Arc::new(dataset);
+    let make_exec = |limit: usize| {
+        CrossColumnCompoundQueryExec::new_with_segments(
+            dataset.clone(),
+            query.clone(),
+            FtsSearchParams::default().with_limit(Some(limit)),
+            PreFilterSource::None,
+            vec![
+                ("title".to_owned(), title_segments.clone()),
+                ("body".to_owned(), body_segments.clone()),
+            ],
+        )
+        .unwrap()
+    };
+
+    let body_indices = open_column_indices(&dataset, "body", &body_segments).await;
+    let mut body_tokenizer = body_indices[0].tokenizer();
+    let body_tie_token = try_collect_query_tokens("tiebody", &mut body_tokenizer)
+        .unwrap()
+        .get_token(0)
+        .to_owned();
+    let custom_title = Arc::new(MemBM25Scorer::new(
+        500,
+        100,
+        HashMap::from([("tie".to_owned(), 2)]),
+    ));
+    let custom_body = Arc::new(MemBM25Scorer::new(
+        800,
+        100,
+        HashMap::from([(body_tie_token.clone(), 2)]),
+    ));
+    let dummy_prepared = Arc::new(PreparedBm25Query::from_parts(
+        Arc::new(Tokens::new(vec!["tie".to_owned()], DocType::Text)),
+        custom_title.clone(),
+        true,
+    ));
+
+    // Setting one override clears the other.
+    let exec = make_exec(2)
+        .with_base_scorers(HashMap::from([
+            ("title".to_owned(), custom_title.clone()),
+            ("body".to_owned(), custom_body.clone()),
+        ]))
+        .with_prepared_leaves(vec![dummy_prepared.clone()]);
+    assert!(exec.base_scorers().is_none());
+    assert_eq!(exec.prepared_leaves().map(<[_]>::len), Some(1));
+    let exec = exec.with_base_scorers(HashMap::from([
+        ("title".to_owned(), custom_title.clone()),
+        ("body".to_owned(), custom_body.clone()),
+    ]));
+    assert!(exec.prepared_leaves().is_none());
+    assert!(exec.base_scorers().is_some());
+
+    // Missing column is rejected.
+    let err = execute(Arc::new(make_exec(2).with_base_scorers(HashMap::from([(
+        "title".to_owned(),
+        custom_title.clone(),
+    )]))))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, datafusion::error::DataFusionError::Execution(_)),
+        "{err}"
+    );
+    assert!(err.to_string().contains("missing column 'body'"), "{err}");
+
+    // Missing token is rejected.
+    let err = execute(Arc::new(make_exec(2).with_base_scorers(HashMap::from([
+        ("title".to_owned(), custom_title.clone()),
+        (
+            "body".to_owned(),
+            Arc::new(MemBM25Scorer::new(800, 100, HashMap::new())),
+        ),
+    ]))))
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains(&format!(
+            "column 'body' is missing compound FTS token '{body_tie_token}'"
+        )),
+        "{err}"
+    );
+
+    // Mismatched prepared leaves count is rejected.
+    let err = execute(Arc::new(
+        make_exec(2).with_prepared_leaves(vec![dummy_prepared]),
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, datafusion::error::DataFusionError::Execution(_)),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("prepared leaves count (1) does not match query leaf count (2)"),
+        "{err}"
+    );
+
+    // Two tied rows (id 3 and id 7 both have title="tie", body="tiebody"):
+    // limit=1 exercises cutoff tie handling and preserves the injected custom
+    // BM25 scores rather than falling back to local stats.
+    let injected = HashMap::from([
+        ("title".to_owned(), custom_title),
+        ("body".to_owned(), custom_body),
+    ]);
+    let tied_top1 = execute(Arc::new(make_exec(1).with_base_scorers(injected.clone())))
+        .await
+        .unwrap();
+    let tied_top2 = execute(Arc::new(make_exec(2).with_base_scorers(injected)))
+        .await
+        .unwrap();
+    let local_top1 = execute(Arc::new(make_exec(1))).await.unwrap();
+    assert_eq!(tied_top1.len(), 1);
+    assert_eq!(tied_top2.len(), 2);
+    assert_eq!(tied_top1[0], tied_top2[0]);
+    assert_eq!(tied_top2[0].1, tied_top2[1].1);
+    assert_ne!(
+        tied_top1[0].1, local_top1[0].1,
+        "custom injected scorer must survive cutoff tie resolution"
     );
 }
