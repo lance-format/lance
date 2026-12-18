@@ -9,7 +9,6 @@ use arrow_array::BinaryArray;
 use arrow_schema::DataType;
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema;
-use lance_index::Index;
 use lance_index::scalar::bloomfilter::{
     BLOOMFILTER_FILENAME, BloomFilterIndex, merge_bloomfilter_indices,
     read_bloomfilter_scan_summary,
@@ -20,8 +19,10 @@ use lance_index::scalar::zonemap::{
     build_zonemap_segment, merge_zonemap_indices_with_filters,
 };
 use lance_index::scalar::{
-    CreatedIndex, IndexStore, ScalarIndex, ScalarIndexParams, TrainingCriteria, TrainingOrdering,
+    CreatedIndex, IndexReader, IndexStore, ScalarIndex, ScalarIndexParams, TrainingCriteria,
+    TrainingOrdering,
 };
+use lance_index::{Index, IndexType};
 use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
 use lance_table::format::{IndexDetailsType, IndexMetadata};
 use lance_table::system_index::frag_reuse::ledger::FragReuseLedger;
@@ -45,7 +46,7 @@ use super::effective_provenance;
 // Keep one pass small enough for an index worker. A fragment is indivisible.
 pub(super) const MAX_TRAINING_ROWS: u64 = 2_000_000;
 const MAX_SOURCE_INDEX_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_ZONEMAP_SOURCE_WORKING_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_SOURCE_WORKING_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_NEW_SUMMARY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_TRAINING_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -83,13 +84,28 @@ async fn open_raw(
         .expect("validated index details");
     let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(details)?;
     let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
-    if IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::ZoneMap) {
-        // open_index_file reads the schema and row count without decoding the
-        // endpoint columns. Compressed file size alone cannot bound them.
-        let reader = store.open_index_file(ZONEMAP_INDEX_FILENAME).await?;
-        if !zonemap_source_fits(encoded_bytes, reader.num_rows() as u64, reader.schema()) {
-            return Ok(None);
+    let fits = match IndexDetailsType::from_url(&details.type_url) {
+        Some(IndexDetailsType::ZoneMap) => {
+            // Inspect the schema and row count before decoding the endpoints.
+            let reader = store.open_index_file(ZONEMAP_INDEX_FILENAME).await?;
+            zonemap_source_fits(encoded_bytes, reader.num_rows() as u64, reader.schema())
         }
+        Some(IndexDetailsType::BloomFilter) => {
+            let reader = store.open_index_file(BLOOMFILTER_FILENAME).await?;
+            let blocks = reader.num_rows() as u64;
+            // The loader opens a lazy handle. Retaining its summary can
+            // materialize the blocks if the streaming merge cannot run.
+            blocks == 0
+                || bloom_filter_bytes(reader.as_ref())
+                    .await?
+                    .is_some_and(|bytes| {
+                        source_working_fits(encoded_bytes, blocks, bytes.saturating_add(29))
+                    })
+        }
+        _ => false,
+    };
+    if !fits {
+        return Ok(None);
     }
     let raw = plugin
         .load_index(
@@ -117,15 +133,36 @@ fn zonemap_source_fits(encoded_bytes: u64, num_zones: u64, schema: &Schema) -> b
     let decoded_bytes_per_zone = schema.fields.iter().try_fold(0u64, |total, field| {
         Some(total.saturating_add(fixed_width(&field.data_type())?.saturating_add(1)))
     });
-    decoded_bytes_per_zone.is_some_and(|decoded| {
-        // Allow for per-zone scalars, bounds, and bookkeeping separately from
-        // their buffers. Count the encoded data and sidecars twice.
-        let working = decoded.saturating_mul(4).saturating_add(512);
-        encoded_bytes
-            .saturating_mul(2)
-            .saturating_add(num_zones.saturating_mul(working))
-            <= MAX_ZONEMAP_SOURCE_WORKING_BYTES
-    })
+    decoded_bytes_per_zone
+        .is_some_and(|decoded| source_working_fits(encoded_bytes, num_zones, decoded))
+}
+
+fn source_working_fits(encoded_bytes: u64, zones: u64, decoded_bytes_per_zone: u64) -> bool {
+    // Allow for decoded buffers, their copies, and per-zone bookkeeping.
+    // Count the encoded data and sidecars twice.
+    let working = decoded_bytes_per_zone.saturating_mul(4).saturating_add(512);
+    encoded_bytes
+        .saturating_mul(2)
+        .saturating_add(zones.saturating_mul(working))
+        <= MAX_SOURCE_WORKING_BYTES
+}
+
+async fn bloom_filter_bytes(reader: &dyn IndexReader) -> Result<Option<u64>> {
+    if let Some(value) = reader
+        .try_prepare_binary_value("bloom_filter_data", 0)
+        .await?
+    {
+        return Ok((!value.is_empty()).then(|| value.len()));
+    }
+    let first = reader
+        .read_range(0..1, Some(&["bloom_filter_data"]))
+        .await?;
+    Ok(first
+        .column(0)
+        .as_any()
+        .downcast_ref::<BinaryArray>()
+        .map(|bits| bits.value_length(0) as u64)
+        .filter(|bytes| *bytes > 0))
 }
 
 struct TrainingBudget {
@@ -169,19 +206,8 @@ impl TrainingBudget {
                     return Ok(None);
                 }
                 let reader = store.open_index_file(BLOOMFILTER_FILENAME).await?;
-                let filter_bytes = if let Some(value) = reader
-                    .try_prepare_binary_value("bloom_filter_data", 0)
-                    .await?
-                {
-                    value.len()
-                } else {
-                    let first = reader
-                        .read_range(0..1, Some(&["bloom_filter_data"]))
-                        .await?;
-                    let Some(bits) = first.column(0).as_any().downcast_ref::<BinaryArray>() else {
-                        return Ok(None);
-                    };
-                    bits.value_length(0) as u64
+                let Some(filter_bytes) = bloom_filter_bytes(reader.as_ref()).await? else {
+                    return Ok(None);
                 };
                 (rows_per_zone, 29 + filter_bytes)
             };
@@ -250,14 +276,14 @@ impl TrainingBudget {
 async fn train(
     dataset: &Dataset,
     reference: &IndexMetadata,
-    raw: &dyn ScalarIndex,
+    index_type: IndexType,
     params: &ScalarIndexParams,
     fragments: &RoaringBitmap,
 ) -> Result<IndexMetadata> {
     let column = dataset.schema().field_path(reference.fields[0])?;
     let mut dataset = dataset.clone();
     let mut segment = dataset
-        .create_index_builder(&[&column], raw.index_type(), params)
+        .create_index_builder(&[&column], index_type, params)
         .name(reference.name.clone())
         .replace(true)
         .fragments(fragments.iter().collect())
@@ -429,14 +455,14 @@ pub(super) async fn repair_v0_segment(
     if !refreshed.is_subset(destinations) {
         return Ok(false);
     }
-    replace_segment(dataset, source, raw.as_ref(), kept, refreshed, None).await?;
+    replace_segment(dataset, source, raw, kept, refreshed, None).await?;
     Ok(true)
 }
 
 async fn replace_segment(
     dataset: &mut Dataset,
     source: &IndexMetadata,
-    raw: &dyn ScalarIndex,
+    raw: Arc<dyn ScalarIndex>,
     kept: RoaringBitmap,
     refreshed: RoaringBitmap,
     tagged_snapshot: Option<&[IndexMetadata]>,
@@ -445,9 +471,14 @@ async fn replace_segment(
         return Ok(());
     }
     if !refreshed.is_empty()
-        && Box::pin(TrainingBudget::new(dataset, source, raw, MAX_TRAINING_ROWS))
-            .await?
-            .is_none_or(|mut budget| !refreshed.iter().all(|id| budget.admit(dataset, id)))
+        && Box::pin(TrainingBudget::new(
+            dataset,
+            source,
+            raw.as_ref(),
+            MAX_TRAINING_ROWS,
+        ))
+        .await?
+        .is_none_or(|mut budget| !refreshed.iter().all(|id| budget.admit(dataset, id)))
     {
         log::debug!(
             "Zoned repair cannot bound this training scope for {}",
@@ -464,21 +495,28 @@ async fn replace_segment(
         && let Some(zones) = raw.as_any().downcast_ref::<ZoneMapIndex>()
         && zones.version() == ZoneMapIndexVersion::CURRENT
     {
-        vec![
-            Box::pin(repair_current_zonemap(
-                dataset, source, zones, &kept, &refreshed,
-            ))
-            .await?,
-        ]
+        let repaired = Box::pin(repair_current_zonemap(
+            dataset, source, zones, &kept, &refreshed,
+        ))
+        .await?;
+        drop(raw);
+        vec![repaired]
     } else {
+        let index_type = raw.index_type();
+        let params = (!refreshed.is_empty())
+            .then(|| raw.derive_index_params())
+            .transpose()?;
+        let retained = if kept.is_empty() {
+            None
+        } else {
+            Some(retain(dataset, source, raw.as_ref(), kept).await?)
+        };
+        drop(raw);
         let mut incoming = Vec::new();
-        if !refreshed.is_empty() {
-            let params = raw.derive_index_params()?;
-            incoming.push(train(dataset, source, raw, &params, &refreshed).await?);
+        if let Some(params) = params {
+            incoming.push(train(dataset, source, index_type, &params, &refreshed).await?);
         }
-        if !kept.is_empty() {
-            incoming.push(retain(dataset, source, raw, kept).await?);
-        }
+        incoming.extend(retained);
         incoming
     };
     let removed = vec![source.clone()];
@@ -579,7 +617,7 @@ pub(super) async fn repair_lifted_segment(
     if !refresh.is_subset(&descendants) {
         return Ok(());
     }
-    replace_segment(dataset, source, raw.as_ref(), kept, refresh, Some(existing)).await
+    replace_segment(dataset, source, raw, kept, refresh, Some(existing)).await
 }
 
 /// A tagged partition may take rows from several physical index segments.
@@ -673,17 +711,19 @@ pub(super) async fn repair_tagged_destinations(
         return Ok(());
     }
     let params = raw.derive_index_params()?;
+    let index_type = raw.index_type();
+    drop(raw);
     for sibling in &existing[..existing.len() - 1] {
         let Some(sibling) = open_raw(dataset, sibling).await? else {
             return Ok(());
         };
-        if sibling.index_type() != raw.index_type()
+        if sibling.index_type() != index_type
             || sibling.derive_index_params()?.params != params.params
         {
             return Ok(());
         }
     }
-    let incoming = vec![train(dataset, reference, raw.as_ref(), &params, &scope).await?];
+    let incoming = vec![train(dataset, reference, index_type, &params, &scope).await?];
     crate::index::validate_tagged_repair_coverage(dataset, &existing, &incoming, &[]).await?;
     publish(dataset, incoming, Vec::new()).await
 }
@@ -701,6 +741,14 @@ mod tests {
         assert!(budget.admit_rows(15_000));
         assert!(budget.admit_rows(15_000));
         assert!(!budget.admit_rows(15_000));
+    }
+
+    #[test]
+    fn bloom_source_budget_accounts_for_compressed_bitsets() {
+        let encoded_bytes = 4 * 1024 * 1024;
+        let bytes_per_block = 32 * 1024 + 29;
+        assert!(source_working_fits(encoded_bytes, 3_000, bytes_per_block));
+        assert!(!source_working_fits(encoded_bytes, 10_000, bytes_per_block));
     }
 
     #[test]
