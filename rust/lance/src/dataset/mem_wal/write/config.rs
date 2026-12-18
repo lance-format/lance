@@ -18,20 +18,8 @@ use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
 use crate::session::Session;
 
-/// Upper bound on [`ShardWriterConfig::max_wal_flush_interval`].
-///
-/// **CRITICAL INVARIANT:** This ceiling MUST remain strictly lower than
-/// base-table cleanup's MemWAL watermark margin
-/// (`crate::dataset::cleanup::mem_wal::CLOCK_SKEW_MARGIN`, currently 5 minutes),
-/// leaving enough headroom for writer/storage clock skew and WAL upload latency.
-///
-/// Base-table cleanup protects uncompacted `_blobs/` payloads by computing a
-/// watermark from the oldest live SSTable or unflushed WAL entry minus
-/// `CLOCK_SKEW_MARGIN`. A payload uploaded to `_blobs/` before its referencing
-/// WAL entry is persisted is only protected if WAL persistence completes within
-/// `CLOCK_SKEW_MARGIN`; raising this limit to or above `CLOCK_SKEW_MARGIN`
-/// would allow cleanup to delete live in-flight `_blobs/` payloads.
-/// A compile-time assertion in `dataset::cleanup::mem_wal` enforces this bound.
+/// Upper bound on [`ShardWriterConfig::max_wal_flush_interval`], so buffered
+/// writes always reach the WAL in bounded time.
 pub const MAX_WAL_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Configuration for a shard writer.
@@ -74,12 +62,9 @@ pub struct ShardWriterConfig {
     /// hasn't been reached. This ensures bounded data loss window in non-durable mode
     /// and prevents accumulating too much data before flushing to object storage.
     ///
-    /// Must not exceed [`MAX_WAL_FLUSH_INTERVAL`] (60s), which MUST stay well
-    /// below base-table `_blobs/` cleanup's `CLOCK_SKEW_MARGIN` (5 minutes) so
-    /// WAL persistence completes within the cleanup watermark margin after any
-    /// `_blobs/` upload. `None` and a zero duration would disable the flush
-    /// timer and leave that delay unbounded, so `ShardWriter::open` rejects
-    /// both.
+    /// Must not exceed [`MAX_WAL_FLUSH_INTERVAL`] (60s). `None` and a zero
+    /// duration would disable the flush timer and leave that delay unbounded,
+    /// so `ShardWriter::open` rejects both.
     /// Default: 100ms
     pub max_wal_flush_interval: Option<Duration>,
 

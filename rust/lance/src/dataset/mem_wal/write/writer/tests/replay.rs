@@ -1015,9 +1015,8 @@ async fn test_open_rejects_max_wal_flush_interval_above_limit() {
         "expected InvalidInput, got: {err:?}"
     );
     assert!(
-        err.to_string().contains("max_wal_flush_interval")
-            && err.to_string().contains("CLOCK_SKEW_MARGIN"),
-        "expected error to explain the cap and CLOCK_SKEW_MARGIN, got: {err}"
+        err.to_string().contains("max_wal_flush_interval"),
+        "expected error to name the setting, got: {err}"
     );
 }
 
@@ -1396,12 +1395,16 @@ async fn test_replay_rejects_backwards_generation() {
         0,
         WalRetryConfig::default(),
     );
-    for (start_id, generation) in [(0, base_generation + 1), (10, base_generation)] {
+    for (start_id, generation) in [
+        (0, base_generation),
+        (10, base_generation + 1),
+        (20, base_generation),
+    ] {
         appender
-            .append_for_target(
+            .append_for_generation(
                 vec![create_test_batch(&schema, start_id, 2)],
-                None,
                 Some(generation),
+                0,
             )
             .await
             .unwrap();
@@ -1636,8 +1639,10 @@ async fn test_replay_recovers_oldest_write_millis_from_wal_entry() {
         .expect("WAL entry 1 should exist");
 
     // Advance the writer clock far past the WAL entry's write time before replay.
-    let five_days_later = Duration::from_millis(wal_entry.last_modified_millis as u64)
-        + Duration::from_secs(5 * 86_400);
+    let stamped = wal_entry
+        .oldest_write_millis
+        .expect("the writer stamps every entry");
+    let five_days_later = Duration::from_millis(stamped as u64) + Duration::from_secs(5 * 86_400);
     MockClock::set_system_time(five_days_later);
 
     let writer2 = ShardWriter::open(
@@ -1659,8 +1664,5 @@ async fn test_replay_recovers_oldest_write_millis_from_wal_entry() {
     let latest_version = manifest_store.latest().await.unwrap().unwrap().version;
     let persisted = manifest_store.read_version(latest_version).await.unwrap();
     assert_eq!(persisted.sstables.len(), 1);
-    assert_eq!(
-        persisted.sstables[0].oldest_write_millis,
-        Some(wal_entry.last_modified_millis),
-    );
+    assert_eq!(persisted.sstables[0].oldest_write_millis, Some(stamped),);
 }

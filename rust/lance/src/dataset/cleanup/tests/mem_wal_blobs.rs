@@ -4,6 +4,7 @@
 //! Age-watermark protection for uncompacted MemWAL blobs under `_blobs/`.
 
 use super::*;
+use crate::dataset::mem_wal::OLDEST_WRITE_MILLIS_KEY;
 use crate::dataset::mem_wal::util::{
     manifest_filename, shard_manifest_path, shard_wal_path, wal_entry_filename,
 };
@@ -97,11 +98,37 @@ async fn write_shard_manifest(
     Ok(())
 }
 
-async fn write_wal_entry(ds: &Dataset, dir_id: &str, shard_id: Uuid, pos: u64) -> Result<()> {
+/// Write a batch-less WAL entry stamped with the current time, or unstamped.
+async fn write_wal_entry_with(
+    ds: &Dataset,
+    dir_id: &str,
+    shard_id: Uuid,
+    pos: u64,
+    stamped: bool,
+) -> Result<()> {
+    let metadata = stamped
+        .then(|| {
+            (
+                OLDEST_WRITE_MILLIS_KEY.to_string(),
+                utc_now().timestamp_millis().to_string(),
+            )
+        })
+        .into_iter()
+        .collect();
+    let schema =
+        arrow_schema::Schema::new_with_metadata(Vec::<arrow_schema::Field>::new(), metadata);
+    let mut bytes = Vec::new();
+    arrow_ipc::writer::StreamWriter::try_new(&mut bytes, &schema)
+        .and_then(|mut writer| writer.finish())
+        .unwrap();
     let path =
         shard_wal_path(&ds.table_state.base, dir_id, &shard_id).join(wal_entry_filename(pos));
-    ds.table_state.object_store.put(&path, b"wal").await?;
+    ds.table_state.object_store.put(&path, &bytes).await?;
     Ok(())
+}
+
+async fn write_wal_entry(ds: &Dataset, dir_id: &str, shard_id: Uuid, pos: u64) -> Result<()> {
+    write_wal_entry_with(ds, dir_id, shard_id, pos, true).await
 }
 
 async fn put_object(ds: &Dataset, rel: &str) -> Result<Path> {
@@ -272,15 +299,23 @@ async fn blobs_become_collectable_after_compaction() -> Result<()> {
     Ok(())
 }
 
-/// Unstamped live SSTables and unreadable shard manifests fail closed:
-/// unverified `_blobs/` orphans are skipped with a warning, while verified
-/// expired `_blobs/` and unverified `data/` files are still collected.
+#[derive(Clone, Copy)]
+enum UnsafeShard {
+    UnstampedSstable,
+    UnstampedWalEntry,
+    CorruptManifest,
+}
+
+/// Unstamped live SSTables or WAL entries and unreadable shard manifests fail
+/// closed: unverified `_blobs/` orphans are skipped with a warning, while
+/// verified expired `_blobs/` and unverified `data/` files are still collected.
 #[rstest]
-#[case::unstamped_sstable(false)]
-#[case::corrupt_shard_manifest(true)]
+#[case::unstamped_sstable(UnsafeShard::UnstampedSstable)]
+#[case::unstamped_wal_entry(UnsafeShard::UnstampedWalEntry)]
+#[case::corrupt_shard_manifest(UnsafeShard::CorruptManifest)]
 #[tokio::test]
 async fn fail_closed_skips_unverified_blobs_but_collects_verified_and_data(
-    #[case] corrupt_manifest: bool,
+    #[case] shard: UnsafeShard,
 ) -> Result<()> {
     let dir_id = "d3";
     let shard_id = Uuid::new_v4();
@@ -299,15 +334,22 @@ async fn fail_closed_skips_unverified_blobs_but_collects_verified_and_data(
         .await?;
     assert!(!v1_blobs.is_empty());
 
-    if corrupt_manifest {
-        let path =
-            shard_manifest_path(&ds.table_state.base, dir_id, &shard_id).join(manifest_filename(1));
-        ds.table_state
-            .object_store
-            .put(&path, b"not-valid-protobuf")
-            .await?;
-    } else {
-        write_shard_manifest(&ds, dir_id, shard_id, 1, vec![sstable(1, None)]).await?;
+    match shard {
+        UnsafeShard::CorruptManifest => {
+            let path = shard_manifest_path(&ds.table_state.base, dir_id, &shard_id)
+                .join(manifest_filename(1));
+            ds.table_state
+                .object_store
+                .put(&path, b"not-valid-protobuf")
+                .await?;
+        }
+        UnsafeShard::UnstampedSstable => {
+            write_shard_manifest(&ds, dir_id, shard_id, 1, vec![sstable(1, None)]).await?;
+        }
+        UnsafeShard::UnstampedWalEntry => {
+            write_shard_manifest(&ds, dir_id, shard_id, 1, vec![]).await?;
+            write_wal_entry_with(&ds, dir_id, shard_id, 2, false).await?;
+        }
     }
 
     set_time(12 * DAY);

@@ -44,7 +44,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use arrow::array::ArrayData;
 use arrow_array::RecordBatch;
@@ -53,7 +53,6 @@ use arrow_schema::DataType;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::dataset::blob::BlobPreprocessor;
-use crate::dataset::mem_wal::MemTableDataTarget;
 
 #[derive(Default)]
 pub(crate) struct BlobPreprocessorState {
@@ -285,13 +284,15 @@ pub struct BatchStore {
     /// particular store.
     global_offset: usize,
 
-    /// Final generation/data-file identity for batches in this store.
-    target: Option<MemTableDataTarget>,
-
     /// The memtable generation these batches belong to. Recorded in each WAL
     /// entry so replay keeps the writer's generation boundaries, even if the
     /// shard is reopened with a different size limit.
     generation: u64,
+
+    /// Earliest write wall-clock time covered by this store, in UTC millis;
+    /// `i64::MAX` until the first write. Every batch is covered before it
+    /// commits, so a WAL flush of any committed range can stamp its entry.
+    oldest_write_millis: AtomicI64,
 
     /// Generation-scoped Blob v2 writer. Durable puts reuse its current pack;
     /// the WAL path finishes it before persisting any descriptors that reference it.
@@ -335,13 +336,12 @@ impl BatchStore {
     /// batch sequence. Used by `freeze_memtable` for every memtable after the
     /// first; the first starts at 0.
     pub fn with_capacity_at(capacity: usize, global_offset: usize) -> Self {
-        Self::with_capacity_at_target(capacity, global_offset, None, 0)
+        Self::with_capacity_at_generation(capacity, global_offset, 0)
     }
 
-    pub(crate) fn with_capacity_at_target(
+    pub(crate) fn with_capacity_at_generation(
         capacity: usize,
         global_offset: usize,
-        target: Option<MemTableDataTarget>,
         generation: u64,
     ) -> Self {
         assert!(capacity > 0, "capacity must be > 0");
@@ -362,8 +362,8 @@ impl BatchStore {
             retained_bytes: AtomicUsize::new(0),
             retained_buffers: Mutex::new(HashSet::new()),
             global_offset,
-            target,
             generation,
+            oldest_write_millis: AtomicI64::new(i64::MAX),
             blob_preprocessor: AsyncMutex::new(BlobPreprocessorState::default()),
         }
     }
@@ -371,6 +371,21 @@ impl BatchStore {
     /// The memtable generation these batches belong to.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Earliest write wall-clock time covered by this store, in UTC millis.
+    pub fn oldest_write_millis(&self) -> Option<i64> {
+        Some(self.oldest_write_millis.load(Ordering::SeqCst)).filter(|ts| *ts != i64::MAX)
+    }
+
+    /// Record a write timestamp, keeping the earliest one seen.
+    pub(crate) fn record_oldest_write_millis(&self, ts_millis: i64) {
+        self.oldest_write_millis
+            .fetch_min(ts_millis, Ordering::SeqCst);
+    }
+
+    fn record_write_now(&self) {
+        self.record_oldest_write_millis(crate::utils::temporal::utc_now().timestamp_millis());
     }
 
     /// Calculate recommended capacity from memtable size configuration.
@@ -416,6 +431,7 @@ impl BatchStore {
     /// - `Err(StoreFull)` - The store is at capacity, needs flush
     pub fn append(&self, batch: RecordBatch) -> Result<(usize, u64, usize), StoreFull> {
         let _writer_guard = self.acquire_writer();
+        self.record_write_now();
 
         // The writer guard makes Relaxed sufficient for writer-owned state.
         let idx = self.committed_len.load(Ordering::Relaxed);
@@ -473,6 +489,7 @@ impl BatchStore {
         }
 
         let _writer_guard = self.acquire_writer();
+        self.record_write_now();
 
         // The writer guard makes Relaxed sufficient for writer-owned state.
         let start_idx = self.committed_len.load(Ordering::Relaxed);
@@ -662,10 +679,6 @@ impl BatchStore {
     #[inline]
     pub fn global_offset(&self) -> usize {
         self.global_offset
-    }
-
-    pub(crate) fn target(&self) -> Option<&MemTableDataTarget> {
-        self.target.as_ref()
     }
 
     pub(crate) fn blob_preprocessor(&self) -> &AsyncMutex<BlobPreprocessorState> {
