@@ -319,6 +319,26 @@ impl InvertedIndexBuilder {
         old_segments: &[Arc<InvertedIndex>],
         old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
     ) -> Result<Vec<IndexFile>> {
+        let filters = vec![old_data_filter; old_segments.len()];
+        self.update_from_segments_with_filters(new_data, dest_store, old_segments, &filters)
+            .await
+    }
+
+    /// Update from sources with filters in the same order as `old_segments`.
+    pub async fn update_from_segments_with_filters(
+        &mut self,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        old_segments: &[Arc<InvertedIndex>],
+        old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
+    ) -> Result<Vec<IndexFile>> {
+        if old_data_filters.len() != old_segments.len() {
+            return Err(Error::invalid_input(format!(
+                "inverted update requires one filter per source: {} segments, {} filters",
+                old_segments.len(),
+                old_data_filters.len()
+            )));
+        }
         validate_format_version_block_size(self.format_version, self.params.block_size)?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
@@ -330,7 +350,7 @@ impl InvertedIndexBuilder {
         }
 
         let mut files = self
-            .merge_existing_segments(dest_store, old_segments, old_data_filter.as_ref())
+            .merge_existing_segments(dest_store, old_segments, old_data_filters)
             .await?;
 
         let new_data = document_input(new_data, doc_col)?;
@@ -349,13 +369,13 @@ impl InvertedIndexBuilder {
         &mut self,
         dest_store: &dyn IndexStore,
         old_segments: &[Arc<InvertedIndex>],
-        old_data_filter: Option<&crate::scalar::OldIndexDataFilter>,
+        old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
     ) -> Result<Vec<IndexFile>> {
         let num_workers = resolve_num_workers(&self.params);
         let memory_limit_bytes = resolve_worker_memory_limit_bytes(&self.params, num_workers);
         let mut merged: Option<InnerBuilder> = None;
         let mut files = Vec::new();
-        for index in old_segments {
+        for (index, old_data_filter) in old_segments.iter().zip(old_data_filters) {
             if old_data_filter.is_none() {
                 self.deleted_fragments
                     .extend(index.deleted_fragments().iter());

@@ -4220,9 +4220,7 @@ impl Scanner {
                 .fragments
                 .clone()
                 .unwrap_or_else(|| self.dataset.fragments().clone());
-            overlay_stale_rows = self
-                .overlay_stale_index_rows(index_query, &candidate_frags)
-                .await?;
+            overlay_stale_rows = self.stale_index_rows(index_query, &candidate_frags).await?;
             if let Some(block) = self.stale_rows_block_mask(&overlay_stale_rows).await? {
                 read_options = read_options.with_overlay_block(block);
             }
@@ -7326,9 +7324,7 @@ impl Scanner {
         fragments: Arc<Vec<Fragment>>,
     ) -> Result<(Vec<Fragment>, Vec<Fragment>, HashMap<u32, RoaringBitmap>)> {
         let covered_frags = self.fragments_covered_by_index_query(index_expr).await?;
-        let stale_rows = self
-            .overlay_stale_index_rows(index_expr, &fragments)
-            .await?;
+        let stale_rows = self.stale_index_rows(index_expr, &fragments).await?;
         let mut relevant_frags = Vec::with_capacity(fragments.len());
         let mut missing_frags = Vec::with_capacity(fragments.len());
         for fragment in fragments.iter() {
@@ -7343,23 +7339,22 @@ impl Scanner {
         Ok((relevant_frags, missing_frags, stale_rows))
     }
 
-    /// Per-row stale offsets for each fragment whose indexed values may be stale because an
-    /// overlay committed *after* an index was built touches a field that index covers.
+    /// Per-row stale offsets from persisted FTS invalidations or an overlay
+    /// committed after an index was built, restricted to each segment's coverage.
     ///
     /// The check is field-aware (an overlay touching only unindexed fields excludes nothing) and
     /// version-gated (an overlay with `committed_version <= index.dataset_version` is already
     /// incorporated by the index), via
     /// [`lance_table::format::overlay::staleness::overlay_exclusion_offsets`].
-    async fn overlay_stale_index_rows(
+    async fn stale_index_rows(
         &self,
         index_expr: &ScalarIndexExpr,
         fragments: &[Fragment],
     ) -> Result<HashMap<u32, RoaringBitmap>> {
-        // Overlays are rare; skip all index loading when none of the candidate fragments has one.
         let overlaid_frags = overlaid_fragments(fragments);
-        if overlaid_frags.is_empty() {
-            return Ok(HashMap::new());
-        }
+        // Fragments missing any leaf of the full expression are scanned in
+        // full. Replaying their stale rows would return those rows twice.
+        let indexed_scope = self.fragments_covered_by_index_query(index_expr).await?;
 
         // Walk the (boolean) index expression tree to collect leaf searches.
         let mut searches = Vec::new();
@@ -7375,9 +7370,8 @@ impl Scanner {
             }
         }
 
-        // `load_named_scalar_segments` returns cached index metadata — no disk I/O on the hot
-        // path. Even without the cache, this code is only reached when at least one fragment has
-        // overlays (rare), so the per-leaf cost is acceptable.
+        // Load cached query metadata so the bitmap reflects effective ownership,
+        // including tagged fragment-reuse translations and fresh sibling segments.
         let mut stale: HashMap<u32, RoaringBitmap> = HashMap::new();
         for search in searches {
             let segments = load_named_scalar_segments(
@@ -7393,8 +7387,21 @@ impl Scanner {
                     &mut stale,
                     self.dataset.schema(),
                 )?;
+                for (&fragment, offsets) in segment.fts_invalidation()?.rows() {
+                    if segment
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|coverage| coverage.contains(fragment))
+                        && fragments
+                            .iter()
+                            .any(|target| target.id == u64::from(fragment))
+                    {
+                        *stale.entry(fragment).or_default() |= offsets;
+                    }
+                }
             }
         }
+        stale.retain(|fragment, _| indexed_scope.contains(*fragment));
         Ok(stale)
     }
 
@@ -7441,10 +7448,6 @@ impl Scanner {
         document_granularity: DocumentGranularity,
         target_fragments: &[Fragment],
     ) -> Result<FtsOverlayPlan> {
-        if target_fragments.iter().all(|f| f.overlays.is_empty()) {
-            return Ok(FtsOverlayPlan::Unchanged(None));
-        }
-
         let Some(segments) = load_segments(&self.dataset, column, document_granularity).await?
         else {
             return Ok(FtsOverlayPlan::Unchanged(None));
@@ -7453,25 +7456,52 @@ impl Scanner {
         let overlaid_frags = overlaid_fragments(target_fragments);
         let mut stale_rows = HashMap::new();
         for segment in &segments {
-            if segment.fragment_bitmap.is_none() {
-                let mut legacy_stale_rows = HashMap::new();
-                collect_overlay_stale_rows_for_segment(
-                    segment,
-                    &overlaid_frags,
-                    &mut legacy_stale_rows,
-                    self.dataset.schema(),
-                )?;
-                if !legacy_stale_rows.is_empty() {
-                    return Ok(FtsOverlayPlan::FullScan);
+            if !target_fragments
+                .iter()
+                .all(|fragment| fragment.overlays.is_empty())
+            {
+                if segment.fragment_bitmap.is_none() {
+                    let mut legacy_stale_rows = HashMap::new();
+                    collect_overlay_stale_rows_for_segment(
+                        segment,
+                        &overlaid_frags,
+                        &mut legacy_stale_rows,
+                        self.dataset.schema(),
+                    )?;
+                    if !legacy_stale_rows.is_empty() {
+                        return Ok(FtsOverlayPlan::FullScan);
+                    }
+                } else {
+                    collect_overlay_stale_rows_for_segment(
+                        segment,
+                        &overlaid_frags,
+                        &mut stale_rows,
+                        self.dataset.schema(),
+                    )?;
                 }
-            } else {
-                collect_overlay_stale_rows_for_segment(
-                    segment,
-                    &overlaid_frags,
-                    &mut stale_rows,
-                    self.dataset.schema(),
-                )?;
             }
+
+            // Current manifest metadata is authoritative even after cleanup
+            // removes the transactions from which this segment was built.
+            let invalidation = segment.fts_invalidation()?;
+            for (&fragment, offsets) in invalidation.rows() {
+                if segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|coverage| coverage.contains(fragment))
+                    && target_fragments
+                        .iter()
+                        .any(|target| target.id == u64::from(fragment))
+                {
+                    *stale_rows
+                        .entry(fragment)
+                        .or_insert_with(RoaringBitmap::new) |= offsets;
+                }
+            }
+
+            // Legacy and non-Update rewrites still use fragment-level
+            // withdrawal. The current version's fragment bitmap determines
+            // which fragments remain safe to query from this segment.
         }
 
         if stale_rows.is_empty() {

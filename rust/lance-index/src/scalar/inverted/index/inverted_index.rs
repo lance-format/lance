@@ -153,6 +153,28 @@ impl InvertedIndex {
         old_data_filter: Option<OldIndexDataFilter>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        let filters = vec![old_data_filter; segments.len()];
+        Self::merge_segments_with_filters(segments, new_data, dest_store, &filters, progress).await
+    }
+
+    /// Merge source segments after applying a separate old-row filter to each.
+    ///
+    /// Filters correspond to `segments` in order. A filter for a newer segment
+    /// cannot restore trust in postings retained by an older source.
+    pub async fn merge_segments_with_filters(
+        segments: &[Arc<Self>],
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        old_data_filters: &[Option<OldIndexDataFilter>],
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        if old_data_filters.len() != segments.len() {
+            return Err(Error::invalid_input(format!(
+                "inverted merge requires one filter per source: {} segments, {} filters",
+                segments.len(),
+                old_data_filters.len()
+            )));
+        }
         let Some(first) = segments.first() else {
             return Err(Error::invalid_input(
                 "cannot merge inverted index without at least one source segment".to_string(),
@@ -190,7 +212,7 @@ impl InvertedIndex {
             .with_token_set_format(first.token_set_format)
             .with_format_version(first.format_version());
         let files = builder
-            .update_from_segments(new_data, dest_store, segments, old_data_filter)
+            .update_from_segments_with_filters(new_data, dest_store, segments, old_data_filters)
             .await?;
 
         let details = pbold::InvertedIndexDetails::try_from(&first.params)?;

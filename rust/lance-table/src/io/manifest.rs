@@ -152,6 +152,46 @@ pub async fn read_manifest_indexes(
             .into_iter()
             .map(IndexMetadata::try_from)
             .collect::<Result<Vec<_>>>()?;
+        let has_fragment_reuse = indices
+            .iter()
+            .any(crate::system_index::frag_reuse::is_frag_reuse_index_entry);
+        let mut live = None;
+        for index in &indices {
+            let invalidation = index.fts_invalidation()?;
+            if invalidation.is_empty() {
+                continue;
+            }
+            let coverage = if has_fragment_reuse {
+                live.get_or_insert_with(|| {
+                    manifest
+                        .fragments
+                        .iter()
+                        .filter_map(|fragment| u32::try_from(fragment.id).ok())
+                        .collect::<roaring::RoaringBitmap>()
+                })
+            } else {
+                index.fragment_bitmap.as_ref().ok_or_else(|| {
+                    Error::invalid_input("FTS invalidation requires known fragment coverage")
+                })?
+            };
+            if invalidation
+                .rows()
+                .keys()
+                .any(|fragment| !coverage.contains(*fragment))
+            {
+                return Err(Error::invalid_input(
+                    "FTS invalidation is outside manifest row coverage",
+                ));
+            }
+            invalidation.validate_addresses(
+                manifest.fragments.as_ref(),
+                if has_fragment_reuse {
+                    None
+                } else {
+                    Some(coverage)
+                },
+            )?;
+        }
         Ok(indices)
     } else {
         Ok(vec![])

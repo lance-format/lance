@@ -128,7 +128,11 @@ pub const FLAG_ZONE_WRITE_SEEDS: u64 = 1 << 16;
 /// Ordinary readers can ignore this metadata; all covered features share this one bit.
 pub const FLAG_OBJECT_METADATA: u64 = 1 << 17;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 18;
+pub const FLAG_UNKNOWN: u64 = 1 << 31;
+
+/// Experimental FTS segments carry exact physical-row invalidation metadata.
+/// Readers and writers without this capability must reject the dataset.
+pub const FLAG_FTS_ROW_INVALIDATION: u64 = 1 << 30;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -173,6 +177,8 @@ pub fn apply_feature_flags(
     // write.
     let covered_index_metadata = (manifest.reader_feature_flags | manifest.writer_feature_flags)
         & FLAG_COVERED_INDEX_METADATA;
+    let fts_row_invalidation =
+        (manifest.reader_feature_flags | manifest.writer_feature_flags) & FLAG_FTS_ROW_INVALIDATION;
     let sticky_paired_flags = validated_sticky_paired_flags(manifest)?;
     let non_reusable_field_ids = manifest.max_allocated_field_id.is_some();
     if non_reusable_field_ids {
@@ -182,6 +188,8 @@ pub fn apply_feature_flags(
     // Reset flags
     manifest.reader_feature_flags = 0;
     manifest.writer_feature_flags = 0;
+    manifest.reader_feature_flags |= fts_row_invalidation;
+    manifest.writer_feature_flags |= fts_row_invalidation;
 
     let has_deletion_files = manifest
         .fragments
@@ -329,8 +337,11 @@ fn mark_supported(flags: &mut u64, flag: u64, feature_enabled: bool) {
 fn supported_flags_when(
     overlay_enabled: bool,
     frag_reuse_with_stable_row_ids_enabled: bool,
+    fts_row_invalidation_enabled: bool,
 ) -> u64 {
-    let mut supported = FLAG_UNKNOWN - 1;
+    // Bits 18 through 29 belong to newer formats or remain unknown on this
+    // release branch. Do not admit them while reserving a non-colliding bit.
+    let mut supported = ((1 << 18) - 1) | FLAG_FTS_ROW_INVALIDATION;
     mark_supported(
         &mut supported,
         FLAG_UNSTABLE_DATA_OVERLAY_FILES,
@@ -346,6 +357,11 @@ fn supported_flags_when(
     mark_supported(&mut supported, FLAG_INDEPENDENT_COVERING_FIELDS, false);
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, false);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, false);
+    mark_supported(
+        &mut supported,
+        FLAG_FTS_ROW_INVALIDATION,
+        fts_row_invalidation_enabled,
+    );
     supported
 }
 
@@ -353,6 +369,7 @@ fn supported_flags() -> u64 {
     supported_flags_when(
         data_overlay_files_enabled(),
         frag_reuse_with_stable_row_ids_enabled(),
+        cfg!(any(debug_assertions, feature = "fts-row-invalidation")),
     )
 }
 
@@ -424,6 +441,7 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
         (FLAG_MIXED_DATA_FILE_VERSIONS, "mixed data-file-version"),
         (FLAG_MANAGED_BLOBS, "Managed Blob"),
         (FLAG_ZONE_WRITE_SEEDS, "zone write seed"),
+        (FLAG_FTS_ROW_INVALIDATION, "FTS row invalidation"),
     ] {
         let reader = manifest.reader_feature_flags & flag != 0;
         let writer = manifest.writer_feature_flags & flag != 0;
@@ -550,7 +568,12 @@ mod tests {
         // Neither reserved bit is supported, and bits above them remain unknown.
         assert!(!can_read_dataset(FLAG_ZONE_WRITE_SEEDS));
         assert!(!can_write_dataset(FLAG_ZONE_WRITE_SEEDS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 18);
+        assert_eq!(FLAG_FTS_ROW_INVALIDATION, 1 << 30);
+        assert_eq!(FLAG_UNKNOWN, 1 << 31);
+        for bit in 18..30 {
+            assert!(!can_read_dataset(1 << bit));
+            assert!(!can_write_dataset(1 << bit));
+        }
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }
@@ -608,10 +631,10 @@ mod tests {
     fn test_frag_reuse_with_stable_row_ids_flag_release_gating() {
         // v12.0.0's unknown boundary, so every released client refuses it.
         assert_eq!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, 512);
-        let without_support = supported_flags_when(true, false);
+        let without_support = supported_flags_when(true, false, true);
         assert_ne!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS & !without_support, 0);
         assert_eq!(FLAG_STABLE_ROW_IDS & !without_support, 0);
-        let enabled = supported_flags_when(false, true);
+        let enabled = supported_flags_when(false, true, true);
         assert_eq!(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS & !enabled, 0);
         for unrelated in [
             FLAG_UNSTABLE_DATA_OVERLAY_FILES,
@@ -628,6 +651,19 @@ mod tests {
             can_write_dataset(FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS),
             frag_reuse_with_stable_row_ids_enabled()
         );
+    }
+
+    #[test]
+    fn fts_invalidation_capability_is_independent_of_other_experimental_features() {
+        for overlay_enabled in [false, true] {
+            for stable_reuse_enabled in [false, true] {
+                let disabled = supported_flags_when(overlay_enabled, stable_reuse_enabled, false);
+                let enabled = supported_flags_when(overlay_enabled, stable_reuse_enabled, true);
+                assert_eq!(disabled & FLAG_FTS_ROW_INVALIDATION, 0);
+                assert_eq!(enabled ^ disabled, FLAG_FTS_ROW_INVALIDATION);
+                assert_eq!(enabled & FLAG_UNKNOWN, 0);
+            }
+        }
     }
 
     #[test]
@@ -668,12 +704,12 @@ mod tests {
     fn test_data_overlay_flag_release_gating() {
         // Release default (overlays disabled): the overlay flag is treated as
         // unknown so the dataset is refused, while other known flags still pass.
-        let supported = supported_flags_when(false, false);
+        let supported = supported_flags_when(false, false, true);
         assert_eq!(supported & FLAG_UNSTABLE_DATA_OVERLAY_FILES, 0);
         assert_eq!(FLAG_DELETION_FILES & !supported, 0);
         assert_ne!(FLAG_UNSTABLE_DATA_OVERLAY_FILES & !supported, 0);
         // Enabled (debug or env opt-in): the overlay flag is understood.
-        let supported = supported_flags_when(true, false);
+        let supported = supported_flags_when(true, false, true);
         assert_eq!(FLAG_UNSTABLE_DATA_OVERLAY_FILES & !supported, 0);
     }
 
@@ -681,7 +717,7 @@ mod tests {
     fn test_spilled_row_lineage_flag_is_stable() {
         assert_eq!(FLAG_SPILLED_ROW_LINEAGE, 2048);
         // Support must not depend on enabling unrelated experimental formats.
-        let supported = supported_flags_when(false, false);
+        let supported = supported_flags_when(false, false, true);
         let flags = FLAG_STABLE_ROW_IDS | FLAG_SPILLED_ROW_LINEAGE;
         assert_eq!(flags & !supported, 0);
         assert!(can_read_dataset(flags));

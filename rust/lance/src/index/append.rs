@@ -77,7 +77,7 @@ impl IndexMergeResults<'_> {
     }
 }
 
-async fn build_stable_row_id_filter(
+pub async fn build_stable_row_id_filter(
     dataset: &Dataset,
     effective_old_frags: &RoaringBitmap,
 ) -> Result<RowAddrTreeMap> {
@@ -1675,6 +1675,23 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             let index_type = indices[0].index_type();
             match index_type {
                 IndexType::Inverted => {
+                    if old_indices
+                        .iter()
+                        .map(|index| index.fts_invalidation())
+                        .collect::<Result<Vec<_>>>()?
+                        .iter()
+                        .any(|rows| !rows.is_empty())
+                    {
+                        return super::scalar::inverted::repair_invalidated_rows(
+                            dataset.as_ref(),
+                            old_indices,
+                            unindexed,
+                            options,
+                            None,
+                        )
+                        .await
+                        .map(Some);
+                    }
                     let selected_old_indices =
                         select_segments_to_merge(dataset.as_ref(), old_indices, options);
                     if unindexed.is_empty() && selected_old_indices.len() <= 1 {

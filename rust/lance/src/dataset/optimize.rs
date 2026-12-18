@@ -861,7 +861,10 @@ impl CompactionPlanner for DefaultCompactionPlanner {
         // `CompactionOptions::has_eager_remappable_index`.
         let eager_remap_capable =
             if !self.options.defer_index_remap && dataset.manifest.uses_stable_row_ids() {
-                Some(has_eager_remappable_index(dataset).await?)
+                Some(
+                    has_eager_remappable_index(dataset).await?
+                        || has_fts_invalidations(dataset).await?,
+                )
             } else {
                 None
             };
@@ -1084,6 +1087,15 @@ pub async fn compact_files(
     info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = &dataset.uri);
     let planner = DefaultCompactionPlanner::new(options)?;
     compact_files_with_planner(dataset, remap_options, &planner).await
+}
+
+async fn has_fts_invalidations(dataset: &Dataset) -> Result<bool> {
+    for index in load_all_indices(dataset).await?.iter() {
+        if !index.fts_invalidation()?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub async fn compact_files_with_planner(
@@ -2660,7 +2672,10 @@ async fn rewrite_files(
             // loading it here for options built outside the planner.
             match options.has_eager_remappable_index {
                 Some(value) => value,
-                None => has_eager_remappable_index(dataset.as_ref()).await?,
+                None => {
+                    has_eager_remappable_index(dataset.as_ref()).await?
+                        || has_fts_invalidations(dataset.as_ref()).await?
+                }
             }
         });
     // Capturing row addresses is only useful if something will consume them:
@@ -3441,7 +3456,9 @@ pub async fn commit_compaction(
     // to the fragment-reuse index below instead of being silently discarded.
     let needs_remapping = !options.defer_index_remap
         && has_address_style
-        && (!uses_stable_row_ids || has_eager_remappable_index(dataset).await?);
+        && (!uses_stable_row_ids
+            || has_eager_remappable_index(dataset).await?
+            || has_fts_invalidations(dataset).await?);
 
     // On a non-stable-row-id table `needs_remapping` is never the kind of
     // eager remap the FRI-drain gate and `records_stable_row_id_moves` care

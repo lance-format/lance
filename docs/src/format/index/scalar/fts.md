@@ -11,6 +11,49 @@ It's designed for high-performance text search with support for various scoring 
 
 ## Storage Layout
 
+### Row-Level Invalidations
+
+This proposed capability is not emitted or supported until its implementation
+is enabled. `InvertedIndexDetails.row_invalidation` lives in the manifest's
+per-segment details, not in tokenizer configuration files. Absence means no
+invalidated rows; writers omit empty sets.
+
+The payload starts with eight ASCII bytes `LFTSINV1` and a little-endian
+unsigned 32-bit entry count. Each entry contains a little-endian unsigned
+32-bit fragment ID, a little-endian unsigned 32-bit bitmap byte length, and
+that many bytes of the portable Roaring bitmap format for 32-bit row offsets.
+Entries are strictly ordered by fragment ID. Bitmaps are nonempty. The
+physical row address is `(fragment_id << 32) | offset`, in the queried
+snapshot's current live address space, even when postings store stable row IDs
+or fragment-reuse source addresses.
+
+Readers reject unknown magic, truncated input, impossible lengths, duplicate or
+unordered fragments, empty bitmaps, and trailing bytes. Each bitmap must consume
+exactly its declared length. Fragment entries must identify live fragments;
+offsets must be in bounds. Deleted rows do not contribute to missing coverage.
+The set applies only to its owning segment. Masking all segments with one
+combined set could hide a newer valid posting and is incorrect.
+
+Updates that retain fragment coverage must atomically union exact updated
+addresses into every affected segment's mask with the column replacement.
+Operations without exact offsets retain fragment-level invalidation. Readers
+exclude stale postings after resolving them to the current physical address
+space. Queries that scan unindexed rows evaluate their current values; queries
+that omit such scans do not return new values until indexing.
+
+Repair excludes stale postings and builds current postings from the invalidated
+rows and existing unindexed fragments. It must preserve writes newer than its
+build snapshot. A physical rewrite translates masks with its row mapping,
+removes deleted addresses, and preserves untouched addresses atomically; an
+unsupported mapping must be rejected, not guessed.
+
+Snapshots carrying nonempty masks require `FLAG_FTS_ROW_INVALIDATION` (`2^30`)
+in both reader and writer feature flags. A half-set flag or a mask without
+both flags is invalid. Unsupported clients reject the snapshot. When all masks
+are repaired or removed, both flags may be cleared together; dirty historical
+snapshots remain gated. This proposal does not reuse bit 18, already allocated
+to a different capability in newer Lance versions.
+
 The FTS index consists of multiple files storing the token dictionary, document information, and posting lists:
 
 1. `tokens.lance` - Token dictionary mapping tokens to token IDs

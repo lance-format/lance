@@ -714,9 +714,13 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
         return
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    for index_type in ["BITMAP", "BTREE"]:
-        with pytest.raises(ValueError, match="fragment reuse index"):
-            dataset.create_scalar_index("i", index_type)
+    with pytest.raises(ValueError, match="fragment reuse index"):
+        dataset.create_scalar_index("i", "BITMAP")
+    # BTree stores row addresses and can be used with the fragment reuse index.
+    dataset.create_scalar_index("i", "BTREE")
+    assert "ScalarIndexQuery" in dataset.scanner(filter="i = 1007").explain_plan()
+    assert dataset.to_table(filter="i = 1007")["i"].to_pylist() == [1007]
+    dataset.drop_index("i_idx")
     dataset.create_scalar_index("i", "ZONEMAP")
     assert dataset.to_table(filter="i = 7")["i"].to_pylist() == [7]
 
