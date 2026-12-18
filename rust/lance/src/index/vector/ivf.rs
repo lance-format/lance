@@ -6,7 +6,7 @@
 use super::builder::pipeline::{BuildInput, BuildOptions, VectorInput, build_ivf_index};
 use super::details::target_partition_size_from_details;
 use super::{
-    LogicalIvfView, derive_hnsw_params,
+    LogicalIvfView, VectorIndexParams, build_vector_index, derive_hnsw_params,
     pq::{PQIndex, build_pq_model},
     utils::{
         copy_valid_fsl_rows, field_path_is_nullable, filter_finite_training_data,
@@ -41,7 +41,7 @@ use arrow_array::{
     types::{ArrowPrimitiveType, Float16Type, Float32Type, Float64Type},
 };
 use arrow_buffer::MutableBuffer;
-use arrow_schema::{DataType, Schema};
+use arrow_schema::DataType;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::TryFutureExt;
 use futures::{
@@ -52,7 +52,7 @@ use lance_arrow::*;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{
-    Error, ROW_ID_FIELD, Result,
+    Error, Result,
     cache::{CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey, WeakLanceCache},
     utils::parse::parse_env_as_bool,
     utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS},
@@ -63,7 +63,6 @@ use lance_file::{
     format::MAGIC,
     reader::{FileReader as V2Reader, FileReaderOptions as V2ReaderOptions},
     versions as file_versions,
-    versions::v1::writer::{FileWriter as V1FileWriter, FileWriterOptions as V1FileWriterOptions},
     writer::{FileWriter as V2Writer, FileWriterOptions as V2WriterOptions},
 };
 use lance_index::metrics::MetricsCollector;
@@ -97,12 +96,9 @@ use lance_index::{
     vector::{
         Query, VectorIndex,
         hnsw::{HNSW, HNSWIndex, builder::HnswBuildParams},
-        ivf::{
-            IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset,
-            storage::IVF_PARTITION_KEY,
-        },
+        ivf::{IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset},
         pq::{PQBuildParams, ProductQuantizer},
-        quantizer::{Quantization, QuantizationMetadata, Quantizer, QuantizerStorage},
+        quantizer::{Quantization, Quantizer, QuantizerStorage},
         sq::{
             ScalarQuantizer,
             storage::{SQ_METADATA_KEY, ScalarQuantizationMetadata, ScalarQuantizationStorage},
@@ -131,7 +127,6 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::Serialize;
-use serde_json::json;
 use std::{
     any::Any,
     collections::{HashMap, HashSet},
@@ -842,9 +837,7 @@ pub(crate) async fn optimize_vector_indices(
             "optimizing vector index: the first index isn't IVF".to_string(),
         ))?;
     // Only the legacy IVF_PQ writer exists. Reject every other legacy
-    // sub-index before creating any output file: the HNSW partition writer
-    // rejects scalar quantization, so allowing it here would create empty
-    // index and auxiliary writers before failing.
+    // sub-index before creating any output file.
     if !first_idx.sub_index.as_any().is::<PQIndex>() {
         let (sub_index_type, quantization_type) = first_idx.sub_index.sub_index_type();
         // Retraining a released 0.11 HNSW_SQ segment fails while it scans the
@@ -2262,6 +2255,35 @@ pub async fn build_ivf_pq_index(
     Ok(vec![file])
 }
 
+/// Build an `IVF_HNSW_PQ` index under `uuid` without committing it.
+///
+/// This writes the current index format, not the v1 `(0, 2)` files this function
+/// used to produce.
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # use lance::index::DatasetIndexExt;
+/// # use lance::index::vector::VectorIndexParams;
+/// # use lance_index::IndexType;
+/// # use lance_index::vector::{hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams};
+/// # use lance_linalg::distance::MetricType;
+/// # async fn replacement(dataset: &mut Dataset) -> Result<()> {
+/// let params = VectorIndexParams::with_ivf_hnsw_pq_params(
+///     MetricType::L2,
+///     IvfBuildParams::new(16),
+///     HnswBuildParams::default(),
+///     PQBuildParams::new(8, 8),
+/// );
+/// dataset
+///     .create_index(&["vector"], IndexType::Vector, None, &params, false)
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+#[deprecated(
+    since = "17.0.0",
+    note = "Use `create_index` with `VectorIndexParams::with_ivf_hnsw_pq_params` instead"
+)]
 #[allow(clippy::too_many_arguments)]
 pub async fn build_ivf_hnsw_pq_index(
     dataset: &Dataset,
@@ -2273,34 +2295,23 @@ pub async fn build_ivf_hnsw_pq_index(
     hnsw_params: &HnswBuildParams,
     pq_params: &PQBuildParams,
 ) -> Result<()> {
-    let (ivf_model, pq) = build_ivf_model_and_pq(
-        dataset,
-        column,
+    let params = VectorIndexParams::with_ivf_hnsw_pq_params(
         metric_type,
-        ivf_params,
-        pq_params,
-        lance_index::progress::noop_progress(),
-    )
-    .await?;
-    let stream = scan_index_field_stream(dataset, column).await?;
-    let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
-
-    write_ivf_hnsw_file(
+        ivf_params.clone(),
+        hnsw_params.clone(),
+        pq_params.clone(),
+    );
+    build_vector_index(
         dataset,
         column,
         index_name,
         uuid,
-        ivf_model,
-        Quantizer::Product(pq),
-        metric_type,
-        hnsw_params,
-        stream,
-        precomputed_partitions,
-        ivf_params.shuffle_partition_batches,
-        ivf_params.shuffle_partition_concurrency,
-        ivf_params.precomputed_shuffle_buffers.clone(),
+        &params,
+        None,
+        lance_index::progress::noop_progress(),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 struct RemapPageTask {
@@ -2709,132 +2720,6 @@ pub async fn write_ivf_pq_file_from_existing_index(
     writer.write_magics(pos, 0, 1, MAGIC).await?;
     Writer::shutdown(writer.as_mut()).await?;
 
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_ivf_hnsw_file(
-    dataset: &Dataset,
-    column: &str,
-    _index_name: &str,
-    uuid: Uuid,
-    mut ivf: IvfModel,
-    quantizer: Quantizer,
-    distance_type: DistanceType,
-    hnsw_params: &HnswBuildParams,
-    stream: impl RecordBatchStream + Unpin + 'static,
-    precomputed_partitions: Option<HashMap<u64, u32>>,
-    shuffle_partition_batches: usize,
-    shuffle_partition_concurrency: usize,
-    precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
-) -> Result<()> {
-    let object_store = dataset.table_state.object_store.as_ref();
-    let path = dataset
-        .indices_dir()
-        .join(uuid.to_string())
-        .join(INDEX_FILE_NAME);
-    let writer = object_store.create(&path).await?;
-
-    let schema = lance_core::datatypes::Schema::try_from(HNSW::schema().as_ref())?;
-    let mut writer =
-        V1FileWriter::with_object_writer(writer, schema, &V1FileWriterOptions::default())?;
-    writer.add_metadata(
-        INDEX_METADATA_SCHEMA_KEY,
-        json!(IndexMetadata {
-            index_type: format!("IVF_HNSW_{}", quantizer.quantization_type()),
-            distance_type: distance_type.to_string(),
-        })
-        .to_string()
-        .as_str(),
-    );
-
-    let aux_path = dataset
-        .indices_dir()
-        .join(uuid.to_string())
-        .join(INDEX_AUXILIARY_FILE_NAME);
-    let aux_writer = object_store.create(&aux_path).await?;
-    let schema = Schema::new(vec![
-        ROW_ID_FIELD.clone(),
-        arrow_schema::Field::new(
-            quantizer.column(),
-            DataType::FixedSizeList(
-                Arc::new(arrow_schema::Field::new("item", DataType::UInt8, true)),
-                quantizer.code_dim() as i32,
-            ),
-            false,
-        ),
-    ]);
-    let schema = lance_core::datatypes::Schema::try_from(&schema)?;
-    let mut aux_writer =
-        V1FileWriter::with_object_writer(aux_writer, schema, &V1FileWriterOptions::default())?;
-    aux_writer.add_metadata(
-        INDEX_METADATA_SCHEMA_KEY,
-        json!(IndexMetadata {
-            index_type: quantizer.quantization_type().to_string(),
-            distance_type: distance_type.to_string(),
-        })
-        .to_string()
-        .as_str(),
-    );
-
-    // For PQ, we need to store the codebook
-    let quantization_metadata = match &quantizer {
-        Quantizer::Product(pq) => {
-            let codebook_tensor = pb::Tensor::try_from(&pq.codebook)?;
-            let codebook_pos = aux_writer.tell().await?;
-            aux_writer
-                .object_writer
-                .write_protobuf(&codebook_tensor)
-                .await?;
-
-            Some(QuantizationMetadata {
-                codebook_position: Some(codebook_pos),
-                ..Default::default()
-            })
-        }
-        _ => None,
-    };
-
-    aux_writer.add_metadata(
-        quantizer.metadata_key(),
-        quantizer
-            .metadata(quantization_metadata)?
-            .to_string()
-            .as_str(),
-    );
-
-    let start = std::time::Instant::now();
-    let num_partitions = ivf.num_partitions() as u32;
-
-    let (hnsw_metadata, aux_ivf) = builder::build_hnsw_partitions(
-        Arc::new(dataset.clone()),
-        &mut writer,
-        Some(&mut aux_writer),
-        stream,
-        column,
-        &mut ivf,
-        quantizer,
-        distance_type,
-        hnsw_params,
-        0..num_partitions,
-        precomputed_partitions,
-        shuffle_partition_batches,
-        shuffle_partition_concurrency,
-        precomputed_shuffle_buffers,
-    )
-    .await?;
-    info!("Built IVF partitions: {}s", start.elapsed().as_secs_f32());
-
-    // Add the metadata of HNSW partitions
-    let hnsw_metadata_json = json!(hnsw_metadata);
-    writer.add_metadata(IVF_PARTITION_KEY, &hnsw_metadata_json.to_string());
-
-    ivf.write(&mut writer).await?;
-    writer.finish().await?;
-
-    // Write the aux file
-    aux_ivf.write(&mut aux_writer).await?;
-    aux_writer.finish().await?;
     Ok(())
 }
 
@@ -6326,10 +6211,9 @@ mod tests {
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
     use crate::index::prefilter::DatasetPreFilter;
     use crate::index::vector::IndexFileVersion;
-    use crate::index::vector::details::vector_index_details_default;
-    use crate::index::{
-        DatasetIndexExt, loading::DatasetIndexInternalExt, vector::VectorIndexParams,
-    };
+    use crate::index::vector::StageParams;
+    use crate::index::vector::details::{vector_index_details, vector_index_details_default};
+    use crate::index::{DatasetIndexExt, IndexSegment, loading::DatasetIndexInternalExt};
     use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
 
     mod optimize;
@@ -10351,8 +10235,9 @@ mod tests {
         dists
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_create_ivf_hnsw_pq() {
+    async fn test_create_ivf_hnsw_pq(#[values(false, true)] deprecated_builder: bool) {
         let test_dir = TempStrDir::default();
         let test_uri = test_dir.as_str();
 
@@ -10422,10 +10307,52 @@ mod tests {
             pq_params,
         );
 
-        dataset
-            .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        if deprecated_builder {
+            let [
+                StageParams::Ivf(ivf),
+                StageParams::Hnsw(hnsw),
+                StageParams::PQ(pq),
+            ] = params.stages.as_slice()
+            else {
+                unreachable!("IVF_HNSW_PQ params have three stages")
+            };
+            let uuid = Uuid::new_v4();
+            #[allow(deprecated)]
+            build_ivf_hnsw_pq_index(
+                &dataset,
+                "vector",
+                "vector_idx",
+                uuid,
+                MetricType::L2,
+                ivf,
+                hnsw,
+                pq,
+            )
             .await
             .unwrap();
+            let segment = IndexSegment::new(
+                uuid,
+                dataset.table_state.fragment_bitmap.as_ref().clone(),
+                [dataset.schema().field("vector").unwrap().id],
+                Arc::new(vector_index_details(&params, None)),
+                crate::index::vector::vector_index_version_for(
+                    &dataset,
+                    params.index_type(),
+                    &params,
+                ) as i32,
+                dataset.version().version,
+                [],
+            );
+            dataset
+                .commit_existing_index_segments("vector_idx", "vector", vec![segment])
+                .await
+                .unwrap();
+        } else {
+            dataset
+                .create_index(&["vector"], IndexType::Vector, None, &params, false)
+                .await
+                .unwrap();
+        }
 
         let query = vector_array.value(0);
         let query = query.as_primitive::<Float32Type>();
