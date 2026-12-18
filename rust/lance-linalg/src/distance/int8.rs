@@ -635,7 +635,7 @@ mod tests {
         ] {
             let q = vec![i8::MIN; dim];
             let r_same = vec![i8::MIN; dim];
-            // Change the sign on the tail chunk so dropping or mis-accumulating
+            // Change the sign on the tail chunk so dropping or incorrectly accumulating
             // the final chunk alters the cosine angle as well as Dot and L2.
             let mut r_mixed_tail = vec![i8::MAX; dim];
             let tail_start = (dim / 2).min(I8_I32_ACCUMULATOR_MAX_LEN);
