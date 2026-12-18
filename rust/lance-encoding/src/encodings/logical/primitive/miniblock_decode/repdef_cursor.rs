@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use lance_core::Result;
+
 use super::{DecodeMiniBlockTask, PreambleAction};
 
 #[derive(Debug, Clone, Copy)]
@@ -132,9 +134,9 @@ impl ChunkRepDefCursor {
         rep: Option<&[u16]>,
         def: Option<&[u16]>,
         preamble_action: PreambleAction,
-    ) -> (Range<u64>, Range<u64>) {
+    ) -> Result<(Range<u64>, Range<u64>)> {
         let Some(rep) = rep else {
-            return (range.clone(), range);
+            return Ok((range.clone(), range));
         };
 
         let fallback = || {
@@ -174,10 +176,10 @@ impl ChunkRepDefCursor {
         // cursor, matching `DecodeMiniBlockTask::map_range`.
         if range.start == range.end {
             debug_assert!(ready.items_in_preamble <= self.total_items);
-            return (
+            return Ok((
                 ready.items_in_preamble..ready.items_in_preamble,
                 ready.first_row_start as u64..ready.first_row_start as u64,
-            );
+            ));
         }
 
         // Fall back on reversed, non-monotonic, or already-exhausted cursor positions.
@@ -213,7 +215,7 @@ impl ChunkRepDefCursor {
         let end_level = ready.level_idx as u64;
 
         debug_assert!(end_item <= self.total_items);
-        (start_item..end_item, start_level..end_level)
+        Ok((start_item..end_item, start_level..end_level))
     }
 
     fn init_state(&self, rep: &[u16], def: Option<&[u16]>) -> CursorState {

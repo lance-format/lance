@@ -81,6 +81,34 @@ impl LanceEncodingsIo {
         self
     }
 
+    /// Rejects a range before any buffer is sized from it.
+    ///
+    /// Ranges are computed from offsets and sizes stored in the file, so a
+    /// corrupt file can describe a range far past its end. Splitting or reading
+    /// such a range would allocate in proportion to the claimed size.
+    fn check_range(&self, range: &std::ops::Range<u64>) -> lance_core::Result<()> {
+        if range.start > range.end {
+            return Err(lance_core::Error::invalid_input(format!(
+                "Invalid read range {}..{}: start is after end",
+                range.start, range.end
+            )));
+        }
+        // Empty ranges schedule no I/O, so where they point does not matter.
+        if let Some(file_size) = self.scheduler.file_size()
+            && range.end > file_size
+            && !range.is_empty()
+        {
+            return Err(lance_core::Error::corrupt_file(
+                self.scheduler.reader().path().clone(),
+                format!(
+                    "read range {}..{} extends past the end of the file ({file_size} bytes)",
+                    range.start, range.end
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn effective_read_chunk_size(&self) -> u64 {
         match self.read_chunk_size {
             Some(size) if self.scheduler.is_direct_io() => size.max(self.scheduler.max_iop_size()),
@@ -154,14 +182,8 @@ impl EncodingsIo for LanceEncodingsIo {
     ) -> lance_encoding::SubmittedIoRequest {
         let read_chunk_size = self.effective_read_chunk_size();
         for range in &ranges {
-            if range.start > range.end {
-                return lance_encoding::SubmittedIoRequest::Ready(
-                    Err(lance_core::Error::invalid_input(format!(
-                        "Invalid read range {}..{}: start is after end",
-                        range.start, range.end
-                    ))),
-                    None,
-                );
+            if let Err(err) = self.check_range(range) {
+                return lance_encoding::SubmittedIoRequest::Ready(Err(err), None);
             }
             // Empty ranges skip the I/O layer in submit_request (avoiding
             // coalescing across out-of-bounds empty ranges like [99..100, 101..101]),
@@ -188,12 +210,8 @@ impl EncodingsIo for LanceEncodingsIo {
         ranges: Vec<std::ops::Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, lance_core::Result<Vec<bytes::Bytes>>> {
-        if let Some(invalid) = ranges.iter().find(|range| range.start > range.end) {
-            return futures::future::ready(Err(lance_core::Error::invalid_input(format!(
-                "Invalid read range {}..{}: start is after end",
-                invalid.start, invalid.end
-            ))))
-            .boxed();
+        if let Err(err) = ranges.iter().try_for_each(|range| self.check_range(range)) {
+            return futures::future::ready(Err(err)).boxed();
         }
         let mut split_ranges = Vec::new();
         let mut split_indices = Vec::new(); // Track which original range each split came from
@@ -331,6 +349,47 @@ mod tests {
                 "range {range:?}"
             );
         }
+    }
+
+    // Ranges come from file contents, so one past the end of the file must fail
+    // before it is split into chunks or sized into a buffer.
+    #[rstest]
+    #[case::small(90..101)]
+    #[case::huge(0..(1 << 62))]
+    #[tokio::test]
+    async fn test_read_past_end_of_file_is_rejected(
+        #[case] range: std::ops::Range<u64>,
+        #[values(false, true)] sync: bool,
+    ) {
+        let fs = FsFixture::default();
+        fs.object_store.put(&fs.tmp_path, &[0; 100]).await.unwrap();
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let io = LanceEncodingsIo::new(scheduler).with_read_chunk_size(16);
+
+        let ranges = vec![0..10, range];
+        let result = if sync {
+            match io.submit_request_or_sync(ranges, 0) {
+                lance_encoding::SubmittedIoRequest::Ready(res, _guard) => res,
+                lance_encoding::SubmittedIoRequest::Pending(fut) => fut.await,
+            }
+        } else {
+            io.submit_request(ranges, 0).await
+        };
+        let error = result.expect_err("a range past the end of the file must be rejected");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("past the end of the file (100 bytes)"),
+            "unexpected error: {error}"
+        );
     }
 
     // A 32 MiB read (a Lance 2.0 page) is split into 8 MiB chunks, then 16 MiB

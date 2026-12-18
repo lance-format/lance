@@ -1568,6 +1568,7 @@ impl ScanScheduler {
         let max_iop_size = self.object_store.max_iop_size();
         Ok(FileScheduler {
             reader: reader.into(),
+            file_size: Some(file_size_bytes),
             block_size,
             has_explicit_block_size: self.object_store.has_explicit_block_size(),
             root: self.clone(),
@@ -1625,6 +1626,7 @@ impl ScanScheduler {
     pub fn open_reader(self: &Arc<Self>, reader: Arc<dyn Reader>) -> FileScheduler {
         FileScheduler {
             reader,
+            file_size: None,
             block_size: self.object_store.block_size() as u64,
             has_explicit_block_size: self.object_store.has_explicit_block_size(),
             root: self.clone(),
@@ -1933,6 +1935,8 @@ impl Drop for ScanScheduler {
 #[derive(Clone, Debug)]
 pub struct FileScheduler {
     reader: Arc<dyn Reader>,
+    /// Size of the file in bytes, when it was known at open.
+    file_size: Option<u64>,
     root: Arc<ScanScheduler>,
     block_size: u64,
     has_explicit_block_size: bool,
@@ -2983,6 +2987,15 @@ impl FileScheduler {
     /// which either aren't IOPS or we don't throttle
     pub fn reader(&self) -> &Arc<dyn Reader> {
         &self.reader
+    }
+
+    /// Size of the file in bytes, if it was known when the file was opened.
+    ///
+    /// Files opened with [`ScanScheduler::open_file`] always know their size;
+    /// [`ScanScheduler::open_reader`] and [`ScanScheduler::open_file_for_ranges`]
+    /// do not probe it.
+    pub fn file_size(&self) -> Option<u64> {
+        self.file_size
     }
 
     /// Largest single read this scheduler issues; larger requests are split.
