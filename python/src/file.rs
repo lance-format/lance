@@ -467,25 +467,36 @@ pub async fn object_store_from_uri_or_path_with_provider(
 
 /// The path of `location` relative to `base_path`, as the session's methods take it.
 ///
-/// Object store paths percent-encode characters such as `#` and `%` in each
-/// part, while the session's methods encode the paths they are given. Decoding
-/// the parts lets a listed path be passed back to them.
+/// The session's methods encode the paths they are given with `Path::from`,
+/// which percent-encodes characters such as `#` and `%` in each part. The
+/// decoded parts are returned only when that encoding maps them back to
+/// `location`. Otherwise, as for a file created outside the session with a
+/// literal escape such as `a%2Fb`, decoding could name a different object, so
+/// the encoded path is returned unchanged.
 fn relative_display_path(location: &Path, base_path: &Path) -> PyResult<String> {
-    let relative_parts = location.prefix_match(base_path).ok_or_else(|| {
-        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-            "Path '{}' does not start with base path '{}'",
-            location.as_ref(),
-            base_path.as_ref()
-        ))
-    })?;
-    Ok(relative_parts
-        .map(|part| {
-            percent_decode_str(part.as_ref())
-                .decode_utf8_lossy()
-                .into_owned()
-        })
-        .collect::<Vec<_>>()
-        .join("/"))
+    let relative_parts = location
+        .prefix_match(base_path)
+        .ok_or_else(|| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "Path '{}' does not start with base path '{}'",
+                location.as_ref(),
+                base_path.as_ref()
+            ))
+        })?
+        .collect::<Vec<_>>();
+    let decoded = relative_parts
+        .iter()
+        .map(|part| percent_decode_str(part.as_ref()).decode_utf8().ok())
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("/"));
+    if let Some(decoded) = decoded
+        && Path::from(decoded.as_str())
+            .parts()
+            .eq(relative_parts.iter().cloned())
+    {
+        return Ok(decoded);
+    }
+    Ok(Path::from_iter(relative_parts).as_ref().to_string())
 }
 
 #[pyclass]
@@ -696,13 +707,12 @@ impl LanceFileSession {
                 self.base_path.clone()
             };
 
-            // The Python API returns display paths relative to the session.
+            // The outer store restores listed files to the paths that reopen them;
+            // the inner OpenDAL store can return decoded display names instead.
             let result = self
                 .object_store
-                .inner
                 .list_with_delimiter(Some(&list_path))
                 .await
-                .map_err(lance_core::Error::from)
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e)))?;
 
             let relativize = |location: &Path| relative_display_path(location, &self.base_path);

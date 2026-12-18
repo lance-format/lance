@@ -970,6 +970,24 @@ def test_session_list_returns_usable_paths(tmp_path):
     assert session.list_with_delimiter("d[0]").objects == ["d[0]/e~f.lance"]
 
 
+def test_session_list_keeps_literal_escapes(tmp_path):
+    # A file created outside the session with a literal escape in its name has
+    # no session path, so it is listed in its stored form rather than decoded
+    # to the path of the nested file `a/b.lance`.
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "b.lance").write_bytes(b"nested")
+    (tmp_path / "a%2Fb.lance").write_bytes(b"literal")
+    session = LanceFileSession(str(tmp_path))
+
+    assert session.list_with_delimiter().objects == ["a%2Fb.lance"]
+    assert sorted(session.list()) == ["a%2Fb.lance", "a/b.lance"]
+    assert not session.contains("a%2Fb.lance")
+    with pytest.raises(OSError, match="not found"):
+        session.delete_file("a%2Fb.lance")
+    assert (tmp_path / "a" / "b.lance").read_bytes() == b"nested"
+    assert (tmp_path / "a%2Fb.lance").read_bytes() == b"literal"
+
+
 def test_session_contains(tmp_path):
     """Test that LanceFileSession.contains() works correctly"""
     session = LanceFileSession(str(tmp_path))
