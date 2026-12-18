@@ -1226,6 +1226,23 @@ def test_index_with_nans(tmp_path, index_file_version):
     validate_vector_index(dataset, "vector", sample_size=16)
 
 
+@pytest.mark.parametrize("sample_size", [None, 4])
+def test_validate_vector_index_does_not_read_payload(tmp_path, sample_size):
+    rng = np.random.default_rng(42)
+    count, width = 16, 128 * 1024
+    vectors = rng.standard_normal((count, 8)).astype(np.float32)
+    table = vec_to_table(vectors).append_column(
+        "payload", pa.array([rng.bytes(width) for _ in range(count)])
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+
+    dataset.io_stats_incremental()
+    validate_vector_index(dataset, "vector", sample_size=sample_size)
+    # The vector and index reads together are smaller than even one payload row.
+    assert dataset.io_stats_incremental().read_bytes < width
+
+
 def test_validate_vector_index_dot_metric(tmp_path):
     # The dot distance of a vector to itself is 1 - |v|^2, so an exact index
     # must still pass the in-sample check.
