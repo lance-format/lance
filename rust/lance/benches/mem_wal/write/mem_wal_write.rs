@@ -613,6 +613,7 @@ fn bench_lance_memwal_write(c: &mut Criterion) {
                                         .unwrap_or(default_config.max_wal_buffer_size),
                                     max_wal_flush_interval: max_flush_interval
                                         .unwrap_or(default_config.max_wal_flush_interval),
+                                    wal_compression: default_config.wal_compression,
                                     max_memtable_size: max_memtable_size
                                         .unwrap_or(default_config.max_memtable_size),
                                     max_memtable_rows: default_config.max_memtable_rows,
@@ -621,6 +622,8 @@ fn bench_lance_memwal_write(c: &mut Criterion) {
                                         .manifest_scan_batch_size,
                                     max_unflushed_memtable_bytes: default_config
                                         .max_unflushed_memtable_bytes,
+                                    max_concurrent_memtable_flushes: default_config
+                                        .max_concurrent_memtable_flushes,
                                     backpressure_log_interval: default_config
                                         .backpressure_log_interval,
                                     stats_log_interval: default_config.stats_log_interval,

@@ -15,9 +15,11 @@ use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_core::cache::LanceCache;
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::deletion::DeletionVector;
+use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, Result};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::ConcreteFileVersion;
+use lance_file::writer::FileWriterOptions;
 use lance_index::mem_wal::{ShardManifest, SsTable};
 use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
@@ -26,6 +28,7 @@ use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::io::deletion::write_deletion_file;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
+use tokio::sync::{OnceCell, watch};
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
@@ -38,7 +41,9 @@ use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
 use crate::dataset::mem_wal::scanner::exec::{compute_pk_hash, validate_pk_types};
-use crate::dataset::mem_wal::util::{derived_store_params, generate_random_hash, sstable_path};
+use crate::dataset::mem_wal::util::{
+    derived_store_params, generate_random_hash, shard_base_path, sstable_path,
+};
 use crate::dataset::write::InsertBuilder;
 use crate::index::CreateIndexBuilder;
 use crate::index::memory_progress::observing_progress;
@@ -95,6 +100,9 @@ pub struct MemTableFlusher {
     /// Session for those opens, sharing the base's store registry. `None` opens
     /// with a fresh session.
     session: Option<Arc<Session>>,
+    /// The store generations are written through, held so the session's
+    /// registry, which keeps stores only weakly, reuses it across flushes.
+    generation_store: Arc<OnceCell<Arc<ObjectStore>>>,
 }
 
 /// What a flushed generation holds, for the manifest entry recording it.
@@ -145,6 +153,43 @@ impl FlushedSize {
     }
 }
 
+/// The commit of the generation flushed just before this one.
+///
+/// A flush that has a predecessor writes its data, index, and filter files
+/// while the predecessor is still flushing, and waits for it only before
+/// committing the shard manifest, so generations still commit in order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PredecessorCommit(Option<watch::Receiver<Option<bool>>>);
+
+impl PredecessorCommit {
+    /// `committed` turns to `Some(true)` when the predecessor commits and to
+    /// `Some(false)` when it fails; a dropped sender also counts as a failure.
+    pub(crate) fn new(committed: Option<watch::Receiver<Option<bool>>>) -> Self {
+        Self(committed)
+    }
+
+    /// Whether a predecessor exists and has not failed. One that committed
+    /// after the cached manifest was read also counts.
+    fn may_commit_first(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|committed| *committed.borrow() != Some(false))
+    }
+
+    async fn wait(&self) -> Result<()> {
+        let Some(committed) = &self.0 else {
+            return Ok(());
+        };
+        let mut committed = committed.clone();
+        match committed.wait_for(Option::is_some).await {
+            Ok(outcome) if *outcome == Some(true) => Ok(()),
+            _ => Err(Error::internal(
+                "an earlier MemTable generation failed to flush",
+            )),
+        }
+    }
+}
+
 /// Rows per training batch handed to an index builder at flush.
 const TRAINING_BATCH_SIZE: usize = 8192;
 
@@ -169,7 +214,41 @@ impl MemTableFlusher {
             warmer: None,
             store_params: None,
             session: None,
+            generation_store: Arc::default(),
         }
+    }
+
+    /// Resolve and hold the store generations are written through.
+    ///
+    /// Without a held reference every flush builds a new client and fetches
+    /// credentials again. The first call also makes one request, so the
+    /// credentials and a connection are ready before the first flush needs
+    /// them. A no-op without a session, whose writes use a fresh registry.
+    pub(crate) async fn warm_generation_store(&self) -> Result<()> {
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        self.generation_store
+            .get_or_try_init(|| async {
+                let shard_path = shard_base_path(&self.base_path, &self.dir_id, &self.shard_id);
+                let params = self
+                    .store_params
+                    .as_ref()
+                    .map(derived_store_params)
+                    .unwrap_or_default();
+                let (store, path) = ObjectStore::from_uri_and_params(
+                    session.store_registry(),
+                    &self.path_to_uri(&shard_path),
+                    &params,
+                )
+                .await?;
+                if let Err(error) = store.exists(&path).await {
+                    debug!("warming the MemWAL generation store failed: {error}");
+                }
+                Ok::<_, Error>(store)
+            })
+            .await?;
+        Ok(())
     }
 
     /// Attach the warmer fired pre-commit for each new generation.
@@ -325,11 +404,30 @@ impl MemTableFlusher {
         covered_wal_entry_position: u64,
         durable: usize,
     ) -> Result<FlushResult> {
+        self.flush_after(
+            memtable,
+            epoch,
+            covered_wal_entry_position,
+            durable,
+            &PredecessorCommit::default(),
+        )
+        .await
+    }
+
+    /// [`Self::flush`], committing only after `predecessor` commits.
+    pub(crate) async fn flush_after(
+        &self,
+        memtable: &MemTable,
+        epoch: u64,
+        covered_wal_entry_position: u64,
+        durable: usize,
+        predecessor: &PredecessorCommit,
+    ) -> Result<FlushResult> {
         let scope = OperationScope::start(ObservedOperation::MemWalFlush, || None)?;
         let stages = scope.stages();
         self.manifest_store.check_fenced(epoch).await?;
         if let Some(published) = self
-            .already_published(memtable, covered_wal_entry_position)
+            .already_published(memtable, covered_wal_entry_position, predecessor)
             .await?
         {
             scope.finish();
@@ -359,9 +457,11 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
+        // The primary-key dedup sidecar is required on the plain-flush path
+        // too: the LSM scanner opens it to dedup the generation.
         let write_stage = stages.start("write_fragments");
         let (rows_flushed, deleted, dataset) = self
-            .write_data_file(
+            .write_data_and_sidecars(
                 &gen_path,
                 memtable,
                 preassigned_data_file_name.as_deref(),
@@ -372,18 +472,6 @@ impl MemTableFlusher {
         write_stage.complete();
 
         let finalize_stage = stages.start("finalize");
-        let bloom_path = gen_path.clone().join("bloom_filter.bin");
-        self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
-            .await?;
-
-        let index_stage = stages.start("build_indices");
-        // Write the standalone primary-key dedup sidecar. A primary key needs
-        // no secondary index, so this is required on the plain-flush path too —
-        // the LSM scanner opens it to dedup the generation. (`flush_with_indexes`
-        // writes it on the indexed path.) No-op when the memtable has no PK.
-        self.create_pk_index(&gen_path, memtable.indexes()).await?;
-        index_stage.complete();
-
         self.finalize_generation(&dataset, &deleted, None, epoch, memtable.target().is_some())
             .await?;
         finalize_stage.complete();
@@ -391,6 +479,10 @@ impl MemTableFlusher {
         // Warm before commit (zero cold window); no-op without a warmer.
         let warm_uri = self.path_to_uri(&gen_path);
         self.warm_generation(&warm_uri, &stages).await;
+
+        let wait_stage = stages.start("wait_predecessor");
+        predecessor.wait().await?;
+        wait_stage.complete();
 
         let commit_stage = stages.start("commit");
         let new_manifest = self
@@ -415,6 +507,48 @@ impl MemTableFlusher {
             rows_flushed,
             covered_wal_entry_position,
         })
+    }
+
+    /// Write the generation's data file, its Bloom filter, and its standalone
+    /// primary-key dedup index (a sidecar the block-list opens by path, not a
+    /// manifest index).
+    ///
+    /// The sidecars read only the memtable, so they upload while the data file
+    /// does. A reserved target can be shared with another writer epoch, so its
+    /// sidecars still wait for the data file and a fence check. Both sidecars
+    /// run to completion even when one fails, so neither is left half-written.
+    async fn write_data_and_sidecars(
+        &self,
+        gen_path: &Path,
+        memtable: &MemTable,
+        preassigned_data_file_name: Option<&str>,
+        epoch: u64,
+        has_nested_btree: bool,
+    ) -> Result<(usize, RoaringBitmap, Dataset)> {
+        let bloom_path = gen_path.clone().join("bloom_filter.bin");
+        let sidecars = async {
+            let (bloom, pk_index) = tokio::join!(
+                self.write_bloom_filter(&bloom_path, memtable.bloom_filter()),
+                self.create_pk_index(gen_path, memtable.indexes()),
+            );
+            pk_index?;
+            bloom
+        };
+        let data = self.write_data_file(
+            gen_path,
+            memtable,
+            preassigned_data_file_name,
+            epoch,
+            has_nested_btree,
+        );
+        if memtable.target().is_none() {
+            let (written, ()) = tokio::try_join!(data, sidecars)?;
+            return Ok(written);
+        }
+        let written = data.await?;
+        self.manifest_store.check_fenced(epoch).await?;
+        sidecars.await?;
+        Ok(written)
     }
 
     /// Write the data file in insert (forward) order.
@@ -464,9 +598,9 @@ impl MemTableFlusher {
         }
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
 
-        // Build the deletion vector before `batches` is moved into the writer.
+        // Build the deletion vector on a CPU thread while the data file is written.
         let deleted = if pk_columns.is_empty() {
-            RoaringBitmap::new()
+            None
         } else {
             let schema = batches[0].schema();
             // Match the read-path contract (create_dedup_plan): unsupported PK
@@ -484,7 +618,16 @@ impl MemTableFlusher {
                     })
                 })
                 .collect::<Result<Vec<usize>>>()?;
-            compute_dedup_deletions(&batches, &pk_indices)
+            let batches = batches.clone();
+            Some(spawn_cpu(move || {
+                Ok::<_, Error>(compute_dedup_deletions(&batches, &pk_indices))
+            }))
+        };
+        let deleted = async move {
+            match deleted {
+                Some(task) => task.await,
+                None => Ok(RoaringBitmap::new()),
+            }
         };
 
         let uri = self.path_to_uri(path);
@@ -510,7 +653,7 @@ impl MemTableFlusher {
                             )
                             .await?;
                         }
-                        return Ok((total_rows, deleted, dataset));
+                        return Ok((total_rows, deleted.await?, dataset));
                     }
                     let physical_rows = dataset
                         .manifest()
@@ -552,7 +695,7 @@ impl MemTableFlusher {
                 .await?
             }
         };
-        Ok((total_rows, deleted, dataset))
+        Ok((total_rows, deleted.await?, dataset))
     }
 
     async fn write_generation(
@@ -571,6 +714,16 @@ impl MemTableFlusher {
         // that the dense HNSW graph List columns overflow at scale).
         let write_params = WriteParams {
             max_rows_per_file: u32::MAX as usize,
+            // The memtable holds its batches in memory until the flush
+            // completes, so the writer keeps them instead of copying and
+            // encodes the pages of different batches and columns in parallel.
+            file_writer_options: Some(FileWriterOptions {
+                // One batch per compute thread keeps every thread encoding while
+                // bounding the encoded pages held before they are written.
+                encode_ahead_batches: Some(get_num_compute_intensive_cpus()),
+                keep_original_array: Some(true),
+                ..Default::default()
+            }),
             data_storage_version: Some(storage_version.to_selector()),
             // Write the generation through the base's store params + session so it
             // uses the same store the base was opened with. Adapted for the
@@ -580,6 +733,7 @@ impl MemTableFlusher {
             session: self.session.clone(),
             ..Default::default()
         };
+        self.warm_generation_store().await?;
         // The batches carry the base table's field ids and the new table keeps
         // them, however large: reads and the merge into base find columns by id.
         let mut builder = InsertBuilder::new(uri)
@@ -708,11 +862,32 @@ impl MemTableFlusher {
         covered_wal_entry_position: u64,
         durable: usize,
     ) -> Result<FlushResult> {
+        Box::pin(self.flush_with_indexes_after(
+            memtable,
+            epoch,
+            index_specs,
+            covered_wal_entry_position,
+            durable,
+            &PredecessorCommit::default(),
+        ))
+        .await
+    }
+
+    /// [`Self::flush_with_indexes`], committing only after `predecessor` commits.
+    pub(crate) async fn flush_with_indexes_after(
+        &self,
+        memtable: &MemTable,
+        epoch: u64,
+        index_specs: &[MemIndexSpec],
+        covered_wal_entry_position: u64,
+        durable: usize,
+        predecessor: &PredecessorCommit,
+    ) -> Result<FlushResult> {
         let scope = OperationScope::start(ObservedOperation::MemWalFlush, || None)?;
         let stages = scope.stages();
         self.manifest_store.check_fenced(epoch).await?;
         if let Some(published) = self
-            .already_published(memtable, covered_wal_entry_position)
+            .already_published(memtable, covered_wal_entry_position, predecessor)
             .await?
         {
             scope.finish();
@@ -747,7 +922,7 @@ impl MemTableFlusher {
             .any(|spec| (spec.params.as_ref() as &dyn Any).is::<NestedBTree>());
         let write_stage = stages.start("write_fragments");
         let (total_rows, deleted, dataset) = self
-            .write_data_file(
+            .write_data_and_sidecars(
                 &gen_path,
                 memtable,
                 preassigned_data_file_name.as_deref(),
@@ -786,15 +961,9 @@ impl MemTableFlusher {
             "created indexes on SSTable"
         );
 
-        // Write the standalone primary-key dedup index (sidecar, not a manifest
-        // index — the block-list opens it directly by path).
-        self.create_pk_index(&gen_path, memtable.indexes()).await?;
         index_stage.complete();
 
         let finalize_stage = stages.start("finalize");
-        let bloom_path = gen_path.clone().join("bloom_filter.bin");
-        self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
-            .await?;
         self.finalize_generation(
             &dataset,
             &deleted,
@@ -808,6 +977,10 @@ impl MemTableFlusher {
         // Warm before commit (zero cold window); no-op without a warmer.
         let warm_uri = self.path_to_uri(&gen_path);
         self.warm_generation(&warm_uri, &stages).await;
+
+        let wait_stage = stages.start("wait_predecessor");
+        predecessor.wait().await?;
+        wait_stage.complete();
 
         let commit_stage = stages.start("commit");
         let new_manifest = self
@@ -966,13 +1139,15 @@ impl MemTableFlusher {
     /// The flush result if `memtable`'s generation is already published, `None`
     /// if it is next to publish.
     ///
-    /// Errors when an earlier generation is unpublished: publishing would move
-    /// the replay position past its WAL entries. Reads the cached manifest, so
+    /// Errors when an earlier generation is unpublished and no `predecessor`
+    /// will commit it first: publishing would move the replay position past its
+    /// WAL entries. Reads the cached manifest, so
     /// call after `check_fenced` refreshes it.
     async fn already_published(
         &self,
         memtable: &MemTable,
         covered_wal_entry_position: u64,
+        predecessor: &PredecessorCommit,
     ) -> Result<Option<FlushResult>> {
         let generation = memtable.generation();
         let manifest = self.manifest_store.latest().await?.ok_or_else(|| {
@@ -983,6 +1158,8 @@ impl MemTableFlusher {
         })?;
         match manifest.current_generation.cmp(&generation) {
             std::cmp::Ordering::Equal => Ok(None),
+            // An earlier generation still flushing commits first.
+            std::cmp::Ordering::Less if predecessor.may_commit_first() => Ok(None),
             std::cmp::Ordering::Less => Err(Error::internal(format!(
                 "MemTable generation {generation} cannot flush before generation {} of shard {}, \
                  which has not flushed",
@@ -1537,6 +1714,94 @@ mod tests {
         let published = manifest_store.latest().await.unwrap().unwrap();
         let again = flusher.flush(&first, epoch, 1, durable).await.unwrap();
         assert_eq!(again.sstable, published.sstables[0]);
+        assert_eq!(manifest_store.latest().await.unwrap().unwrap(), published);
+    }
+
+    /// A generation flushed behind a pending predecessor writes its files,
+    /// then commits only after the predecessor, and never after a failed one.
+    #[tokio::test]
+    async fn a_flush_behind_a_predecessor_commits_after_it() {
+        let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+        let shard_id = Uuid::new_v4();
+        let manifest_store = Arc::new(ShardManifestStore::new(
+            store.clone(),
+            &base_path,
+            "",
+            shard_id,
+            2,
+        ));
+        let (epoch, _manifest) = manifest_store.claim_epoch(0).await.unwrap();
+        let flusher = Arc::new(MemTableFlusher::new(
+            store.clone(),
+            base_path,
+            base_uri,
+            "",
+            shard_id,
+            manifest_store.clone(),
+        ));
+        let schema = create_test_schema();
+        let mut first = MemTable::new(schema.clone(), 1, vec![]).unwrap();
+        let durable = first.insert(create_test_batch(&schema, 10)).await.unwrap() + 1;
+        let mut second = MemTable::new(schema.clone(), 2, vec![]).unwrap();
+        second.insert(create_test_batch(&schema, 10)).await.unwrap();
+        let mut third = MemTable::new(schema.clone(), 3, vec![]).unwrap();
+        third.insert(create_test_batch(&schema, 10)).await.unwrap();
+
+        let (first_tx, first_rx) = watch::channel(None);
+        let second_flush = tokio::spawn({
+            let flusher = flusher.clone();
+            async move {
+                flusher
+                    .flush_after(
+                        &second,
+                        epoch,
+                        2,
+                        durable,
+                        &PredecessorCommit::new(Some(first_rx)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!second_flush.is_finished());
+        assert_eq!(
+            manifest_store
+                .latest()
+                .await
+                .unwrap()
+                .unwrap()
+                .current_generation,
+            1
+        );
+
+        flusher.flush(&first, epoch, 1, durable).await.unwrap();
+        first_tx.send_replace(Some(true));
+        second_flush.await.unwrap().unwrap();
+        let published = manifest_store.latest().await.unwrap().unwrap();
+        assert_eq!(published.current_generation, 3);
+        assert_eq!(
+            published
+                .sstables
+                .iter()
+                .map(|sstable| sstable.generation)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(published.replay_after_wal_entry_position, 2);
+
+        let (failed_tx, failed_rx) = watch::channel(None);
+        failed_tx.send_replace(Some(false));
+        let refused = flusher
+            .flush_after(
+                &third,
+                epoch,
+                3,
+                durable,
+                &PredecessorCommit::new(Some(failed_rx)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::Internal { .. }), "{refused}");
         assert_eq!(manifest_store.latest().await.unwrap().unwrap(), published);
     }
 

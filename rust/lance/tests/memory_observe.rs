@@ -164,7 +164,9 @@ const OPERATIONS: &[(&str, Option<&str>, usize, usize)] = &[
 /// an `optimize_indices` with nothing to do still runs its stages around an
 /// empty plan. A warm that fails starts its stage and never completes it,
 /// while its flush still commits. A flush attempt that fails to write its
-/// generation starts `write_fragments` and never completes it.
+/// generation starts `write_fragments` and never completes it. Only the two
+/// flushes that maintain an index build one in `build_indices`; a plain flush
+/// uploads its primary-key sidecar within `write_fragments`.
 const MAINTENANCE_STAGES: &[(&str, &str, usize, usize)] = &[
     ("compaction", "rewrite_files", 4, 4),
     ("compaction", "reserve_fragments", 4, 4),
@@ -175,8 +177,9 @@ const MAINTENANCE_STAGES: &[(&str, &str, usize, usize)] = &[
     ("optimize_indices", "merge_segments", 7, 7),
     ("optimize_indices", "commit", 5, 4),
     ("mem_wal_flush", "write_fragments", 8, 7),
-    ("mem_wal_flush", "build_indices", 7, 7),
+    ("mem_wal_flush", "build_indices", 2, 2),
     ("mem_wal_flush", "finalize", 7, 7),
+    ("mem_wal_flush", "wait_predecessor", 7, 7),
     ("mem_wal_flush", "warm", 2, 1),
     ("mem_wal_flush", "commit", 7, 7),
 ];

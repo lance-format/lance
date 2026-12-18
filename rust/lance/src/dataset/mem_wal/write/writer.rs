@@ -17,6 +17,7 @@ use arrow_schema::{DataType, Schema as ArrowSchema};
 use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
+use lance_core::utils::tokio::spawn;
 use lance_core::{Error, FenceReason, Result};
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStore;
@@ -961,6 +962,9 @@ impl SharedWriterState {
         if size_trigger {
             state.last_wal_flush_trigger_time = now;
         }
+        if !self.wal_flusher.claim_pending_trigger() {
+            return;
+        }
 
         let _ = self.wal_flush_tx.send(TriggerWalFlush {
             source: WalFlushSource::NextPending,
@@ -1291,19 +1295,22 @@ impl ShardWriter {
             .wal_entry_position_last_seen
             .max(manifest.replay_after_wal_entry_position)
             .saturating_add(1);
-        let wal_appender = Arc::new(WalAppender::with_claimed_epoch(
-            object_store.clone(),
-            base_path.clone(),
-            &config.dir_id,
-            shard_id,
-            manifest_store.clone(),
-            epoch,
-            position_hint_seed,
-            WalRetryConfig {
-                max_retries: config.max_wal_persist_retries,
-                base_delay: config.wal_persist_retry_base_delay,
-            },
-        ));
+        let wal_appender = Arc::new(
+            WalAppender::with_claimed_epoch(
+                object_store.clone(),
+                base_path.clone(),
+                &config.dir_id,
+                shard_id,
+                manifest_store.clone(),
+                epoch,
+                position_hint_seed,
+                WalRetryConfig {
+                    max_retries: config.max_wal_persist_retries,
+                    base_delay: config.wal_persist_retry_base_delay,
+                },
+            )
+            .with_compression(config.wal_compression),
+        );
 
         // Fence the predecessor before replay (see `write_fence_sentinel`).
         // Epoch 1 is a fresh shard with no predecessor to fence.
@@ -1428,6 +1435,12 @@ impl ShardWriter {
             .with_storage_context(config.store_params.clone(), config.session.clone())
             .with_base_dataset(base_dataset),
         );
+        let warming = flusher.clone();
+        spawn(async move {
+            if let Err(error) = warming.warm_generation_store().await {
+                debug!("could not warm the MemWAL generation store: {error}");
+            }
+        });
 
         // Replay any WAL entries written after the last successfully-flushed
         // SSTable, flushing frozen memtables to Lance SSTables as the batch
@@ -1562,7 +1575,8 @@ impl ShardWriter {
             config.observer.clone(),
             config.frozen_memtable_grace,
             stop_flush_retries.clone(),
-        );
+        )
+        .with_max_concurrent_flushes(config.max_concurrent_memtable_flushes);
         task_executor.add_handler(
             "memtable_flusher".to_string(),
             Box::new(memtable_handler),
@@ -2190,6 +2204,9 @@ impl ShardWriter {
         if time_trigger || size_trigger {
             if size_trigger {
                 t.last_wal_flush_trigger_time = now;
+            }
+            if !self.wal_flusher.claim_pending_trigger() {
+                return;
             }
             let _ = wal_flush_tx.send(TriggerWalFlush {
                 source: WalFlushSource::NextPending,
