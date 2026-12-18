@@ -1070,7 +1070,7 @@ impl ListElementIndex {
             })
             .collect::<Result<Vec<_>>>()?;
         let new_data = match new_data {
-            Some(data) => sort_by_key(explode_stream(data, first.codec.clone())).await?,
+            Some(data) => sort_by_key(data, first.codec.clone()).await?,
             None => Box::pin(RecordBatchStreamAdapter::new(
                 training_schema(),
                 futures::stream::empty(),
