@@ -73,7 +73,7 @@ Shallow and deep clones inherit whether the feature is enabled. Each enabled clo
 must generate its own random UUID.
 
 A restore must preserve the current table's UUID or its absence. It must fail
-if the target has a UUID and the current table has a different UUID or none.
+if the target has a UUID and the current table has a different UUID or none. Otherwise a manifest left by a previous table at the same location could be restored under the new table's identity.
 
 Two absent UUIDs do not establish table identity.
 This specification does not yet define how to add a UUID to an existing table.
