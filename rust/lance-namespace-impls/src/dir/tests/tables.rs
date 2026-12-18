@@ -873,6 +873,55 @@ async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
     assert!(second.join("db").join("t.lance").join("sentinel").exists());
 }
 
+/// A change of directory before the first write must not move the namespace:
+/// the catalog is opened lazily on that write, and with a relative root it was
+/// opened under the new directory while drops stayed under the old one.
+#[tokio::test]
+async fn test_relative_root_stays_put_after_chdir_before_first_write() {
+    struct RestoreDir(std::path::PathBuf);
+    impl Drop for RestoreDir {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).unwrap();
+        }
+    }
+
+    let temp_dir = TempStdDir::default();
+    let first = temp_dir.join("a");
+    let second = temp_dir.join("b");
+    std::fs::create_dir_all(&first).unwrap();
+    let other_sentinel = second.join("db").join("t.lance").join("sentinel");
+    std::fs::create_dir_all(other_sentinel.parent().unwrap()).unwrap();
+    std::fs::write(&other_sentinel, b"keep").unwrap();
+
+    // Restored before `temp_dir` is removed, since it is dropped first.
+    let _restore = RestoreDir(std::env::current_dir().unwrap());
+    std::env::set_current_dir(&first).unwrap();
+    let namespace = DirectoryNamespaceBuilder::new("db")
+        .session(Arc::new(Session::default()))
+        .build()
+        .await
+        .unwrap();
+    std::env::set_current_dir(&second).unwrap();
+
+    let mut create = CreateTableRequest::new();
+    create.id = Some(vec!["t".to_string()]);
+    let ipc_data = create_test_ipc_data(&create_test_schema());
+    namespace
+        .create_table(create, bytes::Bytes::from(ipc_data))
+        .await
+        .unwrap();
+    assert!(first.join("db").join("__manifest").exists());
+    assert!(first.join("db").join("t.lance").exists());
+
+    let mut drop = DropTableRequest::new();
+    drop.id = Some(vec!["t".to_string()]);
+    namespace.drop_table(drop).await.unwrap();
+
+    assert!(!first.join("db").join("t.lance").exists());
+    assert!(!second.join("db").join("__manifest").exists());
+    assert!(other_sentinel.exists());
+}
+
 #[tokio::test]
 async fn test_drop_nonexistent_table() {
     let (namespace, _temp_dir) = create_test_namespace().await;

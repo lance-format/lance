@@ -579,7 +579,11 @@ impl DirectoryNamespaceBuilder {
     /// - The root path is invalid
     /// - Connection to the storage backend fails
     /// - Storage options are invalid
-    pub async fn build(self) -> Result<DirectoryNamespace> {
+    pub async fn build(mut self) -> Result<DirectoryNamespace> {
+        // A relative root is resolved against the current directory each time it
+        // is read. Resolve it once, so the catalog, table locations and drops all
+        // stay under the directory the namespace was built in.
+        self.root = Self::absolute_local_root(self.root);
         let (object_store, base_path) =
             Self::initialize_object_store(&self.root, &self.storage_options, &self.session).await?;
 
@@ -658,6 +662,18 @@ impl DirectoryNamespaceBuilder {
                 .vend_input_storage_options_refresh_interval_millis,
             ops_metrics,
         })
+    }
+
+    /// Make a relative local path absolute against the current directory, and
+    /// return any other root unchanged.
+    fn absolute_local_root(root: String) -> String {
+        if url::Url::parse(&root).is_ok() || !std::path::Path::new(&root).is_relative() {
+            return root;
+        }
+        match std::path::absolute(&root) {
+            Ok(path) => path.to_string_lossy().into_owned(),
+            Err(_) => root,
+        }
     }
 
     /// Initialize the Lance ObjectStore based on the configuration
