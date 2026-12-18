@@ -320,9 +320,8 @@ pub struct FullSchemaMergeInsertExec {
     /// Whether the ON columns match the schema's unenforced primary key.
     /// If true, inserted_rows_filter will be included in the transaction for conflict detection.
     is_primary_key: bool,
-    deletion_write_options: Option<DeletionWriteOptions>,
-    separate_update_and_insert_fragments: bool,
-    preserve_row_lineage_below: Option<u64>,
+    /// Present only when executing inside a [`crate::dataset::staged::StagedTransaction`].
+    staged_context: Option<super::super::StagedWriteContext>,
 }
 
 impl FullSchemaMergeInsertExec {
@@ -358,9 +357,7 @@ impl FullSchemaMergeInsertExec {
             write_params,
             update_if_deferred: false,
             is_primary_key,
-            deletion_write_options: None,
-            separate_update_and_insert_fragments: false,
-            preserve_row_lineage_below: None,
+            staged_context: None,
         })
     }
 
@@ -370,27 +367,11 @@ impl FullSchemaMergeInsertExec {
         self
     }
 
-    pub(in crate::dataset::write::merge_insert) fn with_deletion_write_options(
+    pub(in crate::dataset::write::merge_insert) fn with_staged_context(
         mut self,
-        options: DeletionWriteOptions,
+        context: super::super::StagedWriteContext,
     ) -> Self {
-        self.deletion_write_options = Some(options);
-        self
-    }
-
-    pub(in crate::dataset::write::merge_insert) fn with_separate_update_and_insert_fragments(
-        mut self,
-        separate: bool,
-    ) -> Self {
-        self.separate_update_and_insert_fragments = separate;
-        self
-    }
-
-    pub(in crate::dataset::write::merge_insert) fn with_preserve_row_lineage_below(
-        mut self,
-        limit: Option<u64>,
-    ) -> Self {
-        self.preserve_row_lineage_below = limit;
+        self.staged_context = Some(context);
         self
     }
 
@@ -1215,9 +1196,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             write_params: self.write_params.clone(),
             update_if_deferred: self.update_if_deferred,
             is_primary_key: self.is_primary_key,
-            deletion_write_options: self.deletion_write_options.clone(),
-            separate_update_and_insert_fragments: self.separate_update_and_insert_fragments,
-            preserve_row_lineage_below: self.preserve_row_lineage_below,
+            staged_context: self.staged_context.clone(),
         }))
     }
 
@@ -1307,6 +1286,10 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                 super::super::resolve_top_level_field_id(self.dataset.schema(), name)
             })
             .collect();
+        let preserve_row_lineage_below = self
+            .staged_context
+            .as_ref()
+            .and_then(|context| context.preserve_row_lineage_below);
         let merge_state = Arc::new(Mutex::new(
             MergeState::new(
                 MergeInsertMetrics::new(&self.metrics, partition),
@@ -1315,12 +1298,10 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                 field_ids,
                 self.params.source_dedupe_behavior,
             )
-            .with_preserve_row_lineage_below(self.preserve_row_lineage_below),
+            .with_preserve_row_lineage_below(preserve_row_lineage_below),
         ));
         let separate_streams = spill_budget.is_some()
-            || ((self.separate_update_and_insert_fragments
-                || self.preserve_row_lineage_below.is_some())
-                && self.dataset.manifest.uses_stable_row_ids());
+            || (self.staged_context.is_some() && self.dataset.manifest.uses_stable_row_ids());
         let (write_data_streams, splitter) = if separate_streams {
             // A spilled sequence must cover every row in its fragment. Inserts
             // need commit-assigned ids and creation versions that can change on
@@ -1345,7 +1326,10 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         let created_blob_payloads = self.created_blob_payloads.clone();
         let caller_write_params = self.write_params.clone();
         let is_primary_key = self.is_primary_key;
-        let deletion_write_options = self.deletion_write_options.clone();
+        let deletion_write_options = self
+            .staged_context
+            .as_ref()
+            .map(|context| context.deletion_write_options.clone());
         let allow_partial_lineage = !separate_streams;
         let updating_row_ids = {
             let state = merge_state.lock().unwrap();

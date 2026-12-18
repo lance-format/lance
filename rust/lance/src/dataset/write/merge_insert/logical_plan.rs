@@ -335,9 +335,7 @@ pub struct MergeInsertPlanner {
     /// The job's write parameters for the data files the planned node writes.
     /// They live on the planner because the logical node must stay comparable.
     pub(crate) write_params: Arc<WriteParams>,
-    pub(super) deletion_write_options: Option<lance_table_runtime::write::DeletionWriteOptions>,
-    pub(super) separate_update_and_insert_fragments: bool,
-    pub(super) preserve_row_lineage_below: Option<u64>,
+    pub(in crate::dataset) staged_context: Option<super::StagedWriteContext>,
 }
 
 impl MergeInsertPlanner {
@@ -394,8 +392,9 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         write_node.params.clone(),
                         write_node.source_skipped_duplicates.clone(),
                     )?;
-                    if let Some(options) = &self.deletion_write_options {
-                        exec = exec.with_deletion_write_options(options.clone());
+                    if let Some(context) = &self.staged_context {
+                        exec = exec
+                            .with_deletion_write_options(context.deletion_write_options.clone());
                     }
                     Arc::new(exec)
                 } else if write_node.write_sink == WriteSink::RewriteColumns {
@@ -421,14 +420,8 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         write_node.source_blob_columns.clone(),
                         self.write_params.clone(),
                     )?;
-                    if let Some(options) = &self.deletion_write_options {
-                        exec = exec.with_deletion_write_options(options.clone());
-                    }
-                    if self.separate_update_and_insert_fragments {
-                        exec = exec.with_separate_update_and_insert_fragments(true);
-                    }
-                    if let Some(limit) = self.preserve_row_lineage_below {
-                        exec = exec.with_preserve_row_lineage_below(Some(limit));
+                    if let Some(context) = &self.staged_context {
+                        exec = exec.with_staged_context(context.clone());
                     }
                     match update_if_deferred {
                         true => Arc::new(exec.with_update_if_deferred()),

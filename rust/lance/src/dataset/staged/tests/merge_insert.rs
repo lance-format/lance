@@ -247,9 +247,8 @@ async fn test_staged_merge_insert_single_and_chained_mutations(
     assert_eq!(stats1.num_updated_rows, 1);
     assert_eq!(stats1.num_inserted_rows, 1);
 
-    // Step 2: append row id=5, then partial-schema column patch touching both committed (id=1)
-    // and newly staged (id=4, id=5) rows, plus unmatched-by-source delete on id=3? No, keep id=3
-    // and delete id=3 in Step 3 so partial-schema path stays tested cleanly.
+    // Step 2: append row id=5, then run a partial-schema column patch updating both committed
+    // (id=1) and newly staged (id=4) rows.
     tx.append(vec![kv_batch(true, &[(5, Some("e1"), Some(50))])])
         .await
         .unwrap();
@@ -1339,7 +1338,7 @@ async fn test_staged_merge_insert_non_primary_target_base_reclaims_on_conflict()
 }
 
 #[tokio::test]
-async fn test_staged_merge_insert_struct_and_condition_fencing() {
+async fn test_staged_merge_insert_rewrite_rows_vs_unpacked_struct_patch() {
     let dir = TempStrDir::default();
     let dataset = InsertBuilder::new(dir.as_str())
         .with_params(&WriteParams {
@@ -1353,7 +1352,6 @@ async fn test_staged_merge_insert_struct_and_condition_fencing() {
         .await
         .unwrap();
 
-    // 1. Staged RewriteRows merge_insert vs RewriteColumns on unpacked Struct (`s`).
     let mut tx_rr = dataset.begin_experimental_transaction().await.unwrap();
     tx_rr
         .merge_insert(["id"])
@@ -1374,7 +1372,7 @@ async fn test_staged_merge_insert_struct_and_condition_fencing() {
         .execute_batches(vec![partial_struct_patch(1, 999, 888)])
         .await
         .unwrap();
-    let after_struct = tx_patch_struct.commit().await.unwrap();
+    tx_patch_struct.commit().await.unwrap();
     assert!(
         tx_rr
             .commit_with()
@@ -1384,9 +1382,24 @@ async fn test_staged_merge_insert_struct_and_condition_fencing() {
             .as_ref()
             .is_err_and(is_conflict_error)
     );
+}
 
-    // 2. Case-insensitive TARGET.s.x qualifier in UpdateIf and DeleteIf fences `s`.
-    let mut tx_upper = after_struct.begin_experimental_transaction().await.unwrap();
+#[tokio::test]
+async fn test_staged_merge_insert_case_insensitive_target_qualifier_fencing() {
+    let dir = TempStrDir::default();
+    let dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![struct_batch(&[
+            (1, "init", 999, 20),
+            (2, "keep", 30, 40),
+        ])])
+        .await
+        .unwrap();
+
+    let mut tx_upper = dataset.begin_experimental_transaction().await.unwrap();
     tx_upper
         .merge_insert(["id"])
         .unwrap()
@@ -1397,7 +1410,7 @@ async fn test_staged_merge_insert_struct_and_condition_fencing() {
         .await
         .unwrap();
 
-    let mut tx_del_only = after_struct.begin_experimental_transaction().await.unwrap();
+    let mut tx_del_only = dataset.begin_experimental_transaction().await.unwrap();
     tx_del_only
         .merge_insert(["id"])
         .unwrap()
@@ -1412,7 +1425,7 @@ async fn test_staged_merge_insert_struct_and_condition_fencing() {
         .await
         .unwrap();
 
-    let mut tx_patch_s = after_struct.begin_experimental_transaction().await.unwrap();
+    let mut tx_patch_s = dataset.begin_experimental_transaction().await.unwrap();
     tx_patch_s
         .merge_insert(["id"])
         .unwrap()
@@ -1422,7 +1435,7 @@ async fn test_staged_merge_insert_struct_and_condition_fencing() {
         .execute_batches(vec![partial_struct_patch(1, 5, 20)])
         .await
         .unwrap();
-    let mut indexed = tx_patch_s.commit().await.unwrap();
+    tx_patch_s.commit().await.unwrap();
 
     assert!(
         tx_upper
@@ -1442,9 +1455,23 @@ async fn test_staged_merge_insert_struct_and_condition_fencing() {
             .as_ref()
             .is_err_and(is_conflict_error)
     );
+}
 
-    // 3. Indexed UpdateIf("s.x = 5") over partial source fences `s` and commits when untouched.
-    indexed
+#[tokio::test]
+async fn test_staged_merge_insert_indexed_update_if_struct_fencing() {
+    let dir = TempStrDir::default();
+    let mut dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![struct_batch(&[
+            (1, "init", 5, 20),
+            (2, "keep", 30, 40),
+        ])])
+        .await
+        .unwrap();
+    dataset
         .create_index(
             &["id"],
             IndexType::BTree,
@@ -1454,7 +1481,8 @@ async fn test_staged_merge_insert_struct_and_condition_fencing() {
         )
         .await
         .unwrap();
-    let mut tx_cond = indexed.begin_experimental_transaction().await.unwrap();
+
+    let mut tx_cond = dataset.begin_experimental_transaction().await.unwrap();
     let stats = tx_cond
         .merge_insert(["id"])
         .unwrap()
@@ -1470,7 +1498,7 @@ async fn test_staged_merge_insert_struct_and_condition_fencing() {
         .unwrap();
     assert_eq!(stats.num_updated_rows, 1);
 
-    let mut racer_conflict = indexed.begin_experimental_transaction().await.unwrap();
+    let mut racer_conflict = dataset.begin_experimental_transaction().await.unwrap();
     racer_conflict
         .merge_insert(["id"])
         .unwrap()
@@ -1574,7 +1602,7 @@ async fn test_staged_merge_insert_noop_does_not_bump_version() {
 }
 
 #[tokio::test]
-async fn test_staged_merge_insert_zero_inserts_commutes_with_concurrent_append() {
+async fn test_staged_merge_insert_delete_only_commutes_with_append() {
     let dir = TempStrDir::default();
     let dataset = InsertBuilder::new(dir.as_str())
         .with_params(&WriteParams {
@@ -1589,7 +1617,6 @@ async fn test_staged_merge_insert_zero_inserts_commutes_with_concurrent_append()
         .await
         .unwrap();
 
-    // 1. Delete-only PK merge_insert (zero inserts) commutes with concurrent Append.
     let mut tx_del = dataset.begin_experimental_transaction().await.unwrap();
     let del_stats = tx_del
         .merge_insert(["id"])
@@ -1601,17 +1628,36 @@ async fn test_staged_merge_insert_zero_inserts_commutes_with_concurrent_append()
         .unwrap();
     assert_eq!(del_stats.num_deleted_rows, 1);
 
-    let mut racer1 = dataset.begin_experimental_transaction().await.unwrap();
-    racer1
+    let mut racer = dataset.begin_experimental_transaction().await.unwrap();
+    racer
         .append(vec![kv_batch(true, &[(10, Some("r1"), Some(100))])])
         .await
         .unwrap();
-    racer1.commit().await.unwrap();
+    racer.commit().await.unwrap();
 
-    let after_del = tx_del.commit().await.unwrap();
+    let committed = tx_del.commit().await.unwrap();
+    assert_eq!(
+        read_kv_map(&committed).await,
+        BTreeMap::from([
+            (2, (Some("b".into()), Some(20))),
+            (10, (Some("r1".into()), Some(100)))
+        ])
+    );
+}
 
-    // 2. RewriteColumns PK merge_insert (zero inserts) commutes with concurrent Append.
-    let mut tx_rc = after_del.begin_experimental_transaction().await.unwrap();
+#[tokio::test]
+async fn test_staged_merge_insert_rewrite_columns_zero_inserts_commutes_with_append() {
+    let dir = TempStrDir::default();
+    let dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(true, &[(2, Some("b"), Some(20))])])
+        .await
+        .unwrap();
+
+    let mut tx_rc = dataset.begin_experimental_transaction().await.unwrap();
     let rc_stats = tx_rc
         .merge_insert(["id"])
         .unwrap()
@@ -1624,26 +1670,35 @@ async fn test_staged_merge_insert_zero_inserts_commutes_with_concurrent_append()
     assert_eq!(rc_stats.num_updated_rows, 1);
     assert_eq!(rc_stats.num_inserted_rows, 0);
 
-    let mut racer2 = after_del.begin_experimental_transaction().await.unwrap();
-    racer2
+    let mut racer = dataset.begin_experimental_transaction().await.unwrap();
+    racer
         .append(vec![kv_batch(true, &[(20, Some("r2"), Some(200))])])
         .await
         .unwrap();
-    racer2.commit().await.unwrap();
+    racer.commit().await.unwrap();
 
-    let final_ds = tx_rc.commit().await.unwrap();
+    let committed = tx_rc.commit().await.unwrap();
     assert_eq!(
-        read_kv_map(&final_ds).await,
+        read_kv_map(&committed).await,
         BTreeMap::from([
             (2, (Some("b_upd".into()), Some(20))),
-            (10, (Some("r1".into()), Some(100))),
             (20, (Some("r2".into()), Some(200))),
         ])
     );
+}
 
-    // 3. Indexed RewriteRows with WhenNotMatched::DoNothing preserves created_at and commutes with Append (B1).
-    let mut final_ds = final_ds;
-    final_ds
+#[tokio::test]
+async fn test_staged_merge_insert_indexed_rewrite_rows_zero_inserts_commutes_with_append() {
+    let dir = TempStrDir::default();
+    let mut dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(true, &[(2, Some("b"), Some(20))])])
+        .await
+        .unwrap();
+    dataset
         .create_index(
             &["id"],
             IndexType::BTree,
@@ -1653,8 +1708,9 @@ async fn test_staged_merge_insert_zero_inserts_commutes_with_concurrent_append()
         )
         .await
         .unwrap();
-    let before_idx = read_lineage_by_id(&final_ds).await;
-    let mut tx_idx_rr = final_ds.begin_experimental_transaction().await.unwrap();
+    let before_idx = read_lineage_by_id(&dataset).await;
+
+    let mut tx_idx_rr = dataset.begin_experimental_transaction().await.unwrap();
     let idx_stats = tx_idx_rr
         .merge_insert(["id"])
         .unwrap()
@@ -1668,23 +1724,25 @@ async fn test_staged_merge_insert_zero_inserts_commutes_with_concurrent_append()
     assert_eq!(idx_stats.num_updated_rows, 1);
     assert_eq!(idx_stats.num_inserted_rows, 0);
 
-    let mut racer3 = final_ds.begin_experimental_transaction().await.unwrap();
-    racer3
+    let mut racer = dataset.begin_experimental_transaction().await.unwrap();
+    racer
         .append(vec![kv_batch(true, &[(30, Some("r3"), Some(300))])])
         .await
         .unwrap();
-    racer3.commit().await.unwrap();
+    racer.commit().await.unwrap();
 
-    let after_idx = tx_idx_rr.commit().await.unwrap();
-    after_idx.validate().await.unwrap();
-    let after_idx_lineage = read_lineage_by_id(&after_idx).await;
+    let committed = tx_idx_rr.commit().await.unwrap();
+    committed.validate().await.unwrap();
+    let after_idx_lineage = read_lineage_by_id(&committed).await;
     assert_eq!(after_idx_lineage[&2].0, before_idx[&2].0);
     assert_eq!(after_idx_lineage[&2].1, before_idx[&2].1);
-    assert_eq!(after_idx_lineage[&2].2, after_idx.version_id());
+    assert_eq!(after_idx_lineage[&2].2, committed.version_id());
+}
 
-    // 4. !enable_stable_row_ids RewriteRows zero-insert update commutes with Append (B2).
-    let dir_no_srid = TempStrDir::default();
-    let no_srid_ds = InsertBuilder::new(dir_no_srid.as_str())
+#[tokio::test]
+async fn test_staged_merge_insert_non_srid_zero_inserts_commutes_with_append() {
+    let dir = TempStrDir::default();
+    let dataset = InsertBuilder::new(dir.as_str())
         .with_params(&WriteParams {
             enable_stable_row_ids: false,
             ..Default::default()
@@ -1692,8 +1750,8 @@ async fn test_staged_merge_insert_zero_inserts_commutes_with_concurrent_append()
         .execute(vec![kv_batch(true, &[(1, Some("a"), Some(10))])])
         .await
         .unwrap();
-    let mut tx_no_srid = no_srid_ds.begin_experimental_transaction().await.unwrap();
-    let stats_no_srid = tx_no_srid
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    let stats = tx
         .merge_insert(["id"])
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
@@ -1701,31 +1759,43 @@ async fn test_staged_merge_insert_zero_inserts_commutes_with_concurrent_append()
         .execute_batches(vec![kv_batch(true, &[(1, Some("a2"), Some(11))])])
         .await
         .unwrap();
-    assert_eq!(stats_no_srid.num_updated_rows, 1);
-    assert_eq!(stats_no_srid.num_inserted_rows, 0);
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 0);
 
-    let mut racer4 = no_srid_ds.begin_experimental_transaction().await.unwrap();
-    racer4
+    let mut racer = dataset.begin_experimental_transaction().await.unwrap();
+    racer
         .append(vec![kv_batch(true, &[(2, Some("b"), Some(20))])])
         .await
         .unwrap();
-    racer4.commit().await.unwrap();
-    let committed_no_srid = tx_no_srid.commit().await.unwrap();
-    committed_no_srid.validate().await.unwrap();
+    racer.commit().await.unwrap();
+
+    let committed = tx.commit().await.unwrap();
+    committed.validate().await.unwrap();
     assert_eq!(
-        read_kv_map(&committed_no_srid).await,
+        read_kv_map(&committed).await,
         BTreeMap::from([
             (1, (Some("a2".into()), Some(11))),
             (2, (Some("b".into()), Some(20))),
         ])
     );
+}
 
-    // 5. Primary-key anti-join (DeleteIf-free unmatched delete) carries an empty
-    // AssertUniqueKeys fence and conflicts with a concurrent Append on max_retries = 0.
-    let mut tx_anti = committed_no_srid
-        .begin_experimental_transaction()
+#[tokio::test]
+async fn test_staged_merge_insert_pk_anti_join_conflicts_with_append() {
+    let dir = TempStrDir::default();
+    let dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: false,
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(
+            true,
+            &[(1, Some("a"), Some(10)), (2, Some("b"), Some(20))],
+        )])
         .await
         .unwrap();
+
+    let mut tx_anti = dataset.begin_experimental_transaction().await.unwrap();
     let anti_stats = tx_anti
         .merge_insert(["id"])
         .unwrap()
@@ -1738,15 +1808,12 @@ async fn test_staged_merge_insert_zero_inserts_commutes_with_concurrent_append()
     assert_eq!(anti_stats.num_deleted_rows, 1);
     assert_eq!(anti_stats.num_inserted_rows, 0);
 
-    let mut racer5 = committed_no_srid
-        .begin_experimental_transaction()
-        .await
-        .unwrap();
-    racer5
+    let mut racer = dataset.begin_experimental_transaction().await.unwrap();
+    racer
         .append(vec![kv_batch(true, &[(30, Some("r5"), Some(300))])])
         .await
         .unwrap();
-    racer5.commit().await.unwrap();
+    racer.commit().await.unwrap();
 
     let err = tx_anti
         .commit_with()
@@ -1755,11 +1822,11 @@ async fn test_staged_merge_insert_zero_inserts_commutes_with_concurrent_append()
         .await
         .unwrap_err();
     assert!(is_conflict_error(&err), "{err}");
-    let reopened = Dataset::open(dir_no_srid.as_str()).await.unwrap();
+    let reopened = Dataset::open(dir.as_str()).await.unwrap();
     assert_eq!(
         read_kv_map(&reopened).await,
         BTreeMap::from([
-            (1, (Some("a2".into()), Some(11))),
+            (1, (Some("a".into()), Some(10))),
             (2, (Some("b".into()), Some(20))),
             (30, (Some("r5".into()), Some(300))),
         ])
@@ -2138,4 +2205,396 @@ async fn test_staged_merge_insert_backtick_join_key_fences_concurrent_rewrite() 
         .await
         .unwrap_err();
     assert!(is_conflict_error(&pk_err), "{pk_err}");
+}
+
+#[tokio::test]
+async fn test_staged_merge_insert_update_all_with_by_source_delete_conflicts_with_append() {
+    let dir = TempStrDir::default();
+    let dataset = InsertBuilder::new(dir.as_str())
+        .execute(vec![kv_batch(
+            true,
+            &[(1, Some("a"), Some(10)), (2, Some("b"), Some(20))],
+        )])
+        .await
+        .unwrap();
+
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    let stats = tx
+        .merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(crate::dataset::WhenNotMatchedBySource::Delete)
+        .execute_batches(vec![kv_batch(true, &[(1, Some("a2"), Some(11))])])
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_deleted_rows, 1);
+
+    let mut racer = dataset.begin_experimental_transaction().await.unwrap();
+    racer
+        .append(vec![kv_batch(true, &[(4, Some("r4"), Some(40))])])
+        .await
+        .unwrap();
+    racer.commit().await.unwrap();
+
+    let err = tx
+        .commit_with()
+        .with_max_retries(0)
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(is_conflict_error(&err), "{err}");
+    let reopened = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(
+        read_kv_map(&reopened).await,
+        BTreeMap::from([
+            (1, (Some("a".into()), Some(10))),
+            (2, (Some("b".into()), Some(20))),
+            (4, (Some("r4".into()), Some(40))),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn test_staged_merge_insert_upsert_with_by_source_delete_conflicts_with_disjoint_pk_insert() {
+    let dir = TempStrDir::default();
+    let dataset = Arc::new(
+        InsertBuilder::new(dir.as_str())
+            .execute(vec![kv_batch(
+                true,
+                &[(1, Some("a"), Some(10)), (2, Some("b"), Some(20))],
+            )])
+            .await
+            .unwrap(),
+    );
+
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    let stats = tx
+        .merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .when_not_matched_by_source(crate::dataset::WhenNotMatchedBySource::Delete)
+        .execute_batches(vec![kv_batch(
+            true,
+            &[(1, Some("a2"), Some(11)), (3, Some("c"), Some(30))],
+        )])
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 1);
+    assert_eq!(stats.num_deleted_rows, 1);
+
+    // Disjoint key 4 must still conflict so it cannot survive the by-source delete.
+    let racer_batch = kv_batch(true, &[(4, Some("r4"), Some(40))]);
+    let racer_schema = racer_batch.schema();
+    MergeInsertBuilder::try_new(dataset.clone(), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(arrow_array::RecordBatchIterator::new(
+            [Ok(racer_batch)],
+            racer_schema,
+        ))
+        .await
+        .unwrap();
+
+    let err = tx
+        .commit_with()
+        .with_max_retries(0)
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(is_conflict_error(&err), "{err}");
+    let reopened = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(
+        read_kv_map(&reopened).await,
+        BTreeMap::from([
+            (1, (Some("a".into()), Some(10))),
+            (2, (Some("b".into()), Some(20))),
+            (4, (Some("r4".into()), Some(40))),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn test_staged_merge_insert_delete_if_by_source_conflicts_with_append() {
+    let dir = TempStrDir::default();
+    let dataset = InsertBuilder::new(dir.as_str())
+        .execute(vec![kv_batch(
+            true,
+            &[(1, Some("a"), Some(10)), (2, Some("b"), Some(20))],
+        )])
+        .await
+        .unwrap();
+
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    let stats = tx
+        .merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(crate::dataset::WhenNotMatchedBySource::DeleteIf(
+            datafusion::prelude::col("id").eq(datafusion::prelude::lit(2)),
+        ))
+        .execute_batches(vec![key_only_id_batch(&[1])])
+        .await
+        .unwrap();
+    assert_eq!(stats.num_deleted_rows, 1);
+
+    let mut racer = dataset.begin_experimental_transaction().await.unwrap();
+    racer
+        .append(vec![kv_batch(true, &[(4, Some("r4"), Some(40))])])
+        .await
+        .unwrap();
+    racer.commit().await.unwrap();
+
+    let err = tx
+        .commit_with()
+        .with_max_retries(0)
+        .execute()
+        .await
+        .unwrap_err();
+    assert!(is_conflict_error(&err), "{err}");
+}
+
+#[tokio::test]
+async fn test_merge_insert_partial_schema_matched_delete_with_inserts_rejected() {
+    use arrow_array::StructArray;
+    use arrow_schema::Fields;
+
+    let dir = TempStrDir::default();
+    let dataset = Arc::new(
+        InsertBuilder::new(dir.as_str())
+            .execute(vec![struct_batch(&[(1, "a", 10, 20)])])
+            .await
+            .unwrap(),
+    );
+    let s_fields = Fields::from(vec![ArrowField::new("x", DataType::Int32, true)]);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("s", DataType::Struct(s_fields.clone()), true),
+    ]));
+    let s_arr = StructArray::new(
+        s_fields,
+        vec![Arc::new(Int32Array::from(vec![100, 200]))],
+        None,
+    );
+    let source = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(s_arr)],
+    )
+    .unwrap();
+    let err = MergeInsertBuilder::try_new(dataset, vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::Delete)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(arrow_array::RecordBatchIterator::new([Ok(source)], schema))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains("Combining when_matched(Delete) with inserts"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn test_staged_merge_insert_carry_over_respects_target_bases_max_rows_and_stats() {
+    let dir = lance_core::utils::tempfile::TempDir::default();
+    let registered_base = dir.std_path().join("registered");
+    std::fs::create_dir_all(&registered_base).unwrap();
+    let registered_uri = format!("file://{}", registered_base.display());
+    let primary_uri = format!("file://{}", dir.std_path().join("primary").display());
+
+    let dataset = InsertBuilder::new(primary_uri.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            initial_bases: Some(vec![lance_table::format::BasePath {
+                id: 1,
+                name: Some("registered".to_string()),
+                is_dataset_root: true,
+                path: registered_uri,
+            }]),
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(
+            true,
+            &[
+                (1, Some("a1"), Some(10)),
+                (2, Some("b1"), Some(20)),
+                (3, Some("c1"), Some(30)),
+            ],
+        )])
+        .await
+        .unwrap();
+    let before = read_lineage_by_id(&dataset).await;
+
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    tx.merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .execute_batches(vec![kv_batch(
+            true,
+            &[
+                (1, Some("a2"), Some(11)),
+                (2, Some("b2"), Some(21)),
+                (3, Some("c2"), Some(31)),
+            ],
+        )])
+        .await
+        .unwrap();
+
+    let stats2 = tx
+        .merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .target_bases(vec![1])
+        .with_params(&WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        })
+        .execute_batches(vec![kv_batch(true, &[(1, Some("a3"), Some(12))])])
+        .await
+        .unwrap();
+
+    assert_eq!(stats2.num_updated_rows, 1);
+    assert_eq!(stats2.num_files_written, 3);
+    assert!(stats2.bytes_written > 0);
+    assert_eq!(
+        list_all_files_rel(registered_base.to_str().unwrap(), "data").len(),
+        3
+    );
+
+    let committed = tx.commit().await.unwrap();
+    committed.validate().await.unwrap();
+    assert_eq!(
+        committed
+            .get_fragments()
+            .iter()
+            .map(|f| {
+                f.metadata()
+                    .files
+                    .iter()
+                    .map(|df| df.base_id)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>(),
+        vec![vec![Some(1)], vec![Some(1)], vec![Some(1)]]
+    );
+    let after = read_lineage_by_id(&committed).await;
+    for id in [1, 2, 3] {
+        assert_eq!(after[&id].0, before[&id].0);
+        assert_eq!(after[&id].1, before[&id].1);
+    }
+    assert_eq!(
+        read_kv_map(&committed).await,
+        BTreeMap::from([
+            (1, (Some("a3".into()), Some(12))),
+            (2, (Some("b2".into()), Some(21))),
+            (3, (Some("c2".into()), Some(31))),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn test_staged_merge_insert_chained_rewrite_of_spilled_local_fragment() {
+    let dir = TempStrDir::default();
+    let mut dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        })
+        .execute(vec![kv_batch(
+            false,
+            &[
+                (1, Some("v1"), Some(1)),
+                (2, Some("v2"), Some(2)),
+                (3, Some("v3"), Some(3)),
+                (4, Some("v4"), Some(4)),
+            ],
+        )])
+        .await
+        .unwrap();
+    // Small budget so sparse carry-over rows (2, 4) spill while a single rewritten row fits inline.
+    dataset
+        .update_config(HashMap::from([
+            (SPILL_ROW_LINEAGE_CONFIG_KEY.to_string(), "true".to_string()),
+            (
+                INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY.to_string(),
+                "24".to_string(),
+            ),
+        ]))
+        .await
+        .unwrap();
+    let before = read_lineage_by_id(&dataset).await;
+
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    tx.merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .execute_batches(vec![kv_batch(
+            false,
+            &[
+                (1, Some("s1"), Some(11)),
+                (2, Some("s2"), Some(12)),
+                (3, Some("s3"), Some(13)),
+                (4, Some("s4"), Some(14)),
+            ],
+        )])
+        .await
+        .unwrap();
+
+    // Rewrite rows 1 and 3 so non-contiguous carry-over rows (2, 4) spill onto the local fragment.
+    tx.merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .execute_batches(vec![kv_batch(
+            false,
+            &[(1, Some("t1"), Some(21)), (3, Some("t3"), Some(23))],
+        )])
+        .await
+        .unwrap();
+
+    let stats3 = tx
+        .merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .execute_batches(vec![kv_batch(false, &[(2, Some("u2"), Some(32))])])
+        .await
+        .unwrap();
+    assert_eq!(stats3.num_updated_rows, 1);
+
+    let committed = tx.commit().await.unwrap();
+    committed.validate().await.unwrap();
+    let after = read_lineage_by_id(&committed).await;
+    for id in [1, 2, 3, 4] {
+        assert_eq!(after[&id].0, before[&id].0);
+        assert_eq!(after[&id].1, before[&id].1);
+    }
+    assert_eq!(
+        read_kv_map(&committed).await,
+        BTreeMap::from([
+            (1, (Some("t1".into()), Some(21))),
+            (2, (Some("u2".into()), Some(32))),
+            (3, (Some("t3".into()), Some(23))),
+            (4, (Some("s4".into()), Some(14))),
+        ])
+    );
 }

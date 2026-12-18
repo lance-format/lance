@@ -123,6 +123,8 @@ impl<'a> StagedUpdateBuilder<'a> {
                 &local_committed_ids,
                 &mut del_refs,
                 write_version,
+                None,
+                None,
                 &mut artifacts,
             )
             .await

@@ -320,7 +320,7 @@ async fn test_source_stats_uses_optimized_target_projection(
         .write_mode(write_mode)
         .try_build()
         .unwrap();
-    let (plan, _) = job
+    let plan = job
         .create_plan_with_source(
             one_shot_provider(Box::pin(stream)).unwrap(),
             SourceProviderMode::OneShot,

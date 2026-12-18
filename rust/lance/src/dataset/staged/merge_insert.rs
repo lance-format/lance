@@ -20,12 +20,13 @@ use lance_table_runtime::commit::{
 
 use super::StagedTransaction;
 use crate::dataset::WriteParams;
-use crate::dataset::write::CommitArtifacts;
 use crate::dataset::write::merge_insert::exec::{MergeInsertOutput, MergeInsertWriteResult};
 use crate::dataset::write::merge_insert::{
     MergeInsertBuilder, MergeInsertParams, MergeInsertWriteMode, MergeStats, SourceDedupeBehavior,
-    WhenMatched, WhenNotMatched, WhenNotMatchedBySource, resolve_top_level_field_id,
+    StagedWriteContext, WhenMatched, WhenNotMatched, WhenNotMatchedBySource,
+    resolve_top_level_field_id,
 };
+use crate::dataset::write::{CommitArtifacts, TargetBaseInfo};
 
 /// Builder for executing a merge-insert step inside a [`StagedTransaction`].
 pub struct StagedMergeInsertBuilder<'a> {
@@ -120,18 +121,18 @@ impl<'a> StagedMergeInsertBuilder<'a> {
     /// Execute the merge-insert step over a streaming source into the owning transaction.
     pub async fn execute(mut self, source: impl StreamingWriteSource) -> Result<MergeStats> {
         let params = self.builder.params().clone();
-        let job = self.build_job()?.execute_uncommitted_output(source).await?;
-        self.finish_execution(params, job).await
+        let output = self.build_job()?.execute_uncommitted_output(source).await?;
+        self.finish_execution(params, output).await
     }
 
     /// Execute the merge-insert step over collected batches into the owning transaction.
     pub async fn execute_batches(mut self, batches: Vec<RecordBatch>) -> Result<MergeStats> {
         let params = self.builder.params().clone();
-        let job = self
+        let output = self
             .build_job()?
             .execute_uncommitted_output_batches(batches)
             .await?;
-        self.finish_execution(params, job).await
+        self.finish_execution(params, output).await
     }
 
     fn build_job(&mut self) -> Result<crate::dataset::write::merge_insert::MergeInsertJob> {
@@ -146,9 +147,10 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         Ok(self
             .builder
             .try_build()?
-            .with_deletion_write_options(deletion_options)
-            .with_separate_update_and_insert_fragments(true)
-            .with_preserve_row_lineage_below(preserve_below))
+            .with_staged_context(StagedWriteContext {
+                deletion_write_options: deletion_options,
+                preserve_row_lineage_below: preserve_below,
+            }))
     }
 
     async fn finish_execution(
@@ -167,11 +169,15 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         output: MergeInsertOutput,
         step_artifacts: &mut CommitArtifacts,
     ) -> Result<MergeStats> {
-        let stats = output.stats.clone();
+        let mut stats = output.stats.clone();
         let write_version = params.write_version(self.builder.dataset());
         let schema = self.builder.dataset().schema();
-        let key_filter = if stats.num_inserted_rows > 0 {
-            if params.primary_key_field_ids(schema).is_some() {
+        let has_by_source_delete = !matches!(
+            params.delete_not_matched_by_source,
+            WhenNotMatchedBySource::Keep
+        );
+        let key_filter =
+            if stats.num_inserted_rows > 0 && params.primary_key_field_ids(schema).is_some() {
                 Some(output.inserted_rows_filter.ok_or_else(|| {
                     Error::internal(
                         "Primary-key merge_insert inserted rows without an inserted_rows_filter",
@@ -179,12 +185,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                 })?)
             } else {
                 None
-            }
-        } else if params.deletes_only_unmatched_targets() {
-            output.inserted_rows_filter
-        } else {
-            None
-        };
+            };
         let mut read_fields_for_fence: Vec<i32> = params
             .on
             .iter()
@@ -199,6 +200,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
             .collect::<Result<Vec<_>>>()?;
         read_fields_for_fence.sort_unstable();
         read_fields_for_fence.dedup();
+        let target_bases_info = output.target_bases_info;
 
         match output.write_result {
             MergeInsertWriteResult::RewriteRows {
@@ -213,8 +215,9 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                     inserted_fragments,
                     read_fields_for_fence,
                     key_filter,
-                    stats.num_updated_rows > 0,
                     write_version,
+                    target_bases_info.as_deref(),
+                    &mut stats,
                     step_artifacts,
                 )
                 .await?;
@@ -234,6 +237,12 @@ impl<'a> StagedMergeInsertBuilder<'a> {
             }
         }
 
+        // By-source deletes depend on no concurrent commit adding rows or changing
+        // join/predicate values on untouched fragments since the scanned snapshot.
+        if has_by_source_delete {
+            self.tx.state.changes.pin_base_version();
+        }
+
         Ok(stats)
     }
 
@@ -245,8 +254,9 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         inserted_fragments: Vec<lance_table::format::Fragment>,
         read_fields_for_fence: Vec<i32>,
         key_filter: Option<lance_table::format::key_existence::KeyExistenceFilter>,
-        has_updates: bool,
         write_version: ConcreteFileVersion,
+        target_bases_info: Option<&[TargetBaseInfo]>,
+        stats: &mut MergeStats,
         step_artifacts: &mut CommitArtifacts,
     ) -> Result<()> {
         if deletions.is_empty() && updated_fragments.is_empty() && inserted_fragments.is_empty() {
@@ -272,16 +282,11 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                 .updated
                 .iter()
                 .map(|entry| entry.fragment_id)
-                .filter(|id| !local_ids.contains(id))
                 .collect();
-            let removed_ids: HashSet<u64> = deletions
-                .removed_fragment_ids
-                .iter()
-                .copied()
-                .filter(|id| !local_ids.contains(id))
-                .collect();
+            let removed_ids: HashSet<u64> =
+                deletions.removed_fragment_ids.iter().copied().collect();
             let loaded = load_rewrite_row_lineage(
-                self.tx.base.table_view(),
+                self.builder.dataset().table_view(),
                 &updated_fragments,
                 &updated_ids,
                 &removed_ids,
@@ -302,19 +307,23 @@ impl<'a> StagedMergeInsertBuilder<'a> {
                 &local_ids,
                 self.tx.base.manifest.next_row_id,
             )?;
-            super::carry_over_local_committed_fragments(
+            let carry_over = super::carry_over_local_committed_fragments(
                 self.builder.dataset(),
                 &local_committed_ids,
                 &mut [&mut deletions],
                 write_version,
+                Some(self.builder.write_params()),
+                target_bases_info,
                 step_artifacts,
             )
-            .await?
+            .await?;
+            add_written_fragment_stats(stats, &carry_over);
+            carry_over
         } else {
             Vec::new()
         };
 
-        let fenced_fields = if has_updates {
+        let fenced_fields = if stats.num_updated_rows > 0 {
             // Row-rewrite updates copy unmodified columns from touched fragments into
             // new fragments; fence assertable columns on touched fragments while
             // Forbid::RelocationFrom guards non-assertable columns.
@@ -463,5 +472,16 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         }
         step.commit()?;
         Ok(())
+    }
+}
+
+fn add_written_fragment_stats(stats: &mut MergeStats, fragments: &[lance_table::format::Fragment]) {
+    for frag in fragments {
+        stats.num_files_written += frag.files.len() as u64;
+        stats.bytes_written += frag
+            .files
+            .iter()
+            .filter_map(|file| file.file_size_bytes.get().map(u64::from))
+            .sum::<u64>();
     }
 }

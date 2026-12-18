@@ -21,7 +21,7 @@ use lance_table::transaction::{StagedChanges, StagedStep};
 use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions};
 use uuid::Uuid;
 
-use super::write::{CommitArtifacts, DeleteBuilder, WrittenFragments};
+use super::write::{CommitArtifacts, DeleteBuilder, TargetBaseInfo, WrittenFragments};
 use super::{
     CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, UpdateJob, WriteMode, WriteParams,
 };
@@ -403,8 +403,8 @@ impl StagedTransaction {
     ///
     /// When `on` is empty, falls back to the table schema's unenforced primary key.
     /// Rebases over concurrent appends when all fenced columns are assertable and
-    /// carried row lineage stays inline; non-assertable columns or spilled
-    /// lineage pin the base version on commit.
+    /// carried row lineage stays inline; non-assertable columns, spilled lineage,
+    /// or by-source deletes pin the base version on commit.
     pub fn merge_insert<I, S>(&mut self, on: I) -> Result<StagedMergeInsertBuilder<'_>>
     where
         I: IntoIterator<Item = S>,
@@ -644,6 +644,8 @@ pub(super) async fn carry_over_local_committed_fragments(
     local_committed_ids: &HashSet<u64>,
     deletions: &mut [&mut DeletionArtifacts],
     write_version: ConcreteFileVersion,
+    write_params: Option<&WriteParams>,
+    target_bases_info: Option<&[TargetBaseInfo]>,
     artifacts: &mut CommitArtifacts,
 ) -> Result<Vec<Fragment>> {
     if local_committed_ids.is_empty() {
@@ -675,9 +677,14 @@ pub(super) async fn carry_over_local_committed_fragments(
     if carry_over_frags.is_empty() {
         return Ok(Vec::new());
     }
-    let executed = UpdateJob::fragment_copy(Arc::clone(target), carry_over_frags, write_version)
-        .execute_uncommitted_with_artifacts()
-        .await?;
+    let mut job = UpdateJob::fragment_copy(Arc::clone(target), carry_over_frags, write_version);
+    if let Some(params) = write_params {
+        job = job.with_write_params(params.clone());
+    }
+    if let Some(bases) = target_bases_info {
+        job = job.with_target_bases(bases.to_vec());
+    }
+    let executed = job.execute_uncommitted_with_artifacts().await?;
     artifacts.extend(executed.commit_artifacts());
     for del in deletions.iter_mut() {
         del.updated.retain(|entry| {

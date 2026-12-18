@@ -179,9 +179,7 @@ impl MergeInsertJob {
             spill_session_context: self.spill_session_context.clone(),
             spill_execution_options: self.spill_execution_options.clone(),
             uses_caller_runtime: self.uses_caller_runtime,
-            deletion_write_options: self.deletion_write_options.clone(),
-            separate_update_and_insert_fragments: self.separate_update_and_insert_fragments,
-            preserve_row_lineage_below: self.preserve_row_lineage_below,
+            staged_context: self.staged_context.clone(),
         }
     }
 
@@ -1109,27 +1107,11 @@ impl MergeInsertJob {
             .await
     }
 
-    pub(in crate::dataset) fn with_deletion_write_options(
+    pub(in crate::dataset) fn with_staged_context(
         mut self,
-        options: DeletionWriteOptions,
+        context: super::StagedWriteContext,
     ) -> Self {
-        self.deletion_write_options = Some(options);
-        self
-    }
-
-    pub(in crate::dataset) fn with_separate_update_and_insert_fragments(
-        mut self,
-        separate: bool,
-    ) -> Self {
-        self.separate_update_and_insert_fragments = separate;
-        self
-    }
-
-    pub(in crate::dataset) fn with_preserve_row_lineage_below(
-        mut self,
-        limit: Option<u64>,
-    ) -> Self {
-        self.preserve_row_lineage_below = limit;
+        self.staged_context = Some(context);
         self
     }
 
@@ -1318,12 +1300,12 @@ impl MergeInsertJob {
         // Parse conditions before probing a reader that can only be consumed once.
         let update_condition = parse_update_condition(&self.params, &dataset_schema)?;
         let delete_condition = parse_delete_condition(&self.params)?;
-        let mut condition_target_columns = update_condition
+        let mut condition_target_cols = update_condition
             .as_ref()
             .map(|cond| condition_target_columns(cond, self.dataset.schema()))
             .unwrap_or_default();
         if let Some(cond) = delete_condition.as_ref() {
-            condition_target_columns.extend(condition_target_columns(cond, self.dataset.schema()));
+            condition_target_cols.extend(condition_target_columns(cond, self.dataset.schema()));
         }
         // Every source build keeps join reordering off; whether it may fall
         // back to the target does not change its budget.
@@ -1438,6 +1420,7 @@ impl MergeInsertJob {
         let planner =
             DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(MergeInsertPlanner {
                 write_params: self.write_params.clone(),
+                staged_context: self.staged_context.clone(),
             })]);
         // This method already does the optimization for us.
         let plan = planner
@@ -1448,7 +1431,7 @@ impl MergeInsertJob {
             plan,
             budget,
             build_plan,
-            condition_target_columns,
+            condition_target_columns: condition_target_cols,
         })
     }
 
@@ -2181,6 +2164,10 @@ impl MergeInsertJob {
             .primary_key_field_ids(full_schema)
             .filter(|_| self.params.insert_not_matched)
             .map(KeyExistenceFilterBuilder::new);
+        let preserve_row_lineage_below = self
+            .staged_context
+            .as_ref()
+            .and_then(|context| context.preserve_row_lineage_below);
         let merger = Merger::try_new(
             self.params.clone(),
             update_condition,
@@ -2188,7 +2175,7 @@ impl MergeInsertJob {
             joined.schema().as_ref(),
             !is_full_schema,
             self.dataset.manifest.uses_stable_row_ids(),
-            self.preserve_row_lineage_below,
+            preserve_row_lineage_below,
             inserted_rows_filter,
         )?;
         let merge_statistics = merger.merge_stats.clone();
@@ -2202,11 +2189,21 @@ impl MergeInsertJob {
             .try_flatten();
         let stream: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(merger_schema, stream));
+        if !is_full_schema
+            && matches!(self.params.when_matched, WhenMatched::Delete)
+            && self.params.insert_not_matched
+        {
+            return Err(Error::not_supported_source(
+                "Combining when_matched(Delete) with inserts from a partial-schema source is not supported; provide the full target schema in the source"
+                    .into(),
+            ));
+        }
+
         let is_delete_only = matches!(self.params.when_matched, WhenMatched::Delete)
             && !self.params.insert_not_matched;
         let split_legacy_full_schema = is_full_schema
             && !is_delete_only
-            && self.separate_update_and_insert_fragments
+            && self.staged_context.is_some()
             && order_updates_first;
         let stream = if order_updates_first && !split_legacy_full_schema {
             row_ids::updates_before_inserts(stream, &self.spill_session_context).await?
@@ -2216,6 +2213,10 @@ impl MergeInsertJob {
 
         let mut cleanup_bases = target_bases_info.clone();
         let mut created_blob_payloads = None;
+        let deletion_write_options = self
+            .staged_context
+            .as_ref()
+            .map(|c| &c.deletion_write_options);
         let (write_result, inserted_rows_filter) = if is_delete_only {
             cleanup_bases = None;
             // Consume the stream so the merger records the matched row ids in
@@ -2230,9 +2231,7 @@ impl MergeInsertJob {
             let deletions = write_deletions(
                 self.dataset.table_view(),
                 &removed_row_addrs,
-                self.deletion_write_options
-                    .as_ref()
-                    .unwrap_or(&DeletionWriteOptions::default()),
+                deletion_write_options.unwrap_or(&DeletionWriteOptions::default()),
             )
             .await?;
 
@@ -2269,7 +2268,7 @@ impl MergeInsertJob {
                 self.write_params.clone(),
                 self.params.write_mode == MergeInsertWriteMode::Auto,
                 blob_inventory.clone(),
-                self.deletion_write_options.as_ref(),
+                deletion_write_options,
             )
             .await?;
             if !blob_inventory.is_empty() {
@@ -2367,9 +2366,7 @@ impl MergeInsertJob {
                 let deletions = write_deletions(
                     self.dataset.table_view(),
                     &removed_row_addrs,
-                    self.deletion_write_options
-                        .as_ref()
-                        .unwrap_or(&DeletionWriteOptions::default()),
+                    deletion_write_options.unwrap_or(&DeletionWriteOptions::default()),
                 )
                 .await?;
                 Ok((removed_row_addrs, deletions))

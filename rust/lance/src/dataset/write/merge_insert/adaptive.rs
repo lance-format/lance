@@ -275,10 +275,6 @@ impl RowCompleter {
     }
 }
 
-/// Writes the matched rows as whole rows into new fragments and deletes them
-/// from the fragments they came from.
-///
-/// `groups` yields the source rows per target fragment in address order. They
 /// Physical write settings used when [`move_rows`] rewrites matched rows into new fragments.
 pub(super) struct MoveRowsTarget<'a> {
     pub(super) write_version: ConcreteFileVersion,
@@ -288,18 +284,17 @@ pub(super) struct MoveRowsTarget<'a> {
     pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
 }
 
-/// Completes matched source rows into new fragments and deletes the original rows.
+/// Writes the matched rows as whole rows into new fragments and deletes them
+/// from the fragments they came from.
 ///
-/// Row-wise completion is done lazily by a single [`RowCompleter`] task across
-/// fragments, and the result is written as a single stream. Groups of `(key,
-/// batches)` with the same leading fragment ID in `key` are collected together
-/// into one gathered batch before writing, so memory usage is bounded to one
-/// fragment's worth of rewritten rows.
+/// `groups` yields the source rows per target fragment in address order. They
+/// are completed one batch at a time and written through a single stream, so
+/// no more than one gathered batch is held at once, however many fragments
+/// match.
 ///
-/// The old rows are deleted from their original fragments rather than overwritten
-/// in place. Notice this means the new rows receive newly allocated row IDs,
-/// preserving row-address semantics where applicable, and an index over the table
-/// no longer covers the moved rows.
+/// Like an explicit [`MergeInsertWriteMode::RewriteRows`](super::MergeInsertWriteMode::RewriteRows),
+/// the new fragments carry no index coverage, so an index over the table no
+/// longer covers the moved rows.
 pub(super) async fn move_rows<S>(
     dataset: &Arc<Dataset>,
     source: &ArrowSchema,

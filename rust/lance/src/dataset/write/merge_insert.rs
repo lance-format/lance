@@ -470,7 +470,7 @@ pub(in crate::dataset) struct MergeInsertParams {
     // If true, then insert all columns of the new data when there is no match in the old data
     insert_not_matched: bool,
     // Controls whether data that is not matched by the source is deleted or not
-    delete_not_matched_by_source: WhenNotMatchedBySource,
+    pub(in crate::dataset) delete_not_matched_by_source: WhenNotMatchedBySource,
     conflict_retries: u32,
     // When the source is a one-shot stream and `conflict_retries > 0`, the source
     // is spilled (memory, then disk) so it can be replayed on each retry. Set to
@@ -583,6 +583,13 @@ impl MergeInsertParams {
     }
 }
 
+/// Staged-transaction execution overrides for [`MergeInsertJob`].
+#[derive(Debug, Clone)]
+pub(in crate::dataset) struct StagedWriteContext {
+    pub(in crate::dataset) deletion_write_options: lance_table_runtime::write::DeletionWriteOptions,
+    pub(in crate::dataset) preserve_row_lineage_below: Option<u64>,
+}
+
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as
 /// part of a single transaction.
 pub struct MergeInsertJob {
@@ -600,11 +607,8 @@ pub struct MergeInsertJob {
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
     uses_caller_runtime: bool,
-    // Optional overrides used by staged transactions to stamp base read_version on deletion
-    // artifacts, isolate updated vs inserted fragments, and omit row lineage on uncommitted rows.
-    deletion_write_options: Option<lance_table_runtime::write::DeletionWriteOptions>,
-    separate_update_and_insert_fragments: bool,
-    preserve_row_lineage_below: Option<u64>,
+    // Overrides applied when running inside a StagedTransaction.
+    staged_context: Option<StagedWriteContext>,
 }
 
 /// Build a merge insert operation.

@@ -432,6 +432,10 @@ impl MergeInsertBuilder {
         &self.params
     }
 
+    pub(in crate::dataset) fn write_params(&self) -> &WriteParams {
+        &self.write_params
+    }
+
     /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
         let write_version = self.params.write_version(&self.dataset);
@@ -484,9 +488,7 @@ impl MergeInsertBuilder {
             write_params: self.write_params.clone(),
             transaction_properties: self.transaction_properties.clone(),
             uses_caller_runtime,
-            deletion_write_options: None,
-            separate_update_and_insert_fragments: false,
-            preserve_row_lineage_below: None,
+            staged_context: None,
         })
     }
 }
