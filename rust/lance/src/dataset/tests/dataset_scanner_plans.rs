@@ -2933,6 +2933,65 @@ pub async fn test_row_meta_columns(
 }
 
 #[rstest]
+#[case::limit_overflow(i64::MAX, 1)]
+#[case::offset_overflow(1, i64::MAX)]
+#[case::both_max(i64::MAX, i64::MAX)]
+#[tokio::test]
+async fn test_fts_limit_offset_overflow(
+    #[case] limit: i64,
+    #[case] offset: i64,
+    #[values(false, true)] prefilter: bool,
+    #[values(false, true)] has_index: bool,
+) {
+    let batch = arrow_array::record_batch!(("text", Utf8, ["needle", "needle"])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    if has_index {
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    let error = dataset
+        .scan()
+        .full_text_search(
+            FullTextSearchQuery::new("needle".into())
+                .with_column("text".into())
+                .unwrap(),
+        )
+        .unwrap()
+        .prefilter(prefilter)
+        .limit(Some(limit), Some(offset))
+        .unwrap()
+        .create_plan()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error.to_string().contains(&format!(
+            "FTS search limit {limit} plus offset {offset} is out of range"
+        )),
+        "{error}"
+    );
+}
+
+#[rstest]
 #[case::flat(false, false)]
 #[case::indexed(true, false)]
 #[case::mixed(true, true)]

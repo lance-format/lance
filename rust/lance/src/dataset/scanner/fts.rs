@@ -775,7 +775,7 @@ impl Scanner {
                     self.fts(
                         &filter_plan.expr_filter_plan,
                         query,
-                        self.fts_page_params(query),
+                        self.fts_page_params(query)?,
                     )
                     .await?
                 }
@@ -789,7 +789,7 @@ impl Scanner {
             let params = if filter_plan.vector_filter().is_some() {
                 query.params()
             } else {
-                self.fts_page_params(query)
+                self.fts_page_params(query)?
             };
             filter_plan.make_refine_only();
             self.fts(&ExprFilterPlan::default(), query, params).await
@@ -1269,19 +1269,27 @@ impl Scanner {
     /// An FTS query combined with a vector search (as its filter, re-ranking its
     /// candidates, or re-ranked by it) must use [`FullTextSearchQuery::params`]
     /// instead: the vector search bounds the candidates the page is taken from.
-    fn fts_page_params(&self, query: &FullTextSearchQuery) -> FtsSearchParams {
+    fn fts_page_params(&self, query: &FullTextSearchQuery) -> Result<FtsSearchParams> {
         let params = query.params();
         // A column sort must select the page before relevance can truncate its candidates.
         if params.limit.is_some() || self.ordering.is_some() {
-            return params;
+            return Ok(params);
         }
-        let search_limit = match (self.limit, self.offset) {
-            (Some(limit), Some(offset)) => Some((limit + offset) as usize),
-            (Some(limit), None) => Some(limit as usize),
-            (None, Some(_)) => None, // No limit but has offset - fetch all and let limit_node handle
-            (None, None) => None,
-        };
-        params.with_limit(search_limit)
+        let search_limit = self
+            .limit
+            .map(|limit| {
+                let offset = self.offset.unwrap_or(0);
+                limit
+                    .checked_add(offset)
+                    .and_then(|search_limit| usize::try_from(search_limit).ok())
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "FTS search limit {limit} plus offset {offset} is out of range"
+                        ))
+                    })
+            })
+            .transpose()?;
+        Ok(params.with_limit(search_limit))
     }
 
     async fn can_unwrap_root_boolean_to_single_leaf(&self, leaf: &FtsQuery) -> Result<bool> {
