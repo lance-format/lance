@@ -3344,7 +3344,7 @@ impl ProjectedFileReader {
                 return self
                     .core
                     .with_scheduler(io)
-                    .read_plan_tasks(&plan, params, batch_size, filter)
+                    .read_plan_tasks_with_resources(&plan, params, batch_size, filter, resources)
                     .await;
             }
             self.core
