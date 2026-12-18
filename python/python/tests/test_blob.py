@@ -1719,6 +1719,25 @@ def test_complete_blob_rows_reject_invalid_ranges(tmp_path, use_uri, position, s
         )
 
 
+def test_mem_wal_rejects_overflowing_blob_range_before_freeze(tmp_path):
+    ds = lance.write_dataset(
+        _complete_blob_table([0], [b"base"]),
+        tmp_path / "ds",
+        data_storage_version="2.2",
+    )
+    ds.initialize_mem_wal()
+    uri = (tmp_path / "source.bin").as_uri()
+    invalid = Blob.from_uri(uri, position=2**64 - 1, size=1)
+    with ds.mem_wal_writer(str(uuid.uuid4()), max_memtable_rows=2) as writer:
+        writer.put(_complete_blob_table([1], [b"pending"]))
+        generation = writer.memtable_stats()["generation"]
+        with pytest.raises(OSError, match="range overflows u64"):
+            writer.put(_complete_blob_table([2, 3], [b"data", invalid]))
+        assert writer.memtable_stats()["generation"] == generation
+        valid = Blob.from_uri(uri, position=2**64 - 2, size=1)
+        writer.put(_complete_blob_table([2], [valid]))
+
+
 @pytest.mark.parametrize("mode", ["reference", "ingest"])
 def test_complete_blob_rows_reject_zero_size_range(tmp_path, mode):
     source = tmp_path / "source.bin"
