@@ -2526,13 +2526,14 @@ async fn test_staged_merge_insert_chained_rewrite_of_spilled_local_fragment() {
         )])
         .await
         .unwrap();
-    // Small budget so sparse carry-over rows (2, 4) spill while a single rewritten row fits inline.
+    // Budget below the encoded RangeWithBitmap size for [2, 4] (11 bytes) so the
+    // carry-over fragment spills to RowIdMeta::Column.
     dataset
         .update_config(HashMap::from([
             (SPILL_ROW_LINEAGE_CONFIG_KEY.to_string(), "true".to_string()),
             (
                 INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY.to_string(),
-                "24".to_string(),
+                "8".to_string(),
             ),
         ]))
         .await
@@ -2569,6 +2570,15 @@ async fn test_staged_merge_insert_chained_rewrite_of_spilled_local_fragment() {
         )])
         .await
         .unwrap();
+
+    assert!(
+        tx.staged_dataset()
+            .unwrap()
+            .fragments()
+            .iter()
+            .any(|f| matches!(f.row_id_meta, Some(RowIdMeta::Column))),
+        "expected carry-over fragment to spill row IDs to RowIdMeta::Column before third merge"
+    );
 
     let stats3 = tx
         .merge_insert(["id"])
