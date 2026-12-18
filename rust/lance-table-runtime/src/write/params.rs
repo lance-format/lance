@@ -222,6 +222,14 @@ pub struct WriteParams<S> {
     /// Default is false.
     pub disable_transaction_file: bool,
 
+    /// If true, eligible small single-PUT `Append` writes overlap background
+    /// data-file uploads with pre-commit `_versions/` catch-up, rebase, and
+    /// manifest staging, strictly gating final manifest publication on a
+    /// durability barrier so readers never observe an uncommitted data file.
+    ///
+    /// Default is false.
+    pub overlap_data_manifest_write: bool,
+
     /// Configuration key-value pairs for this write operation.
     /// This can include commit messages, engine information, etc.
     /// this properties map will be persisted as part of Transaction object.
@@ -299,6 +307,7 @@ impl<S> Default for WriteParams<S> {
             auto_cleanup: None,
             skip_auto_cleanup: false,
             disable_transaction_file: false,
+            overlap_data_manifest_write: false,
             transaction_properties: None,
             initial_bases: None,
             target_bases: None,
@@ -334,6 +343,7 @@ impl<S> WriteParams<S> {
             auto_cleanup: self.auto_cleanup,
             skip_auto_cleanup: self.skip_auto_cleanup,
             disable_transaction_file: self.disable_transaction_file,
+            overlap_data_manifest_write: self.overlap_data_manifest_write,
             transaction_properties: self.transaction_properties,
             initial_bases: self.initial_bases,
             target_bases: self.target_bases,

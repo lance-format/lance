@@ -463,6 +463,7 @@ pub(in crate::dataset) async fn write_fragments_internal_impl(
             created_blob_payloads,
             sidecar_rewrite,
             seed_hook: hook.as_ref().map(|hook| hook as &dyn WriteSeedHook),
+            pending_single_puts: None,
         },
     ))
     .await

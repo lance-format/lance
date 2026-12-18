@@ -168,6 +168,7 @@ pub struct CommitBuilder<'a> {
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
     expected_latest_version: Option<u64>,
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -205,7 +206,16 @@ impl<'a> CommitBuilder<'a> {
             inherited_field_ids: false,
             allow_composite_operations: false,
             expected_latest_version: None,
+            pending_data_uploads: None,
         }
+    }
+
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.pending_data_uploads = pending;
+        self
     }
 
     pub(crate) fn with_initial_insert_mode(mut self, mode: WriteMode) -> Self {
@@ -1210,6 +1220,7 @@ impl<'a> CommitBuilder<'a> {
                 .with_retry_timeout(self.retry_timeout)
                 .with_reclaim_on_loss(self.reclaim_on_loss)
                 .with_allow_overwrite_rebase(self.allow_overwrite_rebase)
+                .with_pending_data_uploads(self.pending_data_uploads.clone())
                 .with_affected_rows(self.affected_rows.as_ref())
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key);
