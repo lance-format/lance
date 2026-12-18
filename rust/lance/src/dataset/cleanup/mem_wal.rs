@@ -19,6 +19,7 @@ use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::io::manifest::ManifestIndex;
 use lance_table::system_index::mem_wal::{MEM_WAL_INDEX_NAME, load_mem_wal_index_details};
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use tracing::warn;
 use uuid::Uuid;
@@ -27,25 +28,12 @@ use crate::Dataset;
 use crate::dataset::mem_wal::util::{
     manifest_filename, mem_wal_path, shard_manifest_path, shard_wal_path, wal_entry_filename,
 };
-use crate::dataset::mem_wal::{MAX_WAL_FLUSH_INTERVAL, ShardManifestStore};
+use crate::dataset::mem_wal::{ShardManifestStore, read_entry_oldest_write_millis};
 
 /// Margin subtracted from the oldest uncompacted MemWAL timestamp to absorb
-/// writer/storage clock skew and the bounded delay between `_blobs/` upload
-/// completion and WAL entry persistence (default `max_wal_flush_interval` is
-/// 100ms, capped by [`MAX_WAL_FLUSH_INTERVAL`]).
-///
-/// **CRITICAL INVARIANT:** `CLOCK_SKEW_MARGIN` MUST remain strictly greater
-/// than [`MAX_WAL_FLUSH_INTERVAL`], with headroom for clock skew and WAL write
-/// latency. If `max_wal_flush_interval` could meet or exceed this margin, a
-/// writer could buffer a write past `CLOCK_SKEW_MARGIN` after uploading a
-/// `_blobs/` payload and base-table cleanup would delete the live payload
-/// before its referencing WAL entry landed.
+/// clock skew between the writer, which stamps the time before uploading
+/// `_blobs/` payloads, and the object store, which dates the payloads.
 pub(super) const CLOCK_SKEW_MARGIN: TimeDelta = TimeDelta::minutes(5);
-
-const _: () = assert!(
-    CLOCK_SKEW_MARGIN.num_seconds() > MAX_WAL_FLUSH_INTERVAL.as_secs() as i64,
-    "CLOCK_SKEW_MARGIN must remain strictly greater than MAX_WAL_FLUSH_INTERVAL",
-);
 
 /// Snapshot of MemWAL `_blobs/` protection computed for one cleanup owner.
 #[derive(Clone, Debug, Default)]
@@ -281,12 +269,11 @@ async fn list_shard_ids(store: &ObjectStore, base: &Path, dir_id: &str) -> Resul
 
 /// Inspect one shard for its oldest uncompacted write time.
 ///
-/// Reads the latest shard manifest and probes the first unflushed WAL entry at
-/// `replay_after_wal_entry_position + 1` with a single `HEAD`, matching how WAL
-/// replay discovers unflushed entries without listing `wal/`. Because WAL
-/// entries are appended strictly sequentially without gaps, `replay_after + 1`
-/// is the oldest unflushed entry (any object-store clock skew across subsequent
-/// entries is absorbed by [`CLOCK_SKEW_MARGIN`]).
+/// Reads the latest shard manifest and the first unflushed WAL entry at
+/// `replay_after_wal_entry_position + 1`, matching how WAL replay discovers
+/// unflushed entries without listing `wal/`. Writes are stamped in WAL order,
+/// so that entry's `oldest_write_millis` bounds every unflushed entry. An entry
+/// without the stamp fails closed.
 ///
 /// If that entry is absent (`NotFound`), checks whether the next shard manifest
 /// version appeared concurrently (which would allow a concurrent flush plus WAL
@@ -323,9 +310,25 @@ async fn inspect_shard(
         };
 
         let wal_path = wal_dir.clone().join(wal_entry_filename(first_unflushed));
-        match store.stat(&wal_path).await {
-            Ok(meta) => {
-                oldest = Some(meta.last_modified);
+        match store.inner.get(&wal_path).await {
+            Ok(data) => {
+                let bytes = data.bytes().await.map_err(|error| {
+                    Error::io(format!(
+                        "failed to read WAL entry {first_unflushed} for shard {shard_id}: {error}"
+                    ))
+                })?;
+                let Some(ts) = read_entry_oldest_write_millis(bytes)?
+                    .and_then(DateTime::from_timestamp_millis)
+                else {
+                    warn!(
+                        target: "lance::dataset::cleanup",
+                        %shard_id,
+                        position = first_unflushed,
+                        "Unflushed MemWAL entry lacks valid oldest_write_millis; skipping unverified _blobs/ orphan GC"
+                    );
+                    return Ok(ShardBound::FailClosed);
+                };
+                oldest = Some(ts);
                 break;
             }
             Err(object_store::Error::NotFound { .. }) => {

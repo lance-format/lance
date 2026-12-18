@@ -2096,13 +2096,13 @@ async fn test_replay_rejects_legacy_sidecar_prepared_blobs(#[case] legacy_kind: 
         WalRetryConfig::default(),
     );
     appender
-        .append_for_generation(vec![legacy_batch], Some(1))
+        .append_for_generation(vec![legacy_batch], Some(1), 0)
         .await
         .unwrap();
 
-    let err = match ShardWriter::open(store, base_path, base_uri, config, schema, vec![]).await {
-        Ok(_) => panic!("expected replay of legacy Packed/Dedicated blobs to fail"),
-        Err(err) => err,
+    let Err(err) = ShardWriter::open(store, base_path, base_uri, config, schema, vec![]).await
+    else {
+        panic!("expected replay of legacy Packed/Dedicated blobs to fail");
     };
     assert!(
         err.to_string()
@@ -2199,13 +2199,13 @@ async fn test_replay_rejects_generation_gap_on_empty_active() {
         WalRetryConfig::default(),
     );
     appender
-        .append_for_generation(vec![batch], Some(2))
+        .append_for_generation(vec![batch], Some(2), 0)
         .await
         .unwrap();
 
-    let err = match ShardWriter::open(store, base_path, base_uri, config, schema, vec![]).await {
-        Ok(_) => panic!("expected replay of skipped generation 2 on empty active gen 1 to fail"),
-        Err(err) => err,
+    let Err(err) = ShardWriter::open(store, base_path, base_uri, config, schema, vec![]).await
+    else {
+        panic!("expected replay of skipped generation 2 on empty active gen 1 to fail");
     };
     assert!(
         err.to_string()
@@ -2648,4 +2648,139 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
     .unwrap();
     assert!(stats.data_files_removed >= 1);
     assert!(!store.exists(&live_blob_path).await.unwrap());
+}
+
+/// A stall between payload upload and WAL persistence must not let default
+/// cleanup reclaim the payload, before or after a replay flushes it.
+#[rstest]
+#[case::unflushed_wal(false)]
+#[case::replayed_sstable(true)]
+#[tokio::test]
+async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
+    use crate::dataset::WriteParams;
+    use crate::dataset::cleanup::CleanupPolicyBuilder;
+    use crate::dataset::mem_wal::DatasetMemWalExt;
+    use crate::utils::temporal::utc_now;
+    use arrow_array::RecordBatchIterator;
+    use lance_core::utils::tempfile::TempStrDir;
+    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+    use lance_file::version::LanceFileVersion;
+    use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+    use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+    use mock_instant::thread_local::MockClock;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct Proxy(Arc<Mutex<ProxyObjectStorePolicy>>);
+    impl WrappingObjectStore for Proxy {
+        fn wrap(
+            &self,
+            _prefix: &str,
+            original: Arc<dyn object_store::ObjectStore>,
+        ) -> Arc<dyn object_store::ObjectStore> {
+            Arc::new(ProxyObjectStore::new(original, self.0.clone()))
+        }
+        fn wrap_paginated(
+            &self,
+            _prefix: &str,
+            _original: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            None
+        }
+    }
+
+    let start = Duration::from_secs(1_700_000_000);
+    MockClock::set_system_time(start);
+    // Date objects by the mocked clock, and stall six minutes before the WAL PUT.
+    let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+    let times = Arc::new(Mutex::new(HashMap::new()));
+    let delay_wal = Arc::new(AtomicBool::new(false));
+    {
+        let (times, delay_wal) = (times.clone(), delay_wal.clone());
+        policy.lock().unwrap().set_before_policy(
+            "date_writes",
+            Arc::new(move |op, path| {
+                if op.contains("put") || op.contains("copy") || op.contains("rename") {
+                    if path.as_ref().contains("/wal/") && delay_wal.swap(false, Ordering::SeqCst) {
+                        MockClock::set_system_time(start + Duration::from_secs(6 * 60));
+                    }
+                    times.lock().unwrap().insert(path.clone(), utc_now());
+                }
+                Ok(())
+            }),
+        );
+    }
+    {
+        let times = times.clone();
+        policy.lock().unwrap().set_obj_meta_policy(
+            "stored_times",
+            Arc::new(move |_, mut meta| {
+                if let Some(ts) = times.lock().unwrap().get(&meta.location) {
+                    meta.last_modified = *ts;
+                }
+                Ok(meta)
+            }),
+        );
+    }
+    let tmp = TempStrDir::default();
+    let batch = create_blob_v2_batch(1, &[BlobTestValue::Bytes(b"durable-payload".to_vec())]);
+    let schema = Arc::new(
+        batch
+            .schema()
+            .as_ref()
+            .clone()
+            .with_metadata(HashMap::from([(
+                MANAGED_BLOBS_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
+    );
+    let batch = RecordBatch::try_new(schema.clone(), batch.columns().to_vec()).unwrap();
+    let mut base = Dataset::write(
+        RecordBatchIterator::new([Ok(RecordBatch::new_empty(schema.clone()))], schema),
+        &format!("file-object-store://{}", tmp.as_str()),
+        Some(WriteParams {
+            store_params: Some(ObjectStoreParams {
+                object_store_wrapper: Some(Arc::new(Proxy(policy))),
+                ..Default::default()
+            }),
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    base.initialize_mem_wal().execute().await.unwrap();
+    let shard = Uuid::new_v4();
+    let config = ShardWriterConfig {
+        shard_id: shard,
+        durable_write: true,
+        ..Default::default()
+    };
+    let writer = base.mem_wal_writer(shard, config.clone()).await.unwrap();
+    delay_wal.store(true, Ordering::SeqCst);
+    writer.put(vec![batch]).await.unwrap();
+    assert!(!delay_wal.load(Ordering::SeqCst), "the WAL PUT must stall");
+    let store = base.table_state.object_store.clone();
+    let payloads = blob_sidecars(&store, &base.table_state.base).await;
+    let [payload] = payloads.as_slice() else {
+        panic!("expected one payload, got {payloads:?}");
+    };
+    writer.abort().await.unwrap();
+    drop(writer);
+    if replayed {
+        let successor = base.mem_wal_writer(shard, config).await.unwrap();
+        successor.close().await.unwrap();
+    }
+
+    MockClock::set_system_time(start + Duration::from_secs(12 * 24 * 60 * 60));
+    base.cleanup(CleanupPolicyBuilder::default().build())
+        .execute()
+        .await
+        .unwrap();
+    assert!(
+        store.exists(payload).await.unwrap(),
+        "live MemWAL blob was deleted"
+    );
 }

@@ -359,15 +359,14 @@ Managed payloads under `_blobs/` before those references appear in any
 base-table manifest. Before scanning base-table manifests, cleanup computes a
 `_blobs/` age watermark from the initiating snapshot's MemWAL compaction state:
 the minimum of `oldest_write_millis` across live (uncompacted) SSTables, the
-modification times of unflushed WAL entries across all shards, and the run's
-discovery start time, minus a 5-minute margin. The 5-minute margin absorbs
-writer/storage clock skew and the bounded delay between completing a `_blobs/`
-upload and persisting its referencing WAL entry; MemWAL writers emitting
-`_blobs/` payloads must keep WAL flush buffering plus clock skew within that
-5-minute window. Unverified `_blobs/` objects with modification time at or after
+`oldest_write_millis` of the first unflushed WAL entry of each shard, and the
+run's discovery start time, minus a 5-minute margin for clock skew between
+writers and the object store. Both stamps precede the `_blobs/` uploads they
+cover, so a delay in persisting a WAL entry does not move the watermark past
+its payloads. Unverified `_blobs/` objects with modification time at or after
 this watermark are retained even when `delete_unverified` is enabled. If any
-live SSTable lacks `oldest_write_millis`, any shard manifest or unflushed WAL
-entry cannot be inspected, or a retained manifest newer than the initiating
+live SSTable or first unflushed WAL entry lacks `oldest_write_millis`, any
+shard manifest or unflushed WAL entry cannot be inspected, or a retained manifest newer than the initiating
 snapshot introduces an uninspected MemWAL `dir_id`, cleanup fails closed and skips unverified `_blobs/` orphan
 collection for that run while still collecting verified objects from expired
 base-table manifests and non-`_blobs/` files.

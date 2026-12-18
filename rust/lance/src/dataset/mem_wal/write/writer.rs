@@ -1177,15 +1177,12 @@ impl ShardWriter {
             )));
         }
 
-        // Enforce the upper bound on `max_wal_flush_interval` so WAL persistence
-        // completes well within base-table cleanup's MemWAL `CLOCK_SKEW_MARGIN`.
+        // Enforce the upper bound on `max_wal_flush_interval`.
         if let Some(interval) = config.max_wal_flush_interval
             && interval > super::MAX_WAL_FLUSH_INTERVAL
         {
             return Err(Error::invalid_input(format!(
-                "max_wal_flush_interval ({interval:?}) exceeds maximum allowed ({:?}): \
-                 it must remain strictly lower than base-table cleanup's MemWAL \
-                 CLOCK_SKEW_MARGIN",
+                "max_wal_flush_interval ({interval:?}) exceeds maximum allowed ({:?})",
                 super::MAX_WAL_FLUSH_INTERVAL,
             )));
         }
@@ -2003,20 +2000,20 @@ impl ShardWriter {
             }
 
             // 1. Spill Blob v2 payloads only once the destination is known.
+            // The write time precedes every upload, and is recorded before the
+            // insert so the WAL entry holding these rows carries it.
             let write_started_millis = crate::utils::temporal::utc_now().timestamp_millis();
             let batch_store = state.memtable.batch_store();
             let (batches, mut blob_preprocessor, shared_blob_preprocessor) = writer_state
                 .prepare_batches(&state.memtable, &state.schema, batches)
                 .await?;
+            state
+                .memtable
+                .record_oldest_write_millis(write_started_millis);
 
             // 2. Insert all batches into memtable atomically
             let results = match state.memtable.insert_batches_only(batches).await {
-                Ok(results) => {
-                    state
-                        .memtable
-                        .record_oldest_write_millis(write_started_millis);
-                    results
-                }
+                Ok(results) => results,
                 Err(error) => {
                     if let Some(preprocessor) = blob_preprocessor.as_mut() {
                         preprocessor.abort();

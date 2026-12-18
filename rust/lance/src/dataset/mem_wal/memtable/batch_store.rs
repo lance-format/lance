@@ -44,7 +44,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use arrow::array::ArrayData;
 use arrow_array::RecordBatch;
@@ -289,6 +289,11 @@ pub struct BatchStore {
     /// shard is reopened with a different size limit.
     generation: u64,
 
+    /// Earliest write wall-clock time covered by this store, in UTC millis;
+    /// `i64::MAX` until the first write. Every batch is covered before it
+    /// commits, so a WAL flush of any committed range can stamp its entry.
+    oldest_write_millis: AtomicI64,
+
     /// Generation-scoped Blob v2 writer. Durable puts reuse its current pack;
     /// the WAL path finishes it before persisting any descriptors that reference it.
     blob_preprocessor: AsyncMutex<BlobPreprocessorState>,
@@ -358,6 +363,7 @@ impl BatchStore {
             retained_buffers: Mutex::new(HashSet::new()),
             global_offset,
             generation,
+            oldest_write_millis: AtomicI64::new(i64::MAX),
             blob_preprocessor: AsyncMutex::new(BlobPreprocessorState::default()),
         }
     }
@@ -365,6 +371,21 @@ impl BatchStore {
     /// The memtable generation these batches belong to.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Earliest write wall-clock time covered by this store, in UTC millis.
+    pub fn oldest_write_millis(&self) -> Option<i64> {
+        Some(self.oldest_write_millis.load(Ordering::SeqCst)).filter(|ts| *ts != i64::MAX)
+    }
+
+    /// Record a write timestamp, keeping the earliest one seen.
+    pub(crate) fn record_oldest_write_millis(&self, ts_millis: i64) {
+        self.oldest_write_millis
+            .fetch_min(ts_millis, Ordering::SeqCst);
+    }
+
+    fn record_write_now(&self) {
+        self.record_oldest_write_millis(crate::utils::temporal::utc_now().timestamp_millis());
     }
 
     /// Calculate recommended capacity from memtable size configuration.
@@ -410,6 +431,7 @@ impl BatchStore {
     /// - `Err(StoreFull)` - The store is at capacity, needs flush
     pub fn append(&self, batch: RecordBatch) -> Result<(usize, u64, usize), StoreFull> {
         let _writer_guard = self.acquire_writer();
+        self.record_write_now();
 
         // The writer guard makes Relaxed sufficient for writer-owned state.
         let idx = self.committed_len.load(Ordering::Relaxed);
@@ -467,6 +489,7 @@ impl BatchStore {
         }
 
         let _writer_guard = self.acquire_writer();
+        self.record_write_now();
 
         // The writer guard makes Relaxed sufficient for writer-owned state.
         let start_idx = self.committed_len.load(Ordering::Relaxed);

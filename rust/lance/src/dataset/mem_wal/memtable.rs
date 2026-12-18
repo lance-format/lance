@@ -108,8 +108,6 @@ pub struct MemTable {
     /// Used for WAL replay starting point during recovery.
     /// None means the memtable is still active (not frozen).
     frozen_at_wal_entry_position: Option<u64>,
-    /// Earliest write wall-clock time covered by this memtable, in UTC millis.
-    oldest_write_millis: Option<i64>,
 
     /// Reader for WAL flush completion notification.
     /// Set when the memtable is frozen and a WAL flush request is sent.
@@ -292,7 +290,6 @@ impl MemTable {
             // test `test_unindexed_memtable_visibility_after_flush`.
             indexes: Some(Arc::new(IndexStore::new())),
             frozen_at_wal_entry_position: None,
-            oldest_write_millis: None,
             wal_flush_completion: std::sync::Mutex::new(None),
             memtable_flush_completion: std::sync::Mutex::new(Some(memtable_flush_cell)),
         })
@@ -404,21 +401,14 @@ impl MemTable {
 
     /// Earliest write wall-clock time covered by this memtable, in UTC millis.
     pub fn oldest_write_millis(&self) -> Option<i64> {
-        self.oldest_write_millis
+        self.batch_store.oldest_write_millis()
     }
 
     /// Record a write timestamp, keeping the earliest timestamp seen by this memtable.
-    pub(crate) fn record_oldest_write_millis(&mut self, ts_millis: i64) {
-        self.oldest_write_millis = Some(
-            self.oldest_write_millis
-                .map_or(ts_millis, |cur| cur.min(ts_millis)),
-        );
-    }
-
-    fn stamp_oldest_write_now(&mut self) {
-        if self.oldest_write_millis.is_none() {
-            self.oldest_write_millis = Some(crate::utils::temporal::utc_now().timestamp_millis());
-        }
+    /// Call it before the batches are inserted, so a WAL flush never sees them
+    /// without their bound.
+    pub(crate) fn record_oldest_write_millis(&self, ts_millis: i64) {
+        self.batch_store.record_oldest_write_millis(ts_millis);
     }
 
     /// Insert a record batch into the MemTable.
@@ -471,7 +461,6 @@ impl MemTable {
         if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
             budget.commit(reservation);
         }
-        self.stamp_oldest_write_now();
 
         Ok(batch_position)
     }
@@ -513,7 +502,6 @@ impl MemTable {
         if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
             budget.commit(reservation);
         }
-        self.stamp_oldest_write_now();
 
         Ok((batch_position, row_offset, estimated_size))
     }
@@ -566,7 +554,6 @@ impl MemTable {
         if let Some((budget, reservation)) = self.dictionary_budget.as_mut().zip(reservation) {
             budget.commit(reservation);
         }
-        self.stamp_oldest_write_now();
 
         Ok(results)
     }

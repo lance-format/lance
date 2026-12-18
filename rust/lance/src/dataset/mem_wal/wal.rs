@@ -48,9 +48,18 @@ pub const WRITER_EPOCH_KEY: &str = "writer_epoch";
 /// The memtable generation an entry's batches belong to. Absent in WAL-only
 /// mode.
 pub const GENERATION_KEY: &str = "generation";
+/// Writer wall-clock time, in UTC millis, taken before any Blob v2 payload
+/// referenced by the entry was uploaded. Base-table cleanup and replay use it
+/// as a lower bound on the entry's `_blobs/` payloads.
+pub const OLDEST_WRITE_MILLIS_KEY: &str = "oldest_write_millis";
 
 /// Metadata keys a WAL entry carries about itself rather than about its batches.
-const RESERVED_ENTRY_KEYS: &[&str] = &[WRITER_EPOCH_KEY, GENERATION_KEY, FENCE_SENTINEL_KEY];
+const RESERVED_ENTRY_KEYS: &[&str] = &[
+    WRITER_EPOCH_KEY,
+    GENERATION_KEY,
+    FENCE_SENTINEL_KEY,
+    OLDEST_WRITE_MILLIS_KEY,
+];
 
 /// Marks a WAL entry as a data-less fence sentinel (observability only;
 /// replay skips sentinels via their empty batch list).
@@ -892,7 +901,12 @@ impl WalFlusher {
         let start = Instant::now();
         let append_result = self
             .wal_appender
-            .append_for_generation(record_batches, Some(batch_store.generation()))
+            .append_for_generation(
+                record_batches,
+                Some(batch_store.generation()),
+                // Every committed batch was covered before it committed.
+                batch_store.oldest_write_millis().unwrap_or(0),
+            )
             .await?;
         let wal_io_duration = start.elapsed();
 
@@ -1129,8 +1143,8 @@ pub struct WalReadEntry {
     pub writer_epoch: u64,
     /// Generation the batches belong to, when the entry records one.
     pub(crate) generation: Option<u64>,
-    /// WAL entry object modification time in UTC millis.
-    pub(crate) last_modified_millis: i64,
+    /// The entry's [`OLDEST_WRITE_MILLIS_KEY`], absent on older entries.
+    pub(crate) oldest_write_millis: Option<i64>,
     pub batches: Vec<RecordBatch>,
 }
 
@@ -1273,19 +1287,23 @@ impl WalAppender {
     /// If an in-flight PUT remains unconfirmed, including when the append is
     /// cancelled, reopen the appender before attempting another append.
     pub async fn append(&self, batches: Vec<RecordBatch>) -> Result<WalAppendResult> {
-        self.append_for_generation(batches, None).await
+        // WAL-only entries reference no Blob v2 uploads, so now is a valid bound.
+        let now = crate::utils::temporal::utc_now().timestamp_millis();
+        self.append_for_generation(batches, None, now).await
     }
 
     pub(crate) async fn append_for_generation(
         &self,
         batches: Vec<RecordBatch>,
         generation: Option<u64>,
+        oldest_write_millis: i64,
     ) -> Result<WalAppendResult> {
         validate_appender_batches(&batches)?;
         let wal_data = Bytes::from(serialize_appender_batches(
             &batches,
             self.writer_epoch,
             generation,
+            Some(oldest_write_millis),
         )?);
         let wal_bytes = wal_data.len();
         let num_batches = batches.len();
@@ -1580,7 +1598,6 @@ impl WalTailer {
                 )));
             }
         };
-        let last_modified_millis = data.meta.last_modified.timestamp_millis();
         let bytes = data.bytes().await.map_err(|e| {
             Error::io(format!(
                 "failed to read WAL entry bytes at {} for shard {}: {}",
@@ -1588,19 +1605,19 @@ impl WalTailer {
             ))
         })?;
         let len = bytes.len() as u64;
-        self.decode_entry(entry_position, last_modified_millis, Cursor::new(bytes))
+        self.decode_entry(entry_position, Cursor::new(bytes))
             .map(|entry| Some((entry, len)))
     }
 
     fn decode_entry(
         &self,
         entry_position: u64,
-        last_modified_millis: i64,
         reader: impl std::io::Read,
     ) -> Result<WalReadEntry> {
         let DecodedEntry {
             writer_epoch,
             generation,
+            oldest_write_millis,
             batches,
         } = deserialize_appender_batches(reader)?;
 
@@ -1612,7 +1629,7 @@ impl WalTailer {
             entry_position,
             writer_epoch,
             generation,
-            last_modified_millis,
+            oldest_write_millis,
             batches,
         })
     }
@@ -1685,6 +1702,7 @@ fn serialize_appender_batches(
     batches: &[RecordBatch],
     writer_epoch: u64,
     generation: Option<u64>,
+    oldest_write_millis: Option<i64>,
 ) -> Result<Vec<u8>> {
     let schema = batches[0].schema();
     let mut metadata = schema.metadata().clone();
@@ -1695,6 +1713,9 @@ fn serialize_appender_batches(
     metadata.insert(WRITER_EPOCH_KEY.to_string(), writer_epoch.to_string());
     if let Some(generation) = generation {
         metadata.insert(GENERATION_KEY.to_string(), generation.to_string());
+    }
+    if let Some(millis) = oldest_write_millis {
+        metadata.insert(OLDEST_WRITE_MILLIS_KEY.to_string(), millis.to_string());
     }
     let ipc_schema = Arc::new(ArrowSchema::new_with_metadata(
         schema.fields().to_vec(),
@@ -1741,6 +1762,7 @@ fn serialize_fence_sentinel(writer_epoch: u64) -> Result<Vec<u8>> {
 struct DecodedEntry {
     writer_epoch: u64,
     generation: Option<u64>,
+    oldest_write_millis: Option<i64>,
     batches: Vec<RecordBatch>,
 }
 
@@ -1771,9 +1793,11 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
             })
         })
         .transpose()?;
+    let oldest_write_millis = entry_oldest_write_millis(schema.metadata())?;
     let mut clean_metadata = schema.metadata().clone();
-    clean_metadata.remove(WRITER_EPOCH_KEY);
-    clean_metadata.remove(GENERATION_KEY);
+    for reserved in RESERVED_ENTRY_KEYS {
+        clean_metadata.remove(*reserved);
+    }
     let logical_schema = Arc::new(ArrowSchema::new_with_metadata(
         schema.fields().to_vec(),
         clean_metadata,
@@ -1789,8 +1813,33 @@ fn deserialize_appender_batches(reader: impl std::io::Read) -> Result<DecodedEnt
     Ok(DecodedEntry {
         writer_epoch,
         generation,
+        oldest_write_millis,
         batches,
     })
+}
+
+/// Parse [`OLDEST_WRITE_MILLIS_KEY`] from a WAL entry's schema metadata.
+fn entry_oldest_write_millis(
+    metadata: &std::collections::HashMap<String, String>,
+) -> Result<Option<i64>> {
+    metadata
+        .get(OLDEST_WRITE_MILLIS_KEY)
+        .map(|value| {
+            value.parse::<i64>().map_err(|e| {
+                Error::io(format!(
+                    "WAL entry has malformed {OLDEST_WRITE_MILLIS_KEY} metadata: {e}"
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// Read only the schema header of a serialized WAL entry and return its
+/// [`OLDEST_WRITE_MILLIS_KEY`].
+pub fn read_entry_oldest_write_millis(bytes: Bytes) -> Result<Option<i64>> {
+    let reader = StreamReader::try_new(Cursor::new(bytes), None)
+        .map_err(|e| Error::io(format!("failed to open WAL IPC stream reader: {}", e)))?;
+    entry_oldest_write_millis(reader.schema().metadata())
 }
 
 enum AtomicPutError {
@@ -3017,7 +3066,8 @@ mod tests {
         ));
         let batch = create_test_batch(&schema, 1);
 
-        let bytes = serialize_appender_batches(std::slice::from_ref(&batch), 7, None).unwrap();
+        let bytes =
+            serialize_appender_batches(std::slice::from_ref(&batch), 7, None, None).unwrap();
         let decoded = deserialize_appender_batches(Cursor::new(bytes)).unwrap();
         assert_eq!(decoded.generation, None, "the batch cannot supply one");
         assert_eq!(decoded.writer_epoch, 7, "nor speak for the writer's epoch");
@@ -3027,8 +3077,15 @@ mod tests {
             "nor pass itself off as a fence sentinel, which carries no batches"
         );
 
-        let bytes = serialize_appender_batches(&[batch], 7, Some(4)).unwrap();
-        let decoded = deserialize_appender_batches(Cursor::new(bytes)).unwrap();
+        assert_eq!(decoded.oldest_write_millis, None);
+
+        let bytes = serialize_appender_batches(&[batch], 7, Some(4), Some(1_234)).unwrap();
+        let decoded = deserialize_appender_batches(Cursor::new(bytes.clone())).unwrap();
         assert_eq!(decoded.generation, Some(4));
+        assert_eq!(decoded.oldest_write_millis, Some(1_234));
+        assert_eq!(
+            read_entry_oldest_write_millis(bytes.into()).unwrap(),
+            Some(1_234)
+        );
     }
 }

@@ -61,6 +61,10 @@ pub mod util;
 mod wal;
 pub mod write;
 
+#[cfg(test)]
+pub(crate) use wal::OLDEST_WRITE_MILLIS_KEY;
+pub(crate) use wal::read_entry_oldest_write_millis;
+
 use std::sync::Arc;
 
 use lance_core::datatypes::{Schema, stamp_field_id};

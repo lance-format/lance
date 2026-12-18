@@ -252,7 +252,10 @@ pub(super) async fn replay_memtable_from_wal(
                         active = make_memtable(generation, global_end)?;
                     }
 
-                    active.record_oldest_write_millis(entry.last_modified_millis);
+                    // An entry without a stamp predates it; 0 keeps cleanup
+                    // from reclaiming any `_blobs/` object until this
+                    // generation compacts.
+                    active.record_oldest_write_millis(entry.oldest_write_millis.unwrap_or(0));
                     active.insert_batches_only(batches).await?;
                     if entry.generation.is_some() {
                         last_replayed_generation = entry.generation;
