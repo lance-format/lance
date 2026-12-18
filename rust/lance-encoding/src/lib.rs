@@ -20,6 +20,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod encodings;
 pub mod format;
+pub mod output_pool;
 pub mod repdef;
 pub mod statistics;
 #[cfg(test)]

@@ -2909,6 +2909,13 @@ fn concat_keys_of_equal_dictionaries(arrays: &[&dyn Array]) -> Option<ArrayRef> 
 /// On overflow the dictionaries are merged exactly instead.  A null stored as a
 /// dictionary value (the 2.0 layout) becomes a null key in the merged array.
 pub(crate) fn concat_decoded_arrays(arrays: &[&dyn Array]) -> Result<ArrayRef> {
+    // A host can supply the destination buffer for large fixed-size-list batches, see
+    // `crate::output_pool`.
+    if arrays.len() > 1
+        && let Some(array) = crate::output_pool::try_pooled_concat(arrays)
+    {
+        return Ok(array);
+    }
     match arrow_select::concat::concat(arrays) {
         Err(arrow_schema::ArrowError::DictionaryKeyOverflowError) => {
             let DataType::Dictionary(key_type, _) = arrays[0].data_type() else {
