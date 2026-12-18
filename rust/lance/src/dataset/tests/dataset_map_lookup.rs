@@ -136,10 +136,9 @@ async fn test_map_key_lookup_in_add_columns() {
     assert_eq!(int32_column(&batch, "k"), vec![Some(1), Some(2), None]);
 }
 
-/// A path to a real child of a map, unlike a key lookup, names that child:
-/// dropping `m.entries.value.x` keeps the rest of the map.
-#[tokio::test]
-async fn test_drop_map_value_child_keeps_siblings() {
+/// Row: `{entries: {x: 1, y: 2}, k: {x: 3, y: 4}}`, in a map named with the
+/// `entries`, `key` and `value` field names Lance writes.
+async fn struct_map_dataset() -> Dataset {
     use arrow_array::builder::{MapFieldNames, StructBuilder};
     use arrow_schema::Fields;
 
@@ -155,19 +154,21 @@ async fn test_drop_map_value_child_keeps_siblings() {
     let mut builder = MapBuilder::new(
         Some(names),
         StringBuilder::new(),
-        StructBuilder::from_fields(value_fields, 1),
+        StructBuilder::from_fields(value_fields, 2),
     );
-    builder.keys().append_value("k");
-    let values = builder.values();
-    values
-        .field_builder::<Int32Builder>(0)
-        .unwrap()
-        .append_value(1);
-    values
-        .field_builder::<Int32Builder>(1)
-        .unwrap()
-        .append_value(2);
-    values.append(true);
+    for (key, x, y) in [("entries", 1, 2), ("k", 3, 4)] {
+        builder.keys().append_value(key);
+        let values = builder.values();
+        values
+            .field_builder::<Int32Builder>(0)
+            .unwrap()
+            .append_value(x);
+        values
+            .field_builder::<Int32Builder>(1)
+            .unwrap()
+            .append_value(y);
+        values.append(true);
+    }
     builder.append(true).unwrap();
     let map = builder.finish();
 
@@ -183,7 +184,7 @@ async fn test_drop_map_value_child_keeps_siblings() {
         ],
     )
     .unwrap();
-    let mut dataset = Dataset::write(
+    Dataset::write(
         RecordBatchIterator::new([Ok(batch)], schema),
         "memory://",
         Some(WriteParams {
@@ -192,7 +193,29 @@ async fn test_drop_map_value_child_keeps_siblings() {
         }),
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+/// A key named like the map's `entries` field is still a key lookup.
+#[tokio::test]
+async fn test_map_key_named_like_entries_field() {
+    let dataset = struct_map_dataset().await;
+    let batch = dataset
+        .scan()
+        .project_with_transform(&[("x", "m['entries'].x"), ("y", "m['k'].y")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(int32_column(&batch, "x"), vec![Some(1)]);
+    assert_eq!(int32_column(&batch, "y"), vec![Some(4)]);
+}
+
+/// A path to a real child of a map, unlike a key lookup, names that child:
+/// dropping `m.entries.value.x` keeps the rest of the map.
+#[tokio::test]
+async fn test_drop_map_value_child_keeps_siblings() {
+    let mut dataset = struct_map_dataset().await;
 
     dataset.drop_columns(&["m.entries.value.x"]).await.unwrap();
 

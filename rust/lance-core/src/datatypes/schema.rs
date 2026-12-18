@@ -1634,29 +1634,26 @@ impl Projection {
                 Some((len, self.base.schema().resolve(prefix)?))
             })?;
             let field = fields.last()?;
-            if field.logical_type.is_map() {
-                // The rest of the path is map keys, such as `k` in `m['k']`,
-                // which the planner writes as the path `m.k`. A key is not a
-                // field, so the whole map is read.
-                return Some(fields);
-            }
-            if len + 1 != path.len() {
-                return None;
-            }
-            let child = &path[len];
-            if field.is_blob_v2()
+            if len + 1 == path.len()
+                && field.is_blob_v2()
                 && self.blob_handling.returns_description(field)
                 && super::BLOB_V2_DESC_LANCE_FIELD
                     .children
                     .iter()
-                    .any(|descriptor| descriptor.name == *child)
+                    .any(|descriptor| descriptor.name == path[len])
             {
                 // Descriptor children are synthesized at read time and have no stored field
                 // IDs. Select the physical blob and its ancestors, not a descriptor child.
-                Some(fields)
-            } else {
-                None
+                return Some(fields);
             }
+            // Past a map, the rest of the path is map keys, such as `k` in
+            // `m['k']`, which the planner writes as the path `m.k`. A key can
+            // also match a map child, as `entries` in `m['entries'].x` on a map
+            // whose value has no field `x`: the prefix then resolves into the
+            // map and the rest names no field. A key is not a field, so the
+            // innermost map is read as a whole.
+            let map = fields.iter().rposition(|f| f.logical_type.is_map())?;
+            Some(fields[..=map].to_vec())
         });
         if let Some(fields) = fields {
             self.field_ids.extend(fields.iter().map(|f| f.id));
@@ -2227,6 +2224,8 @@ mod tests {
     #[case::top_level("m", "m.k")]
     #[case::past_key("m", "m.k.x")]
     #[case::in_struct("s.m", "s.m.k")]
+    #[case::key_named_like_entries("ms", "ms.entries.x")]
+    #[case::key_named_like_entries_in_struct("s.ms", "s.ms.entries.x")]
     fn test_map_key_path_projects_map(#[case] map_path: &str, #[case] key_path: &str) {
         let entries = ArrowField::new(
             "entries",
@@ -2237,10 +2236,35 @@ mod tests {
             false,
         );
         let map = ArrowField::new("m", DataType::Map(Arc::new(entries), false), true);
+        // A map whose value is a struct, so `ms.entries.x` is the lookup
+        // `ms['entries'].x` and not a field.
+        let struct_entries = ArrowField::new(
+            "entries",
+            DataType::Struct(ArrowFields::from(vec![
+                ArrowField::new("key", DataType::Utf8, false),
+                ArrowField::new(
+                    "value",
+                    DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                        "x",
+                        DataType::Int32,
+                        true,
+                    )])),
+                    true,
+                ),
+            ])),
+            false,
+        );
+        let struct_map =
+            ArrowField::new("ms", DataType::Map(Arc::new(struct_entries), false), true);
         let schema = ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int32, false),
             map.clone(),
-            ArrowField::new("s", DataType::Struct(ArrowFields::from(vec![map])), true),
+            struct_map.clone(),
+            ArrowField::new(
+                "s",
+                DataType::Struct(ArrowFields::from(vec![map, struct_map])),
+                true,
+            ),
         ]);
         let schema = Arc::new(Schema::try_from(&schema).unwrap());
 
