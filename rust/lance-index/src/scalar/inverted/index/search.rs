@@ -6,6 +6,7 @@ use super::*;
 use crate::scalar::inverted::search_memory::{
     FtsSearchMemory, FtsSearchResults, reserve_bytes, reserve_heap,
 };
+use crate::scalar::lance_format::index_payload_budget;
 use datafusion_execution::memory_pool::MemoryReservation;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -1203,6 +1204,16 @@ impl InvertedIndex {
         memory: Option<Arc<FtsSearchMemory>>,
         output: impl FnMut(ScoredDoc, u64) -> T + Send,
     ) -> Result<FtsSearchResults<T>> {
+        if let Some(budget) = index_payload_budget(self.store.as_ref())
+            && !memory
+                .as_deref()
+                .zip(memory_pool.as_ref())
+                .is_some_and(|(memory, pool)| memory.matches_budget(budget, pool))
+        {
+            return Err(Error::invalid_input(
+                "the prepared FTS scorer requires the same budget used to open its index",
+            ));
+        }
         if (operator == Operator::And || params.phrase_slop.is_some())
             && !prepared.has_all_query_positions()
         {

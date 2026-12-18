@@ -240,6 +240,14 @@ pub trait IndexReader: Send + Sync {
         None
     }
 
+    /// Admit decoder scratch, copies and output in this reader's payload pool.
+    /// The caller must establish the bound before reading. An ordinary reader
+    /// or a reader that cannot preserve the reservation returns `None`.
+    #[doc(hidden)]
+    fn with_decode_budget(&self, _bytes: u64) -> Result<Option<Arc<dyn IndexReader>>> {
+        Ok(None)
+    }
+
     /// Optionally prepare byte reads for one binary value without reading its payload.
     ///
     /// `row` is relative to the named column. `None` requests ordinary decoding;

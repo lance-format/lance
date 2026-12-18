@@ -9,6 +9,7 @@ use hashbrown::{DefaultHashBuilder, HashTable, hash_table::Entry};
 use tokio::sync::oneshot;
 
 use super::*;
+use crate::scalar::lance_format::index_payload_budget;
 
 // at indexing, we use HashMap because we need it to be mutable,
 // at searching, we use fst::Map because it's more efficient
@@ -63,11 +64,61 @@ impl TokenMap {
     }
 }
 
+#[derive(Clone, Debug, DeepSizeOf)]
+pub(crate) enum TokenBacking {
+    Owned(TokenMap),
+    Admitted(Arc<AdmittedTokenMap>),
+}
+
+pub(crate) struct AdmittedTokenMap {
+    map: TokenMap,
+    _reservation: Box<dyn Send + Sync>,
+}
+
+impl std::fmt::Debug for AdmittedTokenMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmittedTokenMap")
+            .field("len", &self.map.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeepSizeOf for AdmittedTokenMap {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.map.deep_size_of_children(context)
+    }
+}
+
+impl Default for TokenBacking {
+    fn default() -> Self {
+        Self::Owned(TokenMap::default())
+    }
+}
+
+impl TokenBacking {
+    fn map(&self) -> &TokenMap {
+        match self {
+            Self::Owned(map) => map,
+            Self::Admitted(map) => &map.map,
+        }
+    }
+
+    fn into_map(self) -> TokenMap {
+        match self {
+            Self::Owned(map) => map,
+            Self::Admitted(map) => match Arc::try_unwrap(map) {
+                Ok(map) => map.map,
+                Err(map) => map.map.clone(),
+            },
+        }
+    }
+}
+
 // TokenSet is a mapping from tokens to token ids
 #[derive(Debug, Clone, Default, DeepSizeOf)]
 pub struct TokenSet {
     // token -> token_id
-    pub(crate) tokens: TokenMap,
+    pub(crate) tokens: TokenBacking,
     pub(crate) next_id: u32,
     total_length: usize,
 }
@@ -91,8 +142,12 @@ impl CacheKey for TokenDictionaryLoadKey {
 }
 
 impl TokenSet {
+    pub(crate) fn token_map(&self) -> &TokenMap {
+        self.tokens.map()
+    }
+
     pub fn into_mut(self) -> Self {
-        let tokens = match self.tokens {
+        let tokens = match self.tokens.into_map() {
             TokenMap::HashMap(map) => map,
             TokenMap::Fst(map) => {
                 let mut new_map = HashMap::with_capacity(map.len());
@@ -106,14 +161,14 @@ impl TokenSet {
         };
 
         Self {
-            tokens: TokenMap::HashMap(tokens),
+            tokens: TokenBacking::Owned(TokenMap::HashMap(tokens)),
             next_id: self.next_id,
             total_length: self.total_length,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.tokens.len()
+        self.token_map().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -128,10 +183,10 @@ impl TokenSet {
     }
 
     fn into_arrow_batch(self) -> Result<RecordBatch> {
-        let mut token_builder = StringBuilder::with_capacity(self.tokens.len(), self.total_length);
-        let mut token_id_builder = UInt32Builder::with_capacity(self.tokens.len());
+        let mut token_builder = StringBuilder::with_capacity(self.len(), self.total_length);
+        let mut token_id_builder = UInt32Builder::with_capacity(self.len());
 
-        match self.tokens {
+        match self.tokens.into_map() {
             TokenMap::Fst(map) => {
                 let mut stream = map.stream();
                 while let Some((token, token_id)) = stream.next() {
@@ -151,7 +206,7 @@ impl TokenSet {
     }
 
     fn into_fst_batch(mut self) -> Result<RecordBatch> {
-        let fst_map = match std::mem::take(&mut self.tokens) {
+        let fst_map = match std::mem::take(&mut self.tokens).into_map() {
             TokenMap::Fst(map) => map,
             TokenMap::HashMap(map) => Self::build_fst_from_map(map)?,
         };
@@ -186,6 +241,16 @@ impl TokenSet {
         format: TokenSetFormat,
     ) -> Result<Arc<Self>> {
         let reader = store.open_index_file(token_path).await?;
+        if let Some(budget) = index_payload_budget(store) {
+            if format != TokenSetFormat::Fst || reader.num_rows() != 1 {
+                return Err(Error::backpressure(
+                    "the admitted dictionary must use the one-row FST layout",
+                ));
+            }
+            // The request owns the FST and its lease. The shared dictionary
+            // cache cannot carry that lease into a different request.
+            return Ok(Arc::new(Self::load_admitted_fst(reader, budget).await?));
+        }
         let key = TokenDictionaryLoadKey(token_path.to_owned());
         let file_bytes = reader.file_size_bytes();
         // A one-row FST file can expose its logical value length using bounded
@@ -255,7 +320,7 @@ impl TokenSet {
         .map_err(|err| Error::execution(format!("failed to spawn blocking task: {}", err)))??;
 
         Ok(Self {
-            tokens: TokenMap::Fst(tokens),
+            tokens: TokenBacking::Owned(TokenMap::Fst(tokens)),
             next_id,
             total_length,
         })
@@ -266,49 +331,96 @@ impl TokenSet {
         Self::decode_fst_batch(batch)
     }
 
+    async fn load_admitted_fst(
+        reader: Arc<dyn IndexReader>,
+        budget: &dyn lance_io::scheduler::PayloadReadBudget,
+    ) -> Result<Self> {
+        let lengths = reader
+            .read_range(0..1, Some(&[TOKEN_TOTAL_LENGTH_COL]))
+            .await?;
+        let total_length = Self::decode_total_length(&lengths)?;
+        drop(lengths);
+        let reserve_fst = |len: u64| {
+            let bytes = len
+                .checked_add(
+                    (std::mem::size_of::<AdmittedTokenMap>() + 2 * std::mem::size_of::<usize>())
+                        as u64,
+                )
+                .ok_or_else(|| Error::backpressure("FST dictionary allocation bound overflow"))?;
+            budget.reserve(bytes)
+        };
+        let (map, reservation) = if let Some(value) = reader
+            .try_prepare_binary_value(TOKEN_FST_BYTES_COL, 0)
+            .await?
+        {
+            let reservation = reserve_fst(value.len())?;
+            let slices = value.read_slices(&[0..value.len()]).await?;
+            let [payload] = slices.as_slice() else {
+                return Err(Error::internal("expected one FST dictionary payload"));
+            };
+            (Self::parse_fst(payload)?, reservation)
+        } else {
+            // The stock writer can store one FST as a constant binary page.
+            // The scoped reader admits supported flat binary codecs before decoding.
+            let batch = reader
+                .read_range(0..1, Some(&[TOKEN_FST_BYTES_COL]))
+                .await?;
+            let payload = batch[TOKEN_FST_BYTES_COL].as_binary::<i64>().value(0);
+            let reservation = reserve_fst(payload.len() as u64)?;
+            (Self::parse_fst(payload)?, reservation)
+        };
+        let next_id = map.len() as u32;
+        Ok(Self {
+            next_id,
+            total_length,
+            tokens: TokenBacking::Admitted(Arc::new(AdmittedTokenMap {
+                map: TokenMap::Fst(map),
+                _reservation: reservation,
+            })),
+        })
+    }
+
+    fn parse_fst(bytes: &[u8]) -> Result<fst::Map<Vec<u8>>> {
+        fst::Map::new(bytes.to_vec())
+            .map_err(|error| Error::index(format!("failed to load fst tokens: {error}")))
+    }
+
+    fn decode_total_length(batch: &RecordBatch) -> Result<usize> {
+        let length = batch[TOKEN_TOTAL_LENGTH_COL]
+            .as_primitive::<datatypes::UInt64Type>()
+            .values()
+            .first()
+            .copied()
+            .ok_or_else(|| Error::index("token total length column is empty"))?;
+        usize::try_from(length)
+            .map_err(|_| Error::index(format!("token total length {length} overflows usize")))
+    }
+
     fn decode_fst_batch(batch: RecordBatch) -> Result<Self> {
         if batch.num_rows() == 0 {
             return Err(Error::index("token set batch is empty".to_owned()));
         }
 
         let fst_col = batch[TOKEN_FST_BYTES_COL].as_binary::<i64>();
-        let bytes = fst_col.value(0);
-        let map = fst::Map::new(bytes.to_vec())
-            .map_err(|e| Error::index(format!("failed to load fst tokens: {}", e)))?;
-
-        let total_length_col =
-            batch[TOKEN_TOTAL_LENGTH_COL].as_primitive::<datatypes::UInt64Type>();
+        let map = Self::parse_fst(fst_col.value(0))?;
 
         // Token ids are dense `[0, len)`, so `next_id` must equal the token count. Recompute
         // it instead of trusting the persisted value, which writers before #7115 could leave
         // stale. Mirrors `load_arrow`.
         let next_id = map.len() as u32;
 
-        let total_length = total_length_col
-            .values()
-            .first()
-            .copied()
-            .ok_or(Error::index(
-                "token total length column is empty".to_owned(),
-            ))?;
-
         Ok(Self {
-            tokens: TokenMap::Fst(map),
+            tokens: TokenBacking::Owned(TokenMap::Fst(map)),
             next_id,
-            total_length: usize::try_from(total_length).map_err(|_| {
-                Error::index(format!(
-                    "token total length {} overflows usize",
-                    total_length
-                ))
-            })?,
+            total_length: Self::decode_total_length(&batch)?,
         })
     }
 
     pub fn add(&mut self, token: String) -> u32 {
         let next_id = self.next_id();
         let len = token.len();
-        let token_id = match self.tokens {
-            TokenMap::HashMap(ref mut map) => *map.entry(token).or_insert(next_id),
+        let token_id = match &mut self.tokens {
+            TokenBacking::Owned(TokenMap::HashMap(map)) => *map.entry(token).or_insert(next_id),
             _ => unreachable!("tokens must be HashMap while indexing"),
         };
 
@@ -322,9 +434,9 @@ impl TokenSet {
     }
 
     pub fn get(&self, token: &str) -> Option<u32> {
-        match self.tokens {
-            TokenMap::HashMap(ref map) => map.get(token).copied(),
-            TokenMap::Fst(ref map) => map.get(token).map(|id| id as u32),
+        match self.token_map() {
+            TokenMap::HashMap(map) => map.get(token).copied(),
+            TokenMap::Fst(map) => map.get(token).map(|id| id as u32),
         }
     }
 
@@ -354,7 +466,7 @@ impl TokenSet {
         loop {
             while walks.len() < MAX_WALKS && next_lookup < lookups.len() {
                 let (dictionary, token) = lookups[next_lookup];
-                match &dictionary.tokens {
+                match dictionary.token_map() {
                     TokenMap::HashMap(map) => results[next_lookup] = map.get(token).copied(),
                     TokenMap::Fst(map) => {
                         let fst = map.as_fst();
@@ -412,7 +524,7 @@ impl TokenSet {
             return;
         }
 
-        let mut map = match std::mem::take(&mut self.tokens) {
+        let mut map = match std::mem::take(&mut self.tokens).into_map() {
             TokenMap::HashMap(map) => map,
             TokenMap::Fst(map) => {
                 let mut new_map = HashMap::with_capacity(map.len());
@@ -437,13 +549,13 @@ impl TokenSet {
             },
         );
 
-        self.tokens = TokenMap::HashMap(map);
+        self.tokens = TokenBacking::Owned(TokenMap::HashMap(map));
 
         // The retain above compacts the surviving token ids into a dense `[0, len)`
         // range, so `next_id` (handed to the next new token) must follow them down.
         // `total_length` likewise must drop the removed tokens' bytes; it is persisted
         // and feeds memory accounting, so a stale value drifts across remap/merge cycles.
-        self.next_id = self.tokens.len() as u32;
+        self.next_id = self.len() as u32;
         self.total_length = retained_length;
     }
 
@@ -539,7 +651,7 @@ impl TokenDictionary {
     pub(in super::super) fn try_from_token_set(tokens: TokenSet) -> Result<Self> {
         let num_tokens = tokens.len();
         let mut lengths = vec![None::<usize>; num_tokens];
-        tokens.tokens.for_each_token(|token, token_id| {
+        tokens.token_map().for_each_token(|token, token_id| {
             std::str::from_utf8(token).map_err(|err| {
                 Error::index(format!("token {token:?} is not valid UTF-8: {err}"))
             })?;
@@ -563,7 +675,7 @@ impl TokenDictionary {
             ends.push(end);
         }
         let mut bytes = vec![0u8; end as usize];
-        tokens.tokens.for_each_token(|token, token_id| {
+        tokens.token_map().for_each_token(|token, token_id| {
             let token_id = token_id as usize;
             let start = match token_id {
                 0 => 0,
@@ -1058,7 +1170,7 @@ mod tests {
         )
         .unwrap();
         TokenSet {
-            tokens: TokenMap::Fst(map),
+            tokens: TokenBacking::Owned(TokenMap::Fst(map)),
             next_id: terms.len() as u32,
             total_length: terms.iter().map(|term| term.len()).sum(),
         }

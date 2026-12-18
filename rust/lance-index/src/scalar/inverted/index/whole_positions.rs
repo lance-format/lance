@@ -35,6 +35,14 @@ pub(super) async fn try_read(
         return Ok(None);
     };
     let row = token_id as usize;
+    // The ordinary chunk reader can keep its assembled payload and the
+    // compacted buffer alive together. In admitted execution charge both
+    // from the same pool as the raw reads before the payload request starts.
+    let payload_bytes = value
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| Error::backpressure("whole positions payload workspace overflows u64"))?;
+    let payload_reservation = reader.with_decode_budget(payload_bytes)?;
     let (batch, bytes) = futures::try_join!(
         reader.read_range(row..row + 1, Some(&[POSITION_BLOCK_OFFSET_COL])),
         read_payload(value.as_ref(), PAYLOAD_READ_BYTES),
@@ -44,7 +52,22 @@ pub(super) async fn try_read(
         .ok_or_else(|| Error::index("whole positions read lost its block offsets column"))?
         .as_list::<i32>()
         .value(0);
-    let offsets = offsets.as_primitive::<UInt32Type>().values().to_vec();
+    let offsets = offsets.as_primitive::<UInt32Type>().values();
+    let bytes = if let Some(payload_reservation) = payload_reservation {
+        let offset_bytes = (offsets.len() as u64)
+            .checked_mul(2 * std::mem::size_of::<u32>() as u64)
+            .ok_or_else(|| Error::backpressure("position block offset workspace overflows u64"))?;
+        let offset_reservation = reader
+            .with_decode_budget(offset_bytes)?
+            .ok_or_else(|| Error::internal("position offsets lost the payload reader's budget"))?;
+        bytes::Bytes::from_owner(AdmittedPositionPayload {
+            bytes,
+            _payload_reservation: payload_reservation,
+            _offset_reservation: offset_reservation,
+        })
+    } else {
+        bytes
+    };
     if offsets.first().is_some_and(|offset| *offset != 0)
         || offsets.windows(2).any(|pair| pair[0] > pair[1])
         || offsets
@@ -56,7 +79,23 @@ pub(super) async fn try_read(
             bytes.len(),
         )));
     }
-    Ok(Some(SharedPositionStream::new(codec, offsets, bytes)))
+    Ok(Some(SharedPositionStream::new(
+        codec,
+        offsets.to_vec(),
+        bytes,
+    )))
+}
+
+struct AdmittedPositionPayload {
+    bytes: bytes::Bytes,
+    _payload_reservation: Arc<dyn IndexReader>,
+    _offset_reservation: Arc<dyn IndexReader>,
+}
+
+impl AsRef<[u8]> for AdmittedPositionPayload {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
 }
 
 async fn read_payload(value: &dyn IndexBinaryReader, chunk_bytes: usize) -> Result<bytes::Bytes> {

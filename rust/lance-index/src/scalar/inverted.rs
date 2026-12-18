@@ -648,6 +648,21 @@ pub async fn prepare_bm25_query_with_operator(
             "FTS index requires at least one segment",
         ));
     }
+    let mut budgets = indices
+        .iter()
+        .map(|index| crate::scalar::lance_format::index_payload_budget(index.store.as_ref()));
+    if let Some(shared) = budgets.clone().flatten().next() {
+        if budgets.any(|budget| !budget.is_some_and(|other| std::ptr::addr_eq(shared, other))) {
+            return Err(lance_core::Error::invalid_input(
+                "preparing admitted FTS requires all input segments to share one budget",
+            ));
+        }
+        if params.expands_vocabulary() {
+            return Err(lance_core::Error::backpressure(
+                "cannot size admitted FTS vocabulary expansion before preparing the query",
+            ));
+        }
+    }
     let (tokens, has_all_query_positions) =
         expand_query_tokens(indices, query_tokens, params, operator)?;
     let (terms, term_by_token) = unique_terms(tokens.as_ref());

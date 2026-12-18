@@ -4,6 +4,7 @@
 use super::*;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::DocumentRemapping;
+use crate::scalar::lance_format::index_payload_budget;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index_core::metrics::{IndexTiming, LocalMetricsCollector};
@@ -480,9 +481,40 @@ impl MergeCompatibility {
 }
 
 impl InvertedIndex {
+    async fn read_deleted_fragments(
+        reader: &dyn IndexReader,
+        admitted: bool,
+    ) -> Result<RoaringBitmap> {
+        if reader.num_rows() == 0 {
+            return Ok(RoaringBitmap::new());
+        }
+        let metadata = reader.read_range(0..1, None).await?;
+        let Some(column) = metadata.column_by_name(DELETED_FRAGMENTS_COL) else {
+            return Ok(RoaringBitmap::new());
+        };
+        let values = column.as_binary_opt::<i32>().expect_ok()?;
+        let bytes = values.value(0);
+        if admitted {
+            let empty = RoaringBitmap::new();
+            let mut serialized = [0; 2 * std::mem::size_of::<u32>()];
+            empty.serialize_into(&mut serialized[..])?;
+            if bytes != serialized {
+                return Err(Error::backpressure(
+                    "admitted FTS search requires a segment without deleted fragments",
+                ));
+            }
+            Ok(empty)
+        } else {
+            Ok(RoaringBitmap::deserialize_from(bytes)?)
+        }
+    }
+
     /// Preserve shared decoded state without retaining request-owned readers.
     pub(in super::super) fn cache_snapshot(&self) -> Result<Option<Self>> {
-        if self.is_legacy() || self.partitions.iter().any(|part| part.is_legacy()) {
+        if index_payload_budget(self.store.as_ref()).is_some()
+            || self.is_legacy()
+            || self.partitions.iter().any(|part| part.is_legacy())
+        {
             return Ok(None);
         }
         let mut snapshot = self.clone();
@@ -527,6 +559,15 @@ impl InvertedIndex {
         remapping: Option<DocumentRemapping>,
         index_cache: Option<&LanceCache>,
     ) -> Result<Option<Self>> {
+        if index_payload_budget(self.store.as_ref()).is_some()
+            || index_payload_budget(store.as_ref()).is_some()
+        {
+            // Request-owned readers and the metadata they share may only be
+            // reused under the same budget and unchanged physical mapping.
+            let same_request =
+                remapping.is_none() && self.store.is_same_storage_binding(store.as_ref());
+            return Ok(same_request.then(|| self.clone()));
+        }
         if self.is_legacy() || self.partitions.iter().any(|part| part.is_legacy()) {
             return Ok(None);
         }
@@ -925,6 +966,19 @@ impl InvertedIndex {
     where
         Self: Sized,
     {
+        let admitted = index_payload_budget(store.as_ref()).is_some();
+        if admitted && (!results_are_row_addresses || frag_reuse_index.is_some()) {
+            return Err(Error::backpressure(
+                "admitted FTS search requires the native address domain without remapping",
+            ));
+        }
+        let no_cache;
+        let index_cache = if admitted {
+            no_cache = LanceCache::no_cache();
+            &no_cache
+        } else {
+            index_cache
+        };
         // for new index format, there is a metadata file and multiple partitions,
         // each partition is a separate index containing tokens, inverted list and docs.
         // for old index format, there is no metadata file, and it's just like a single partition
@@ -954,18 +1008,8 @@ impl InvertedIndex {
                     .unwrap_or(TokenSetFormat::Arrow);
                 let format_version = parse_format_version_from_metadata(&reader.schema().metadata)?;
 
-                // Load deleted_fragments if present (optional for backward compatibility)
-                let deleted_fragments = if reader.num_rows() > 0 {
-                    let metadata_batch = reader.read_range(0..1, None).await?;
-                    if let Some(col) = metadata_batch.column_by_name(DELETED_FRAGMENTS_COL) {
-                        let arr = col.as_binary_opt::<i32>().expect_ok()?;
-                        RoaringBitmap::deserialize_from(arr.value(0))?
-                    } else {
-                        RoaringBitmap::new()
-                    }
-                } else {
-                    RoaringBitmap::new()
-                };
+                let deleted_fragments =
+                    Self::read_deleted_fragments(reader.as_ref(), admitted).await?;
 
                 let format = token_set_format;
                 let partitions = partitions.into_iter().enumerate().map(|(priority, id)| {
@@ -1029,6 +1073,7 @@ impl InvertedIndex {
                     results_are_row_addresses,
                 }))
             }
+            Err(metadata_error) if admitted => Err(metadata_error),
             Err(metadata_error) => {
                 let token_reader = Self::resolve_legacy_fallback_after_metadata_error(
                     store.as_ref(),
@@ -1067,6 +1112,19 @@ impl InvertedIndex {
         requested_partitions: Option<Arc<[u64]>>,
     ) -> Result<Arc<Self>> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
+        let admitted = index_payload_budget(store.as_ref()).is_some();
+        if admitted && (!results_are_row_addresses || remapping.is_some()) {
+            return Err(Error::backpressure(
+                "admitted FTS search requires the native address domain without remapping",
+            ));
+        }
+        let no_cache;
+        let index_cache = if admitted {
+            no_cache = LanceCache::no_cache();
+            &no_cache
+        } else {
+            index_cache
+        };
         // for new index format, there is a metadata file and multiple partitions,
         // each partition is a separate index containing tokens, inverted list and docs.
         // for old index format, there is no metadata file, and it's just like a single partition
@@ -1096,18 +1154,8 @@ impl InvertedIndex {
                     .unwrap_or(TokenSetFormat::Arrow);
                 let format_version = parse_format_version_from_metadata(&reader.schema().metadata)?;
 
-                // Load deleted_fragments if present (optional for backward compatibility)
-                let deleted_fragments = if reader.num_rows() > 0 {
-                    let metadata_batch = reader.read_range(0..1, None).await?;
-                    if let Some(col) = metadata_batch.column_by_name(DELETED_FRAGMENTS_COL) {
-                        let arr = col.as_binary_opt::<i32>().expect_ok()?;
-                        RoaringBitmap::deserialize_from(arr.value(0))?
-                    } else {
-                        RoaringBitmap::new()
-                    }
-                } else {
-                    RoaringBitmap::new()
-                };
+                let deleted_fragments =
+                    Self::read_deleted_fragments(reader.as_ref(), admitted).await?;
 
                 let format = token_set_format;
                 let partitions = partitions.into_iter().enumerate().map(|(priority, id)| {
@@ -1171,6 +1219,7 @@ impl InvertedIndex {
                     results_are_row_addresses,
                 }))
             }
+            Err(metadata_error) if admitted => Err(metadata_error),
             Err(metadata_error) => {
                 let token_reader = Self::resolve_legacy_fallback_after_metadata_error(
                     store.as_ref(),

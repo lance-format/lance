@@ -214,6 +214,184 @@ async fn posting_admission_preserves_multisegment_order_and_pages() {
 }
 
 #[rstest::rstest]
+#[case::positional_phrase(true)]
+#[case::quantized_match(false)]
+#[tokio::test]
+async fn admitted_pages_match_the_default_dataset_writer(#[case] positional: bool) {
+    use lance_file::version::ConcreteFileVersion;
+    use lance_index::scalar::inverted::FtsSearchMemory;
+
+    use crate::dataset::index::dataset_format_version;
+    use crate::index::scalar::open_inverted_index_admitted;
+
+    let (text, documents, second_offset, index_params) = if positional {
+        (
+            "alpha beta",
+            ["alpha beta", "beta alpha", "alpha near beta", "alpha beta"]
+                .map(str::to_owned)
+                .to_vec(),
+            3,
+            InvertedIndexParams::default().with_position(true),
+        )
+    } else {
+        (
+            "alpha",
+            vec![
+                format!("alpha{}", " filler".repeat(40)),
+                format!("alpha{}", " filler".repeat(39)),
+            ],
+            1,
+            InvertedIndexParams::default().block_size(256).unwrap(),
+        )
+    };
+    let batch = record_batch!(("text", Utf8, documents)).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset_format_version(&dataset), ConcreteFileVersion::V2_2);
+    dataset
+        .create_index(&["text"], IndexType::Inverted, None, &index_params, false)
+        .await
+        .unwrap();
+    let segments = load_segments(&dataset, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let [segment] = segments.as_slice() else {
+        panic!("the index must have one committed segment");
+    };
+    assert!(segment.results_are_row_addrs());
+    let dataset = Arc::new(dataset);
+    let phrase = PhraseQuery::new(text.to_owned()).with_column(Some("text".to_owned()));
+    let matching = MatchQuery::new(text.to_owned())
+        .with_column(Some("text".to_owned()))
+        .with_fuzziness(Some(0));
+    let leaf = if positional {
+        IndexedFtsLeaf::Phrase(&phrase)
+    } else {
+        IndexedFtsLeaf::Match(&matching)
+    };
+    let expected = execute_indexed_fts_search_after(
+        dataset.clone(),
+        "text",
+        leaf,
+        &segments,
+        &PreFilterSource::None,
+        4,
+        None,
+        None,
+        None,
+        Arc::new(TaskContext::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let first_address = dataset.fragments()[0].id << 32;
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[0].0, first_address);
+    assert_eq!(expected[1].0, first_address + second_offset);
+    assert_eq!(expected[0].1.to_bits(), expected[1].1.to_bits());
+    if !positional {
+        // The longer document has the lower address. Both indexed lengths
+        // quantize to 40. Ranking by the raw lengths would reverse the rows.
+        assert_eq!(expected[0].1.to_bits(), 0x3e3b_a51e);
+    }
+
+    let params = FtsSearchParams::new().with_limit(Some(1));
+    let (params, operator) = if positional {
+        (params.with_phrase_slop(Some(0)), Operator::And)
+    } else {
+        (
+            MatchQueryExec::effective_params(&matching, params),
+            matching.operator,
+        )
+    };
+    let params = Arc::new(params);
+    let mut after = None;
+    for (page_number, expected) in expected.iter().copied().map(Some).chain([None]).enumerate() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let index = open_inverted_index_admitted(&dataset, "text", segment, memory.clone())
+            .await
+            .unwrap();
+        let tokens = try_collect_query_tokens(text, &mut index.tokenizer()).unwrap();
+        let prepared = Arc::new(
+            prepare_bm25_query_with_operator(
+                std::slice::from_ref(&index),
+                tokens,
+                &params,
+                operator,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let page = index
+            .bm25_search_prepared_after_with_memory(
+                prepared,
+                params.clone(),
+                operator,
+                Arc::new(lance_index::prefilter::NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                after,
+                1.0,
+                None,
+                Some(pool.clone()),
+                Some(memory),
+            )
+            .await
+            .unwrap();
+        match expected {
+            Some((address, score)) => {
+                let [(actual_address, actual_score)] = page.rows.as_slice() else {
+                    panic!("each tied result occupies one page");
+                };
+                assert_eq!(
+                    (*actual_address, actual_score.to_bits()),
+                    (address, score.to_bits())
+                );
+                after = Some(FtsSearchAfter::new(*actual_score, *actual_address));
+            }
+            None => assert!(page.is_empty()),
+        }
+        drop((page, index));
+        assert_eq!(pool.reserved(), 0);
+
+        if page_number == 0 {
+            let mut latest = dataset.as_ref().clone();
+            latest
+                .append(
+                    RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                    None,
+                )
+                .await
+                .unwrap();
+            latest
+                .create_index(&["text"], IndexType::Inverted, None, &index_params, true)
+                .await
+                .unwrap();
+            assert!(latest.version().version > dataset.version().version);
+            assert!(
+                latest
+                    .load_indices()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|entry| entry.uuid != segment.uuid)
+            );
+        }
+    }
+}
+
+#[rstest::rstest]
 #[case::two_rows(2, false)]
 #[case::tie_exceeding_widened_cutoff(FTS_TIE_RERANK_BUDGET as i32 + 4, true)]
 #[tokio::test]

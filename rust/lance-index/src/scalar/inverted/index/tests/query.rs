@@ -2814,6 +2814,242 @@ async fn test_phrase_query_reads_legacy_per_doc_positions() {
     assert_eq!(row_ids, vec![100]);
 }
 
+#[tokio::test]
+async fn budgeted_fts_open_reads_stock_v22_metadata() -> Result<()> {
+    use lance_file::version::ConcreteFileVersion;
+
+    let store = LanceIndexStore::with_format_version(
+        Arc::new(ObjectStore::memory()),
+        "admitted-fts-v22".into(),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    );
+    let batch = arrow_array::record_batch!(
+        (
+            "text",
+            Utf8,
+            ["alpha beta", "alpha near beta", "beta alpha"]
+        ),
+        (lance_core::ROW_ADDR, UInt64, [0, 1, 2])
+    )?;
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        stream::once(async move { Ok(batch) }),
+    ));
+    let mut builder = InvertedIndexBuilder::new(InvertedIndexParams::default().with_position(true));
+    let files = builder.update(stream, &store, None).await?;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let budget = FtsSearchMemory::for_pool(&pool).unwrap();
+    let store = store.with_payload_read_budget(budget);
+    let mut postings = 0;
+    let mut addresses = Vec::new();
+    let mut dictionaries = 0;
+    for file in files {
+        let reader = store.open_index_file(&file.path).await?;
+        assert!(pool.reserved() > 0);
+        if file.path.ends_with(INVERT_LIST_FILE) {
+            postings += 1;
+            assert!(reader.schema().field(POSTING_COL).is_some());
+            assert!(reader.schema().field(COMPRESSED_POSITION_COL).is_some());
+            assert!(reader.schema().field(POSITION_BLOCK_OFFSET_COL).is_some());
+        } else if file.path.ends_with(DOCS_FILE) {
+            let docs = reader
+                .read_range(0..reader.num_rows(), Some(&[lance_core::ROW_ADDR]))
+                .await?;
+            addresses.extend_from_slice(docs.column(0).as_primitive::<UInt64Type>().values());
+        } else if file.path.ends_with(TOKENS_FILE) {
+            let reader_bytes = pool.reserved();
+            let dictionary = TokenSet::load_partition_dictionary(
+                &LanceCache::no_cache(),
+                &store,
+                &file.path,
+                TokenSetFormat::Fst,
+            )
+            .await?;
+            let alpha = dictionary.get("alpha").expect("the index contains alpha");
+            let cloned = (*dictionary).clone();
+            drop(dictionary);
+            assert!(pool.reserved() > reader_bytes);
+            assert_eq!(cloned.get("alpha"), Some(alpha));
+            drop(cloned);
+            assert_eq!(pool.reserved(), reader_bytes);
+            dictionaries += 1;
+        }
+        drop(reader);
+        assert_eq!(pool.reserved(), 0);
+    }
+    addresses.sort_unstable();
+    assert_eq!(addresses, [0, 1, 2]);
+    assert_eq!(dictionaries, postings);
+    assert!(postings > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn budgeted_fts_phrase_pages_match_stock_v22_native_scores() -> Result<()> {
+    use lance_file::version::ConcreteFileVersion;
+
+    let store = LanceIndexStore::with_format_version(
+        Arc::new(ObjectStore::memory()),
+        object_store::path::Path::from("admitted-fts-phrase-v22"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    );
+    let batch = arrow_array::record_batch!(
+        (
+            "text",
+            Utf8,
+            ["alpha beta", "alpha near beta", "beta alpha", "alpha beta"]
+        ),
+        (lance_core::ROW_ADDR, UInt64, [0, 1, 2, 3])
+    )?;
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        stream::once(async move { Ok(batch) }),
+    ));
+    let mut builder = InvertedIndexBuilder::new(InvertedIndexParams::default().with_position(true));
+    builder.update(stream, &store, None).await?;
+
+    let cache = LanceCache::no_cache();
+    let ordinary = InvertedIndex::load(Arc::new(store.clone()), None, &cache).await?;
+    let params = FtsSearchParams::new()
+        .with_limit(Some(1))
+        .with_phrase_slop(Some(0));
+    let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&ordinary),
+            tokens.clone(),
+            &params,
+            Operator::And,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let expected = ordinary
+        .bm25_search_prepared_after(
+            prepared,
+            Arc::new(params.clone().with_limit(Some(4))),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            None,
+        )
+        .await?;
+    // Rows with both words in reversed or separated order must be excluded.
+    assert_eq!(
+        expected.iter().map(|(row, _)| *row).collect::<Vec<_>>(),
+        [0, 3]
+    );
+    assert_eq!(expected[0].1.to_bits(), expected[1].1.to_bits());
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let scoped_store = Arc::new(store.with_payload_read_budget(memory.clone()));
+    let admitted = InvertedIndex::load(scoped_store, None, &cache).await?;
+    assert!(admitted.cache_snapshot()?.is_none());
+    let error = crate::scalar::inverted::prepare_bm25_query_with_operator(
+        &[ordinary, admitted.clone()],
+        tokens.clone(),
+        &params,
+        Operator::And,
+        None,
+        None,
+    )
+    .await
+    .expect_err("admitted statistics must use one budget for every segment");
+    assert!(error.to_string().contains("share one budget"));
+    let fuzzy = params.clone().with_fuzziness(Some(1));
+    let error = crate::scalar::inverted::prepare_bm25_query_with_operator(
+        std::slice::from_ref(&admitted),
+        tokens.clone(),
+        &fuzzy,
+        Operator::And,
+        None,
+        None,
+    )
+    .await
+    .expect_err("the initial admitted path must decline unbounded vocabulary expansion");
+    assert!(error.is_backpressure());
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&admitted),
+            tokens,
+            &params,
+            Operator::And,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let params = Arc::new(params);
+    let wrong_memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let error = admitted
+        .bm25_search_prepared_after_with_memory(
+            prepared.clone(),
+            params.clone(),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool.clone()),
+            Some(wrong_memory),
+        )
+        .await
+        .expect_err("opening and scoring must share one budget context");
+    assert!(error.to_string().contains("same budget"));
+    let mut after = None;
+    for (row, score) in expected {
+        let page = admitted
+            .bm25_search_prepared_after_with_memory(
+                prepared.clone(),
+                params.clone(),
+                Operator::And,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                after,
+                1.0,
+                None,
+                Some(pool.clone()),
+                Some(memory.clone()),
+            )
+            .await?;
+        let [(actual_row, actual_score)] = page.rows.as_slice() else {
+            panic!("each tied result occupies one page");
+        };
+        assert_eq!(
+            (*actual_row, actual_score.to_bits()),
+            (row, score.to_bits())
+        );
+        after = Some(FtsSearchAfter::new(*actual_score, *actual_row));
+    }
+    let end = admitted
+        .bm25_search_prepared_after_with_memory(
+            prepared,
+            params,
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            after,
+            1.0,
+            None,
+            Some(pool.clone()),
+            Some(memory),
+        )
+        .await?;
+    assert!(end.rows.is_empty());
+    drop((end, admitted));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
 #[rstest::rstest]
 #[case::and(Operator::And)]
 #[case::or(Operator::Or)]

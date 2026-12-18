@@ -213,6 +213,7 @@ pub struct PostingListReader {
     /// which dominates memory when every partition is opened at once (segment
     /// merge). Validation is a pure check, so a racing duplicate is harmless.
     pub(super) modern_doc_id_validations: Option<Arc<[AtomicBool]>>,
+    _validation_reservation: Option<Arc<dyn Send + Sync>>,
     /// Skips per-token readiness checks once the whole immutable table is validated.
     pub(super) modern_postings_validated: Arc<AtomicBool>,
     pub(super) modern_num_docs: Option<usize>,
@@ -316,6 +317,14 @@ impl PostingListReader {
         reader: Arc<dyn IndexReader>,
         index_cache: &LanceCache,
     ) -> Result<Self> {
+        Self::try_new_with_budget(reader, index_cache, None).await
+    }
+
+    pub(super) async fn try_new_with_budget(
+        reader: Arc<dyn IndexReader>,
+        index_cache: &LanceCache,
+        budget: Option<&dyn lance_io::scheduler::PayloadReadBudget>,
+    ) -> Result<Self> {
         let positions_layout = if reader.schema().field(COMPRESSED_POSITION_COL).is_some() {
             PositionsLayout::SharedStream(parse_shared_position_codec(&reader.schema().metadata)?)
         } else if reader.schema().field(POSITION_COL).is_some() {
@@ -328,6 +337,11 @@ impl PostingListReader {
         let has_position = positions_layout != PositionsLayout::None;
         let has_impacts = reader.schema().field(IMPACT_COL).is_some();
         let metadata = if reader.schema().field(POSTING_COL).is_none() {
+            if budget.is_some() {
+                return Err(Error::backpressure(
+                    "cannot size the legacy posting metadata before loading",
+                ));
+            }
             let (offsets, max_scores) = Self::load_metadata(reader.schema())?;
             PostingMetadata::LegacyV1 {
                 offsets,
@@ -340,13 +354,26 @@ impl PostingListReader {
         };
 
         let is_legacy_layout = matches!(&metadata, PostingMetadata::LegacyV1 { .. });
-        let grouping = PostingGrouping::for_reader(
-            is_legacy_layout,
-            positions_layout,
-            reader.num_rows(),
-            index_cache,
-        )
-        .await?;
+        let (grouping, index_cache, validation_reservation) = if let Some(budget) = budget {
+            // Both the initial Vec and the retained Arc slice can be live
+            // while the validation roster is constructed.
+            let bytes = (reader.num_rows() as u64)
+                .checked_mul(2 * std::mem::size_of::<AtomicBool>() as u64)
+                .and_then(|bytes| bytes.checked_add(2 * std::mem::size_of::<usize>() as u64))
+                .ok_or_else(|| Error::backpressure("FTS posting validation roster overflow"))?;
+            let reservation = Arc::from(budget.reserve(bytes)?);
+            let cache = WeakLanceCache::from(&LanceCache::no_cache());
+            (PostingGrouping::None, cache, Some(reservation))
+        } else {
+            let grouping = PostingGrouping::for_reader(
+                is_legacy_layout,
+                positions_layout,
+                reader.num_rows(),
+                index_cache,
+            )
+            .await?;
+            (grouping, WeakLanceCache::from(index_cache), None)
+        };
         let modern_doc_id_validations = (!is_legacy_layout).then(|| {
             (0..reader.num_rows())
                 .map(|_| AtomicBool::new(false))
@@ -368,9 +395,10 @@ impl PostingListReader {
             positions_layout,
             grouping,
             modern_doc_id_validations,
+            _validation_reservation: validation_reservation,
             modern_postings_validated: Arc::new(AtomicBool::new(false)),
             modern_num_docs: None,
-            index_cache: WeakLanceCache::from(index_cache),
+            index_cache,
         })
     }
 
@@ -408,6 +436,7 @@ impl PostingListReader {
             positions_layout: self.positions_layout,
             grouping: self.grouping.clone(),
             modern_doc_id_validations: self.modern_doc_id_validations.clone(),
+            _validation_reservation: self._validation_reservation.clone(),
             modern_postings_validated: self.modern_postings_validated.clone(),
             modern_num_docs: self.modern_num_docs,
             index_cache: index_cache

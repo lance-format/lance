@@ -29,7 +29,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::versions::{self, OpenedFileReader};
 use lance_file::writer as current_writer;
-use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
+use lance_io::scheduler::{FileScheduler, PayloadReadBudget, ScanScheduler, SchedulerConfig};
 use lance_io::stream::RecordBatchStream;
 use lance_io::traits::Reader;
 use lance_io::utils::CachedFileSize;
@@ -131,6 +131,7 @@ pub struct LanceIndexStore {
     /// Whether this store was scoped with an explicit [`IndexStore::with_io_buffer_size`]
     /// budget, in which case its readers must not be shared via the reader cache.
     has_custom_io_budget: bool,
+    payload_read_budget: Option<Arc<dyn PayloadReadBudget>>,
     /// None preserves the normal file-writer default; Some caps its configured column cache.
     write_buffer_size: Option<u64>,
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
@@ -141,6 +142,14 @@ pub struct LanceIndexStore {
     /// so independent cold opens (including `open_index_store(..., None)`) cannot
     /// stack stalled speculative GETs and exhaust lower-layer concurrency limits.
     prefetch_permits: Arc<Semaphore>,
+}
+
+pub(crate) fn index_payload_budget(store: &dyn IndexStore) -> Option<&dyn PayloadReadBudget> {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()?
+        .payload_read_budget
+        .as_deref()
 }
 
 type PrefetchPermitEntry = (Weak<dyn object_store::ObjectStore>, Weak<Semaphore>);
@@ -269,6 +278,7 @@ impl LanceIndexStore {
             format_version,
             io_priority: 0,
             has_custom_io_budget: false,
+            payload_read_budget: None,
             write_buffer_size: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
@@ -297,6 +307,11 @@ impl LanceIndexStore {
     /// # }
     /// ```
     pub fn for_index_dir(&self, index_dir: Path, metadata_cache: Arc<LanceCache>) -> Self {
+        let metadata_cache = if self.payload_read_budget.is_some() {
+            self.metadata_cache.clone()
+        } else {
+            metadata_cache
+        };
         Self {
             index_dir,
             metadata_cache,
@@ -320,6 +335,16 @@ impl LanceIndexStore {
     /// so cold opens can expand their initial tail read to fetch metadata in one request.
     pub fn with_file_metadata_sizes(mut self, file_metadata_sizes: HashMap<String, u64>) -> Self {
         self.file_metadata_sizes = Arc::new(file_metadata_sizes);
+        self
+    }
+
+    /// Bind the physical reads of a request-owned index store to a caller's
+    /// payload budget. Metadata parsing and decoding require separate
+    /// admission by the caller.
+    #[doc(hidden)]
+    pub fn with_payload_read_budget(mut self, budget: Arc<dyn PayloadReadBudget>) -> Self {
+        self.payload_read_budget = Some(budget);
+        self.metadata_cache = Arc::new(LanceCache::no_cache());
         self
     }
 
@@ -1066,13 +1091,14 @@ impl CurrentIndexReader {
                 FilterExpression::no_filter(),
             )
             .await?;
-        collect_index_batches(batches, page_rows).await
+        collect_index_batches(&self.0, batches, page_rows).await
     }
 }
 
 /// Restore logical page boundaries across physical decode batches, including
 /// when the decoder splits one requested page at its decoded byte limit.
 async fn collect_index_batches(
+    reader: &CurrentFileReader,
     mut batches: Pin<Box<dyn RecordBatchStream>>,
     page_rows: Vec<usize>,
 ) -> Result<Vec<RecordBatch>> {
@@ -1112,7 +1138,8 @@ async fn collect_index_batches(
                     pages.push(piece);
                 } else {
                     pieces.push(piece);
-                    pages.push(arrow_select::concat::concat_batches(&schema, &pieces)?);
+                    let page = arrow_select::concat::concat_batches(&schema, &pieces)?;
+                    pages.push(reader.retain_decode_reservation(page)?);
                 }
                 break;
             }
@@ -1136,6 +1163,13 @@ impl IndexReader for CurrentIndexReader {
 
     fn metadata_cache(&self) -> Option<WeakLanceCache> {
         Some(self.0.metadata_cache())
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn IndexReader>>> {
+        Ok(self
+            .0
+            .with_decode_budget(bytes)?
+            .map(|reader| Arc::new(Self(reader, self.1)) as Arc<dyn IndexReader>))
     }
 
     async fn try_prepare_binary_value(
@@ -1230,8 +1264,11 @@ impl IndexReader for CurrentIndexReader {
         }
         let rows = range.len();
         let batch_size = u32::try_from(rows).unwrap_or(u32::MAX);
-        let mut batches = self
+        let admitted_reader = self
             .0
+            .admit_flat_index_ranges(std::slice::from_ref(&range), &projection)?;
+        let reader = admitted_reader.as_ref().unwrap_or(&self.0);
+        let mut batches = reader
             .read_stream_projected(
                 ReadBatchParams::Range(range),
                 batch_size,
@@ -1261,7 +1298,7 @@ impl IndexReader for CurrentIndexReader {
                 batch.num_rows()
             )));
         }
-        Ok(batch)
+        reader.retain_decode_reservation(batch)
     }
 
     async fn estimate_read(
@@ -1299,6 +1336,8 @@ impl IndexReader for CurrentIndexReader {
             return empty_batch();
         }
         let projection = self.resolve_projection(projection)?;
+        let admitted_reader = self.0.admit_flat_index_ranges(ranges, &projection)?;
+        let reader = admitted_reader.as_ref().unwrap_or(&self.0);
         // `DecodeBatchScheduler::schedule_ranges` requires sorted,
         // non-overlapping ranges; sort internally and permute the
         // result back to caller order so callers don't have to know.
@@ -1310,8 +1349,7 @@ impl IndexReader for CurrentIndexReader {
             .map(|&i| ranges[i].start as u64..ranges[i].end as u64)
             .collect();
         let total_rows: u64 = sorted_ranges.iter().map(|r| r.end - r.start).sum();
-        let batches = self
-            .0
+        let batches = reader
             .read_stream_projected(
                 ReadBatchParams::Ranges(sorted_ranges),
                 (total_rows as u32).max(1),
@@ -1327,7 +1365,8 @@ impl IndexReader for CurrentIndexReader {
             1 => batches.into_iter().next().unwrap(),
             _ => {
                 let schema = batches[0].schema();
-                arrow_select::concat::concat_batches(&schema, &batches)?
+                let batch = arrow_select::concat::concat_batches(&schema, &batches)?;
+                reader.retain_decode_reservation(batch)?
             }
         };
         if already_sorted {
@@ -1354,7 +1393,8 @@ impl IndexReader for CurrentIndexReader {
             }
         }
         let take_arr = arrow_array::UInt32Array::from(take_indices);
-        Ok(arrow_select::take::take_record_batch(&merged, &take_arr)?)
+        let batch = arrow_select::take::take_record_batch(&merged, &take_arr)?;
+        reader.retain_decode_reservation(batch)
     }
 
     async fn read_range_stream(
@@ -1465,6 +1505,7 @@ impl LanceIndexStore {
         !self.object_store.is_local()
             && !self.readers_may_pin_local_files()
             && !self.has_custom_io_budget
+            && self.payload_read_budget.is_none()
             && self.io_priority == 0
             && self.io_parallelism() >= 2
             && self.might_have_file(name)
@@ -1505,6 +1546,9 @@ impl LanceIndexStore {
         &self,
         name: &str,
     ) -> Result<Option<Arc<dyn IndexReader>>> {
+        if self.payload_read_budget.is_some() {
+            return Ok(None);
+        }
         let path = self.index_file_path(name)?;
         let options = FileReaderOptions::default();
         let metadata_key = IndexFileMetadataKey { path: &path };
@@ -1607,10 +1651,23 @@ impl LanceIndexStore {
             .get(name)
             .map(|&size| CachedFileSize::new(size))
             .unwrap_or_else(CachedFileSize::unknown);
-        let base_file_scheduler = self
-            .scheduler
-            .open_file_with_priority(&path, self.io_priority, &cached_size)
-            .await?;
+        let base_file_scheduler = match &self.payload_read_budget {
+            Some(budget) => self
+                .scheduler
+                .open_file_with_payload_read_budget(
+                    &path,
+                    self.io_priority,
+                    &cached_size,
+                    budget.clone(),
+                )
+                .await?
+                .with_metadata_read_size(FOOTER_LEN)?,
+            None => {
+                self.scheduler
+                    .open_file_with_priority(&path, self.io_priority, &cached_size)
+                    .await?
+            }
+        };
         let open_file_scheduler = match &open_io_stats {
             Some(stats) => base_file_scheduler.with_io_stats(stats.clone()),
             None => base_file_scheduler.clone(),
@@ -1621,7 +1678,9 @@ impl LanceIndexStore {
         // Fast path: the file's metadata was decoded by an earlier open of this
         // same (immutable) file. Build the reader from it directly so that no
         // footer/schema/column-metadata bytes are fetched again.
-        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
+        if self.payload_read_budget.is_none()
+            && let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await
+        {
             let reader_scheduler = if bind_returned_reader {
                 open_file_scheduler
             } else {
@@ -1633,7 +1692,8 @@ impl LanceIndexStore {
             return Ok(OpenedIndexFile::Current(reader));
         }
 
-        let open_file_scheduler = if let Some(&file_size) = self.file_sizes.get(name)
+        let open_file_scheduler = if self.payload_read_budget.is_none()
+            && let Some(&file_size) = self.file_sizes.get(name)
             && let Some(read_size) = self.validated_metadata_read_size(
                 name,
                 file_size,
@@ -1654,6 +1714,11 @@ impl LanceIndexStore {
         .await?
         {
             OpenedFileReader::V1 { .. } => {
+                if self.payload_read_budget.is_some() {
+                    return Err(Error::not_supported(
+                        "legacy index files cannot use admitted payload reads",
+                    ));
+                }
                 // Legacy files are not cached; they are opened through the v1
                 // reader which has its own (manifest-based) metadata handling.
                 let reader = V1FileReader::try_new_self_described(
@@ -1665,6 +1730,11 @@ impl LanceIndexStore {
                 Ok(OpenedIndexFile::Other(Arc::new(V1IndexReader(reader))))
             }
             OpenedFileReader::Current(reader) => {
+                if self.payload_read_budget.is_some() {
+                    return Ok(OpenedIndexFile::Current(Arc::new(
+                        CurrentIndexReader::from_reader(reader, &self.object_store),
+                    )));
+                }
                 let metadata = reader.metadata().clone();
                 self.metadata_cache
                     .insert_with_key(&metadata_key, metadata.clone())
@@ -1699,7 +1769,13 @@ impl IndexStore for LanceIndexStore {
 
     fn is_same_storage_binding(&self, other: &dyn IndexStore) -> bool {
         other.as_any().downcast_ref::<Self>().is_some_and(|other| {
-            Arc::ptr_eq(&self.object_store, &other.object_store)
+            let same_budget = match (&self.payload_read_budget, &other.payload_read_budget) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            };
+            same_budget
+                && Arc::ptr_eq(&self.object_store, &other.object_store)
                 && self.index_dir == other.index_dir
         })
     }
@@ -1711,6 +1787,7 @@ impl IndexStore for LanceIndexStore {
     fn can_cache_readers_in(&self, cache: &lance_core::cache::WeakLanceCache) -> bool {
         !self.readers_may_pin_local_files()
             && !self.has_custom_io_budget
+            && self.payload_read_budget.is_none()
             && self.io_priority == 0
             && !cache.shares_backend_with(&self.metadata_cache)
     }
@@ -1927,6 +2004,7 @@ mod tests {
     use crate::pbold;
     use crate::scalar::bitmap::BitmapIndexPlugin;
     use crate::scalar::btree::{BTreeIndexPlugin, BTreeParameters};
+    use crate::scalar::inverted::FtsSearchMemory;
     use crate::scalar::label_list::LabelListIndexPlugin;
     use crate::scalar::registry::{BasicTrainer, ScalarIndexPlugin, VALUE_COLUMN_NAME};
     use crate::scalar::{
@@ -1946,6 +2024,7 @@ mod tests {
     use arrow_schema::{DataType, Field, TimeUnit};
     use arrow_select::take::TakeOptions;
     use datafusion_common::ScalarValue;
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use futures::FutureExt;
     use lance_core::ROW_ADDR;
@@ -1964,6 +2043,125 @@ mod tests {
             128 * 1024 * 1024,
         ));
         Arc::new(LanceIndexStore::new(object_store, test_path, cache))
+    }
+
+    #[tokio::test]
+    async fn cold_index_open_admits_the_footer_even_when_an_ordinary_reader_is_cached() {
+        let store = LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            Path::from("admitted-index"),
+            Arc::new(LanceCache::with_capacity(1024 * 1024)),
+        );
+        let batch = arrow_array::record_batch!(("value", UInt32, [7, 8])).unwrap();
+        let mut writer = store
+            .new_index_file("docs.lance", batch.schema())
+            .await
+            .unwrap();
+        writer.write_record_batch(batch).await.unwrap();
+        writer.finish().await.unwrap();
+        let reader = store.open_index_file("docs.lance").await.unwrap();
+        assert_eq!(reader.num_rows(), 2);
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let admitted = store.clone().with_payload_read_budget(memory);
+        assert!(!store.is_same_storage_binding(&admitted));
+        let before = admitted.scheduler.stats();
+        let Err(err) = admitted.open_index_file("docs.lance").await else {
+            panic!("the footer read bypassed the request budget");
+        };
+        assert!(matches!(err, Error::External { .. }), "{err}");
+        assert!(err.to_string().contains("FTS search"), "{err}");
+        assert_eq!(admitted.scheduler.stats().iops, before.iops);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn cold_index_open_admits_schema_workspace_before_reading_column_metadata() {
+        let store = LanceIndexStore::with_format_version(
+            Arc::new(ObjectStore::memory()),
+            Path::from("reserved-schema"),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let schema = Arc::new(ArrowSchema::new_with_metadata(
+            vec![Field::new("value", DataType::UInt64, false)],
+            HashMap::from([("metadata".to_string(), "v".repeat(64 << 10))]),
+        ));
+        let mut writer = store
+            .new_index_file("docs.lance", schema.clone())
+            .await
+            .unwrap();
+        writer
+            .write_record_batch(
+                RecordBatch::try_new(schema, vec![Arc::new(UInt64Array::from(vec![7]))]).unwrap(),
+            )
+            .await
+            .unwrap();
+        writer.finish().await.unwrap();
+
+        // This can hold the raw transfer of the schema, including reassembly
+        // and the offset table. It cannot hold the decoded schema workspace.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(250 << 10));
+        let budget = FtsSearchMemory::for_pool(&pool).unwrap();
+        let store = store.with_payload_read_budget(budget);
+        let before = store.scheduler.stats();
+        let Err(error) = store.open_index_file("docs.lance").await else {
+            panic!("the schema parser bypassed the request budget");
+        };
+        assert!(matches!(error, Error::External { .. }), "{error}");
+        let after = store.scheduler.stats();
+        assert_eq!(after.iops - before.iops, 3, "footer, GBO table, and schema");
+        assert!(after.bytes_read - before.bytes_read >= 64 << 10);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn admitted_index_reader_keeps_decode_reservation_with_the_result() {
+        let store = LanceIndexStore::with_format_version(
+            Arc::new(ObjectStore::memory()),
+            Path::from("reserved-decode"),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(("value", UInt64, [7, 8])).unwrap();
+        let mut writer = store
+            .new_index_file("docs.lance", batch.schema())
+            .await
+            .unwrap();
+        writer.write_record_batch(batch.clone()).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let decode_bytes = 1024 * 1024;
+        let ordinary = store.open_index_file("docs.lance").await.unwrap();
+        assert!(ordinary.with_decode_budget(decode_bytes).unwrap().is_none());
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * decode_bytes as usize));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let store = store.with_payload_read_budget(memory);
+        let reader = store.open_index_file("docs.lance").await.unwrap();
+        assert!(pool.reserved() > 0);
+        assert!(matches!(
+            reader.with_decode_budget(5 * decode_bytes),
+            Err(Error::External { .. })
+        ));
+        let admitted = reader.with_decode_budget(decode_bytes).unwrap().unwrap();
+        let result = admitted.read_range(0..2, None).await.unwrap();
+        assert_eq!(result, batch);
+        let column = result.column(0).slice(1, 1);
+        let reordered_batch = admitted.read_ranges(&[1..2, 0..1], None).await.unwrap();
+        let reordered = reordered_batch.column(0).slice(0, 2);
+        drop((reader, admitted, result, reordered_batch));
+        assert!(pool.reserved() >= decode_bytes as usize);
+        assert_eq!(column.as_primitive::<UInt64Type>().value(0), 8);
+        drop(column);
+        assert!(pool.reserved() >= decode_bytes as usize);
+        assert_eq!(
+            reordered.as_primitive::<UInt64Type>().values().as_ref(),
+            &[8, 7]
+        );
+        drop(reordered);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]

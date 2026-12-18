@@ -69,7 +69,9 @@ use lance_index::scalar::bloomfilter::BLOOMFILTER_FILENAME;
 use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_index::scalar::inverted::builder::resolve_num_workers;
 use lance_index::scalar::inverted::is_inverted_details_type;
-use lance_index::scalar::inverted::{InvertedIndex, METADATA_FILE};
+use lance_index::scalar::inverted::{
+    DocumentGranularity, FtsSearchMemory, InvertedIndex, METADATA_FILE,
+};
 use lance_index::scalar::label_list::{
     LABEL_LIST_NULLS_METADATA_KEY, LABEL_LIST_NULLS_MIN_VERSION,
 };
@@ -1417,6 +1419,60 @@ fn partition_scope_cache_prefix(partition_ids: &[u64]) -> String {
         write!(&mut prefix, "{part_id}").expect("writing to a String cannot fail");
     }
     prefix
+}
+
+/// Open a selected native FTS segment with the same admission context that
+/// will prepare and score its cursor page. The caller supplies the committed
+/// segment chosen by query planning for this pinned dataset.
+#[doc(hidden)]
+pub async fn open_inverted_index_admitted(
+    dataset: &Dataset,
+    column: &str,
+    segment: &IndexMetadata,
+    memory: Arc<FtsSearchMemory>,
+) -> Result<Arc<InvertedIndex>> {
+    let field = inverted::resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row)?;
+    let indices = super::loading::load_all_indices(dataset).await?;
+    let stored = indices
+        .iter()
+        .find(|index| index.uuid == segment.uuid)
+        .ok_or_else(|| Error::index(format!("Index {} not found", segment.uuid)))?;
+    if input_field_ids(stored)?.as_ref() != [field.final_field_id]
+        || !stored.index_details.as_ref().is_some_and(|details| {
+            is_inverted_details_type(&details.type_url) && stored.results_are_row_addrs()
+        })
+    {
+        return Err(Error::backpressure(
+            "admitted FTS requires a native row-address index for the requested field",
+        ));
+    }
+    let coverage = stored.fragment_bitmap.as_ref();
+    if dataset.staged_indices.is_some()
+        || !stored.local_fragment_aliases.is_empty()
+        || coverage != segment.fragment_bitmap.as_ref()
+        || coverage
+            .is_none_or(|bitmap| bitmap.is_empty() || !bitmap.is_subset(dataset.fragment_bitmap()))
+        || indices
+            .iter()
+            .any(|index| index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+        || dataset
+            .fragments()
+            .iter()
+            .any(|fragment| fragment.deletion_file.is_some() || !fragment.overlays.is_empty())
+    {
+        return Err(Error::backpressure(
+            "admitted FTS requires committed coverage without overlays, deletions or remapping",
+        ));
+    }
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, stored)
+        .await?
+        .with_payload_read_budget(memory);
+    let cache = lance_core::cache::LanceCache::no_cache();
+    let index = InvertedIndex::load(Arc::new(store), None, &cache).await?;
+    if index.params().get_document_granularity() != DocumentGranularity::Row {
+        return Err(Error::backpressure("admitted FTS requires row documents"));
+    }
+    Ok(index)
 }
 
 /// Open a committed FTS [`InvertedIndex`] segment for query execution,

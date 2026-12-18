@@ -15,15 +15,28 @@ use datafusion_execution::memory_pool::{
 };
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
+use lance_io::scheduler::PayloadReadBudget;
 
 /// Accounting shared by the physical segments of one native FTS search.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct FtsSearchMemory {
     consumer: MemoryReservation,
+    pool: Arc<dyn MemoryPool>,
     // Shared by every physical segment, even when the segments run in
     // separate execution streams. No partition peak is known before loading.
     partition: Arc<tokio::sync::Mutex<()>>,
     backing: Mutex<HashMap<usize, Weak<MemoryReservation>>>,
+}
+
+impl PayloadReadBudget for FtsSearchMemory {
+    fn reserve(&self, bytes: u64) -> Result<Box<dyn Send + Sync>> {
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| Error::invalid_input("FTS read allocation exceeds usize::MAX"))?;
+        let reservation = self.reservation();
+        reserve_bytes(Some(&reservation), bytes)?;
+        Ok(Box::new(reservation))
+    }
 }
 
 impl FtsSearchMemory {
@@ -34,6 +47,7 @@ impl FtsSearchMemory {
         }
         Some(Arc::new(Self {
             consumer: MemoryConsumer::new("FTS search").register(pool),
+            pool: pool.clone(),
             partition: Arc::default(),
             backing: Mutex::default(),
         }))
@@ -42,6 +56,14 @@ impl FtsSearchMemory {
     /// A reservation owned by one scoring stage or result allocation.
     pub fn reservation(&self) -> MemoryReservation {
         self.consumer.new_empty()
+    }
+
+    pub(super) fn matches_budget(
+        &self,
+        budget: &dyn PayloadReadBudget,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> bool {
+        std::ptr::addr_eq(self as &dyn PayloadReadBudget, budget) && Arc::ptr_eq(&self.pool, pool)
     }
 
     /// Pin the decoded backing of a cached value for the lifetime of a query reader.
@@ -87,8 +109,12 @@ impl FtsSearchMemory {
     pub(super) fn pin_postings(
         &self,
         postings: &[PostingAllocations],
+        strict: bool,
     ) -> Result<Vec<Vec<Arc<MemoryReservation>>>> {
         self.pin_allocations(postings, |pending, bytes| {
+            if strict {
+                return reserve_bytes(Some(pending), bytes);
+            }
             // The partition holds the search's only permit. Its match or phrase
             // cursors advance together, so none can release to admit another.
             if bytes != 0 && pending.try_grow(bytes).is_err() {
@@ -454,8 +480,11 @@ mod tests {
             allocation
         };
         let permit = memory.admit_partition().await;
+        let strict = memory.pin_postings(&[allocation(1), allocation(2)], true);
+        assert!(matches!(strict, Err(Error::External { .. })));
+        assert_eq!(pool.reserved(), 0);
         let pins = memory
-            .pin_postings(&[allocation(1), allocation(2)])
+            .pin_postings(&[allocation(1), allocation(2)], false)
             .unwrap();
         assert_eq!(pool.reserved(), 8);
         let error = memory.pin_lengths(allocation(3)).unwrap_err();

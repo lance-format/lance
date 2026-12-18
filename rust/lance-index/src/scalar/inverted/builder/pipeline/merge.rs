@@ -209,7 +209,7 @@ impl<'a> Terms<'a> {
     fn new(tokens: &'a [TokenSet]) -> Result<Self> {
         let streams = tokens
             .iter()
-            .map(|tokens| match &tokens.tokens {
+            .map(|tokens| match tokens.token_map() {
                 TokenMap::Fst(map) => Ok(map.stream()),
                 _ => Err(Error::internal("loaded FTS run dictionary is not an FST")),
             })
