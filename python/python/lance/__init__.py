@@ -181,11 +181,18 @@ def dataset(
         If specified, load a specific version of the Lance dataset. Else, loads the
         latest version. A version number (`int`) or a tag (`str`) can be provided.
     asof : optional, datetime or str
-        If specified, find the latest retained version created before the given
-        timestamp. Only versions still listed by :meth:`LanceDataset.versions`
-        are considered. If cleanup removed the version that was current at that
-        time, this can return an older retained version instead. Raises
-        ``ValueError`` if no retained version predates the timestamp.
+        Select the highest retained version number whose commit timestamp is
+        strictly before the given time. If cleanup removed the version that was
+        current then, this can return an older version. Raises ``ValueError``
+        if no retained version predates the timestamp.
+
+        By default, lookup uses the history listed by :meth:`LanceDataset.versions`.
+        When a namespace manages versions independently, its registrations take
+        precedence and can include versions absent from that listing. Storage
+        fills gaps and supplies history from before registration. Lookup fails
+        if a registered manifest is missing or still staged. Keep the table
+        registration stable until the selected version has opened.
+
         If a version is already specified, this arg is ignored.
         Pandas timestamps are accepted, but ``pandas.NaT`` raises ``ValueError``.
         Strings use pandas parsing when installed; otherwise they must match
