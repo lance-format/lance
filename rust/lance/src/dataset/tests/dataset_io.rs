@@ -4755,9 +4755,9 @@ async fn write_splits_files_before_map_dictionary_outgrows_key_type(
         .collect::<Vec<_>>();
     assert_eq!(rows_per_fragment, [Some(2000), Some(1000)]);
 
+    // The files' dictionaries cannot share one Int8 array, so compare the values as strings.
     let map_values = |batch: &RecordBatch| {
-        let entries = batch["m"].as_map().entries().clone();
-        arrow_cast::cast(entries.column(1), &DataType::Utf8).unwrap()
+        arrow_cast::cast(batch["m"].as_map().values(), &DataType::Utf8).unwrap()
     };
     let actual = dataset
         .scan()
@@ -4767,6 +4767,12 @@ async fn write_splits_files_before_map_dictionary_outgrows_key_type(
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
+    let dictionary_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    assert!(
+        actual
+            .iter()
+            .all(|batch| batch["m"].as_map().values().data_type() == &dictionary_type)
+    );
     let actual = actual.iter().map(map_values).collect::<Vec<_>>();
     let expected = batches.iter().map(map_values).collect::<Vec<_>>();
     let concat = |arrays: &[ArrayRef]| {
@@ -4776,7 +4782,8 @@ async fn write_splits_files_before_map_dictionary_outgrows_key_type(
             .collect::<Vec<_>>();
         arrow_select::concat::concat(&arrays).unwrap()
     };
-    assert!(concat(&actual).as_ref() == concat(&expected).as_ref());
+    assert_eq!(concat(&actual).as_ref(), concat(&expected).as_ref());
+    dataset.validate().await.unwrap();
 }
 
 /// Int8 dictionary fragments of 100 values each with no values in common: no two fit
