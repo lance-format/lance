@@ -20,11 +20,9 @@ use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
+use lance_table::io::commit::{ManifestNamingScheme, list_canonical_manifests};
 use lance_table::io::{
-    commit::{
-        CommitHandler, ManifestLocation, ManifestNamingScheme, VERSIONS_DIR, VersionTagResolver,
-        list_canonical_manifests,
-    },
+    commit::{CommitHandler, ManifestLocation, VERSIONS_DIR, VersionTagResolver},
     manifest::read_manifest,
 };
 use lance_table::transaction::Transaction;
