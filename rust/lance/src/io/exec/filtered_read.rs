@@ -874,7 +874,10 @@ impl FilteredReadStream {
                     dataset.clone(),
                     table.clone(),
                     frag.clone(),
-                    options.with_deleted_rows,
+                    // Route IDs by physical offset. The row-stream reader checks
+                    // deletions when it opens the matching fragments.
+                    /*include_deleted_rows=*/
+                    true,
                     true,
                 ))
             })

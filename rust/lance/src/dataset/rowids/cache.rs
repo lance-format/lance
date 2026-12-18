@@ -417,18 +417,21 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn fragment_identity_resolves_base_and_column() {
+    async fn fragment_identity_resolves_base_column_and_file_version() {
         let mut dataset = dataset(true).await;
         let mut fragment = dataset.manifest.fragments[0].clone();
-        let file = fragment.row_lineage_file(ROW_ID_FIELD_ID).unwrap().unwrap();
-        let path = file.path.clone();
-        let initial = sequence_identity(&dataset, &fragment).unwrap();
-        let file = fragment
+        let carrier = fragment
             .files
-            .iter_mut()
-            .find(|file| file.path == path)
+            .iter()
+            .position(|file| file.fields.contains(&ROW_ID_FIELD_ID))
             .unwrap();
-        file.base_id = Some(9);
+        fragment.files[carrier].file_minor_version = 1;
+        let v2_1 = sequence_identity(&dataset, &fragment).unwrap();
+        fragment.files[carrier].file_minor_version = 2;
+        let initial = sequence_identity(&dataset, &fragment).unwrap();
+        assert_ne!(v2_1, initial);
+
+        fragment.files[carrier].base_id = Some(9);
         Arc::make_mut(&mut dataset.manifest).base_paths.insert(
             9,
             BasePath::new(9, "s3://first/root".to_owned(), None, true),
@@ -441,11 +444,7 @@ pub(super) mod tests {
         );
         assert_ne!(first, sequence_identity(&dataset, &fragment).unwrap());
         let second = sequence_identity(&dataset, &fragment).unwrap();
-        let file = fragment
-            .files
-            .iter_mut()
-            .find(|file| file.path == path)
-            .unwrap();
+        let file = &mut fragment.files[carrier];
         let position = file
             .fields
             .iter()

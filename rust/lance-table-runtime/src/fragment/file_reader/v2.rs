@@ -26,6 +26,7 @@ use lance_file::reader::{ProjectedFileReader, ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::ReadBatchParams;
+use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::scheduler::FileScheduler;
 use lance_table::utils::stream::{ReadBatchTask, ReadBatchTaskStream};
 
@@ -213,6 +214,7 @@ pub(super) struct Reader {
     file_scheduler: FileScheduler,
     decoded_widths: Option<Arc<FileWidths>>,
     observe_units: bool,
+    budget: Option<Arc<ReadMemoryBudget>>,
 }
 
 impl Reader {
@@ -261,10 +263,16 @@ impl Reader {
             file_scheduler,
             decoded_widths: None,
             observe_units: false,
+            budget: None,
         }
     }
 
-    pub(super) fn enable_decoded_widths(&mut self, cache: LanceCache) {
+    pub(super) fn enable_budgeted_reads(
+        &mut self,
+        cache: LanceCache,
+        budget: Arc<ReadMemoryBudget>,
+    ) {
+        self.budget = Some(budget);
         self.decoded_widths =
             FileWidths::new(cache, self.reader.num_rows(), &self.projection).map(Arc::new);
     }
@@ -559,6 +567,10 @@ impl GenericFileReader for Reader {
 
     fn observe_widths_across_units(&mut self) {
         self.observe_units = true;
+        if let Some(budget) = self.budget.take() {
+            Arc::make_mut(&mut self.reader)
+                .enable_unit_pages(budget, self.file_scheduler.max_iop_size());
+        }
     }
 
     fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Box<dyn GenericFileReader> {

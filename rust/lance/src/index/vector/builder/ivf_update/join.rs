@@ -707,7 +707,11 @@ mod tests {
         )
         .await?;
         assert_eq!(dataset.get_fragments().len(), 2);
-        let rows = dataset.scan().with_row_id().try_into_batch().await?;
+        // Every segment here is built from these rows, so they carry the
+        // identity a build of this dataset stores; the join matches the input
+        // against the sources on that identifier alone.
+        let rows =
+            crate::index::vector::builder::pipeline::tests::scan_build_identities(&dataset).await?;
         let reference = IvfModel::new(
             vectors(vec![0., 10., 20.]).as_fixed_size_list().clone(),
             None,
@@ -769,13 +773,14 @@ mod tests {
                 case,
                 SurvivorRows::UnknownCoverage | SurvivorRows::RepeatedOldRows
             ) {
-                ExistingIndex::unfiltered(index)
+                ExistingIndex::unfiltered(index, true)
             } else if matches!(case, SurvivorRows::CoveredRepeatedOldRows) {
                 ExistingIndex::with_coverage(
                     index,
                     dataset.clone(),
                     [0].into(),
                     RoaringBitmap::new(),
+                    true,
                 )
             } else {
                 ExistingIndex::from_dataset(
@@ -783,6 +788,7 @@ mod tests {
                     dataset.clone(),
                     [0].into(),
                     RoaringBitmap::new(),
+                    true,
                 )
             };
             source.old_data_filter().await?;

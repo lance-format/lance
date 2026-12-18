@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::exec::{LanceExecutionOptions, get_session_context};
 use crate::expr::safe_coerce_scalar;
@@ -377,6 +377,7 @@ fn array_literal_element_type(values: &[ScalarValue]) -> ArrowDataType {
 pub struct Planner {
     schema: SchemaRef,
     context_provider: LanceContextProvider,
+    has_backtick_prefix: OnceLock<bool>,
     enable_relations: bool,
 }
 
@@ -385,6 +386,7 @@ impl Planner {
         Self {
             schema,
             context_provider: LanceContextProvider::default(),
+            has_backtick_prefix: OnceLock::new(),
             enable_relations: false,
         }
     }
@@ -395,6 +397,7 @@ impl Planner {
         Self {
             schema,
             context_provider: LanceContextProvider::new(session),
+            has_backtick_prefix: OnceLock::new(),
             enable_relations: false,
         }
     }
@@ -412,8 +415,8 @@ impl Planner {
     /// Resolve a column name using case-insensitive matching against the schema.
     /// Returns the actual field name if found, otherwise returns the original name.
     fn resolve_column_name(&self, name: &str) -> String {
-        // Try exact match first
-        if self.schema.field_with_name(name).is_ok() {
+        // Try exact match first. Avoid listing every field on a miss.
+        if self.schema.fields().find(name).is_some() {
             return name.to_string();
         }
         // Fall back to case-insensitive match
@@ -560,8 +563,6 @@ impl Planner {
             return Self::balanced_binary_expr(exprs, df_op);
         }
 
-        let mut left_expr = self.parse_sql_expr(left)?;
-        let mut right_expr = self.parse_sql_expr(right)?;
         if matches!(
             df_op,
             Operator::Eq
@@ -571,15 +572,28 @@ impl Planner {
                 | Operator::Gt
                 | Operator::GtEq
         ) {
-            if let Some(decimal) = self.decimal_operand(right, &left_expr) {
-                right_expr = decimal;
-            } else if let Some(decimal) = self.decimal_operand(left, &right_expr) {
-                left_expr = decimal;
-            }
+            return self.comparison(left, df_op, right);
+        }
+        Ok(Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(self.parse_sql_expr(left)?),
+            df_op,
+            Box::new(self.parse_sql_expr(right)?),
+        )))
+    }
+
+    /// A comparison of `left` and `right`, keeping a fractional number compared
+    /// with a decimal column as an exact decimal literal.
+    fn comparison(&self, left: &SQLExpr, op: Operator, right: &SQLExpr) -> Result<Expr> {
+        let mut left_expr = self.parse_sql_expr(left)?;
+        let mut right_expr = self.parse_sql_expr(right)?;
+        if let Some(decimal) = self.decimal_operand(right, &left_expr) {
+            right_expr = decimal;
+        } else if let Some(decimal) = self.decimal_operand(left, &right_expr) {
+            left_expr = decimal;
         }
         Ok(Expr::BinaryExpr(BinaryExpr::new(
             Box::new(left_expr),
-            df_op,
+            op,
             Box::new(right_expr),
         )))
     }
@@ -917,7 +931,7 @@ impl Planner {
             }
             SQLDataType::Decimal(number_info) => match number_info {
                 ExactNumberInfo::PrecisionAndScale(precision, scale) => {
-                    Ok(ArrowDataType::Decimal128(*precision as u8, *scale as i8))
+                    decimal_type(*precision, *scale)
                 }
                 _ => Err(Error::invalid_input(format!(
                     "Must provide precision and scale for decimal: {:?}",
@@ -1076,16 +1090,12 @@ impl Planner {
             SQLExpr::IsNotTrue(expr) => Ok(Expr::IsNotTrue(Box::new(self.parse_sql_expr(expr)?))),
             SQLExpr::IsNull(expr) => Ok(Expr::IsNull(Box::new(self.parse_sql_expr(expr)?))),
             SQLExpr::IsNotNull(expr) => Ok(Expr::IsNotNull(Box::new(self.parse_sql_expr(expr)?))),
-            SQLExpr::IsDistinctFrom(left, right) => Ok(Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(self.parse_sql_expr(left)?),
-                Operator::IsDistinctFrom,
-                Box::new(self.parse_sql_expr(right)?),
-            ))),
-            SQLExpr::IsNotDistinctFrom(left, right) => Ok(Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(self.parse_sql_expr(left)?),
-                Operator::IsNotDistinctFrom,
-                Box::new(self.parse_sql_expr(right)?),
-            ))),
+            SQLExpr::IsDistinctFrom(left, right) => {
+                self.comparison(left, Operator::IsDistinctFrom, right)
+            }
+            SQLExpr::IsNotDistinctFrom(left, right) => {
+                self.comparison(left, Operator::IsNotDistinctFrom, right)
+            }
             SQLExpr::InList {
                 expr,
                 list,
@@ -1386,22 +1396,25 @@ impl Planner {
     /// Note: the returned expression must be passed through `optimize_filter()`
     /// before being passed to `create_physical_expr()`.
     pub fn parse_expr(&self, expr: &str) -> Result<Expr> {
-        // First check if it's a simple column reference (no operators, functions, etc.)
-        // resolve_column_name tries exact match first, then falls back to case-insensitive.
-        // This also covers literal column names containing dots, which must win over a
-        // nested path interpretation.
-        let resolved_name = self.resolve_column_name(expr);
-        if self.schema.field_with_name(&resolved_name).is_ok() {
-            return Ok(Expr::Column(Column::from_name(resolved_name)));
+        // Literal names win. Skip quoted spellings if none can match.
+        if !expr.starts_with('`')
+            || *self.has_backtick_prefix.get_or_init(|| {
+                self.schema
+                    .fields()
+                    .iter()
+                    .any(|f| f.name().starts_with('`'))
+            })
+        {
+            let resolved_name = self.resolve_column_name(expr);
+            if self.schema.fields().find(&resolved_name).is_some() {
+                return Ok(Expr::Column(Column::from_name(resolved_name)));
+            }
         }
 
-        // A single backtick-quoted name is looked up exactly, as the SQL parser
-        // would. Multi-segment paths are left to the SQL parser: unquoted
-        // segments may carry SQL syntax (e.g. `parent.child + 1`) that
-        // `parse_field_path` does not reject.
+        // Match quoted names exactly. Leave paths like `parent.child + 1` to SQL.
         if let Ok(path) = parse_field_path(expr)
             && let [name] = path.as_slice()
-            && self.schema.field_with_name(name).is_ok()
+            && self.schema.fields().find(name).is_some()
         {
             return Ok(Expr::Column(Column::from_name(name)));
         }
@@ -1575,6 +1588,32 @@ impl Planner {
     }
 }
 
+/// The decimal type `DECIMAL(precision, scale)` names: `Decimal128` up to 38
+/// digits and `Decimal256` up to 76, as DataFusion's SQL planner chooses. Any
+/// other precision, or a scale greater than the precision, has no Arrow
+/// decimal type. A negative scale, such as in `DECIMAL(5, -6)`, is valid.
+fn decimal_type(precision: u64, scale: i64) -> Result<ArrowDataType> {
+    let invalid = || {
+        Error::invalid_input(format!(
+            "Decimal precision must be between 1 and {DECIMAL256_MAX_PRECISION} and the scale \
+             must not be greater than the precision, got DECIMAL({precision}, {scale})"
+        ))
+    };
+    let precision = u8::try_from(precision)
+        .ok()
+        .filter(|precision| (1..=DECIMAL256_MAX_PRECISION).contains(precision))
+        .ok_or_else(invalid)?;
+    let scale = i8::try_from(scale)
+        .ok()
+        .filter(|scale| i16::from(*scale) <= i16::from(precision))
+        .ok_or_else(invalid)?;
+    Ok(if precision <= DECIMAL128_MAX_PRECISION {
+        ArrowDataType::Decimal128(precision, scale)
+    } else {
+        ArrowDataType::Decimal256(precision, scale)
+    })
+}
+
 /// Gives a zoneless timestamp type the UTC zone when `value` has an explicit UTC offset,
 /// such as `2024-01-01T12:00:00Z`. Casting the string to the zoneless type keeps only its
 /// UTC wall time, which a column with a time zone then reads as local time in its own
@@ -1602,8 +1641,8 @@ mod tests {
 
     use arrow::datatypes::{Float64Type, Int64Type};
     use arrow_array::{
-        Array, ArrayRef, BooleanArray, Float32Array, Int32Array, Int64Array, RecordBatch,
-        StringArray, StructArray, Time32SecondArray, TimestampMicrosecondArray,
+        Array, ArrayRef, BooleanArray, Decimal128Array, Float32Array, Int32Array, Int64Array,
+        RecordBatch, StringArray, StructArray, Time32SecondArray, TimestampMicrosecondArray,
         TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
     };
     use arrow_schema::{DataType, Fields, Schema};
@@ -3101,6 +3140,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_parse_expr_literal_backtick_name_beats_quoted_name() {
+        let batch = arrow_array::record_batch!(("`a`", Int32, [1]), ("a", Int32, [2])).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expected = Expr::Column(Column::from_name("`a`"));
+        assert_eq!(planner.parse_expr("`a`").unwrap(), expected);
+        // Reuse the cached guard.
+        assert_eq!(planner.parse_expr("`a`").unwrap(), expected);
+    }
+
     /// A literal column whose name contains a dot must win over the nested
     /// field interpretation of the same string (see #4825).
     #[test]
@@ -4044,6 +4093,99 @@ mod tests {
         }
     }
 
+    /// `DECIMAL(p, s)` with more than 38 digits is a `Decimal256`, as in
+    /// DataFusion SQL, so a filter or a projection casting to it plans and
+    /// runs. A precision or scale no Arrow decimal holds is an error rather
+    /// than a type DataFusion cannot plan with.
+    #[rstest]
+    #[case::decimal128("DECIMAL(38, 2)", ArrowDataType::Decimal128(38, 2))]
+    #[case::decimal256("DECIMAL(50, 2)", ArrowDataType::Decimal256(50, 2))]
+    #[case::max_precision("DECIMAL(76, 0)", ArrowDataType::Decimal256(76, 0))]
+    fn test_sql_cast_decimal_precision(#[case] decimal: &str, #[case] expected: ArrowDataType) {
+        let batch = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int32Array::from(vec![Some(1), Some(-2), Some(300), None])) as ArrayRef,
+        )])
+        .unwrap();
+        let planner = Planner::new(batch.schema());
+
+        let projected = planner
+            .parse_expr(&format!("CAST(x AS {decimal})"))
+            .unwrap();
+        let projected = planner.optimize_expr(projected).unwrap();
+        let df_schema = DFSchema::try_from(batch.schema().as_ref().clone()).unwrap();
+        assert_eq!(
+            projected.get_type(&df_schema).unwrap(),
+            expected,
+            "{decimal}"
+        );
+
+        let filter = planner
+            .parse_filter(&format!("CAST(x AS {decimal}) > 100"))
+            .unwrap();
+        let filter = planner.optimize_expr(filter).unwrap();
+        let result = planner
+            .create_physical_expr(&filter)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(vec![Some(false), Some(false), Some(true), None]) as &dyn Array,
+            "{decimal}"
+        );
+    }
+
+    /// A negative scale rounds to a power of ten: 1000000 as `DECIMAL(5, -6)`
+    /// is stored as the coefficient 1.
+    #[test]
+    fn test_sql_cast_decimal_negative_scale() {
+        let batch =
+            RecordBatch::try_from_iter([("x", Arc::new(Int32Array::from(vec![1])) as ArrayRef)])
+                .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .parse_expr("CAST(1000000 AS DECIMAL(5, -6))")
+            .unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(result.data_type(), &ArrowDataType::Decimal128(5, -6));
+        let result = result.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(result.value(0), 1);
+    }
+
+    #[rstest]
+    #[case::precision_above_decimal256("DECIMAL(77, 2)")]
+    #[case::precision_above_u8("DECIMAL(300, 2)")]
+    #[case::zero_precision("DECIMAL(0, 0)")]
+    #[case::scale_above_precision("DECIMAL(5, 10)")]
+    #[case::scale_one_above_precision("DECIMAL(5, 6)")]
+    #[case::scale_below_i8("DECIMAL(5, -200)")]
+    fn test_sql_cast_invalid_decimal(#[case] decimal: &str) {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let planner = Planner::new(schema);
+        for sql in [
+            format!("CAST(x AS {decimal}) > 1"),
+            format!("x > {decimal} '1'"),
+        ] {
+            let error = planner.parse_filter(&sql).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Decimal precision must be between 1 and 76"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn test_sql_array_literals() {
         let cases = [
@@ -4381,6 +4523,75 @@ mod tests {
         };
 
         assert_eq!(optimize(filter), optimize(typed_filter));
+    }
+
+    /// A string compared with a time column is read as a time of the column's
+    /// type, as DataFusion reads it, so the filter matches the SQL one and
+    /// compares the bare column with a literal of its own type.
+    #[rstest]
+    #[case::gt("t > '01:30:00'", [false, false, true, true])]
+    #[case::literal_first("'01:30:00' < t", [false, false, true, true])]
+    #[case::not("NOT (t > '01:30:00')", [true, true, false, false])]
+    #[case::between("t BETWEEN '01:00:00' AND '02:00:00'", [false, true, true, false])]
+    #[case::in_list("t IN ('01:00:00', '03:00:00')", [false, true, false, true])]
+    #[case::distinct_from("t IS DISTINCT FROM '02:00:00'", [true, true, false, true])]
+    fn test_time_string_comparison(
+        #[case] filter: &str,
+        #[case] expected: [bool; 4],
+        #[values(
+            DataType::Time32(TimeUnit::Second),
+            DataType::Time32(TimeUnit::Millisecond),
+            DataType::Time64(TimeUnit::Microsecond),
+            DataType::Time64(TimeUnit::Nanosecond)
+        )]
+        data_type: DataType,
+    ) {
+        let seconds = [0, 3600, 7200, 10800];
+        let times: ArrayRef = match &data_type {
+            DataType::Time32(TimeUnit::Second) => {
+                Arc::new(Time32SecondArray::from(seconds.to_vec()))
+            }
+            DataType::Time32(_) => Arc::new(arrow_array::Time32MillisecondArray::from(
+                seconds.map(|s| s * 1_000).to_vec(),
+            )),
+            DataType::Time64(TimeUnit::Microsecond) => {
+                Arc::new(arrow_array::Time64MicrosecondArray::from(
+                    seconds.map(|s| i64::from(s) * 1_000_000).to_vec(),
+                ))
+            }
+            _ => Arc::new(arrow_array::Time64NanosecondArray::from(
+                seconds.map(|s| i64::from(s) * 1_000_000_000).to_vec(),
+            )),
+        };
+        let batch = RecordBatch::try_from_iter(vec![("t", times)]).unwrap();
+        let planner = Planner::new(batch.schema());
+
+        let expr = planner.parse_filter(filter).unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        // BETWEEN and IN expand to comparisons joined by AND / OR.
+        if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &expr
+            && !matches!(op, Operator::And | Operator::Or)
+        {
+            let (column, literal) = match (left.as_ref(), right.as_ref()) {
+                (Expr::Column(_), Expr::Literal(value, _)) => (left, value),
+                (Expr::Literal(value, _), Expr::Column(_)) => (right, value),
+                _ => panic!("{filter} optimizes to {expr}, not a column compared with a literal"),
+            };
+            assert_eq!(column.as_ref(), &col("t"), "{filter}");
+            assert_eq!(literal.data_type(), data_type, "{filter}");
+        }
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_ref(),
+            &BooleanArray::from(expected.to_vec()) as &dyn Array,
+            "{filter} on {data_type}"
+        );
     }
 
     // Only a comparison reads a string as a date or timestamp.

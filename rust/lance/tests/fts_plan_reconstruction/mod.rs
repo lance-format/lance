@@ -1127,6 +1127,19 @@ async fn bm25_import_rejects_unsupported_query_forms() {
         "unexpected error: {err}"
     );
 
+    let mut prefix_query = checked_bm25_query("apple ban", Operator::Or);
+    let FtsQuery::Match(prefix_match) = &mut prefix_query.query else {
+        unreachable!()
+    };
+    prefix_match.last_as_prefix = true;
+    let err = import_checked_bm25(&ds, &prefix_query, &encoded)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::NotSupported { .. }) && err.to_string().contains("last_as_prefix"),
+        "unexpected error: {err}"
+    );
+
     let phrase_query = FullTextSearchQuery::new_query(
         lance_index::scalar::inverted::query::PhraseQuery::new("apple banana".to_string()).into(),
     );

@@ -51,7 +51,7 @@ pub(super) fn specialize(
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct ScannerAggregate {
+pub(super) struct ScannerAggregate {
     original: Arc<AggregateUDF>,
     signature: Signature,
 }

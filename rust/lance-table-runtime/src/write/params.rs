@@ -229,7 +229,8 @@ pub struct WriteParams<S> {
 
     /// New base paths to register in the manifest during dataset creation.
     /// An id of 0 requests an unused id; explicit non-zero ids must not
-    /// collide with existing bases or each other.
+    /// collide with existing bases or each other. Names (when set) and paths
+    /// must not repeat or match those of an existing base.
     /// Only used in CREATE/OVERWRITE modes for manifest registration.
     pub initial_bases: Option<Vec<BasePath>>,
 
@@ -397,7 +398,8 @@ impl<S> WriteParams<S> {
     ///
     /// This specifies new base paths to register in the manifest during dataset creation.
     /// An id of 0 requests an unused id; explicit non-zero ids must not collide
-    /// with existing bases or each other.
+    /// with existing bases or each other. Names (when set) and paths must not
+    /// repeat or match those of an existing base.
     /// Only used in CREATE/OVERWRITE modes for manifest registration.
     pub fn with_initial_bases(self, bases: Vec<BasePath>) -> Self {
         Self {
@@ -424,11 +426,10 @@ impl<S> WriteParams<S> {
     /// This method stores the references in `target_base_names_or_paths` field
     /// to be resolved later at execution time when the dataset manifest is available.
     ///
-    /// Resolution will happen at write execution time and will try to match:
-    /// 1. initial_bases by name
-    /// 2. initial_bases by path
-    /// 3. existing manifest by name
-    /// 4. existing manifest by path
+    /// At write execution time an entry equal to the dataset's URI targets the
+    /// dataset's primary storage. Every other entry must match exactly one base
+    /// in `initial_bases` or the existing manifest, by name or by path; an entry
+    /// that matches more than one base is rejected.
     ///
     /// # Arguments
     ///

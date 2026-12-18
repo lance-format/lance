@@ -14,7 +14,7 @@ from ._dataset.index import Index, IndexFile
 from ._dataset.merge_insert import MergeInsertBuilder
 from ._dataset.optimize import AutoCleanupConfig
 from ._dataset.refs import _timestamp_from_nanos
-from ._dataset.scanner import LanceScanner
+from ._dataset.scanner import AggregateSplitPlan, LanceScanner
 from ._dataset.stats import DataStatistics, FieldStatistics
 from ._dataset.transaction import LanceOperation, Transaction
 from .blob import (
@@ -83,6 +83,7 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "AggregateSplitPlan",
     "AppendAlreadyCommittedError",
     "Blob",
     "BlobArray",
@@ -181,11 +182,18 @@ def dataset(
         If specified, load a specific version of the Lance dataset. Else, loads the
         latest version. A version number (`int`) or a tag (`str`) can be provided.
     asof : optional, datetime or str
-        If specified, find the latest retained version created before the given
-        timestamp. Only versions still listed by :meth:`LanceDataset.versions`
-        are considered. If cleanup removed the version that was current at that
-        time, this can return an older retained version instead. Raises
-        ``ValueError`` if no retained version predates the timestamp.
+        Select the highest retained version number whose commit timestamp is
+        strictly before the given time. If cleanup removed the version that was
+        current then, this can return an older version. Raises ``ValueError``
+        if no retained version predates the timestamp.
+
+        By default, lookup uses the history listed by :meth:`LanceDataset.versions`.
+        When a namespace manages versions independently, its registrations take
+        precedence and can include versions absent from that listing. Storage
+        fills gaps and supplies history from before registration. Lookup fails
+        if a registered manifest is missing or still staged. Keep the table
+        registration stable until the selected version has opened.
+
         If a version is already specified, this arg is ignored.
         Pandas timestamps are accepted, but ``pandas.NaT`` raises ``ValueError``.
         Strings use pandas parsing when installed; otherwise they must match
@@ -295,6 +303,7 @@ def dataset(
 
     # Handle namespace resolution in Python
     namespace_client_managed_versioning = False
+    caller_option_keys = None
     if namespace_client is not None:
         if table_id is None:
             raise ValueError(
@@ -318,6 +327,12 @@ def dataset(
         )
 
         namespace_storage_options = response.storage_options
+        if namespace_client_managed_versioning and storage_options:
+            # An option supplied by both parties belongs to the namespace,
+            # even if the two values match at open time.
+            caller_option_keys = (
+                storage_options.keys() - (namespace_storage_options or {}).keys()
+            )
 
         # Merge namespace storage options with user-provided options
         # Namespace options take precedence
@@ -349,6 +364,7 @@ def dataset(
         table_id=table_id,
         namespace_client_managed_versioning=namespace_client_managed_versioning,
         base_store_params=base_store_params,
+        _caller_option_keys=caller_option_keys,
     )
     if version is None and asof is not None:
         ts_cutoff = sanitize_ts(asof)
@@ -383,6 +399,7 @@ def dataset(
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 base_store_params=base_store_params,
+                _caller_option_keys=caller_option_keys,
             )
     else:
         return ds

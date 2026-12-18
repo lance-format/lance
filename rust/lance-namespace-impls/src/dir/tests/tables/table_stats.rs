@@ -4,10 +4,14 @@
 use super::*;
 use arrow::array::record_batch;
 use lance::dataset::WriteDestination;
+use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::transaction::Operation;
+use lance::index::CreateIndexBuilder;
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_index::is_system_index;
+use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_io::object_store::{ObjectStoreProvider, WrappingObjectStore};
-use lance_namespace::models::GetTableStatsRequest;
+use lance_namespace::models::{GetTableStatsRequest, ListTableIndicesRequest};
 use lance_table::format::Manifest;
 use lance_table::io::commit::write_manifest_file_to_path;
 use std::path::Path as StdPath;
@@ -80,6 +84,78 @@ pub(super) async fn assert_manifest_file_sizes(unknown_sizes: usize) {
     assert_eq!(response.num_rows, 5);
     assert_eq!(response.fragment_stats.num_fragments, 2);
     assert_eq!(response.fragment_stats.num_small_fragments, 2);
+}
+
+#[tokio::test]
+async fn test_get_table_stats_counts_logical_indices() {
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    create_scalar_table(&namespace, "items").await;
+    let mut dataset = open_dataset(&namespace, "items").await;
+    append_scalar_version(&mut dataset, 100).await;
+    append_scalar_version(&mut dataset, 200).await;
+
+    let stats_request = stats_request("items");
+    let stats = namespace
+        .get_table_stats(stats_request.clone())
+        .await
+        .unwrap();
+    assert_eq!(stats.fragment_stats.num_fragments, 3);
+    assert_eq!(stats.num_indices, 0);
+
+    dataset
+        .initialize_mem_wal()
+        .unsharded()
+        .execute()
+        .await
+        .unwrap();
+    let indices = dataset.load_indices().await.unwrap();
+    assert_eq!(indices.len(), 1);
+    assert!(is_system_index(&indices[0]));
+    let stats = namespace
+        .get_table_stats(stats_request.clone())
+        .await
+        .unwrap();
+    assert_eq!(stats.num_indices, 0);
+
+    let fragments = dataset.get_fragments();
+    let mut segments = Vec::with_capacity(fragments.len());
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+    for fragment in fragments {
+        let segment = CreateIndexBuilder::new(&mut dataset, &["id"], IndexType::BTree, &params)
+            .name("id_idx".to_owned())
+            .fragments(vec![fragment.id() as u32])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        segments.push(segment);
+    }
+    dataset
+        .commit_existing_index_segments("id_idx", "id", segments)
+        .await
+        .unwrap();
+
+    let list_request = ListTableIndicesRequest {
+        id: stats_request.id.clone(),
+        ..Default::default()
+    };
+    let listed = namespace
+        .list_table_indices(list_request.clone())
+        .await
+        .unwrap();
+    assert_eq!(listed.indexes.len(), 1);
+    assert_eq!(listed.indexes[0].index_name, "id_idx");
+    assert_eq!(listed.indexes[0].num_segments, Some(3));
+    let stats = namespace
+        .get_table_stats(stats_request.clone())
+        .await
+        .unwrap();
+    assert_eq!(stats.num_indices, 1);
+
+    create_scalar_index(&namespace, "items", "second_id_idx").await;
+    let listed = namespace.list_table_indices(list_request).await.unwrap();
+    assert_eq!(listed.indexes.len(), 2);
+    let stats = namespace.get_table_stats(stats_request).await.unwrap();
+    assert_eq!(stats.num_indices, 2);
 }
 
 #[tokio::test]

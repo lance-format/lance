@@ -47,7 +47,7 @@ use rstest::rstest;
 use url::Url;
 
 use super::index_params::DirectoryIndexParams;
-use super::query::build_engine_fts_query;
+use super::query::{build_engine_fts_query, query_request_for_analysis};
 
 mod branches;
 /// End-to-end integration test module for table version tracking.

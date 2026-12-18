@@ -13,6 +13,7 @@
 //! binary copies. Nothing is rescanned and no statistics are recomputed.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use bytes::Bytes;
 use lance_core::Error;
@@ -52,6 +53,41 @@ pub struct SourceSeeds {
     seeds: HashMap<i32, SourceColumnSeed>,
 }
 
+/// Bound the physical span of each submission, including gaps between seeds.
+const MAX_SEED_BATCH_SPAN: u64 = 2 * 1024 * 1024;
+
+/// The file writer pads global buffers to the default page buffer alignment.
+const MAX_SEED_ALIGNMENT_PADDING: u64 = lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT - 1;
+
+struct SeedRead<'a> {
+    range: Range<u64>,
+    key: &'a str,
+    rows_per_zone: u64,
+    destination_field_id: Option<i32>,
+}
+
+fn seed_read_batches<'a, 'b>(
+    reads: &'a mut [SeedRead<'b>],
+) -> impl Iterator<Item = &'a [SeedRead<'b>]> {
+    reads.sort_unstable_by_key(|read| read.range.start);
+    let mut remaining: &[_] = reads;
+    std::iter::from_fn(move || {
+        let (first, rest) = remaining.split_first()?;
+        let count = if first.range.end - first.range.start > MAX_SEED_BATCH_SPAN {
+            // An oversized seed goes alone and the scheduler splits its read as needed.
+            1
+        } else {
+            1 + rest
+                .iter()
+                .take_while(|read| read.range.end - first.range.start <= MAX_SEED_BATCH_SPAN)
+                .count()
+        };
+        let (batch, rest) = remaining.split_at(count);
+        remaining = rest;
+        Some(batch)
+    })
+}
+
 /// Read and validate the extra global buffers of one binary-copy input.
 ///
 /// Every extra buffer (beyond the schema descriptor at index 0) must be
@@ -72,9 +108,8 @@ pub async fn extract_source_seeds(
     let num_rows = file_meta.num_rows;
     let extra_buffers = file_meta.file_buffers.len().saturating_sub(1);
 
-    let mut seeds = HashMap::new();
-    let mut claimed_buffers: HashMap<u32, String> = HashMap::new();
-    let mut recognized = 0usize;
+    let mut claimed_buffers = HashMap::with_capacity(extra_buffers);
+    let mut reads = Vec::with_capacity(extra_buffers);
     let (stored_ids, stored_columns) = data_file_columns(file_meta.version, file_schema);
     if stored_columns.len() != file_meta.column_metadatas.len() {
         return Err(Error::invalid_input(format!(
@@ -100,6 +135,12 @@ pub async fn extract_source_seeds(
                 data_file.path, key, value
             )));
         };
+        if locator_rows_per_zone == 0 {
+            return Err(Error::invalid_input(format!(
+                "data file '{}': seed metadata '{}' has locator '{}' with rows_per_zone 0",
+                data_file.path, key, value
+            )));
+        }
         let Some(buffer) = (buf_index as usize)
             .checked_sub(1)
             .and_then(|_| file_meta.file_buffers.get(buf_index as usize))
@@ -112,7 +153,7 @@ pub async fn extract_source_seeds(
                 file_meta.file_buffers.len()
             )));
         };
-        if let Some(previous) = claimed_buffers.insert(buf_index, key.clone()) {
+        if let Some(previous) = claimed_buffers.insert(buf_index, key) {
             return Err(Error::invalid_input(format!(
                 "data file '{}': seeds '{}' and '{}' claim the same global buffer {}",
                 data_file.path, previous, key, buf_index
@@ -131,27 +172,6 @@ pub async fn extract_source_seeds(
             )));
         };
 
-        let bytes = file_scheduler
-            .submit_single(buffer.position..buffer.position + buffer.size, 0)
-            .await?;
-        let seed = match parse_seed_for_binary_copy(&bytes, locator_rows_per_zone)? {
-            CarriedSeed::Supported(seed) => {
-                if seed.total_rows() != num_rows {
-                    return Err(Error::invalid_input(format!(
-                        "data file '{}': seed '{}' covers {} rows but the file holds {}",
-                        data_file.path,
-                        key,
-                        seed.total_rows(),
-                        num_rows
-                    )));
-                }
-                SourceColumnSeed::Supported { seed, bytes }
-            }
-            CarriedSeed::UnsupportedVersion(version) => {
-                SourceColumnSeed::UnsupportedVersion(version)
-            }
-        };
-        recognized += 1;
         // An imported file may remap field ids in `DataFile.fields` while its
         // footer keeps the original ids, so the destination identity comes
         // from the physical column, as the seed harvest resolves it. A stored
@@ -166,21 +186,71 @@ pub async fn extract_source_seeds(
                 data_file.path, key
             )));
         };
-        if let Some((field_id, _)) = data_file
+        let destination_field_id = data_file
             .fields
             .iter()
             .zip(data_file.column_indices.iter())
             .find(|(_, column_index)| **column_index >= 0 && **column_index == *stored_column)
-        {
-            seeds.insert(*field_id, seed);
-        }
+            .map(|(field_id, _)| *field_id);
+        let end = buffer.position.checked_add(buffer.size).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "data file '{}': seed '{}' buffer at {} with size {} overflows its end offset",
+                data_file.path, key, buffer.position, buffer.size
+            ))
+        })?;
+        reads.push(SeedRead {
+            range: buffer.position..end,
+            key,
+            rows_per_zone: locator_rows_per_zone,
+            destination_field_id,
+        });
     }
 
-    if recognized != extra_buffers {
+    if reads.len() != extra_buffers {
         return Err(Error::invalid_input(format!(
             "data file '{}': {} extra global buffers but {} recognized seeds",
-            data_file.path, extra_buffers, recognized
+            data_file.path,
+            extra_buffers,
+            reads.len()
         )));
+    }
+    if reads.is_empty() {
+        return Ok(SourceSeeds {
+            seeds: HashMap::new(),
+        });
+    }
+
+    // A retained seed can keep the coalesced allocation alive. Only read gaps
+    // as large as writer padding, even on stores with a larger merge distance.
+    let scheduler =
+        file_scheduler.with_block_size(file_scheduler.block_size().min(MAX_SEED_ALIGNMENT_PADDING));
+    let mut seeds = HashMap::with_capacity(reads.len());
+    for batch in seed_read_batches(&mut reads) {
+        let buffers = scheduler
+            .submit_request(batch.iter().map(|read| read.range.clone()).collect(), 0)
+            .await?;
+        for (read, bytes) in batch.iter().zip(buffers) {
+            let seed = match parse_seed_for_binary_copy(&bytes, read.rows_per_zone)? {
+                CarriedSeed::Supported(seed) => {
+                    if seed.total_rows() != num_rows {
+                        return Err(Error::invalid_input(format!(
+                            "data file '{}': seed '{}' covers {} rows but the file holds {}",
+                            data_file.path,
+                            read.key,
+                            seed.total_rows(),
+                            num_rows
+                        )));
+                    }
+                    SourceColumnSeed::Supported { seed, bytes }
+                }
+                CarriedSeed::UnsupportedVersion(version) => {
+                    SourceColumnSeed::UnsupportedVersion(version)
+                }
+            };
+            if let Some(field_id) = read.destination_field_id {
+                seeds.insert(field_id, seed);
+            }
+        }
     }
     Ok(SourceSeeds { seeds })
 }
@@ -307,5 +377,43 @@ impl OutputSeedAccumulator {
         // Deterministic footer metadata order.
         output.sort_by(|a, b| a.column_name.cmp(&b.column_name));
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::empty(&[], &[])]
+    #[case::unsorted(&[40..48, 10..24, 30..38], &[&[1, 2, 0][..]])]
+    #[case::exact_span(&[16..24, MAX_SEED_BATCH_SPAN..MAX_SEED_BATCH_SPAN + 16], &[&[0, 1][..]])]
+    #[case::one_byte_over(&[16..24, MAX_SEED_BATCH_SPAN..MAX_SEED_BATCH_SPAN + 17], &[&[0][..], &[1][..]])]
+    #[case::oversized(&[0..MAX_SEED_BATCH_SPAN + 1, 8..16], &[&[0][..], &[1][..]])]
+    fn batches_preserve_seed_identity(
+        #[case] ranges: &[Range<u64>],
+        #[case] expected_batches: &[&[usize]],
+    ) {
+        let mut reads: Vec<_> = ranges
+            .iter()
+            .enumerate()
+            .map(|(index, range)| SeedRead {
+                range: range.clone(),
+                key: "lance.seed.test",
+                rows_per_zone: index as u64 + 1,
+                destination_field_id: Some(index as i32),
+            })
+            .collect();
+        let batches = seed_read_batches(&mut reads).collect::<Vec<_>>();
+        assert_eq!(batches.len(), expected_batches.len());
+        for (batch, expected) in batches.iter().zip(expected_batches) {
+            assert_eq!(batch.len(), expected.len());
+            for (read, &index) in batch.iter().zip(*expected) {
+                assert_eq!(read.range, ranges[index]);
+                assert_eq!(read.rows_per_zone, index as u64 + 1);
+                assert_eq!(read.destination_field_id, Some(index as i32));
+            }
+        }
     }
 }

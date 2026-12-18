@@ -1300,6 +1300,8 @@ pub struct FlatBm25FuzzyOptions {
     pub max_expansions: usize,
     /// Exact prefix length that must match before fuzzy edits apply.
     pub prefix_length: u32,
+    /// Match the last query position as a prefix of document terms.
+    pub last_as_prefix: bool,
     /// Optional canonical pre-expanded vocabulary and corpus-wide BM25 scorer.
     /// When set, skips flat vocabulary discovery and scores directly against
     /// `prepared_query`.
@@ -1312,6 +1314,7 @@ impl Default for FlatBm25FuzzyOptions {
             fuzziness: Some(0),
             max_expansions: 50,
             prefix_length: 0,
+            last_as_prefix: false,
             prepared_query: None,
         }
     }
@@ -1438,7 +1441,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     }
 
     // 2. Exact flat search: delegate straight to the existing fast path.
-    if !uses_fuzzy_expansion(fuzzy.fuzziness) {
+    if !uses_fuzzy_expansion(fuzzy.fuzziness) && !fuzzy.last_as_prefix {
         let (stream, scorer) = flat_bm25_search_stream_with_options_and_scorer(
             input,
             doc_col,
@@ -1490,6 +1493,7 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
         .with_fuzziness(fuzzy.fuzziness)
         .with_max_expansions(fuzzy.max_expansions)
         .with_prefix_length(fuzzy.prefix_length)
+        .with_last_as_prefix(fuzzy.last_as_prefix)
         .with_phrase_slop(phrase_slop);
     let mut grouped = BTreeMap::<u32, BTreeSet<&str>>::new();
     for idx in 0..source_tokens.len() {
@@ -1499,14 +1503,16 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
             .or_default()
             .insert(source_tokens.get_token(idx));
     }
+    let prefix_group = prefix_query_group(&source_tokens, &fuzzy_params);
     let mut group_automatons = Vec::with_capacity(grouped.len());
-    for terms in grouped.values() {
+    for (group, terms) in &grouped {
         let mut automatons = Vec::with_capacity(terms.len());
         for term in terms {
             automatons.push(FuzzyAutomaton::new(
                 term,
                 source_tokens.token_type(),
                 &fuzzy_params,
+                prefix_group == Some(*group),
             )?);
         }
         group_automatons.push(automatons);

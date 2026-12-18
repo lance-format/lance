@@ -508,7 +508,7 @@ impl FragmentScanner {
                 let projection_field_ids = self.projection.field_ids();
                 let remaining_fields: Vec<i32> = projection_field_ids
                     .iter()
-                    .cloned()
+                    .copied()
                     .filter(|i| !predicate_field_ids.contains(i))
                     .collect();
 

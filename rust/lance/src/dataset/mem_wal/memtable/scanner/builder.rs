@@ -454,6 +454,11 @@ fn to_local_expr(query: &IndexFtsQuery) -> Result<FtsQueryExpr> {
         }
     }
     Ok(match query {
+        IndexFtsQuery::Match(m) if m.last_as_prefix => {
+            return Err(Error::not_supported(
+                "last_as_prefix is not supported for MemTable full text search yet",
+            ));
+        }
         IndexFtsQuery::Match(m) => bind(
             match m.fuzziness {
                 // `Some(0)` is an exact match in the index model.
@@ -2179,6 +2184,16 @@ mod tests {
             matches!(local.expr, FtsQueryExpr::Fuzzy { fuzziness, prefix_length, boost, .. }
                 if fuzziness == Some(2) && prefix_length == 2 && boost == 2.5)
         );
+
+        // The MemTable index has no prefix expansion yet, so it refuses the
+        // flag instead of matching `mem` exactly.
+        let prefix = FullTextSearchQuery::new_query(IndexFtsQuery::Match(
+            MatchQuery::new("lance mem".to_string())
+                .with_last_as_prefix(true)
+                .with_column(Some("text".to_string())),
+        ));
+        let err = local_fts_query(prefix, None).unwrap_err();
+        assert!(err.to_string().contains("last_as_prefix"), "{err}");
 
         let fuzzy_and = FullTextSearchQuery::new_query(IndexFtsQuery::Match(
             MatchQuery::new("lance memwal".to_string())

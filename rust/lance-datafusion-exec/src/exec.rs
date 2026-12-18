@@ -119,7 +119,7 @@ impl DisplayAs for OneShotExec {
             .schema
             .field_names()
             .iter()
-            .cloned()
+            .copied()
             .cloned()
             .collect::<Vec<_>>();
         match t {

@@ -1037,7 +1037,7 @@ pub fn concat_lance_footer(batch: &EncodedBatch, write_schema: bool) -> Result<B
                     .buffer_offsets_and_sizes
                     .as_ref()
                     .iter()
-                    .cloned()
+                    .copied()
                     .unzip();
                 Ok(pbfile::column_metadata::Page {
                     buffer_offsets,
@@ -1053,7 +1053,7 @@ pub fn concat_lance_footer(batch: &EncodedBatch, write_schema: bool) -> Result<B
             })
             .collect::<Result<Vec<_>>>()?;
         let (buffer_offsets, buffer_sizes): (Vec<_>, Vec<_>) =
-            col.buffer_offsets_and_sizes.iter().cloned().unzip();
+            col.buffer_offsets_and_sizes.iter().copied().unzip();
         let encoded_col_encoding = Any::from_msg(&col.encoding)?.encode_to_vec();
         let column = pbfile::ColumnMetadata {
             pages,

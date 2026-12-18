@@ -19,7 +19,7 @@ use arrow_schema::DataType;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use lance_arrow::RecordBatchExt;
-use lance_core::ROW_ID;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::IndexType;
 use lance_index::metrics::MetricsCollector;
 use lance_index::prefilter::PreFilter;
@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, check_segment_contract};
 use crate::Dataset;
-use crate::dataset::ProjectionRequest;
+use crate::dataset::{ProjectionRequest, TakeBuilder};
 use crate::index::prefilter::DatasetPreFilter;
 use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::ivf::VectorQueryContract;
@@ -440,6 +440,7 @@ pub(super) async fn execute_direct_take(
     mask: &RowAddrMask,
     metrics: &AnnIndexMetrics,
     reservation: MemoryReservation,
+    address_domain: bool,
 ) -> DataFusionResult<RecordBatch> {
     // Verify all opened segments share one VectorQueryContract and resolve metric + scale.
     let mut contract: Option<(Uuid, VectorQueryContract)> = None;
@@ -464,31 +465,51 @@ pub(super) async fn execute_direct_take(
             "direct take requires an explicit allow-list prefilter mask".to_string(),
         ));
     };
-    let row_ids: Vec<u64> = addrs.map(u64::from).collect();
-    if row_ids.is_empty() {
+    // The mask is built in the domain the index's segments store, so these are
+    // row addresses for an address-domain index and row ids otherwise. They are
+    // read, and reported, in that same domain: the caller translates this
+    // branch's hits once, as it does the IVF arms beside it.
+    let identifiers: Vec<u64> = addrs.map(u64::from).collect();
+    if identifiers.is_empty() {
         return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));
     }
 
     // Keep the caller's upfront DataFusion memory reservation live until scoring completes.
     let _reservation = reservation;
 
-    let projection =
-        ProjectionRequest::try_from_columns([query.column.as_str(), ROW_ID], dataset.schema())
-            .map_err(DataFusionError::from)?;
+    let identity = if address_domain { ROW_ADDR } else { ROW_ID };
 
     let io_stats = metrics
         .index_metrics
         .io_stats()
         .map(|stats| stats.recorder());
 
-    metrics.direct_take_rows.add(row_ids.len());
+    metrics.direct_take_rows.add(identifiers.len());
 
-    let taken = dataset
-        .take_builder(&row_ids, projection)
-        .map_err(DataFusionError::from)?
-        .execute_with_io_stats(io_stats)
-        .await
-        .map_err(DataFusionError::from)?;
+    let taken = if address_domain {
+        let projection = Arc::new(
+            ProjectionRequest::try_from_columns([query.column.as_str()], dataset.schema())
+                .map_err(DataFusionError::from)?
+                .into_projection_plan(dataset.clone())
+                .map_err(DataFusionError::from)?,
+        );
+        TakeBuilder::try_new_from_addresses(dataset.clone(), identifiers.clone(), projection)
+            .map_err(DataFusionError::from)?
+            .with_row_address(true)
+            .execute_with_io_stats(io_stats)
+            .await
+            .map_err(DataFusionError::from)?
+    } else {
+        let projection =
+            ProjectionRequest::try_from_columns([query.column.as_str(), ROW_ID], dataset.schema())
+                .map_err(DataFusionError::from)?;
+        dataset
+            .take_builder(&identifiers, projection)
+            .map_err(DataFusionError::from)?
+            .execute_with_io_stats(io_stats)
+            .await
+            .map_err(DataFusionError::from)?
+    };
 
     if taken.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(KNN_INDEX_SCHEMA.clone()));
@@ -511,8 +532,8 @@ pub(super) async fn execute_direct_take(
         .ok_or_else(|| DataFusionError::Internal("direct take missing _distance".to_string()))?
         .as_primitive::<Float32Type>();
     let row_id_col = scored
-        .column_by_name(ROW_ID)
-        .ok_or_else(|| DataFusionError::Internal("direct take missing _rowid".to_string()))?
+        .column_by_name(identity)
+        .ok_or_else(|| DataFusionError::Internal(format!("direct take missing {identity}")))?
         .as_primitive::<UInt64Type>();
 
     let k_target = query

@@ -1313,7 +1313,7 @@ async fn indexed_fts_state_preserves_match_groups() {
 #[rstest]
 #[case::publication_retry(false, None, false)]
 #[case::expired_publication(false, None, true)]
-#[cfg_attr(debug_assertions, case::v0_reuse(true, None, false))]
+#[case::v0_reuse(true, None, false)]
 #[case::eager_mixed_coverage(false, Some(2), false)]
 #[case::eager_no_coverage(false, Some(16), false)]
 #[tokio::test]

@@ -24,6 +24,7 @@ use crate::{
         vector::{
             LANCE_VECTOR_INDEX, StageParams, VectorIndexParams, build_distributed_vector_index,
             build_empty_vector_index, build_filtered_vector_index, build_vector_index,
+            vector_index_version_for,
         },
     },
 };
@@ -573,7 +574,8 @@ impl<'a> IndexSegmentBuilder<'a> {
                                 "Vector index type must take a VectorIndexParams".to_string(),
                             )
                         })?;
-                    let index_version = vec_params.index_type().version() as u32;
+                    let index_version =
+                        vector_index_version_for(self.dataset, vec_params.index_type(), vec_params);
                     let vector_label = self.name_hint.as_deref().unwrap_or(column);
 
                     let effective_fragments =
@@ -675,7 +677,11 @@ impl<'a> IndexSegmentBuilder<'a> {
                     .await?;
                     (
                         vector_index_details_default(),
-                        self.index_type.version() as u32,
+                        // An extension writes its own files and this build cannot
+                        // tell which domain they are keyed in, so it keeps the
+                        // version vector indices carried before the row-address
+                        // migration rather than claiming addresses for it.
+                        self.index_type.row_id_domain_version() as u32,
                         files,
                     )
                 }
@@ -2080,6 +2086,66 @@ mod tests {
         // Verify both indices exist
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 2);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_index_on_nested_field_not_an_identifier(
+        #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+        #[values("1st", "null", "TRUE")] name: &str,
+    ) {
+        // `s.1st` and `s.null` do not parse as field paths in SQL: the
+        // training scan must quote the field name.
+        let values = Arc::new(Int32Array::from_iter_values(0..100));
+        let other = Arc::new(Int32Array::from_iter_values(100..200));
+        let struct_array = arrow_array::StructArray::from(vec![
+            (
+                Arc::new(ArrowField::new(name, DataType::Int32, false)),
+                values as arrow_array::ArrayRef,
+            ),
+            (
+                Arc::new(ArrowField::new("other", DataType::Int32, false)),
+                other as arrow_array::ArrayRef,
+            ),
+        ]);
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "s",
+            struct_array.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(struct_array)]).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &format!("memory://nested_{name}"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let params = ScalarIndexParams::default();
+        dataset
+            .create_index(
+                &[format!("s.`{name}`").as_str()],
+                index_type,
+                None,
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let mut scan = dataset.scan();
+        scan.filter(&format!("s.`{name}` = 7")).unwrap();
+        assert!(
+            scan.explain_plan(true)
+                .await
+                .unwrap()
+                .contains("ScalarIndexQuery")
+        );
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        let s = batch["s"].as_struct();
+        assert_eq!(s[name].as_primitive::<Int32Type>().value(0), 7);
     }
 
     #[tokio::test]
@@ -6428,11 +6494,21 @@ mod tests {
         );
     }
 
+    /// Without stable row ids a row id and a row address are the same number,
+    /// so a fresh build keeps its subtype's pre-migration version and stays
+    /// readable by releases that predate `VECTOR_ROW_ADDR_DOMAIN_VERSION`.
+    /// With stable row ids the two differ: the segment stays in the row-id
+    /// domain unless the dataset opts in to the row-address domain, and the
+    /// version must say which it stores.
     #[rstest]
     #[case::ivf_rq(IndexType::IvfRq)]
     #[case::ivf_hnsw_rq(IndexType::IvfHnswRq)]
     #[tokio::test]
-    async fn test_create_index_ivf_rq_preserves_index_version(#[case] index_type: IndexType) {
+    async fn test_create_index_ivf_rq_preserves_index_version(
+        #[case] index_type: IndexType,
+        #[values(false, true)] enable_stable_row_ids: bool,
+        #[values(false, true)] row_addr_domain: bool,
+    ) {
         let tmpdir = TempStrDir::default();
         let dataset_uri = format!("file://{}", tmpdir.as_str());
 
@@ -6446,7 +6522,25 @@ mod tests {
                 lance_datagen::RowCount::from(128),
                 lance_datagen::BatchCount::from(2),
             );
-        let mut dataset = Dataset::write(reader, &dataset_uri, None).await.unwrap();
+        let mut dataset = Dataset::write(
+            reader,
+            &dataset_uri,
+            Some(WriteParams {
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        if row_addr_domain {
+            dataset
+                .update_config([(
+                    crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                    "true",
+                )])
+                .await
+                .unwrap();
+        }
 
         let params = match index_type {
             IndexType::IvfHnswRq => VectorIndexParams::with_ivf_hnsw_rq_params(
@@ -6463,11 +6557,27 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(committed.index_version, index_type.version());
+        let stores_row_addrs = enable_stable_row_ids && row_addr_domain;
+        let expected = if stores_row_addrs {
+            index_type.version()
+        } else {
+            index_type.row_id_domain_version()
+        };
+        assert_ne!(
+            index_type.version(),
+            index_type.row_id_domain_version(),
+            "the two versions must differ or this asserts nothing"
+        );
+        assert_eq!(committed.index_version, expected);
+        assert_eq!(
+            committed.results_are_row_addrs(),
+            stores_row_addrs,
+            "the version is what tells a reader which domain the segment stores"
+        );
 
         let loaded = dataset.load_indices_by_name(&committed.name).await.unwrap();
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].index_version, index_type.version());
+        assert_eq!(loaded[0].index_version, expected);
     }
 
     #[tokio::test]

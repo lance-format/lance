@@ -42,7 +42,11 @@ mod update_map;
 mod validate;
 
 #[cfg(test)]
+mod manifest_build_lookup_tests;
+#[cfg(test)]
 mod mem_wal_schema_change_tests;
+#[cfg(test)]
+mod proto_decode_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -54,7 +58,7 @@ pub use operation::{
 };
 pub use prepare::{FragReuseUpdate, PreparedIndices};
 pub use row_version::has_writer_placed_lineage;
-pub use staged::StagedChanges;
+pub use staged::{StagedChanges, StagedStep};
 pub use update_map::{
     UpdateMap, UpdateMapEntry, translate_config_updates, translate_schema_metadata_updates,
 };

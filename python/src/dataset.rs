@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -46,7 +46,7 @@ use lance::dataset::refs::{BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
-    FragmentSlice, MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
+    MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{
@@ -61,6 +61,7 @@ use lance::dataset::{
     transaction::{Operation, Transaction},
 };
 use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
 };
@@ -545,6 +546,12 @@ fn cleanup_explanation(
     }
 }
 
+/// Whether `value` names a version number: a Python `int` or another integer
+/// type, such as a NumPy integer, that converts through `__index__`.
+fn is_version_number(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.cast::<PyInt>().is_ok() || value.hasattr(intern!(value.py(), "__index__"))?)
+}
+
 /// Extract a version number, raising `ValueError` instead of `OverflowError`
 /// for negative (or too large) integers.
 fn extract_version_number(value: &Bound<'_, PyAny>) -> PyResult<u64> {
@@ -735,7 +742,7 @@ impl Dataset {
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[new]
-    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None))]
+    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None, *, caller_option_keys=None))]
     fn new(
         py: Python,
         uri: String,
@@ -754,6 +761,7 @@ impl Dataset {
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        caller_option_keys: Option<HashSet<String>>,
     ) -> PyResult<Self> {
         let mut params = ReadParams::default();
         if let Some(metadata_cache_size_bytes) = metadata_cache_size_bytes {
@@ -790,7 +798,7 @@ impl Dataset {
         let mut builder = DatasetBuilder::from_uri(&uri).with_read_params(params);
 
         if let Some(ver) = version {
-            if ver.cast::<PyInt>().is_ok() {
+            if is_version_number(&ver)? {
                 builder = builder.with_version(extract_version_number(&ver)?);
             } else if let Ok(v) = ver.cast::<PyString>() {
                 let t: &str = &v.to_string_lossy();
@@ -854,7 +862,8 @@ impl Dataset {
                     tid.clone(),
                     &table_uri,
                 )
-                .infer_error()?;
+                .infer_error()?
+                .with_caller_option_keys(caller_option_keys.unwrap_or_default());
                 let commit_handler: Arc<dyn CommitHandler> =
                     Arc::new(ExternalManifestCommitHandler {
                         external_manifest_store: Arc::new(external_store),
@@ -1318,6 +1327,36 @@ impl Dataset {
         Ok(PyArrowType(result.to_data()))
     }
 
+    /// Translate the identifiers a vector index stores into live row ids,
+    /// exactly as a search's hits are translated. An identifier whose row has
+    /// been deleted, or whose fragment is gone, comes back as null, since no
+    /// search reports such a row either. For an index that stores row ids the
+    /// input is returned unchanged.
+    fn vector_index_row_addrs_to_row_ids(
+        &self,
+        py: Python,
+        index_name: String,
+        row_addrs: PyArrowType<ArrayData>,
+    ) -> PyResult<PyArrowType<ArrayData>> {
+        let array = make_array(row_addrs.0);
+        let row_addrs = array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "row addresses must be uint64, got {}",
+                    array.data_type()
+                ))
+            })?;
+        let ids = rt()
+            .block_on(
+                Some(py),
+                vector_index_row_addrs_to_row_ids(self.ds.as_ref(), &index_name, row_addrs.iter()),
+            )?
+            .infer_error()?;
+        Ok(PyArrowType(UInt64Array::from_iter(ids).to_data()))
+    }
+
     fn serialized_manifest(&self, py: Python) -> Py<PyAny> {
         let manifest_bytes = self.ds.manifest().serialized();
         PyBytes::new(py, &manifest_bytes).into()
@@ -1598,14 +1637,7 @@ impl Dataset {
         }
 
         if let Some(fragment_slices) = fragment_slices {
-            let fragment_slices: Vec<FragmentSlice> = fragment_slices
-                .into_iter()
-                .map(|(fragment_id, row_offset, row_count)| FragmentSlice {
-                    fragment_id,
-                    row_offset,
-                    row_count,
-                })
-                .collect();
+            let fragment_slices = crate::scanner::fragment_slices(fragment_slices);
             rt().block_on(
                 Some(self_.py()),
                 scanner.with_fragment_slices(&fragment_slices),
@@ -4401,15 +4433,16 @@ impl Dataset {
                 return Err(PyValueError::new_err("Index has no fields"));
             }
 
-            let schema = self.ds.schema();
-            let field = schema
-                .field_by_id(idx_meta.fields[0])
-                .ok_or_else(|| PyValueError::new_err("Failed to resolve index field"))?;
-            let column_name = &field.name;
+            // A nested column is only found by its full path, not its leaf name.
+            let column = self
+                .ds
+                .schema()
+                .field_path(idx_meta.fields[0])
+                .map_err(|_| PyValueError::new_err("Failed to resolve index field"))?;
 
             let vindex = self
                 .ds
-                .open_vector_index(column_name, &idx_meta.uuid, &NoOpMetricsCollector)
+                .open_vector_index(&column, &idx_meta.uuid, &NoOpMetricsCollector)
                 .await
                 .infer_error()?;
 
@@ -4595,6 +4628,22 @@ impl Dataset {
     /// `maintain_all_indexes` is what distinguishes maintaining every index
     /// the table has from maintaining none: both leave `maintained_indexes`
     /// empty.
+    fn mem_wal_shard_snapshots(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Vec<crate::mem_wal::PyShardSnapshot>> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
+        let ds = self.ds.clone();
+        let snapshots = rt()
+            .block_on(Some(py), async move { ds.mem_wal_shard_snapshots().await })?
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(snapshots
+            .into_iter()
+            .map(|inner| crate::mem_wal::PyShardSnapshot { inner })
+            .collect())
+    }
+
     fn mem_wal_index_details<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         use lance::dataset::mem_wal::DatasetMemWalExt;
 
@@ -5216,7 +5265,7 @@ struct IndexProgressHandler {
 }
 
 fn parse_explicit_ref(reference: Bound<PyAny>) -> PyResult<Ref> {
-    if reference.cast::<PyInt>().is_ok() {
+    if is_version_number(&reference)? {
         Ok(extract_version_number(&reference)?.into())
     } else if let Ok(tag_name) = reference.cast::<PyString>() {
         let tag: &str = &tag_name.to_string_lossy();

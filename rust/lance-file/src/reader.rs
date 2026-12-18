@@ -65,6 +65,7 @@ mod observed_tail;
 mod read_estimate;
 pub(crate) mod single_get;
 pub(crate) mod structural;
+mod unit_pages;
 
 #[cfg(test)]
 mod blocking_list_tests;
@@ -608,6 +609,7 @@ pub(crate) struct DecodeEngine {
 #[derive(Debug, Clone)]
 pub struct ProjectedFileReader {
     core: DecodeEngine,
+    unit_pages: Option<Arc<unit_pages::UnitPages>>,
 }
 
 /// A current-format Lance file reader backed by fully decoded metadata.
@@ -2765,6 +2767,7 @@ impl ProjectedFileReader {
     pub fn with_scheduler(&self, scheduler: Arc<dyn EncodingsIo>) -> Self {
         Self {
             core: self.core.with_scheduler(scheduler),
+            unit_pages: self.unit_pages.clone(),
         }
     }
 
@@ -3222,7 +3225,10 @@ impl ProjectedFileReader {
             cache,
             options,
         )?;
-        Ok(Self { core })
+        Ok(Self {
+            core,
+            unit_pages: None,
+        })
     }
 
     pub async fn try_open_with_file_metadata(
@@ -3260,7 +3266,10 @@ impl ProjectedFileReader {
             cache,
             options,
         )?;
-        Ok(Self { core })
+        Ok(Self {
+            core,
+            unit_pages: None,
+        })
     }
 
     pub fn version(&self) -> ConcreteFileVersion {
@@ -3323,6 +3332,21 @@ impl ProjectedFileReader {
                 FileMetadataProvider::Indexed(index) if index.has_stored_schema
             );
             let plan = self.core.resolve_plan(projection, expand_blobs).await?;
+            if let Some(pages) = &self.unit_pages
+                && let ReadBatchParams::Ranges(ranges) = &params
+                && let [range] = ranges.as_ref()
+                && !range.is_empty()
+                && range.end <= plan.read_len
+                && range.end - range.start < plan.read_len
+                && let Some(io) =
+                    pages.scheduler(&plan, range.end - range.start, &self.core.scheduler)
+            {
+                return self
+                    .core
+                    .with_scheduler(io)
+                    .read_plan_tasks(&plan, params, batch_size, filter)
+                    .await;
+            }
             self.core
                 .read_plan_tasks_with_resources(&plan, params, batch_size, filter, resources)
                 .await

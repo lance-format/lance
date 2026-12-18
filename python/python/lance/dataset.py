@@ -228,6 +228,8 @@ class LanceDataset(pa.dataset.Dataset):
         table_id: Optional[List[str]] = None,
         namespace_client_managed_versioning: bool = False,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+        *,
+        _caller_option_keys: Optional[set[str]] = None,
     ):
         uri = os.fspath(uri) if isinstance(uri, Path) else uri
         self._storage_options = storage_options
@@ -278,6 +280,7 @@ class LanceDataset(pa.dataset.Dataset):
             table_id=table_id,
             namespace_client_managed_versioning=namespace_client_managed_versioning,
             base_store_params=base_store_params,
+            caller_option_keys=_caller_option_keys,
         )
         self._uri = self._ds.uri
         self._default_scan_options = _snapshot_scan_scope_defaults(default_scan_options)
@@ -836,6 +839,7 @@ class LanceDataset(pa.dataset.Dataset):
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
+        substrait_aggregate: Optional[bytes] = None,
     ) -> LanceScanner:
         """Return a Scanner that can support various pushdowns.
 
@@ -1114,6 +1118,12 @@ class LanceDataset(pa.dataset.Dataset):
         row_addr_blocklist: bytes, default None
             Exclude these row addresses, same encoding as ``row_addr_allowlist``.
             Combined with it when both are given.
+        substrait_aggregate: bytes, default None
+            Serialized Substrait plan rooted at an aggregate. Omit its input
+            or use a table read that preserves the dataset's field positions.
+            Pass row filters through ``filter`` on the scanner.
+            Call ``scanner.to_table()`` for a single scan or
+            :meth:`LanceScanner.plan_aggregate_splits` for distributed execution.
 
 
         .. note::
@@ -1206,6 +1216,7 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.scan_in_order, scan_in_order)
         setopt(builder.with_fragments, fragments)
         setopt(builder.with_fragment_slices, fragment_slices)
+        setopt(builder.substrait_aggregate, substrait_aggregate)
         setopt(builder.with_index_segments, index_segments)
         setopt(builder.late_materialization, late_materialization)
         setopt(builder.blob_handling, blob_handling)
@@ -1245,6 +1256,11 @@ class LanceDataset(pa.dataset.Dataset):
                 builder = builder.full_text_search(full_text_query)
             elif isinstance(full_text_query, dict):
                 builder = builder.full_text_search(**full_text_query)
+            else:
+                raise TypeError(
+                    "full_text_query must be a str, FullTextQuery, or dict; "
+                    f"got {type(full_text_query).__name__}"
+                )
         if nearest is not None:
             if isinstance(nearest, MinHashQuery):
                 builder = builder.minhash_search(nearest)
@@ -2670,6 +2686,28 @@ class LanceDataset(pa.dataset.Dataset):
         Not implemented (just override pyarrow dataset to prevent segfault)
         """
         raise NotImplementedError("Versioning not yet supported in Rust")
+
+    # The inherited PyArrow implementations of these methods read state that a
+    # LanceDataset never sets up: filter raises AttributeError, and sort_by and
+    # join_asof crash the interpreter.
+    def filter(self, expression):
+        """Not supported. Pass ``filter=`` to :meth:`scanner` or :meth:`to_table`."""
+        raise NotImplementedError(
+            "LanceDataset.filter is not supported. Pass filter= to scanner() "
+            "or to_table() instead."
+        )
+
+    def sort_by(self, sorting, **kwargs):
+        """Not supported. Pass ``order_by=`` to :meth:`scanner` or
+        :meth:`to_table`."""
+        raise NotImplementedError(
+            "LanceDataset.sort_by is not supported. Pass order_by= to scanner() "
+            "or to_table() instead."
+        )
+
+    def join_asof(self, right_dataset, on, by, tolerance, right_on=None, right_by=None):
+        """Not supported."""
+        raise NotImplementedError("LanceDataset.join_asof is not supported.")
 
     def alter_columns(
         self,
@@ -4135,7 +4173,7 @@ class LanceDataset(pa.dataset.Dataset):
                    column="vector",
                    q=[1, 2, 3, 4],
                    k=10,
-                )
+                ),
                 filter="my_col != 7",
                 prefilter=True
             )
@@ -4171,7 +4209,7 @@ class LanceDataset(pa.dataset.Dataset):
           of query string "hello world". The results will be ranked by BM25.
         * ``BLOOMFILTER``. This inexact index uses a bloom filter.  It is small
              but can only handle filters with equals and not equals and may require
-             more I/O than a btree or bitmap index```
+             more I/O than a btree or bitmap index.
         * ``FM``. An FM-index for substring search. It answers ``contains``
           filters exactly, including single-character patterns.
 
@@ -4968,8 +5006,9 @@ class LanceDataset(pa.dataset.Dataset):
         column : str
             The column to be indexed.
         index_type : str
-            The type of the index.
-            ``"IVF_PQ, IVF_HNSW_PQ and IVF_HNSW_SQ"`` are supported now.
+            The type of the index. Vector index types are ``"IVF_FLAT"``,
+            ``"IVF_PQ"``, ``"IVF_SQ"``, ``"IVF_RQ"``, ``"IVF_HNSW_FLAT"``,
+            ``"IVF_HNSW_PQ"``, ``"IVF_HNSW_SQ"``, and ``"IVF_HNSW_RQ"``.
         name : str, optional
             The index name. If not provided, it will be generated from the
             column name.
@@ -5828,7 +5867,7 @@ class LanceDataset(pa.dataset.Dataset):
             These paths provide more efficient opening of datasets with many
             versions on object stores. This parameter has no effect if the dataset
             already exists. To migrate an existing dataset, instead use the
-            :meth:`migrate_manifest_paths_v2` method. Default is False. WARNING:
+            :meth:`migrate_manifest_paths_v2` method. Default is True. WARNING:
             turning this on will make the dataset unreadable for older versions
             of Lance (prior to 0.17.0).
         detached : bool, optional
@@ -6630,6 +6669,28 @@ class LanceDataset(pa.dataset.Dataset):
             hnsw_params=hnsw_params,
         )
 
+    def mem_wal_shard_snapshots(self) -> List["mem_wal.ShardSnapshot"]:
+        """Return the flushed state of every MemWAL shard of this dataset.
+
+        Each snapshot is read from the shard's latest manifest and lists its
+        SSTables, except those this version of the dataset records as
+        compacted into the base table. Pass them to
+        `LsmScanner.from_snapshots` with this dataset, or use
+        `LsmScanner.latest`, to read the base table plus every flushed row.
+        Rows still in a writer's MemTable are not included.
+
+        Returns
+        -------
+        list of ShardSnapshot
+            One per shard with a manifest, ordered by shard ID. Empty when
+            MemWAL has not been initialized on this dataset.
+        """
+        from .mem_wal import ShardSnapshot
+
+        return [
+            ShardSnapshot._from_raw(raw) for raw in self._ds.mem_wal_shard_snapshots()
+        ]
+
     def mem_wal_index_details(self) -> Optional[Dict[str, Any]]:
         """Return the MemWAL index details, or ``None`` if not initialized.
 
@@ -6987,9 +7048,11 @@ def write_dataset(
         References to base paths where data should be written. Can be
         specified in all modes.
 
-        Each string is resolved by trying to match:
-        1. Base name (e.g., "primary", "archive") from registered bases
-        2. Base path URI (e.g., "s3://bucket1/data")
+        A string equal to the dataset URI targets the dataset's primary
+        storage. Every other string must match exactly one registered base,
+        either by its name (e.g., "hot", "archive") or by its path URI (e.g.,
+        "s3://bucket1/data"). A string that matches more than one base is
+        rejected.
 
         **CREATE mode**: References must match bases in `initial_bases`
         **APPEND/OVERWRITE modes**: References must match bases in the existing manifest
@@ -7178,6 +7241,7 @@ def write_dataset(
     if commit_lock:
         params["commit_handler"] = commit_lock
 
+    source = uri if isinstance(uri, LanceDataset) else None
     if isinstance(uri, Path):
         uri = os.fspath(uri)
     elif isinstance(uri, LanceDataset):
@@ -7193,6 +7257,7 @@ def write_dataset(
     ds._namespace_client = namespace_client
     ds._table_id = table_id
     ds._namespace_client_managed_versioning = namespace_client_managed_versioning
+    LanceDataset._inherit_connection(ds, source)
     ds._ds = inner_ds
     ds._uri = inner_ds.uri
     ds._default_scan_options = None

@@ -803,6 +803,16 @@ impl MiniBlockDecompressor for ValueDecompressor {
             .count()
     }
 
+    fn single_fixed_value_bytes(&self) -> Option<usize> {
+        // Bound to scalar-sized fixed values (<= 256 bits) so oversized or corrupt Flat widths
+        // stay on `decompress_range`, which validates the payload before touching output buffers.
+        (self.shape.layers.is_empty()
+            && self.bits_per_value > 0
+            && self.bits_per_value <= 256
+            && self.bits_per_value.is_multiple_of(8))
+        .then_some((self.bits_per_value / 8) as usize)
+    }
+
     fn decompress_single_fixed(
         &self,
         buffers: &[&[u8]],

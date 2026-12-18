@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(sq.bounds().start, float_values[0].to_f64());
         assert_eq!(
             sq.bounds().end,
-            float_values.last().cloned().unwrap().to_f64()
+            float_values.last().copied().unwrap().to_f64()
         );
 
         let sq_code = sq.transform::<Float16Type>(&vectors).unwrap();
@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(sq.bounds().start, float_values[0].to_f64().unwrap());
         assert_eq!(
             sq.bounds().end,
-            float_values.last().cloned().unwrap().to_f64().unwrap()
+            float_values.last().copied().unwrap().to_f64().unwrap()
         );
 
         let sq_code = sq.transform::<Float32Type>(&vectors).unwrap();
@@ -358,7 +358,7 @@ mod tests {
 
         sq.update_bounds::<Float64Type>(&vectors).unwrap();
         assert_eq!(sq.bounds().start, float_values[0]);
-        assert_eq!(sq.bounds().end, float_values.last().cloned().unwrap());
+        assert_eq!(sq.bounds().end, float_values.last().copied().unwrap());
 
         let sq_code = sq.transform::<Float64Type>(&vectors).unwrap();
         let sq_values = sq_code

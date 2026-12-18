@@ -54,6 +54,15 @@ impl JsonParser for MatchQuery {
             parse_bounded_u64(&value["prefix_length"], "prefix_length", u32::MAX as u64)?
                 .map(|v| v as u32)
                 .unwrap_or(0);
+        let last_as_prefix = match value.get("last_as_prefix") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return Err(Error::invalid_input(format!(
+                    "last_as_prefix must be a boolean, got {other}"
+                )));
+            }
+        };
         let document_granularity = parse_document_granularity(value)?;
 
         Ok(Self {
@@ -64,6 +73,7 @@ impl JsonParser for MatchQuery {
             max_expansions,
             operator,
             prefix_length,
+            last_as_prefix,
             document_granularity,
         })
     }
@@ -305,9 +315,35 @@ mod tests {
             max_expansions: 10,
             operator: Operator::And,
             prefix_length: 2,
+            last_as_prefix: false,
             document_granularity: None,
         });
         assert_eq!(fts_query, expected_query);
+    }
+
+    #[test]
+    fn test_from_json_match_last_as_prefix() {
+        let json =
+            r#"{ "match": { "column": "text", "terms": "lazy wal", "last_as_prefix": true } }"#;
+        let FtsQuery::Match(query) = from_json(json).unwrap() else {
+            panic!("expected a match query");
+        };
+        assert!(query.last_as_prefix);
+
+        let json =
+            r#"{ "match": { "column": "text", "terms": "lazy wal", "last_as_prefix": null } }"#;
+        let FtsQuery::Match(query) = from_json(json).unwrap() else {
+            panic!("expected a match query");
+        };
+        assert!(!query.last_as_prefix);
+
+        for value in ["1", "\"true\"", "[]"] {
+            let json = format!(
+                r#"{{ "match": {{ "column": "text", "terms": "wal", "last_as_prefix": {value} }} }}"#
+            );
+            let err = from_json(&json).unwrap_err().to_string();
+            assert!(err.contains("last_as_prefix must be a boolean"), "{err}");
+        }
     }
 
     #[test]

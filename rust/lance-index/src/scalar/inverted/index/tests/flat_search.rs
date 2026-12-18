@@ -1165,6 +1165,7 @@ async fn flat_bm25_search_fuzzy_bounded_and_exact_parity() {
                     fuzziness,
                     max_expansions,
                     prefix_length,
+                    last_as_prefix: false,
                     prepared_query: prepared,
                 },
             )

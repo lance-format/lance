@@ -17,9 +17,10 @@
 //! one logical FTS index, one UTF-8 text column, [`DocumentGranularity::Row`]
 //! documents, DOCUMENT corpus counts, and one root `Match` query leaf with
 //! explicit `fuzziness = Some(0)` (exact matching), AND or OR combination and
-//! boost 1, WAND factor 1 and prefix length 0. Fuzzy expansion (`None` selects AUTO),
-//! Phrase, JSON-path, compound, cross-column and hybrid queries, list-element documents
-//! and count units other than DOCUMENT are rejected before execution.
+//! boost 1, WAND factor 1, prefix length 0 and no `last_as_prefix`. Fuzzy
+//! expansion (`None` selects AUTO), Phrase, JSON-path, compound, cross-column
+//! and hybrid queries, list-element documents and count units other than
+//! DOCUMENT are rejected before execution.
 //!
 //! # What the consumer checks
 //!
@@ -393,6 +394,12 @@ fn supported_match_query(query: &FullTextSearchQuery) -> Result<&MatchQuery> {
             "MatchQuery boost must be finite and non-negative, got {}",
             match_query.boost
         )));
+    }
+    if match_query.last_as_prefix {
+        return Err(Error::not_supported(
+            "checked BM25 statistics import requires exact matching; last_as_prefix expands the \
+             last term and cannot be imported",
+        ));
     }
     if match_query.boost != 1.0 || match_query.prefix_length != 0 {
         return Err(Error::not_supported(format!(

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod concurrent_read_write;
 mod data_file_part;
 #[cfg(feature = "substrait")]
 mod dataset_aggregate;
@@ -10,6 +11,7 @@ mod dataset_common;
 mod dataset_concurrency_store;
 mod dataset_extension_types;
 mod dataset_fts_combined_fields;
+mod dataset_fts_last_as_prefix;
 mod dataset_fts_plan_state;
 #[cfg(feature = "geo")]
 mod dataset_geo;

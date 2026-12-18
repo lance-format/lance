@@ -1068,6 +1068,36 @@ def test_code_analyzer_acronym_plurals(tmp_path, preserve_original):
 
 
 @pytest.mark.parametrize(
+    "query, expected_ids",
+    [
+        pytest.param(MatchQuery("variable", "code", fuzziness=0), [0], id="cjk-latin"),
+        pytest.param(
+            MatchQuery("x2", "code", operator=FullTextOperator.AND, fuzziness=0),
+            [1],
+            id="superscript",
+        ),
+        pytest.param(
+            MatchQuery("utf8", "code", operator=FullTextOperator.AND, fuzziness=0),
+            [2, 3, 6],
+            id="fullwidth-and",
+        ),
+        pytest.param(PhraseQuery("utf8", "code"), [2, 6], id="fullwidth-phrase"),
+    ],
+)
+def test_code_analyzer_unicode_identifier_boundaries(tmp_path, query, expected_ids):
+    code = ["日本語Variable", "x²", "ｕｔｆ８", "8 utf", None, ""]
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(code)), "code": code}), tmp_path, max_rows_per_file=2
+    )
+    ds.create_scalar_index(
+        "code", "INVERTED", analyzer="code", split_identifiers=True, with_position=True
+    )
+    ds.insert(pa.table({"id": [6], "code": ["ｕｔｆ８"]}))
+    rows = ds.to_table(columns=["id", "_score"], full_text_query=query)
+    assert sorted(rows["id"].to_pylist()) == expected_ids
+
+
+@pytest.mark.parametrize(
     "options",
     [{"analyzer": "text"}, {"analyzer": "code", "split_identifiers": True}],
     ids=["text", "code"],
@@ -3088,6 +3118,48 @@ def test_fts_auto_fuzziness(tmp_path, coverage):
         query = MatchQuery(term, "text", **options)
         rows = ds.to_table(columns=["id", "_score"], full_text_query=query)
         assert sorted(rows["id"].to_pylist()) == expected, (term, options)
+
+
+@pytest.mark.parametrize("coverage", ["flat", "partial", "full"])
+def test_fts_last_as_prefix(tmp_path, coverage):
+    data = pa.table(
+        {
+            "id": range(8),
+            "text": [
+                "lazy walrus",
+                "quick fox",
+                "walnut tree",
+                None,
+                "wall street",
+                "lazy wallaby",
+                "lazy cat",
+                "walk",
+            ],
+        }
+    )
+    ds = lance.write_dataset(data.slice(0, 4), tmp_path)
+    if coverage == "partial":
+        ds.create_scalar_index("text", "INVERTED")
+    ds.insert(data.slice(4))
+    if coverage == "full":
+        ds.create_scalar_index("text", "INVERTED")
+
+    and_ = {"operator": FullTextOperator.AND}
+    for terms, options, expected in [
+        ("wal", {"last_as_prefix": False}, []),
+        ("wal", {}, [0, 2, 4, 5, 7]),
+        ("lazy wal", {}, [0, 2, 4, 5, 6, 7]),
+        ("lazy wal", and_, [0, 5]),
+        # Only the last term is a prefix, so `wal` must match exactly.
+        ("wal lazy", and_, []),
+        # The two smallest expansions are `walk` and `wall`.
+        ("wal", {"max_expansions": 2}, [4, 7]),
+        ("lazx wal", {**and_, "fuzziness": 1}, [0, 5]),
+    ]:
+        options = {"last_as_prefix": True, **options}
+        query = MatchQuery(terms, "text", **options)
+        rows = ds.to_table(columns=["id", "_score"], full_text_query=query)
+        assert sorted(rows["id"].to_pylist()) == expected, (terms, options)
 
 
 def test_fts_phrase_query(tmp_path):

@@ -8,10 +8,11 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::Result;
 use lance_table::feature_flags::FLAG_SPILLED_ROW_LINEAGE;
-use lance_table::format::overlay::OverlayCoverage;
+use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{Fragment, RowDatasetVersionMeta, RowIdMeta};
 use lance_table::rowids::read_row_ids;
 use lance_table::rowids::version::SpilledRowLineage;
+use lance_table::transaction::action::{Action, SelectedRows};
 use lance_table::transaction::{
     DataOverlayGroup, FragmentColumnRewrite, Operation, UpdateMode, has_writer_placed_lineage,
 };
@@ -21,14 +22,15 @@ use crate::rowids::{
 };
 use crate::{Table, TableView};
 
+fn overlays_have_rows(overlays: &[DataOverlayFile]) -> bool {
+    overlays.iter().any(|overlay| match &overlay.coverage {
+        OverlayCoverage::Shared(offsets) => !offsets.is_empty(),
+        OverlayCoverage::PerField(offsets) => offsets.iter().any(|bitmap| !bitmap.is_empty()),
+    })
+}
+
 pub(super) fn overlay_group_has_rows(group: &DataOverlayGroup) -> bool {
-    group
-        .overlays
-        .iter()
-        .any(|overlay| match &overlay.coverage {
-            OverlayCoverage::Shared(offsets) => !offsets.is_empty(),
-            OverlayCoverage::PerField(offsets) => offsets.iter().any(|bitmap| !bitmap.is_empty()),
-        })
+    overlays_have_rows(&group.overlays)
 }
 
 /// The named operations that consult existing spilled sequences do so against
@@ -97,6 +99,32 @@ pub(super) async fn load_attempt_lineage(
             .filter(|group| overlay_group_has_rows(group))
             .map(|group| group.fragment_id)
             .collect(),
+        Operation::CompositeOperation(composite) => {
+            let mut targets = HashSet::new();
+            for action in composite.iter_actions() {
+                match action {
+                    Action::RefreshRowVersionMetadata(refresh) => {
+                        for selection in refresh.rows() {
+                            if matches!(selection.rows, SelectedRows::Offsets(_)) {
+                                targets.insert(u64::from(selection.fragment_id));
+                            }
+                        }
+                    }
+                    Action::AddOverlays(add_overlays) => {
+                        if let Some(fragment_id) = add_overlays.fragment().committed()
+                            && overlays_have_rows(add_overlays.overlays())
+                        {
+                            targets.insert(fragment_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if targets.is_empty() {
+                return Ok(None);
+            }
+            targets
+        }
         _ => return Ok(None),
     };
 
@@ -347,4 +375,172 @@ async fn load_versions<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commit::CommitBuilder;
+    use crate::rowids::{
+        INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, RowLineage, SPILL_ROW_LINEAGE_CONFIG_KEY,
+        place_row_lineage,
+    };
+    use crate::{InsertBuilder, WriteParams};
+    use arrow_array::{Int32Array, RecordBatch};
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_table::format::{
+        ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
+        RowDatasetVersionSequence,
+    };
+    use lance_table::rowids::RowIdSequence;
+    use lance_table::transaction::Transaction;
+    use lance_table::transaction::action::{
+        AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref,
+        RefreshRowVersionMetadata, RowSelection, UserStep,
+    };
+    use roaring::RoaringBitmap;
+
+    #[tokio::test]
+    async fn composite_operation_preloads_spilled_last_updated_at_for_partial_refresh() {
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+
+        let table = InsertBuilder::new("memory://lineage-composite-test")
+            .with_params(&WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let mut spill_cfg_table = table.clone();
+        let mut config = Arc::unwrap_or_clone(Arc::new(spill_cfg_table.manifest.config.clone()));
+        config.insert(SPILL_ROW_LINEAGE_CONFIG_KEY.into(), "true".into());
+        config.insert(INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY.into(), "0".into());
+        Arc::make_mut(&mut spill_cfg_table.manifest).config = config;
+
+        let placed = place_row_lineage(
+            &spill_cfg_table,
+            &RowLineage {
+                row_ids: RowIdSequence::from(0..3),
+                created_at: RowDatasetVersionSequence::from_versions(&[1, 1, 1]),
+                last_updated_at: RowDatasetVersionSequence::from_versions(&[1, 1, 1]),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(placed.last_updated_at, RowDatasetVersionMeta::Column);
+
+        let lineage_file = placed.file.clone().unwrap();
+        let base_frag = &table.manifest.fragments[0];
+        let add_actions = vec![
+            Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
+                id: Ref::Local(0),
+                physical_rows: 3,
+                row_id_meta: Some(placed.row_ids),
+                last_updated_at_version_meta: Some(placed.last_updated_at),
+                created_at_version_meta: Some(placed.created_at),
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: true,
+            })),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(0),
+                    lance_table::format::DataFile {
+                        fields: Arc::from([]),
+                        base_id: None,
+                        ..base_frag.files[0].clone()
+                    },
+                    vec![FieldRef::Committed(0)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
+            Action::AddDataFile(
+                AddDataFile::try_new_unchecked(
+                    Ref::Local(0),
+                    lance_table::format::DataFile {
+                        fields: Arc::from([]),
+                        base_id: None,
+                        ..lineage_file
+                    },
+                    vec![
+                        FieldRef::Committed(ROW_ID_FIELD_ID),
+                        FieldRef::Committed(ROW_CREATED_AT_VERSION_FIELD_ID),
+                        FieldRef::Committed(ROW_LAST_UPDATED_AT_VERSION_FIELD_ID),
+                    ],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
+        ];
+        // Build a table carrying fragment 1 with spilled RowDatasetVersionMeta::Column.
+        let step1_tx = Transaction::new(
+            table.version_id(),
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "add_spilled",
+                add_actions,
+            )])),
+            None,
+        );
+        let spilled_table = CommitBuilder::new(Arc::new(table))
+            .with_experimental_composite_operations(true)
+            .execute(step1_tx)
+            .await
+            .unwrap();
+        let target_frag = spilled_table.manifest.fragments.last().unwrap();
+        assert_eq!(
+            target_frag.last_updated_at_version_meta,
+            Some(RowDatasetVersionMeta::Column)
+        );
+        let target_id = u32::try_from(target_frag.id).unwrap();
+
+        let mut offsets = RoaringBitmap::new();
+        offsets.insert(1);
+        let refresh_tx = Transaction::new(
+            spilled_table.version_id(),
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "partial_refresh",
+                vec![Action::RefreshRowVersionMetadata(
+                    RefreshRowVersionMetadata::try_new(vec![RowSelection {
+                        fragment_id: target_id,
+                        rows: SelectedRows::Offsets(offsets),
+                    }])
+                    .unwrap(),
+                )],
+            )])),
+            None,
+        );
+        let refreshed_table = CommitBuilder::new(Arc::new(spilled_table))
+            .with_experimental_composite_operations(true)
+            .execute(refresh_tx)
+            .await
+            .unwrap();
+
+        let refreshed_frag = refreshed_table
+            .manifest
+            .fragment_by_id(u64::from(target_id))
+            .unwrap();
+        let seq = refreshed_frag
+            .last_updated_at_version_meta
+            .as_ref()
+            .unwrap()
+            .load_sequence()
+            .unwrap();
+        assert_eq!(seq.version_at(0), Some(1));
+        assert_eq!(seq.version_at(1), Some(refreshed_table.version_id()));
+        assert_eq!(seq.version_at(2), Some(1));
+    }
 }

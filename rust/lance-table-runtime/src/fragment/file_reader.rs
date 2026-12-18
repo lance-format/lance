@@ -765,8 +765,11 @@ impl FragmentReadContext {
         );
         // The session read budget consumes physical widths. Overlay value
         // reads select indices and cannot produce a full-column observation.
-        if standard_metadata_layout && !is_overlay && self.read_budget().is_some() {
-            reader.enable_decoded_widths(metadata_cache);
+        if standard_metadata_layout
+            && !is_overlay
+            && let Some(budget) = self.read_budget()
+        {
+            reader.enable_budgeted_reads(metadata_cache, budget.clone());
         }
         Ok(Some(Box::new(reader)))
     }

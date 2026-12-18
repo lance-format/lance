@@ -1233,22 +1233,18 @@ pub(super) async fn validate_srid_merge_sources(
     prove_btree_coverage: bool,
 ) -> Result<RoaringBitmap> {
     let v0 = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
-    let mut history = None;
-    let mut historical_sources = Vec::with_capacity(sources.len());
-    for source in sources.iter_mut() {
-        let historical = match &v0 {
-            Some(reuse) => {
-                staged_v0::restore_v0_merge_coverage(
-                    dataset,
-                    source,
-                    registered,
-                    reuse,
-                    &mut history,
-                )
-                .await?
-            }
-            None => None,
-        };
+    let mut historical_sources = vec![None; sources.len()];
+    if let Some(reuse) = &v0 {
+        staged_v0::restore_v0_merge_coverage(
+            dataset,
+            sources,
+            registered,
+            reuse,
+            &mut historical_sources,
+        )
+        .await?;
+    }
+    for (source, historical) in sources.iter().zip(&historical_sources) {
         // A matching historical entry proves the recovered file coverage just
         // as a current entry does. The merge still checks its freshness.
         let known = historical
@@ -1257,7 +1253,6 @@ pub(super) async fn validate_srid_merge_sources(
             .unwrap_or(registered);
         validate_srid_fri_staged_coverage(dataset, source, known, None, local_built_indices)
             .await?;
-        historical_sources.push(historical);
     }
     if v0.is_some() {
         // The caller's bitmaps can be disjoint in different fragment spaces
@@ -1282,11 +1277,9 @@ pub(super) async fn validate_srid_merge_sources(
             continue;
         }
         let registered = historical.as_ref().or_else(|| {
-            registered.iter().find(|stored| {
-                same_physical_segment(stored, source)
-                    && stored.local_fragment_aliases == source.local_fragment_aliases
-                    && stored.minor_version == source.minor_version
-            })
+            registered
+                .iter()
+                .find(|stored| matches_merge_source(stored, source))
         });
         if let Some(physical) = registered.and_then(|stored| stored.fragment_bitmap.as_ref()) {
             unproven -= physical;
@@ -1536,6 +1529,12 @@ async fn unverified_coverage(
             super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
     }
     Ok(coverage)
+}
+
+fn matches_merge_source(stored: &IndexMetadata, source: &IndexMetadata) -> bool {
+    same_physical_segment(stored, source)
+        && stored.local_fragment_aliases == source.local_fragment_aliases
+        && stored.minor_version == source.minor_version
 }
 
 fn same_physical_segment(stored: &IndexMetadata, segment: &IndexMetadata) -> bool {

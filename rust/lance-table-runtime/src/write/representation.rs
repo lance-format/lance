@@ -303,7 +303,12 @@ fn convert_array(array: &ArrayRef, target: &FieldRef, path: &str) -> Result<Arra
     }
     // A cast to the stored type would only take the bytes of the text; the
     // documents have to be encoded.
-    if is_json_field(target) && matches!(array.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+    if is_json_field(target)
+        && matches!(
+            array.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    {
         return encode_json(array, path);
     }
     let child_path = |child: &ArrowField| format!("{path}.{}", child.name());

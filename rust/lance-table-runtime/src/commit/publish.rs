@@ -318,16 +318,28 @@ pub async fn write_transaction_file(
     base_path: &Path,
     transaction: &pb::Transaction,
 ) -> Result<String> {
-    let file_name = format!("{}-{}.txn", transaction.read_version, uuid::Uuid::new_v4());
-    let path = base_path
-        .clone()
-        .join(TRANSACTIONS_DIR)
-        .join(file_name.as_str());
-
-    let buf = transaction.encode_to_vec();
-    object_store.put(&path, &buf).await?;
-
+    let file_name = new_transaction_file_name(transaction);
+    put_transaction_file(object_store, base_path, &file_name, transaction).await?;
     Ok(file_name)
+}
+
+/// A fresh name for a transaction file, unique to this call for the reason
+/// given on [`write_transaction_file`].
+pub(super) fn new_transaction_file_name(transaction: &pb::Transaction) -> String {
+    format!("{}-{}.txn", transaction.read_version, uuid::Uuid::new_v4())
+}
+
+pub(super) async fn put_transaction_file(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    file_name: &str,
+    transaction: &pb::Transaction,
+) -> Result<()> {
+    let path = base_path.clone().join(TRANSACTIONS_DIR).join(file_name);
+    object_store
+        .put(&path, &transaction.encode_to_vec())
+        .await?;
+    Ok(())
 }
 
 /// Transactions serialized above this size are not inlined into the manifest.
@@ -513,11 +525,7 @@ async fn publish_manifest(
     // The final index section determines this compatibility fence even when
     // the caller supplies the other manifest feature flags.
     apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata);
-    if validate_stable_row_id_fri_shape(
-        manifest,
-        index_metadata,
-        lance_table::feature_flags::frag_reuse_with_stable_row_ids_enabled(),
-    )? {
+    if validate_stable_row_id_fri_shape(manifest, index_metadata)? {
         if let Some(hook) = hooks.index {
             hook.validate_stable_row_id_indices(manifest, index_metadata)?;
         } else if index_metadata.iter().any(|index| !is_system_index(index)) {
