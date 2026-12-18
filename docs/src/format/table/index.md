@@ -72,6 +72,10 @@ All subsequent versions and branches must preserve the UUID or its absence.
 Shallow and deep clones inherit whether the feature is enabled. Each enabled clone
 must generate its own random UUID.
 
+If a writer observes that the latest manifest's `table_uuid` differs from that of
+the version the transaction read, including when exactly one is absent, it must
+reject the commit.
+
 A restore must preserve the current table's UUID or its absence. It must fail
 if the target has a UUID and the current table has a different UUID or none. Otherwise a manifest left by a previous table at the same location could be restored under the new table's identity.
 
