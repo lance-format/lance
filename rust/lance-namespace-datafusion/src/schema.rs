@@ -21,22 +21,24 @@ use lance_namespace::error::NamespaceError;
 #[derive(Debug, Clone)]
 pub struct LanceSchemaProvider {
     ns_level: NamespaceLevel,
-    /// Names of the tables in the namespace when this provider was created.
+    /// Names of the tables in the namespace when this provider was created,
+    /// plus every table loaded since.
     ///
     /// Note: like the catalogs' schema lists, this may become stale over time.
     /// A table created later is still loaded on demand by [`Self::table`].
+    /// Listing tables is optional for a namespace: when it is not supported,
+    /// this starts empty and tables are still read by name.
     table_names: DashSet<String>,
     tables: DashMap<String, Arc<LanceTableProvider>>,
 }
 
 impl LanceSchemaProvider {
     pub async fn try_new(namespace: NamespaceLevel) -> Result<Self> {
-        let table_names = namespace
-            .tables()
-            .await
-            .map_err(to_datafusion_error)?
-            .into_iter()
-            .collect();
+        let table_names = match namespace.tables().await {
+            Ok(names) => names.into_iter().collect(),
+            Err(error) if is_not_supported(&error) => DashSet::new(),
+            Err(error) => return Err(to_datafusion_error(error)),
+        };
         Ok(Self {
             ns_level: namespace,
             table_names,
@@ -62,6 +64,21 @@ impl LanceSchemaProvider {
             .insert(table_name.to_string(), Arc::clone(&table_provider));
         Ok(Some(table_provider as Arc<dyn TableProvider>))
     }
+}
+
+/// Whether `error` reports an operation the namespace does not implement.
+fn is_not_supported(error: &lance::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if let Some(lance::Error::NotSupported { .. }) = error.downcast_ref::<lance::Error>() {
+            return true;
+        }
+        if let Some(NamespaceError::Unsupported { .. }) = error.downcast_ref::<NamespaceError>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 /// Whether `error` is the namespace reporting that the table does not exist.

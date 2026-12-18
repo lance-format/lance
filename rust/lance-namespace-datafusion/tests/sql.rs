@@ -11,7 +11,11 @@ use datafusion::prelude::SessionContext;
 use lance::Dataset;
 use lance::dataset::{WriteMode, WriteParams};
 use lance_namespace::LanceNamespace;
-use lance_namespace::models::{CreateNamespaceRequest, RegisterTableRequest};
+use lance_namespace::models::{
+    CreateNamespaceRequest, DescribeNamespaceRequest, DescribeNamespaceResponse,
+    DescribeTableRequest, DescribeTableResponse, ListNamespacesRequest, ListNamespacesResponse,
+    NamespaceExistsRequest, RegisterTableRequest, TableExistsRequest,
+};
 use lance_namespace_datafusion::{NamespaceLevel, SessionBuilder};
 use lance_namespace_impls::DirectoryNamespaceBuilder;
 use tempfile::TempDir;
@@ -594,5 +598,80 @@ async fn information_schema_lists_unqueried_tables() -> DFResult<()> {
     let schema = ctx.catalog("retail").unwrap().schema("sales").unwrap();
     assert!(schema.table_exist("orders"));
     assert!(!schema.table_exist("no_such_table"));
+    Ok(())
+}
+
+/// A namespace that reads tables by name but, like the trait's default, does
+/// not support listing them.
+#[derive(Debug)]
+struct NoListTablesNamespace(Arc<dyn LanceNamespace>);
+
+#[async_trait::async_trait]
+impl LanceNamespace for NoListTablesNamespace {
+    async fn list_namespaces(
+        &self,
+        request: ListNamespacesRequest,
+    ) -> lance::Result<ListNamespacesResponse> {
+        self.0.list_namespaces(request).await
+    }
+
+    async fn describe_namespace(
+        &self,
+        request: DescribeNamespaceRequest,
+    ) -> lance::Result<DescribeNamespaceResponse> {
+        self.0.describe_namespace(request).await
+    }
+
+    async fn namespace_exists(&self, request: NamespaceExistsRequest) -> lance::Result<()> {
+        self.0.namespace_exists(request).await
+    }
+
+    async fn describe_table(
+        &self,
+        request: DescribeTableRequest,
+    ) -> lance::Result<DescribeTableResponse> {
+        self.0.describe_table(request).await
+    }
+
+    async fn table_exists(&self, request: TableExistsRequest) -> lance::Result<()> {
+        self.0.table_exists(request).await
+    }
+
+    fn namespace_id(&self) -> String {
+        format!("no-list-tables({})", self.0.namespace_id())
+    }
+}
+
+/// Listing tables is optional: a namespace without it still builds its
+/// catalogs, and its tables are still read by name.
+#[tokio::test]
+async fn namespace_without_list_tables_reads_tables_by_name() -> DFResult<()> {
+    let ns = setup_test_context().await?;
+    let dir: Arc<dyn LanceNamespace> = Arc::new(
+        DirectoryNamespaceBuilder::new(ns.root_dir.path().to_string_lossy().to_string())
+            .manifest_enabled(true)
+            .dir_listing_enabled(true)
+            .build()
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?,
+    );
+    let ctx = SessionBuilder::new()
+        .with_root(NamespaceLevel::from_root(Arc::new(NoListTablesNamespace(
+            dir,
+        ))))
+        .build()
+        .await?;
+
+    let schema = ctx.catalog("retail").unwrap().schema("sales").unwrap();
+    assert!(schema.table_names().is_empty());
+
+    let batches = ctx
+        .sql("SELECT count(*) FROM retail.sales.orders")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(col::<Int64Array>(&batches[0], 0).value(0), 3);
+    assert_eq!(schema.table_names(), vec!["orders".to_string()]);
+    assert!(schema.table_exist("orders"));
     Ok(())
 }
