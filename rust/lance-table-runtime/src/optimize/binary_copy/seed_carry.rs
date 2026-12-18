@@ -135,6 +135,12 @@ pub async fn extract_source_seeds(
                 data_file.path, key, value
             )));
         };
+        if locator_rows_per_zone == 0 {
+            return Err(Error::invalid_input(format!(
+                "data file '{}': seed metadata '{}' has locator '{}' with rows_per_zone 0",
+                data_file.path, key, value
+            )));
+        }
         let Some(buffer) = (buf_index as usize)
             .checked_sub(1)
             .and_then(|_| file_meta.file_buffers.get(buf_index as usize))

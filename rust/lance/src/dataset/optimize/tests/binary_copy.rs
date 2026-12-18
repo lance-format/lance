@@ -1825,6 +1825,62 @@ async fn open_seed_fixture_file(
     (scheduler, metadata)
 }
 
+#[tokio::test]
+async fn test_binary_copy_rejects_zero_rows_per_zone_before_seed_read() {
+    let dir = TempStrDir::default();
+    let slash = if dir.as_str().starts_with('/') {
+        ""
+    } else {
+        "/"
+    };
+    let uri = format!("file-object-store://{slash}{}", dir.as_str());
+    let batch = seed_fixture_batch(0, 8192);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let dataset = append_seed_fixture_file(
+        dataset,
+        &batch,
+        vec![seed_fixture_buffer(&batch, "val")],
+        &[("val", "1:0")],
+        0,
+    )
+    .await;
+
+    let store = &dataset.table_state.object_store;
+    let file = &dataset.fragments()[1].files[0];
+    let (_, meta) = open_seed_fixture_file(&dataset, file).await;
+    let buffer = &meta.file_buffers[1];
+    let seed_range = buffer.position..buffer.position + buffer.size;
+    assert!(seed_range.end + store.block_size() as u64 <= meta.file_size());
+    let path = dataset.data_dir().join(file.path.as_str());
+    let options = CompactionOptions {
+        compaction_mode: Some(CompactionMode::ForceBinaryCopy),
+        ..Default::default()
+    };
+
+    store.io_stats_incremental();
+    assert!(!can_use_binary_copy(&dataset, &options, &dataset.manifest.fragments).await);
+    let stats = store.io_stats_incremental();
+    assert!(
+        !stats.requests.iter().any(|request| {
+            request.path == path
+                && request.method == "get_opts"
+                && request.range.as_ref().is_none_or(|range| {
+                    range.start < seed_range.end && seed_range.start < range.end
+                })
+        }),
+        "seed interval {seed_range:?} was fetched from {path}: {stats}"
+    );
+}
+
 #[rstest]
 #[case::adjacent(0)]
 #[case::separated_by_page_data(64)]
