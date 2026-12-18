@@ -20,8 +20,8 @@ from dataclasses import dataclass
 
 from repo_metrics import SourceScanner
 
-# Since June 2026, 100 KB is exceeded by about 9% of commits on main; 50 KB
-# by 16%, which is too noisy to read.
+# From June to December 2026, 2% of commits on main grew a crate's lib-test
+# source by 100 KB or more, and 6% by 50 KB or more.
 NOTICE_BYTES = 100_000
 SUMMARY_BYTES = 10_000
 # Measured on 2026-12-18: checking the `lance` lib-test unit took about 130 s
