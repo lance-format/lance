@@ -923,7 +923,7 @@ async fn commit_transaction_inner(
         expected_latest_version,
         tagged_frag_reuse_trim,
         allow_overwrite_rebase,
-        mut pending_data_uploads,
+        pending_data_uploads,
         ..
     } = options;
     commit_handler.check_can_commit()?;
@@ -1359,13 +1359,16 @@ async fn commit_transaction_inner(
             )
             .await?;
         }
-        let durability_barrier = pending_data_uploads
-            .take()
-            .filter(|pending| !pending.is_empty())
-            .map(|pending| {
-                Box::pin(async move { pending.wait_all().await })
-                    as futures::future::BoxFuture<'static, Result<()>>
-            });
+        // Preserve `pending_data_uploads` across every retry attempt so a
+        // custom `CommitHandler::commit_with_barrier` returning
+        // `CommitConflict` without polling (or after partially polling) the
+        // barrier can never cause a later retry to publish without waiting for
+        // every deferred data PUT to succeed.
+        let durability_barrier = pending_data_uploads.as_ref().map(|pending| {
+            let pending = pending.clone();
+            Box::pin(async move { pending.wait_all().await })
+                as futures::future::BoxFuture<'static, Result<()>>
+        });
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
         let mut submitted = false;

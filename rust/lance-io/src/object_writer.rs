@@ -36,10 +36,6 @@ const INITIAL_UPLOAD_STEP: usize = 1024 * 1024 * 5;
 /// to preserve streaming backpressure.
 const MAX_DEFERRED_SINGLE_PUT_BYTES: usize = 16 * 1024 * 1024;
 
-tokio::task_local! {
-    static PENDING_SINGLE_PUTS: PendingSinglePutCollector;
-}
-
 /// RAII reservation against a [`PendingSinglePutCollector`]'s aggregate byte
 /// budget. Dropped automatically when the spawned upload task completes,
 /// errors, or is cancelled.
@@ -54,13 +50,25 @@ impl Drop for DeferredUploadReservation {
     }
 }
 
+#[derive(Debug, Default)]
+struct WaitState {
+    pending: Vec<JoinHandle<Result<()>>>,
+    first_error: Option<String>,
+}
+
 /// Collects background single-PUT uploads started during [`ObjectWriter`]
 /// shutdown so a caller can overlap data-file upload latency with pre-commit
 /// catch-up and manifest staging, then enforce a strict durability barrier
 /// before publishing the manifest.
+///
+/// [`Self::wait_all`] is cancel-safe, idempotent, and error-sticky across
+/// commit retries: if a custom `CommitHandler` returns `CommitConflict`
+/// without polling (or after partially polling) the barrier, subsequent retry
+/// attempts still await every remaining upload and observe any recorded error.
 #[derive(Clone, Debug)]
 pub struct PendingSinglePutCollector {
     tasks: Arc<Mutex<Vec<JoinHandle<Result<()>>>>>,
+    wait_state: Arc<tokio::sync::Mutex<WaitState>>,
     reserved_bytes: Arc<AtomicUsize>,
     max_bytes: usize,
 }
@@ -80,12 +88,13 @@ impl PendingSinglePutCollector {
     pub fn with_budget(max_bytes: usize) -> Self {
         Self {
             tasks: Arc::new(Mutex::new(Vec::new())),
+            wait_state: Arc::new(tokio::sync::Mutex::new(WaitState::default())),
             reserved_bytes: Arc::new(AtomicUsize::new(0)),
             max_bytes,
         }
     }
 
-    /// Returns `true` if no deferred single-PUT uploads were registered.
+    /// Returns `true` if no deferred single-PUT uploads were registered yet.
     pub fn is_empty(&self) -> bool {
         self.tasks
             .lock()
@@ -130,54 +139,42 @@ impl PendingSinglePutCollector {
             .push(handle);
     }
 
-    /// Await all registered single-PUT uploads to completion. Every handle is
-    /// drained before returning so no background upload outlives the barrier;
-    /// if any upload fails, the first error is returned.
+    /// Await all registered single-PUT uploads to completion.
+    ///
+    /// Every handle remains stored until its future resolves, so cancelling or
+    /// dropping this future mid-flight never loses an unawaited upload. Once an
+    /// upload fails, the error is retained so any subsequent `wait_all()` call
+    /// on retry also returns `Err` instead of reporting success.
     pub async fn wait_all(&self) -> Result<()> {
-        let handles = {
-            let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        let mut first_err: Option<Error> = None;
-        for handle in handles {
-            match handle.await {
+        let mut state = self.wait_state.lock().await;
+        {
+            let mut newly_pushed = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending.append(&mut *newly_pushed);
+        }
+        while let Some(last) = state.pending.last_mut() {
+            let res = last.await;
+            state.pending.pop();
+            match res {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
+                    if state.first_error.is_none() {
+                        state.first_error = Some(err.to_string());
                     }
                 }
                 Err(join_err) => {
-                    if first_err.is_none() {
-                        first_err = Some(Error::io(format!(
+                    if state.first_error.is_none() {
+                        state.first_error = Some(format!(
                             "deferred single-PUT upload task failed: {join_err}"
-                        )));
+                        ));
                     }
                 }
             }
         }
-        if let Some(err) = first_err {
-            return Err(err);
+        if let Some(err) = &state.first_error {
+            return Err(Error::io(err.clone()));
         }
         Ok(())
     }
-}
-
-/// Run `fut` with `collector` bound to the current Tokio task so eligible
-/// small single-PUT [`ObjectWriter`] shutdowns spawn their upload onto Tokio
-/// and register their durability handle with `collector`.
-pub async fn with_pending_single_put_collector<F, T>(
-    collector: PendingSinglePutCollector,
-    fut: F,
-) -> T
-where
-    F: std::future::Future<Output = T>,
-{
-    PENDING_SINGLE_PUTS.scope(collector, fut).await
-}
-
-fn current_pending_single_put_collector() -> Option<PendingSinglePutCollector> {
-    PENDING_SINGLE_PUTS.try_with(Clone::clone).ok()
 }
 
 pub fn max_upload_parallelism() -> usize {
@@ -273,6 +270,7 @@ pub struct ObjectWriter {
     upload_parallelism: NonZeroUsize,
     buffer: Vec<u8>,
     single_put_mode: PutMode,
+    pending_single_puts: Option<PendingSinglePutCollector>,
     // TODO: use constant size to support R2
     use_constant_size_upload_parts: bool,
 }
@@ -559,8 +557,20 @@ impl ObjectWriter {
             // initial_upload_size() (5 MiB+) buffer up front.
             buffer: Vec::new(),
             single_put_mode: PutMode::Overwrite,
+            pending_single_puts: None,
             use_constant_size_upload_parts: object_store.use_constant_size_upload_parts,
         })
+    }
+
+    /// Bind a [`PendingSinglePutCollector`] directly to this writer so small
+    /// single-PUT shutdowns can overlap upload I/O with commit preparation
+    /// without ambient task-local state.
+    pub fn with_pending_single_put_collector(
+        mut self,
+        collector: PendingSinglePutCollector,
+    ) -> Self {
+        self.pending_single_puts = Some(collector);
+        self
     }
 
     fn current_part_capacity(&self) -> usize {
@@ -911,7 +921,7 @@ impl AsyncWrite for ObjectWriter {
                     let path = mut_self.path.clone();
                     let mode = std::mem::take(&mut mut_self.single_put_mode);
                     let diagnostics = mut_self.diagnostics.clone();
-                    if let Some(collector) = current_pending_single_put_collector()
+                    if let Some(collector) = mut_self.pending_single_puts.as_ref()
                         && let Ok(handle) = Handle::try_current()
                         && let Some(reservation) = collector.try_reserve(part.len())
                     {
@@ -2605,25 +2615,23 @@ mod tests {
         let pending = PendingSinglePutCollector::new();
         let bytes = vec![0xab_u8; 1024 * 1024];
 
-        with_pending_single_put_collector(pending.clone(), async {
-            for i in 0..32 {
-                let mut writer = ObjectWriter::with_upload_parallelism(
-                    &store,
-                    &Path::from(format!("data/{i}.lance")),
-                    1,
-                )
-                .unwrap();
-                writer.write_all(&bytes).await.unwrap();
-                Writer::shutdown(&mut writer).await.unwrap();
-                assert!(
-                    pending.reserved_bytes() <= MAX_DEFERRED_SINGLE_PUT_BYTES,
-                    "reserved bytes {} exceeded budget {}",
-                    pending.reserved_bytes(),
-                    MAX_DEFERRED_SINGLE_PUT_BYTES
-                );
-            }
-        })
-        .await;
+        for i in 0..32 {
+            let mut writer = ObjectWriter::with_upload_parallelism(
+                &store,
+                &Path::from(format!("data/{i}.lance")),
+                1,
+            )
+            .unwrap()
+            .with_pending_single_put_collector(pending.clone());
+            writer.write_all(&bytes).await.unwrap();
+            Writer::shutdown(&mut writer).await.unwrap();
+            assert!(
+                pending.reserved_bytes() <= MAX_DEFERRED_SINGLE_PUT_BYTES,
+                "reserved bytes {} exceeded budget {}",
+                pending.reserved_bytes(),
+                MAX_DEFERRED_SINGLE_PUT_BYTES
+            );
+        }
 
         let in_flight = pending
             .tasks
@@ -2663,40 +2671,66 @@ mod tests {
         let held = pending.try_reserve(2048).unwrap();
         assert_eq!(pending.reserved_bytes(), 2048);
 
-        with_pending_single_put_collector(pending.clone(), async {
-            let path = Path::from("data/awaited_fallback.lance");
-            let mut writer = ObjectWriter::with_upload_parallelism(&store, &path, 1).unwrap();
-            writer.write_all(&payload).await.unwrap();
-            Writer::shutdown(&mut writer).await.unwrap();
+        let path = Path::from("data/awaited_fallback.lance");
+        let mut writer = ObjectWriter::with_upload_parallelism(&store, &path, 1)
+            .unwrap()
+            .with_pending_single_put_collector(pending.clone());
+        writer.write_all(&payload).await.unwrap();
+        Writer::shutdown(&mut writer).await.unwrap();
 
-            // Because the budget was exhausted, the write must have fallen back
-            // to a synchronous awaited PUT instead of spawning a deferred task.
-            assert!(pending.is_empty());
-            let meta = store.inner.head(&path).await.unwrap();
-            assert_eq!(meta.size, payload.len() as u64);
-        })
-        .await;
+        // Because the budget was exhausted, the write must have fallen back
+        // to a synchronous awaited PUT instead of spawning a deferred task.
+        assert!(pending.is_empty());
+        let meta = store.inner.head(&path).await.unwrap();
+        assert_eq!(meta.size, payload.len() as u64);
 
         // Releasing the reservation restores deferred capacity for future writes.
         drop(held);
         assert_eq!(pending.reserved_bytes(), 0);
 
-        with_pending_single_put_collector(pending.clone(), async {
-            let path = Path::from("data/deferred_after_release.lance");
-            let mut writer = ObjectWriter::with_upload_parallelism(&store, &path, 1).unwrap();
-            writer.write_all(&payload).await.unwrap();
-            Writer::shutdown(&mut writer).await.unwrap();
-            assert!(!pending.is_empty());
-        })
-        .await;
+        let path2 = Path::from("data/deferred_after_release.lance");
+        let mut writer = ObjectWriter::with_upload_parallelism(&store, &path2, 1)
+            .unwrap()
+            .with_pending_single_put_collector(pending.clone());
+        writer.write_all(&payload).await.unwrap();
+        Writer::shutdown(&mut writer).await.unwrap();
+        assert!(!pending.is_empty());
 
         pending.wait_all().await.unwrap();
         assert_eq!(pending.reserved_bytes(), 0);
-        let meta = store
-            .inner
-            .head(&Path::from("data/deferred_after_release.lance"))
-            .await
-            .unwrap();
+        let meta = store.inner.head(&path2).await.unwrap();
         assert_eq!(meta.size, payload.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn test_pending_collector_wait_all_is_cancel_safe_and_error_sticky() {
+        let pending = PendingSinglePutCollector::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        pending.push(tokio::spawn(async move {
+            let _ = rx.await;
+            Err(Error::io("injected deferred upload failure"))
+        }));
+
+        // Drop a wait_all() future mid-flight (simulating tokio::select! or
+        // an aborted first attempt in a custom CommitHandler).
+        let timed_out =
+            tokio::time::timeout(std::time::Duration::from_millis(10), pending.wait_all()).await;
+        assert!(timed_out.is_err());
+
+        // Release the background upload and verify a subsequent wait_all()
+        // still observes the failure and keeps returning Err on further retries.
+        let _ = tx.send(());
+        let first_err = pending.wait_all().await.unwrap_err();
+        assert!(
+            first_err
+                .to_string()
+                .contains("injected deferred upload failure")
+        );
+        let second_err = pending.wait_all().await.unwrap_err();
+        assert!(
+            second_err
+                .to_string()
+                .contains("injected deferred upload failure")
+        );
     }
 }
