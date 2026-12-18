@@ -501,6 +501,7 @@ pub struct CommitTransactionOptions<'a> {
     pub tagged_frag_reuse_trim: bool,
     reclaim_on_loss: ReclaimOnLoss,
     allow_overwrite_rebase: bool,
+    optimistic_first_commit: bool,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -522,8 +523,14 @@ impl<'a> CommitTransactionOptions<'a> {
             tagged_frag_reuse_trim: false,
             reclaim_on_loss: ReclaimOnLoss::None,
             allow_overwrite_rebase: false,
+            optimistic_first_commit: false,
             publication: None,
         }
+    }
+
+    pub fn with_optimistic_first_commit(mut self, optimistic_first_commit: bool) -> Self {
+        self.optimistic_first_commit = optimistic_first_commit;
+        self
     }
 
     pub fn with_retry_timeout(mut self, retry_timeout: Duration) -> Self {
@@ -907,6 +914,7 @@ async fn commit_transaction_inner(
         expected_latest_version,
         tagged_frag_reuse_trim,
         allow_overwrite_rebase,
+        optimistic_first_commit,
         ..
     } = options;
     commit_handler.check_can_commit()?;
@@ -1042,12 +1050,23 @@ async fn commit_transaction_inner(
         if backoff.attempt() > 0 && !strict_overwrite {
             registered = prepare_managed_history(&mut dataset).await?;
         }
-        // We are pessimistic here and assume there may be other transactions
-        // we need to check for. We could be optimistic here and blindly
-        // attempt to commit, giving faster performance for sequence writes and
-        // slower performance for concurrent writes. But that makes the fast path
-        // faster and the slow path slower, which makes performance less predictable
-        // for users. So we always check for other transactions.
+        // By default we are pessimistic and scan for concurrent transactions
+        // before attempting to commit. When callers opt into
+        // `optimistic_first_commit` on a write-once commit handler (e.g.
+        // RenameCommitHandler or ConditionalPutCommitHandler) for an uncontended
+        // V2 Append, attempt 0 skips the pre-commit version scan and tries the
+        // atomic commit directly; any conflict falls back to full catch-up and
+        // rebase on attempt 1.
+        let optimistic_first_attempt = optimistic_first_commit
+            && backoff.attempt() == 0
+            && !strict_overwrite
+            && expected_latest_version.is_none()
+            && append_idempotency_key.is_none()
+            && registered.is_none()
+            && commit_handler.is_manifest_write_once()
+            && dataset.manifest.version == read_version
+            && manifest_naming_scheme != ManifestNamingScheme::V1
+            && matches!(transaction.operation, Operation::Append { .. });
         if let Some(expected_version) = expected_latest_version {
             ensure_can_write_manifest(&dataset.manifest)?;
             let (latest_version, location) =
@@ -1068,7 +1087,7 @@ async fn commit_transaction_inner(
                 ));
             }
             latest_location = Some(location);
-        } else if !strict_overwrite {
+        } else if !strict_overwrite && !optimistic_first_attempt {
             let checked_since = dataset.manifest.version;
             let CommitWindow {
                 dataset: loaded_dataset,

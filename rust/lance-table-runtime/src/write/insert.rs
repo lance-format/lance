@@ -357,6 +357,7 @@ impl<'a> InsertBuilder<'a> {
             .with_object_store(context.object_store.clone())
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file)
+            .with_optimistic_first_commit(context.params.optimistic_first_commit)
             .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
 
         if context.dest.table().is_none()

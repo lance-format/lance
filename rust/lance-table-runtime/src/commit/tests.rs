@@ -2331,3 +2331,162 @@ async fn standalone_composite_local_index_segment_rejects_rebase_without_expecte
         "expected rebase pinning message, got: {err}"
     );
 }
+
+#[derive(Debug, Default)]
+struct CountingListCommitHandler {
+    list_calls: AtomicU32,
+    resolve_latest_calls: AtomicU32,
+    commit_attempts: AtomicU32,
+}
+
+#[lance_derive::async_trait]
+impl CommitHandler for CountingListCommitHandler {
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
+    fn is_version_not_found_definitive(&self) -> bool {
+        true
+    }
+
+    async fn resolve_latest_location(
+        &self,
+        base_path: &Path,
+        object_store: &ObjectStore,
+    ) -> lance_core::Result<ManifestLocation> {
+        self.resolve_latest_calls.fetch_add(1, Ordering::Relaxed);
+        ConditionalPutCommitHandler
+            .resolve_latest_location(base_path, object_store)
+            .await
+    }
+
+    async fn resolve_version_location(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &dyn object_store::ObjectStore,
+    ) -> lance_core::Result<ManifestLocation> {
+        ConditionalPutCommitHandler
+            .resolve_version_location(base_path, version, object_store)
+            .await
+    }
+
+    fn list_manifest_locations_since<'a>(
+        &self,
+        base_path: &Path,
+        object_store: &'a ObjectStore,
+        since_version: u64,
+    ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
+        self.list_calls.fetch_add(1, Ordering::Relaxed);
+        ConditionalPutCommitHandler.list_manifest_locations_since(
+            base_path,
+            object_store,
+            since_version,
+        )
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> Result<ManifestLocation, CommitError> {
+        self.commit_attempts.fetch_add(1, Ordering::Relaxed);
+        ConditionalPutCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn optimistic_first_commit_skips_pre_commit_version_scan_on_uncontended_append() {
+    let mut table = test_commit_table(2, 1).await;
+    assert_eq!(
+        table.manifest_location().naming_scheme,
+        ManifestNamingScheme::V2
+    );
+    let handler = Arc::new(CountingListCommitHandler::default());
+    table.state.commit_handler = handler.clone();
+
+    // Default pessimistic path scans `_versions/` before committing.
+    let txn1 = append_transaction(&table, "pessimistic.lance", &[10, 11]).await;
+    let table_v2 = CommitBuilder::new(Arc::new(table))
+        .with_commit_handler(handler.clone())
+        .execute(txn1)
+        .await
+        .unwrap();
+    assert_eq!(table_v2.version_id(), 2);
+    assert!(
+        handler.list_calls.load(Ordering::Relaxed) >= 1,
+        "pessimistic commit should scan for concurrent versions"
+    );
+
+    // Reset counters and run with optimistic_first_commit = true.
+    handler.list_calls.store(0, Ordering::Relaxed);
+    handler.resolve_latest_calls.store(0, Ordering::Relaxed);
+    handler.commit_attempts.store(0, Ordering::Relaxed);
+
+    let txn2 = append_transaction(&table_v2, "optimistic.lance", &[12, 13]).await;
+    let table_v3 = CommitBuilder::new(Arc::new(table_v2))
+        .with_commit_handler(handler.clone())
+        .with_optimistic_first_commit(true)
+        .execute(txn2)
+        .await
+        .unwrap();
+    assert_eq!(table_v3.version_id(), 3);
+    assert_eq!(table_v3.manifest().fragments.len(), 3);
+    assert_eq!(handler.list_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(handler.resolve_latest_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(handler.commit_attempts.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn optimistic_first_commit_falls_back_to_catchup_and_rebase_on_conflict() {
+    let mut base = test_commit_table(2, 1).await;
+    let handler = Arc::new(CountingListCommitHandler::default());
+    base.state.commit_handler = handler.clone();
+    let stale_snapshot = Arc::new(base.clone());
+
+    // Writer A advances the table from version 1 -> version 2.
+    let txn_a = append_transaction(&base, "writer_a.lance", &[20, 21]).await;
+    let after_a = CommitBuilder::new(Arc::new(base))
+        .with_commit_handler(handler.clone())
+        .with_optimistic_first_commit(true)
+        .execute(txn_a)
+        .await
+        .unwrap();
+    assert_eq!(after_a.version_id(), 2);
+
+    // Reset counters and commit Writer B from the stale version 1 snapshot.
+    handler.list_calls.store(0, Ordering::Relaxed);
+    handler.commit_attempts.store(0, Ordering::Relaxed);
+
+    let txn_b = append_transaction(&stale_snapshot, "writer_b.lance", &[30, 31]).await;
+    let after_b = CommitBuilder::new(stale_snapshot)
+        .with_commit_handler(handler.clone())
+        .with_optimistic_first_commit(true)
+        .execute(txn_b)
+        .await
+        .unwrap();
+
+    // Attempt 0 hits CommitConflict; attempt 1 catches up, rebases, and lands at v3.
+    assert_eq!(after_b.version_id(), 3);
+    assert_eq!(after_b.manifest().fragments.len(), 3);
+    assert_eq!(handler.commit_attempts.load(Ordering::Relaxed), 2);
+    assert!(
+        handler.list_calls.load(Ordering::Relaxed) >= 1,
+        "retry attempt after conflict must catch up via version listing"
+    );
+}

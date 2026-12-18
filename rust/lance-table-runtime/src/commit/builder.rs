@@ -156,6 +156,7 @@ pub struct CommitBuilder<'a> {
     detached: bool,
     commit_config: CommitConfig,
     allow_overwrite_rebase: bool,
+    optimistic_first_commit: bool,
     retry_timeout: Duration,
     affected_rows: Option<RowAddrTreeMap>,
     inserted_row_count: Option<u64>,
@@ -195,6 +196,7 @@ impl<'a> CommitBuilder<'a> {
             detached: false,
             commit_config: Default::default(),
             allow_overwrite_rebase: false,
+            optimistic_first_commit: false,
             retry_timeout: default_commit_retry_timeout(),
             affected_rows: None,
             inserted_row_count: None,
@@ -465,6 +467,21 @@ impl<'a> CommitBuilder<'a> {
         self.manifest_config = self
             .manifest_config
             .with_disable_transaction_file(disable_transaction_file);
+        self
+    }
+
+    /// If true, attempt 0 of an uncontended V2 `Append` commit on a write-once
+    /// commit handler (`RenameCommitHandler` or `ConditionalPutCommitHandler`)
+    /// skips the pre-commit `_versions/` scan and attempts the atomic commit
+    /// directly. If another writer committed first, attempt 1 falls back to the
+    /// normal catch-up and rebase path.
+    ///
+    /// Useful for low-contention or sticky-routed single-writer tables to save
+    /// one storage `LIST` round trip per append.
+    ///
+    /// **Default is false.**
+    pub fn with_optimistic_first_commit(mut self, optimistic_first_commit: bool) -> Self {
+        self.optimistic_first_commit = optimistic_first_commit;
         self
     }
 
@@ -1210,6 +1227,7 @@ impl<'a> CommitBuilder<'a> {
                 .with_retry_timeout(self.retry_timeout)
                 .with_reclaim_on_loss(self.reclaim_on_loss)
                 .with_allow_overwrite_rebase(self.allow_overwrite_rebase)
+                .with_optimistic_first_commit(self.optimistic_first_commit)
                 .with_affected_rows(self.affected_rows.as_ref())
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key);

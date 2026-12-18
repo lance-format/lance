@@ -302,6 +302,19 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// If true, attempt 0 of an uncontended V2 `Append` commit on a write-once
+    /// commit handler skips the pre-commit `_versions/` scan and tries the
+    /// atomic commit directly, falling back to full catch-up and rebase on any
+    /// conflict.
+    ///
+    /// **Default is false.**
+    pub fn with_optimistic_first_commit(mut self, optimistic_first_commit: bool) -> Self {
+        self.inner = self
+            .inner
+            .with_optimistic_first_commit(optimistic_first_commit);
+        self
+    }
+
     /// Provide the set of row addresses that were deleted or updated. This is
     /// used to perform fast conflict resolution.
     pub fn with_affected_rows(mut self, affected_rows: RowAddrTreeMap) -> Self {

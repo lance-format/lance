@@ -222,6 +222,14 @@ pub struct WriteParams<S> {
     /// Default is false.
     pub disable_transaction_file: bool,
 
+    /// If true, attempt 0 of an uncontended V2 `Append` commit on a write-once
+    /// commit handler skips the pre-commit `_versions/` scan and attempts the
+    /// atomic commit directly, falling back to full catch-up and rebase on any
+    /// conflict.
+    ///
+    /// Default is false.
+    pub optimistic_first_commit: bool,
+
     /// Configuration key-value pairs for this write operation.
     /// This can include commit messages, engine information, etc.
     /// this properties map will be persisted as part of Transaction object.
@@ -299,6 +307,7 @@ impl<S> Default for WriteParams<S> {
             auto_cleanup: None,
             skip_auto_cleanup: false,
             disable_transaction_file: false,
+            optimistic_first_commit: false,
             transaction_properties: None,
             initial_bases: None,
             target_bases: None,
@@ -334,6 +343,7 @@ impl<S> WriteParams<S> {
             auto_cleanup: self.auto_cleanup,
             skip_auto_cleanup: self.skip_auto_cleanup,
             disable_transaction_file: self.disable_transaction_file,
+            optimistic_first_commit: self.optimistic_first_commit,
             transaction_properties: self.transaction_properties,
             initial_bases: self.initial_bases,
             target_bases: self.target_bases,
