@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::DateTime;
 use lance_core::utils::backoff::SlotBackoff;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::object_store::{ObjectStore, strong_etag};
 use lance_select::RowAddrTreeMap;
 use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
 use lance_table::format::{
@@ -17,6 +17,7 @@ use lance_table::format::{
 };
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme,
+    uses_version_hint,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::transaction::action::{Action, ApplyError, Footprint};
@@ -30,6 +31,7 @@ use uuid::Uuid;
 use crate::Table;
 use crate::caches::{IndexMetadataKey, ManifestTransactionKey};
 use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
+use crate::manifest::etags_match;
 
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
 use super::index::{
@@ -45,6 +47,7 @@ use super::retry::{default_commit_retry_timeout, maybe_timeout, slot_backoff_uni
 use super::transactions::{
     TransactionReadSource, cache_catch_up_transaction,
     load_and_sort_new_transactions_with_location, prepare_managed_history,
+    validate_manifest_location,
 };
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 
@@ -649,6 +652,61 @@ fn clustering_identity_fence(
     }
 }
 
+fn ensure_same_table(dataset: &Table, observed: &Manifest) -> Result<()> {
+    let expected = dataset.manifest();
+    if expected.table_uuid != observed.table_uuid {
+        let message = format!(
+            "Cannot commit across a change in table identity: version {} has table_uuid {:?}, version {} has table_uuid {:?}",
+            expected.version, expected.table_uuid, observed.version, observed.table_uuid
+        );
+        if expected.table_uuid.is_some() && observed.table_uuid.is_some() {
+            return Err(Error::dataset_not_found(dataset.uri(), message.into()));
+        }
+        return Err(Error::RefConflict { message });
+    }
+    Ok(())
+}
+
+/// Validate a head that we did not already load during rebase.
+async fn validate_commit_location(
+    dataset: &Table,
+    object_store: &ObjectStore,
+    location: &ManifestLocation,
+) -> Result<()> {
+    let base = dataset.manifest_location();
+    // Both the attached version and the V1 to V2 migration are monotonic.
+    let version_regressed =
+        !is_detached_version(dataset.version_id()) && location.version < dataset.version_id();
+    let scheme_regressed = base.naming_scheme == ManifestNamingScheme::V2
+        && location.naming_scheme == ManifestNamingScheme::V1;
+    if version_regressed || scheme_regressed {
+        return Err(Error::RefConflict {
+            message: format!(
+                "Cannot verify table identity: manifest regressed from {:?} version {} to {:?} version {}",
+                base.naming_scheme,
+                dataset.version_id(),
+                location.naming_scheme,
+                location.version
+            ),
+        });
+    }
+    // ETags are comparable only for the same object. A rewrite can change
+    // the ETag without changing the table, so confirm against the stored UUID.
+    if location.version == dataset.version_id()
+        && location.path == base.path
+        && let (Some(previous), Some(current)) = (&base.e_tag, &location.e_tag)
+        && strong_etag(previous)
+        && strong_etag(current)
+        && !etags_match(object_store.scheme(), previous, current)
+    {
+        let head = read_manifest(object_store, &location.path, location.size).await?;
+        validate_manifest_location(dataset, location, &head)?;
+        ensure_can_write_manifest(&head)?;
+        ensure_same_table(dataset, &head)?;
+    }
+    Ok(())
+}
+
 /// What [`check_commit_window`] checked a transaction against.
 struct CommitWindow<'a> {
     /// The latest table the checks covered.
@@ -680,9 +738,32 @@ async fn check_commit_window<'a>(
     } else {
         TransactionReadSource::SessionCache
     };
+    // V1 already includes the base to detect naming migrations. An ordered
+    // listing sees it for free, but probing a V2 base by hint can add a HEAD.
+    let include_base = dataset.manifest_location().naming_scheme == ManifestNamingScheme::V1
+        || !uses_version_hint(&dataset.state.object_store);
+    let since_version = checked_since
+        .version
+        .saturating_sub(u64::from(include_base));
     let (dataset, other_transactions, latest_location) =
-        load_and_sort_new_transactions_with_location(dataset, source, registered).await?;
+        load_and_sort_new_transactions_with_location(dataset, source, registered, since_version)
+            .await?;
 
+    match &latest_location {
+        Some(location) if location.version == checked_since.version => {
+            validate_commit_location(&dataset, &dataset.state.object_store, location).await?;
+        }
+        Some(_) => ensure_same_table(original_dataset, &dataset.manifest)?,
+        None if include_base => {
+            return Err(Error::RefConflict {
+                message: format!(
+                    "Cannot verify table identity: no manifest at or after version {}",
+                    checked_since.version
+                ),
+            });
+        }
+        None => {}
+    }
     ensure_can_write_manifest(&dataset.manifest)?;
 
     // See if we can retry the commit. Try to account for all
@@ -986,7 +1067,9 @@ async fn commit_transaction_inner(
         if dataset.manifest.version != read_version && (read_version != 0 || strict_overwrite) {
             // If the dataset version is not the same as the read version, we need to
             // checkout the read version.
-            dataset.checkout_version(read_version).await?
+            let checked_out = dataset.checkout_version(read_version).await?;
+            ensure_same_table(dataset, &checked_out.manifest)?;
+            checked_out
         } else {
             // If the dataset version is the same as the read version, we can use it directly.
             dataset.clone()
@@ -1067,24 +1150,30 @@ async fn commit_transaction_inner(
         // for users. So we always check for other transactions.
         if let Some(expected_version) = expected_latest_version {
             ensure_can_write_manifest(&dataset.manifest)?;
-            let (latest_version, location) =
-                if let Some(head) = registered.as_ref().and_then(|r| r.first()) {
-                    (head.version, head.clone())
-                } else {
-                    let (manifest, location) = dataset.latest_manifest().await?;
-                    (manifest.version, location)
-                };
-            if latest_version != expected_version {
+            let registered_head = registered.as_ref().and_then(|r| r.first());
+            let location = if let Some(head) = registered_head {
+                head.clone()
+            } else {
+                commit_handler
+                    .resolve_latest_location(&dataset.state.base, object_store)
+                    .await?
+            };
+            if location.version != expected_version {
                 return Err(ConcurrentVersion::conflict(
                     expected_version,
                     format!(
                         "latest version advanced from the expected {expected_version} to {} \
                          before the conditional commit could be applied",
-                        latest_version
+                        location.version
                     ),
                 ));
             }
-            latest_location = Some(location);
+            // The registered head pins the version even if the writer overrides
+            // the reader's bindings. Only use a write-side location for publication.
+            if registered_head.is_none() || reuse_read_location {
+                validate_commit_location(&dataset, object_store, &location).await?;
+                latest_location = Some(location);
+            }
         } else if !strict_overwrite {
             let checked_since = dataset.manifest.version;
             let CommitWindow {
@@ -1106,7 +1195,7 @@ async fn commit_transaction_inner(
             )
             .await?;
             dataset = loaded_dataset;
-            latest_location = location;
+            latest_location = location.filter(|_| reuse_read_location);
 
             if matches!(
                 submitted_transaction.operation,
@@ -1142,13 +1231,14 @@ async fn commit_transaction_inner(
         // up the latest location, since their historical manifest may be pruned.
         // Keep an observed V2 scheme across retries: migration is one-way.
         if manifest_naming_scheme == ManifestNamingScheme::V1 {
-            manifest_naming_scheme = match latest_location.filter(|_| reuse_read_location) {
+            manifest_naming_scheme = match latest_location {
                 Some(location) => location.naming_scheme,
                 None => {
-                    commit_handler
+                    let location = commit_handler
                         .resolve_latest_location(&dataset.state.base, object_store)
-                        .await?
-                        .naming_scheme
+                        .await?;
+                    validate_commit_location(&dataset, object_store, &location).await?;
+                    location.naming_scheme
                 }
             };
         }

@@ -1831,6 +1831,7 @@ async fn test_write_manifest(
         "stable" | "next"
     ));
     assert_eq!(manifest.reader_feature_flags, 0);
+    assert_eq!(manifest.table_uuid, None);
     assert_eq!(manifest.writer_feature_flags, 0);
 
     // Create one with deletions
@@ -2187,24 +2188,38 @@ async fn same_fragment_mixed_v2_files_validate_and_scan() {
     assert_eq!(actual, expected);
 }
 
+#[rstest]
+#[case::unknown_flags(false, None, feature_flags::FLAG_UNKNOWN)]
+#[case::different_table_uuid(true, Some(uuid::Uuid::new_v4()), feature_flags::FLAG_TABLE_UUID)]
+#[case::current_without_uuid(false, Some(uuid::Uuid::new_v4()), feature_flags::FLAG_TABLE_UUID)]
+#[case::target_without_uuid(true, None, 0)]
 #[tokio::test]
-async fn test_restore_rejects_unknown_target_flags() {
+async fn test_restore_target_manifest(
+    #[case] enable_table_uuid: bool,
+    #[case] target_uuid: Option<uuid::Uuid>,
+    #[case] target_flags: u64,
+) {
     let test_uri = TempStrDir::default();
     let data = gen_batch()
         .col("i", array::step::<Int32Type>())
         .into_reader_rows(RowCount::from(1), BatchCount::from(1));
-    let dataset = Dataset::write(data, &test_uri, None).await.unwrap();
+    let params = WriteParams {
+        enable_table_uuid,
+        ..Default::default()
+    };
+    let dataset = Dataset::write(data, &test_uri, Some(params)).await.unwrap();
 
     let write_config = ManifestBuildConfig::default().with_auto_set_feature_flags(false);
-    let mut unknown_manifest = dataset.manifest.as_ref().clone();
-    unknown_manifest.version = 2;
-    unknown_manifest.reader_feature_flags |= feature_flags::FLAG_UNKNOWN;
-    unknown_manifest.writer_feature_flags |= feature_flags::FLAG_UNKNOWN;
+    let mut target = dataset.manifest.as_ref().clone();
+    target.version = 2;
+    target.table_uuid = target_uuid;
+    target.writer_feature_flags = target_flags;
+    target.reader_feature_flags = target_flags & feature_flags::FLAG_UNKNOWN;
     write_manifest_file(
         dataset.table_state.object_store.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
-        &mut unknown_manifest,
+        &mut target,
         None,
         &write_config,
         dataset.table_state.manifest_location.naming_scheme,
@@ -2232,7 +2247,7 @@ async fn test_restore_rejects_unknown_target_flags() {
     .await
     .unwrap();
 
-    let error = Dataset::commit(
+    let result = Dataset::commit(
         &test_uri,
         Operation::Restore { version: 2 },
         Some(3),
@@ -2241,10 +2256,18 @@ async fn test_restore_rejects_unknown_target_flags() {
         Default::default(),
         false,
     )
-    .await
-    .unwrap_err();
+    .await;
 
-    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    if target_flags == feature_flags::FLAG_UNKNOWN {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    } else if target_uuid.is_some() {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("table_uuid"), "{error}");
+    } else {
+        assert_eq!(result.unwrap().uuid(), Some(dataset.uuid().unwrap()));
+    }
 }
 
 #[tokio::test]

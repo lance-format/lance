@@ -1115,6 +1115,23 @@ impl Dataset {
         self.table_view().branch_identifier().await
     }
 
+    /// The persistent UUID shared by all versions and branches, or `None`
+    /// if the table was created without one. Independent clones of an enabled
+    /// table get their own UUID.
+    /// This reads the opened snapshot without accessing storage.
+    ///
+    /// ```
+    /// # use lance::Dataset;
+    /// # fn example(dataset: &Dataset, other: &Dataset) {
+    /// if let (Some(a), Some(b)) = (dataset.uuid(), other.uuid()) {
+    ///     let same_table = a == b;
+    /// }
+    /// # }
+    /// ```
+    pub fn uuid(&self) -> Option<Uuid> {
+        self.manifest().table_uuid
+    }
+
     /// Get the full manifest of the dataset version.
     pub fn manifest(&self) -> &Manifest {
         self.table_view().manifest()

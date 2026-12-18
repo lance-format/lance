@@ -343,6 +343,14 @@ impl Transaction {
         // republish the referenced files as legacy-compatible.
         ensure_can_read_manifest(&manifest)?;
         ensure_can_write_manifest(&manifest)?;
+        if let Some(target) = manifest.table_uuid
+            && current_manifest.table_uuid != Some(target)
+        {
+            return Err(Error::invalid_input(format!(
+                "Cannot restore version {version} with table_uuid {target} into a table with table_uuid {:?}",
+                current_manifest.table_uuid
+            )));
+        }
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
         manifest.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
         let indices = read_manifest_indexes(object_store, &location, &manifest).await?;
@@ -396,6 +404,7 @@ impl Transaction {
                  collide with ids this table has already used"
             )));
         }
+        manifest.table_uuid = current_manifest.table_uuid;
         inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
         Ok((manifest, indices))
     }

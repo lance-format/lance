@@ -19,13 +19,15 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_namespace::models::{ListTableVersionsRequest, ListTableVersionsResponse, TableVersion};
 use lance_table::format::{
     DETACHED_VERSION_MASK, DeletionFile, DeletionFileType, Fragment, IndexFile, IndexMetadata,
     Manifest, ManifestBuildConfig,
 };
+use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
-    ManifestNamingScheme, ManifestWriter, migrate_scheme_to_v2,
+    ManifestNamingScheme, ManifestWriter, migrate_scheme_to_v2, write_manifest_file_to_path,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
 use lance_table::system_index::frag_reuse::{
@@ -45,8 +47,10 @@ use roaring::{RoaringBitmap, RoaringTreemap};
 use uuid::Uuid;
 
 use super::{CommitHooks, CommitTransactionOptions, commit_transaction, read_transaction_file};
+use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
 use crate::test_util::{test_commit_table, write_file};
-use crate::{CommitBuilder, CommitIndexHook, Table};
+use crate::{CommitBuilder, CommitIndexHook, InsertBuilder, Table, WriteMode, WriteParams};
+use publication::initial_batch;
 
 async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transaction {
     let a = Int32Array::from_iter_values(values.iter().copied());
@@ -212,6 +216,7 @@ async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
 enum InjectedConflict {
     BeforeWrite,
     AfterWrite,
+    MissingTableUuid,
     AfterWriteWithoutVerification,
     /// Report a write error and hide the manifest from verification to model
     /// a storage write that has yet to become visible.
@@ -297,6 +302,9 @@ impl CommitHandler for ConflictHandler {
         let inject_conflict = self.attempts.fetch_add(1, Ordering::Relaxed) < self.conflicts;
         if inject_conflict && matches!(self.conflict, InjectedConflict::BeforeWrite) {
             return Err(CommitError::CommitConflict);
+        }
+        if inject_conflict && matches!(self.conflict, InjectedConflict::MissingTableUuid) {
+            manifest.table_uuid = None;
         }
         let location = ConditionalPutCommitHandler
             .commit(
@@ -514,6 +522,8 @@ async fn standalone_v1_commit_lists_history_once(
     });
     let table = table.checkout_version(read_version).await.unwrap();
     let transaction = append_transaction(&table, "staged.lance", &[9]).await;
+    let store = &table.state.object_store;
+    store.io_stats_incremental();
     let build_config = ManifestBuildConfig::default();
     let commit_config = CommitConfig::default();
     let mut options =
@@ -535,6 +545,9 @@ async fn standalone_v1_commit_lists_history_once(
     assert_eq!(manifest.version, 6);
     assert_eq!(manifest.fragments.len(), 7);
     assert_eq!(location.naming_scheme, ManifestNamingScheme::V1);
+    // Numbered V1 checkout lacks an ETag. Only catch-up needs a manifest read.
+    let stats = store.io_stats_incremental();
+    lance_io::assert_io_eq!(stats, read_iops, 1 + u64::from(read_version < 5));
     assert_eq!(
         pages.load(Ordering::Relaxed),
         3,
@@ -543,29 +556,57 @@ async fn standalone_v1_commit_lists_history_once(
 }
 
 #[rstest::rstest]
+#[case::missing_reader(false, false)]
+#[case::conditional_missing_reader(true, false)]
+#[case::conditional_write_override(true, true)]
 #[tokio::test]
-async fn standalone_managed_writer_requires_its_catalog_reader(
-    #[values(false, true)] pinned: bool,
+async fn standalone_managed_commit_checks_catalog_bindings(
+    #[case] pinned: bool,
+    #[case] managed_reader: bool,
 ) {
-    use crate::namespace_manifest::LanceNamespaceExternalManifestStore;
-    use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
-
     #[derive(Debug)]
-    struct Catalog;
+    struct Catalog(Option<TableVersion>);
     #[lance_derive::async_trait]
     impl lance_namespace::LanceNamespace for Catalog {
         fn namespace_id(&self) -> String {
             "test".into()
         }
+
+        async fn list_table_versions(
+            &self,
+            _: ListTableVersionsRequest,
+        ) -> lance_core::Result<ListTableVersionsResponse> {
+            let version = self
+                .0
+                .clone()
+                .ok_or_else(|| Error::io("write-side lookup failed"))?;
+            Ok(ListTableVersionsResponse::new(vec![version]))
+        }
     }
 
-    let table = test_commit_table(2, 1).await;
-    let handler = ExternalManifestCommitHandler {
+    let mut table = if managed_reader {
+        v1_manifest_history().await
+    } else {
+        test_commit_table(2, 1).await
+    };
+    let handler = |version| ExternalManifestCommitHandler {
         external_manifest_store: Arc::new(LanceNamespaceExternalManifestStore::new(
-            Arc::new(Catalog),
+            Arc::new(Catalog(version)),
             vec!["t".to_string()],
             table.state.base.clone(),
         )),
+    };
+    let writer = handler(None);
+    let expected = if managed_reader {
+        let head = table.manifest_location();
+        table.state.commit_handler = Arc::new(handler(Some(TableVersion::new(
+            head.version as i64,
+            head.path.to_string(),
+        ))));
+        // A different writer must resolve its own V1 publication scheme.
+        "write-side lookup failed"
+    } else {
+        "managed commit requires a catalog reader"
     };
     let transaction = append_transaction(&table, "extra.lance", &[3]).await;
     let build = ManifestBuildConfig::default();
@@ -576,18 +617,14 @@ async fn standalone_managed_writer_requires_its_catalog_reader(
     let err = commit_transaction(
         &table,
         &table.state.object_store,
-        &handler,
+        &writer,
         &transaction,
         options,
         CommitHooks::default(),
     )
     .await
     .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("managed commit requires a catalog reader"),
-        "{err}"
-    );
+    assert!(err.to_string().contains(expected), "{err}");
 }
 
 #[rstest::rstest]
@@ -681,6 +718,104 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
             .await
             .unwrap()
     );
+}
+
+enum CommitCase {
+    Append,
+    Conditional,
+    ConditionalUuidRemoved,
+    ConditionalUuidAdded,
+}
+
+#[rstest::rstest]
+#[case::same_version(1, 1, true, CommitCase::Append)]
+#[case::rollback(2, 1, true, CommitCase::Append)]
+#[case::rebase(1, 2, true, CommitCase::Append)]
+#[case::v2_to_v1(1, 1, false, CommitCase::Append)]
+#[case::conditional(1, 1, true, CommitCase::Conditional)]
+#[case::uuid_removed(1, 1, true, CommitCase::ConditionalUuidRemoved)]
+#[case::uuid_added(1, 1, true, CommitCase::ConditionalUuidAdded)]
+#[tokio::test]
+async fn stale_writer_cannot_commit_to_recreated_table(
+    #[case] read_version: u64,
+    #[case] replacement_version: u64,
+    #[case] replacement_v2: bool,
+    #[case] case: CommitCase,
+) -> lance_core::Result<()> {
+    let mut params = WriteParams {
+        mode: WriteMode::Append,
+        enable_table_uuid: !matches!(case, CommitCase::ConditionalUuidAdded),
+        session: Some(Arc::default()),
+        ..Default::default()
+    };
+    let create = async |version, params: &WriteParams| -> lance_core::Result<Table> {
+        let insert = InsertBuilder::new("memory://").with_params(params);
+        let mut table = insert.execute(vec![initial_batch(1)]).await?;
+        if version == 2 {
+            table = insert.execute(vec![initial_batch(2)]).await?;
+        }
+        Ok(table)
+    };
+    let stale = create(read_version, &params).await?;
+    assert_eq!(stale.version_id(), read_version);
+    let transaction = InsertBuilder::new("memory://")
+        .with_params(&params)
+        .execute_uncommitted(vec![initial_batch(3)])
+        .await?;
+    let store = &stale.state.object_store;
+    store.remove_dir_all(stale.state.base.clone()).await?;
+    params.enable_table_uuid = !matches!(case, CommitCase::ConditionalUuidRemoved);
+    params.enable_v2_manifest_paths = replacement_v2;
+    let replacement = create(replacement_version, &params).await?;
+    assert_ne!(stale.manifest.table_uuid, replacement.manifest.table_uuid);
+    let mut commit = CommitBuilder::new(Arc::new(stale));
+    if !matches!(case, CommitCase::Append) {
+        commit = commit.with_expected_latest_version(read_version);
+    }
+    let error = commit.execute(transaction).await.unwrap_err();
+    let both_enabled = matches!(case, CommitCase::Append | CommitCase::Conditional);
+    if replacement_version < read_version || !replacement_v2 || !both_enabled {
+        assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    } else {
+        assert!(
+            matches!(&error, Error::DatasetNotFound { path, .. } if path == replacement.uri()),
+            "{error}"
+        );
+    }
+    assert!(error.to_string().contains("table identity"), "{error}");
+    assert_eq!(replacement.latest_version_id().await?, replacement_version);
+    Ok(())
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn append_rereads_manifest_only_on_etag_change(
+    #[values(false, true)] rewrite: bool,
+) -> lance_core::Result<()> {
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        enable_table_uuid: true,
+        session: Some(Arc::default()),
+        ..Default::default()
+    };
+    let insert = InsertBuilder::new("memory://").with_params(&params);
+    let table = insert.execute(vec![initial_batch(1)]).await?;
+    let transaction = insert.execute_uncommitted(vec![initial_batch(2)]).await?;
+    let store = table.state.object_store.clone();
+    if rewrite {
+        let mut head = table.manifest.as_ref().clone();
+        let path = &table.manifest_location().path;
+        write_manifest_file_to_path(&store, &mut head, None, path, None).await?;
+    }
+
+    store.io_stats_incremental();
+    let commit = CommitBuilder::new(Arc::new(table));
+    commit.execute(transaction).await?;
+    let stats = store.io_stats_incremental();
+    let lists = stats.requests.iter().filter(|r| r.method == "list").count();
+    assert_eq!(lists, 1);
+    lance_io::assert_io_eq!(stats, read_iops, 1 + u64::from(rewrite));
+    Ok(())
 }
 
 #[tokio::test]

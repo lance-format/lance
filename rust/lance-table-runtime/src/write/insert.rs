@@ -415,6 +415,7 @@ impl<'a> InsertBuilder<'a> {
     ) -> Result<Table> {
         let mut commit_builder = CommitBuilder::new(context.dest.clone())
             .use_stable_row_ids(context.params.enable_stable_row_ids)
+            .enable_table_uuid(context.params.enable_table_uuid)
             .with_exact_storage_format(context.storage_version)
             .enable_v2_manifest_paths(context.params.enable_v2_manifest_paths)
             .with_commit_handler(context.commit_handler.clone())
