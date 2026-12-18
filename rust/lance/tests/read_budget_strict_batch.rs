@@ -312,10 +312,14 @@ async fn accounted_scan_splits_large_fragments_into_batch_sized_units() {
 }
 
 #[rstest]
-#[case::ordinary_context(false)]
-#[case::accounted_context(true)]
+#[case::ordinary_context(false, false)]
+#[case::accounted_context(true, false)]
+#[case::strict_row_batching(true, true)]
 #[tokio::test]
-async fn ordinary_budgeted_scan_ignores_a_full_execution_pool(#[case] has_adapter: bool) {
+async fn ordinary_budgeted_scan_ignores_a_full_execution_pool(
+    #[case] has_adapter: bool,
+    #[case] is_strict: bool,
+) {
     const CAP: usize = 1024 * 1024;
     let directory = TempStrDir::default();
     let (dataset, session) = fixture(&directory, ROWS, false).await;
@@ -334,9 +338,11 @@ async fn ordinary_budgeted_scan_ignores_a_full_execution_pool(#[case] has_adapte
         MemoryConsumer::new("downstream materialization").register(context.memory_pool());
     competing.try_grow(CAP - baseline).unwrap();
 
+    let batch_size = if is_strict { ROWS + ROWS / 2 } else { ROWS };
     let mut scanner = dataset.scan();
     scanner
-        .batch_size(ROWS)
+        .batch_size(batch_size)
+        .strict_batch_size(is_strict)
         .batch_readahead(1)
         .fragment_readahead(1);
     let ordinary_plan = scanner.create_plan().await.unwrap();
@@ -347,7 +353,12 @@ async fn ordinary_budgeted_scan_ignores_a_full_execution_pool(#[case] has_adapte
         .unwrap()
         .unwrap()
     {
-        verify(&batch, rows, batch.num_rows());
+        let expected_rows = if is_strict {
+            batch_size.min(2 * ROWS - rows)
+        } else {
+            batch.num_rows()
+        };
+        verify(&batch, rows, expected_rows);
         rows += batch.num_rows();
     }
     assert_eq!(rows, 2 * ROWS);
