@@ -17,9 +17,13 @@ import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.FragmentOperation;
+import org.lance.MetadataColumns;
+import org.lance.SourcedTransaction;
 import org.lance.WriteParams;
+import org.lance.fragment.OverlayWriter;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.index.scalar.ZoneStats;
+import org.lance.operation.DataOverlay;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -352,6 +356,70 @@ public class ZonemapStatsTest {
         // A quoted column name finds the same zonemaps.
         assertEquals(4, dataset.getAllZonemapStats("`value`").size());
         assertTrue(dataset.getAllZonemapStats("id").isEmpty());
+      }
+    }
+  }
+
+  @Test
+  public void testZoneBoundsPredateNewerOverlay(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("overlay_after_zonemap").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      Dataset.create(allocator, path, intSchema(), new WriteParams.Builder().build()).close();
+      writeIntFragment(allocator, path, 1, 0, 50).close();
+
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        IndexParams indexParams =
+            IndexParams.builder()
+                .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{}"))
+                .build();
+        Index segment =
+            dataset.createIndex(
+                IndexOptions.builder(
+                        Collections.singletonList("value"), IndexType.ZONEMAP, indexParams)
+                    .withIndexName("zm")
+                    .build());
+
+        // The zone's max is 490. An overlay then moves the first row's value above it.
+        Fragment fragment = dataset.getFragments().get(0);
+        DataOverlay.DataOverlayGroup group;
+        try (OverlayWriter writer = fragment.writeOverlay(Collections.singletonList("value"));
+            VectorSchemaRoot batch =
+                VectorSchemaRoot.of(
+                    new UInt8Vector(MetadataColumns.ROWADDR, allocator),
+                    new IntVector("value", allocator))) {
+          batch.allocateNew();
+          ((UInt8Vector) batch.getVector(0)).setSafe(0, (long) fragment.getId() << 32);
+          ((IntVector) batch.getVector(1)).setSafe(0, 1000);
+          batch.setRowCount(1);
+          writer.writeBatch(batch);
+          group = writer.finish().orElseThrow();
+        }
+
+        try (SourcedTransaction staged =
+                dataset
+                    .newTransactionBuilder()
+                    .operation(
+                        DataOverlay.builder().groups(Collections.singletonList(group)).build())
+                    .build();
+            Dataset committed = staged.commit()) {
+          // The fragment is still in the dataset and in the segment's fragment set, yet the
+          // zone keeps the bounds from before the overlay.
+          List<ZoneStats> zones = committed.getAllZonemapStats("value");
+          assertEquals(1, zones.size());
+          ZoneStats zone = zones.get(0);
+          assertEquals(fragment.getId(), zone.getFragmentId());
+          Index listed =
+              committed.getIndexes().stream()
+                  .filter(index -> index.uuid().equals(segment.uuid()))
+                  .findFirst()
+                  .orElseThrow();
+          assertTrue(listed.fragments().orElseThrow().contains(zone.getFragmentId()));
+          assertEquals(490L, ((Number) zone.getMax()).longValue());
+
+          // The overlay file is what tells a caller not to prune this fragment by that zone.
+          assertEquals(1, committed.getColumnLayoutStatistics().getOverlayCounts()[0]);
+          assertEquals(1, committed.countRows("value = 1000"));
+        }
       }
     }
   }

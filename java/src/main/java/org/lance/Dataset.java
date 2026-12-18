@@ -2602,6 +2602,11 @@ public class Dataset implements Closeable {
    * an unsigned 64-bit column, a value above {@link Long#MAX_VALUE} in any segment of any of these
    * indices yields an empty list.
    *
+   * <p>The segments read are the ones {@link #getIndexes()} lists, so the segment of every zone can
+   * be looked up there. The dataset can keep a segment on record without listing it, for example
+   * once a fragment reuse index leaves it no live fragment. Such a segment is not read, and none of
+   * its zones could pass the checks below.
+   *
    * <p>Like the Rust {@code zone_statistics}, the result is not a snapshot of the current data. A
    * segment keeps the zones of a fragment that was deleted, or whose column was replaced in place,
    * after the segment was built, so a fragment can appear in several segments with values from
@@ -2610,8 +2615,14 @@ public class Dataset implements Closeable {
    * org.lance.index.Index#fragments()}) contains it; that set can still list removed fragments.
    * Fragment ids and zone starts stay in the address space the segment was built in: after a
    * compaction that deferred index remapping, a segment's zones name the fragments it replaced, so
-   * the check above keeps none of them. Data overlays committed after a segment was built are not
-   * reflected in its zones.
+   * the check above keeps none of them.
+   *
+   * <p>These two checks are necessary but not sufficient. A data overlay committed after a segment
+   * was built can change the column in a fragment that stays in the dataset and in the segment's
+   * fragment set, and the segment's zones keep the old bounds. Pruning on them can skip rows that
+   * match under the new values. A caller must scan such a fragment instead of pruning it, unless it
+   * can verify that no overlay newer than the segment changed the column. A fragment without
+   * overlay files, as counted by {@link #getColumnLayoutStatistics()}, is not affected.
    *
    * @param columnName the column name
    * @return the zones, grouped by index and then by segment

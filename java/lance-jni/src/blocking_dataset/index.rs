@@ -1524,7 +1524,9 @@ fn inner_get_zonemap_stats<'local>(
 
         // Do all async work in a single block_on call to avoid nested runtime issues
         block_on(async {
-            // Find the zonemap index for this column using describe_indices
+            // Find the zonemap index for this column using describe_indices.
+            // This is the listing `getIndexes` exposes, so a caller can look
+            // up the segment of every zone it gets back.
             let descriptions = dataset
                 .describe_indices(Some(lance_index::IndexCriteria {
                     for_column: Some(&field_path),
