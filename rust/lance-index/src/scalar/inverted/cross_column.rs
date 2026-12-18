@@ -1402,7 +1402,8 @@ pub enum CrossColumnScorerOverride<'a> {
     /// expansions).
     BaseScorers(&'a HashMap<String, Arc<MemBM25Scorer>>),
     /// Canonical per-leaf vocabulary and scorer pairs in DFS traversal order
-    /// (`collect_leaf_queries`).
+    /// (`collect_leaf_queries`: `BooleanQuery` leaves are ordered `should`,
+    /// then `must`, then `must_not`).
     PreparedLeaves(&'a [Arc<PreparedBm25Query>]),
 }
 
@@ -1573,7 +1574,7 @@ async fn cross_column_compound_search_impl(
                         "injected BM25 scorers are missing column '{column}'"
                     ))
                 })?;
-                resolved.push(Some(scorer));
+                resolved.push(scorer);
             }
             Some(resolved)
         }
@@ -1631,7 +1632,7 @@ async fn cross_column_compound_search_impl(
                 .map(|(column_ordinal, (column_name, indices))| {
                     let base_scorer = column_base_scorers
                         .as_ref()
-                        .and_then(|scorers| scorers[column_ordinal].clone());
+                        .map(|scorers| scorers[column_ordinal].clone());
                     (
                         column_ordinal,
                         column_name.clone(),

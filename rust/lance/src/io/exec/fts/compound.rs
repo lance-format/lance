@@ -1913,7 +1913,11 @@ impl CrossColumnPreparedOverride {
     }
 }
 
-fn collect_fuzzy_expansion_columns<'a>(query: &'a FtsQuery, columns: &mut HashSet<&'a str>) {
+fn collect_fuzzy_expansion_columns<'a>(
+    query: &'a FtsQuery,
+    params: &FtsSearchParams,
+    columns: &mut HashSet<&'a str>,
+) {
     match query {
         FtsQuery::Match(query) => {
             if query.expands_vocabulary()
@@ -1922,10 +1926,19 @@ fn collect_fuzzy_expansion_columns<'a>(query: &'a FtsQuery, columns: &mut HashSe
                 columns.insert(column);
             }
         }
-        FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => {}
+        FtsQuery::Phrase(query) => {
+            // `LeafQuery::effective_params` retains top-level `fuzziness` and
+            // `last_as_prefix` for phrase leaves, so they expand vocabulary too.
+            if params.expands_vocabulary()
+                && let Some(column) = query.column.as_deref()
+            {
+                columns.insert(column);
+            }
+        }
+        FtsQuery::CombinedFields(_) => {}
         FtsQuery::Boost(query) => {
-            collect_fuzzy_expansion_columns(&query.positive, columns);
-            collect_fuzzy_expansion_columns(&query.negative, columns);
+            collect_fuzzy_expansion_columns(&query.positive, params, columns);
+            collect_fuzzy_expansion_columns(&query.negative, params, columns);
         }
         FtsQuery::MultiMatch(query) => {
             for match_query in &query.match_queries {
@@ -1943,7 +1956,7 @@ fn collect_fuzzy_expansion_columns<'a>(query: &'a FtsQuery, columns: &mut HashSe
                 .chain(&query.must)
                 .chain(&query.must_not)
             {
-                collect_fuzzy_expansion_columns(child, columns);
+                collect_fuzzy_expansion_columns(child, params, columns);
             }
         }
     }
@@ -2122,8 +2135,9 @@ impl CrossColumnCompoundQueryExec {
     }
 
     /// Override preparation for every leaf of the cross-column compound query
-    /// (in DFS traversal order) with canonical vocabulary/scorer pairs built
-    /// against each column's complete corpus.
+    /// (in DFS traversal order: `BooleanQuery` leaves are ordered `should`,
+    /// then `must`, then `must_not`) with canonical vocabulary/scorer pairs
+    /// built against each column's complete corpus.
     ///
     /// Clears any [`Self::with_base_scorers`] override.
     pub fn with_prepared_leaves(mut self, prepared: Vec<Arc<PreparedBm25Query>>) -> Self {
@@ -2356,7 +2370,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                         }
                     }
                     let mut fuzzy_columns = HashSet::new();
-                    collect_fuzzy_expansion_columns(&query, &mut fuzzy_columns);
+                    collect_fuzzy_expansion_columns(&query, &params, &mut fuzzy_columns);
                     if !fuzzy_columns.is_empty() {
                         for selection in columns.iter() {
                             if fuzzy_columns.contains(selection.column.as_str())
