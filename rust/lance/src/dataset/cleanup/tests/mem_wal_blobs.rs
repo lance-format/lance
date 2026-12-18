@@ -150,6 +150,7 @@ fn sstable(generation: u64, oldest_write_millis: Option<i64>) -> SsTable {
         physical_rows: Some(1),
         primary_key_bytes: None,
         oldest_write_millis,
+        blob_bytes: None,
     }
 }
 

@@ -108,6 +108,7 @@ struct FlushedSize {
     physical_rows: Option<u64>,
     primary_key_bytes: Option<u64>,
     oldest_write_millis: Option<i64>,
+    blob_bytes: Option<u64>,
 }
 
 impl FlushedSize {
@@ -115,7 +116,7 @@ impl FlushedSize {
     /// gets here, so a flushed generation always holds rows and a zero can only
     /// mean the accounting failed.
     fn of(memtable: &MemTable) -> Result<Self> {
-        // Blob payloads in packed and dedicated sidecars sit outside the
+        // Blob payloads in managed objects or legacy sidecars sit outside the
         // batches, but a reader of this generation reads them back too.
         let mut sidecar_bytes = 0u64;
         for stored in memtable.batch_store().iter() {
@@ -133,6 +134,7 @@ impl FlushedSize {
             // measurement of one.
             primary_key_bytes: Some(memtable.pk_bytes() as u64).filter(|b| *b > 0),
             oldest_write_millis: memtable.oldest_write_millis(),
+            blob_bytes: Some(sidecar_bytes).filter(|b| *b > 0),
         })
     }
 
@@ -144,6 +146,7 @@ impl FlushedSize {
             physical_rows: self.physical_rows,
             primary_key_bytes: self.primary_key_bytes,
             oldest_write_millis: self.oldest_write_millis,
+            blob_bytes: self.blob_bytes,
         }
     }
 }
@@ -1470,6 +1473,7 @@ mod tests {
             physical_rows: Some(1),
             primary_key_bytes: None,
             oldest_write_millis: None,
+            blob_bytes: None,
         };
         let error = fixture
             .flusher
@@ -1617,6 +1621,7 @@ mod tests {
         let entry = fixture.flush_and_read_back(&memtable, frag_id + 1).await;
 
         assert_eq!(entry.in_memory_bytes, Some(rows + 20 + 1000));
+        assert_eq!(entry.blob_bytes, Some(20 + 1000));
     }
 
     /// With a primary key, its size is recorded too -- the term neither of the

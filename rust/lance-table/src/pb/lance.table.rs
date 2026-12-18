@@ -1732,6 +1732,12 @@ pub struct SsTable {
     /// collection for that run.
     #[prost(int64, optional, tag = "6")]
     pub oldest_write_millis: ::core::option::Option<i64>,
+    /// Total payload size of out-of-line blob values (managed blobs or legacy
+    /// sidecars) referenced by this SSTable, summed over every row in
+    /// `physical_rows`. Absent when the SSTable has no out-of-line blobs or
+    /// predates this field.
+    #[prost(uint64, optional, tag = "7")]
+    pub blob_bytes: ::core::option::Option<u64>,
 }
 impl ::prost::Name for SsTable {
     const NAME: &'static str = "SsTable";

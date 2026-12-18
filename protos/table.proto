@@ -782,6 +782,12 @@ message SsTable {
      absent value on a live SSTable conservatively and skips `_blobs/` orphan
      collection for that run. */
   optional int64 oldest_write_millis = 6;
+
+  /* Total payload size of out-of-line blob values (managed blobs or legacy
+     sidecars) referenced by this SSTable, summed over every row in
+     `physical_rows`. Absent when the SSTable has no out-of-line blobs or
+     predates this field. */
+  optional uint64 blob_bytes = 7;
 }
 
 // A pointer to the latest SSTable compacted for a shard.

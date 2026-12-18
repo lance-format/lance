@@ -169,15 +169,20 @@ SSTable holds, as the writer's MemTable accounted for it at flush:
   (covering clock skew and the bounded delay between `_blobs/` upload completion
   and WAL entry persistence) to protect uncompacted managed blobs under
   `_blobs/` (see [Blob v2 Garbage Collection](blob.md#garbage-collection)).
+- `blob_bytes`: total payload size of out-of-line blob values (managed blobs or
+  legacy sidecars) referenced by the SSTable, summed over every row in
+  `physical_rows`. Absent when the SSTable has no out-of-line blobs or predates
+  this field.
 
 The size fields are estimates of payload, not bounds on what reading the SSTable
 costs: they exclude the per-array structure a reader materializes, and
 `primary_key_bytes` is not the size of any encoded form of the key. A consumer
 budgeting memory from them adds its own headroom.
 
-All four fields are optional. An entry written before they existed records none
+All five fields are optional. An entry written before they existed records none
 of them, and a reader must not treat an absent value as zero;
-`primary_key_bytes` is also absent on a table with no primary key. When
+`primary_key_bytes` is also absent on a table with no primary key, and
+`blob_bytes` is absent when the SSTable has no out-of-line blobs. When
 `oldest_write_millis` is absent on a live (uncompacted) SSTable, base-table
 cleanup must treat the SSTable's write age as unbounded and skip unverified
 `_blobs/` orphan collection for that run.
