@@ -3,7 +3,7 @@
 
 //! Experimental, unstable cross-crate resource API.
 //!
-//! Cancellation and completion of actual resource-owned work.
+//! Completion tracking for dispatched resource-owned work.
 
 use std::sync::{
     Arc,
@@ -14,85 +14,50 @@ use tokio::sync::Notify;
 
 use crate::{Error, Result};
 
-const CANCELLED: usize = 1 << (usize::BITS - 1);
-const ACTIVE: usize = CANCELLED - 1;
-
 /// One operation's actual CPU/I/O tasks, independently of their public awaits.
 ///
-/// A cancelled group rejects new work. Keep its task guards in async completion
-/// drivers or I/O workers, never inside pure CPU closures: completion can wake
-/// async waiters. Cancelling cannot interrupt an already running native call.
+/// Keep task guards in async completion drivers or I/O workers. Releasing
+/// the last guard can wake async waiters.
 ///
 /// ```
 /// # use std::sync::Arc;
 /// # use lance_core::utils::tasks::ResourceTaskGroup;
 /// let tasks = Arc::new(ResourceTaskGroup::default());
 /// let running = tasks.start("encoding")?;
-/// tasks.cancel();
-/// assert!(tasks.is_cancelled());
+/// assert_eq!(tasks.active(), 1);
 /// drop(running);
+/// assert_eq!(tasks.active(), 0);
 /// # Ok::<(), lance_core::Error>(())
 /// ```
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct ResourceTaskGroup {
-    state: AtomicUsize,
-    peak: AtomicUsize,
+    active: AtomicUsize,
     completed: Notify,
 }
 
 impl ResourceTaskGroup {
-    /// Register before dispatch, atomically refusing work after cancellation.
+    /// Register a task before dispatching it.
     #[doc(hidden)]
     pub fn start(self: &Arc<Self>, stage: &str) -> Result<ResourceTask> {
-        let previous = self
-            .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & CANCELLED == 0 && state & ACTIVE != ACTIVE).then(|| state + 1)
+        self.active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                active.checked_add(1)
             })
-            .map_err(|state| {
-                if state & CANCELLED != 0 {
-                    Error::execution(format!(
-                        "resource task cancelled before dispatch: stage={stage}"
-                    ))
-                } else {
-                    Error::internal(format!("resource task count overflow: stage={stage}"))
-                }
-            })?;
-        self.peak
-            .fetch_max((previous & ACTIVE) + 1, Ordering::Relaxed);
+            .map_err(|_| Error::internal(format!("resource task count overflow: stage={stage}")))?;
         Ok(ResourceTask {
             group: self.clone(),
         })
     }
 
-    /// Signal cooperative cancellation and prevent subsequent task admission.
-    #[doc(hidden)]
-    pub fn cancel(&self) {
-        self.state.fetch_or(CANCELLED, Ordering::AcqRel);
-        self.completed.notify_waiters();
-    }
-
-    /// Read the cancellation signal without locking or waiting.
-    #[doc(hidden)]
-    pub fn is_cancelled(&self) -> bool {
-        self.state.load(Ordering::Acquire) & CANCELLED != 0
-    }
-
     /// Number of dispatched tasks whose actual completion is still pending.
     #[doc(hidden)]
     pub fn active(&self) -> usize {
-        self.state.load(Ordering::Acquire) & ACTIVE
+        self.active.load(Ordering::Acquire)
     }
 
-    /// Highest simultaneous number of dispatched tasks, including queued work.
-    #[doc(hidden)]
-    pub fn peak(&self) -> usize {
-        self.peak.load(Ordering::Acquire).max(self.active())
-    }
-
-    /// Await actual completion after signalling cancellation and dropping the
-    /// pipeline futures. This does not wait for ordinary model/data ownership.
+    /// Await actual completion of dispatched tasks after dropping the pipeline
+    /// futures. Ordinary model and data ownership can outlive those tasks.
     #[doc(hidden)]
     pub async fn wait(&self) {
         loop {
@@ -115,9 +80,9 @@ pub struct ResourceTask {
 
 impl Drop for ResourceTask {
     fn drop(&mut self) {
-        let previous = self.group.state.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(previous & ACTIVE != 0, "resource task count underflow");
-        if previous & ACTIVE == 1 {
+        let previous = self.group.active.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous != 0, "resource task count underflow");
+        if previous == 1 {
             self.group.completed.notify_waiters();
         }
     }
@@ -126,26 +91,21 @@ impl Drop for ResourceTask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::FutureExt;
 
     #[tokio::test]
-    async fn resource_tasks_cancel_and_join_actual_completion() {
+    async fn resource_tasks_wait_for_the_last_guard() {
         let tasks = Arc::new(ResourceTaskGroup::default());
         let first = tasks.start("first").unwrap();
         let second = tasks.start("second").unwrap();
         assert_eq!(tasks.active(), 2);
-        assert_eq!(tasks.peak(), 2);
-        tasks.cancel();
-        let error = tasks.start("queued").err().unwrap();
-        assert!(matches!(error, Error::Execution { .. }));
-        assert!(error.to_string().contains("stage=queued"));
+        let wait = tasks.wait();
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
         drop(first);
         assert_eq!(tasks.active(), 1);
-        assert!(tasks.wait().now_or_never().is_none());
+        assert!(futures::poll!(&mut wait).is_pending());
         drop(second);
-        tasks.wait().await;
+        assert!(futures::poll!(&mut wait).is_ready());
         assert_eq!(tasks.active(), 0);
-        assert!(tasks.is_cancelled());
-        assert_eq!(tasks.peak(), 2);
     }
 }

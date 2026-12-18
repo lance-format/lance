@@ -16,10 +16,7 @@ use datafusion_execution::{
 };
 use lance_core::{
     Error, Result,
-    utils::{
-        memory::{MemoryLease, MemoryReserver},
-        tasks::ResourceTaskGroup,
-    },
+    utils::{memory::MemoryReserver, tasks::ResourceTaskGroup},
 };
 
 /// Experimental adapter. Every returned owner uses the supplied pool directly.
@@ -82,27 +79,9 @@ impl DataFusionMemoryReserver {
     }
 }
 
-struct DataFusionLease(MemoryReservation);
-impl MemoryLease for DataFusionLease {
-    fn try_shrink(&mut self, bytes: usize) -> Result<bool> {
-        let reserved = self.0.size();
-        if bytes > reserved {
-            return Err(Error::invalid_input(format!(
-                "memory lease cannot grow: requested_bytes={bytes}, reserved_bytes={reserved}"
-            )));
-        }
-        self.0.shrink(reserved - bytes);
-        Ok(true)
-    }
-}
 impl MemoryReserver for DataFusionMemoryReserver {
     fn task_group(&self) -> Option<Arc<ResourceTaskGroup>> {
         Some(self.tasks.clone())
-    }
-    fn reserve_lease(&self, stage: &str, bytes: usize) -> Result<Box<dyn MemoryLease>> {
-        Ok(Box::new(DataFusionLease(Self::reservation(
-            &self.pool, stage, bytes,
-        )?)))
     }
     fn reserve(&self, stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
         Ok(Box::new(Self::reservation(&self.pool, stage, bytes)?))
@@ -401,11 +380,9 @@ mod tests {
         assert!(error.to_string().contains("scratch serialization"));
         assert_eq!(pool.reserved(), baseline + 32);
         drop(external);
-        let mut lease = adapter.reserve_lease("scratch serialization", 64).unwrap();
+        let owner = adapter.reserve("scratch serialization", 64).unwrap();
         assert_eq!(pool.reserved(), baseline + 64);
-        assert!(lease.try_shrink(8).unwrap());
-        assert_eq!(pool.reserved(), baseline + 8);
-        drop(lease);
+        drop(owner);
         assert_eq!(pool.reserved(), baseline);
         let other_runtime = datafusion_execution::runtime_env::RuntimeEnvBuilder::new()
             .build_arc()

@@ -13,10 +13,7 @@ use std::sync::Arc;
 use futures::{FutureExt, future::BoxFuture};
 use tracing::Instrument;
 
-use crate::{
-    Error, Result,
-    utils::memory::{MemoryLease, MemoryReserver},
-};
+use crate::{Error, Result, utils::memory::MemoryReserver};
 
 use super::{global_cpu_runtime, spawn_cpu};
 
@@ -34,7 +31,7 @@ struct TaskMemory {
 /// another accounted owner.
 #[doc(hidden)]
 pub struct CpuTaskResources {
-    _workspace: Box<dyn MemoryLease>,
+    _workspace: Box<dyn Send + Sync>,
     reserved_bytes: usize,
     // Keep task control charged through workspace/owner destruction.
     _input_and_control: Arc<TaskMemory>,
@@ -128,14 +125,14 @@ struct PendingWork<F> {
 
 impl<T: Send + 'static, F: FnOnce() -> Result<T> + Send + 'static> PendingWork<F> {
     async fn run(self) -> Result<MemoryOwned<T>> {
-        let group = self.pool.task_group();
-        let running = group
-            .as_ref()
+        let running = self
+            .pool
+            .task_group()
             .map(|group| group.start(self.stage))
             .transpose()?;
         // Acquire outside the CPU closure. No worker waits for memory or for
         // another pipeline stage that might require the same worker to run.
-        let workspace = self.pool.reserve_lease(self.stage, self.workspace_bytes)?;
+        let workspace = self.pool.reserve(self.stage, self.workspace_bytes)?;
         let charged = ChargedWork {
             work: self.work,
             resources: CpuTaskResources {
@@ -151,23 +148,7 @@ impl<T: Send + 'static, F: FnOnce() -> Result<T> + Send + 'static> PendingWork<F
         // closure and its blocking-task completion path.
         let (completed, outcome) = tokio::sync::oneshot::channel();
         let driver = async move {
-            let outcome = match spawn_cpu(move || {
-                let outcome = if group.as_ref().is_some_and(|group| group.is_cancelled()) {
-                    // Do not enter queued native work after its operation stops.
-                    // Its owners still return to the async completion driver.
-                    CpuTaskOutcome {
-                        value: Ok(Err(Error::execution(
-                            "resource CPU task cancelled before execution",
-                        ))),
-                        resources: charged.resources,
-                    }
-                } else {
-                    charged.execute()
-                };
-                Ok::<_, Infallible>(outcome)
-            })
-            .await
-            {
+            let outcome = match spawn_cpu(move || Ok::<_, Infallible>(charged.execute())).await {
                 Ok(outcome) => outcome,
                 Err(never) => match never {},
             };
