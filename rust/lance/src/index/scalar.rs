@@ -2942,7 +2942,7 @@ mod tests {
         fragments[1].physical_rows = None;
         let unrelated_file = fragments[1].files[0].path.clone();
         dataset.table_state.metadata_cache.clear().await;
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
 
         let batches = scan_training_data(
             &dataset,
@@ -2964,11 +2964,7 @@ mod tests {
                 .as_ref(),
             &[1]
         );
-        let requests = dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .requests;
+        let requests = dataset.table_state.storage.io_stats_incremental().requests;
         assert!(
             !requests
                 .iter()

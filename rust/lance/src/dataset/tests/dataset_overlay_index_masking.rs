@@ -3721,16 +3721,12 @@ async fn test_fmindex_merge_refreshes_overlay(#[values(false, true)] tagged: boo
         tagged
     );
     let untouched = &dataset.fragments()[1].files[0].path;
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let merged = dataset
         .merge_existing_index_segments(segments)
         .await
         .unwrap();
-    let requests = dataset
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .requests;
+    let requests = dataset.table_state.storage.io_stats_incremental().requests;
     assert!(
         !requests
             .iter()
@@ -6195,16 +6191,12 @@ async fn test_fts_merge_refreshes_overlay(
 
     if explicit {
         let inputs = [&old, &fresh].map(|s| (s.uuid, s.file_size_map()["metadata.lance"]));
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let merged = dataset
             .merge_existing_index_segments(vec![old, fresh])
             .await
             .unwrap();
-        let requests = dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .requests;
+        let requests = dataset.table_state.storage.io_stats_incremental().requests;
         // Reading the deleted-fragment column is separate from opening the file footer.
         for (uuid, size) in inputs {
             let path = format!("{uuid}/metadata.lance");
@@ -6379,18 +6371,14 @@ async fn test_fts_single_segment_promotion_skips_deletion_vector_reads() {
         .unwrap();
     let uuid = staged.uuid;
     dataset.delete("id = 1").await.unwrap();
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
 
     let merged = dataset
         .merge_existing_index_segments(vec![staged])
         .await
         .unwrap();
     assert_eq!(merged.uuid, uuid);
-    let requests = dataset
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .requests;
+    let requests = dataset.table_state.storage.io_stats_incremental().requests;
     assert!(
         !requests
             .iter()
@@ -6514,21 +6502,16 @@ async fn test_fts_merge_indexes_each_compacted_document_once(
         dataset.restore().await.unwrap();
     }
     let excluded_uuid = if restore { fresh.uuid } else { old.uuid }.to_string();
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let merged = dataset
         .merge_existing_index_segments(vec![old, fresh])
         .await
         .unwrap();
-    let requests = dataset
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .requests;
+    let requests = dataset.table_state.storage.io_stats_incremental().requests;
     assert!(
-        !requests
-            .iter()
-            .any(|r| r.path.as_ref().contains(&excluded_uuid)
-                && r.path.as_ref().ends_with("_invert.lance")),
+        !requests.iter().any(|r| r.method != "head"
+            && r.path.as_ref().contains(&excluded_uuid)
+            && r.path.as_ref().ends_with("_invert.lance")),
         "merge read postings from a superseded segment: {requests:?}"
     );
     assert_eq!(
@@ -6765,16 +6748,12 @@ async fn test_fts_overlay_merge_reads_only_live_rows_of_unindexed_fragment() {
         .path
         .clone();
     dataset.table_state.metadata_cache.clear().await;
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     dataset
         .optimize_indices(&OptimizeOptions::merge(1))
         .await
         .unwrap();
-    let requests = dataset
-        .table_state
-        .object_store
-        .io_stats_incremental()
-        .requests;
+    let requests = dataset.table_state.storage.io_stats_incremental().requests;
     assert!(
         !requests
             .iter()

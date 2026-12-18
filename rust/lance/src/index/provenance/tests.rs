@@ -3264,12 +3264,7 @@ async fn test_mixed_snapshot_merge_requires_build_proof(#[case] proven: bool) {
             .unwrap()
             .join(staged[0].uuid.to_string())
             .join(STAGED_COVERAGE_FILE);
-        dataset
-            .table_state
-            .object_store
-            .delete(&path)
-            .await
-            .unwrap();
+        dataset.table_state.storage.delete(&path).await.unwrap();
     }
 
     let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
