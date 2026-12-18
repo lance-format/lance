@@ -38,10 +38,10 @@ use super::index::{
 use super::lineage::load_attempt_lineage;
 use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
 use super::publish::{
-    CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
-    write_manifest_file_for_transaction, write_transaction_file,
+    CommitOutcome, cleanup_transaction_file, new_transaction_file_name, put_transaction_file,
+    verify_commit_outcome, write_manifest_file_for_transaction,
 };
-use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
+use super::retry::{default_commit_retry_timeout, maybe_timeout, slot_backoff_unit, timeout_error};
 use super::transactions::{
     TransactionReadSource, cache_catch_up_transaction,
     load_and_sort_new_transactions_with_location, prepare_managed_history,
@@ -500,6 +500,7 @@ pub struct CommitTransactionOptions<'a> {
     /// maintenance path against the current manifest entry (`FragReuseUpdate::Trim`).
     pub tagged_frag_reuse_trim: bool,
     reclaim_on_loss: ReclaimOnLoss,
+    allow_overwrite_rebase: bool,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -520,6 +521,7 @@ impl<'a> CommitTransactionOptions<'a> {
             expected_latest_version: None,
             tagged_frag_reuse_trim: false,
             reclaim_on_loss: ReclaimOnLoss::None,
+            allow_overwrite_rebase: false,
             publication: None,
         }
     }
@@ -555,6 +557,11 @@ impl<'a> CommitTransactionOptions<'a> {
     /// Set the ownership policy for index directories on a verified commit loss.
     pub fn with_reclaim_on_loss(mut self, reclaim_on_loss: ReclaimOnLoss) -> Self {
         self.reclaim_on_loss = reclaim_on_loss;
+        self
+    }
+
+    pub(super) fn with_allow_overwrite_rebase(mut self, allow_overwrite_rebase: bool) -> Self {
+        self.allow_overwrite_rebase = allow_overwrite_rebase;
         self
     }
 
@@ -594,9 +601,9 @@ impl std::fmt::Display for ConcurrentVersion {
 
 impl std::error::Error for ConcurrentVersion {}
 
-/// The attempts `commit_config` allows a commit that rebases.
+/// The first commit attempt plus the configured number of retries, capped at `u32::MAX`.
 pub fn commit_attempt_budget(commit_config: &CommitConfig) -> u32 {
-    std::cmp::max(commit_config.num_retries, 1)
+    commit_config.num_retries.saturating_add(1)
 }
 
 /// The history check required by a clustering allocation from a reusable-ID
@@ -899,6 +906,7 @@ async fn commit_transaction_inner(
         append_idempotency_key,
         expected_latest_version,
         tagged_frag_reuse_trim,
+        allow_overwrite_rebase,
         ..
     } = options;
     commit_handler.check_can_commit()?;
@@ -951,10 +959,12 @@ async fn commit_transaction_inner(
     }
 
     // read_version sometimes defaults to zero for overwrite.
-    // If num_retries is zero, we are in "strict overwrite" mode.
+    // If num_retries is zero, we are in "strict overwrite" mode unless a
+    // decision loop narrowed a non-zero caller budget down to its last attempt.
     // Strict overwrites are not subject to any sort of automatic conflict resolution.
     let strict_overwrite = matches!(transaction.operation, Operation::Overwrite { .. })
-        && commit_config.num_retries == 0;
+        && commit_config.num_retries == 0
+        && !allow_overwrite_rebase;
     let mut dataset =
         if dataset.manifest.version != read_version && (read_version != 0 || strict_overwrite) {
             // If the dataset version is not the same as the read version, we need to
@@ -1153,8 +1163,12 @@ async fn commit_transaction_inner(
         // copy would tie the verdict to the payload size instead.
         let may_change_schema = operation_may_change_schema(&pb_transaction);
 
+        // Only the name is needed until publication: the manifest records it,
+        // but nothing reads the file before the manifest that names it is
+        // written. Writing it just before that point means a refusal by any
+        // check in between leaves nothing behind to clean up.
         let current_transaction_file = if !build_config.disable_transaction_file() {
-            write_transaction_file(object_store, &dataset.state.base, &pb_transaction).await?
+            new_transaction_file_name(&pb_transaction)
         } else {
             String::new()
         };
@@ -1283,54 +1297,51 @@ async fn commit_transaction_inner(
         // Runs after the coverage derivation and can replace a fragment bitmap
         // while keeping its UUID, so anything it narrowed loses its position.
         Box::pin(async {
-            let checked = async {
-                let recovered = finalize_index_coverage(
-                    &dataset,
-                    &attempt_transaction.operation,
-                    &mut indices,
-                    hooks.index,
-                )
-                .await?;
-                Transaction::withdraw_coverage_invalidated_after_build(
-                    &mut indices,
-                    &recovered,
-                    target_version,
-                )?;
-                validate_frag_reuse_history(
-                    &transaction.operation,
-                    &dataset,
-                    ReadSnapshot::Loaded {
-                        dataset: &read_version_dataset,
-                        indices: read_version_indices.as_slice(),
-                    },
-                    &manifest,
-                    &indices,
-                )
-                .await?;
-                validate_new_segments(
-                    hooks.index,
-                    &dataset,
-                    &attempt_transaction.operation,
-                    &manifest,
-                    &indices,
-                )
-                .await
-            }
-            .await;
-            if checked.is_err() {
-                cleanup_transaction_file(
-                    object_store,
-                    &dataset.state.base,
-                    &current_transaction_file,
-                )
-                .await;
-            }
-            checked
+            let recovered = finalize_index_coverage(
+                &dataset,
+                &attempt_transaction.operation,
+                &mut indices,
+                hooks.index,
+            )
+            .await?;
+            Transaction::withdraw_coverage_invalidated_after_build(
+                &mut indices,
+                &recovered,
+                target_version,
+            )?;
+            validate_frag_reuse_history(
+                &transaction.operation,
+                &dataset,
+                ReadSnapshot::Loaded {
+                    dataset: &read_version_dataset,
+                    indices: read_version_indices.as_slice(),
+                },
+                &manifest,
+                &indices,
+            )
+            .await?;
+            validate_new_segments(
+                hooks.index,
+                &dataset,
+                &attempt_transaction.operation,
+                &manifest,
+                &indices,
+            )
+            .await
         })
         .await?;
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;
+        if !current_transaction_file.is_empty() {
+            put_transaction_file(
+                object_store,
+                &dataset.state.base,
+                &current_transaction_file,
+                &pb_transaction,
+            )
+            .await?;
+        }
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
         let mut submitted = false;
@@ -1476,8 +1487,7 @@ async fn commit_transaction_inner(
                     // attempt is excluded: it is not the window in which concurrent
                     // writers collide with this one.
                     // See SlotBackoff implementation for more details on how this works.
-                    backoff =
-                        backoff.with_unit((attempt_start.elapsed().as_millis() * 11 / 10) as u32);
+                    backoff = backoff.with_unit(slot_backoff_unit(attempt_start.elapsed()));
                 }
 
                 let versions_advanced = dataset

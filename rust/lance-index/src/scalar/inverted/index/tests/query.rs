@@ -1947,6 +1947,140 @@ async fn test_fuzzy_expansion_cap_is_global_across_partitions() {
 }
 
 #[tokio::test]
+async fn test_last_as_prefix_expands_only_the_last_query_term() {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_variant_partition(&store, 0, &["lazy", "lazz", "wal", "walk"], &[0, 1, 2, 3]).await;
+    write_variant_partition(
+        &store,
+        1,
+        &["walnut", "wax", "éclair", "éclat"],
+        &[4, 5, 6, 7],
+    )
+    .await;
+    let index = load_test_index(store, vec![0, 1]).await;
+    let expand = |query: &[&str], params: FtsSearchParams| {
+        let tokens = Tokens::new(
+            query.iter().map(|term| term.to_string()).collect(),
+            DocType::Text,
+        );
+        token_positions(&index.expand_fuzzy_tokens(&tokens, &params).unwrap())
+    };
+    let prefix = FtsSearchParams::new().with_last_as_prefix(true);
+
+    // `lazy` stays exact and `wal` matches every term that starts with it,
+    // including itself, across both partitions.
+    assert_eq!(
+        expand(&["lazy", "wal"], prefix.clone()),
+        vec![
+            ("lazy".into(), 0),
+            ("wal".into(), 1),
+            ("walk".into(), 1),
+            ("walnut".into(), 1),
+        ]
+    );
+    // Only the last position is a prefix. `la` matches nothing exactly.
+    assert_eq!(
+        expand(&["la", "wax"], prefix.clone()),
+        vec![("wax".into(), 1)]
+    );
+    // The prefix is a byte prefix of a whole character, so `é` finds both.
+    assert_eq!(
+        expand(&["écl"], prefix.clone()),
+        vec![("éclair".into(), 0), ("éclat".into(), 0)]
+    );
+    // Expansions share `max_expansions` and keep the smallest terms.
+    assert_eq!(
+        expand(&["wa"], prefix.clone().with_max_expansions(2)),
+        vec![("wal".into(), 0), ("walk".into(), 0)]
+    );
+    // Fuzzy options still apply to the other terms.
+    assert_eq!(
+        expand(&["lazx", "walk"], prefix.with_fuzziness(Some(1))),
+        vec![("lazy".into(), 0), ("lazz".into(), 0), ("walk".into(), 1)]
+    );
+    // Without the flag `wal` is an exact term.
+    assert_eq!(
+        expand(&["wal"], FtsSearchParams::new().with_fuzziness(Some(1))),
+        vec![("wal".into(), 0), ("walk".into(), 0), ("wax".into(), 0)]
+    );
+}
+
+#[tokio::test]
+async fn test_last_as_prefix_flat_search_expands_unindexed_terms() {
+    let dir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_variant_partition(&store, 0, &["walk"], &[0]).await;
+    let index = load_test_index(store, vec![0]).await;
+    let flat = arrow_array::record_batch!(
+        ("text", Utf8, ["lazy walrus", "lazy cat", "wall"]),
+        ("_rowid", UInt64, [1_u64, 2, 3])
+    )
+    .unwrap();
+    let input = Box::pin(RecordBatchStreamAdapter::new(
+        flat.schema(),
+        stream::iter([Ok(flat.clone())]),
+    ));
+    let tokenizer = index.tokenizer();
+    let (output, _, prepared) = flat_bm25_search_stream_with_fuzzy_and_scorer(
+        input,
+        "text".into(),
+        "lazy wal".into(),
+        tokenizer.clone(),
+        tokenizer,
+        std::slice::from_ref(&index),
+        None,
+        FlatBm25SearchOptions {
+            target_batch_size: 10,
+            elapsed_compute: None,
+            document_granularity: DocumentGranularity::Row,
+            operator: Operator::And,
+            boost: 1.0,
+            phrase_slop: None,
+        },
+        FlatBm25FuzzyOptions {
+            last_as_prefix: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut rows = output
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            batch[ROW_ID]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(rows, vec![1]);
+    assert_eq!(
+        token_positions(prepared.unwrap().tokens()),
+        // The default analyzer stems `lazy` to `lazi`, and the prefix is the
+        // analyzed `wal`.
+        vec![
+            ("lazi".into(), 0),
+            ("walk".into(), 1),
+            ("wall".into(), 1),
+            ("walrus".into(), 1),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn test_fuzzy_and_mixed_vocabulary_with_indexed_statistics() {
     let dir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
@@ -2099,7 +2233,7 @@ async fn test_fuzzy_candidate_merge_stays_bounded_across_partitions() {
     let params = FtsSearchParams::new().with_fuzziness(Some(1));
     let limit = 2;
     let mut candidates = BTreeSet::new();
-    let automaton = FuzzyAutomaton::new("alphx", &DocType::Text, &params).unwrap();
+    let automaton = FuzzyAutomaton::new("alphx", &DocType::Text, &params, false).unwrap();
 
     index
         .collect_fuzzy_candidates_with_automaton(&automaton, limit, &mut candidates)

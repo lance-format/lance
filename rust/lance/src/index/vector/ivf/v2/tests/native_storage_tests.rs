@@ -81,12 +81,13 @@ pub(super) fn result_bits(batch: &RecordBatch) -> (Vec<u64>, Vec<u32>) {
 /// A real current native index in four fragments, with explicit centroids so
 /// the fixture spends no time training IVF clusters.
 pub(super) async fn native_fixture(uri: &str) -> (Dataset, RecordBatch) {
-    native_fixture_with_stable_ids(uri, false).await
+    native_fixture_with_stable_ids(uri, false, false).await
 }
 
 pub(super) async fn native_fixture_with_stable_ids(
     uri: &str,
     enable_stable_row_ids: bool,
+    row_addr_domain: bool,
 ) -> (Dataset, RecordBatch) {
     let batch = gen_batch()
         .with_seed(Seed::from(42))
@@ -109,6 +110,15 @@ pub(super) async fn native_fixture_with_stable_ids(
     )
     .await
     .unwrap();
+    if row_addr_domain {
+        dataset
+            .update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                "true",
+            )])
+            .await
+            .unwrap();
+    }
     let vectors = batch["vector"].as_fixed_size_list();
     let params = VectorIndexParams::with_ivf_rq_params(
         DistanceType::L2,

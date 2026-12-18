@@ -1990,7 +1990,7 @@ impl PostingIterator {
             PostingList::Compressed(ref list) => {
                 Some(list.block_least_doc_id(self.block_idx) as u64)
             }
-            PostingList::Plain(ref plain) => plain.row_ids.get(self.index).cloned(),
+            PostingList::Plain(ref plain) => plain.row_ids.get(self.index).copied(),
         }
     }
 
@@ -2008,7 +2008,7 @@ impl PostingIterator {
                 }
                 Some(list.block_least_doc_id(self.block_idx + 1) as u64)
             }
-            PostingList::Plain(ref plain) => plain.row_ids.get(self.index + 1).cloned(),
+            PostingList::Plain(ref plain) => plain.row_ids.get(self.index + 1).copied(),
         }
     }
 

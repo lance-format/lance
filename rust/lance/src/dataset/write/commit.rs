@@ -13,6 +13,7 @@ use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
 use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
 
+use crate::dataset::refs::{BranchReservation, Branches};
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
 use crate::{Dataset, Result};
@@ -503,7 +504,7 @@ impl<'a> CommitBuilder<'a> {
             move |table, prepared, max_retries, expected_latest_version| {
                 let mut builder = self.for_dataset(Arc::new(table));
                 if let Some(max_retries) = max_retries {
-                    builder = builder.with_max_retries(max_retries);
+                    builder = builder.with_remaining_retries(max_retries);
                 }
                 if !prepared.artifacts.is_empty() {
                     builder = builder.with_artifacts(prepared.artifacts);
@@ -531,9 +532,26 @@ impl<'a> CommitBuilder<'a> {
         }
     }
 
+    fn with_remaining_retries(mut self, remaining_retries: u32) -> Self {
+        self.inner = self.inner.with_remaining_retries(remaining_retries);
+        self
+    }
+
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
         self.execute_with_initial_history_lock(transaction, None, None)
             .await
+    }
+
+    pub(crate) async fn execute_branch_clone(
+        self,
+        branches: Branches<'_>,
+        reservation: &BranchReservation,
+    ) -> Result<Dataset> {
+        let (inner, hook, session) = self.into_runtime(Some(reservation.source_version()), None);
+        let table =
+            Box::pin(branches.complete_reservation(reservation, inner, Some(hook.as_ref())))
+                .await?;
+        Ok(Dataset::from_committed_table(table, session))
     }
 
     pub(crate) async fn execute_with_initial_history_lock(

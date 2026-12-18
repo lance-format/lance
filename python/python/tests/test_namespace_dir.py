@@ -2231,6 +2231,24 @@ def test_commit_keeps_namespace_connection(tmp_path):
     assert latest.count_rows() == 4
 
 
+def test_write_dataset_keeps_namespace_connection(tmp_path):
+    ns_client, table_id, ds = _open_managed_dataset(tmp_path)
+
+    written = lance.write_dataset(pa.table({"a": [3]}), ds, mode="append")
+    assert _get_ops_metric(ns_client, "create_table_version") == 2
+
+    # Like commit(), a write onto a dataset must keep its namespace connection,
+    # so later writes, including from a pickled copy, go through the namespace.
+    assert written._table_id == table_id
+    assert written._namespace_client_managed_versioning is True
+    restored = pickle.loads(pickle.dumps(written))
+    restored.insert(pa.table({"a": [4]}))
+    assert _get_ops_metric(restored._namespace_client, "create_table_version") == 1
+    latest = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert latest.version == 3
+    assert latest.count_rows() == 4
+
+
 def test_pickled_namespace_branch_keeps_main_unchanged(tmp_path):
     ns_client, table_id, main = _open_managed_dataset(tmp_path)
     ns_client.create_table_branch(CreateTableBranchRequest(id=table_id, name="dev"))

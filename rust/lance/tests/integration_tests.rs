@@ -20,6 +20,7 @@ mod clone_commit;
 mod count_pushdown;
 mod deep_clone_managed_blobs;
 mod fts_append;
+mod fts_compound_stats_batching;
 mod fts_plan_reconstruction;
 mod json_write;
 mod label_list_optimize;
@@ -28,6 +29,7 @@ mod optimize_concurrency;
 mod prefilter_union;
 #[cfg(feature = "slow_tests")]
 mod query;
+mod row_offset;
 mod scalar_merge;
 mod scan_ordering;
 mod stable_row_ids;

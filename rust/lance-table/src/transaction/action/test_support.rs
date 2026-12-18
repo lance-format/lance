@@ -378,6 +378,26 @@ pub(super) mod frag_reuse {
         }
     }
 
+    pub fn vector_details() -> Option<Arc<prost_types::Any>> {
+        details("type.googleapis.com/lance.index.pb.VectorIndexDetails")
+    }
+
+    pub fn btree_details() -> Option<Arc<prost_types::Any>> {
+        details("type.googleapis.com/lance.table.BTreeIndexDetails")
+    }
+
+    fn details(type_url: &str) -> Option<Arc<prost_types::Any>> {
+        Some(Arc::new(prost_types::Any {
+            type_url: type_url.to_string(),
+            value: vec![],
+        }))
+    }
+
+    /// A tagged history recording one move, from fragment 7 into 8.
+    pub fn tagged_history() -> IndexMetadata {
+        history(1, Vec::new(), vec![recorded(&[7], &[8])])
+    }
+
     /// A history entry carrying `legacy_versions` and `transitions` inline.
     pub fn history(
         index_version: i32,

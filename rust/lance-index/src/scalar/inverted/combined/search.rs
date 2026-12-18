@@ -138,6 +138,7 @@ async fn combined_fields_search_impl(
     // bit-identical to the sequential load order.
     let io_stats = metrics.io_stats().map(|s| s.recorder());
     let mut partition_tasks = Vec::new();
+    let mut has_matching_terms = false;
     for column in columns {
         let weight = column.weight;
         for index in &column.indices {
@@ -154,6 +155,7 @@ async fn combined_fields_search_impl(
                         partition.tokens.get(term).map(|tid| (term_index, tid))
                     })
                     .collect();
+                has_matching_terms |= !term_token_ids.is_empty();
                 partition_tasks.push(async move {
                     let posting_futs = term_token_ids.into_iter().map(|(term_index, token_id)| {
                         let partition = partition.clone();
@@ -173,6 +175,12 @@ async fn combined_fields_search_impl(
                 });
             }
         }
+    }
+    // No partition can contribute a candidate. The futures are still unpolled,
+    // so return before loading document addresses or lengths. For a hit, even
+    // partitions without matching terms may contribute to the blended length.
+    if !has_matching_terms {
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut partition_results = try_join_all(partition_tasks).await?;
     let stable_row_id = if let Some(resolver) = stable_resolver {
@@ -285,6 +293,7 @@ mod tests {
     use super::*;
     use crate::metrics::NoOpMetricsCollector;
     use crate::prefilter::NoFilter;
+    use lance_io::scheduler::IoStats;
     use rstest::rstest;
 
     /// `title` is a `List<String>` where row 0 holds ten `"alpha"` elements, row 1
@@ -535,5 +544,55 @@ mod tests {
                 .map(|(row_id, score)| (*row_id, score.to_bits()))
                 .collect::<Vec<_>>(),
         );
+    }
+
+    #[derive(Default)]
+    struct ReadMetrics(IoStats);
+
+    impl MetricsCollector for ReadMetrics {
+        fn record_parts_loaded(&self, _: usize) {}
+        fn record_index_loads(&self, _: usize) {}
+        fn record_comparisons(&self, _: usize) {}
+        fn io_stats(&self) -> Option<IoStats> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_combined_fields_dictionary_miss_skips_document_reads() {
+        let title_docs = vec![vec![vec!["needle"]]; 10_000];
+        let body_docs = vec![vec![vec!["longer body text"]]; 10_000];
+        let (title, _title_dir) =
+            element_document_index(InvertedListFormatVersion::V3, &["needle"], &title_docs).await;
+        let (body, _body_dir) =
+            element_document_index(InvertedListFormatVersion::V3, &["body"], &body_docs).await;
+        let columns = combined_columns(vec![title, body]);
+        let params = FtsSearchParams::new().with_limit(Some(10));
+        let tokens = Tokens::new(vec!["absent".to_owned()], DocType::Text);
+        let scorer =
+            build_combined_bm25_scorer(&columns, &tokens, CombinedCorpusStats::IndexOnly, None)
+                .await
+                .unwrap();
+        // Measure the indexed search stage after opening dictionaries and building
+        // the scorer. The absent term must not trigger any document-column I/O.
+        let metrics = ReadMetrics::default();
+        let (ids, scores) = combined_fields_search(
+            &columns,
+            &tokens,
+            &params,
+            Operator::Or,
+            &scorer,
+            Arc::new(NoFilter),
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(ids.is_empty() && scores.is_empty());
+        let stats = metrics.0.snapshot();
+        assert_eq!(
+            stats.bytes_read, 0,
+            "dictionary miss should not load documents"
+        );
+        assert_eq!(stats.requests, 0, "dictionary miss should not issue reads");
     }
 }
