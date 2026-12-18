@@ -5,12 +5,11 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use arrow_array::BinaryArray;
 use arrow_schema::DataType;
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema;
 use lance_index::scalar::bloomfilter::{
-    BLOOMFILTER_FILENAME, BloomFilterIndex, merge_bloomfilter_indices,
+    BloomFilterIndex, BloomFilterScanSummary, merge_bloomfilter_indices,
     read_bloomfilter_scan_summary,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
@@ -19,8 +18,7 @@ use lance_index::scalar::zonemap::{
     build_zonemap_segment, merge_zonemap_indices_with_filters,
 };
 use lance_index::scalar::{
-    CreatedIndex, IndexReader, IndexStore, ScalarIndex, ScalarIndexParams, TrainingCriteria,
-    TrainingOrdering,
+    CreatedIndex, IndexStore, ScalarIndex, ScalarIndexParams, TrainingCriteria, TrainingOrdering,
 };
 use lance_index::{Index, IndexType};
 use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
@@ -91,16 +89,17 @@ async fn open_raw(
             zonemap_source_fits(encoded_bytes, reader.num_rows() as u64, reader.schema())
         }
         Some(IndexDetailsType::BloomFilter) => {
-            let reader = store.open_index_file(BLOOMFILTER_FILENAME).await?;
-            let blocks = reader.num_rows() as u64;
+            let summary = read_bloomfilter_scan_summary(&store).await?;
             // The loader opens a lazy handle. Retaining its summary can
             // materialize the blocks if the streaming merge cannot run.
-            blocks == 0
-                || bloom_filter_bytes(reader.as_ref())
-                    .await?
-                    .is_some_and(|bytes| {
-                        source_working_fits(encoded_bytes, blocks, bytes.saturating_add(29))
-                    })
+            summary.num_blocks == 0
+                || bloom_filter_geometry(&summary).is_some_and(|geometry| {
+                    source_working_fits(
+                        encoded_bytes,
+                        summary.num_blocks,
+                        29 + geometry.source_bytes,
+                    )
+                })
         }
         _ => false,
     };
@@ -147,24 +146,69 @@ fn source_working_fits(encoded_bytes: u64, zones: u64, decoded_bytes_per_zone: u
         <= MAX_SOURCE_WORKING_BYTES
 }
 
-async fn bloom_filter_bytes(reader: &dyn IndexReader) -> Result<Option<u64>> {
-    if let Some(value) = reader
-        .try_prepare_binary_value("bloom_filter_data", 0)
-        .await?
-    {
-        return Ok((!value.is_empty()).then(|| value.len()));
-    }
-    let first = reader
-        .read_range(0..1, Some(&["bloom_filter_data"]))
-        .await?;
-    Ok(first
-        .column(0)
-        .as_any()
-        .downcast_ref::<BinaryArray>()
-        .map(|bits| bits.value_length(0) as u64)
-        .filter(|bytes| *bytes > 0))
+struct BloomFilterGeometry {
+    rows_per_zone: u64,
+    source_bytes: u64,
+    training_bytes: u64,
 }
 
+fn bloom_filter_geometry(summary: &BloomFilterScanSummary) -> Option<BloomFilterGeometry> {
+    let rows_per_zone = summary.expected_items_per_block.filter(|rows| *rows > 0)?;
+    let probability = summary.target_false_positive_probability?;
+    let (source_bytes, training_bytes) = bloom_filter_widths(rows_per_zone, probability)?;
+    Some(BloomFilterGeometry {
+        rows_per_zone,
+        source_bytes,
+        training_bytes,
+    })
+}
+
+fn bloom_filter_widths(rows_per_zone: u64, probability: f64) -> Option<(u64, u64)> {
+    if rows_per_zone == 0 || !(0.0 < probability && probability < 1.0) {
+        return None;
+    }
+    let training = 1 << bloom_filter_log2_bytes(rows_per_zone, probability);
+    // Before the corrected SBBF formula (#4734), writers used the
+    // independent-hash estimate. Updates can mix the two widths in one file,
+    // because they retain old blocks and train new blocks with the same
+    // parameters. The persisted settings bound both without reading payloads.
+    let legacy_bits = -8.0 * rows_per_zone as f64 / (1.0 - probability.powf(0.125)).ln();
+    let legacy = ((legacy_bits as u64) / 8)
+        .clamp(32, 128 * 1024 * 1024)
+        .next_power_of_two();
+    Some((legacy.max(training), training))
+}
+
+// Match the current Sbbf sizing calculation without allocating a filter.
+fn bloom_filter_log2_bytes(items: u64, probability: f64) -> u32 {
+    let (mut low, mut high) = (0, 64);
+    while high > low + 1 {
+        let midpoint = (low + high) / 2;
+        let bits = (1u64 << midpoint) as f64 * 8.0;
+        let false_positive_rate = if items as f64 / bits > 2.0 {
+            1.0
+        } else {
+            let lambda = 256.0 / (bits / items as f64);
+            let log_lambda = lambda.ln();
+            (0..750)
+                .rev()
+                .map(|count| {
+                    let log_probability =
+                        f64::from(count) * log_lambda - lambda - libm::lgamma(f64::from(count + 1));
+                    let log_collision = 8.0 * (1.0 - (1.0f64 - 1.0 / 32.0).powi(count)).ln();
+                    (log_probability + log_collision).exp()
+                })
+                .sum::<f64>()
+                .min(1.0)
+        };
+        if false_positive_rate <= probability {
+            high = midpoint;
+        } else {
+            low = midpoint;
+        }
+    }
+    high.clamp(5, 27)
+}
 struct TrainingBudget {
     rows_per_zone: u64,
     bytes_per_zone: u64,
@@ -199,17 +243,10 @@ impl TrainingBudget {
             } else {
                 let store = LanceIndexStore::from_dataset_for_existing(dataset, reference).await?;
                 let summary = read_bloomfilter_scan_summary(&store).await?;
-                let Some(rows_per_zone) = summary.expected_items_per_block else {
+                let Some(geometry) = bloom_filter_geometry(&summary) else {
                     return Ok(None);
                 };
-                if summary.num_blocks == 0 {
-                    return Ok(None);
-                }
-                let reader = store.open_index_file(BLOOMFILTER_FILENAME).await?;
-                let Some(filter_bytes) = bloom_filter_bytes(reader.as_ref()).await? else {
-                    return Ok(None);
-                };
-                (rows_per_zone, 29 + filter_bytes)
+                (geometry.rows_per_zone, 29 + geometry.training_bytes)
             };
         Ok((rows_per_zone > 0).then(|| {
             Self::for_width(
@@ -731,7 +768,17 @@ pub(super) async fn repair_tagged_destinations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::{
+        BinaryArray, BooleanArray, Int32Array, RecordBatch, RecordBatchIterator, UInt64Array,
+    };
     use arrow_schema::{Field, Schema as ArrowSchema};
+    use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+    use lance_index::scalar::bloomfilter::BLOOMFILTER_FILENAME;
+
+    use crate::dataset::index::frag_reuse::cleanup_frag_reuse_index;
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::dataset::{WriteMode, WriteParams};
+    use crate::index::DatasetIndexExt;
 
     #[test]
     fn training_budget_bounds_input_across_zones_and_concurrent_splits() {
@@ -749,6 +796,176 @@ mod tests {
         let bytes_per_block = 32 * 1024 + 29;
         assert!(source_working_fits(encoded_bytes, 3_000, bytes_per_block));
         assert!(!source_working_fits(encoded_bytes, 10_000, bytes_per_block));
+    }
+
+    #[test]
+    fn bloom_budget_accounts_for_mixed_writer_widths() {
+        let (source, training) = bloom_filter_widths(8192, 0.001).unwrap();
+        assert_eq!((source, training), (32 * 1024, 32 * 1024));
+        let encoded = 220 * 1024 * 1024;
+        assert!(source_working_fits(encoded, 7000, 16 * 1024 + 29));
+        assert!(!source_working_fits(encoded, 7000, source + 29));
+        for (items, probability) in [(128, 0.4), (8192, 0.00057), (1_000_000, 0.01)] {
+            let filter =
+                lance_core::utils::bloomfilter::sbbf::Sbbf::with_ndv_fpp(items, probability)
+                    .unwrap();
+            assert_eq!(
+                bloom_filter_widths(items, probability).unwrap().1,
+                filter.size_bytes() as u64
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_width_bloom_budget_refusal_keeps_the_segment_and_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let uri = directory.path().to_str().unwrap();
+        let data_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "key",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            data_schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..4500))],
+        )
+        .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], data_schema.clone()),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 4500,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], data_schema),
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file: 2250,
+                max_rows_per_group: 2250,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = ScalarIndexParams::default()
+            .with_params(&serde_json::json!({"number_of_items": 8192, "probability": 0.001}));
+        let mut segment = dataset
+            .create_index_builder(&["key"], IndexType::BloomFilter, &params)
+            .name("key_idx".into())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        segment.uuid = Uuid::new_v4();
+        let store = LanceIndexStore::from_dataset_for_new(&dataset, &segment.uuid).unwrap();
+        let summary_schema = Arc::new(
+            ArrowSchema::new(vec![
+                Field::new("fragment_id", DataType::UInt64, false),
+                Field::new("zone_start", DataType::UInt64, false),
+                Field::new("zone_length", DataType::UInt64, false),
+                Field::new("has_null", DataType::Boolean, false),
+                Field::new("bloom_filter_data", DataType::Binary, false).with_metadata(
+                    HashMap::from([("lance-encoding:compression".into(), "zstd".into())]),
+                ),
+            ])
+            .with_metadata(HashMap::from([
+                ("bloomfilter_item".into(), "8192".into()),
+                ("bloomfilter_probability".into(), "0.001".into()),
+            ])),
+        );
+        let mut writer = store
+            .new_index_file(BLOOMFILTER_FILENAME, summary_schema.clone())
+            .await
+            .unwrap();
+        // Fully set filters can report false positives for every value. They
+        // keep the test data compressible while exercising both legal widths.
+        let bits = vec![u8::MAX; 32 * 1024];
+        for fragment in dataset.fragments().iter() {
+            let rows = fragment.physical_rows.unwrap();
+            for start in (0..rows).step_by(64) {
+                let end = (start + 64).min(rows);
+                let length = end - start;
+                let bitsets = BinaryArray::from_iter_values((start..end).map(|row| {
+                    if fragment.id == 0 && row == 0 {
+                        &bits[..16 * 1024]
+                    } else {
+                        bits.as_slice()
+                    }
+                }));
+                let batch = RecordBatch::try_new(
+                    summary_schema.clone(),
+                    vec![
+                        Arc::new(UInt64Array::from(vec![fragment.id; length])),
+                        Arc::new(UInt64Array::from_iter_values(start as u64..end as u64)),
+                        Arc::new(UInt64Array::from(vec![1; length])),
+                        Arc::new(BooleanArray::from(vec![false; length])),
+                        Arc::new(bitsets),
+                    ],
+                )
+                .unwrap();
+                writer.write_record_batch(batch).await.unwrap();
+            }
+        }
+        let file = writer.finish().await.unwrap();
+        assert!(file.size_bytes < MAX_SOURCE_INDEX_BYTES);
+        assert!(source_working_fits(file.size_bytes, 9000, 16 * 1024 + 29));
+        assert!(!source_working_fits(file.size_bytes, 9000, 32 * 1024 + 29));
+        let uuid = segment.uuid;
+        segment.files = Some(store.enrich_table_index_files(vec![file]));
+        dataset
+            .commit_existing_index_segments("key_idx", "key", vec![segment])
+            .await
+            .unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 4500,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.fragments().len(), 2);
+        let history = dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(history.index_version, 0);
+
+        Box::pin(super::super::remap_column_index(
+            &mut dataset,
+            &["key"],
+            None,
+        ))
+        .await
+        .unwrap();
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        assert_eq!(
+            dataset
+                .load_index_by_name("key_idx")
+                .await
+                .unwrap()
+                .unwrap()
+                .uuid,
+            uuid
+        );
+        assert_eq!(
+            dataset
+                .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+                .await
+                .unwrap()
+                .unwrap()
+                .uuid,
+            history.uuid
+        );
     }
 
     #[test]
