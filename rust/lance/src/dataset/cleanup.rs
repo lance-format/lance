@@ -132,6 +132,13 @@ pub struct RemovalStats {
     /// Estimated bytes removed. Unknown file sizes and shared pack ranges can
     /// undercount the size of deleted objects.
     pub bytes_removed: u64,
+    /// True when [`Self::bytes_removed`] may be a lower bound.
+    ///
+    /// The fast path derives some sizes without an object listing: managed blob
+    /// sizes are extents inside pack files, and an expired manifest whose listing
+    /// omitted its size is counted as zero. The listing path counts exact object
+    /// sizes, so this is always false there.
+    pub bytes_removed_is_estimate: bool,
     pub old_versions: u64,
     pub data_files_removed: u64,
     pub transaction_files_removed: u64,
@@ -244,6 +251,7 @@ impl RemovalStats {
 
     fn merge(&mut self, other: &Self) {
         self.bytes_removed += other.bytes_removed;
+        self.bytes_removed_is_estimate |= other.bytes_removed_is_estimate;
         self.old_versions += other.old_versions;
         self.data_files_removed += other.data_files_removed;
         self.transaction_files_removed += other.transaction_files_removed;
