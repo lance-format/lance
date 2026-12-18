@@ -9199,8 +9199,12 @@ def test_merge_insert_native_dataset_build_side(tmp_path):
 
     native = analyze(source)
     scanner = analyze(source.scanner())
+    # Neither source is a stable snapshot and the variable-width target has no
+    # size estimate, so both plan a target build. The native source reports
+    # exact statistics, so DataFusion swaps it onto the build side.
     assert "mode=CollectLeft, join_type=Left" in native, native
-    assert "mode=Partitioned, join_type=Right" in scanner, scanner
+    # The scanner's stream reports none, so the target stays the build side.
+    assert "mode=CollectLeft, join_type=Right" in scanner, scanner
     assert "StreamingTableExec" not in native, native
     assert "StreamingTableExec" in scanner, scanner
 

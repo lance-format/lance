@@ -427,6 +427,19 @@ pub async fn analyze_plan_report_with_context(
     options: LanceExecutionOptions,
     context: Arc<TaskContext>,
 ) -> Result<ExecutionAnalysis> {
+    analyze_plan_report_with_error(plan, options, context)
+        .await
+        .map(|(analysis, _)| analysis)
+}
+
+/// [`analyze_plan_report_with_context`] that also returns the execution
+/// error itself, which the report keeps only as text, for a caller that acts
+/// on what kind of error it is.
+pub async fn analyze_plan_report_with_error(
+    plan: Arc<dyn ExecutionPlan>,
+    options: LanceExecutionOptions,
+    context: Arc<TaskContext>,
+) -> Result<(ExecutionAnalysis, Option<Error>)> {
     let plan = into_single_partition(plan);
     let memory_pool = context.memory_pool().clone();
     let captured: Arc<Mutex<Option<ExecutionDiagnostics>>> = Arc::new(Mutex::new(None));
@@ -457,20 +470,22 @@ pub async fn analyze_plan_report_with_context(
         (summary, collect_operator_metrics(plan.as_ref()))
     };
     let formatted_plan = format_plan_with_executed_operators(plan.clone(), &operators);
-    Ok(ExecutionAnalysis {
+    let error = result.err();
+    let analysis = ExecutionAnalysis {
         plan: formatted_plan,
-        outcome: if result.is_ok() {
+        outcome: if error.is_none() {
             ExecutionOutcome::Complete
         } else {
             ExecutionOutcome::Failed
         },
-        error: result.err().map(|error| error.to_string()),
+        error: error.as_ref().map(|error| error.to_string()),
         elapsed,
         pool_peak_reserved_bytes: PeakRecordingPool::from_pool(memory_pool.as_ref())
             .map(|pool| pool.max_reserved()),
         summary,
         operators,
-    })
+    };
+    Ok((analysis, error))
 }
 
 /// Analyze a plan, optionally under a caller-provided [`TaskContext`].
