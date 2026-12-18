@@ -199,8 +199,10 @@ pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
 /// ([`INDEX_MINOR_VERSIONS_KEY`]), never cleared. Writer-only: writers that do
 /// not record minor versions would drop or misstate them.
 pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
+/// The manifest has a persistent table UUID. Older writers would discard it.
+pub const FLAG_TABLE_UUID: u64 = 1 << 26;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 26;
+pub const FLAG_UNKNOWN: u64 = 1 << 27;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -248,7 +250,8 @@ pub(crate) const STICKY_READER_FLAGS: u64 = STICKY_PAIRED_FLAGS;
 pub(crate) const STICKY_WRITER_FLAGS: u64 = STICKY_PAIRED_FLAGS
     | FLAG_NON_REUSABLE_FIELD_IDS
     | FLAG_DELETION_FILE_PATHS
-    | FLAG_INDEX_MINOR_VERSIONS;
+    | FLAG_INDEX_MINOR_VERSIONS
+    | FLAG_TABLE_UUID;
 pub(crate) const COVERING_FLAGS: u64 =
     FLAG_COVERED_INDEX_METADATA | FLAG_INDEPENDENT_COVERING_FIELDS;
 
@@ -716,6 +719,9 @@ pub fn apply_feature_flags(
     if non_reusable_field_ids {
         manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
     }
+    if manifest.table_uuid.is_some() {
+        manifest.writer_feature_flags |= FLAG_TABLE_UUID;
+    }
 
     // Clustering definitions, the allocation high-water mark, and object
     // references or generic metadata on fragments all need a writer that
@@ -862,9 +868,7 @@ pub fn inherit_sticky_feature_flags(destination: &mut Manifest, source: &Manifes
     let sticky_flags = validated_sticky_paired_flags(source)?;
     validate_non_reusable_field_id_flags(source)?;
     destination.reader_feature_flags |= sticky_flags;
-    destination.writer_feature_flags |= sticky_flags
-        | (source.writer_feature_flags
-            & (FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS | FLAG_INDEX_MINOR_VERSIONS));
+    destination.writer_feature_flags |= source.writer_feature_flags & STICKY_WRITER_FLAGS;
     Ok(())
 }
 
@@ -1103,6 +1107,15 @@ pub fn has_deprecated_v2_feature_flag(writer_flags: u64) -> bool {
 /// commit path refuses to *produce* this, so seeing it on read means the
 /// manifest was written by something that did not.
 pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
+    if manifest.table_uuid.is_some_and(|uuid| uuid.is_nil())
+        || manifest.table_uuid.is_some() != (manifest.writer_feature_flags & FLAG_TABLE_UUID != 0)
+        || manifest.reader_feature_flags & FLAG_TABLE_UUID != 0
+    {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            "A non-nil table_uuid and its writer flag must occur together, without a reader flag",
+        ));
+    }
     if (manifest.reader_feature_flags ^ manifest.writer_feature_flags) & FLAG_FRAGMENT_REUSE_INDEX
         != 0
     {
@@ -1191,6 +1204,31 @@ mod tests {
     use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
     use std::collections::HashMap;
     use std::sync::Arc;
+    use uuid::Uuid;
+
+    #[rstest::rstest]
+    #[case::missing_flag(Some(Uuid::new_v4()), 0, 0)]
+    #[case::missing_uuid(None, 0, FLAG_TABLE_UUID)]
+    #[case::nil_uuid(Some(Uuid::nil()), 0, FLAG_TABLE_UUID)]
+    #[case::reader_flag(Some(Uuid::new_v4()), FLAG_TABLE_UUID, FLAG_TABLE_UUID)]
+    fn test_invalid_table_uuid_flags(
+        #[case] uuid: Option<Uuid>,
+        #[case] reader: u64,
+        #[case] writer: u64,
+    ) {
+        let mut manifest = empty_manifest();
+        manifest.table_uuid = uuid;
+        manifest.reader_feature_flags = reader;
+        manifest.writer_feature_flags = writer;
+        for result in [
+            ensure_can_read_manifest(&manifest),
+            ensure_can_write_manifest(&manifest),
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }));
+            assert!(error.to_string().contains("table_uuid"));
+        }
+    }
 
     #[rstest::rstest]
     #[case::true_("true", Some(true))]
@@ -1498,7 +1536,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 26);
+        assert_eq!(FLAG_UNKNOWN, 1 << 27);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1732,7 +1770,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert_eq!(FLAG_UNKNOWN, 1 << 26);
+        assert_eq!(FLAG_UNKNOWN, 1 << 27);
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -2639,7 +2677,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 26);
+        assert_eq!(FLAG_UNKNOWN, 1 << 27);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

@@ -66,6 +66,18 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Assign a persistent UUID when committing a staged create. Defaults to false.
+    /// Existing tables and clones keep their current or source setting.
+    ///
+    /// ```
+    /// use lance::dataset::CommitBuilder;
+    /// let _builder = CommitBuilder::new("memory://dataset").enable_table_uuid(true);
+    /// ```
+    pub fn enable_table_uuid(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.enable_table_uuid(enabled);
+        self
+    }
+
     /// Whether a dataset this commit creates uses non-reusable field IDs: a
     /// field added after another is dropped gets an ID above every ID the
     /// dataset has used.

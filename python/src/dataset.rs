@@ -2522,6 +2522,10 @@ impl Dataset {
             .collect()
     }
 
+    fn uuid(&self) -> Option<String> {
+        self.ds.uuid().map(|id| id.to_string())
+    }
+
     /// Fetches the currently checked out version of the dataset.
     fn version(&self) -> PyResult<u64> {
         Ok(self.ds.version_id())
@@ -3653,7 +3657,7 @@ impl Dataset {
 
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
-    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None))]
+    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None, enable_table_uuid = false))]
     fn commit(
         dest: PyWriteDest,
         operation: &Bound<'_, PyAny>,
@@ -3670,6 +3674,7 @@ impl Dataset {
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        enable_table_uuid: bool,
     ) -> PyResult<Self> {
         let transaction = operation
             .py()
@@ -3699,13 +3704,14 @@ impl Dataset {
             commit_timeout,
             None,
             base_store_params,
+            enable_table_uuid,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, append_idempotency_property = None, base_store_params = None, enable_table_uuid = false))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3721,6 +3727,7 @@ impl Dataset {
         commit_timeout: Option<std::time::Duration>,
         append_idempotency_property: Option<String>,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        enable_table_uuid: bool,
     ) -> PyResult<Self> {
         let base_store_params =
             crate::storage_options::base_store_params_from_options(base_store_params);
@@ -3829,6 +3836,7 @@ impl Dataset {
             .map(WriteDestination::Dataset)
             .unwrap_or_else(|| dest.as_dest());
         let mut builder = CommitBuilder::new(destination)
+            .enable_table_uuid(enable_table_uuid)
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))

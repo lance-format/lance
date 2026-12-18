@@ -900,6 +900,7 @@ def test_dataset_append(tmp_path: Path):
     # verify append works even if no dataset existed at the uri
     lance.write_dataset(table, base_dir, mode="append")
     dataset = lance.dataset(base_dir)
+    assert dataset.uuid is None
     assert dataset.to_table() == table
 
     # verify appending batches with a different schema doesn't work
@@ -4555,7 +4556,8 @@ def test_create_from_commit(tmp_path: Path, as_transaction: bool):
 
     operation = lance.LanceOperation.Overwrite(table.schema, fragments)
     transaction = lance.Transaction(0, operation) if as_transaction else operation
-    dataset = lance.LanceDataset.commit(base_dir, transaction)
+    dataset = lance.LanceDataset.commit(base_dir, transaction, enable_table_uuid=True)
+    assert isinstance(dataset.uuid, uuid.UUID)
     tbl = dataset.to_table()
     assert tbl == table
     assert len(dataset.get_fragments()) == 2
@@ -10536,8 +10538,14 @@ def test_mixed_version_mutations_preserve_data(tmp_path: Path, versions, mode):
     )
     uri = tmp_path / "dataset"
     dataset = lance.write_dataset(
-        data.slice(0, 4), uri, max_rows_per_file=2, data_storage_version=versions[0]
+        data.slice(0, 4),
+        uri,
+        max_rows_per_file=2,
+        data_storage_version=versions[0],
+        enable_table_uuid=True,
     )
+    table_uuid = dataset.uuid
+    assert isinstance(table_uuid, uuid.UUID)
     _assert_mixed_version_reads(lance.dataset(uri), data.slice(0, 4))
     dataset = lance.write_dataset(
         data.slice(4),
@@ -10605,7 +10613,9 @@ def test_mixed_version_mutations_preserve_data(tmp_path: Path, versions, mode):
         compaction_mode=mode,
     )
     assert len(dataset.get_fragments()) == 1
-    _assert_mixed_version_reads(lance.dataset(uri), expected)
+    reopened = lance.dataset(uri)
+    assert reopened.uuid == table_uuid
+    _assert_mixed_version_reads(reopened, expected)
 
 
 @pytest.mark.parametrize("copy_kind", ["shallow_clone", "deep_clone", "branch"])

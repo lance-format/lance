@@ -186,7 +186,9 @@ pub(super) async fn verify_commit_outcome(
             Ok(Some((manifest, location))) => {
                 // Only a guarded first publication can rule out a pending write
                 // at the other key before inspecting the winner there.
-                if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme) {
+                if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme)
+                    || validate_paired_feature_flags(&manifest).is_err()
+                {
                     return CommitOutcome::Unknown;
                 }
                 if keyed_append

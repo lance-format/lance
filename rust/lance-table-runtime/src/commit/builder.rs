@@ -143,6 +143,7 @@ pub struct CommitBuilder<'a> {
     artifacts: Option<CommitArtifacts>,
     index_hook: Option<Arc<dyn CommitIndexHook>>,
     use_stable_row_ids: Option<bool>,
+    enable_table_uuid: bool,
     use_non_reusable_field_ids: bool,
     enable_v2_manifest_paths: bool,
     manifest_config: ManifestBuildConfig,
@@ -183,6 +184,7 @@ impl<'a> CommitBuilder<'a> {
             artifacts: None,
             index_hook: None,
             use_stable_row_ids: None,
+            enable_table_uuid: false,
             use_non_reusable_field_ids: false,
             enable_v2_manifest_paths: true,
             manifest_config: ManifestBuildConfig::default(),
@@ -233,6 +235,18 @@ impl<'a> CommitBuilder<'a> {
     /// **Default is false.**
     pub fn use_stable_row_ids(mut self, use_stable_row_ids: bool) -> Self {
         self.use_stable_row_ids = Some(use_stable_row_ids);
+        self
+    }
+
+    /// Assign a persistent UUID on creation. Existing tables and clones keep
+    /// their current or source setting. Defaults to false.
+    ///
+    /// ```rust
+    /// use lance_table_runtime::commit::CommitBuilder;
+    /// let _builder = CommitBuilder::new("memory://dataset").enable_table_uuid(true);
+    /// ```
+    pub fn enable_table_uuid(mut self, enabled: bool) -> Self {
+        self.enable_table_uuid = enabled;
         self
     }
 
@@ -1256,6 +1270,7 @@ impl<'a> CommitBuilder<'a> {
                 metadata_cache.as_ref(),
                 session.clone(),
                 self.inherited_field_ids,
+                self.enable_table_uuid,
                 hooks,
                 Some(publication),
                 source_table,

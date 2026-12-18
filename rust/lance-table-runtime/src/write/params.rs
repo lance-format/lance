@@ -160,6 +160,10 @@ pub struct WriteParams<S> {
     /// `migrate_to_stable_row_ids` method. Default is false.
     pub enable_stable_row_ids: bool,
 
+    /// Assign a persistent UUID when creating a table. Defaults to false.
+    /// Existing tables keep their setting. Upgrade all writers before enabling this.
+    pub enable_table_uuid: bool,
+
     /// If set to true, and this is a new dataset, field IDs are never reused:
     /// a field added after another is dropped gets an ID above every ID the
     /// dataset has used, so an ID keeps naming one column for the life of the
@@ -301,6 +305,7 @@ impl<S> Default for WriteParams<S> {
             commit_handler: None,
             data_storage_version: None,
             enable_stable_row_ids: false,
+            enable_table_uuid: false,
             enable_non_reusable_field_ids: false,
             enable_v2_manifest_paths: true,
             session: None,
@@ -337,6 +342,7 @@ impl<S> WriteParams<S> {
             commit_handler: self.commit_handler,
             data_storage_version: self.data_storage_version,
             enable_stable_row_ids: self.enable_stable_row_ids,
+            enable_table_uuid: self.enable_table_uuid,
             enable_non_reusable_field_ids: self.enable_non_reusable_field_ids,
             enable_v2_manifest_paths: self.enable_v2_manifest_paths,
             session,

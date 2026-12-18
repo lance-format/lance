@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::path::{Path as FsPath, PathBuf};
 use std::process::{Child, Command};
 
+use lance_table::feature_flags::FLAG_TABLE_UUID;
 use lance_table::io::commit::InitialManifestPublication;
 
 use super::publication::{PauseNewHistory, create_local, initial_batch};
@@ -81,6 +82,7 @@ async fn local_initial_transaction_retry(
         let uri = uri.to_owned();
         let task = tokio::spawn(async move {
             CommitBuilder::new(uri.as_str())
+                .enable_table_uuid(true)
                 .enable_v2_manifest_paths(use_v2)
                 .execute_with_lifecycle(transaction, Some(hook.as_ref()))
                 .await
@@ -101,6 +103,10 @@ async fn local_initial_transaction_retry(
     );
     assert_eq!(attached_manifest_count(directory.path()), 1);
     let reopened = read_winner(uri, 1, &[11]).await;
+    let table_uuid = winner.manifest().table_uuid.unwrap();
+    assert_ne!(winner.manifest().writer_feature_flags & FLAG_TABLE_UUID, 0);
+    assert_eq!(retry.manifest().table_uuid, Some(table_uuid));
+    assert_eq!(reopened.manifest().table_uuid, Some(table_uuid));
     assert_eq!(reopened.manifest().transaction_section.is_none(), spilled);
     assert_eq!(
         reopened.read_transaction().await.unwrap().unwrap().uuid,
@@ -444,13 +450,23 @@ impl CommitHandler for AlternateSchemeThenConflict {
     }
 }
 
+#[rstest::rstest]
+#[case::alternate_scheme(Arc::new(AlternateSchemeThenConflict), false)]
+#[case::missing_table_uuid(Arc::new(ConflictHandler {
+    conflict: InjectedConflict::MissingTableUuid,
+    ..Default::default()
+}), true)]
 #[tokio::test]
-async fn local_initial_custom_conflict_keeps_the_published_files() {
+async fn local_initial_custom_conflict_keeps_the_published_files(
+    #[case] handler: Arc<dyn CommitHandler>,
+    #[case] missing_uuid: bool,
+) {
     let directory = tempfile::tempdir().unwrap();
     let uri = directory.path().to_str().unwrap();
     let error = InsertBuilder::new(uri)
         .with_params(&WriteParams {
-            commit_handler: Some(Arc::new(AlternateSchemeThenConflict)),
+            commit_handler: Some(handler),
+            enable_table_uuid: missing_uuid,
             enable_v2_manifest_paths: true,
             ..Default::default()
         })
@@ -458,8 +474,13 @@ async fn local_initial_custom_conflict_keeps_the_published_files() {
         .await
         .unwrap_err();
     assert!(error.is_commit_status_unknown(), "{error}");
-    let reopened = read_winner(uri, 1, &[11]).await;
-    assert!(reopened.read_transaction().await.unwrap().is_some());
+    if missing_uuid {
+        let error = Table::open(uri).await.unwrap_err();
+        assert!(error.to_string().contains("table_uuid"), "{error}");
+    } else {
+        let reopened = read_winner(uri, 1, &[11]).await;
+        assert!(reopened.read_transaction().await.unwrap().is_some());
+    }
     assert_eq!(attached_manifest_count(directory.path()), 1);
     assert_eq!(
         fs::read_dir(directory.path().join("_transactions"))
