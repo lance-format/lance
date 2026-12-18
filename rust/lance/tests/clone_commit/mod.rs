@@ -221,3 +221,32 @@ async fn clone_commit_rejects_existing_destination(
         target_batch
     );
 }
+
+#[tokio::test]
+async fn shallow_clone_io_stats_include_base_reads() -> Result<()> {
+    let source = TempStrDir::default();
+    let target = TempStrDir::default();
+    let batch = record_batch!(("id", Int32, [1, 2, 3, 4]))?;
+    let mut ds = InsertBuilder::new(source.as_str())
+        .with_params(&WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await?;
+    ds.shallow_clone(target.as_str(), ds.version_id(), None)
+        .await?;
+    drop(ds);
+    let clone = Dataset::open(target.as_str()).await?;
+    clone.io_stats_incremental();
+    let rows = clone.take(&[0, 3], clone.schema().clone()).await?;
+    assert_eq!(rows.num_rows(), 2);
+    let snapshot = clone.io_stats_snapshot();
+    let delta = clone.io_stats_incremental();
+    assert!(snapshot.read_iops > 0 && snapshot.read_bytes > 0);
+    assert_eq!(delta.read_iops, snapshot.read_iops);
+    assert_eq!(delta.read_bytes, snapshot.read_bytes);
+    let reset = clone.io_stats_incremental();
+    assert_eq!((reset.read_iops, reset.read_bytes), (0, 0));
+    Ok(())
+}

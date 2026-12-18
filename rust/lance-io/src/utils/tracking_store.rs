@@ -415,6 +415,20 @@ pub struct IoStats {
     pub requests: Vec<IoRequestRecord>,
 }
 
+impl std::ops::AddAssign for IoStats {
+    fn add_assign(&mut self, other: Self) {
+        self.read_iops += other.read_iops;
+        self.read_bytes += other.read_bytes;
+        self.write_iops += other.write_iops;
+        self.written_bytes += other.written_bytes;
+        #[cfg(feature = "test-util")]
+        {
+            self.num_stages += other.num_stages;
+            self.requests.extend(other.requests);
+        }
+    }
+}
+
 /// Assertions on IO statistics.
 /// assert_io_eq!(io_stats, read_iops, 1);
 /// assert_io_eq!(io_stats, write_iops, 0, "should be no writes");
