@@ -565,12 +565,14 @@ impl DirectoryNamespace {
     }
 
     pub(super) fn object_store_path_from_uri(&self, uri: &str) -> Result<Path> {
-        let registry = self
-            .session
+        ObjectStore::extract_path_from_uri(self.store_registry(), uri)
+    }
+
+    fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
+        self.session
             .as_ref()
             .map(|session| session.store_registry())
-            .unwrap_or_else(|| Arc::new(ObjectStoreRegistry::default()));
-        ObjectStore::extract_path_from_uri(registry, uri)
+            .unwrap_or_else(|| Arc::new(ObjectStoreRegistry::default()))
     }
 
     /// Normalize and validate a branch selector: `None`, empty, and `main` mean
@@ -769,16 +771,22 @@ impl DirectoryNamespace {
 
     /// Get the object store path for a table (relative to base_path)
     pub(super) fn table_path(&self, table_name: &str) -> Path {
-        // Derive the path through the store's provider, as the writer does, so it
-        // names the directory the table was written to on every store. Joining
-        // the name directly would percent-encode characters such as `[`, `~` or
-        // non-ASCII letters, which the local and cloud providers keep as written.
-        // `construct_full_uri` encodes the name as one URI segment, so a `?` or
-        // `#` that manifest mode accepts stays part of the path.
+        // Derive the directory name through the store's provider, as the writer
+        // does, so it names the directory the table was written to on every
+        // store. Joining the name directly would percent-encode characters such
+        // as `[`, `~` or non-ASCII letters, which the local and cloud providers
+        // keep as written. `construct_full_uri` encodes the name as one URI
+        // segment, so a `?` or `#` that manifest mode accepts stays part of the
+        // path. The name is joined to `base_path`, not to the resolved root,
+        // which moves with the current directory when the root is relative.
         let dir_name = format!("{}.lance", table_name);
-        manifest::ManifestNamespace::construct_full_uri(&self.root, &dir_name)
-            .and_then(|uri| self.object_store_path_from_uri(&uri))
-            .unwrap_or_else(|_| self.base_path.clone().join(dir_name.as_str()))
+        manifest::ManifestNamespace::provider_path_under_base(
+            self.store_registry(),
+            &self.root,
+            &self.base_path,
+            &dir_name,
+        )
+        .unwrap_or_else(|_| self.base_path.clone().join(dir_name.as_str()))
     }
 
     /// Get the reserved file path for a table

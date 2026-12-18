@@ -767,6 +767,42 @@ async fn test_table_name_with_path_escaped_characters(
     }
 }
 
+/// A relative root resolves against the current directory each time it is
+/// read. Pointing `root` at another relative path after the build stands in
+/// for a change of directory: a table's path, which drop deletes, must stay
+/// under the base path captured when the namespace was built.
+#[rstest]
+#[case::local(false, "t[1].lance")]
+#[case::in_memory(true, "t%5B1%5D.lance")]
+#[tokio::test]
+async fn test_table_path_stays_under_build_time_base_path(
+    #[case] in_memory: bool,
+    #[case] expected_dir: &str,
+) {
+    let temp_dir = TempStdDir::default();
+    let root = if in_memory {
+        "memory:///catalog"
+    } else {
+        temp_dir.to_str().unwrap()
+    };
+    let mut namespace = DirectoryNamespaceBuilder::new(root)
+        .session(Arc::new(Session::default()))
+        .build()
+        .await
+        .unwrap();
+    let base_path = namespace.base_path.clone();
+    namespace.root = if in_memory {
+        "memory:///elsewhere".to_string()
+    } else {
+        "elsewhere/catalog".to_string()
+    };
+
+    assert_eq!(
+        namespace.table_path("t[1]"),
+        Path::parse(format!("{base_path}/{expected_dir}")).unwrap()
+    );
+}
+
 #[tokio::test]
 async fn test_drop_nonexistent_table() {
     let (namespace, _temp_dir) = create_test_namespace().await;
