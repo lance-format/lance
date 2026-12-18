@@ -2516,52 +2516,43 @@ fn test_empty_key_assertion_and_key_schema_evolution_conflicts() {
     );
 }
 
-#[test]
-fn test_aba_deletion_cycle_conflicts_via_modified_deletions() {
-    let read = table();
-    let v1_delete_frag0 = |at: &Manifest| -> Operation {
-        let mut deleted = at.fragments[0].clone();
-        deleted.deletion_file = Some(deletion_file(1));
-        Operation::Delete {
-            updated_fragments: vec![deleted],
-            deleted_fragment_ids: vec![],
-            predicate: String::new(),
-        }
-    };
-    let restore_frag0 = |at: &Manifest| -> Operation {
-        let mut restored = at.fragments[0].clone();
-        restored.deletion_file = None;
-        Operation::Delete {
-            updated_fragments: vec![restored],
-            deleted_fragment_ids: vec![],
-            predicate: String::new(),
-        }
-    };
+fn v1_delete_frag0(at: &Manifest, df: Option<DeletionFile>) -> Operation {
+    let mut frag = at.fragments[0].clone();
+    frag.deletion_file = df;
+    Operation::Delete {
+        updated_fragments: vec![frag],
+        deleted_fragment_ids: vec![],
+        predicate: String::new(),
+    }
+}
 
-    // Pending V2 SetDeletionFile over fragment 0 sees an intermediate SetDeletionFile -> restore cycle.
+#[test]
+fn test_aba_deletion_cycle_conflicts() {
+    let read = table();
+    let set_frag0 = |at: &Manifest| v1_delete_frag0(at, Some(deletion_file(1)));
+    let restore_frag0 = |at: &Manifest| v1_delete_frag0(at, None);
+
     let v2_pending = delete_rows(0);
     let Verdict::Conflict(v2_conflict) =
         verdict_over(&read, &v2_pending, &[|_| delete_rows(0), restore_frag0])
     else {
-        panic!("V2 SetDeletionFile must conflict on ABA deletion cycle");
+        panic!("expected conflict on V2 delete -> V1 restore cycle");
     };
     assert_eq!(
         v2_conflict.cause,
         ConflictCause::Changed(Part::Deletions(0))
     );
 
-    // Pending V2 SetDeletionFile over fragment 0 also sees a V1 Delete -> V1 restore cycle.
     let Verdict::Conflict(v1_aba_conflict) =
-        verdict_over(&read, &v2_pending, &[v1_delete_frag0, restore_frag0])
+        verdict_over(&read, &v2_pending, &[set_frag0, restore_frag0])
     else {
-        panic!("V2 SetDeletionFile must conflict on V1 delete -> V1 restore ABA cycle");
+        panic!("expected conflict on V1 delete -> V1 restore cycle");
     };
     assert_eq!(
         v1_aba_conflict.cause,
         ConflictCause::Changed(Part::Deletions(0))
     );
 
-    // Pending V1 Update restating fragment 0 also sees the ABA deletion cycle.
     let v1_pending = Operation::Update {
         removed_fragment_ids: vec![],
         updated_fragments: vec![read.fragments[0].clone()],
@@ -2577,15 +2568,14 @@ fn test_aba_deletion_cycle_conflicts_via_modified_deletions() {
     let Verdict::Conflict(v1_conflict) =
         verdict_over(&read, &v1_pending, &[|_| delete_rows(0), restore_frag0])
     else {
-        panic!("V1 Update restating fragment 0 must conflict on ABA deletion cycle");
+        panic!("expected conflict for V1 Update over ABA deletion cycle");
     };
     assert_eq!(
         v1_conflict.cause,
         ConflictCause::Changed(Part::Deletions(0))
     );
 
-    // Non-conflict guarantees:
-    // 1. Pending V2 SetDeletionFile(0) commutes with a committed V1 column-only RewriteColumns update.
+    // Column-only rewrites still commute with deletion changes on the same fragment.
     let v1_col_only = |at: &Manifest| -> Operation {
         let mut updated = at.fragments[0].clone();
         updated.files[1].path = "c-v1-reencoded-0.lance".into();
@@ -2606,10 +2596,40 @@ fn test_aba_deletion_cycle_conflicts_via_modified_deletions() {
         verdict_over(&read, &delete_rows(0), &[v1_col_only]),
         Verdict::Compatible(_)
     ));
-
-    // 2. Pending V2 column-only rewrite commutes over an ABA deletion cycle on the same fragment.
     assert!(matches!(
         verdict_over(&read, &reencode_c(0), &[|_| delete_rows(0), restore_frag0]),
+        Verdict::Compatible(_)
+    ));
+}
+
+#[test]
+fn test_merge_aba_deletion_cycle_conflicts() {
+    fn merge_frag0(at: &Manifest, df: Option<DeletionFile>) -> Operation {
+        let mut fragments = (*at.fragments).clone();
+        fragments[0].deletion_file = df;
+        Operation::Merge {
+            fragments,
+            schema: at.schema.clone(),
+            preserves_nullability: true,
+        }
+    }
+
+    let read = table();
+    let Verdict::Conflict(conflict) = verdict_over(
+        &read,
+        &delete_rows(0),
+        &[
+            |at| merge_frag0(at, Some(deletion_file(1))),
+            |at| merge_frag0(at, None),
+        ],
+    ) else {
+        panic!("expected conflict on Merge ABA deletion cycle");
+    };
+    assert_eq!(conflict.cause, ConflictCause::Changed(Part::Deletions(0)));
+
+    // A Merge that leaves deletion_file unchanged still commutes with SetDeletionFile.
+    assert!(matches!(
+        verdict_over(&read, &delete_rows(0), &[|at| merge_frag0(at, None)]),
         Verdict::Compatible(_)
     ));
 }

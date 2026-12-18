@@ -1184,10 +1184,24 @@ async fn test_staged_update_partial_rewrite_of_earlier_local_update_fragment() {
     }
 }
 
+async fn restore_fragment(dataset: Dataset, original: lance_table::format::Fragment) -> Dataset {
+    let restore = crate::dataset::transaction::Transaction::new(
+        dataset.version().version,
+        crate::dataset::transaction::Operation::Delete {
+            updated_fragments: vec![original],
+            deleted_fragment_ids: vec![],
+            predicate: String::new(),
+        },
+        None,
+    );
+    CommitBuilder::new(Arc::new(dataset))
+        .execute(restore)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn test_mixed_v1_update_conflicts_on_v2_delete_then_v1_undelete() {
-    use crate::dataset::transaction::{Operation, Transaction};
-
     let dir = TempStrDir::default();
     let mut dataset = InsertBuilder::new(dir.as_str())
         .execute(vec![kv_batch(&[
@@ -1198,7 +1212,7 @@ async fn test_mixed_v1_update_conflicts_on_v2_delete_then_v1_undelete() {
         .await
         .unwrap();
     let read = Arc::new(dataset.clone());
-    let original_fragment = read.fragments()[0].clone();
+    let original = read.fragments()[0].clone();
 
     let staged = MergeInsertBuilder::try_new(read.clone(), vec!["id".into()])
         .unwrap()
@@ -1210,25 +1224,10 @@ async fn test_mixed_v1_update_conflicts_on_v2_delete_then_v1_undelete() {
         .unwrap();
     let affected = staged.affected_rows.unwrap();
 
-    // v2: V2 staged delete deletes row id = 1 (same row MergeInsert matched).
     let mut v2_del = dataset.begin_experimental_transaction().await.unwrap();
     assert_eq!(v2_del.delete("id = 1").await.unwrap(), 1);
     dataset = v2_del.commit().await.unwrap();
-
-    // v3: V1 Delete restores fragment 0's original deletion_file (None), creating an ABA cycle.
-    let restore = Transaction::new(
-        dataset.version().version,
-        Operation::Delete {
-            updated_fragments: vec![original_fragment],
-            deleted_fragment_ids: vec![],
-            predicate: String::new(),
-        },
-        None,
-    );
-    CommitBuilder::new(Arc::new(dataset))
-        .execute(restore)
-        .await
-        .unwrap();
+    restore_fragment(dataset, original).await;
 
     let err = CommitBuilder::new(read)
         .with_affected_rows(affected)
@@ -1238,14 +1237,15 @@ async fn test_mixed_v1_update_conflicts_on_v2_delete_then_v1_undelete() {
         .unwrap_err();
     assert!(
         matches!(err, Error::RetryableCommitConflict { .. }),
-        "expected RetryableCommitConflict on mixed V2 delete -> V1 undelete ABA cycle, got {err}"
+        "expected RetryableCommitConflict, got {err}"
     );
 }
 
+#[rstest]
+#[case::v2_delete(true)]
+#[case::v1_delete(false)]
 #[tokio::test]
-async fn test_v2_delete_conflicts_on_v2_delete_then_v1_undelete() {
-    use crate::dataset::transaction::{Operation, Transaction};
-
+async fn test_v2_delete_conflicts_on_delete_then_v1_undelete(#[case] use_v2_delete: bool) {
     let dir = TempStrDir::default();
     let mut dataset = InsertBuilder::new(dir.as_str())
         .execute(vec![kv_batch(&[
@@ -1254,31 +1254,19 @@ async fn test_v2_delete_conflicts_on_v2_delete_then_v1_undelete() {
         ])])
         .await
         .unwrap();
-    let original_fragment = dataset.fragments()[0].clone();
+    let original = dataset.fragments()[0].clone();
 
-    // Pending V2 delete staged from v1.
     let mut pending = dataset.begin_experimental_transaction().await.unwrap();
     assert_eq!(pending.delete("id = 1").await.unwrap(), 1);
 
-    // v2: concurrent V2 delete on fragment 0.
-    let mut v2_del = dataset.begin_experimental_transaction().await.unwrap();
-    assert_eq!(v2_del.delete("id = 1").await.unwrap(), 1);
-    dataset = v2_del.commit().await.unwrap();
-
-    // v3: V1 restore back to deletion_file = None (ABA cycle on fragment 0).
-    let restore = Transaction::new(
-        dataset.version().version,
-        Operation::Delete {
-            updated_fragments: vec![original_fragment],
-            deleted_fragment_ids: vec![],
-            predicate: String::new(),
-        },
-        None,
-    );
-    CommitBuilder::new(Arc::new(dataset))
-        .execute(restore)
-        .await
-        .unwrap();
+    if use_v2_delete {
+        let mut v2_del = dataset.begin_experimental_transaction().await.unwrap();
+        assert_eq!(v2_del.delete("id = 1").await.unwrap(), 1);
+        dataset = v2_del.commit().await.unwrap();
+    } else {
+        dataset.delete("id = 1").await.unwrap();
+    }
+    restore_fragment(dataset, original).await;
 
     let err = pending
         .commit_with()
@@ -1288,62 +1276,12 @@ async fn test_v2_delete_conflicts_on_v2_delete_then_v1_undelete() {
         .unwrap_err();
     assert!(
         matches!(err, Error::RetryableCommitConflict { .. }),
-        "expected RetryableCommitConflict on V2 ABA deletion cycle, got {err}"
-    );
-}
-
-#[tokio::test]
-async fn test_v2_delete_conflicts_on_v1_delete_then_v1_undelete() {
-    use crate::dataset::transaction::{Operation, Transaction};
-
-    let dir = TempStrDir::default();
-    let mut dataset = InsertBuilder::new(dir.as_str())
-        .execute(vec![kv_batch(&[
-            (0, Some("zero"), Some(0)),
-            (1, Some("one"), Some(1)),
-        ])])
-        .await
-        .unwrap();
-    let original_fragment = dataset.fragments()[0].clone();
-
-    // Pending V2 delete staged from v1.
-    let mut pending = dataset.begin_experimental_transaction().await.unwrap();
-    assert_eq!(pending.delete("id = 1").await.unwrap(), 1);
-
-    // v2: concurrent V1 delete on fragment 0.
-    dataset.delete("id = 1").await.unwrap();
-
-    // v3: V1 restore back to deletion_file = None (ABA cycle on fragment 0).
-    let restore = Transaction::new(
-        dataset.version().version,
-        Operation::Delete {
-            updated_fragments: vec![original_fragment],
-            deleted_fragment_ids: vec![],
-            predicate: String::new(),
-        },
-        None,
-    );
-    CommitBuilder::new(Arc::new(dataset))
-        .execute(restore)
-        .await
-        .unwrap();
-
-    let err = pending
-        .commit_with()
-        .with_max_retries(0)
-        .execute()
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, Error::RetryableCommitConflict { .. }),
-        "expected RetryableCommitConflict on V1->V1 ABA deletion cycle, got {err}"
+        "expected RetryableCommitConflict, got {err}"
     );
 }
 
 #[tokio::test]
 async fn test_disjoint_v1_update_commutes_over_v1_delete_undelete_and_v2_append() {
-    use crate::dataset::transaction::{Operation, Transaction};
-
     let dir = TempStrDir::default();
     let mut dataset = InsertBuilder::new(dir.as_str())
         .execute(vec![kv_batch(&[
@@ -1354,7 +1292,7 @@ async fn test_disjoint_v1_update_commutes_over_v1_delete_undelete_and_v2_append(
         .await
         .unwrap();
     let read = Arc::new(dataset.clone());
-    let original_fragment = read.fragments()[0].clone();
+    let original = read.fragments()[0].clone();
 
     let staged = MergeInsertBuilder::try_new(read.clone(), vec!["id".into()])
         .unwrap()
@@ -1366,23 +1304,10 @@ async fn test_disjoint_v1_update_commutes_over_v1_delete_undelete_and_v2_append(
         .unwrap();
     let affected = staged.affected_rows.unwrap();
 
-    // v2: V1 delete removes disjoint row id = 0.
     dataset.delete("id = 0").await.unwrap();
-    // v3: V1 restore brings fragment 0 back to deletion_file = None.
-    let restore = Transaction::new(
-        dataset.version().version,
-        Operation::Delete {
-            updated_fragments: vec![original_fragment],
-            deleted_fragment_ids: vec![],
-            predicate: String::new(),
-        },
-        None,
-    );
-    dataset = CommitBuilder::new(Arc::new(dataset))
-        .execute(restore)
-        .await
-        .unwrap();
-    // v4: Unrelated V2 CompositeOperation append puts a CompositeOperation in the commit window.
+    dataset = restore_fragment(dataset, original).await;
+
+    // Unrelated CompositeOperation puts a V2 commit in the rebase window.
     let mut tx_append = dataset.begin_experimental_transaction().await.unwrap();
     tx_append
         .append(vec![kv_batch(&[(3, Some("three"), Some(3))])])

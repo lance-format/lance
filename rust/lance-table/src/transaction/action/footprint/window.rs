@@ -29,9 +29,7 @@ pub struct Window<'a> {
     /// Committed fields any commit in the window removed. One may be back in
     /// the latest schema under the same id, reused by a field added since.
     removed_fields: HashSet<i32>,
-    /// Union of `did.modified_deletions` across `committed`, built lazily on
-    /// first `Part::Deletions` check so writes that never check deletions pay
-    /// nothing.
+    /// Committed fragments whose deletion file changed in the window.
     modified_deletions: OnceLock<HashSet<u64>>,
     /// How many fragments the check looked up, so a test can pin that the
     /// cost follows what the transactions touch rather than the table.

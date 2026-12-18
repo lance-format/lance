@@ -154,7 +154,7 @@ struct Did {
     /// The (fragment, field) pairs it wrote new base values for, which
     /// tombstone every overlay on them as they land.
     superseded_overlays: HashSet<(u64, i32)>,
-    /// Committed fragments whose deletion file was set, modified, or removed.
+    /// Committed fragments whose deletion file changed.
     modified_deletions: HashSet<u64>,
     /// Committed fields it removed from the schema.
     removed_fields: HashSet<i32>,

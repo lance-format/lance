@@ -41,7 +41,7 @@ impl Footprint {
             } => {
                 for fragment in updated_fragments {
                     footprint.restate_with_deletions_added(fragment.id);
-                    footprint.record_deletion_change(read, fragment);
+                    footprint.record_deletion_change(read.fragment_by_id(fragment.id), fragment);
                 }
                 for fragment in deleted_fragment_ids {
                     footprint.remove_fragment(*fragment);
@@ -67,7 +67,7 @@ impl Footprint {
                 }
                 for fragment in updated_fragments {
                     footprint.restate_with_deletions_added(fragment.id);
-                    footprint.record_deletion_change(read, fragment);
+                    footprint.record_deletion_change(read.fragment_by_id(fragment.id), fragment);
                     if moves_rows {
                         footprint.relocate_rows_out_of(fragment.id);
                     }
@@ -192,6 +192,9 @@ impl Footprint {
                 footprint.add_required_column();
                 footprint.tightenings(&read.schema, schema);
                 let (merged, added) = split_merged(fragments, read);
+                for (fragment, was) in &merged {
+                    footprint.record_deletion_change(Some(was), fragment);
+                }
                 footprint.append(&added);
                 footprint
                     .did
@@ -226,11 +229,8 @@ impl Footprint {
         self.touch(Part::Deletions(fragment));
     }
 
-    fn record_deletion_change(&mut self, read: &Manifest, fragment: &Fragment) {
-        if read
-            .fragment_by_id(fragment.id)
-            .is_none_or(|before| before.deletion_file != fragment.deletion_file)
-        {
+    fn record_deletion_change(&mut self, before: Option<&Fragment>, fragment: &Fragment) {
+        if before.is_none_or(|before| before.deletion_file != fragment.deletion_file) {
             self.did.modified_deletions.insert(fragment.id);
         }
     }
