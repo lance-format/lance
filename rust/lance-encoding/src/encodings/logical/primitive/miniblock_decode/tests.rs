@@ -69,6 +69,7 @@ use super::{
 
 mod dictionary_and_bitpacking;
 mod scheduling_and_levels;
+mod single_fixed;
 
 #[rstest]
 fn test_fsl_value_plane_stored_allocations(

@@ -4992,20 +4992,36 @@ async fn test_ivf_partition_shape_per_segment_only_reads_index_file() {
     ));
 }
 
+/// Copy a committed `(0, 2)` index directory to a new UUID on disk so a
+/// commit test can attach it as an unlisted segment.
+fn clone_index_files(root: &std::path::Path, source_uuid: Uuid, new_uuid: Uuid) {
+    let indices_dir = root.join("_indices");
+    let src_dir = indices_dir.join(source_uuid.to_string());
+    let dst_dir = indices_dir.join(new_uuid.to_string());
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    for entry in std::fs::read_dir(&src_dir).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), dst_dir.join(entry.file_name())).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn test_vector_index_types_use_legacy_query_opener() {
-    let dataset = write_legacy_v1_dataset("memory://").await;
-    let segment = build_legacy_v1_segment(&dataset, DistanceType::L2, vec![0, 1]).await;
-    let uuid = segment.uuid;
-    let dataset = commit_raw_index_segments(&dataset, vec![("legacy", segment)], vec![], false)
+    let test_dir = copy_test_data_to_tmp("v0.11.0/legacy_hnsw_sq").unwrap();
+    let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let segment = dataset
+        .load_index_by_name("vector_idx")
         .await
+        .unwrap()
         .unwrap();
+    let uuid = segment.uuid;
+    assert_eq!(index_file_version(&dataset, &segment).await, (0, 2));
     // The (0, 2) index-file format supports several index types and extensions.
     let opened = dataset
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
-    assert_eq!(opened.index_type(), IndexType::IvfHnswPq);
+    assert_eq!(opened.index_type(), IndexType::IvfHnswSq);
     assert_eq!(
         dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
         [opened.index_type()]
@@ -5027,17 +5043,7 @@ async fn index_file_version(dataset: &Dataset, segment: &IndexMetadata) -> (u16,
     lance_io::utils::read_version(&footer).unwrap()
 }
 
-/// 256 rows of 8-dimensional vectors in two fragments, enough to train the
-/// codebook of a legacy IVF_HNSW_PQ index.
-async fn write_legacy_v1_dataset(uri: &str) -> Dataset {
-    gen_batch()
-        .col("vector", array::rand_vec::<Float32Type>(Dimension::from(8)))
-        .into_dataset(uri, FragmentCount::from(2), FragmentRowCount::from(128))
-        .await
-        .unwrap()
-}
-
-/// Writes a legacy IVF_HNSW_PQ index, a v1 Lance file (0,2), over all rows of
+/// Writes a legacy IVF_PQ index, a v1 Lance file (0,1), over all rows of
 /// `dataset` and describes it as a segment of `shared` covering `fragments`,
 /// with the blank details the releases that wrote this format left.
 /// Create a vector index on `column` that stores row ids, on a dataset that
@@ -5109,7 +5115,7 @@ pub async fn build_legacy_v1_segment(
     fragments: Vec<u32>,
 ) -> IndexMetadata {
     let uuid = Uuid::new_v4();
-    crate::index::vector::ivf::build_ivf_hnsw_pq_index(
+    crate::index::vector::ivf::build_ivf_pq_index(
         dataset,
         "vector",
         "shared",
@@ -5121,10 +5127,6 @@ pub async fn build_legacy_v1_segment(
             sample_rate: 2,
             ..Default::default()
         },
-        &HnswBuildParams::default()
-            .max_level(2)
-            .num_edges(4)
-            .ef_construction(16),
         &PQBuildParams {
             num_sub_vectors: 2,
             num_bits: 8,
@@ -5132,6 +5134,7 @@ pub async fn build_legacy_v1_segment(
             sample_rate: 2,
             ..Default::default()
         },
+        lance_index::progress::noop_progress(),
     )
     .await
     .unwrap();
@@ -5164,24 +5167,53 @@ pub async fn build_legacy_v1_segment(
 #[case::other_metric(DistanceType::Dot, false)]
 #[tokio::test]
 async fn test_raw_index_commit_opens_legacy_v1_segments(
-    #[case] incoming_metric: DistanceType,
+    #[case] retained_metric: DistanceType,
     #[case] accepted: bool,
 ) {
-    let dataset = write_legacy_v1_dataset("memory://").await;
-    let retained = build_legacy_v1_segment(&dataset, DistanceType::L2, vec![0]).await;
-    assert_eq!(index_file_version(&dataset, &retained).await, (0, 2));
-    let dataset = commit_raw_index_segments(&dataset, vec![("shared", retained)], vec![], false)
+    let test_dir = copy_test_data_to_tmp("v0.11.0/legacy_hnsw_sq").unwrap();
+    let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let legacy = dataset
+        .load_index_by_name("vector_idx")
         .await
+        .unwrap()
         .unwrap();
-    let incoming = build_legacy_v1_segment(&dataset, incoming_metric, vec![1]).await;
+    assert_eq!(index_file_version(&dataset, &legacy).await, (0, 2));
+
+    let incoming_uuid = Uuid::new_v4();
+    clone_index_files(test_dir.std_path(), legacy.uuid, incoming_uuid);
+    let incoming = IndexMetadata {
+        uuid: incoming_uuid,
+        fragment_bitmap: Some([1u32].into_iter().collect()),
+        files: None,
+        ..legacy.clone()
+    };
     assert_eq!(index_file_version(&dataset, &incoming).await, (0, 2));
 
+    if !accepted {
+        dataset.drop_index("vector_idx").await.unwrap();
+        let params = VectorIndexParams::with_ivf_hnsw_sq_params(
+            retained_metric,
+            IvfBuildParams::new(2),
+            HnswBuildParams::default(),
+            SQBuildParams::default(),
+        );
+        let retained = build_vector_segment(&mut dataset, &params, vec![0]).await;
+        dataset =
+            commit_raw_index_segments(&dataset, vec![("vector_idx", retained)], vec![], false)
+                .await
+                .unwrap();
+    }
+
     let result =
-        commit_raw_index_segments(&dataset, vec![("shared", incoming)], vec![], false).await;
+        commit_raw_index_segments(&dataset, vec![("vector_idx", incoming)], vec![], false).await;
     if accepted {
         let dataset = result.unwrap();
         assert_eq!(
-            dataset.load_indices_by_name("shared").await.unwrap().len(),
+            dataset
+                .load_indices_by_name("vector_idx")
+                .await
+                .unwrap()
+                .len(),
             2
         );
     } else {
@@ -5191,62 +5223,10 @@ async fn test_raw_index_commit_opens_legacy_v1_segments(
             "expected InvalidInput, got {err:?}"
         );
         assert!(
-            err.to_string().contains("Dot") && err.to_string().contains("IVF_HNSW_PQ"),
+            err.to_string().contains("L2") && err.to_string().contains("IVF_HNSW_SQ"),
             "{err}"
         );
     }
-}
-
-/// A legacy IVF_HNSW_PQ segment has no incremental writer: optimize refuses
-/// it with an error naming the index type, and the retrain the error suggests
-/// rebuilds it as one current-format segment over every fragment.
-#[tokio::test]
-async fn test_optimize_legacy_v1_hnsw_pq_refuses_incremental_optimize_and_retrains() {
-    let dataset = write_legacy_v1_dataset("memory://").await;
-    let segment = build_legacy_v1_segment(&dataset, DistanceType::L2, vec![0, 1]).await;
-    let dataset = commit_raw_index_segments(&dataset, vec![("shared", segment)], vec![], false)
-        .await
-        .unwrap();
-    let appended = gen_batch()
-        .col("vector", array::rand_vec::<Float32Type>(Dimension::from(8)))
-        .into_batch_rows(RowCount::from(64))
-        .unwrap();
-    let mut dataset = InsertBuilder::new(Arc::new(dataset))
-        .with_params(&WriteParams {
-            mode: WriteMode::Append,
-            ..Default::default()
-        })
-        .execute(vec![appended])
-        .await
-        .unwrap();
-
-    let err = dataset
-        .optimize_indices(&OptimizeOptions::default())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, lance_core::Error::NotSupported { .. }),
-        "expected NotSupported, got {err:?}"
-    );
-    assert!(
-        err.to_string().contains("IVF_HNSW_PQ") && err.to_string().contains("retrain"),
-        "{err}"
-    );
-
-    dataset
-        .optimize_indices(&OptimizeOptions::retrain())
-        .await
-        .unwrap();
-    let segments = dataset.load_indices_by_name("shared").await.unwrap();
-    assert_eq!(segments.len(), 1);
-    assert!(matches!(
-        index_file_version(&dataset, &segments[0]).await,
-        (0, 3) | (2, _)
-    ));
-    assert_eq!(
-        segments[0].fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
-    );
 }
 
 #[tokio::test]

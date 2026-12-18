@@ -69,6 +69,12 @@ pub(crate) fn timeout_error(retry_timeout: Duration, attempts: u32) -> Error {
     ))
 }
 
+/// Derive slot width in milliseconds, leaving room for competing writes to finish.
+pub(crate) fn slot_backoff_unit(first_attempt: Duration) -> u32 {
+    // A sub-millisecond attempt must still leave distinct slots to choose from.
+    u32::try_from((first_attempt.as_millis() * 11 / 10).max(1)).unwrap_or(u32::MAX)
+}
+
 pub(crate) fn maybe_timeout<T>(
     attempt: u32,
     start: Instant,
@@ -188,7 +194,7 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
                     // We pass the first attempt's time to the backoff so it's used
                     // as the unit for backoff time slots.
                     // See SlotBackoff implementation for more details on how this works.
-                    backoff = backoff.with_unit((start.elapsed().as_millis() * 11 / 10) as u32);
+                    backoff = backoff.with_unit(slot_backoff_unit(start.elapsed()));
                 }
 
                 let sleep_fut = tokio::time::sleep(backoff.next_backoff());
@@ -227,5 +233,15 @@ mod tests {
     #[case::nan(Some("NaN"), DEFAULT_COMMIT_RETRY_TIMEOUT)]
     fn test_parse_commit_retry_timeout(#[case] raw: Option<&str>, #[case] expected: Duration) {
         assert_eq!(parse_commit_retry_timeout(raw), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::zero(Duration::ZERO, 1)]
+    #[case::sub_millisecond(Duration::from_micros(999), 1)]
+    #[case::one_millisecond(Duration::from_millis(1), 1)]
+    #[case::contention_buffer(Duration::from_millis(10), 11)]
+    #[case::saturated(Duration::MAX, u32::MAX)]
+    fn test_slot_backoff_unit(#[case] elapsed: Duration, #[case] expected: u32) {
+        assert_eq!(slot_backoff_unit(elapsed), expected);
     }
 }
