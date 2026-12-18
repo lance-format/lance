@@ -3,6 +3,8 @@
 
 use super::*;
 
+use lance_io::object_store::ObjectStoreProvider;
+
 mod table_stats;
 
 #[tokio::test]
@@ -727,6 +729,77 @@ async fn test_table_path_stays_under_build_time_base_path(
         namespace.table_path("t[1]"),
         Path::parse(format!("{base_path}/{expected_dir}")).unwrap()
     );
+}
+
+/// Moves the working directory the first time a path is extracted, the way
+/// another thread's `chdir` could land between two resolutions of a relative
+/// root.
+#[derive(Debug)]
+struct ChdirOnFirstExtractProvider {
+    next_dir: std::path::PathBuf,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ObjectStoreProvider for ChdirOnFirstExtractProvider {
+    async fn new_store(&self, url: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+        ObjectStoreProvider::new_store(&FileStoreProvider, url, params).await
+    }
+
+    fn extract_path(&self, url: &Url) -> Result<Path> {
+        let path = ObjectStoreProvider::extract_path(&FileStoreProvider, url)?;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            std::env::set_current_dir(&self.next_dir).unwrap();
+        }
+        Ok(path)
+    }
+}
+
+/// A change of directory while a table path is derived must not mix two roots:
+/// with a relative root `db` built in `a`, resolving the table under `a/db/nested`
+/// would still match the root prefix and drop `a/db/nested/db/t.lance`.
+#[tokio::test]
+async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
+    struct RestoreDir(std::path::PathBuf);
+    impl Drop for RestoreDir {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).unwrap();
+        }
+    }
+
+    let temp_dir = TempStdDir::default();
+    let first = temp_dir.join("a");
+    let second = first.join("db").join("nested");
+    for dir in [&first, &second] {
+        let sentinel = dir.join("db").join("t.lance").join("sentinel");
+        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        std::fs::write(sentinel, b"keep").unwrap();
+    }
+
+    // Restored before `temp_dir` is removed, since it is dropped first.
+    let _restore = RestoreDir(std::env::current_dir().unwrap());
+    std::env::set_current_dir(&first).unwrap();
+    let session = Arc::new(Session::default());
+    let namespace = DirectoryNamespaceBuilder::new("db")
+        .session(session.clone())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    session.store_registry().insert(
+        "file",
+        Arc::new(ChdirOnFirstExtractProvider {
+            next_dir: second.clone(),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }),
+    );
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec!["t".to_string()]);
+    namespace.drop_table(request).await.unwrap();
+
+    assert!(!first.join("db").join("t.lance").exists());
+    assert!(second.join("db").join("t.lance").join("sentinel").exists());
 }
 
 #[tokio::test]
