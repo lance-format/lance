@@ -472,6 +472,12 @@ def _coerce_query_vector(
 ) -> tuple[pa.Array, int]:
     if isinstance(query, pa.ChunkedArray):
         query = query.combine_chunks()
+    # Int8 vector columns only accept Int8 queries. Their values are cast to Int8
+    # from the input's own precision, so that a safe cast rejects a fractional or
+    # out-of-range value that rounding to Float32 would hide.
+    is_int8_target = target_element_type is not None and pa.types.is_int8(
+        target_element_type
+    )
 
     if isinstance(query, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)):
         value_type = query.type.value_type
@@ -483,7 +489,9 @@ def _coerce_query_vector(
             raise TypeError(f"Query vectors must contain numbers, got {value_type}")
         value_field = query.type.value_field
         if value_type != target_element_type:
-            value_field = value_field.with_type(pa.float32())
+            value_field = value_field.with_type(
+                target_element_type if is_int8_target else pa.float32()
+            )
         if isinstance(query, pa.FixedSizeListArray):
             dim = query.type.list_size
             if value_type == value_field.type:
@@ -528,6 +536,7 @@ def _coerce_query_vector(
                 query.dtype in (np.float16, np.float32)
                 or (query.dtype == np.float64 and query.flags.c_contiguous)
             )
+            and not is_int8_target
             and dim > 0
             # The Arrow cast advances its int32 offset once past the last row.
             and query.size + dim <= np.iinfo(np.int32).max
@@ -553,8 +562,11 @@ def _coerce_query_vector(
                     "All query vectors must have the same length, "
                     f"but got {dim} and {len(q)}"
                 )
-            multivector_query.append(_coerce_query_vector(q)[0])
-        query = pa.array(multivector_query, type=pa.list_(pa.float32()))
+            multivector_query.append(
+                _coerce_query_vector(q, target_element_type=target_element_type)[0]
+            )
+        value_type = multivector_query[0].type if multivector_query else pa.float32()
+        query = pa.array(multivector_query, type=pa.list_(value_type))
         return (query, dim)
 
     if isinstance(query, pa.Scalar):
@@ -564,10 +576,12 @@ def _coerce_query_vector(
         if isinstance(query.type, pa.FixedSizeListType):
             query = query.values
     elif isinstance(query, (list, tuple)):
-        query = pa.array(query, type=pa.float32(), from_pandas=True)
+        query_type = None if is_int8_target else pa.float32()
+        query = pa.array(query, type=query_type, from_pandas=True)
     elif _check_for_numpy(query) and isinstance(query, np.ndarray):
         query = np.array(query).astype("float64")  # workaround for GH-608
-        query = pa.FloatingPointArray.from_pandas(query, type=pa.float32())
+        query_type = pa.float64() if is_int8_target else pa.float32()
+        query = pa.FloatingPointArray.from_pandas(query, type=query_type)
     elif not isinstance(query, pa.Array):
         try:
             query = pa.array(query)
@@ -580,13 +594,16 @@ def _coerce_query_vector(
 
     # At this point `query` should be an arrow array
     if not isinstance(query, pa.FloatingPointArray):
-        if pa.types.is_integer(query.type):
-            query = query.cast(pa.float32())
-        else:
+        if not pa.types.is_integer(query.type):
             raise TypeError(
                 "query vector must be list-like or pa.FloatingPointArray "
                 f"but received {query.type}"
             )
+        if not is_int8_target:
+            query = query.cast(pa.float32())
+
+    if is_int8_target:
+        query = query.cast(target_element_type)
 
     return (query, len(query))
 
