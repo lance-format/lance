@@ -135,3 +135,69 @@ async fn test_map_key_lookup_in_add_columns() {
         .unwrap();
     assert_eq!(int32_column(&batch, "k"), vec![Some(1), Some(2), None]);
 }
+
+/// A path to a real child of a map, unlike a key lookup, names that child:
+/// dropping `m.entries.value.x` keeps the rest of the map.
+#[tokio::test]
+async fn test_drop_map_value_child_keeps_siblings() {
+    use arrow_array::builder::{MapFieldNames, StructBuilder};
+    use arrow_schema::Fields;
+
+    let value_fields = Fields::from(vec![
+        ArrowField::new("x", DataType::Int32, true),
+        ArrowField::new("y", DataType::Int32, true),
+    ]);
+    let names = MapFieldNames {
+        entry: "entries".to_string(),
+        key: "key".to_string(),
+        value: "value".to_string(),
+    };
+    let mut builder = MapBuilder::new(
+        Some(names),
+        StringBuilder::new(),
+        StructBuilder::from_fields(value_fields, 1),
+    );
+    builder.keys().append_value("k");
+    let values = builder.values();
+    values
+        .field_builder::<Int32Builder>(0)
+        .unwrap()
+        .append_value(1);
+    values
+        .field_builder::<Int32Builder>(1)
+        .unwrap()
+        .append_value(2);
+    values.append(true);
+    builder.append(true).unwrap();
+    let map = builder.finish();
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("m", map.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0])) as ArrayRef,
+            Arc::new(map) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    dataset.drop_columns(&["m.entries.value.x"]).await.unwrap();
+
+    let schema = dataset.schema();
+    assert!(schema.field("m.entries.value.y").is_some());
+    assert!(schema.field("m.entries.value.x").is_none());
+    assert!(schema.field("m.entries.key").is_some());
+}

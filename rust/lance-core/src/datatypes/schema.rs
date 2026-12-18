@@ -2256,6 +2256,12 @@ mod tests {
             schema.project(&[map_path]).unwrap()
         );
 
+        // A path to a real child of the map selects only that child.
+        let value_path = format!("{map_path}.entries.value");
+        let value = schema.project(&[value_path.as_str()]).unwrap();
+        assert!(value.field(&value_path).is_some());
+        assert!(value.field(&format!("{map_path}.entries.key")).is_none());
+
         // A path past a struct field still has to name a field.
         let missing = format!("s.missing.{}", key_path);
         assert!(

@@ -824,6 +824,17 @@ impl Field {
         (!path.is_empty()).then_some(path)
     }
 
+    /// Whether `path_components` names a field below this one.
+    fn has_descendant(&self, path_components: &[&str]) -> bool {
+        match path_components.split_first() {
+            None => true,
+            Some((first, rest)) => self
+                .children
+                .iter()
+                .any(|c| c.name == *first && c.has_descendant(rest)),
+        }
+    }
+
     pub fn project(&self, path_components: &[&str]) -> Result<Self> {
         let mut f = Self {
             name: self.name.clone(),
@@ -838,10 +849,13 @@ impl Field {
             unenforced_primary_key_position: self.unenforced_primary_key_position,
             unenforced_clustering_key_position: self.unenforced_clustering_key_position,
         };
-        if path_components.is_empty() || self.logical_type.is_map() {
-            // Project stops here, copy all the remaining children. A map is
-            // read as a whole: the rest of a path through it names keys, such
-            // as `k` in `m['k']`, which the planner writes as `m.k`.
+        if path_components.is_empty()
+            || (self.logical_type.is_map() && !self.has_descendant(path_components))
+        {
+            // Project stops here, copy all the remaining children. A path
+            // through a map that names no child field, such as `m.k` for the
+            // key lookup `m['k']`, reads the map as a whole. A path to a real
+            // child such as `m.entries.value.x` is projected as usual.
             f.children.clone_from(&self.children)
         } else {
             let first = path_components[0];
