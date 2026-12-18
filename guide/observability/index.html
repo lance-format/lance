@@ -742,6 +742,21 @@ second; in-flight intervals contribute only after they are recorded.</p>
 in dataset mode. Both counters use the primary dataset store's labels even when
 fragments are read through additional bases, so they cannot be joined
 one-for-one with secondary-base I/O metrics.</p>
+<h2 id="manifest-commit-metrics">Manifest commit metrics<a class="headerlink" href="#manifest-commit-metrics" title="Permanent link">&para;</a></h2>
+<p><code>lance_manifest_commit_retries</code> is a histogram with one observation per
+completed attached transaction that submitted a manifest. It counts
+submissions after the first, so a first-attempt success records zero.
+A retry that times out in backoff or stops before manifest submission does
+not add to the count.</p>
+<p>The <code>outcome</code> label has four values: <code>success</code>, <code>timeout</code> for an exhausted
+internal retry time budget, <code>attempt_limit</code> for an exhausted attempt count,
+and <code>error</code> for other returned errors, including unknown publication status.
+The histogram excludes initial table creation, detached commits, conditional
+commits, and strict overwrites. It measures the attached manifest commit
+loop, excluding retries of the enclosing write operation. Commits cancelled
+before completion emit no observation.</p>
+<p>In PyLance, <code>lance.otel.instrument_lance_metrics()</code> exports the histogram as
+cumulative <code>_bucket</code>, <code>_count</code>, and <code>_sum</code> instruments.</p>
 <h2 id="cleanup-metrics">Cleanup metrics<a class="headerlink" href="#cleanup-metrics" title="Permanent link">&para;</a></h2>
 <p>Cleanup publishes one timing sample per phase and counters for the work each
 phase produces. Every run emits <code>total</code>, <code>branch_discovery</code>, <code>branch_sources</code>,
@@ -1385,6 +1400,7 @@ the total count.</p>
       <a class="ld-toc__h2" href="#scratch-spills">Scratch spills</a>
       <a class="ld-toc__h2" href="#object-store-metrics">Object store metrics</a>
       <a class="ld-toc__h2" href="#scan-metrics">Scan metrics</a>
+      <a class="ld-toc__h2" href="#manifest-commit-metrics">Manifest commit metrics</a>
       <a class="ld-toc__h2" href="#cleanup-metrics">Cleanup metrics</a>
       <a class="ld-toc__h2" href="#cache-metrics">Cache metrics</a>
       <a class="ld-toc__h2" href="#memory-metrics">Memory metrics</a>
