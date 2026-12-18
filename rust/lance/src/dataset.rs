@@ -678,8 +678,8 @@ impl Dataset {
     /// Use [`Self::force_delete_branch`] to explicitly clean up the leftover data before
     /// retrying. If cloning fails or is interrupted, the name remains reserved: the
     /// clone may have succeeded, and releasing the reservation cannot atomically
-    /// verify that it still belongs to this attempt. Use [`Self::force_delete_branch`]
-    /// to explicitly remove a failed creation before retrying.
+    /// verify that it still belongs to this attempt. See [`Self::force_delete_branch`]
+    /// for cleanup once the outcome is known.
     ///
     /// `"main"` is reserved for the default branch and cannot be used as a new branch name.
     /// A segment after the first cannot be a reserved dataset directory.
@@ -773,39 +773,16 @@ impl Dataset {
     /// The clone commits through this dataset's object store and commit handler, so any
     /// handle of the same dataset can complete the reservation. `store_params` defaults to
     /// this dataset's store parameters. As with [`Self::create_branch`], a failed or
-    /// interrupted clone keeps the reservation because the clone may have succeeded. Use
-    /// [`Self::force_delete_branch`] to remove the failed creation before retrying.
+    /// interrupted clone keeps the reservation because the clone may have succeeded.
+    /// See [`Self::force_delete_branch`] for cleanup once the outcome is known.
     pub async fn complete_branch(
         &self,
         reservation: BranchReservation,
         store_params: Option<ObjectStoreParams>,
     ) -> Result<Self> {
-        self.branches()
-            .complete_reservation(
-                &reservation,
-                self.clone_reserved_branch(&reservation, store_params),
-            )
-            .await
-    }
-
-    async fn clone_reserved_branch(
-        &self,
-        reservation: &BranchReservation,
-        store_params: Option<ObjectStoreParams>,
-    ) -> Result<Self> {
-        let branch = reservation.branch();
-        let source_branch = reservation.source_branch();
-        let source_version = reservation.source_version();
-        let branch_location = self.branch_location().find_branch(Some(branch))?;
-        let source_location = self.branch_location().find_branch(source_branch)?;
-        let clone_op = Operation::Clone {
-            is_shallow: true,
-            ref_name: source_branch.map(ToOwned::to_owned),
-            ref_version: source_version,
-            ref_path: source_location.uri,
-            branch_name: Some(branch.to_owned()),
-        };
-        let transaction = Transaction::new(source_version, clone_op, None);
+        let branch_location = self
+            .branch_location()
+            .find_branch(Some(reservation.branch()))?;
 
         let mut branch_ds = CommitBuilder::new(WriteDestination::Uri(branch_location.uri.as_str()))
             // Fall back to the dataset's own store params
@@ -824,7 +801,7 @@ impl Dataset {
             .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
-            .execute(transaction)
+            .execute_branch_clone(self.branches(), &reservation)
             .await?;
         branch_ds.table_state.allow_external_blob_outside_bases =
             self.table_state.allow_external_blob_outside_bases;
@@ -845,7 +822,9 @@ impl Dataset {
     }
 
     /// Delete the branch even if the BranchContents is not found.
-    /// This could be useful when we have zombie branches and want to clean them up immediately.
+    /// An outstanding operation still blocks deletion. If a clone may be in flight,
+    /// stop writers and verify its outcome before removing any abandoned intent
+    /// reported by the conflict.
     pub async fn force_delete_branch(&mut self, branch: &str) -> Result<()> {
         self.branches().delete(branch, true).await
     }

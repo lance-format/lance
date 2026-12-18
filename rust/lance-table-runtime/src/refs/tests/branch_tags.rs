@@ -102,6 +102,19 @@ async fn reject_target_from_previous_branch_generation() {
         .await
         .unwrap();
     refs.branches().delete("dev", false).await.unwrap();
+    tags.create("stable", 1).await.unwrap();
+    let (_, update) = tags
+        .read_for_update("stable", TagRead::ForMutation)
+        .await
+        .unwrap();
+    let err = tags
+        .publish("stable", &contents, Some(target.clone()), update)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }), "{err}");
+    assert!(err.to_string().contains("dev"), "{err}");
+    assert!(tags.get("stable").await.unwrap().branch.is_none());
+    tags.delete("stable").await.unwrap();
     let replacement = refs.branches().create("dev", 1, None).await.unwrap();
     assert_ne!(replacement.identifier, target);
     let update = TagUpdate::Create(tag_path(refs.base(), "release"));
@@ -207,12 +220,22 @@ async fn stale_branch_handle_cannot_publish_tags_on_replacement() {
     table.tags().create("stable", 1).await.unwrap();
     let promotion = stale.tags().observe("stable").await.unwrap();
     table.branches().delete("dev", false).await.unwrap();
+    for reference in [Ref::from(1), Ref::from(("dev", 1))] {
+        let err = stale.tags().update("stable", reference).await.unwrap_err();
+        assert!(matches!(err, Error::RefConflict { .. }), "{err}");
+        assert!(err.to_string().contains("dev"), "{err}");
+    }
+    let err = stale.tags().update("stable", "unknown").await.unwrap_err();
+    assert!(matches!(err, Error::RefNotFound { .. }), "{err}");
+    assert!(err.to_string().contains("unknown"), "{err}");
     publish_branch(&table, "dev").await;
     assert!(matches!(
         stale.tags().create("release", 1).await,
         Err(Error::RefNotFound { .. })
     ));
-    assert!(promotion.update(1).await.is_err());
+    let err = promotion.update(1).await.unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }), "{err}");
+    assert!(err.to_string().contains("dev"), "{err}");
     assert!(table.tags().get("stable").await.unwrap().branch.is_none());
     assert!(table.tags().get("release").await.is_err());
     let fresh = table.checkout_branch("dev").await.unwrap();
@@ -221,6 +244,29 @@ async fn stale_branch_handle_cannot_publish_tags_on_replacement() {
         table.tags().get("release").await.unwrap().branch.as_deref(),
         Some("dev")
     );
+}
+
+#[tokio::test]
+async fn rejected_clone_does_not_block_abandoning_the_reservation() {
+    let table = branch_table().await;
+    let reservation = table.reserve_branch("candidate", 1).await.unwrap();
+    let destination = table
+        .branch_location()
+        .find_branch(Some("candidate"))
+        .unwrap();
+    let builder =
+        crate::CommitBuilder::new(destination.uri.as_str()).with_timeout(Some(Duration::ZERO));
+    let err = table
+        .branches()
+        .complete_reservation(&reservation, builder, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("timeout must be non-zero"),
+        "{err}"
+    );
+    table.branches().delete("candidate", true).await.unwrap();
 }
 
 #[rstest]

@@ -13,6 +13,7 @@ use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
 use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
 
+use crate::dataset::refs::{BranchReservation, Branches};
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
 use crate::{Dataset, Result};
@@ -534,6 +535,18 @@ impl<'a> CommitBuilder<'a> {
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
         self.execute_with_initial_history_lock(transaction, None, None)
             .await
+    }
+
+    pub(crate) async fn execute_branch_clone(
+        self,
+        branches: Branches<'_>,
+        reservation: &BranchReservation,
+    ) -> Result<Dataset> {
+        let (inner, hook, session) = self.into_runtime(Some(reservation.source_version()), None);
+        let table =
+            Box::pin(branches.complete_reservation(reservation, inner, Some(hook.as_ref())))
+                .await?;
+        Ok(Dataset::from_committed_table(table, session))
     }
 
     pub(crate) async fn execute_with_initial_history_lock(

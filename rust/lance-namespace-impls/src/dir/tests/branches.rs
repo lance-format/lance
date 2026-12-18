@@ -2931,6 +2931,12 @@ async fn test_branch_intent_is_not_a_duplicate_name() {
         version: 1,
         ..Default::default()
     };
+    let mut stable = CreateTableTagRequest::new("stable".into(), 1);
+    stable.id = id.clone();
+    namespace.create_table_tag(stable).await.unwrap();
+    let mut update = UpdateTableTagRequest::new("stable".into(), 1);
+    update.id = id.clone();
+    update.branch = Some("dev".into());
     let child = CreateTableBranchRequest {
         id,
         from_branch: Some("dev".into()),
@@ -2939,6 +2945,7 @@ async fn test_branch_intent_is_not_a_duplicate_name() {
     };
     for error in [
         namespace.create_table_tag(tag).await.unwrap_err(),
+        namespace.update_table_tag(update).await.unwrap_err(),
         namespace.create_table_branch(child).await.unwrap_err(),
     ] {
         assert_eq!(
@@ -3111,6 +3118,7 @@ async fn test_update_unknown_tag() {
     let mut update_req = UpdateTableTagRequest::new("ghost".to_string(), 1);
     update_req.id = Some(table_id);
     let err = namespace.update_table_tag(update_req).await.unwrap_err();
+    assert_eq!(namespace_code(&err), Some(ErrorCode::TableTagNotFound));
     assert!(
         err.to_string().to_lowercase().contains("not found"),
         "expected not-found error, got: {}",

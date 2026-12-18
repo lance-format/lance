@@ -570,6 +570,14 @@ impl Tags<'_> {
         current: TagContents,
         update: TagUpdate,
     ) -> Result<()> {
+        // A version on the opened branch can lose that branch after we read
+        // the tag. A missing source tag or an unrelated branch is still a lookup error.
+        let reference = reference.into();
+        let on_current_branch = match &reference {
+            VersionNumber(_) => true,
+            Version(branch, _) => *branch == self.refs.base_location.branch,
+            Tag(_) => false,
+        };
         let (contents, target) = self
             .build_tag_content_by_ref(
                 reference,
@@ -577,7 +585,13 @@ impl Tags<'_> {
                 Some(Utc::now()),
                 current.metadata,
             )
-            .await?;
+            .await
+            .map_err(|error| match error {
+                Error::RefNotFound { message } if on_current_branch => {
+                    Error::RefConflict { message }
+                }
+                other => other,
+            })?;
         self.publish(tag, &contents, Some(target), update).await
     }
 
@@ -604,7 +618,15 @@ impl Tags<'_> {
         check_valid_branch(&branch)?;
         let mut intent = BranchIntent::acquire(self.refs, &branch, Operation::Publish).await?;
         let result = async {
-            let current = self.refs.branches().get(&branch).await?;
+            let current = self
+                .refs
+                .branches()
+                .get(&branch)
+                .await
+                .map_err(|error| match error {
+                    Error::RefNotFound { .. } => branch_conflict(&branch),
+                    other => other,
+                })?;
             if let Some(target) = target {
                 // Manifest resolution may have raced a drop and recreation.
                 if current.identifier != target {
@@ -904,38 +926,6 @@ impl Branches<'_> {
         } else {
             Ok(BranchIdentifier::main())
         }
-    }
-
-    /// Validate ownership and protect the reservation through the clone commit.
-    ///
-    /// ```
-    /// # use lance_core::Result;
-    /// # use lance_table_runtime::refs::{BranchReservation, Refs};
-    /// # async fn example(refs: &Refs, reservation: &BranchReservation,
-    /// #     commit: impl Future<Output = Result<()>>) -> Result<()> {
-    /// refs.branches().complete_reservation(reservation, commit).await
-    /// # }
-    /// ```
-    #[doc(hidden)]
-    pub async fn complete_reservation<T>(
-        &self,
-        reservation: &BranchReservation,
-        commit: impl Future<Output = Result<T>>,
-    ) -> Result<T> {
-        let branch = reservation.branch();
-        let intent = BranchIntent::acquire(self.refs, branch, Operation::Publish).await?;
-        let result = async {
-            if &self.get(branch).await?.identifier != reservation.identifier() {
-                return Err(Error::RefConflict {
-                    message: format!(
-                        "branch {branch} was deleted and recreated after it was reserved"
-                    ),
-                });
-            }
-            commit.await
-        }
-        .await;
-        intent.finish(result).await
     }
 
     // Only create branch metadata, returning the contents that were written

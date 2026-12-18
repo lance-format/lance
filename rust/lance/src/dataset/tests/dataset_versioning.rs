@@ -3871,8 +3871,13 @@ async fn test_concurrent_branch_creation_preserves_winner() {
     assert_eq!(contents.parent_branch, None);
 }
 
+#[rstest]
+#[case::failed(AmbiguousFailure::FailOutright)]
+#[case::in_flight(AmbiguousFailure::LandAfterError)]
 #[tokio::test]
-async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
+async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup(
+    #[case] failure: AmbiguousFailure,
+) {
     let tempdir = TempStrDir::default();
     let handler = Arc::new(AmbiguousCommitHandler::default());
     let data = gen_batch()
@@ -3889,15 +3894,17 @@ async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
     )
     .await
     .unwrap();
-    handler.fail_next(AmbiguousFailure::FailOutright);
+    handler.fail_next(failure);
 
     let error = dataset.create_branch("retry", 1, None).await.unwrap_err();
     assert!(matches!(error, Error::IO { .. }), "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains("simulated outright commit failure")
-    );
+    let delayed = failure == AmbiguousFailure::LandAfterError;
+    let expected = if delayed {
+        "simulated manifest write timeout"
+    } else {
+        "simulated outright commit failure"
+    };
+    assert!(error.to_string().contains(expected), "{error}");
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.len(), 1);
     let reservation = branches.get("retry").unwrap();
@@ -3906,6 +3913,32 @@ async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
     assert!(matches!(error, Error::RefConflict { .. }), "{error}");
     assert!(error.to_string().contains("branch retry already exists"));
 
+    // Both failures look identical to the caller until the write settles.
+    let error = dataset.force_delete_branch("retry").await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("publish-"), "{error}");
+    if delayed {
+        handler.land_delayed_write().await;
+        let landed = dataset.checkout_branch("retry").await.unwrap();
+        assert_eq!(
+            landed.scan().try_into_batch().await.unwrap(),
+            dataset.scan().try_into_batch().await.unwrap()
+        );
+    }
+
+    // The test owns the only writer and now knows its outcome.
+    let store = &dataset.table_state.object_store;
+    let directory = dataset
+        .table_state
+        .base
+        .clone()
+        .join("_refs")
+        .join("intents");
+    let mut intents = store.list(Some(directory));
+    let marker = intents.try_next().await.unwrap().unwrap().location;
+    assert!(intents.try_next().await.unwrap().is_none());
+    store.delete(&marker).await.unwrap();
+    drop(intents);
     dataset.force_delete_branch("retry").await.unwrap();
     let mut branch = dataset.create_branch("retry", 1, None).await.unwrap();
     assert_eq!(
@@ -3996,6 +4029,10 @@ async fn test_branch_clone_preserves_landed_commit(
         dataset.scan().try_into_batch().await.unwrap()
     );
     assert_eq!(branch.versions().await.unwrap().len(), 1);
+    if propagate_error {
+        // Readback proved the write landed despite the handler error.
+        dataset.delete_branch("retry").await.unwrap();
+    }
 }
 
 #[tokio::test]

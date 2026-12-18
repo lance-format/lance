@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::{Error, ObjectStore, Path, REFS_DIR, Refs, Result, Uuid};
+use lance_table::transaction::{Operation as TransactionOperation, Transaction};
+
+use super::{BranchReservation, Branches, Error, ObjectStore, Path, REFS_DIR, Refs, Result, Uuid};
+use crate::Table;
+use crate::commit::{CommitBuilder, CommitLifecycleHook, ManifestPublication};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
@@ -94,10 +98,8 @@ impl<'a> BranchIntent<'a> {
     }
 
     pub(super) async fn finish<T>(self, result: Result<T>) -> Result<T> {
-        let uncertain =
-            self.uncertain || result.as_ref().is_err_and(Error::is_commit_status_unknown);
         for path in self.paths {
-            if uncertain {
+            if self.uncertain {
                 log::warn!("Uncertain ref mutation, retaining branch intent {path}");
             } else if let Err(error) = self.store.delete(&path).await {
                 // A successful publication must not appear to have failed.
@@ -105,5 +107,57 @@ impl<'a> BranchIntent<'a> {
             }
         }
         result
+    }
+}
+
+impl Branches<'_> {
+    /// Validate ownership and protect the reservation through the clone commit.
+    ///
+    /// ```
+    /// # use lance_table_runtime::{CommitBuilder, Table, refs::{BranchReservation, Refs}};
+    /// # async fn example(refs: &Refs, reservation: &BranchReservation,
+    /// #     destination: CommitBuilder<'_>) -> lance_core::Result<Table> {
+    /// refs.branches().complete_reservation(reservation, destination, None).await
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub async fn complete_reservation(
+        &self,
+        reservation: &BranchReservation,
+        destination: CommitBuilder<'_>,
+        lifecycle: Option<&dyn CommitLifecycleHook>,
+    ) -> Result<Table> {
+        let branch = reservation.branch();
+        let source = self
+            .refs
+            .base_location
+            .find_branch(reservation.source_branch())?;
+        let clone = TransactionOperation::Clone {
+            is_shallow: true,
+            ref_name: reservation.source_branch().map(ToOwned::to_owned),
+            ref_version: reservation.source_version(),
+            ref_path: source.uri,
+            branch_name: Some(branch.to_owned()),
+        };
+        let transaction = Transaction::new(reservation.source_version(), clone, None);
+        let mut intent = BranchIntent::acquire(self.refs, branch, Operation::Publish).await?;
+        let mut publication = ManifestPublication::NotPublished;
+        let result = async {
+            if &self.get(branch).await?.identifier != reservation.identifier() {
+                return Err(Error::RefConflict {
+                    message: format!(
+                        "branch {branch} was deleted and recreated after it was reserved"
+                    ),
+                });
+            }
+            destination
+                .execute_with_publication(transaction, lifecycle, Some(&mut publication))
+                .await
+        }
+        .await;
+        // An ordinary I/O error or timeout can leave a manifest PUT in flight
+        // even when immediate readback found no manifest.
+        intent.uncertain = publication == ManifestPublication::Unknown;
+        intent.finish(result).await
     }
 }
