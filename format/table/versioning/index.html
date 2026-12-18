@@ -752,10 +752,20 @@ they should return an "unsupported" error on any read or write operation.</p>
 <td>Yes</td>
 <td>The table records index <a href="../../index/#minor-version">minor versions</a> (<code>IndexMetadata.minor_version</code>). Set only on request, never cleared. Writers that do not record minor versions could leave a stale value on a rewritten segment. Readers ignore minor versions.</td>
 </tr>
+<tr>
+<td><code>2^26</code></td>
+<td><code>FLAG_TABLE_UUID</code></td>
+<td>No</td>
+<td>Yes</td>
+<td>The table opted into a persistent <a href="../#table-uuid">table UUID</a> at creation. A writer that does not preserve <code>table_uuid</code> would make the table look like one created without a UUID.</td>
+</tr>
 </tbody>
 </table>
 </div>
-<p>Bits 12, 22, 24, and 25 are reserved and remain unsupported. Bits 13, 16, 17, 20, and 23 are supported. Bits at positions 26 and above are unknown. Unknown or unsupported flags cause implementations to reject the corresponding read or write operation with an "unsupported" error. The paired mixed-version, Managed Blob, zone write-seed, local fragment alias, Decimal32/Decimal64, and index segment feature flag reader and writer bits must each either both be set or both be clear. A half-set manifest is invalid. <code>FLAG_DELETION_FILE_PATHS</code> requires the writer bit whenever the reader bit is set.</p>
+<p>Bits 12, 22, 24, and 25 are reserved and remain unsupported. Bits 13, 16, 17, 20, 23, and 26 are supported. Bits at positions 27 and above are unknown. Unknown or unsupported flags cause implementations to reject the corresponding read or write operation with an "unsupported" error. The paired mixed-version, Managed Blob, zone write-seed, local fragment alias, Decimal32/Decimal64, and index segment feature flag reader and writer bits must each either both be set or both be clear. A half-set manifest is invalid. <code>FLAG_DELETION_FILE_PATHS</code> requires the writer bit whenever the reader bit is set.</p>
+<p>Lance writers before 12.0.0 did not check writer flags on every commit path. Operations such
+as restore and compaction can silently clear unknown flags. Upgrade all writers, including
+maintenance jobs, before relying on a writer flag.</p>
 <p>Once <code>FLAG_MANAGED_BLOBS</code> is activated, removing Blob fields or restoring an older snapshot does not clear it. Before activation, all maintenance clients must support Managed Blobs: the flag cannot revoke old handles or prevent older clients from running cleanup through an unflagged historical snapshot. Writer defaults and configuration controls are described in <a href="../../../guide/blob/#managed-objects-and-client-compatibility">client compatibility</a>.</p>
       </article>
 
