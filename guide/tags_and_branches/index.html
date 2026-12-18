@@ -534,6 +534,24 @@ references to them in the metadata map.</p>
 </div>
 </div>
 <p>If a local branch deletion reports a path conflict and the branch is still listed, resolve the conflicting path and retry the delete. If cleanup failed after Lance removed the branch reference, ordinary deletion reports that the branch does not exist. To finish cleanup from Rust, resolve the conflict, coordinate with other writers to keep the name unused, verify that the branch is still absent, then call <code>Dataset::force_delete_branch</code>.</p>
+<p>When a tag write and branch deletion overlap, one or both operations can report a
+conflict. Read the branch and tags again before retrying. This also applies to
+forced deletion, reserving a child from the source branch, completing a
+reservation, and creating branches under a shared top-level directory during
+recursive cleanup. A conflict during cleanup can occur after the branch
+reference was removed. After resolving the conflict, check whether the branch
+still exists before retrying cleanup.</p>
+<p>Writers coordinate through temporary objects under <code>_refs/intents/</code>. They need
+permission to write, list and delete these objects. This requires strongly
+consistent reads and listings and clients that all follow the protocol. Coordinate
+writers externally when using older clients, storage with delayed visibility,
+or different names for the same physical branch.</p>
+<p>An interrupted request or a failed cleanup can leave an operation record behind.
+The conflict reports its path. Records do not expire because a delayed request
+could still complete. Before removing a record manually, stop writers, confirm
+that no requests can still take effect, and check the branch reference, tags and
+version files to determine what completed. Remove only the confirmed abandoned
+record. If you cannot establish the outcome, keep the record and investigate.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>When cleaning a parent branch, Lance retains files needed by descendant
