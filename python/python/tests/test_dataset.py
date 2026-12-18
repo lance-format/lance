@@ -14782,6 +14782,21 @@ def test_dataset_sql_null_parameter(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    "dtype",
+    [pa.list_(pa.int32()), pa.large_list(pa.int64()), pa.list_(pa.float32(), 2)],
+)
+def test_dataset_sql_null_list_parameter(tmp_path: Path, dtype):
+    values = pa.array([[1, 2], None], type=dtype)
+    ds = lance.write_dataset(pa.table({"v": values}), tmp_path, max_rows_per_file=1)
+    missing = ds.to_table()["v"][1]
+
+    query = ds.sql("SELECT $v AS v", parameters={"v": missing}).build()
+    result = query.to_stream_reader().read_all()
+
+    assert result["v"].combine_chunks() == values.slice(1)
+
+
+@pytest.mark.parametrize(
     "sql,parameters,message",
     [
         ("SELECT id FROM dataset WHERE id = $1", None, "Placeholder.*not provided"),
