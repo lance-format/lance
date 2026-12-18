@@ -525,7 +525,7 @@ impl ::prost::Name for AddDataFile {
 }
 ///
 /// Append a new field to its parent's children or to the top-level fields.
-/// A later MoveField can position a new top-level field by its Local token.
+/// A later MoveField can refer to the new field by its Local token.
 ///
 /// A struct/list column that introduces several fields is expressed as several
 /// ordered AddField actions (parent before children, children referencing the
@@ -557,10 +557,12 @@ impl ::prost::Name for AddField {
     }
 }
 ///
-/// Reorder a top-level field without changing its identity or its children.
-/// Both references must resolve to live, distinct top-level fields. Each can
-/// name a committed field or one minted earlier in this operation. Remove the
-/// field before locating its destination. A missing position is invalid.
+/// Move a live field within the top-level fields or the children of a struct.
+/// For `after`, the anchor must be a different live field with the same parent.
+/// Either reference can name a committed field or one minted earlier in this
+/// operation. Reject moves inside packed structs or child lists with a fixed
+/// order. Remove the field before locating its destination. A missing position
+/// is invalid.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct MoveField {
     /// Required field to move, together with its entire subtree.
@@ -573,10 +575,10 @@ pub struct MoveField {
 pub mod move_field {
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Position {
-        /// Insert at the start of the schema.
+        /// Insert first among the field's siblings, including at the top level.
         #[prost(message, tag = "2")]
         First(()),
-        /// Insert immediately after this field.
+        /// Insert immediately after this sibling.
         #[prost(message, tag = "3")]
         After(super::FieldRef),
     }

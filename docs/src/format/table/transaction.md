@@ -732,8 +732,9 @@ that of the tombstone it re-binds.
 ### Column Order
 
 `AddField` appends a field to its parent's children or to the top-level
-fields. A subsequent `MoveField` can place a new or existing top-level
-column first or immediately after another column in the same commit.
+fields. `MoveField` places a new or existing field first or immediately
+after a sibling. The top-level fields form one sibling list. The direct
+children of each struct form a separate list, at any depth.
 
 <details>
 <summary>MoveField protobuf message</summary>
@@ -748,17 +749,30 @@ Apply resolves `field` and, for the `after` position, the anchor against
 the schema left by preceding actions. A committed reference must identify
 the same field from the read version through this action. A local reference
 must name a preceding `AddField` in this operation, including an earlier
-step. Reject the entire operation if a reference or position is missing,
-either reference is unresolved, reserved or nested, or both resolve to the
-same field.
+step. Reject the entire operation if a required reference or position is
+missing, a reference is reserved or does not resolve to a live field, or
+the anchor is not a distinct sibling of the field being moved.
 
-Remove the field with its entire subtree. For `first`, insert it at the
-start. For `after`, locate the anchor in the remaining list and insert
-immediately after it. Preserve the relative order of all other fields.
-Moving a field already in position succeeds without changing the schema.
+For a nested move, the immediate parent must be a struct. Reject moves
+under any [packed struct](../file/encoding.md#struct-packing) because its
+children are decoded by position. Also reject moves where the type fixes
+the order of its children, as it does for a map entry's key and value or
+the fields of a [Blob v2](blob.md#table-schema). The map, blob or packed
+struct can itself move as a unit among its siblings.
 
-The resulting schema determines the default column order. Explicit
-projections retain the requested order. The move changes no field IDs,
+Check the layout before replay, at the move and in the final schema
+wherever the parent exists. A temporary metadata change must not allow
+a writer to reorder packed children.
+
+Remove the field with its entire subtree from its sibling list. For
+`first`, insert it at the start of that list. For `after`, locate the
+anchor in the remaining list and insert immediately after it. Preserve
+the relative order of all other fields. Moving an eligible field already
+in position succeeds without changing the schema.
+
+The resulting schema determines the default field order. Explicit
+projections retain the requested order. Readers locate stored columns by
+field ID through the file mappings. The move changes no field IDs,
 parent links, allocation counters, file mappings, index coverage or row
 versions. It emits no row changes. Reading the reordered schema requires
 no new manifest feature. A transaction decoder that does not recognize
@@ -766,26 +780,38 @@ no new manifest feature. A transaction decoder that does not recognize
 
 #### MoveField Compatibility
 
-A move depends on the original column order unless it follows a
-`ResetTable` in the same operation. A move after a reset skips the order
-check and can refer only to live fields added since the last reset.
+A move depends on the original order of its sibling list, even when it
+moves a newly added field. There is no original order to check for the
+children of a struct created in this operation or for a move after a
+`ResetTable` in this operation. After a reset, a move can refer only to
+live fields added since the last reset.
 
-If any move depends on the original order, compare the ordered top-level
-field IDs at the read and target versions before replaying any actions.
-A difference anywhere in the list conflicts. If the moved field or its
-anchor is a committed reference, dropping that field and reusing its ID
-conflicts even if the lists match.
+Before replaying any actions, compare the ordered field IDs at the read
+and target versions for each list on which a move depends. Compare only
+the top-level IDs for a top-level move, or only the direct child IDs of
+the same parent for a nested move. A difference anywhere in that list
+conflicts. The parent, moved field and anchor, when committed, must each
+survive from the read version. Dropping one and reusing its ID conflicts
+even if the lists match.
 
-The table covers a pending `MoveField` and actions committed since its
-read version. Other actions in the pending operation can conflict
-independently.
+The full sibling order is a precondition because replaying two moves can
+produce an order neither writer intended, even when all referenced fields
+still exist. This rule deliberately conflicts with adding a sibling.
+Moving a struct and reordering its children affect different lists and
+can both commit.
 
-| Committed action | Conflict with the pending move |
+The table covers only the preconditions of a pending `MoveField`. Other
+actions can conflict independently. In particular, a committed `ResetTable`
+conflicts with any operation that read the table before the reset, even
+if that operation also resets the table before moving a field.
+
+| Committed action | Conflict introduced by the pending move |
 | --- | --- |
-| `ResetTable` | Always, even if the pending operation also resets the table. |
-| `AddField`, `DropField` | Only if a top-level change fails one of the ID checks above. Nested changes are compatible. |
+| `ResetTable` | Only if the move depends on the original order. |
+| `AddField`, `DropField` | Only if the sibling order or field identity checks above fail. |
 | `MoveField` | Only if the order check applies and the lists differ. Committed moves that restore the original order are compatible. |
 | `AlterField` | No. Either referenced field can change its name or nullability. |
+| `PromoteField` (when supported) | No. A promotion keeps the field ID and position. |
 | `AddFragment`, `RemoveFragment`, `AddDataFile`, `TombstoneFieldData`, `SetDeletionFile`, `AddOverlays`, `RefreshRowVersionMetadata` | No. |
 | `AddIndexSegment`, `RemoveIndexSegment`, `AdjustIndexCoverage`, `DropIndex`, `AppendFragReuseTransition`, `TrimFragReuse`, `UpdateCompactedSsTables` | No. |
 | `add_fragment_with_metadata`, `add_index_segment_with_metadata` | No. |

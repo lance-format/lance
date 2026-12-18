@@ -207,10 +207,12 @@ mod tests {
     use super::*;
     use crate::format::key_existence::{FilterType, KeyExistenceFilter};
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use crate::format::pb_actions::move_field::Position;
     use crate::format::{BasePath, DataFile, DeletionFile, DeletionFileType, IndexFile, RowIdMeta};
     use crate::rowids::version::RowDatasetVersionMeta;
     use crate::system_index::mem_wal::CompactedSsTable;
     use crate::transaction::UpdateMap;
+    use crate::transaction::action::test_support::added_field;
     use crate::transaction::action::{
         AddBase, AddClustering, AddDataFile, AddField, AddFragment, AddFragmentParts,
         AddIndexSegment, AddIndexSegmentParts, AddOverlays, AdjustIndexCoverage,
@@ -568,24 +570,31 @@ mod tests {
         assert!(error.to_string().contains("committed or local"), "{error}");
     }
 
-    #[test]
-    fn test_move_field_is_rejected_until_implemented() {
-        let message = pb_actions::Action {
-            action: Some(pb_actions::action::Action::MoveField(
-                pb_actions::MoveField {
-                    field: Some(FieldRef::Committed(0).into()),
-                    position: Some(pb_actions::move_field::Position::First(())),
-                },
-            )),
-        };
+    #[rstest]
+    #[case::top_level(FieldRef::Committed(0), Position::First(()))]
+    #[case::struct_child(FieldRef::Local(0), Position::After(FieldRef::Committed(2).into()))]
+    fn test_move_field_is_rejected_until_implemented(
+        #[case] field: FieldRef,
+        #[case] position: Position,
+    ) {
+        let child = AddField::new(0, added_field("child")).with_parent(FieldRef::Committed(1));
         let mut step = pb_actions::UserStep::from(&UserStep::new(
             "move a field",
-            all_actions(None, Arc::default()),
+            vec![Action::AddField(child)],
         ));
-        step.actions.insert(1, message);
-        let error =
-            CompositeOperation::try_from(pb_actions::CompositeOperation { steps: vec![step] })
-                .unwrap_err();
+        step.actions.push(pb_actions::Action {
+            action: Some(pb_actions::action::Action::MoveField(
+                pb_actions::MoveField {
+                    field: Some(field.into()),
+                    position: Some(position),
+                },
+            )),
+        });
+        let message = pb_actions::CompositeOperation { steps: vec![step] };
+        let decoded =
+            pb_actions::CompositeOperation::decode(message.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, message);
+        let error = CompositeOperation::try_from(decoded).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
         assert!(error.to_string().contains("MoveField"), "{error}");
     }

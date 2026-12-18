@@ -40,10 +40,10 @@ package lance.transaction;
  *    instead takes `Committed` ids from a range an earlier commit reserved
  *    (`ReserveFragmentIds`, `ReserveRowIds`).
  *
- * 3. Schema changes address individual fields, so disjoint edits can
- *    commute. `AlterField` preserves the field id and makes each mutable
- *    facet an independent optional, so concurrent alters of different
- *    facets commute too.
+ * 3. Schema changes address individual fields, never a wholesale replacement,
+ *    so disjoint edits can commute. `AlterField` preserves the field id and
+ *    makes each mutable facet an independent optional, so concurrent alters
+ *    of different facets commute too.
  *
  * 4. Assertions carry only preconditions no post-image can reconstruct, e.g.
  *    the keys a merge-insert inserted (`AssertUniqueKeys`) or the cells an
@@ -302,7 +302,7 @@ message AddDataFile {
 
 /*
  * Append a new field to its parent's children or to the top-level fields.
- * A later MoveField can position a new top-level field by its Local token.
+ * A later MoveField can refer to the new field by its Local token.
  *
  * A struct/list column that introduces several fields is expressed as several
  * ordered AddField actions (parent before children, children referencing the
@@ -323,18 +323,20 @@ message AddField {
 }
 
 /*
- * Reorder a top-level field without changing its identity or its children.
- * Both references must resolve to live, distinct top-level fields. Each can
- * name a committed field or one minted earlier in this operation. Remove the
- * field before locating its destination. A missing position is invalid.
+ * Move a live field within the top-level fields or the children of a struct.
+ * For `after`, the anchor must be a different live field with the same parent.
+ * Either reference can name a committed field or one minted earlier in this
+ * operation. Reject moves inside packed structs or child lists with a fixed
+ * order. Remove the field before locating its destination. A missing position
+ * is invalid.
  */
 message MoveField {
   // Required field to move, together with its entire subtree.
   FieldRef field = 1;
   oneof position {
-    // Insert at the start of the schema.
+    // Insert first among the field's siblings, including at the top level.
     google.protobuf.Empty first = 2;
-    // Insert immediately after this field.
+    // Insert immediately after this sibling.
     FieldRef after = 3;
   }
 }
