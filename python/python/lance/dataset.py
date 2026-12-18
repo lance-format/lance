@@ -7070,6 +7070,10 @@ class LanceDataset(pa.dataset.Dataset):
         """Get a ShardWriter for the specified shard.
 
         `initialize_mem_wal` must be called before using this method.
+        Explicit options override the defaults saved at initialization. The
+        built-in defaults below apply to unset options and to tables initialized
+        before writer defaults took effect. HNSW overrides replace the settings
+        for the named index.
         Each shard is an independent write path; use different shard IDs
         to achieve parallel ingestion without writer contention.
 

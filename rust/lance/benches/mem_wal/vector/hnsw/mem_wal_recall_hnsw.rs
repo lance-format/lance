@@ -399,7 +399,9 @@ async fn run_checkpoint(
     };
     let writer = dataset
         .as_ref()
-        .mem_wal_writer(shard_id, writer_config)
+        .mem_wal_writer_builder(shard_id)
+        .with_full_config(writer_config)
+        .open()
         .await?;
 
     // Skip the base-table rows (1024) when assigning corpus IDs.

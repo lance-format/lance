@@ -639,8 +639,12 @@ fn bench_lance_memwal_write(c: &mut Criterion) {
                                 };
 
                                 // Get writer through Dataset API (index configs loaded automatically)
-                                let writer =
-                                    dataset.mem_wal_writer(shard_id, config).await.unwrap();
+                                let writer = dataset
+                                    .mem_wal_writer_builder(shard_id)
+                                    .with_full_config(config)
+                                    .open()
+                                    .await
+                                    .unwrap();
 
                                 // Time writes (excluding close to measure pure put throughput)
                                 let start = Instant::now();

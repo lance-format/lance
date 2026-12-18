@@ -1047,7 +1047,12 @@ async fn run_maintenance() {
         warmer: Some(warmer),
         ..config.clone()
     };
-    let writer = base.mem_wal_writer(shard_id, warmed).await.unwrap();
+    let writer = base
+        .mem_wal_writer_builder(shard_id)
+        .with_full_config(warmed)
+        .open()
+        .await
+        .unwrap();
     writer.put(vec![batch.clone()]).await.unwrap();
     writer.close().await.unwrap();
 
@@ -1068,7 +1073,12 @@ async fn run_maintenance() {
         warmer: Some(warmer),
         ..config.clone()
     };
-    let writer = plain.mem_wal_writer(Uuid::new_v4(), cold).await.unwrap();
+    let writer = plain
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .with_full_config(cold)
+        .open()
+        .await
+        .unwrap();
     writer.put(vec![batch.clone()]).await.unwrap();
     writer.close().await.unwrap();
 
@@ -1082,7 +1092,9 @@ async fn run_maintenance() {
         ..config.clone()
     };
     let writer = plain
-        .mem_wal_writer(replayed_shard, wal_only)
+        .mem_wal_writer_builder(replayed_shard)
+        .with_full_config(wal_only)
+        .open()
         .await
         .unwrap();
     for _ in 0..5 {
@@ -1094,16 +1106,28 @@ async fn run_maintenance() {
         ..config.clone()
     };
     let writer = plain
-        .mem_wal_writer(replayed_shard, two_batches)
+        .mem_wal_writer_builder(replayed_shard)
+        .with_full_config(two_batches)
+        .open()
         .await
         .unwrap();
     let manifest = writer.manifest().await.unwrap().unwrap();
     assert_eq!(manifest.sstables.len(), 2, "{manifest:?}");
     writer.close().await.unwrap();
 
-    let fenced = base.mem_wal_writer(shard_id, config.clone()).await.unwrap();
+    let fenced = base
+        .mem_wal_writer_builder(shard_id)
+        .with_full_config(config.clone())
+        .open()
+        .await
+        .unwrap();
     fenced.put(vec![batch]).await.unwrap();
-    let peer = base.mem_wal_writer(shard_id, config).await.unwrap();
+    let peer = base
+        .mem_wal_writer_builder(shard_id)
+        .with_full_config(config)
+        .open()
+        .await
+        .unwrap();
     let error = fenced.close().await.unwrap_err();
     assert!(error.fence_reason().is_some(), "{error:?}");
     peer.close().await.unwrap();
@@ -1187,7 +1211,9 @@ async fn run_retried_flush() {
         ..Default::default()
     };
     let writer = failing
-        .mem_wal_writer(Uuid::new_v4(), config)
+        .mem_wal_writer_builder(Uuid::new_v4())
+        .with_full_config(config)
+        .open()
         .await
         .unwrap();
     let batch = small_fragments().next().unwrap().unwrap();

@@ -173,7 +173,9 @@ async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case]
     let shard = fixture.config.shard_id;
     let first = fixture
         .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap();
     fixture.config.dir_id = first.config().dir_id.clone();
@@ -187,7 +189,9 @@ async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case]
     drop(first);
 
     let old = stale
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap();
     if retry {
@@ -239,7 +243,9 @@ async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case]
     let generation_uri = fixture.generation_uri(&target.generation_dir);
     let latest = fixture
         .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap();
     if let Some(bytes) = file_before {
@@ -341,7 +347,9 @@ async fn stale_owner_can_publish_after_a_non_key_column_drop(
     let stale = fixture.dataset.clone();
     let shard = fixture.config.shard_id;
     let first = stale
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap();
     fixture.config.dir_id = first.config().dir_id.clone();
@@ -381,7 +389,9 @@ async fn stale_owner_can_publish_after_a_non_key_column_drop(
         &stale
     };
     snapshot
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap()
         .close()

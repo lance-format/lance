@@ -797,7 +797,7 @@ async fn run_lance(
         max_wal_flush_interval: Some(Duration::from_millis(100)),
         ..ShardWriterConfig::default()
     };
-    let writer = dataset.mem_wal_writer(shard_id, config).await?;
+    let writer = dataset.mem_wal_writer_builder(shard_id).with_full_config(config).open().await?;
 
     // --- write phase ---
     // LSM: split rows into `generations+1` parts; freeze+flush after each of the

@@ -344,7 +344,11 @@ async fn run_lookup(args: &Args) -> Result<serde_json::Value> {
         ..ShardWriterConfig::default()
     };
 
-    let writer = dataset.mem_wal_writer(shard_id, config).await?;
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
+        .with_full_config(config)
+        .open()
+        .await?;
 
     let flush_wait = if is_cloud_uri(&args.uri) {
         Duration::from_secs(5)

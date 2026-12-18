@@ -214,10 +214,16 @@ async fn test_an_invalid_memory_switch_fails_observed_operations_child() {
         durable_write: true,
         ..Default::default()
     };
-    let holder = dataset.mem_wal_writer(shard_id, wal_only).await.unwrap();
+    let holder = dataset
+        .mem_wal_writer_builder(shard_id)
+        .with_full_config(wal_only)
+        .open()
+        .await
+        .unwrap();
     refused(
         dataset
-            .mem_wal_writer(shard_id, ShardWriterConfig::default())
+            .mem_wal_writer_builder(shard_id)
+            .open()
             .await
             .err()
             .expect("a writer with a memtable opened"),

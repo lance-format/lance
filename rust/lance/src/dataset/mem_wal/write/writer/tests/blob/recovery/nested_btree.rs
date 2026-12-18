@@ -93,7 +93,9 @@ async fn test_nested_btree_uses_finalized_generation(#[case] has_blob: bool, #[c
     let shard = fixture.config.shard_id;
     let writer = fixture
         .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap();
     fixture.config.dir_id = writer.config().dir_id.clone();
@@ -250,7 +252,9 @@ async fn test_nested_btree_uses_published_index_after_takeover(
     fixture.config.warmer = Some(warmer.clone());
     let writer = fixture
         .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap();
     fixture.config.dir_id = writer.config().dir_id.clone();
@@ -307,7 +311,9 @@ async fn test_nested_btree_uses_published_index_after_takeover(
     fixture.controls.clear_manifest_rename_failure();
     fixture
         .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap()
         .close()
@@ -396,7 +402,9 @@ async fn test_nested_btree_refines_finalized_blob_results() {
     let shard = fixture.config.shard_id;
     let writer = fixture
         .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap();
     fixture.config.dir_id = writer.config().dir_id.clone();
@@ -466,7 +474,9 @@ async fn test_nested_btree_rejects_unverifiable_finalized_generation() {
     let shard = fixture.config.shard_id;
     let writer = fixture
         .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap();
     fixture.config.dir_id = writer.config().dir_id.clone();
@@ -573,7 +583,9 @@ async fn test_nested_btree_falls_back_before_blob_finalization() {
     let shard = fixture.config.shard_id;
     let writer = fixture
         .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap();
     fixture.config.dir_id = writer.config().dir_id.clone();

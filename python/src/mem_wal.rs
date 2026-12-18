@@ -1358,7 +1358,9 @@ mod tests {
         .unwrap();
         dataset.initialize_mem_wal().execute().await.unwrap();
         let writer = dataset
-            .mem_wal_writer(config.shard_id, config)
+            .mem_wal_writer_builder(config.shard_id)
+            .with_full_config(config)
+            .open()
             .await
             .unwrap();
         (writer, batch)
@@ -1435,7 +1437,7 @@ mod tests {
                 .await
                 .unwrap();
             let writer = dataset
-                .mem_wal_writer(Uuid::new_v4(), ShardWriterConfig::default())
+                .mem_wal_writer_builder(Uuid::new_v4()).open()
                 .await
                 .unwrap();
             writer.put(vec![batch]).await.unwrap();

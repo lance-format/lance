@@ -7,7 +7,7 @@
 //!
 //! 1. **Write + query through `ShardWriter`** — the production write path.
 //!    Builds a base table with a vector index, initializes MemWAL with that
-//!    index maintained, opens `mem_wal_writer` with a `ShardWriterConfig`
+//!    index maintained, opens a writer with a `ShardWriterConfig`
 //!    sized to hold the largest checkpoint without flushing, and times
 //!    `writer.put(batch)` calls. Index updates therefore go through the
 //!    `IndexStore::insert_batches` path, which indexes inline at or below
@@ -227,7 +227,9 @@ async fn main() -> lance_core::Result<()> {
     };
     let writer = dataset
         .as_ref()
-        .mem_wal_writer(shard_id, writer_config)
+        .mem_wal_writer_builder(shard_id)
+        .with_full_config(writer_config)
+        .open()
         .await?;
 
     // `writer.put()` enqueues the batch into the WAL pipeline and returns;

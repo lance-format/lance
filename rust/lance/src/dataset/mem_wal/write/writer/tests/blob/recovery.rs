@@ -85,7 +85,9 @@ async fn test_complete_blob_layout_recovers_reserved_generation(#[case] has_mani
     let shard = fixture.config.shard_id;
     let writer = fixture
         .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap();
     fixture.config.dir_id = writer.config().dir_id.clone();
@@ -128,7 +130,9 @@ async fn test_complete_blob_layout_recovers_reserved_generation(#[case] has_mani
 
     fixture
         .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
+        .mem_wal_writer_builder(shard)
+        .with_full_config(fixture.config.clone())
+        .open()
         .await
         .unwrap()
         .close()

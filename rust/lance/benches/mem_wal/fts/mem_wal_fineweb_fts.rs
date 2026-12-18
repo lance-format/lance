@@ -520,7 +520,11 @@ async fn run_write(args: &Args, uri: &str, corpus: &[String]) -> Result<serde_js
     let dataset = Dataset::open(uri).await?;
     let shard_id = Uuid::new_v4();
     let config = shard_writer_config(args, shard_id, false);
-    let writer = dataset.mem_wal_writer(shard_id, config).await?;
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
+        .with_full_config(config)
+        .open()
+        .await?;
 
     // Ingest rows come from the corpus after the seed, cycled if needed.
     let ingest_pool = &corpus[args.seed_rows.min(corpus.len())..];
@@ -634,7 +638,11 @@ async fn run_read(args: &Args, uri: &str, corpus: &[String]) -> Result<serde_jso
     // are properties of ingestion, not of the read path, so forcing them
     // does not bias the latency/consistency measurement.
     let config = shard_writer_config(args, shard_id, true).with_durable_write(true);
-    let writer = dataset.mem_wal_writer(shard_id, config).await?;
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
+        .with_full_config(config)
+        .open()
+        .await?;
 
     let ingest_pool = &corpus[read_seed..];
     let n = args.read_rows.min(ingest_pool.len());

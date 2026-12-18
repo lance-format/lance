@@ -347,7 +347,11 @@ async fn run(args: Args) -> Result<()> {
         .with_max_memtable_batches(memtable_limits.batches)
         .with_max_wal_flush_interval(Duration::from_millis(args.max_wal_flush_interval_ms));
 
-    let writer = dataset.mem_wal_writer(shard_id, config).await?;
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
+        .with_full_config(config)
+        .open()
+        .await?;
     let setup_s = setup_start.elapsed().as_secs_f64();
 
     let stats_handle = writer.stats_handle();
