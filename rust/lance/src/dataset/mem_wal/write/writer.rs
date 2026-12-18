@@ -57,11 +57,12 @@ use crate::dataset::mem_wal::reconcile::without_field_ids;
 use crate::dataset::mem_wal::scanner::InMemoryMemTableRef;
 use crate::dataset::mem_wal::util::WatchableOnceCell;
 use crate::dataset::mem_wal::wal::pipeline::{
-    WalFlushLoop, WalPipelineConfig, WalPipelineMemoryBudget,
+    DEFAULT_MAX_IN_FLIGHT_WAL_PUTS, WalFlushLoop, WalPipelineConfig, WalPipelineMemoryBudget,
 };
 use crate::dataset::mem_wal::wal::{
-    BatchDurableWatcher, TriggerIndexApply, TriggerWalFlush, WalAppender, WalFlushFailure,
-    WalFlushResult, WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig, WriterCursors,
+    BatchDurableWatcher, FIRST_WAL_ENTRY_POSITION, FenceSentinelResult, TriggerIndexApply,
+    TriggerWalFlush, WalAppender, WalFlushFailure, WalFlushResult, WalFlushSource, WalFlusher,
+    WalOnlyState, WalRetryConfig, WriterCursors,
 };
 
 /// Result of a write operation.
@@ -1301,10 +1302,10 @@ impl ShardWriter {
             },
         ));
 
-        // Fence the predecessor before replay (see `write_fence_sentinel`).
+        // Fence the predecessor before replay (see `write_fence_sentinel_with_tail`).
         // Epoch 1 is a fresh shard with no predecessor to fence.
-        let fence_position = if epoch >= 2 {
-            Some(wal_appender.write_fence_sentinel().await?)
+        let fence_result = if epoch >= 2 {
+            Some(wal_appender.write_fence_sentinel_with_tail().await?)
         } else {
             None
         };
@@ -1338,7 +1339,7 @@ impl ShardWriter {
                 base_dataset,
                 shard_id,
                 epoch,
-                fence_position,
+                fence_result,
                 manifest_store.clone(),
                 stats.clone(),
                 &task_executor,
@@ -1351,9 +1352,13 @@ impl ShardWriter {
                 wal_flusher.clone(),
                 wal_flush_tx,
                 wal_flush_rx,
+                epoch,
+                fence_result,
+                manifest_store.clone(),
                 stats.clone(),
                 &task_executor,
-            )?
+            )
+            .await?
         };
 
         Ok(Self {
@@ -1383,7 +1388,7 @@ impl ShardWriter {
         base_dataset: Option<Dataset>,
         shard_id: Uuid,
         epoch: u64,
-        fence_position: Option<u64>,
+        fence_result: Option<FenceSentinelResult>,
         manifest_store: Arc<ShardManifestStore>,
         stats: SharedWriteStats,
         task_executor: &Arc<TaskExecutor>,
@@ -1433,10 +1438,10 @@ impl ShardWriter {
         // Replay walks the tailer to the WAL tip and returns the discovered
         // next-write position, so the appender's first append skips the
         // discover_next_position probe.
+        let fence_position = fence_result.map(|f| f.fence_position);
         let ReplayResult {
             active: memtable,
             next_wal_position,
-            used_prefetch,
         } = replay_memtable_from_wal(
             object_store.clone(),
             base_path.clone(),
@@ -1444,6 +1449,7 @@ impl ShardWriter {
             shard_id,
             epoch,
             manifest,
+            &manifest_store,
             fence_position,
             manifest.current_generation,
             make_bound_memtable,
@@ -1457,22 +1463,25 @@ impl ShardWriter {
         )
         .await?;
 
-        // A ready read can predate a successor's claim and WAL cleanup.
-        if used_prefetch {
-            manifest_store.check_fenced(epoch).await?;
-        }
+        // Unconditionally verify we were not fenced during replay (replay stops
+        // at `fence_position` and does not read beyond it, even without prefetch).
+        manifest_store.check_fenced(epoch).await?;
+
+        // When post-gap orphans existed beyond `fence_position` and startup
+        // fencing bridged/sealed them with a closing sentinel at `tail_position`,
+        // advance both `seeded_next_position` and `covered` past `tail_position`.
+        let seeded_next_position = fence_result
+            .map(|f| next_wal_position.max(f.tail_position.saturating_add(1)))
+            .unwrap_or(next_wal_position);
 
         // Publish the read cursor once, now that replay knows the tip. The
         // tailer used to write this per entry, but a tailer holds no claim;
-        // here it rides the epoch holder's normal commit path. Best-effort:
-        // it is a hint for other readers, and `position_hint_seed` already
-        // tolerates it lagging behind `replay_after_wal_entry_position`.
+        // here it rides the epoch holder's normal commit path.
         Self::publish_replay_cursor(
             &manifest_store,
             manifest,
             epoch,
-            next_wal_position.saturating_sub(1),
-            used_prefetch,
+            seeded_next_position.saturating_sub(1),
         )
         .await?;
 
@@ -1494,20 +1503,14 @@ impl ShardWriter {
 
         wal_flusher
             .wal_appender()
-            .seed_next_position(next_wal_position)
+            .seed_next_position(seeded_next_position)
             .await;
 
         // Seed the writer's covered-WAL cursor from the post-replay tip:
-        // `next_wal_position` is one past the highest WAL entry we just
-        // replayed into the active memtable, so everything strictly below
-        // it is durably reflected in this writer's memtable. We can't
-        // seed from `manifest.wal_entry_position_last_seen` — that field
-        // is bumped on every successful tailer read by other readers, so
-        // it may sit above what's actually covered by any
-        // SSTable. Subtracting 1 from a fresh shard's `next_wal_position`
-        // of `FIRST_WAL_ENTRY_POSITION` (= 1) yields 0, which correctly
-        // means "no entry covered yet."
-        let initial_covered_wal_entry_position = next_wal_position.saturating_sub(1);
+        // `seeded_next_position` is one past the highest WAL entry we just
+        // replayed (or sealed with a closing sentinel), so everything strictly
+        // below it is durably reflected in this writer's memtable.
+        let initial_covered_wal_entry_position = seeded_next_position.saturating_sub(1);
         wal_flusher.seed_last_flushed_wal_entry_position(initial_covered_wal_entry_position);
 
         let memory = Arc::new(ArcSwap::<ResidentMemTables>::default());
@@ -1531,9 +1534,9 @@ impl ShardWriter {
 
         let (memtable_flush_tx, memtable_flush_rx) = mpsc::unbounded_channel();
 
-        // Background double-buffered WAL flush pipeline — overlaps IPC encode
-        // for the next slice with the in-flight object-store PUT of the current
-        // slice under bounded per-shard and process-wide speculative budgets.
+        // Background pipelined WAL flush coordinator — overlaps IPC encode with
+        // bounded concurrent conditional PUTs under per-shard & global budgets.
+        let max_in_flight_puts = DEFAULT_MAX_IN_FLIGHT_WAL_PUTS;
         let wal_loop = WalFlushLoop::new(
             wal_flusher.clone(),
             Some(state.clone()),
@@ -1541,7 +1544,11 @@ impl ShardWriter {
             WalPipelineConfig {
                 flush_interval: config.max_wal_flush_interval,
                 max_wal_buffer_size: config.max_wal_buffer_size,
-                memory_budget: WalPipelineMemoryBudget::for_double_buffer(
+                max_in_flight_puts,
+                fence_position,
+                initial_next_wal_position: seeded_next_position,
+                memory_budget: WalPipelineMemoryBudget::for_pipeline(
+                    max_in_flight_puts,
                     config.max_wal_buffer_size,
                     config.max_unflushed_memtable_bytes,
                 ),
@@ -1637,7 +1644,6 @@ impl ShardWriter {
         manifest: &ShardManifest,
         epoch: u64,
         replayed_through: u64,
-        used_prefetch: bool,
     ) -> Result<()> {
         if replayed_through > manifest.wal_entry_position_last_seen
             && let Err(error) = manifest_store
@@ -1650,8 +1656,9 @@ impl ShardWriter {
                 })
                 .await
         {
-            // A successor can claim the shard after the final replay check.
-            if used_prefetch && error.fence_reason() == Some(FenceReason::PeerClaimedEpoch) {
+            // A successor can claim the shard after the final replay check;
+            // propagate peer-epoch fencing unconditionally.
+            if error.fence_reason() == Some(FenceReason::PeerClaimedEpoch) {
                 return Err(error);
             }
             warn!(
@@ -1664,27 +1671,33 @@ impl ShardWriter {
         Ok(())
     }
 
-    fn open_wal_only_mode(
+    #[allow(clippy::too_many_arguments)]
+    async fn open_wal_only_mode(
         config: &ShardWriterConfig,
         logical_schema: Arc<ArrowSchema>,
         wal_flusher: Arc<WalFlusher>,
         wal_flush_tx: mpsc::UnboundedSender<TriggerWalFlush>,
         wal_flush_rx: mpsc::UnboundedReceiver<TriggerWalFlush>,
+        epoch: u64,
+        fence_result: Option<FenceSentinelResult>,
+        manifest_store: Arc<ShardManifestStore>,
         stats: SharedWriteStats,
         task_executor: &Arc<TaskExecutor>,
     ) -> Result<WriterMode> {
-        // The pending queue is shared with the flush handler so a background
-        // tick can resolve to the batches still owed an append — the WAL-only
-        // analog of resolving a tick against the durability cursor in MemTable
-        // mode. A durable put waits on the durability cursor the handler's
-        // append advances, so the ticker must run (`open` rejects durable +
-        // no-interval); a non-durable writer may pass no interval and rely on
-        // the size/close triggers alone.
+        let seeded_next_position = fence_result
+            .map(|f| f.tail_position.saturating_add(1))
+            .unwrap_or(FIRST_WAL_ENTRY_POSITION);
+        wal_flusher
+            .wal_appender()
+            .seed_next_position(seeded_next_position)
+            .await;
+        // Verify we were not fenced before starting background WAL PUTs.
+        manifest_store.check_fenced(epoch).await?;
+
         let state = Arc::new(WalOnlyState::default());
         register_component(Component::MemWal, &state, wal_queue_bytes);
 
-        // Background double-buffered WAL flush pipeline — no MemTable state to
-        // consult; the pending queue and flush interval drive the pipeline.
+        let max_in_flight_puts = DEFAULT_MAX_IN_FLIGHT_WAL_PUTS;
         let wal_loop = WalFlushLoop::new(
             wal_flusher,
             None,
@@ -1692,7 +1705,11 @@ impl ShardWriter {
             WalPipelineConfig {
                 flush_interval: config.max_wal_flush_interval,
                 max_wal_buffer_size: config.max_wal_buffer_size,
-                memory_budget: WalPipelineMemoryBudget::for_double_buffer(
+                max_in_flight_puts,
+                fence_position: fence_result.map(|f| f.fence_position),
+                initial_next_wal_position: seeded_next_position,
+                memory_budget: WalPipelineMemoryBudget::for_pipeline(
+                    max_in_flight_puts,
                     config.max_wal_buffer_size,
                     config.max_unflushed_memtable_bytes,
                 ),

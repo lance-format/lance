@@ -1219,7 +1219,38 @@ impl WalEntryData {
 /// "no flush has ever stamped the cursor" — replay then starts at position 1
 /// without needing to consult `sstables`, which an external
 /// compactor may legitimately drain back to empty.
-const FIRST_WAL_ENTRY_POSITION: u64 = 1;
+/// First valid WAL entry position (1-based).
+pub(super) const FIRST_WAL_ENTRY_POSITION: u64 = 1;
+
+/// Protocol ceiling for bounded concurrent in-flight conditional WAL PUTs per
+/// shard (`ENT-5633`).
+///
+/// Any future increase to this ceiling requires widening Zone-1 serial warm-up
+/// and post-gap orphan window inspection before raising writer concurrency.
+pub(super) const MAX_IN_FLIGHT_WAL_PUTS: usize = 4;
+
+/// Result of writing a writer's startup fence sentinel(s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FenceSentinelResult {
+    /// Position of the primary fence sentinel placed at the first gap. Replay
+    /// stops here so unacknowledged post-gap orphans are never replayed.
+    pub(super) fence_position: u64,
+    /// Highest sentinel position written during startup fencing. Equals
+    /// `fence_position` on the normal path (zero extra PUTs); strictly greater
+    /// than `fence_position` only when pre-existing post-gap orphans existed in
+    /// `(fence_position, fence_position + MAX_IN_FLIGHT_WAL_PUTS)` and were
+    /// bridged + sealed with a closing sentinel.
+    pub(super) tail_position: u64,
+}
+
+/// Epoch anchor discovered when the exact `replay_after_wal_entry_position`
+/// entry is missing (e.g., pruned by external GC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundaryEpochAnchor {
+    Found(u64),
+    EmptyPostGc,
+    MissingAnchorWithHigherEntries,
+}
 const MAX_APPEND_CREATE_CONFLICTS: usize = 1024;
 const APPEND_CONFLICT_REFRESH_INTERVAL: usize = 16;
 const MAX_CURSOR_PROBE: u64 = 4096;
@@ -1409,6 +1440,14 @@ impl WalAppender {
         self.next_entry_position_hint.load(Ordering::SeqCst)
     }
 
+    /// Monotonically advance the best-effort next-entry-position hint. Called
+    /// by the pipelined WAL flusher only when contiguous committed entries
+    /// advance `next_commit_pos`.
+    pub(crate) fn update_next_entry_position_hint(&self, next_position: u64) {
+        self.next_entry_position_hint
+            .fetch_max(next_position, Ordering::SeqCst);
+    }
+
     /// Seed the appender's next-position counter from a known value
     /// (e.g. one past the highest WAL entry observed during MemTable
     /// replay on `ShardWriter::open`). Skips the first-append lazy
@@ -1444,6 +1483,95 @@ impl WalAppender {
         let num_batches = batches.len();
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
         self.append_encoded(wal_data, num_batches, num_rows).await
+    }
+
+    /// Persist a pre-serialized Arrow IPC WAL payload at an explicit
+    /// pre-allocated WAL position without holding `next_entry_position` across
+    /// the network round-trip (enabling bounded concurrent in-flight PUTs).
+    ///
+    /// - When `allow_conflict_advance == true` (Zone-1 serial warm-up, single
+    ///   in-flight slot), a first-touch `AlreadyExists` after `check_fenced()`
+    ///   passes advances past a predecessor's late orphan slot and returns the
+    ///   actual landed `entry_position`.
+    /// - When `allow_conflict_advance == false` (Zone-2 pipelined slots), any
+    ///   first-touch `AlreadyExists` checks fencing and self-poisons the writer
+    ///   so no out-of-order slot can silently skip or collide.
+    /// - Lost-ack recovery (`AlreadyExists` after a retryable `Other` error)
+    ///   verifies exact byte equality + `verify_writer_epoch` before succeeding.
+    pub(crate) async fn put_encoded_at_position(
+        &self,
+        mut pos: u64,
+        wal_data: Bytes,
+        num_batches: usize,
+        num_rows: usize,
+        allow_conflict_advance: bool,
+    ) -> Result<WalAppendResult> {
+        let wal_bytes = wal_data.len();
+        let position_overflow =
+            || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
+
+        let mut conflicts = 0;
+        let mut io_attempts = 0;
+        loop {
+            let path = self.wal_entry_path(pos);
+            match atomic_put(self.object_store.as_ref(), &path, wal_data.clone()).await {
+                Ok(()) => break,
+                Err(AtomicPutError::AlreadyExists) if io_attempts > 0 => {
+                    let matches = self.wal_entry_matches(&path, &wal_data).await;
+                    self.manifest_store
+                        .verify_writer_epoch(self.writer_epoch)
+                        .await?;
+                    let detail = match matches {
+                        Ok(true) => break,
+                        Ok(false) => "stored WAL entry differs from the attempted append".into(),
+                        Err(error) => format!("could not read the stored WAL entry: {error}"),
+                    };
+                    return Err(Error::writer_poisoned(format!(
+                        "could not verify WAL position {pos} for shard {} after a failed PUT: \
+                         {detail}; reopen to replay",
+                        self.shard_id
+                    )));
+                }
+                Err(AtomicPutError::AlreadyExists) => {
+                    self.check_fenced().await?;
+                    if !allow_conflict_advance {
+                        return Err(Error::writer_poisoned(format!(
+                            "unexpected WAL slot conflict at pipelined position {pos} for shard {}; \
+                             reopen to replay",
+                            self.shard_id
+                        )));
+                    }
+                    conflicts += 1;
+                    if conflicts >= MAX_APPEND_CREATE_CONFLICTS {
+                        return Err(Error::writer_poisoned(format!(
+                            "WAL append for shard {} failed after {} Zone-1 conflicts; reopen to replay",
+                            self.shard_id, conflicts
+                        )));
+                    }
+                    pos = pos.checked_add(1).ok_or_else(position_overflow)?;
+                }
+                Err(AtomicPutError::Other(error)) => {
+                    self.check_fenced().await?;
+                    if io_attempts >= self.retry.max_retries {
+                        return Err(Error::writer_poisoned(format!(
+                            "WAL persistence failed for shard {} at position {} after {} retries; \
+                             in-memory state may diverge from the durable WAL, reopen to replay: {}",
+                            self.shard_id, pos, self.retry.max_retries, error
+                        )));
+                    }
+                    io_attempts += 1;
+                    tokio::time::sleep(self.retry.backoff(io_attempts)).await;
+                }
+            }
+        }
+
+        Ok(WalAppendResult {
+            shard_id: self.shard_id,
+            entry_position: pos,
+            num_batches,
+            num_rows,
+            wal_bytes,
+        })
     }
 
     /// Persist a pre-serialized Arrow IPC WAL payload at the next available
@@ -1580,29 +1708,52 @@ impl WalAppender {
         self.manifest_store.check_fenced(self.writer_epoch).await
     }
 
-    /// Drop a data-less sentinel at the WAL tip so the predecessor's next
-    /// `append` collides on PUT-IF-NOT-EXISTS and learns it is fenced, rather
-    /// than succeeding into the empty next slot. Call *before* replay: any
-    /// predecessor entry below the sentinel is then recovered, not orphaned.
-    /// On a lost slot race, re-probes one past the winner. Seeds next position
-    /// past the sentinel; returns the sentinel position.
+    /// Drop a data-less sentinel at the first empty WAL gap so the
+    /// predecessor's next `append` collides on PUT-IF-NOT-EXISTS and learns it
+    /// is fenced. Returns only the primary fence sentinel position (see
+    /// [`Self::write_fence_sentinel_with_tail`] for post-gap orphan bridging).
     pub(crate) async fn write_fence_sentinel(&self) -> Result<u64> {
+        Ok(self.write_fence_sentinel_with_tail().await?.fence_position)
+    }
+
+    /// Drop a data-less primary sentinel at the first empty WAL gap `p_fence`
+    /// (verifying fencing via uncached manifest refresh before every PUT), and
+    /// if any pre-existing post-gap orphans already sit in
+    /// `(p_fence, p_fence + MAX_IN_FLIGHT_WAL_PUTS)`, bridge every empty slot
+    /// in `(p_fence + 1 ..= p_tail)` and seal with a closing sentinel `p_tail`
+    /// past the highest existing entry. On the normal path with no post-gap
+    /// orphans, performs zero extra PUTs (`tail_position == fence_position`).
+    pub(super) async fn write_fence_sentinel_with_tail(&self) -> Result<FenceSentinelResult> {
         let sentinel = Bytes::from(serialize_fence_sentinel(self.writer_epoch)?);
         let mut next_pos = self.next_entry_position.lock().await;
-        let mut pos = self.resolve_append_position(*next_pos).await?;
+        let position_overflow =
+            || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
+
+        let (mut pos, mut existing_positions) = match *next_pos {
+            WalAppendPosition::Undiscovered => self.discover_fence_position().await?,
+            WalAppendPosition::Next(p) => (p, None),
+            WalAppendPosition::Unconfirmed(p) => {
+                self.manifest_store
+                    .verify_writer_epoch(self.writer_epoch)
+                    .await?;
+                return Err(Error::writer_poisoned(format!(
+                    "previous WAL PUT at position {p} for shard {} was not confirmed; reopen to replay",
+                    self.shard_id
+                )));
+            }
+        };
+
         let mut conflicts = 0;
-        loop {
+        let p_fence = loop {
+            // Linearizable post-discovery fence check right before PUT: any
+            // successor whose WAL entries were visible during discovery already
+            // committed its higher epoch in the manifest.
+            self.check_fenced().await?;
             let path = self.wal_entry_path(pos);
             match atomic_put(self.object_store.as_ref(), &path, sentinel.clone()).await {
-                Ok(()) => {
-                    let next = pos.checked_add(1).ok_or_else(|| {
-                        Error::io(format!("WAL position overflow for shard {}", self.shard_id))
-                    })?;
-                    *next_pos = WalAppendPosition::Next(next);
-                    self.next_entry_position_hint.store(next, Ordering::SeqCst);
-                    return Ok(pos);
-                }
+                Ok(()) => break pos,
                 Err(AtomicPutError::AlreadyExists) => {
+                    self.check_fenced().await?;
                     conflicts += 1;
                     if conflicts >= MAX_APPEND_CREATE_CONFLICTS {
                         return Err(Error::io(format!(
@@ -1610,34 +1761,187 @@ impl WalAppender {
                             self.shard_id, conflicts
                         )));
                     }
-                    pos = self.discover_next_position().await?;
+                    let (discovered, listed) = self.discover_fence_position().await?;
+                    pos = discovered;
+                    existing_positions = listed;
+                }
+                Err(AtomicPutError::Other(error)) => return Err(error),
+            }
+        };
+
+        // Check for any pre-existing post-gap orphans left by a crashed
+        // pipelined predecessor. When we already have the directory listing
+        // from `scan_first_gap_from`, check the full set past `p_fence`; when
+        // probing from a manifest hint, inspect the bounded `K - 1` window
+        // `(p_fence + 1 .. p_fence + MAX_IN_FLIGHT_WAL_PUTS)`.
+        let highest_existing = self
+            .find_highest_post_gap_entry(p_fence, existing_positions.as_ref())
+            .await?;
+
+        // Normal path: zero post-gap orphans -> zero extra PUTs.
+        let Some(highest) = highest_existing else {
+            let next = p_fence.checked_add(1).ok_or_else(position_overflow)?;
+            *next_pos = WalAppendPosition::Next(next);
+            self.next_entry_position_hint.store(next, Ordering::SeqCst);
+            return Ok(FenceSentinelResult {
+                fence_position: p_fence,
+                tail_position: p_fence,
+            });
+        };
+
+        // Post-gap orphan recovery: walk sequentially from `p_fence + 1`,
+        // bridging every intermediate empty slot and landing a closing sentinel
+        // at `p_tail > highest` so replay has no remaining holes and
+        // `replay_after` advances past every orphaned slot on close/flush.
+        let p_tail = self
+            .bridge_post_gap_sentinels(
+                p_fence.checked_add(1).ok_or_else(position_overflow)?,
+                highest,
+                &sentinel,
+            )
+            .await?;
+
+        let next = p_tail.checked_add(1).ok_or_else(position_overflow)?;
+        *next_pos = WalAppendPosition::Next(next);
+        self.next_entry_position_hint.store(next, Ordering::SeqCst);
+        Ok(FenceSentinelResult {
+            fence_position: p_fence,
+            tail_position: p_tail,
+        })
+    }
+
+    async fn find_highest_post_gap_entry(
+        &self,
+        gap_pos: u64,
+        existing_positions: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<Option<u64>> {
+        if let Some(existing) = existing_positions {
+            return Ok(existing.iter().copied().filter(|&p| p > gap_pos).max());
+        }
+        let window_end = gap_pos.saturating_add(MAX_IN_FLIGHT_WAL_PUTS as u64);
+        let mut highest_existing: Option<u64> = None;
+        for p in (gap_pos + 1)..window_end {
+            let path = self.wal_entry_path(p);
+            match self.object_store.stat(&path).await {
+                Ok(_) => highest_existing = Some(p),
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => {
+                    return Err(Error::io(format!(
+                        "failed to inspect post-gap WAL slot {p} for shard {}: {e}",
+                        self.shard_id
+                    )));
+                }
+            }
+        }
+        Ok(highest_existing)
+    }
+
+    async fn bridge_post_gap_sentinels(
+        &self,
+        start_pos: u64,
+        mut highest: u64,
+        sentinel: &Bytes,
+    ) -> Result<u64> {
+        let position_overflow =
+            || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
+        let mut p = start_pos;
+        let mut bridge_conflicts = 0usize;
+        loop {
+            self.check_fenced().await?;
+            let path = self.wal_entry_path(p);
+            match atomic_put(self.object_store.as_ref(), &path, sentinel.clone()).await {
+                Ok(()) => {
+                    if p > highest {
+                        return Ok(p);
+                    }
+                    p = p.checked_add(1).ok_or_else(position_overflow)?;
+                }
+                Err(AtomicPutError::AlreadyExists) => {
+                    self.check_fenced().await?;
+                    highest = highest.max(p);
+                    bridge_conflicts += 1;
+                    if bridge_conflicts >= MAX_APPEND_CREATE_CONFLICTS {
+                        return Err(Error::io(format!(
+                            "post-gap closing sentinel write for shard {} failed after {} conflicts",
+                            self.shard_id, bridge_conflicts
+                        )));
+                    }
+                    p = p.checked_add(1).ok_or_else(position_overflow)?;
                 }
                 Err(AtomicPutError::Other(error)) => return Err(error),
             }
         }
     }
 
-    /// Find the next free WAL position: probe forward from the manifest's
-    /// hint, falling back to a full listing.
-    async fn discover_next_position(&self) -> Result<u64> {
-        if let Ok(Some(manifest)) = self.manifest_store.latest().await {
-            // `last_seen` can lag `replay_after`, below which entries may be
-            // GC'd; probing from such a hole would fence below the real tip.
-            let hint = manifest
-                .wal_entry_position_last_seen
-                .max(manifest.replay_after_wal_entry_position);
-            if let Some(tip) = probe_forward_from(
-                self.object_store.as_ref(),
-                &self.wal_dir,
-                self.shard_id,
-                hint,
-            )
-            .await?
-            {
-                return Ok(tip);
+    /// Discover the first empty WAL slot `>= replay_after + 1` for startup
+    /// fence sentinel placement, refreshing the manifest from storage and
+    /// aborting immediately if a higher epoch already claimed the shard.
+    async fn discover_fence_position(
+        &self,
+    ) -> Result<(u64, Option<std::collections::HashSet<u64>>)> {
+        let manifest = self.manifest_store.refresh_latest().await?;
+        let start_position = if let Some(m) = manifest.as_ref() {
+            if m.writer_epoch > self.writer_epoch {
+                return Err(Error::fenced_by_peer(format!(
+                    "WAL fence discovery aborted: manifest writer_epoch {} > our epoch {} for shard {}",
+                    m.writer_epoch, self.writer_epoch, self.shard_id
+                )));
             }
-        }
-        scan_next_position(self.object_store.as_ref(), &self.wal_dir, self.shard_id).await
+            let hint = m
+                .wal_entry_position_last_seen
+                .max(m.replay_after_wal_entry_position);
+            if hint > 0
+                && let Some(first_gap) = probe_forward_from(
+                    self.object_store.as_ref(),
+                    &self.wal_dir,
+                    self.shard_id,
+                    hint,
+                )
+                .await?
+            {
+                return Ok((first_gap, None));
+            }
+            m.replay_after_wal_entry_position
+                .saturating_add(1)
+                .max(FIRST_WAL_ENTRY_POSITION)
+        } else {
+            FIRST_WAL_ENTRY_POSITION
+        };
+
+        let (first_gap, existing) = scan_first_gap_from(
+            self.object_store.as_ref(),
+            &self.wal_dir,
+            self.shard_id,
+            start_position,
+        )
+        .await?;
+        Ok((first_gap, Some(existing)))
+    }
+
+    /// Find the next free WAL position: refresh manifest from storage, verify
+    /// epoch ownership, and find the first gap from the manifest's boundary.
+    ///
+    /// If a crashed pipelined writer left a gap with higher-position orphan(s)
+    /// beyond it, bridge every empty slot through `p_tail > highest` with our
+    /// epoch sentinel before returning `p_tail + 1` so standalone `WalAppender`
+    /// appends never leave an unbridged hole below an acknowledged entry (which
+    /// a subsequent `ShardWriter` takeover would otherwise truncate at the hole).
+    /// On a normal gap-free WAL, performs zero extra PUTs.
+    async fn discover_next_position(&self) -> Result<u64> {
+        let (first_gap, existing) = self.discover_fence_position().await?;
+        let Some(highest) = self
+            .find_highest_post_gap_entry(first_gap, existing.as_ref())
+            .await?
+        else {
+            return Ok(first_gap);
+        };
+        let sentinel = Bytes::from(serialize_fence_sentinel(self.writer_epoch)?);
+        let p_tail = self
+            .bridge_post_gap_sentinels(first_gap, highest, &sentinel)
+            .await?;
+        p_tail
+            .checked_add(1)
+            .ok_or_else(|| Error::io(format!("WAL position overflow for shard {}", self.shard_id)))
     }
 }
 
@@ -1808,6 +2112,50 @@ impl WalTailer {
                 Some(manifest.wal_entry_position_last_seen)
             }
             read => Some(read),
+        }
+    }
+
+    /// Fallback boundary-epoch lookup used when the exact entry at
+    /// `replay_after` is missing (e.g., pruned by custom/external GC). Scans
+    /// `wal_dir` descending for the highest surviving entry `<= replay_after`
+    /// (such as a preserved fence sentinel).
+    pub(super) async fn find_highest_epoch_at_or_below(
+        &self,
+        replay_after: u64,
+        fence_position: Option<u64>,
+    ) -> Result<BoundaryEpochAnchor> {
+        let mut at_or_below = Vec::new();
+        let mut has_higher_excluding_fence = false;
+        let mut stream = self.object_store.list_objects(Some(&self.wal_dir));
+        while let Some(item) = stream.next().await {
+            let meta = item.map_err(|e| {
+                Error::io(format!(
+                    "failed to list WAL directory for boundary epoch anchor on shard {}: {}",
+                    self.shard_id, e
+                ))
+            })?;
+            if let Some(filename) = meta.location.filename()
+                && let Some(pos) = parse_bit_reversed_filename(filename)
+            {
+                if pos <= replay_after {
+                    at_or_below.push(pos);
+                } else if fence_position != Some(pos) {
+                    has_higher_excluding_fence = true;
+                }
+            }
+        }
+
+        at_or_below.sort_unstable_by(|a, b| b.cmp(a));
+        for pos in at_or_below {
+            if let Some(entry) = self.read_entry(pos).await? {
+                return Ok(BoundaryEpochAnchor::Found(entry.writer_epoch));
+            }
+        }
+
+        if has_higher_excluding_fence {
+            Ok(BoundaryEpochAnchor::MissingAnchorWithHigherEntries)
+        } else {
+            Ok(BoundaryEpochAnchor::EmptyPostGc)
         }
     }
 
@@ -2235,6 +2583,39 @@ async fn probe_forward_from(
         }
     }
     Ok(None)
+}
+
+/// Scan `wal_dir` and return the smallest missing WAL position `>= start_position`
+/// together with the full set of existing WAL positions observed.
+async fn scan_first_gap_from(
+    object_store: &ObjectStore,
+    wal_dir: &Path,
+    shard_id: Uuid,
+    start_position: u64,
+) -> Result<(u64, std::collections::HashSet<u64>)> {
+    let mut existing = std::collections::HashSet::new();
+    let mut stream = object_store.list_objects(Some(wal_dir));
+    while let Some(item) = stream.next().await {
+        let meta = item.map_err(|e| {
+            Error::io(format!(
+                "failed to list WAL directory for shard {}: {}",
+                shard_id, e
+            ))
+        })?;
+        if let Some(filename) = meta.location.filename()
+            && let Some(position) = parse_bit_reversed_filename(filename)
+        {
+            existing.insert(position);
+        }
+    }
+
+    let mut pos = start_position.max(FIRST_WAL_ENTRY_POSITION);
+    while existing.contains(&pos) {
+        pos = pos
+            .checked_add(1)
+            .ok_or_else(|| Error::io(format!("WAL position overflow for shard {}", shard_id)))?;
+    }
+    Ok((pos, existing))
 }
 
 async fn scan_next_position(
