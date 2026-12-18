@@ -54,6 +54,9 @@ const WINDOW_ADMISSION_HEADROOM: usize = 1024 * 1024;
 // batches consume additional memory; these are not process-wide RSS limits.
 const GROUPED_STAGING_TARGET_BYTES: usize = 128 * 1024 * 1024;
 const GROUPED_FILE_CACHE_TARGET_BYTES: usize = 128 * 1024 * 1024;
+// The artifact schema has two physical columns (row ID and PQ code).
+// Keep the grouped override below the writer default of 8 MiB per column.
+const ARTIFACT_DEFAULT_FILE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 // This bounds a group's estimated decoded bytes, not process peak RSS.
 const GROUPED_WINDOW_MAX_BYTES: usize = 3 * 1024 * 1024;
 const GROUPED_WINDOW_MAX_PARTITIONS: usize = 64;
@@ -268,7 +271,9 @@ impl PartitionArtifactBuilder {
             wider_buckets,
             boundary: (partitions_per_bucket + 1) * wider_buckets,
             buffer_rows: 1 << rows.ilog2(),
-            cache_bytes: (GROUPED_FILE_CACHE_TARGET_BYTES / num_buckets) as u64,
+            cache_bytes: Some(GROUPED_FILE_CACHE_TARGET_BYTES / num_buckets)
+                .filter(|&bytes| bytes < ARTIFACT_DEFAULT_FILE_CACHE_BYTES)
+                .map(|bytes| bytes as u64),
         });
         Ok(self)
     }
@@ -487,7 +492,7 @@ struct GroupedLayout {
     wider_buckets: usize,
     boundary: usize,
     buffer_rows: usize,
-    cache_bytes: u64,
+    cache_bytes: Option<u64>,
 }
 
 impl GroupedLayout {
@@ -627,7 +632,7 @@ async fn flush_worker(
                         data_cache_bytes: context
                             .grouped_layout
                             .as_ref()
-                            .map(|layout| layout.cache_bytes),
+                            .and_then(|layout| layout.cache_bytes),
                         ..Default::default()
                     },
                 )?;
@@ -1597,6 +1602,30 @@ mod tests {
                 .sum::<usize>();
         }
         assert!(charged > 0 && charged < slices, "{charged} vs {slices}");
+    }
+
+    #[rstest]
+    #[case(1, None)]
+    #[case(8, None)]
+    #[case(16, Some(8 * 1024 * 1024))]
+    #[case(4096, Some(512 * 1024))]
+    fn grouped_file_cache_does_not_exceed_striped_default(
+        #[case] num_partitions: usize,
+        #[case] expected_bytes: Option<u64>,
+    ) {
+        let writer = PartitionArtifactBuilder::try_new_with_store(
+            Arc::new(ObjectStore::memory()),
+            Path::from("grouped-cache"),
+            num_partitions,
+            64,
+        )
+        .unwrap()
+        .with_grouped_partitions()
+        .unwrap();
+        assert_eq!(
+            writer.context.grouped_layout.as_ref().unwrap().cache_bytes,
+            expected_bytes
+        );
     }
 
     #[tokio::test]

@@ -137,8 +137,10 @@ if _PANDAS_AVAILABLE:
     from pandas.api.extensions import (
         ExtensionArray,
         ExtensionDtype,
+        no_default,
         register_extension_dtype,
     )
+    from pandas.api.types import is_integer
 
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
@@ -178,7 +180,7 @@ if _PANDAS_AVAILABLE:
             return PandasBFloat16Array(bfloat16_array(scalars))
 
         def __getitem__(self, item):
-            if isinstance(item, int):
+            if isinstance(item, int) or is_integer(item):
                 return self.data[item].as_py()
             elif isinstance(item, slice):
                 return PandasBFloat16Array(self.data[item])
@@ -234,8 +236,36 @@ if _PANDAS_AVAILABLE:
         def isna(self):
             return self.data.is_null().to_numpy(zero_copy_only=False)
 
-        def to_numpy(self, *args, **kwargs):
-            return self.data.to_numpy()
+        def to_numpy(self, dtype=None, copy=False, na_value=no_default):
+            from ml_dtypes import bfloat16
+
+            data = self.data
+            if isinstance(data, pa.ChunkedArray):
+                # ChunkedArray.to_numpy() returns the raw 2-byte storage values
+                # instead of calling BFloat16Array.to_numpy().
+                data = data.combine_chunks()
+            storage = data.storage
+            values = np.frombuffer(
+                storage.buffers()[1],
+                dtype=bfloat16,
+                count=len(storage),
+                offset=storage.offset * 2,
+            )
+            if data.null_count > 0:
+                if na_value is no_default:
+                    na_value = self.dtype.na_value
+                values = values.astype(object)
+                values[storage.is_null().to_numpy(zero_copy_only=False)] = na_value
+                if dtype is None:
+                    # A NaN fill fits in bfloat16; anything else (None, pd.NA)
+                    # needs an object array, as before.
+                    is_nan = isinstance(na_value, float) and np.isnan(na_value)
+                    dtype = bfloat16 if is_nan else object
+            if dtype is not None:
+                values = values.astype(dtype, copy=False)
+            if copy:
+                values = values.copy()
+            return values
 
         def __arrow_array__(self, type=None):
             return self.data

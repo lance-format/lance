@@ -172,7 +172,7 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
       Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
       try (ArrowArrayStream s = ArrowArrayStream.allocateNew(allocator)) {
         openStream(s.memoryAddress());
-        return Data.importArrayStream(allocator, s);
+        return importStream(allocator, s);
       } catch (IOException e) {
         throw new LanceException("Failed to open scan stream", e);
       }
@@ -338,10 +338,17 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
       Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
       plan = nativePlanSplits(options.getMaxRows(), options.getMaxBytes());
     }
+    return decodeSplits(plan);
+  }
+
+  static List<List<FragmentSlice>> decodeSplits(long[] plan) {
     List<List<FragmentSlice>> splits = new ArrayList<>();
     int position = 0;
     while (position < plan.length) {
-      int sliceCount = (int) plan[position++];
+      long count = plan[position++];
+      Preconditions.checkArgument(
+          count > 0 && count <= (plan.length - position) / 3, "Invalid split size: %s", count);
+      int sliceCount = (int) count;
       List<FragmentSlice> split = new ArrayList<>(sliceCount);
       for (int slice = 0; slice < sliceCount; slice++, position += 3) {
         // Narrowing keeps the unsigned fragment ID's bit pattern.
@@ -351,6 +358,85 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
     }
     return splits;
   }
+
+  /**
+   * Plans a distributed aggregate configured with {@link ScanOptions.Builder#substraitAggregate}.
+   * The caps and scan restrictions of {@link #planSplits} apply, except that an aggregate is
+   * required. The byte estimate includes grouping, argument, sort and filter columns.
+   *
+   * <p>Use COUNT, SUM, MIN, MAX and AVG with or without DISTINCT, or FIRST_VALUE and LAST_VALUE
+   * with ORDER BY. A cap bounds the scan input per task. Distinct states and the final merge can
+   * require more memory as the number of distinct values grows.
+   *
+   * <p>The plan can outlive this scanner. Keep the dataset's allocator open until the plan and all
+   * readers have closed. See {@link AggregateSplitPlan} for a complete example.
+   *
+   * @throws IllegalArgumentException for a closed scanner, a missing aggregate or invalid caps
+   * @throws UnsupportedOperationException for unsupported scans or aggregates, including averages
+   *     over decimals with a negative scale
+   */
+  public AggregateSplitPlan planAggregateSplits(SplitOptions options) {
+    Preconditions.checkNotNull(options, "options");
+    try (LockManager.ReadLock ignored = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
+      return nativePlanAggregateSplits(allocator, options.getMaxRows(), options.getMaxBytes());
+    } catch (IOException e) {
+      throw new LanceException("Failed to plan aggregate splits", e);
+    }
+  }
+
+  /**
+   * Opens the intermediate batches for one assignment from {@link AggregateSplitPlan#getSplits}.
+   * Use the planner's dataset version and scan options, leaving {@code fragmentSlices} unset. An
+   * empty list selects no rows. The reader can outlive the scanner. When enabled, {@link
+   * #getStats()} reports the worker scan.
+   *
+   * <pre>{@code
+   * try (ArrowReader batches = worker.executeAggregateSplit(split)) {
+   *   while (batches.loadNextBatch()) {
+   *     sendToCoordinator(batches.getVectorSchemaRoot());
+   *   }
+   * }
+   * }</pre>
+   *
+   * @throws IllegalArgumentException if the scanner is closed, the aggregate is missing or the
+   *     assignment is invalid
+   * @throws UnsupportedOperationException for unsupported scans or aggregates, including averages
+   *     over decimals with a negative scale
+   */
+  public ArrowReader executeAggregateSplit(List<FragmentSlice> split) {
+    // Copy caller-owned lists before taking the scanner lock. Reading a lazy list
+    // can call back into this scanner, including close().
+    List<FragmentSlice> assignment = new ArrayList<>(Preconditions.checkNotNull(split, "split"));
+    try (ArrowArrayStream output = ArrowArrayStream.allocateNew(allocator)) {
+      try (LockManager.ReadLock ignored = lockManager.acquireReadLock()) {
+        Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
+        nativeExecuteAggregateSplit(Optional.of(assignment), output.memoryAddress());
+      }
+      return importStream(allocator, output);
+    } catch (IOException e) {
+      throw new LanceException("Failed to open aggregate split", e);
+    }
+  }
+
+  static ArrowReader importStream(BufferAllocator allocator, ArrowArrayStream stream) {
+    try {
+      return Data.importArrayStream(allocator, stream);
+    } catch (RuntimeException | Error e) {
+      // Import moves the producer on success. Allocation can fail before the move.
+      if (stream.snapshot().release != 0) {
+        stream.release();
+      }
+      throw e;
+    }
+  }
+
+  private native AggregateSplitPlan nativePlanAggregateSplits(
+      BufferAllocator allocator, Optional<Long> maxRows, Optional<Long> maxBytes)
+      throws IOException;
+
+  private native void nativeExecuteAggregateSplit(
+      Optional<List<FragmentSlice>> split, long streamAddress) throws IOException;
 
   /**
    * Serialize physical row addresses ({@code (fragment_id << 32) | row_offset}) into the compact

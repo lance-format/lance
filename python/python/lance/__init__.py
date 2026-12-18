@@ -14,7 +14,7 @@ from ._dataset.index import Index, IndexFile
 from ._dataset.merge_insert import MergeInsertBuilder
 from ._dataset.optimize import AutoCleanupConfig
 from ._dataset.refs import _timestamp_from_nanos
-from ._dataset.scanner import LanceScanner
+from ._dataset.scanner import AggregateSplitPlan, LanceScanner
 from ._dataset.stats import DataStatistics, FieldStatistics
 from ._dataset.transaction import LanceOperation, Transaction
 from .blob import (
@@ -83,6 +83,7 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "AggregateSplitPlan",
     "AppendAlreadyCommittedError",
     "Blob",
     "BlobArray",

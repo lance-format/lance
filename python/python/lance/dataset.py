@@ -836,6 +836,7 @@ class LanceDataset(pa.dataset.Dataset):
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
+        substrait_aggregate: Optional[bytes] = None,
     ) -> LanceScanner:
         """Return a Scanner that can support various pushdowns.
 
@@ -1114,6 +1115,12 @@ class LanceDataset(pa.dataset.Dataset):
         row_addr_blocklist: bytes, default None
             Exclude these row addresses, same encoding as ``row_addr_allowlist``.
             Combined with it when both are given.
+        substrait_aggregate: bytes, default None
+            Serialized Substrait plan rooted at an aggregate. Omit its input
+            or use a table read that preserves the dataset's field positions.
+            Pass row filters through ``filter`` on the scanner.
+            Call ``scanner.to_table()`` for a single scan or
+            :meth:`LanceScanner.plan_aggregate_splits` for distributed execution.
 
 
         .. note::
@@ -1206,6 +1213,7 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.scan_in_order, scan_in_order)
         setopt(builder.with_fragments, fragments)
         setopt(builder.with_fragment_slices, fragment_slices)
+        setopt(builder.substrait_aggregate, substrait_aggregate)
         setopt(builder.with_index_segments, index_segments)
         setopt(builder.late_materialization, late_materialization)
         setopt(builder.blob_handling, blob_handling)
@@ -2675,6 +2683,28 @@ class LanceDataset(pa.dataset.Dataset):
         Not implemented (just override pyarrow dataset to prevent segfault)
         """
         raise NotImplementedError("Versioning not yet supported in Rust")
+
+    # The inherited PyArrow implementations of these methods read state that a
+    # LanceDataset never sets up: filter raises AttributeError, and sort_by and
+    # join_asof crash the interpreter.
+    def filter(self, expression):
+        """Not supported. Pass ``filter=`` to :meth:`scanner` or :meth:`to_table`."""
+        raise NotImplementedError(
+            "LanceDataset.filter is not supported. Pass filter= to scanner() "
+            "or to_table() instead."
+        )
+
+    def sort_by(self, sorting, **kwargs):
+        """Not supported. Pass ``order_by=`` to :meth:`scanner` or
+        :meth:`to_table`."""
+        raise NotImplementedError(
+            "LanceDataset.sort_by is not supported. Pass order_by= to scanner() "
+            "or to_table() instead."
+        )
+
+    def join_asof(self, right_dataset, on, by, tolerance, right_on=None, right_by=None):
+        """Not supported."""
+        raise NotImplementedError("LanceDataset.join_asof is not supported.")
 
     def alter_columns(
         self,
@@ -5834,7 +5864,7 @@ class LanceDataset(pa.dataset.Dataset):
             These paths provide more efficient opening of datasets with many
             versions on object stores. This parameter has no effect if the dataset
             already exists. To migrate an existing dataset, instead use the
-            :meth:`migrate_manifest_paths_v2` method. Default is False. WARNING:
+            :meth:`migrate_manifest_paths_v2` method. Default is True. WARNING:
             turning this on will make the dataset unreadable for older versions
             of Lance (prior to 0.17.0).
         detached : bool, optional
@@ -7206,6 +7236,7 @@ def write_dataset(
     if commit_lock:
         params["commit_handler"] = commit_lock
 
+    source = uri if isinstance(uri, LanceDataset) else None
     if isinstance(uri, Path):
         uri = os.fspath(uri)
     elif isinstance(uri, LanceDataset):
@@ -7221,6 +7252,7 @@ def write_dataset(
     ds._namespace_client = namespace_client
     ds._table_id = table_id
     ds._namespace_client_managed_versioning = namespace_client_managed_versioning
+    LanceDataset._inherit_connection(ds, source)
     ds._ds = inner_ds
     ds._uri = inner_ds.uri
     ds._default_scan_options = None

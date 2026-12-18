@@ -1578,6 +1578,7 @@ async fn the_format_report_leaves_segment_statistics_alone() {
                 "minor_version": 0,
                 "current_minor_version": 0,
                 "behind": false,
+                "results_are_row_addrs": segment.results_are_row_addrs(),
             })
         );
     }

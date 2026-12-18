@@ -1535,6 +1535,18 @@ impl Scanner {
                             ),
                         }));
                     }
+                    // Cursors, ranking and hydration here are keyed by row id,
+                    // so a segment that reports row addresses would page the
+                    // wrong rows. Address-domain vector segments only exist
+                    // behind an experimental opt-in for now.
+                    if seg_meta.results_are_row_addrs() {
+                        return Err(pagination_err(PaginationError::Unsupported {
+                            reason: format!(
+                                "vector search cursor pagination does not support row-address-domain index segment {}",
+                                seg_meta.uuid
+                            ),
+                        }));
+                    }
                     let centroids = index.ivf_model().centroids_array().ok_or_else(|| {
                         pagination_err(PaginationError::Unsupported {
                             reason: "vector search cursor pagination requires IVF v2 centroids"
@@ -1768,6 +1780,8 @@ impl Scanner {
                     self.dataset.clone(),
                     std::slice::from_ref(&seg.metadata),
                     filter_fut,
+                    // Every accepted segment is in the row-id domain.
+                    false,
                 );
                 if let Some(ref block) = overlay_block {
                     pf = pf.with_overlay_block(block.clone());
@@ -2821,6 +2835,65 @@ mod tests {
                 PaginationError::Unsupported { .. }
             ))
         ));
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn row_addr_domain_segments_are_rejected(#[values(false, true)] row_addr_domain: bool) {
+        init_test_clock();
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let dim = 16;
+        let batch = make_vector_batch(0, 128, dim, 16, None);
+        let schema = batch.schema();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        if row_addr_domain {
+            ds.update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                "true",
+            )])
+            .await
+            .unwrap();
+        }
+        let params = VectorIndexParams::ivf_flat(2, MetricType::L2);
+        ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+
+        let query = Float32Array::from(vec![0.1_f32; dim]);
+        let mut s = ds.scan();
+        s.nearest("vec", &query, 10).unwrap();
+        s.paginate(PageRequest::new(NonZeroUsize::new(10).unwrap()));
+        let res = s
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await;
+        if row_addr_domain {
+            assert!(matches!(
+                res,
+                Err(MetadataExecutionError::Pagination(
+                    PaginationError::Unsupported { .. }
+                ))
+            ));
+        } else {
+            let rows: usize = res
+                .unwrap()
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .unwrap()
+                .iter()
+                .map(|b| b.num_rows())
+                .sum();
+            assert_eq!(rows, 10);
+        }
     }
 
     #[tokio::test]

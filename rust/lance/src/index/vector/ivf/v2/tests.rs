@@ -1321,6 +1321,21 @@ async fn open_rq_aux_reader(
     .unwrap()
 }
 
+/// The names of the columns a segment's auxiliary file was written with.
+async fn aux_file_columns(dataset: &Dataset, index_uuid: &str) -> Vec<String> {
+    let scheduler = ScanScheduler::new(
+        dataset.table_state.object_store.clone(),
+        SchedulerConfig::default_for_testing(),
+    );
+    let reader = open_rq_aux_reader(dataset, scheduler, index_uuid).await;
+    reader
+        .schema()
+        .fields
+        .iter()
+        .map(|field| field.name.clone())
+        .collect()
+}
+
 async fn get_rq_metadata(
     dataset: &Dataset,
     scheduler: Arc<ScanScheduler>,
@@ -3650,11 +3665,16 @@ enum IncomingDetails {
     false,
     "Dot"
 )]
+// A version this build does not know is also a version past
+// `VECTOR_ROW_ADDR_DOMAIN_VERSION`, so the incoming segment claims to store
+// row addresses while the committed one stores row ids. That mismatch is
+// refused while the manifest is built, before the distance types are ever
+// compared.
 #[case::newer_version(
     VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
     IncomingDetails::Newer,
     false,
-    "Dot"
+    "mixes row-ID and row-address segments"
 )]
 #[case::detached(
     VectorIndexParams::ivf_flat(TWO_FRAG_NUM_PARTITIONS, DistanceType::Dot),
@@ -5020,6 +5040,69 @@ async fn write_legacy_v1_dataset(uri: &str) -> Dataset {
 /// Writes a legacy IVF_HNSW_PQ index, a v1 Lance file (0,2), over all rows of
 /// `dataset` and describes it as a segment of `shared` covering `fragments`,
 /// with the blank details the releases that wrote this format left.
+/// Create a vector index on `column` that stores row ids, on a dataset that
+/// uses stable row ids and would otherwise get an address-domain one.
+///
+/// A precomputed partition map is keyed by the logical row ids its producer
+/// scanned, so a build that consumes one stays in the row-id domain: see
+/// `vector_build_stores_row_addrs`. It is the only way to reach a genuine
+/// row-id-domain segment in process -- relabelling a fresh build produces a
+/// segment that stores addresses while claiming ids, which is the wrong
+/// fixture for anything that reads what it stores.
+///
+/// Every row lands in one partition, which is what a caller that cares about
+/// the domain rather than about recall wants.
+pub async fn create_row_id_domain_vector_index(dataset: &mut Dataset, column: &str, name: &str) {
+    use lance_index::vector::ivf::IvfBuildParams;
+
+    let rows = dataset.count_rows(None).await.unwrap() as u64;
+    let map = RecordBatch::try_from_iter(vec![
+        (
+            "row_id",
+            Arc::new(UInt64Array::from_iter_values(0..rows)) as ArrayRef,
+        ),
+        (
+            "partition",
+            Arc::new(UInt32Array::from(vec![0u32; rows as usize])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let map_schema = map.schema();
+    let map_dir = TempStrDir::default();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(map)], map_schema),
+        map_dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let sample = dataset
+        .scan()
+        .project(&[column])
+        .unwrap()
+        .limit(Some(1), None)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let centroids = Arc::new(sample[column].as_fixed_size_list().slice(0, 1));
+    let mut ivf = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    ivf.precomputed_partitions_file = Some(map_dir.as_str().to_owned());
+    let mut params = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+    params.stages[0] = crate::index::vector::StageParams::Ivf(ivf);
+    dataset
+        .create_index(
+            &[column],
+            IndexType::Vector,
+            Some(name.to_string()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+}
+
 pub async fn build_legacy_v1_segment(
     dataset: &Dataset,
     metric: DistanceType,
@@ -5060,7 +5143,9 @@ pub async fn build_legacy_v1_segment(
         dataset_version: dataset.manifest.version,
         fragment_bitmap: Some(fragments.into_iter().collect()),
         index_details: Some(Arc::new(vector_index_details_default())),
-        index_version: IndexType::Vector.version(),
+        // The v1 writer above scans `_rowid`, so the segment must announce the
+        // domain it actually stores rather than the migration's version.
+        index_version: IndexType::Vector.row_id_domain_version(),
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: None,
@@ -9668,6 +9753,22 @@ async fn row_ids_matching(dataset: &Dataset, predicate: &str) -> HashSet<u64> {
         .collect()
 }
 
+/// [`row_ids_matching`] in the row-address domain: what an index built from
+/// `VECTOR_ROW_ADDR_DOMAIN_VERSION` onward both filters and reports in, before
+/// the search exec translates its hits back to row ids.
+async fn row_addrs_matching(dataset: &Dataset, predicate: &str) -> HashSet<u64> {
+    let mut scan = dataset.scan();
+    scan.with_row_address();
+    scan.filter(predicate).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    batch[lance_core::ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect()
+}
+
 struct OptimizeAfterDelete {
     deleted_row_ids: HashSet<u64>,
     index_row_ids: HashSet<u64>,
@@ -10822,6 +10923,409 @@ async fn test_request_planner_preloads_partitions(
     assert_eq!(governed[1].1.iops, 0, "{:?}", governed[1].1);
 }
 
+/// Four fragments under stable row ids, so a row id and its row address are
+/// different numbers for every row past the first fragment. The dataset opts
+/// into the row-address domain, so a vector index built on it stores
+/// addresses.
+async fn multi_fragment_stable_row_id_dataset(uri: &str, rows: usize) -> (Dataset, RecordBatch) {
+    let (batch, schema) = make_seeded_vector_batch(rows);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: rows / 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            "true",
+        )])
+        .await
+        .unwrap();
+    assert!(dataset.manifest().uses_stable_row_ids());
+    assert!(dataset.get_fragments().len() > 1);
+    (dataset, batch)
+}
+
+/// Stable row ids alone keep a new vector index in the row-id domain: only
+/// the dataset's opt-in moves a build to row addresses.
+#[tokio::test]
+async fn test_vector_index_stays_in_row_id_domain_without_opt_in() {
+    const ROWS: usize = 64;
+    let dir = TempStrDir::default();
+    let (mut dataset, _batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            None,
+        )])
+        .await
+        .unwrap();
+    let params = VectorIndexParams::ivf_flat(2, DistanceType::L2);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].index_version,
+        IndexType::IvfFlat.row_id_domain_version()
+    );
+    assert!(!segments[0].results_are_row_addrs());
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(
+        columns.contains(&ROW_ID.to_string())
+            && !columns.contains(&lance_core::ROW_ADDR.to_string()),
+        "a row-id-domain auxiliary file names its identity column {ROW_ID}: {columns:?}"
+    );
+}
+
+/// An address-domain index keeps its domain after the opt-in is withdrawn:
+/// the delta an append adds and the segments compaction remaps take the
+/// existing segments' domain, not the key's. Otherwise one index would mix
+/// row ids and row addresses.
+#[tokio::test]
+async fn test_vector_index_keeps_row_addr_domain_after_opt_in_withdrawn() {
+    const ROWS: usize = 64;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".to_owned()),
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            None,
+        )])
+        .await
+        .unwrap();
+
+    async fn assert_all_segments_are_row_addr_domain(dataset: &Dataset, stage: &str) {
+        let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+        assert!(!segments.is_empty());
+        for segment in &segments {
+            assert_eq!(
+                segment.index_version,
+                lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION as i32,
+                "{stage}: segment {}",
+                segment.uuid
+            );
+            assert!(segment.results_are_row_addrs(), "{stage}: {}", segment.uuid);
+            let columns = aux_file_columns(dataset, &segment.uuid.to_string()).await;
+            assert!(
+                columns.contains(&lance_core::ROW_ADDR.to_string()),
+                "{stage}: segment {} names its identity {columns:?}",
+                segment.uuid
+            );
+        }
+    }
+
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset.load_indices_by_name("vec_idx").await.unwrap().len(),
+        2,
+        "the append should add a delta segment"
+    );
+    assert_all_segments_are_row_addr_domain(&dataset, "after optimize").await;
+
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_all_segments_are_row_addr_domain(&dataset, "after compact").await;
+}
+
+/// A segment whose auxiliary file names its identity column for one domain
+/// while its `index_version` declares the other is refused when it is opened,
+/// rather than read as the wrong numbering system.
+///
+/// The relabelled segment here is exactly the shape a bad writer would
+/// produce: v4 files (a `_rowaddr` column holding addresses) under a legacy
+/// version. The identifiers are `u64` on both sides, so nothing but this
+/// check stands between it and silently wrong rows.
+#[tokio::test]
+async fn test_vector_segment_with_contradicting_identity_column_is_refused() {
+    const ROWS: usize = 64;
+    let dir = TempStrDir::default();
+    let (mut dataset, _batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".to_owned()),
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+    assert!(segments[0].results_are_row_addrs());
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(columns.contains(&lance_core::ROW_ADDR.to_string()));
+
+    let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segments[0].clone());
+    let uuid = legacy_segment.uuid;
+    dataset
+        .commit_existing_index_segments("vec_idx", "vector", vec![legacy_segment])
+        .await
+        .unwrap();
+
+    // Opened fresh, as the reader worth protecting is: this process already
+    // holds a reconstructable state for the segment from the build above, and
+    // the check runs where the auxiliary file is read.
+    let reader = Dataset::open(dir.as_str()).await.unwrap();
+    let error = reader
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("stores its identities under `_rowaddr`")
+            && error.contains("declares the row-id domain"),
+        "the refusal must name both the column found and the domain declared: {error}"
+    );
+}
+
+/// What a vector index built on a stable-row-id dataset stores is the physical
+/// row address of each vector, not its row id -- and a search through it still
+/// reports row ids, because everything above the index node is keyed by them.
+#[tokio::test]
+async fn test_vector_index_stores_row_addresses_under_stable_row_ids() {
+    const ROWS: usize = 256;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].index_version as u32,
+        lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION
+    );
+    assert!(segments[0].results_are_row_addrs());
+
+    let index = dataset
+        .open_vector_index("vector", &segments[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    // The column is named for what it holds, so a reader that ignores
+    // `index_version` finds no `_rowid` rather than reading addresses as ids.
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(
+        columns.contains(&lance_core::ROW_ADDR.to_string()),
+        "the auxiliary file must name its identity column {}: {columns:?}",
+        lance_core::ROW_ADDR
+    );
+    assert!(
+        !columns.contains(&ROW_ID.to_string()),
+        "the auxiliary file must not also carry a {ROW_ID} column: {columns:?}"
+    );
+
+    let mut stored = HashSet::new();
+    for partition in 0..index.ivf_model().num_partitions() {
+        for batch in index.partition_storage_batches(partition).await.unwrap() {
+            stored.extend(batch[ROW_ID].as_primitive::<UInt64Type>().values().iter());
+        }
+    }
+    let addrs = row_addrs_matching(&dataset, "id >= 0").await;
+    let ids = row_ids_matching(&dataset, "id >= 0").await;
+    assert_eq!(stored, addrs, "the index must store physical row addresses");
+    assert_ne!(
+        addrs, ids,
+        "the fixture must span fragments, or the two domains would coincide"
+    );
+
+    // The search node translates those addresses back, so the plan above it
+    // never sees one.
+    let mut scan = dataset.scan();
+    scan.nearest("vector", &batch["vector"].as_fixed_size_list().value(0), 8)
+        .unwrap()
+        .with_row_id();
+    let results = scan.try_into_batch().await.unwrap();
+    let hits = results[ROW_ID]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    assert_eq!(hits.len(), 8);
+    assert!(
+        hits.is_subset(&ids),
+        "a search must report row ids, got {hits:?}"
+    );
+}
+
+/// Without stable row ids a row id and a row address are the same number, so a
+/// fresh build keeps the version its subtype carried before the migration and
+/// an older reader can still read it.
+#[tokio::test]
+async fn test_vector_index_keeps_legacy_version_without_stable_row_ids() {
+    let (batch, schema) = make_seeded_vector_batch(256);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: false,
+            max_rows_per_file: 64,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(
+        segments[0].index_version,
+        IndexType::IvfFlat.row_id_domain_version()
+    );
+    assert!(!segments[0].results_are_row_addrs());
+    // The older version and the older column name go together: a reader that
+    // understands the version understands the file it finds.
+    let columns = aux_file_columns(&dataset, &segments[0].uuid.to_string()).await;
+    assert!(columns.contains(&ROW_ID.to_string()), "{columns:?}");
+    assert!(
+        !columns.contains(&lance_core::ROW_ADDR.to_string()),
+        "{columns:?}"
+    );
+}
+
+/// A query reads every segment of an index and merges their hits on the stored
+/// identifier alone, so a set that disagrees on the domain is refused by name
+/// rather than silently comparing a row id against a row address.
+#[tokio::test]
+async fn test_vector_search_rejects_mixed_identity_domains() {
+    const ROWS: usize = 256;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let mut mixed = segments.clone();
+    mixed.push(crate::utils::test::as_legacy_row_id_segment(
+        IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            ..segments[0].clone()
+        },
+    ));
+
+    let index = dataset
+        .open_vector_index("vector", &segments[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let error = crate::index::vector::LogicalVectorIndex::try_new(
+        "vector_idx".to_string(),
+        "vector".to_string(),
+        mixed
+            .iter()
+            .map(|segment| (segment.clone(), index.clone()))
+            .collect(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("disagree on the identity domain they store")
+            && error.contains("stores row addresses")
+            && error.contains("stores row ids"),
+        "the error must name both offenders: {error}"
+    );
+    let _ = batch;
+}
+
+/// A filtered vector search consults its prefilter against the addresses the
+/// index stores, so the mask has to be translated out of the row-id domain the
+/// plan builds it in. Without that, a row whose id collides with another row's
+/// address is admitted or excluded in its place.
+#[tokio::test]
+async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids() {
+    const ROWS: usize = 256;
+    let dir = TempStrDir::default();
+    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Only the last fragment's rows pass, which is exactly where a row id and
+    // a row address are furthest apart.
+    let predicate = format!("id >= {}", ROWS - ROWS / 4);
+    let allowed = row_ids_matching(&dataset, &predicate).await;
+    let mut scan = dataset.scan();
+    scan.nearest("vector", &batch["vector"].as_fixed_size_list().value(0), 16)
+        .unwrap()
+        .filter(&predicate)
+        .unwrap()
+        .prefilter(true)
+        .with_row_id();
+    let results = scan.try_into_batch().await.unwrap();
+    let hits = results[ROW_ID]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect::<HashSet<_>>();
+    assert_eq!(hits.len(), 16);
+    assert!(
+        hits.is_subset(&allowed),
+        "the prefilter admitted rows outside {predicate}: {:?}",
+        hits.difference(&allowed).collect::<Vec<_>>()
+    );
+}
+
 mod empty_prefilter_tests;
 mod native_fast_cache_tests;
 mod native_prewarm_tests;
@@ -10830,6 +11334,7 @@ mod native_scan_tests;
 mod native_share_tests;
 mod native_storage_tests;
 mod norm_stats_tests;
+mod row_address_domain_tests;
 
 struct BudgetedMetrics(lance_io::read_budget::BudgetReader);
 

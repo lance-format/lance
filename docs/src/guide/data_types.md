@@ -307,6 +307,7 @@ ds = lance.write_dataset(table, "./variable_arrays.lance")
 Store structured data with multiple named fields:
 
 ```python
+from datetime import datetime
 import lance
 import pyarrow as pa
 
@@ -324,8 +325,8 @@ schema = pa.schema([
 table = pa.Table.from_pydict({
     "id": [1, 2],
     "metadata": [
-        {"source": "web", "timestamp": "2024-01-15T10:30:00", "embedding_model": "text-embedding-3-small"},
-        {"source": "api", "timestamp": "2024-01-15T11:45:00", "embedding_model": "text-embedding-3-small"},
+        {"source": "web", "timestamp": datetime(2024, 1, 15, 10, 30, 0), "embedding_model": "text-embedding-3-small"},
+        {"source": "api", "timestamp": datetime(2024, 1, 15, 11, 45, 0), "embedding_model": "text-embedding-3-small"},
     ],
     "vector": [
         [0.1] * 384,

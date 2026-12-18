@@ -16,7 +16,6 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
-use lance_table::feature_flags::frag_reuse_with_stable_row_ids_enabled;
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 use lance_table::format::{
     BasePath, Fragment, IndexMetadata, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -196,7 +195,7 @@ pub struct CompactionOptions {
     ///
     /// With stable row IDs, every rewritten group's row-address moves are recorded,
     /// indexed or not. Every index must store row addresses and apply the fragment reuse
-    /// index, and keeps its coverage through it. Not yet supported in release builds.
+    /// index, and keeps its coverage through it.
     ///
     /// When this is false (eager, the default) and the dataset uses stable row ids then
     /// the behavior depends on the index.  Some legacy indexes store row ids.  These
@@ -2760,11 +2759,7 @@ pub(super) async fn ensure_frag_reuse_recording_allowed(
     hooks: &CompactionHooks<'_>,
 ) -> Result<()> {
     let indices = load_all_indices(dataset, hooks.commit_index.as_deref()).await?;
-    validate_stable_row_id_recording_format(
-        &dataset.manifest,
-        &indices,
-        frag_reuse_with_stable_row_ids_enabled(),
-    )?;
+    validate_stable_row_id_recording_format(&dataset.manifest, &indices)?;
     if let Some(hook) = hooks.index {
         hook.validate_stable_row_id_recording(&indices)?;
     } else if indices.iter().any(|index| !is_system_index(index)) {

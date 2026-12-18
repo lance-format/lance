@@ -204,6 +204,7 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
     operator: Operator,
     flat: Option<&BTreeMap<u32, BTreeSet<String>>>,
 ) -> Result<Tokens> {
+    let prefix_group = prefix_query_group(tokens, params);
     super::super::select_fuzzy_terms(
         tokens,
         operator,
@@ -223,7 +224,12 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
             }
             if indices.len() != 0 {
                 for source in sources {
-                    let automaton = FuzzyAutomaton::new(source, tokens.token_type(), params)?;
+                    let automaton = FuzzyAutomaton::new(
+                        source,
+                        tokens.token_type(),
+                        params,
+                        prefix_group == Some(group),
+                    )?;
                     for index in indices.clone() {
                         index.collect_fuzzy_candidates_with_automaton(
                             &automaton,
@@ -280,7 +286,7 @@ impl InvertedIndex {
         params: &FtsSearchParams,
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<MemBM25Scorer> {
-        if uses_fuzzy_expansion(params.fuzziness) {
+        if params.expands_vocabulary() {
             let expanded = self.expand_fuzzy_tokens(query_tokens, params)?;
             self.bm25_scorer_for_final_tokens(&expanded, metrics).await
         } else {
@@ -727,7 +733,7 @@ impl InvertedIndex {
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
         self.validate_initial_score_floor(initial_score_floor)?;
-        if base_scorer.is_some() && uses_fuzzy_expansion(params.fuzziness) {
+        if base_scorer.is_some() && params.expands_vocabulary() {
             return Err(Error::invalid_input(
                 "fuzzy BM25 search cannot use an injected scorer without its prepared vocabulary; use bm25_search_prepared or bm25_search_prepared_documents",
             ));
@@ -736,7 +742,7 @@ impl InvertedIndex {
         // budget, instead of once per partition: partitions receive the
         // final token list, so the matched terms cannot depend on how the
         // corpus happens to be partitioned.
-        let tokens = if uses_fuzzy_expansion(params.fuzziness) {
+        let tokens = if params.expands_vocabulary() {
             let expanded = Arc::new(expand_fuzzy_vocabulary(
                 std::iter::once(self),
                 tokens.as_ref(),

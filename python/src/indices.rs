@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::{DataType, UInt64Type};
 use arrow::pyarrow::{PyArrowType, ToPyArrow};
-use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray};
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray, make_array};
 use arrow_data::ArrayData;
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
@@ -196,16 +197,17 @@ async fn do_get_ivf_model(dataset: &Dataset, index_name: &str) -> PyResult<IvfMo
         return Err(PyValueError::new_err("Index has no fields"));
     }
 
-    let schema = dataset.ds.schema();
-    let field = schema
-        .field_by_id(idx_meta.fields[0])
-        .ok_or_else(|| PyValueError::new_err("Failed to resolve index field"))?;
-    let column_name = &field.name;
+    // A nested column is only found by its full path, not its leaf name.
+    let column = dataset
+        .ds
+        .schema()
+        .field_path(idx_meta.fields[0])
+        .map_err(|_| PyValueError::new_err("Failed to resolve index field"))?;
 
     // Open the vector index
     let vindex = dataset
         .ds
-        .open_vector_index(column_name, &idx_meta.uuid, &NoOpMetricsCollector)
+        .open_vector_index(&column, &idx_meta.uuid, &NoOpMetricsCollector)
         .await
         .infer_error()?;
 
@@ -632,11 +634,25 @@ async fn has_indexable_vector(
 ) -> lance::Result<bool> {
     for chunk in positions.chunks(COVERAGE_CHECK_BATCH_ROWS) {
         let batch = fragment.take(chunk, projection).await?;
-        if keeps_any_vector(batch.column(0), distance_type)? {
+        if keeps_any_vector(&projected_vectors(batch.column(0).clone())?, distance_type)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// The vector column of a projected nested column such as `item.vector`,
+/// which the projection returns inside its parent structs. A vector whose
+/// parent is null is null too, so the parents' nulls are carried down.
+fn projected_vectors(mut array: ArrayRef) -> lance::Result<ArrayRef> {
+    while let Some(parent) = array.as_struct_opt() {
+        // The projection keeps only the field on the path to the vector.
+        let child = parent.column(0);
+        let nulls = NullBuffer::union(parent.nulls(), child.nulls());
+        let data = child.to_data().into_builder().nulls(nulls).build()?;
+        array = make_array(data);
+    }
+    Ok(array)
 }
 
 /// Applies the eligibility rule of the IVF transform: flatten multivectors,
@@ -725,7 +741,12 @@ async fn do_load_shuffled_vectors(
         index_details: Some(Arc::new(
             prost_types::Any::from_msg(&lance_index::pb::VectorIndexDetails::default()).unwrap(),
         )),
-        index_version: IndexType::IvfPq.version(),
+        // The shuffled vectors this commits were written by
+        // `compute_partitions`/`compute_pq_codes`, which name each row by its
+        // logical row id, through a v1 writer that stores them unchanged. The
+        // segment is labelled for that domain, not for the row addresses a
+        // current build would store.
+        index_version: IndexType::IvfPq.row_id_domain_version(),
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(files),

@@ -9,7 +9,7 @@ use crate::reader::{
 use crate::testing::{FsFixture, WrittenFile, open_lance_file, test_cache, write_lance_file};
 use crate::version::{ConcreteFileVersion, LanceFileVersion};
 use crate::versions;
-use crate::writer::FileWriterOptions;
+use crate::writer::{FileWriterOptions, PAGE_BUFFER_ALIGNMENT};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, Date32Array, Date64Array, DictionaryArray,
     DurationNanosecondArray, FixedSizeListArray, Float32Array, Int8Array, Int16Array, Int32Array,
@@ -45,7 +45,8 @@ use lance_encoding::{
     format::metadata::{self, page_layout::Layout},
 };
 use lance_io::{
-    ReadBatchParams, scheduler::IoStats, stream::RecordBatchStream, utils::CachedFileSize,
+    ReadBatchParams, read_budget::ReadMemoryBudget, scheduler::IoStats, stream::RecordBatchStream,
+    utils::CachedFileSize,
 };
 use rstest::rstest;
 use std::{
@@ -124,7 +125,7 @@ async fn read_integer_bitpacking_file(reader: &FileReader, params: ReadBatchPara
 #[tokio::test]
 async fn test_integer_bitpacking_file_physical_types() {
     let narrow = || (0..283).map(|i| (i * 5 % 11) as i64 - 5);
-    // High cardinality keeps the default writer from using dictionary indices for 64-bit values.
+    // High cardinality keeps the default writer from using dictionary indices for 32- and 64-bit values.
     let stride = || -141i64..142;
     let base = 1_700_000_000_000_000i64;
     let arrays: Vec<(&str, ArrayRef)> = vec![
@@ -143,7 +144,7 @@ async fn test_integer_bitpacking_file_physical_types() {
         (
             "i32",
             Arc::new(Int32Array::from(
-                narrow().map(|v| v as i32).collect::<Vec<_>>(),
+                stride().map(|v| v as i32).collect::<Vec<_>>(),
             )),
         ),
         (
@@ -165,7 +166,7 @@ async fn test_integer_bitpacking_file_physical_types() {
         (
             "u32",
             Arc::new(UInt32Array::from(
-                narrow()
+                stride()
                     .map(|v| (3_000_000_000 + v) as u32)
                     .collect::<Vec<_>>(),
             )),
@@ -179,7 +180,7 @@ async fn test_integer_bitpacking_file_physical_types() {
         (
             "date32",
             Arc::new(Date32Array::from(
-                narrow().map(|v| v as i32).collect::<Vec<_>>(),
+                stride().map(|v| v as i32).collect::<Vec<_>>(),
             )),
         ),
         (
@@ -191,7 +192,7 @@ async fn test_integer_bitpacking_file_physical_types() {
         (
             "time32",
             Arc::new(Time32SecondArray::from(
-                narrow().map(|v| (40_000 + v) as i32).collect::<Vec<_>>(),
+                stride().map(|v| (40_000 + v) as i32).collect::<Vec<_>>(),
             )),
         ),
         (
@@ -4685,6 +4686,92 @@ async fn test_reused_reader_keeps_decoded_byte_budget_for_zstd_miniblocks() {
         warm_bytes < cold_bytes,
         "expected the reused scheduler to skip reading the chunk index ({warm_bytes} vs {cold_bytes} bytes read)"
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn unit_pages_merge_padding_but_skip_unprojected_payload(
+    #[values(ConcreteFileVersion::V2_2, ConcreteFileVersion::V2_3)] version: ConcreteFileVersion,
+) {
+    let fs = FsFixture::default();
+    let input = gen_batch()
+        .col("a", array::rand::<Float32Type>())
+        .col("b", array::rand::<Float32Type>())
+        .col("payload", array::rand_fsb(4096))
+        .col("c", array::rand::<Float32Type>())
+        .into_batch_rows(450.into())
+        .unwrap();
+    let written = write_lance_file(
+        RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+        &fs,
+        version,
+        FileWriterOptions::default(),
+    )
+    .await;
+    let file = fs
+        .scheduler
+        .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+        .await
+        .unwrap()
+        .without_prefetch()
+        .with_block_size(4 << 20);
+    let max_iop_size = file.max_iop_size();
+    let projection = ReaderProjection {
+        schema: Arc::new(written.schema.project(&["a", "b", "c"]).unwrap()),
+        column_indices: vec![0, 1, 3],
+    };
+    let reader = ProjectedFileReader::try_open(
+        file,
+        Some(projection),
+        Arc::<DecoderPlugins>::default(),
+        &test_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    // Resolve metadata before measuring the physical page reads.
+    let plan = reader.core.resolve_plan(None, false).await.unwrap();
+    let buffers = plan
+        .prepared
+        .column_infos
+        .iter()
+        .flat_map(|column| column.page_infos.iter())
+        .flat_map(|page| page.buffer_offsets_and_sizes.iter());
+    let alignment = PAGE_BUFFER_ALIGNMENT as u64;
+    let encoded: u64 = buffers.clone().map(|(_, len)| len).sum();
+    let padded: u64 = buffers
+        .map(|(_, len)| len.next_multiple_of(alignment))
+        .sum();
+    assert!(padded > encoded);
+    let budget = Arc::new(ReadMemoryBudget::new(32 << 20));
+    let stats = IoStats::new();
+    let mut reader = reader.with_io_stats(stats.recorder());
+    reader.enable_unit_pages(budget.clone(), max_iop_size);
+    let expected = input.project(&[0, 1, 3]).unwrap();
+    for start in [0, 225] {
+        let batches = reader
+            .read_tasks(
+                ReadBatchParams::Ranges(Arc::from([start..start + 225])),
+                225,
+                None,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .map(|t| t.task)
+            .buffered(1)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches, [expected.slice(start as usize, 225)]);
+        assert_eq!(budget.reserved_bytes(), padded);
+        let io = stats.snapshot();
+        // One read on either side of the payload, shared across both units.
+        assert_eq!(io.iops, 2);
+        assert!(io.bytes_read > encoded && io.bytes_read <= padded);
+    }
+    drop(reader);
+    assert_eq!(budget.reserved_bytes(), 0);
 }
 
 #[tokio::test]

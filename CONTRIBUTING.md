@@ -25,7 +25,8 @@ Currently Lance is implemented in Rust and comes with a Python wrapper. So you'l
 2. Install Python 3.11+: https://www.python.org/downloads/
 3. Install protocol buffers if you are building the Python or Java bindings. They currently enable Substrait,
    whose upstream crate generates protobuf bindings during the build. See https://grpc.io/docs/protoc-installation/
-   and make sure you have version 3.20 or higher.
+   and make sure you have version 3.20 or higher (for example, `brew install protobuf` on macOS or
+   `sudo apt-get install -y protobuf-compiler libssl-dev` on Ubuntu/Debian).
 4. Install commit hooks:
     a. Install pre-commit: https://pre-commit.com/#install
     b. Run `pre-commit install` in the root of the repo

@@ -92,7 +92,7 @@ pub use snapshot_identity::SnapshotIdentity;
 mod staged;
 pub mod statistics;
 mod take;
-pub use staged::{StagedCommitBuilder, StagedTransaction};
+pub use staged::{StagedCommitBuilder, StagedTransaction, StagedUpdateBuilder};
 
 /// Transaction definitions for updating datasets
 ///
@@ -3260,6 +3260,12 @@ impl Dataset {
             .zip(filtered_sorted_addrs)
             .filter_map(|(addr_or_id, maybe_addr)| maybe_addr.map(|_| *addr_or_id))
             .collect())
+    }
+
+    /// [`Self::filter_deleted_ids`] for row addresses, which name a physical
+    /// slot directly and so need no row-id lookup.
+    pub(crate) async fn filter_deleted_addresses(&self, addrs: &[u64]) -> Result<Vec<u64>> {
+        self.filter_addr_or_ids(addrs, addrs).await
     }
 
     pub(crate) async fn filter_deleted_ids(&self, ids: &[u64]) -> Result<Vec<u64>> {

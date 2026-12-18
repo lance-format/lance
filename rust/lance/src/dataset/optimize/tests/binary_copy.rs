@@ -548,11 +548,18 @@ async fn do_test_binary_copy_with_defer_remap(version: LanceFileVersion) {
 #[case(LanceFileVersion::V2_2)]
 #[case(LanceFileVersion::V2_3)]
 #[tokio::test]
-async fn test_binary_copy_preserves_stable_row_ids(#[case] version: LanceFileVersion) {
-    Box::pin(do_binary_copy_preserves_stable_row_ids(version)).await;
+async fn test_binary_copy_preserves_stable_row_ids(
+    #[case] version: LanceFileVersion,
+    #[values(false, true)] row_addr_domain: bool,
+) {
+    Box::pin(do_binary_copy_preserves_stable_row_ids(
+        version,
+        row_addr_domain,
+    ))
+    .await;
 }
 
-async fn do_binary_copy_preserves_stable_row_ids(version: LanceFileVersion) {
+async fn do_binary_copy_preserves_stable_row_ids(version: LanceFileVersion, row_addr_domain: bool) {
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
     let mut data_gen = BatchGenerator::new()
         .col(Box::new(
@@ -573,6 +580,15 @@ async fn do_binary_copy_preserves_stable_row_ids(version: LanceFileVersion) {
     .await
     .unwrap();
     assert_eq!(dataset.get_fragments().len(), 4);
+    if row_addr_domain {
+        dataset
+            .update_config([(
+                crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+                "true",
+            )])
+            .await
+            .unwrap();
+    }
 
     dataset
         .create_index(
@@ -646,28 +662,36 @@ async fn do_binary_copy_preserves_stable_row_ids(version: LanceFileVersion) {
     };
     let _metrics = compact_files(&mut dataset, options, None).await.unwrap();
 
-    // The vector index is row-id-domain: stable row ids survive the rewrite
-    // on their own, so it follows its data for free and keeps its uuid. The
-    // scalar index defaults to BTree, which is address-domain under stable
-    // row ids and supports remap, so eager compaction remaps it in place (a
-    // new uuid, but full coverage of the live fragments).
+    // An address-domain index under stable row ids (BTree for the scalar
+    // one, and the vector one when the dataset opts in) supports remap, so
+    // eager compaction remaps it in place: a new uuid, but full coverage of
+    // the live fragments.
+    // Without the opt-in the vector index stays in the row-id domain: stable
+    // row ids survive the rewrite on their own, so it follows its data for
+    // free and keeps its uuid.
     let current_indices = index_by_name(&dataset).await;
-    assert_eq!(current_indices["vector"], indices["vector"]);
+    if row_addr_domain {
+        assert_ne!(current_indices["vector"], indices["vector"]);
+    } else {
+        assert_eq!(current_indices["vector"], indices["vector"]);
+    }
     assert_ne!(current_indices["scalar"], indices["scalar"]);
 
     let live_fragments: RoaringBitmap = dataset.fragments().iter().map(|f| f.id as u32).collect();
-    let scalar_index = dataset
-        .load_indices()
-        .await
-        .unwrap()
-        .iter()
-        .find(|index| index.name == "scalar")
-        .unwrap()
-        .clone();
-    assert_eq!(
-        scalar_index.effective_fragment_bitmap(&live_fragments),
-        Some(live_fragments)
-    );
+    let loaded = dataset.load_indices().await.unwrap();
+    let remapped: &[&str] = if row_addr_domain {
+        &["scalar", "vector"]
+    } else {
+        &["scalar"]
+    };
+    for &name in remapped {
+        let index = loaded.iter().find(|index| index.name == name).unwrap();
+        assert_eq!(
+            index.effective_fragment_bitmap(&live_fragments),
+            Some(live_fragments.clone()),
+            "{name} must still cover every live fragment"
+        );
+    }
 
     let after_vec_result = vector_query(&dataset).await;
     assert_eq!(before_vec_result, after_vec_result);

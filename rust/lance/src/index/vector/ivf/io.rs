@@ -381,7 +381,7 @@ pub(super) async fn write_hnsw_quantization_index_partitions(
                         .load_partition(part_id, true, &NoOpMetricsCollector)
                         .await?;
                     let row_ids =
-                        Arc::new(UInt64Array::from_iter_values(sub_index.row_ids().cloned()));
+                        Arc::new(UInt64Array::from_iter_values(sub_index.row_ids().copied()));
                     row_id_array.push(row_ids);
                 }
             }

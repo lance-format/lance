@@ -951,6 +951,48 @@ async fn failed_resubmission_keeps_committed_transaction_file() {
     assert!(object_store.exists(&transaction_file).await.unwrap());
 }
 
+/// A transaction file is only written once every check on the attempt has
+/// passed, so a refused commit leaves nothing in `_transactions`.
+#[tokio::test]
+async fn refused_commit_writes_no_transaction_file() {
+    let table = test_commit_table(2, 1).await;
+    let object_store = &table.state.object_store;
+    let transactions_before = object_store
+        .read_dir(table.transactions_dir())
+        .await
+        .unwrap();
+    let transaction = append_transaction(&table, "refused.lance", &[3]).await;
+
+    // The table was not created with stable row ids, so the manifest build
+    // refuses the commit.
+    let build_config = ManifestBuildConfig::default().with_use_stable_row_ids(true);
+    let commit_config = CommitConfig::default();
+    let error = commit_transaction(
+        &table,
+        object_store,
+        table.state.commit_handler.as_ref(),
+        &transaction,
+        CommitTransactionOptions::new(
+            &build_config,
+            &commit_config,
+            table.manifest_location().naming_scheme,
+        ),
+        CommitHooks::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+
+    assert_eq!(
+        object_store
+            .read_dir(table.transactions_dir())
+            .await
+            .unwrap(),
+        transactions_before
+    );
+    assert_eq!(table.latest_version_id().await.unwrap(), table.version_id());
+}
+
 /// The same check against a transaction too large to inline, where the
 /// committed version can only be read back through its transaction file.
 /// Detached commits write one too, and a stale writer catching up reads it.
