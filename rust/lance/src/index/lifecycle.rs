@@ -60,11 +60,11 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    StagedCoverageMode, can_record_merged_coverage, in_local_optimize_scope,
-    normalize_staged_coverage_with_built, normalize_staged_publication,
-    plain_fts_coverage_requires_verification, prune_stale_segment_coverage, record_built_coverage,
-    record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    restore_staged_v0_sources, validate_srid_merge_sources, with_local_optimize_coverage,
+    StagedCoverageMode, in_local_optimize_scope, normalize_staged_coverage_with_built,
+    normalize_staged_publication, plain_fts_coverage_requires_verification,
+    prune_stale_segment_coverage, record_built_coverage, record_written_coverage,
+    remap_merged_segment_coverage, replay_staged_segments, restore_staged_v0_sources,
+    sources_have_build_proof, validate_srid_merge_sources, with_local_optimize_coverage,
 };
 use crate::index::scalar::merge::ScalarMergePlan;
 use crate::index::scalar::segment_merge::{MergeSources, RowMergeKind};
@@ -402,8 +402,6 @@ impl Dataset {
             .map(|segment| segment.dataset_version)
             .min()
             .unwrap_or(self.manifest.version);
-        let can_record_build =
-            can_record_merged_coverage(self, &source_segments, local_built_indices).await?;
         let field_id = *source_segments[0].fields.first().ok_or_else(|| {
             Error::invalid_input(format!(
                 "CreateIndex: segment {} is missing field ids",
@@ -465,9 +463,38 @@ impl Dataset {
             ));
         }
 
-        let coverage_withdrawn = if all_vector
-            || frag_reuse::TaggedHistory::find(self).await?.is_some()
+        let tagged = !all_vector && frag_reuse::TaggedHistory::find(self).await?.is_some();
+        // A registered scalar segment retains its live coverage even after cleanup
+        // removes the build snapshot. Tagged projections depend on the input group.
+        let registered = if !all_vector && !tagged && source_dataset_version < self.manifest.version
         {
+            self.table_view().to_table().load_index_metadata().await?
+        } else {
+            Default::default()
+        };
+        let registered_by_id: HashMap<_, _> = registered.iter().map(|s| (s.uuid, s)).collect();
+        let is_registered = |source: &IndexMetadata| {
+            source.dataset_version < self.manifest.version
+                && registered_by_id.get(&source.uuid).is_some_and(|entry| {
+                    entry.name == source.name
+                        && super::provenance::same_physical_segment(entry, source)
+                        && entry.local_fragment_aliases == source.local_fragment_aliases
+                        && entry.fragment_bitmap == source.fragment_bitmap
+                })
+        };
+        // Check physical sources before projecting their coverage. Only scalar
+        // merges validate older inputs and refresh them at the merge snapshot.
+        let can_record_build = (!all_vector || source_dataset_version == self.manifest.version)
+            && sources_have_build_proof(
+                self,
+                source_segments
+                    .iter()
+                    .filter(|source| !is_registered(source)),
+                local_built_indices,
+            )
+            .await?;
+
+        let coverage_withdrawn = if all_vector || tagged {
             normalize_staged_coverage_with_built(self, &mut source_segments, local_built_indices)
                 .await?
         } else {
@@ -475,8 +502,12 @@ impl Dataset {
         };
         if all_vector {
             let minor_version = merged_minor_version(&source_segments);
-            let mut merged =
-                crate::index::vector::ivf::merge_segments(self, source_segments, coverage_withdrawn).await?;
+            let mut merged = crate::index::vector::ivf::merge_segments(
+                self,
+                source_segments,
+                coverage_withdrawn,
+            )
+            .await?;
             merged.dataset_version = source_dataset_version;
             merged.minor_version = minor_version;
             if !source_ids.contains(&merged.uuid) {
@@ -511,26 +542,10 @@ impl Dataset {
         if source_dataset_version < self.manifest.version
             && (!has_remapped_source_coverage || staged.is_some())
         {
-            // Registration establishes the live fragment mapping even after cleanup
-            // removes the build manifest. Tagged projections are specific to the input group.
-            let registered = load_all_indices(self).await?;
-            let registered_by_id: HashMap<_, _> = registered.iter().map(|s| (s.uuid, s)).collect();
-            let mut unchecked = Vec::new();
-            for source in source_segments
+            let unchecked = source_segments
                 .iter_mut()
-                .filter(|s| s.dataset_version < self.manifest.version)
-            {
-                if staged.is_none()
-                    && let Some(&entry) = registered_by_id.get(&source.uuid)
-                    && entry.name == source.name
-                    && super::provenance::same_physical_segment(entry, source)
-                    && entry.local_fragment_aliases == source.local_fragment_aliases
-                    && entry.fragment_bitmap == source.fragment_bitmap
-                {
-                    continue;
-                }
-                unchecked.push(source);
-            }
+                .filter(|s| s.dataset_version < self.manifest.version && !is_registered(s))
+                .collect::<Vec<_>>();
             let mut source_coverage = unchecked
                 .iter()
                 .map(|source| {

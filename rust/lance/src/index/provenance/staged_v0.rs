@@ -277,6 +277,19 @@ async fn validate_build_from_record(
     else {
         return Ok(None);
     };
+    let physical = physical_coverage(dataset, segment, record, &built).await?;
+    Ok(Some(ValidatedBuild {
+        snapshot: Arc::new(Snapshot::new(built)),
+        physical,
+    }))
+}
+
+pub(super) async fn physical_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    record: StagedCoverageRecord,
+    built: &Dataset,
+) -> Result<RoaringBitmap> {
     let mut physical: RoaringBitmap = record.fragments.into_iter().collect();
     if let Some(zones) = stored_zone_fragments(dataset, segment).await? {
         let empty_live: RoaringBitmap = built
@@ -287,10 +300,7 @@ async fn validate_build_from_record(
             .collect();
         physical &= zones | empty_live;
     }
-    Ok(Some(ValidatedBuild {
-        snapshot: Arc::new(Snapshot::new(built)),
-        physical,
-    }))
+    Ok(physical)
 }
 
 impl ValidatedBuild {

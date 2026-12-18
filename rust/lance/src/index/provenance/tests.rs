@@ -3229,11 +3229,14 @@ async fn test_a_merge_inside_optimize_writes_no_coverage_record() {
     assert!(!recorded);
 }
 
-/// An input built on an earlier snapshot is not proven built on this one,
-/// even when the merge is stamped with this snapshot's version.
+/// A scalar merge can refresh a proven older input, but the version stamp
+/// alone cannot establish where its copied rows came from.
 #[cfg(feature = "geo")]
+#[rstest::rstest]
+#[case::proven(true)]
+#[case::missing_older_proof(false)]
 #[tokio::test]
-async fn test_a_merge_of_inputs_from_different_snapshots_writes_no_coverage_record() {
+async fn test_mixed_snapshot_merge_requires_build_proof(#[case] proven: bool) {
     use crate::utils::test::geo;
 
     let test_dir = TempStrDir::default();
@@ -3255,14 +3258,28 @@ async fn test_a_merge_of_inputs_from_different_snapshots_writes_no_coverage_reco
         .unwrap();
     staged.extend(geo::stage_rtree_segments(&mut dataset, &index_params, vec![1]).await);
     assert_eq!(staged[0].dataset_version + 1, staged[1].dataset_version);
+    if !proven {
+        let path = dataset
+            .indice_files_dir(&staged[0])
+            .unwrap()
+            .join(staged[0].uuid.to_string())
+            .join(STAGED_COVERAGE_FILE);
+        dataset
+            .table_state
+            .object_store
+            .delete(&path)
+            .await
+            .unwrap();
+    }
 
     let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
     assert_eq!(merged.dataset_version, dataset.manifest.version);
-    assert!(
+    assert_eq!(
         read_staged_coverage_record(&dataset, &merged)
             .await
             .unwrap()
-            .is_none()
+            .is_some(),
+        proven
     );
 }
 
@@ -3272,14 +3289,52 @@ async fn test_a_merge_of_inputs_from_different_snapshots_writes_no_coverage_reco
 async fn test_a_merge_at_its_build_version_commits_without_reading_history() {
     let test_dir = TempStrDir::default();
     let (read, merged) = merged_at_build(&test_dir, append_rows).await;
-    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_rebased_merge_skips_history(&read, &merged).await;
+}
+
+#[tokio::test]
+async fn test_fts_merge_after_append_commits_without_reading_history() {
+    let dir = TempStrDir::default();
+    let batch = arrow_array::record_batch!(("text", Utf8, ["apple", "pear"])).unwrap();
+    let rows = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let params = WriteParams {
+        max_rows_per_file: 1,
+        ..Default::default()
+    };
+    let mut read = Dataset::write(rows(), &dir, Some(params)).await.unwrap();
+    let staged = crate::utils::test::stage_index_segments(
+        &mut read,
+        "text",
+        IndexType::Inverted,
+        &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
+        "text_idx",
+        vec![0, 1],
+    )
+    .await;
+    read.append(rows(), None).await.unwrap();
+    let merged = read.merge_existing_index_segments(staged).await.unwrap();
+    assert_eq!(merged.dataset_version, read.version_id());
+    assert_eq!(
+        merged.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0, 1]))
+    );
+
+    let mut writer = Dataset::open(&dir).await.unwrap();
+    for _ in 0..3 {
+        writer.append(rows(), None).await.unwrap();
+    }
+    assert_rebased_merge_skips_history(&read, &merged).await;
+}
+
+async fn assert_rebased_merge_skips_history(read: &Dataset, merged: &IndexMetadata) {
+    let latest = Dataset::open(read.uri()).await.unwrap();
     assert_eq!(latest.manifest.version, read.manifest.version + 3);
 
     latest.table_state.storage.io_stats_incremental();
     let unverified = unverified_coverage_at_commit(
         &latest,
-        &merged,
-        Some(&read),
+        merged,
+        Some(read),
         Some(read.manifest.version),
         &[],
     )

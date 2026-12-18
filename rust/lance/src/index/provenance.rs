@@ -1392,43 +1392,49 @@ pub(super) async fn validate_srid_merge_sources(
     Ok(without_build_proof)
 }
 
-/// Whether the merge can record its build snapshot after validation and refresh.
-/// A current version stamp alone is insufficient: historical merges could
-/// carry the oldest input's version while containing newer values.
-pub(super) async fn can_record_merged_coverage(
+/// Check each staged input against its own build snapshot. A historical merge
+/// could carry its oldest input's version while containing newer values.
+/// The caller must separately establish freshness at the merge snapshot.
+pub(super) async fn sources_have_build_proof<'a>(
     dataset: &Dataset,
-    sources: &[IndexMetadata],
+    sources: impl Iterator<Item = &'a IndexMetadata>,
     local_built_indices: &[IndexMetadata],
 ) -> Result<bool> {
-    let version = dataset.manifest.version;
+    // Check file identities per segment, but open each build snapshot only
+    // once and release it when we move on to the next version.
+    let mut sources = sources.collect::<Vec<_>>();
+    sources.sort_unstable_by_key(|s| std::cmp::Reverse(s.dataset_version));
+    let mut read = dataset.clone();
     for source in sources {
-        if source.dataset_version < version && staged_v0::uses_build_receipt(source) {
-            // Scalar merge validates older coverage and refreshes overlays before
-            // advancing the version. Preserve that evidence for later v0 rewrites.
-            continue;
-        }
-        if source.dataset_version != version {
-            return Ok(false);
-        }
         let Some(coverage) = &source.fragment_bitmap else {
             return Ok(false);
         };
-        let mut unproven = coverage & dataset.fragment_bitmap().as_ref();
-        if let Some(built) = local_built_coverage(local_built_indices, source) {
-            unproven -= built;
+        let mut unproven = coverage.clone();
+        if source.dataset_version == dataset.manifest.version {
+            unproven &= dataset.fragment_bitmap().as_ref();
+            if let Some(built) = local_built_coverage(local_built_indices, source) {
+                unproven -= built;
+            }
         }
         if unproven.is_empty() {
             continue;
         }
-        let Some(record) = read_staged_coverage_record(dataset, source)
+        let Some((record, snapshot)) = read_staged_coverage_record(dataset, source)
             .await?
-            .filter(|(record, _)| record.snapshot_version == version)
+            .filter(|(record, _)| record.snapshot_version == source.dataset_version)
         else {
             return Ok(false);
         };
-        match staged_v0::validate_build(dataset, source, Some(record)).await? {
-            Some(build) if unproven.is_subset(&build.physical) => {}
-            _ => return Ok(false),
+        let Some(built) =
+            validate_staged_coverage_record(dataset, source, &record, snapshot, Some(&read))
+                .await?
+        else {
+            return Ok(false);
+        };
+        read = built;
+        let physical = staged_v0::physical_coverage(dataset, source, record, &read).await?;
+        if !unproven.is_subset(&physical) {
+            return Ok(false);
         }
     }
     Ok(true)
