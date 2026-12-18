@@ -4,14 +4,19 @@
 //! Tests for optimizing IVF indices.
 
 use super::*;
-use lance_io::utils::{read_last_block, read_version};
+use lance_io::utils::{read_last_block, read_metadata_offset, read_version};
 
 /// Building a merge filter loads a row-id sequence per covered fragment under
 /// stable row ids, and an optimize pass that only appends a delta reads no existing
 /// row at all. Such a pass must therefore build no filter, and a pass that does
 /// merge must build one and reuse it across partitions.
+#[rstest::rstest]
+#[case::automatic(OptimizeOptions::new())]
+#[case::fixed(OptimizeOptions::append())]
 #[tokio::test]
-async fn test_optimize_builds_merge_filters_only_when_merging() {
+async fn test_optimize_builds_merge_filters_only_when_merging(
+    #[case] append_options: OptimizeOptions,
+) {
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
 
@@ -36,6 +41,13 @@ async fn test_optimize_builds_merge_filters_only_when_merging() {
     )
     .await
     .unwrap();
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            "true",
+        )])
+        .await
+        .unwrap();
     // A single partition keeps `check_partition_adjustment` from selecting a split
     // or a join, which would legitimately merge every segment.
     dataset
@@ -61,14 +73,18 @@ async fn test_optimize_builds_merge_filters_only_when_merging() {
         .await
         .unwrap();
     let ivf_view = logical_index.as_ivf().unwrap();
+    // The index is in the row-address domain (stable row ids, built by this
+    // version), so the rows it absorbs are identified the same way.
     let new_data = |fragments| async {
         let mut scanner = dataset.scan();
         scanner
             .with_fragments(fragments)
-            .with_row_id()
+            .with_row_address()
             .project(&["vector"])
             .unwrap();
-        scanner.try_into_stream().await.unwrap()
+        crate::index::vector::builder::rename_identity_column_to_row_id(
+            scanner.try_into_stream().await.unwrap(),
+        )
     };
     let unindexed = dataset.unindexed_fragments("vector_idx").await.unwrap();
     assert_eq!(
@@ -85,7 +101,7 @@ async fn test_optimize_builds_merge_filters_only_when_merging() {
         Some(new_data(unindexed.clone()).await),
         "vector",
         &sources,
-        &OptimizeOptions::new(),
+        &append_options,
         None,
     )
     .await
@@ -113,9 +129,10 @@ async fn test_optimize_builds_merge_filters_only_when_merging() {
     assert!(
         matches!(
             sources[0].old_data_filter().await.unwrap(),
-            Some(OldIndexDataFilter::RowIds(_))
+            Some(OldIndexDataFilter::Fragments { .. } | OldIndexDataFilter::RowAddresses { .. })
         ),
-        "a stable-row-id segment must filter on exact row-id membership"
+        "a row-address-domain segment must be filtered on what it stores -- addresses -- \
+         even on a stable-row-id dataset, where row-id membership would name other rows"
     );
 }
 
@@ -500,13 +517,18 @@ async fn test_optimize_ivf_hnsw_binary_vectors() {
     assert!(recall >= 0.5, "recall: {recall}, row ids: {ids:?}");
 }
 
+#[rstest::rstest]
+#[case::pq8(8)]
+#[case::pq4(4)]
 #[tokio::test]
-async fn test_optimize_ivf_pq_legacy_segments() {
+async fn test_optimize_ivf_pq_legacy_segments(#[case] num_bits: usize) {
     // The shared-model validation in `optimize_vector_indices` runs before
     // the v1/v2 dispatch and inspects every segment, so a legacy
     // (v1-format) IVF_PQ segment used to panic in `sub_index_type()` /
     // `quantizer()` instead of being merged like any other segment.
-    const PQ_DIM: usize = 8;
+    const NUM_PARTITIONS: usize = 2;
+    const NUM_SUB_VECTORS: usize = 4;
+    const PQ_DIM: usize = 2 * NUM_SUB_VECTORS;
     let schema = Arc::new(Schema::new(vec![Field::new(
         "vector",
         DataType::FixedSizeList(
@@ -529,10 +551,25 @@ async fn test_optimize_ivf_pq_legacy_segments() {
     let batches = RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema.clone());
     let mut dataset = Dataset::write(batches, "memory://", None).await.unwrap();
 
-    // A genuine legacy (0, 1) index file, as shipped Lance versions wrote.
-    // (8-bit codes: reading legacy 4-bit codes back is broken independently
-    // of optimize, so this test keeps to the 8-bit layout.)
-    let mut params = VectorIndexParams::ivf_pq(2, 8, 4, MetricType::L2, 10);
+    // Use a fixed model so the merge test has reproducible recall. Split the
+    // uniform data along the first dimension, keeping residuals in [-0.5, 0.5).
+    let mut centroids = vec![0.5; NUM_PARTITIONS * PQ_DIM];
+    centroids[0] = 0.25;
+    centroids[PQ_DIM] = 0.75;
+    let centroids =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(centroids), PQ_DIM as i32)
+            .unwrap();
+    let ivf = IvfBuildParams::try_with_centroids(NUM_PARTITIONS, Arc::new(centroids)).unwrap();
+
+    // Use the same grid of bin centers for each two-dimensional sub-vector.
+    let grid_side = 1 << (num_bits / 2);
+    let bin_center = |bin: usize| (bin as f32 + 0.5) / grid_side as f32 - 0.5;
+    let sub_vector_codebook = (0..grid_side * grid_side)
+        .flat_map(|code| [bin_center(code / grid_side), bin_center(code % grid_side)])
+        .collect::<Vec<_>>();
+    let codebook = Float32Array::from(sub_vector_codebook.repeat(NUM_SUB_VECTORS));
+    let pq = PQBuildParams::with_codebook(NUM_SUB_VECTORS, num_bits, Arc::new(codebook));
+    let mut params = VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq);
     params.version(IndexFileVersion::Legacy);
     dataset
         .create_index(&["vector"], IndexType::Vector, None, &params, false)
@@ -555,6 +592,17 @@ async fn test_optimize_ivf_pq_legacy_segments() {
 
     // The merged legacy index covers the appended rows and serves ANN.
     let indices = dataset.load_indices().await.unwrap();
+    let path = dataset
+        .indices_dir()
+        .join(indices[0].uuid.to_string())
+        .join(INDEX_FILE_NAME);
+    let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+    let footer = read_last_block(reader.as_ref()).await.unwrap();
+    assert_eq!(
+        read_metadata_offset(&footer).unwrap(),
+        (512 + 256) * (NUM_SUB_VECTORS * num_bits / 8 + 8),
+        "the merged file stores every row at the packed width"
+    );
     let index = dataset
         .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
         .await
@@ -583,7 +631,7 @@ async fn test_optimize_ivf_pq_legacy_segments() {
                 .nearest("vector", query.as_ref(), K)
                 .unwrap()
                 // Both partitions, so recall measures the merged codes.
-                .minimum_nprobes(2)
+                .minimum_nprobes(NUM_PARTITIONS)
                 .use_index(use_index)
                 .with_row_id();
             let plan = scanner.explain_plan(false).await.unwrap();

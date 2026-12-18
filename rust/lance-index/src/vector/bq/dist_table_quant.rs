@@ -515,12 +515,12 @@ mod tests {
     fn reference_min_max(values: &[f32]) -> (f32, f32) {
         let min = values
             .iter()
-            .cloned()
+            .copied()
             .min_by(|a, b| a.total_cmp(b))
             .unwrap();
         let max = values
             .iter()
-            .cloned()
+            .copied()
             .max_by(|a, b| a.total_cmp(b))
             .unwrap();
         (min, max)
@@ -847,6 +847,9 @@ mod tests {
             // SAFETY: SSE is baseline on x86_64. MXCSR is restored before any
             // assertion so a failure cannot leak the truncating mode.
             let saved = unsafe { _mm_getcsr() };
+            // SAFETY: both quantizers fill values.len() output slots before
+            // set_len exposes them. MXCSR is restored before any assertion,
+            // and SSE is part of the x86_64 baseline.
             unsafe {
                 _mm_setcsr((saved & !_MM_ROUND_MASK) | _MM_ROUND_TOWARD_ZERO);
                 quantize_u8_fn.call(

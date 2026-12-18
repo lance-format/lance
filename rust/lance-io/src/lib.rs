@@ -13,11 +13,14 @@ use arrow_array::{PrimitiveArray, UInt32Array};
 
 use lance_core::{Error, Result};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod direct;
 pub mod ffi;
 pub mod local;
 pub mod object_reader;
 pub mod object_store;
 pub mod object_writer;
+pub mod read_budget;
 pub mod scheduler;
 pub mod spill;
 pub mod stream;

@@ -15,13 +15,17 @@
 //! That is what lets a store without key-ordered listings, such as S3 Express, be paged at
 //! all — nothing outside this module compares one token to another.
 
+use std::num::NonZeroUsize;
+
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 use object_store::{ListResult, ObjectMeta, ObjectStore as OSObjectStore, path::Path};
 use tracing::instrument;
 
 use lance_core::{Error, Result};
 
-use super::ObjectStore;
+use super::{LIST_MAX_RETRIES, ListRetryStream, ObjectStore};
 
 #[cfg(feature = "metrics")]
 use crate::object_store::metrics::{InFlightGuard, record_outcome};
@@ -101,11 +105,98 @@ impl ObjectStore {
             ));
         }
         match &self.paginated_lister {
-            Some(lister) => self.pushdown_page(lister.as_ref(), &dir, options).await,
+            Some(lister) => Ok(self
+                .pushdown_page(
+                    lister.as_ref(),
+                    &dir,
+                    PaginatedListOptions {
+                        delimiter: Some(DELIMITER.into()),
+                        max_keys: options.limit,
+                        page_token: options.page_token,
+                        ..Default::default()
+                    },
+                )
+                .await?),
             // Goes through `inner`, so the wrappers around it instrument the request. The
             // pushdown path talks to the backend directly and instruments itself.
             None => full_listing_page(self.inner.as_ref(), &dir, options).await,
         }
+    }
+
+    /// Recursive listing with the retry behavior of [`Self::list`]. Only the
+    /// first request uses the supplied limit. Returns `None` when the store
+    /// cannot safely change the page size between requests.
+    #[doc(hidden)]
+    pub fn try_list_with_first_page_limit(
+        &self,
+        dir: Path,
+        limit: NonZeroUsize,
+    ) -> Option<BoxStream<'static, Result<ObjectMeta>>> {
+        let pages = self.list_with_bounded_first_page(dir.clone(), limit)?;
+        Some(
+            ListRetryStream::with_initial_stream(
+                self.inner.clone(),
+                Some(dir),
+                LIST_MAX_RETRIES,
+                pages,
+            )
+            .with_lexical_ordering(self.list_is_lexically_ordered)
+            .map_err(Error::from)
+            .boxed(),
+        )
+    }
+
+    /// Recursive listing with the error behavior of [`Self::read_dir_all`]. Only
+    /// the first request uses the supplied limit. Returns `None` when the store
+    /// cannot safely change the page size between requests.
+    #[doc(hidden)]
+    pub fn try_read_dir_all_with_first_page_limit(
+        &self,
+        dir: Path,
+        limit: NonZeroUsize,
+    ) -> Option<BoxStream<'static, Result<ObjectMeta>>> {
+        self.list_with_bounded_first_page(dir, limit)
+            .map(|pages| pages.map_err(Error::from).boxed())
+    }
+
+    fn list_with_bounded_first_page(
+        &self,
+        dir: Path,
+        limit: NonZeroUsize,
+    ) -> Option<BoxStream<'static, object_store::Result<ObjectMeta>>> {
+        // S3 Standard supports ordered keys and continuing a listing with a
+        // different MaxKeys. The generic paginated API makes no such guarantees.
+        // The native S3 capability is bound to `inner`. A registered custom
+        // provider may reuse the scheme or even replace a native store's backend.
+        if self.scheme() != "s3"
+            || !self.list_is_lexically_ordered
+            || self.commit_handler_type().is_none()
+            || !self.has_native_s3_lister()
+        {
+            return None;
+        }
+        let lister = self.paginated_lister.clone()?;
+        let store = self.clone();
+        let first = PaginatedListOptions {
+            max_keys: Some(limit.get()),
+            ..Default::default()
+        };
+        let pages = stream::try_unfold(
+            (store, lister, dir, Some(first)),
+            |(store, lister, dir, options)| async move {
+                let Some(options) = options else {
+                    return Ok::<_, object_store::Error>(None);
+                };
+                let page = store.pushdown_page(lister.as_ref(), &dir, options).await?;
+                let next = page.page_token.map(|token| PaginatedListOptions {
+                    page_token: Some(token),
+                    ..Default::default()
+                });
+                let objects = stream::iter(page.result.objects.into_iter().map(Ok));
+                Ok(Some((objects, (store, lister, dir, next))))
+            },
+        );
+        Some(pages.try_flatten().boxed())
     }
 
     /// One page from the backend's own paginated list API.
@@ -117,35 +208,24 @@ impl ObjectStore {
         &self,
         lister: &dyn PaginatedListStore,
         dir: &Path,
-        options: ReadDirOptions,
-    ) -> Result<PaginatedListResult> {
+        options: PaginatedListOptions,
+    ) -> object_store::Result<PaginatedListResult> {
         let prefix = list_prefix(dir);
+        let has_delimiter = options.delimiter.is_some();
         self.io_tracker.record_read(LIST_OP, dir.clone(), 0, None);
         #[cfg(feature = "metrics")]
         let _in_flight = InFlightGuard::new(&self.store_prefix, LIST_OP);
         #[cfg(feature = "metrics")]
         let start = Instant::now();
 
-        let page = lister
-            .list_paginated(
-                prefix.as_deref(),
-                PaginatedListOptions {
-                    delimiter: Some(DELIMITER.into()),
-                    max_keys: options.limit,
-                    page_token: options.page_token,
-                    // `offset` is left unset: a continuation token is a position of its own,
-                    // and a caller-supplied key means something different on every store —
-                    // S3 excludes it, Azure includes it.
-                    ..Default::default()
-                },
-            )
-            .await;
+        let page = lister.list_paginated(prefix.as_deref(), options).await;
 
         #[cfg(feature = "metrics")]
         record_outcome(&self.store_prefix, LIST_OP, start, 0, page.is_err());
         let mut page = page?;
-
-        retain_children(&mut page.result, prefix.as_deref());
+        if has_delimiter {
+            retain_children(&mut page.result, prefix.as_deref());
+        }
         Ok(page)
     }
 }
@@ -314,7 +394,7 @@ mod tests {
         requests: Arc<Mutex<Vec<ListRequest>>>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl PaginatedListStore for FakeListStore {
         async fn list_paginated(
             &self,
@@ -472,7 +552,7 @@ mod tests {
 
         let requests = Arc::new(Mutex::new(Vec::new()));
         if backend == Pushdown {
-            store.paginated_lister = Some(Arc::new(FakeListStore {
+            store = store.with_paginated_lister(Arc::new(FakeListStore {
                 keys: keys.iter().map(|key| key.to_string()).collect(),
                 page_bound,
                 requests: requests.clone(),
@@ -527,6 +607,7 @@ mod tests {
     /// in is [`test_an_unordered_store_is_still_paged`].
     #[rstest]
     #[case::whole_directory(TABLES, "db", vec!["a.lance", "b.lance", "c.lance", "loose.txt"])]
+    #[case::nested_table_directory(TABLES, "db/a.lance", vec!["_versions", "data"])]
     #[case::empty_directory(TABLES, "nonexistent", vec![])]
     // A directory and the sibling that follows it: `foo/` and `foo0` are adjacent in key order
     // with nothing between them, so resuming past `foo`'s contents must not swallow `foo0`.

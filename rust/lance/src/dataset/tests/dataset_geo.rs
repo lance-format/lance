@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::vec;
 
 use crate::Dataset;
+use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::tests::dataset_transactions::execute_sql;
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode};
@@ -37,7 +38,8 @@ use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::registry::IndexPluginRegistry;
-use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_index::scalar::{IndexStore, ScalarIndexParams};
 use roaring::RoaringBitmap;
 use rstest::rstest;
 
@@ -247,6 +249,20 @@ async fn test_geo_rtree_index() {
         .unwrap();
 
     assert_intersects_sql(&mut dataset, true).await;
+    let stats = dataset
+        .index_scan_statistics(
+            "rtree_index",
+            crate::index::IndexScanStatisticsOptions::default().with_scalar_stats(true),
+        )
+        .await
+        .unwrap();
+    let count = stats.index_entry_count.unwrap();
+    assert_eq!(count.unit, crate::index::IndexScanEntryUnit::RTreeItem);
+    assert_eq!(count.count, num_rows as u64);
+    let tree = stats.segments[0].scalar.as_ref().unwrap();
+    assert_eq!(tree.num_pages, Some(4));
+    assert_eq!(tree.bbox_min, Some([0.0, 0.0]));
+    assert_eq!(tree.bbox_max, Some([num_rows as f64, num_rows as f64]));
 }
 
 /// Any code can build a default registry before the first index operation, as a
@@ -1277,6 +1293,81 @@ fn wkb_point(x: f64, y: f64) -> Vec<u8> {
     bytes.extend_from_slice(&x.to_le_bytes());
     bytes.extend_from_slice(&y.to_le_bytes());
     bytes
+}
+
+#[rstest]
+#[case::single_page(10, 5, 2, &["num_items"], Some(10))]
+#[case::partial_last_leaf(3, 5, 2, &["num_items", "num_pages"], Some(3))]
+#[case::unique_page_size(2, 1, 3, &["page_size"], Some(2))]
+#[case::ambiguous_page_size(3, 1, 5, &["page_size"], None)]
+#[tokio::test]
+async fn test_rtree_missing_layout_metadata(
+    #[case] page_size: u32,
+    #[case] rows_per_fragment: i32,
+    #[case] fragments: i32,
+    #[case] omitted: &[&str],
+    #[case] expected_page_size: Option<u64>,
+) {
+    let dir = TempStrDir::default();
+    let (schema, batches) = geo::batches(rows_per_fragment, fragments);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: rows_per_fragment as usize,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::new("RTree".to_string())
+        .with_params(&serde_json::json!({"page_size": page_size}));
+    let segment = dataset
+        .create_index_builder(&["geometry"], IndexType::RTree, &params)
+        .name("geometry_idx".to_string())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+
+    // Preserve the packed tuples while omitting optional schema keys before publication.
+    let store = LanceIndexStore::from_dataset_for_new(&dataset, &segment.uuid).unwrap();
+    let pages = store.open_index_file("page_data.lance").await.unwrap();
+    let batch = pages.read_range(0..pages.num_rows(), None).await.unwrap();
+    let mut schema = Schema::from(pages.schema());
+    for key in omitted {
+        assert!(schema.metadata.remove(*key).is_some());
+    }
+    let mut writer = store
+        .new_index_file("page_data.lance", Arc::new(schema))
+        .await
+        .unwrap();
+    writer.write_record_batch(batch).await.unwrap();
+    writer.finish().await.unwrap();
+    dataset
+        .commit_existing_index_segments("geometry_idx", "geometry", vec![segment])
+        .await
+        .unwrap();
+
+    let reopened = Dataset::open(dir.as_str()).await.unwrap();
+    let last = rows_per_fragment * fragments - 1;
+    assert_rtree_scan_rows(
+        &reopened,
+        &format!("ST_Intersects(geometry, ST_GeomFromText('POINT ({last} {last})'))"),
+        vec![last - 1, last],
+    )
+    .await;
+    let stats = reopened
+        .index_scan_statistics(
+            "geometry_idx",
+            crate::index::IndexScanStatisticsOptions::default().with_scalar_stats(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stats.index_entry_count.unwrap().count, (last + 1) as u64);
+    assert_eq!(
+        stats.segments[0].scalar.as_ref().unwrap().page_size,
+        expected_page_size
+    );
 }
 
 /// The fixture's rows, with NULLs where `id % 5 == 3`.

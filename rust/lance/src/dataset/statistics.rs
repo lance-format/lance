@@ -3,7 +3,13 @@
 
 //! Module for statistics related to the dataset.
 
-use std::{collections::HashMap, future::Future, sync::Arc};
+mod blob_objects;
+
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::Arc,
+};
 
 use arrow_array::RecordBatch;
 use arrow_select::concat::concat_batches;
@@ -12,12 +18,59 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::zonemap::ZoneMapIndex;
+use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::utils::tracking_store::IoStats;
 use roaring::RoaringBitmap;
 
 use super::overlay::{collect_overlay_stale_frags, overlaid_fragments};
 use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{DatasetIndexExt, loading::DatasetIndexInternalExt};
+
+impl Dataset {
+    /// Read IO counters without resetting them.
+    /// This includes the primary store and only base stores already opened through this handle.
+    /// Stores shared with other handles include their activity too.
+    ///
+    /// ```
+    /// # fn inspect(dataset: &lance::Dataset) {
+    /// let bytes = dataset.io_stats_snapshot().read_bytes;
+    /// # }
+    /// ```
+    pub fn io_stats_snapshot(&self) -> IoStats {
+        self.io_stats(ObjectStore::io_stats_snapshot)
+    }
+
+    /// Read and reset each distinct tracker counted by [Self::io_stats_snapshot].
+    /// Resets affect all handles sharing a tracker and occur separately for each tracker.
+    ///
+    /// ```
+    /// # fn measure(dataset: &lance::Dataset) {
+    /// let reads = dataset.io_stats_incremental().read_iops;
+    /// # }
+    /// ```
+    pub fn io_stats_incremental(&self) -> IoStats {
+        self.io_stats(ObjectStore::io_stats_incremental)
+    }
+
+    fn io_stats(&self, collect: fn(&ObjectStore) -> IoStats) -> IoStats {
+        let primary = &self.table_state.object_store;
+        let mut total = collect(primary);
+        if self.manifest.base_paths.is_empty() {
+            return total;
+        }
+        let storage = self.table_view().storage();
+        let mut seen = HashSet::from([primary.io_tracker().counter_id()]);
+        for &id in self.manifest.base_paths.keys() {
+            if let Some(store) = storage.resolved_object_store(Some(id), &self.manifest.base_paths)
+                && seen.insert(store.io_tracker().counter_id())
+            {
+                total += collect(&store);
+            }
+        }
+        total
+    }
+}
 
 /// Statistics about a single field in the dataset
 pub struct FieldStatistics {
@@ -329,6 +382,22 @@ mod tests {
     use crate::dataset::{WriteDestination, WriteParams};
 
     use super::*;
+
+    #[tokio::test]
+    async fn referenced_blob_object_bytes_follow_live_rows() {
+        // Lance 11 wrote a 16-byte packed object and a 32-byte dedicated object
+        // in separate fragments, alongside inline values and a null.
+        let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
+        let snapshot = Dataset::open(dir.path_str().as_str()).await.unwrap();
+        assert_eq!(snapshot.referenced_blob_object_bytes().await.unwrap(), 48);
+        let mut latest = snapshot.clone();
+        latest.delete("blob.kind = 1").await.unwrap();
+        assert_eq!(latest.referenced_blob_object_bytes().await.unwrap(), 32);
+        latest.delete("blob.kind = 2").await.unwrap();
+        assert_eq!(latest.referenced_blob_object_bytes().await.unwrap(), 0);
+        let report = tokio::spawn(async move { snapshot.referenced_blob_object_bytes().await });
+        assert_eq!(report.await.unwrap().unwrap(), 48);
+    }
 
     /// Read one physical Lance file directly and return the page-buffer bytes of
     /// each field it stores. This deliberately bypasses the dataset statistics

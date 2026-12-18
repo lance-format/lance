@@ -169,6 +169,15 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
         false
     }
 
+    /// Construct an empty sub-index directly without reading or materializing a
+    /// sub-index batch when the sub-index carries no per-partition state (e.g. `FlatIndex`).
+    fn try_load_empty() -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Search this partition and accumulate candidates into a caller-owned top-k heap.
     #[allow(clippy::too_many_arguments)]
     fn accumulate_topk(
@@ -210,6 +219,16 @@ pub trait IvfSubIndex: Send + Sync + Debug + DeepSizeOf {
     fn remap(&self, mapping: &RowAddrRemap, store: &impl VectorStore) -> Result<Self>
     where
         Self: Sized;
+
+    /// Clone the immutable sub-index for a query that attaches its own storage.
+    /// Implementations with shared backing allocations should override this.
+    #[doc(hidden)]
+    fn clone_for_query(&self) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        Self::load(self.to_batch()?)
+    }
 
     /// Encode the sub index into a record batch
     fn to_batch(&self) -> Result<RecordBatch>;

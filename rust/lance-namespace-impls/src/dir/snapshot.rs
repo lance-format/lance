@@ -4,7 +4,7 @@
 use lance::dataset::Dataset;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::{
-    BRANCH_DIR, BranchIdentifier, BranchLocation, Refs, TagContents, check_valid_tag,
+    BRANCH_DIR, BranchIdentifier, BranchLocation, Refs, TagContents, tag_name_from_selector,
 };
 use lance::session::Session;
 use lance_core::{Error, Result};
@@ -57,7 +57,7 @@ impl SnapshotReader<'_> {
             .transpose()?;
         if load_detailed_metadata && is_only_declared == Some(true) {
             if let Some(tag) = request.tag.as_deref() {
-                check_valid_tag(tag)
+                tag_name_from_selector(tag)
                     .map_err(|err| DirectoryNamespace::map_tag_error(err, tag, table_uri))?;
                 return Err(NamespaceError::TableTagNotFound {
                     message: format!("Tag '{tag}' does not exist on declared table '{table_name}'"),

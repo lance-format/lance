@@ -36,6 +36,7 @@ import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -479,6 +480,30 @@ public class MemWalTest {
           ArrowReader reader = scanner.scanBatches()) {
         Map<Long, String> byId = readByName(reader);
         assertEquals(2, byId.size(), "Offset-only LSM scan should not require a limit");
+      }
+    }
+  }
+
+  @Test
+  void testPointLookupDictionarySchema(@TempDir Path tempDir) throws Exception {
+    DictionaryEncoding encoding = new DictionaryEncoding(0, false, new ArrowType.Int(16, true));
+    Field name = new Field("name", new FieldType(true, ArrowType.Utf8.INSTANCE, encoding), null);
+    Schema schema = new Schema(List.of(LOOKUP_SCHEMA.findField("id"), name));
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset =
+            Dataset.write()
+                .allocator(allocator)
+                .uri(tempDir.resolve("base").toString())
+                .schema(schema)
+                .execute();
+        BigIntVector key = new BigIntVector("id", allocator)) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      key.setSafe(0, 1L);
+      key.setValueCount(1);
+      try (LsmPointLookupPlanner planner = new LsmPointLookupPlanner(dataset, List.of());
+          ExecutionPlan plan = planner.planLookup(key)) {
+        assertEquals(name, plan.datasetSchema().findField("name"));
+        assertEquals(name, plan.schema().findField("name"));
       }
     }
   }

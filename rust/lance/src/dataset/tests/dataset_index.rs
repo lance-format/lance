@@ -63,6 +63,7 @@ use lance_index::scalar::inverted::{
     query::{BooleanQuery, BoostQuery, MatchQuery, Occur, Operator, PhraseQuery},
     tokenizer::InvertedIndexParams,
 };
+use lance_index::scalar::json::JsonIndexParameters;
 use lance_index::scalar::registry::StoreBoundScalarIndexCacheEntry;
 use lance_index::scalar::{FullTextSearchQuery, ScalarIndex};
 use lance_index::{FtsPrewarmOptions, PrewarmOptions};
@@ -2489,6 +2490,65 @@ async fn test_multimatch_shared_prefilter_when_first_field_is_flat_only() {
 }
 
 #[tokio::test]
+async fn test_fuzzy_and_budget_preserves_exact_groups_across_index_coverage() {
+    // All neighbors sort before "alpa", which occurs only in the indexed fragment.
+    let indexed = arrow_array::record_batch!(
+        ("body", Utf8, ["alpa beta", "aapa", "abpa", "acpa"]),
+        ("title", Utf8, ["target", "other", "other", "other"])
+    )
+    .unwrap();
+    let batch_reader = |batch: RecordBatch| {
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)].into_iter(), schema)
+    };
+    let mut dataset = Dataset::write(batch_reader(indexed), "memory://", None)
+        .await
+        .unwrap();
+    create_fragmented_fts_index(&mut dataset, "body", true).await;
+    let tail =
+        arrow_array::record_batch!(("body", Utf8, ["adpa"]), ("title", Utf8, ["other"])).unwrap();
+    dataset.append(batch_reader(tail), None).await.unwrap();
+    create_fragmented_fts_index(&mut dataset, "title", true).await;
+
+    let mut previous = Vec::new();
+    for full in [false, true] {
+        if full {
+            dataset
+                .optimize_indices(&OptimizeOptions::default())
+                .await
+                .unwrap();
+        }
+        for terms in ["alpa beta", "beta alpa"] {
+            let query: FtsQuery = MatchQuery::new(terms.into())
+                .with_column(Some("body".into()))
+                .with_operator(Operator::And)
+                .with_fuzziness(Some(1))
+                .with_max_expansions(2)
+                .into();
+            let plan = compound_fts_plan(&dataset, query.clone(), 10).await;
+            assert_eq!(plan.contains("FlatMatchQuery"), !full, "{plan}");
+            let hits = compound_fts_results(&dataset, query.clone(), Some(10)).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+            assert!(hits[0].1 > 0.0);
+            if previous.is_empty() {
+                previous = hits;
+            } else {
+                assert_scored_rows_close("fair_fuzzy_budget", &hits, &previous);
+            }
+            let title: FtsQuery = MatchQuery::new("target".into())
+                .with_column(Some("title".into()))
+                .into();
+            let nested: FtsQuery =
+                BooleanQuery::new([(Occur::Must, query), (Occur::Must, title)]).into();
+            let hits = compound_fts_results(&dataset, nested, Some(10)).await;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].0, 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_multimatch_fields_have_independent_fuzzy_expansion_budgets() {
     let batch = arrow_array::record_batch!(
         ("title", Utf8, ["alpha", "nothing"]),
@@ -2540,7 +2600,7 @@ async fn test_multimatch_fields_have_independent_fuzzy_expansion_budgets() {
 }
 
 #[tokio::test]
-async fn test_dataset_planner_defers_auto_fuzziness_for_partial_indices() {
+async fn test_auto_fuzziness_for_partial_indices() {
     let indexed = arrow_array::record_batch!(
         ("title", Utf8, ["alpha"]),
         ("body", Utf8, ["alpha"]),
@@ -2593,7 +2653,7 @@ async fn test_dataset_planner_defers_auto_fuzziness_for_partial_indices() {
 
     for (case_name, query, expected_ids) in [
         ("match_exact", auto_match("ALPHA"), &[0, 1][..]),
-        ("match_typo", auto_match("alphx"), &[][..]),
+        ("match_typo", auto_match("alphx"), &[0, 1][..]),
         (
             "multimatch_exact",
             FtsQuery::MultiMatch(auto_multimatch("ALPHA")),
@@ -2602,7 +2662,7 @@ async fn test_dataset_planner_defers_auto_fuzziness_for_partial_indices() {
         (
             "multimatch_typo",
             FtsQuery::MultiMatch(auto_multimatch("alphx")),
-            &[][..],
+            &[0, 1][..],
         ),
         (
             "nested_multimatch_exact",
@@ -2614,7 +2674,7 @@ async fn test_dataset_planner_defers_auto_fuzziness_for_partial_indices() {
             "nested_multimatch_typo",
             BooleanQuery::new([(Occur::Must, FtsQuery::MultiMatch(auto_multimatch("alphx")))])
                 .into(),
-            &[][..],
+            &[0, 1][..],
         ),
     ] {
         let batch = dataset
@@ -7716,7 +7776,7 @@ impl SingleScalarContainerCacheBackend {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CacheBackend for SingleScalarContainerCacheBackend {
     async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
         self.inner.get(key, codec).await
@@ -9516,10 +9576,7 @@ async fn stable_row_id_json_dataset(uri: &str) -> Dataset {
 }
 
 fn json_index_params(target_index_type: &str) -> ScalarIndexParams {
-    ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
-        "target_index_type": target_index_type,
-        "path": "val",
-    }))
+    JsonIndexParameters::new("val", ScalarIndexParams::new(target_index_type.to_string())).into()
 }
 
 /// Asserts the JSON index answers `json_get_int(json, 'val') = {val}` for each
@@ -9691,6 +9748,37 @@ async fn test_optimize_append_json_btree_preserves_float_type() {
 
     assert_eq!(baseline.num_rows(), 1);
     assert_eq!(indexed.num_rows(), baseline.num_rows());
+}
+
+/// The typed JSONPath functions are evaluated, not routed to a JSON index, and agree
+/// with the unindexed scan.
+#[tokio::test]
+async fn test_json_extract_typed_filters_ignore_json_index() {
+    let dataset = json_btree_dataset(
+        vec![
+            r#"{"val": 1, "user": {"name": "a", "score": 1.5, "ok": true}}"#,
+            r#"{"val": 2, "user": {"name": "b", "score": 2.5, "ok": false}}"#,
+            r#"{"val": 3, "user": {"name": "c"}}"#,
+            r#"{"val": 4}"#,
+        ],
+        "val",
+    )
+    .await;
+
+    for (predicate, expected) in [
+        ("json_extract_int(json, '$.val') >= 3", 2),
+        ("json_extract_string(json, '$.user.name') = 'b'", 1),
+        ("json_extract_float(json, '$.user.score') > 2", 1),
+        ("json_extract_bool(json, '$.user.ok')", 1),
+        ("json_extract_string(json, '$.user.missing') IS NULL", 4),
+    ] {
+        let mut scan = dataset.scan();
+        scan.filter(predicate).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(!plan.contains("ScalarIndexQuery"), "{predicate}: {plan}");
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), expected, "{predicate}");
+    }
 }
 
 /// A JSON-wrapped zonemap answers in row addresses, which differ from stable
@@ -11207,7 +11295,7 @@ async fn test_load_scalar_segment_params(#[case] index_type: &str, #[case] zone_
     if zone_size.is_some() {
         params = params.with_params(&BTreeParameters {
             zone_size,
-            range_id: None,
+            ..Default::default()
         });
     }
     dataset
@@ -11287,13 +11375,14 @@ async fn test_load_scalar_segment_params_json_rebuild_preserves_type() {
 
     let target_params = BTreeParameters {
         zone_size: Some(2),
-        range_id: None,
+        ..Default::default()
     };
-    let params = ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
-        "path": "val",
-        "target_index_type": "btree",
-        "target_index_parameters": serde_json::to_string(&target_params).unwrap(),
-    }));
+    let params: ScalarIndexParams = JsonIndexParameters::new(
+        "val",
+        ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree)
+            .with_params(&target_params),
+    )
+    .into();
     dataset
         .create_index(
             &["json"],
@@ -11623,4 +11712,31 @@ async fn test_compaction_withdraws_a_covered_index_without_failing() {
         "a withdrawn covered index must stop covering fragments, got {:?}",
         after[0].fragment_bitmap
     );
+}
+
+/// An append that leaves the index stale must be visible in the plan: the
+/// query and index name stay the same, so row-level coverage is the only
+/// signal that explains why the filtered read got slower.
+#[tokio::test]
+async fn test_scalar_index_plan_reports_row_coverage() {
+    let test_uri = TempStrDir::default();
+    let mut dataset = covering::write_three_int_column_dataset(&test_uri).await;
+    covering::create_btree_index(&mut dataset, "a", Some("a_idx")).await;
+
+    let mut scan = dataset.scan();
+    scan.filter("a = 7").unwrap();
+    let full = scan.explain_plan(false).await.unwrap();
+    assert!(full.contains("ScalarIndexQuery"), "{full}");
+    assert!(full.contains("indexed_rows=64/64"), "{full}");
+
+    covering::append_three_int_column_rows(&mut dataset, 64).await;
+    let mut scan = dataset.scan();
+    scan.filter("a = 7").unwrap();
+    let stale = scan.explain_plan(false).await.unwrap();
+    assert!(stale.contains("ScalarIndexQuery"), "{stale}");
+    assert!(stale.contains("indexed_rows=64/128"), "{stale}");
+    assert!(stale.contains("num_fragments=2"), "{stale}");
+
+    let analyzed = scan.analyze_plan().await.unwrap();
+    assert!(analyzed.contains("indexed_rows=64/128"), "{analyzed}");
 }

@@ -42,14 +42,14 @@ mod merge;
 
 use super::{
     IndexFile, IndexStore, IndexWorker, IndexWorkerConfig, InnerBuilder, InvertedIndexBuilder,
-    InvertedListFormatVersion, PartitionWriteTarget, SendableRecordBatchStream, TailPartition,
-    WorkerOutput, document_coordinate_rank, resolve_num_workers,
+    InvertedListFormatVersion, SendableRecordBatchStream, TailPartition, WorkerOutput,
+    document_coordinate_rank, resolve_num_workers,
 };
 
 const QUEUE_UNIT_BYTES: u64 = 1024;
 
 #[derive(Clone)]
-struct Stop(watch::Sender<bool>);
+pub(super) struct Stop(watch::Sender<bool>);
 
 impl Default for Stop {
     fn default() -> Self {
@@ -58,11 +58,11 @@ impl Default for Stop {
 }
 
 impl Stop {
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
         self.0.send_replace(true);
     }
 
-    async fn cancelled(&self) {
+    pub(super) async fn cancelled(&self) {
         let mut receiver = self.0.subscribe();
         let _ = receiver.wait_for(|stopped| *stopped).await;
     }
@@ -110,16 +110,17 @@ pub(super) async fn build(
     let worker_config = IndexWorkerConfig {
         with_position: builder.params.with_position,
         format_version: builder.format_version,
-        fragment_mask: builder.fragment_mask,
         token_set_format: builder.token_set_format,
         worker_memory_limit_bytes: config.run_memory_limit_bytes,
+        single_doc_memory_limit_bytes: Some(config.run_memory_limit_bytes),
+        write_options: super::PartitionWriteOptions::default(),
         block_size: builder.params.block_size,
         coordinate_rank: document_coordinate_rank(&stream.schema()),
+        identity_column: builder.identity_column(),
     };
     let ids = builder.partition_id_allocator();
     let tokenized = Arc::new(AtomicU64::new(0));
     let progress = builder.progress.clone();
-    let target = builder.partition_write_target();
     let store = store.clone_arc();
     let (runs, run_receiver) = RunSender::new(config);
     let stop = runs.stop.clone();
@@ -127,7 +128,6 @@ pub(super) async fn build(
     let final_merge = merge::FinalMerge::new(
         builder,
         store.clone(),
-        target,
         config.total_memory_bytes,
         Some(resolved_final_target_bytes),
         stop.clone(),
@@ -180,7 +180,6 @@ pub(super) async fn build(
             tasks.spawn(capture_compute_concurrency(consume_worker(
                 run_receiver.clone(),
                 store.clone(),
-                target,
                 config,
                 worker,
                 stop.clone(),
@@ -208,7 +207,7 @@ pub(super) async fn build(
         }));
 
         let (output, tails) = finish_workers(tasks, &stop).await?;
-        let output = finish_tails(output, tails, store, target, config, &stop).await?;
+        let output = finish_tails(output, tails, store, config, &stop).await?;
         final_merge.finish(output).await
     });
     let output = supervisor.await?;
@@ -578,7 +577,6 @@ async fn drain_pending_write_on_exit(pending_write: &mut Option<PendingWriteHand
 async fn consume_worker(
     receiver: Receiver<Run>,
     store: Arc<dyn IndexStore>,
-    target: PartitionWriteTarget,
     config: Config,
     worker: usize,
     stop: Stop,
@@ -659,13 +657,9 @@ async fn consume_worker(
                             let write_stop = stop.clone();
                             pending_write = Some(spawn(async move {
                                 let writing = Instant::now();
-                                let (id, written) = merge::write_run(
-                                    *previous,
-                                    write_store.as_ref(),
-                                    target,
-                                    &write_stop,
-                                )
-                                .await?;
+                                let (id, written) =
+                                    merge::write_run(*previous, write_store.as_ref(), &write_stop)
+                                        .await?;
                                 Ok((id, written, writing.elapsed().as_secs_f64()))
                             }));
                             incoming
@@ -695,8 +689,7 @@ async fn consume_worker(
                 pending_write = Some(spawn(async move {
                     let writing = Instant::now();
                     let (id, written) =
-                        merge::write_run(builder, write_store.as_ref(), target, &write_stop)
-                            .await?;
+                        merge::write_run(builder, write_store.as_ref(), &write_stop).await?;
                     Ok((id, written, writing.elapsed().as_secs_f64()))
                 }));
             }
@@ -745,7 +738,6 @@ async fn finish_tails(
     mut output: WorkerOutput,
     mut tails: Vec<InnerBuilder>,
     store: Arc<dyn IndexStore>,
-    target: PartitionWriteTarget,
     config: Config,
     stop: &Stop,
 ) -> Result<WorkerOutput> {
@@ -781,8 +773,7 @@ async fn finish_tails(
                 match outcome {
                     MergeOutcome::Merged(builder) => builder,
                     MergeOutcome::Full { previous, incoming } => {
-                        let (id, files) =
-                            merge::write_run(*previous, store.as_ref(), target, stop).await?;
+                        let (id, files) = merge::write_run(*previous, store.as_ref(), stop).await?;
                         output.files.extend(files);
                         output.partitions.push(id);
                         incoming
@@ -794,7 +785,7 @@ async fn finish_tails(
         if let Some(builder) =
             accumulated.take_if(|builder| builder.memory_size() >= config.output_target_bytes)
         {
-            let (id, files) = merge::write_run(builder, store.as_ref(), target, stop).await?;
+            let (id, files) = merge::write_run(builder, store.as_ref(), stop).await?;
             output.files.extend(files);
             output.partitions.push(id);
         }
@@ -802,7 +793,7 @@ async fn finish_tails(
     if !stop.is_cancelled()
         && let Some(builder) = accumulated
     {
-        let (id, files) = merge::write_run(builder, store.as_ref(), target, stop).await?;
+        let (id, files) = merge::write_run(builder, store.as_ref(), stop).await?;
         output.files.extend(files);
         output.partitions.push(id);
     }
@@ -891,15 +882,7 @@ mod tests {
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
-        let output = consume_worker(
-            receiver,
-            store,
-            PartitionWriteTarget::Final,
-            config,
-            0,
-            Stop::default(),
-        )
-        .await?;
+        let output = consume_worker(receiver, store, config, 0, Stop::default()).await?;
         producer.await??;
         assert_eq!(
             output.partitions.len() + usize::from(output.tail_partition.is_some()),
@@ -933,22 +916,14 @@ mod tests {
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
-        let output = finish_tails(
-            output,
-            tails,
-            store.clone(),
-            PartitionWriteTarget::Final,
-            config,
-            &stop,
-        )
-        .await?;
+        let output = finish_tails(output, tails, store.clone(), config, &stop).await?;
         assert_eq!(output.partitions.len(), 1);
         let docs = store
             .open_index_file(&super::super::doc_file_path(output.partitions[0]))
             .await?;
         assert_eq!(docs.num_rows(), 384);
         let batch = docs.read_range(0..384, None).await?;
-        let mut rows = batch[lance_core::ROW_ID]
+        let mut rows = batch[lance_core::ROW_ADDR]
             .as_primitive::<arrow_array::types::UInt64Type>()
             .values()
             .to_vec();
@@ -1083,17 +1058,10 @@ mod tests {
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
-        let error = consume_worker(
-            receiver,
-            store.clone(),
-            PartitionWriteTarget::Final,
-            config,
-            0,
-            stop,
-        )
-        .await
-        .err()
-        .expect("merging incompatible runs must fail");
+        let error = consume_worker(receiver, store.clone(), config, 0, stop)
+            .await
+            .err()
+            .expect("merging incompatible runs must fail");
         assert!(matches!(error, Error::Index { .. }), "{error}");
         assert!(error.to_string().contains("mismatched positions"));
         assert_eq!(
@@ -1109,12 +1077,12 @@ mod tests {
     #[case::with_positions(true)]
     fn test_posting_append_from_matches_entrywise_merge(
         #[case] with_positions: bool,
+        #[values(128, 256)] block_size: u32,
     ) -> Result<()> {
         use crate::scalar::inverted::index::{
             PostingListBuilder, PostingMergeScratch, PostingTailCodec,
         };
 
-        let block_size = 128usize;
         let make_positions = |doc: u32, count: u32| -> Vec<u32> {
             (0..count)
                 .map(|i| (doc % 7) * 3 + i * (1 + (doc % 5)))
@@ -1124,12 +1092,13 @@ mod tests {
             let mut builder = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
                 with_positions,
                 PostingTailCodec::VarintDelta,
-                block_size,
+                block_size as usize,
             );
             for doc in 0..doc_count {
                 let freq = match freq_pattern {
                     0 => 1 + (doc % 3),
-                    1 => 10 + (doc % 9), // pushes >128 positions into tail_positions.encoded_bytes
+                    1 if doc.is_multiple_of(block_size) => 200, // PFor frequency exception
+                    1 => 10 + (doc % 9),
                     _ => 1 + (doc % 20),
                 };
                 if with_positions {
@@ -1149,14 +1118,14 @@ mod tests {
         // exact boundary crossing, and multi-block crossing.
         let cases: &[(u32, u32, u32, u32, u32)] = &[
             (0, 0, 17, 0, 0),
-            (0, 0, 260, 1, 50),
-            (128, 0, 265, 1, 500),
-            (128, 1, 128, 0, 1000),
+            (0, 0, 2 * block_size + 4, 1, 50),
+            (block_size, 0, 2 * block_size + 9, 1, 4 * block_size),
+            (block_size, 1, block_size, 0, 4 * block_size),
             (15, 0, 20, 0, 40),
             (15, 1, 20, 1, 40),
-            (20, 1, 108, 0, 100), // exact block_size = 128
-            (50, 1, 270, 2, 300),
-            (200, 2, 300, 1, 900),
+            (20, 1, block_size - 20, 0, 100),
+            (50, 1, 2 * block_size + 14, 2, 300),
+            (block_size + 72, 2, 2 * block_size + 44, 1, 7 * block_size),
         ];
         let mut scratch = PostingMergeScratch::default();
         for &(lhs_docs, lhs_pat, rhs_docs, rhs_pat, offset) in cases {
@@ -1219,15 +1188,7 @@ mod tests {
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         ));
-        let output = consume_worker(
-            receiver,
-            store.clone(),
-            PartitionWriteTarget::Final,
-            config,
-            0,
-            Stop::default(),
-        )
-        .await?;
+        let output = consume_worker(receiver, store.clone(), config, 0, Stop::default()).await?;
         producer.await??;
         // All 7 runs (7 * 128 = 896 docs) must be accounted for across written
         // partitions and the remaining tail partition.

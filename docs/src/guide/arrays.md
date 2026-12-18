@@ -11,10 +11,11 @@ Intuitively, it only has 2-3 digits of precision, but it has the same range as
 a 32-bit float: ~1e-38 to ~1e38. By comparison, a 16-bit float has a range of
 ~5.96e-8 to 65504.
 
-Lance provides an Arrow extension array (`lance.arrow.BFloat16Array`)
-and a Pandas extension array (`lance._arrow.PandasBFloat16Type`) for BFloat16.
-These are compatible with the [ml_dtypes](https://github.com/jax-ml/ml_dtypes)
-bfloat16 NumPy extension array.
+Lance provides an Arrow extension array (`lance.arrow.BFloat16Array`) and a
+Pandas extension array (`lance.arrow.PandasBFloat16Array`) for BFloat16. These
+are compatible with the [ml_dtypes](https://github.com/jax-ml/ml_dtypes)
+bfloat16 NumPy extension array. The Pandas extension array is only available
+when Pandas is installed.
 
 If you are using Pandas, you can use the `lance.bfloat16` dtype string to create
 the array:
@@ -115,7 +116,7 @@ It can be created by calling `lance.arrow.ImageURIArray.read_uris` on an existin
 `lance.arrow.ImageURIArray`. This will read the referenced images into memory.
 It can also be created by calling `lance.arrow.ImageArray.from_array` and passing
 it an array of encoded images already read into `pyarrow.BinaryArray` or by
-calling `lance.arrow.ImageTensorArray.to_encoded`.
+calling `lance.arrow.FixedShapeImageTensorArray.to_encoded`.
 
 A `lance.arrow.EncodedImageArray.to_tensor` method is provided to decode
 encoded images and return them as `lance.arrow.FixedShapeImageTensorArray`, from
@@ -138,7 +139,7 @@ def pillow_decoder(images):
     from PIL import Image
 
     return np.stack(
-        np.asarray(Image.open(io.BytesIO(img.as_py()))) for img in images.storage
+        [np.asarray(Image.open(io.BytesIO(img.as_py()))) for img in images]
     )
 
 print(encoded_images.to_tensor(pillow_decoder))

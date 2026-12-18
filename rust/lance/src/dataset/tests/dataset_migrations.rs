@@ -2,15 +2,18 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::sync::Arc;
 use std::vec;
 
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::Operation;
 use crate::dataset::{ColumnAlteration, CommitBuilder, InsertBuilder, NewColumnTransform};
 use crate::index::DatasetIndexExt;
 use crate::utils::test::copy_test_data_to_tmp;
 use crate::{Dataset, Error, Result};
+use lance_arrow::RecordBatchExt;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::{IndexCriteria, IndexType, scalar::ScalarIndexParams};
@@ -20,6 +23,7 @@ use lance_table::rowids::read_row_ids;
 
 use crate::dataset::write::{WriteMode, WriteParams};
 use arrow::compute::concat_batches;
+use arrow::ipc::reader::FileReader;
 use arrow_array::types::{Float32Type, Int64Type, UInt64Type};
 use arrow_array::{
     Array, ArrayRef, Float32Array, Int32Array, Int64Array, ListArray, RecordBatchIterator,
@@ -55,6 +59,17 @@ async fn test_v0_7_5_migration() {
 
     // Assert num rows, deletions, and physical rows are all correct.
     let dataset = Dataset::open(&test_uri).await.unwrap();
+    // A v0.7.5 deletion file has no explicit path.
+    let deletion_file = dataset.get_fragments()[0]
+        .metadata()
+        .deletion_file
+        .clone()
+        .unwrap();
+    assert_eq!(deletion_file.path, None);
+    assert_eq!(
+        lance_table::io::deletion::relative_deletion_file_path(0, &deletion_file),
+        "_deletions/0-1-8958018423523767581.arrow"
+    );
     assert_eq!(dataset.count_rows(None).await.unwrap(), 90);
     assert_eq!(dataset.count_deleted_rows().await.unwrap(), 10);
     let total_physical_rows = futures::stream::iter(dataset.get_fragments())
@@ -826,6 +841,113 @@ async fn test_v10_0_0_dictionary_merged_past_key_type() {
     let expected = (0..200)
         .map(|i| (i % 100 % 25 != 3).then(|| format!("v{i:03}")))
         .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+/// The v11 writer only packed literal `true`. Truthy aliases in these stable
+/// files must still read their separate child columns, including after appends.
+#[rstest]
+#[case::scan(None)]
+#[case::narrow(Some(vec!["s.b"]))]
+#[case::reorder(Some(vec!["s.b", "s.a"]))]
+#[case::true_packed(Some(vec!["canonical.b"]))]
+#[case::project(Some(vec!["s.b", "alias.b", "nested.s.b", "canonical.b", "items", "id"]))]
+#[tokio::test]
+async fn test_v11_0_0_packed_struct_metadata(
+    #[values("2.1", "2.2")] version: &str,
+    #[values(false, true)] append: bool,
+    #[case] columns: Option<Vec<&str>>,
+) {
+    let dir = copy_test_data_to_tmp("v11.0.0/packed_struct_metadata").unwrap();
+    let mut expected = FileReader::try_new(
+        File::open(dir.std_path().join("expected.arrow")).unwrap(),
+        None,
+    )
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap();
+    let uri = format!("{}/v{version}.lance", dir.path_str());
+    let dataset = Dataset::open(&uri).await.unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    if append {
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(expected.clone())], expected.schema()),
+            &uri,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        expected = concat_batches(&expected.schema(), [&expected, &expected]).unwrap();
+    }
+    let check_packed_fallback = !append && matches!(columns.as_deref(), Some(["canonical.b"]));
+    let dataset = if check_packed_fallback {
+        // Keep the tail inside the footer and offset tables to distinguish an
+        // eager fallback from an indexed read of the canonical packed column.
+        DatasetBuilder::from_uri(&uri)
+            .with_block_size(64)
+            .load()
+            .await
+            .unwrap()
+    } else {
+        Dataset::open(&uri).await.unwrap()
+    };
+    let projection = columns
+        .map(|columns| dataset.schema().project(&columns).unwrap())
+        .unwrap_or_else(|| dataset.schema().clone());
+    let mut scan = dataset.scan();
+    scan.project_with_schema(&projection).unwrap();
+    let expected = expected
+        .project_by_schema(&scan.schema().await.unwrap())
+        .unwrap();
+    let actual = scan.try_into_batch().await.unwrap();
+    assert_eq!(actual, expected);
+    if check_packed_fallback {
+        let data_file = &dataset.manifest.fragments[0].files[0];
+        assert!(
+            data_file
+                .column_indices
+                .iter()
+                .filter(|&&index| index >= 0)
+                .count()
+                > 4
+        );
+        let file_bytes = std::fs::read(
+            std::path::Path::new(&uri)
+                .join("data")
+                .join(&data_file.path),
+        )
+        .unwrap();
+        let region = super::dataset_common::column_metadata_region(&file_bytes);
+        let data_file_path = dataset.data_dir().join(data_file.path.as_str());
+        let stats = dataset.table_state.object_store.io_stats_incremental();
+        assert!(
+            stats.requests.iter().any(|request| {
+                request.path == data_file_path
+                    && request
+                        .range
+                        .as_ref()
+                        .is_some_and(|range| range.start <= region.start && range.end >= region.end)
+            }),
+            "expected full column metadata for the v11 file, got {:?}",
+            stats.requests
+        );
+    }
+
+    let indices = if append {
+        vec![7, 3, 4, 0, 1, 5]
+    } else {
+        vec![3, 0, 1]
+    };
+    let actual = dataset.take(&indices, Arc::new(projection)).await.unwrap();
+    let expected = expected
+        .take(&UInt32Array::from(
+            indices.iter().map(|&i| i as u32).collect::<Vec<_>>(),
+        ))
+        .unwrap();
     assert_eq!(actual, expected);
 }
 
@@ -1756,9 +1878,105 @@ async fn test_migrate_to_stable_row_ids_with_deletions() {
 }
 
 #[tokio::test]
+async fn test_migrate_legacy_stable_row_ids_then_take_after_compaction() -> Result<()> {
+    let dir = copy_test_data_to_tmp("v0.8.0/migrated_from_v0.7.5").unwrap();
+    let uri = dir.path_str();
+    let mut dataset = Dataset::open(&uri).await?;
+    let expected: Vec<_> = (0..10).chain(20..100).chain(0..2).collect();
+    assert!(dataset.manifest.writer_version.is_none());
+    assert!(!dataset.manifest.uses_stable_row_ids());
+    assert_eq!(dataset.count_rows(None).await?, expected.len());
+    assert_ne!(dataset.manifest.fragments[0].physical_rows, Some(100));
+
+    let original_version = dataset.version_id();
+    dataset.delete("false").await?;
+    let mut dataset = Dataset::open(&uri).await?;
+    assert!(dataset.version_id() > original_version);
+    assert!(dataset.manifest.writer_version.is_some());
+    assert_eq!(
+        dataset
+            .manifest
+            .fragments
+            .iter()
+            .map(|fragment| fragment.physical_rows)
+            .collect::<Vec<_>>(),
+        [Some(100), Some(2)]
+    );
+
+    dataset.migrate_to_stable_row_ids().await?;
+    assert!(dataset.manifest.uses_stable_row_ids());
+    assert_eq!(dataset.manifest.next_row_id, 102);
+    let before = dataset
+        .scan()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await?;
+    let row_ids = before["_rowid"].as_primitive::<UInt64Type>().values();
+    let old_addresses = before["_rowaddr"].as_primitive::<UInt64Type>().values();
+    assert_eq!(
+        before
+            .column(0)
+            .as_primitive::<Int64Type>()
+            .values()
+            .as_ref(),
+        expected
+    );
+    let mut unique_ids = row_ids.to_vec();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    assert_eq!(unique_ids.len(), expected.len());
+
+    let metrics = compact_files(&mut dataset, CompactionOptions::default(), None).await?;
+    assert!(metrics.fragments_removed > 0, "{metrics:?}");
+    let dataset = Dataset::open(&uri).await?;
+    let scanned = dataset
+        .scan()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await?;
+    let addresses_by_id: HashMap<_, _> = scanned["_rowid"]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
+        .zip(
+            scanned["_rowaddr"]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied(),
+        )
+        .collect();
+    assert_eq!(scanned.num_rows(), expected.len());
+    assert_eq!(addresses_by_id.len(), expected.len());
+    let after = Arc::new(dataset.clone())
+        .take_builder(row_ids, dataset.schema().clone())?
+        .with_row_address(true)
+        .execute()
+        .await?;
+    assert_eq!(
+        after
+            .column(0)
+            .as_primitive::<Int64Type>()
+            .values()
+            .as_ref(),
+        expected
+    );
+    let new_addresses = after["_rowaddr"].as_primitive::<UInt64Type>().values();
+    let expected_addresses: Vec<_> = row_ids.iter().map(|id| addresses_by_id[id]).collect();
+    assert_eq!(new_addresses.as_ref(), expected_addresses);
+    assert_ne!(old_addresses, new_addresses);
+    dataset.validate().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_migrate_to_stable_row_ids_blocked_by_index() {
     // Create a 2-fragment dataset and build a BTree index on it.
-    let mut dataset = make_simple_dataset("memory://btree_blocked", 10).await;
+    let dir = TempStrDir::default();
+    let mut dataset = make_simple_dataset(dir.as_str(), 10).await;
     let schema = Arc::new(ArrowSchema::from(dataset.schema()));
     let batch2 = RecordBatch::try_new(
         schema.clone(),
@@ -1768,11 +1986,13 @@ async fn test_migrate_to_stable_row_ids_blocked_by_index() {
     dataset = InsertBuilder::new(Arc::new(dataset))
         .with_params(&WriteParams {
             mode: WriteMode::Append,
+            enable_stable_row_ids: true,
             ..Default::default()
         })
         .execute(vec![batch2])
         .await
         .unwrap();
+    assert!(!dataset.manifest.uses_stable_row_ids());
 
     dataset
         .create_index(
@@ -1784,6 +2004,12 @@ async fn test_migrate_to_stable_row_ids_blocked_by_index() {
         )
         .await
         .unwrap();
+    let version_before = dataset.version_id();
+    let indexes_before = dataset.load_indices().await.unwrap();
+    let [index_before] = indexes_before.as_slice() else {
+        panic!("expected one index, got {indexes_before:?}");
+    };
+    assert_eq!(index_before.fragment_bitmap.as_ref().unwrap().len(), 2);
 
     // Migration must be rejected because the BTree index exists.
     let err = dataset
@@ -1795,6 +2021,21 @@ async fn test_migrate_to_stable_row_ids_blocked_by_index() {
         err.to_string().contains("my_btree"),
         "error should name the blocking index, got: {err}"
     );
+
+    let mut dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(dataset.version_id(), version_before);
+    assert!(!dataset.manifest.uses_stable_row_ids());
+    let live = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        live["id"].as_primitive::<Int64Type>().values().as_ref(),
+        (0..20).collect::<Vec<_>>()
+    );
+    let indexes_after = dataset.load_indices().await.unwrap();
+    let [index_after] = indexes_after.as_slice() else {
+        panic!("expected one index, got {indexes_after:?}");
+    };
+    assert_eq!(index_after.uuid, index_before.uuid);
+    assert_eq!(index_after.fragment_bitmap, index_before.fragment_bitmap);
 
     // After dropping the index the migration succeeds.
     dataset.drop_index("my_btree").await.unwrap();
@@ -1902,6 +2143,7 @@ async fn test_count_rows_falls_back_to_files() {
     manifest.fragments = Arc::new(fragments);
     dataset.manifest = Arc::new(manifest);
     assert_eq!(dataset.count_rows(None).await.unwrap(), 24);
+    assert_eq!(dataset.count_deleted_rows().await.unwrap(), 6);
 
     // A fragment without data files is valid when the manifest carries a
     // trustworthy row count (as when the only physical column is dropped);
@@ -1930,5 +2172,12 @@ async fn test_count_rows_falls_back_to_files() {
     fragments[2].physical_rows = Some(1);
     manifest.fragments = Arc::new(fragments);
     dataset.manifest = Arc::new(manifest);
+    assert_eq!(
+        crate::dataset::fragment_slice_planning_metadata(
+            dataset.manifest(),
+            &dataset.fragments()[2]
+        ),
+        (None, false)
+    );
     assert_eq!(dataset.count_rows(None).await.unwrap(), 24);
 }

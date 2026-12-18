@@ -9,26 +9,28 @@ use std::sync::{Arc, Mutex, Weak};
 use lance_core::cache::{CacheKey, CacheNamespace, InternalCacheKey, KeyBuilder};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::deletion::DeletionVector;
-use lance_table::format::{Fragment, ROW_ID_FIELD_ID, RowIdMeta};
-use lance_table::io::deletion::read_deletion_file;
+use lance_core::utils::tokio::spawn_cpu;
+use lance_table::format::{Fragment, InlineRowIds, ROW_ID_FIELD_ID, RowIdMeta};
+use rayon::prelude::*;
 
 use crate::session::caches::{DeletionFileKey, RowIdSequenceKey};
-use crate::session::index_caches::RowIdFragmentDeletionKey;
+use crate::session::index_caches::{PreparedRowIdFragmentKey, RowIdFragmentDeletionKey};
 use crate::{Dataset, Error, Result};
 
-/// Share source preparation and active lookups, including lookups too large for
-/// cache admission. Unlike a final cache entry, a source can yield just a span or
-/// a lookup pruned for a particular snapshot. Only callers and caches own those
-/// allocations; this registry holds weak references and prunes expired entries.
+/// Share source preparation and active lookups within each dataset index cache
+/// namespace, including lookups too large for cache admission. A source can
+/// yield just a span or a lookup pruned for a particular snapshot. Only callers
+/// and caches own those allocations. The registry holds weak references and
+/// prunes expired entries.
 #[derive(Default)]
 pub struct RowIdFragmentRegistry {
     fragments: Mutex<FragmentBuilds>,
     groups: Mutex<GroupBuilds>,
 }
 
-type FragmentBuildKey = (String, InternalCacheKey, Option<InternalCacheKey>);
+type FragmentBuildKey = (CacheNamespace, InternalCacheKey, Option<InternalCacheKey>);
 type FragmentBuild = tokio::sync::Mutex<Option<Arc<super::resolve::PreparedFragment>>>;
-type GroupBuildKey = (String, InternalCacheKey);
+type GroupBuildKey = (CacheNamespace, InternalCacheKey);
 type GroupBuild = tokio::sync::Mutex<Option<Weak<super::group::MergedSourceGroup>>>;
 #[derive(Default)]
 struct FragmentBuilds {
@@ -57,8 +59,8 @@ struct FragmentBuildEntry {
 impl RowIdFragmentRegistry {
     pub(super) fn for_fragment(
         &self,
-        uri: &str,
-        key: &crate::session::index_caches::PreparedRowIdFragmentKey,
+        namespace: CacheNamespace,
+        key: &PreparedRowIdFragmentKey,
     ) -> Result<Arc<FragmentBuild>> {
         let mut fragments = self.fragments.lock().map_err(|error| {
             Error::internal(format!("row id fragment build registry poisoned: {error}"))
@@ -79,7 +81,7 @@ impl RowIdFragmentRegistry {
         fragments.requests_until_prune -= 1;
         let entry = fragments
             .entries
-            .entry((uri.to_owned(), key.source, key.deletion))
+            .entry((namespace, key.source, key.deletion))
             .or_default();
         if let Some(build) = entry.build.upgrade() {
             return Ok(build);
@@ -91,8 +93,8 @@ impl RowIdFragmentRegistry {
 
     pub(super) fn prepared(
         &self,
-        uri: &str,
-        key: &crate::session::index_caches::PreparedRowIdFragmentKey,
+        namespace: CacheNamespace,
+        key: &PreparedRowIdFragmentKey,
         active: &Arc<super::resolve::PreparedFragment>,
     ) -> Result<()> {
         let mut fragments = self.fragments.lock().map_err(|error| {
@@ -100,14 +102,18 @@ impl RowIdFragmentRegistry {
         })?;
         if let Some(entry) = fragments
             .entries
-            .get_mut(&(uri.to_owned(), key.source, key.deletion))
+            .get_mut(&(namespace, key.source, key.deletion))
         {
             entry.active = Arc::downgrade(active);
         }
         Ok(())
     }
 
-    pub(super) fn for_group(&self, uri: &str, key: InternalCacheKey) -> Result<Arc<GroupBuild>> {
+    pub(super) fn for_group(
+        &self,
+        namespace: CacheNamespace,
+        key: InternalCacheKey,
+    ) -> Result<Arc<GroupBuild>> {
         let mut groups = self.groups.lock().map_err(|error| {
             Error::internal(format!("row id group build registry poisoned: {error}"))
         })?;
@@ -122,7 +128,7 @@ impl RowIdFragmentRegistry {
             groups.requests_until_prune = interval;
         }
         groups.requests_until_prune -= 1;
-        let entry = groups.entries.entry((uri.to_owned(), key)).or_default();
+        let entry = groups.entries.entry((namespace, key)).or_default();
         if let Some(build) = entry.build.upgrade() {
             return Ok(build);
         }
@@ -133,21 +139,21 @@ impl RowIdFragmentRegistry {
 
     pub(super) fn register_group(
         &self,
-        uri: &str,
+        namespace: CacheNamespace,
         key: InternalCacheKey,
         active: &Arc<super::group::MergedSourceGroup>,
     ) -> Result<()> {
         let mut groups = self.groups.lock().map_err(|error| {
             Error::internal(format!("row id group build registry poisoned: {error}"))
         })?;
-        let entry = groups.entries.entry((uri.to_owned(), key)).or_default();
+        let entry = groups.entries.entry((namespace, key)).or_default();
         entry.active = Arc::downgrade(active);
         Ok(())
     }
 
     pub(super) fn live_groups(
         &self,
-        uri: &str,
+        namespace: CacheNamespace,
     ) -> Result<Vec<(InternalCacheKey, Arc<super::group::MergedSourceGroup>)>> {
         let groups = self.groups.lock().map_err(|error| {
             Error::internal(format!("row id group build registry poisoned: {error}"))
@@ -155,7 +161,7 @@ impl RowIdFragmentRegistry {
         Ok(groups
             .entries
             .iter()
-            .filter(|((entry_uri, _), _)| entry_uri == uri)
+            .filter(|((entry_namespace, _), _)| *entry_namespace == namespace)
             .filter_map(|((_, key), entry)| entry.active.upgrade().map(|g| (*key, g)))
             .collect())
     }
@@ -169,11 +175,6 @@ impl DeepSizeOf for RowIdFragmentRegistry {
             .map(|fragments| {
                 fragments.entries.capacity()
                     * std::mem::size_of::<(FragmentBuildKey, FragmentBuildEntry)>()
-                    + fragments
-                        .entries
-                        .keys()
-                        .map(|(uri, _, _)| uri.capacity())
-                        .sum::<usize>()
             })
             .unwrap_or(0);
         let group_bytes = self
@@ -181,11 +182,6 @@ impl DeepSizeOf for RowIdFragmentRegistry {
             .lock()
             .map(|groups| {
                 groups.entries.capacity() * std::mem::size_of::<(GroupBuildKey, GroupBuildEntry)>()
-                    + groups
-                        .entries
-                        .keys()
-                        .map(|(uri, _)| uri.capacity())
-                        .sum::<usize>()
             })
             .unwrap_or(0);
         frag_bytes + group_bytes
@@ -207,16 +203,9 @@ pub(super) fn deletion_identity(
                 DeletionFileKey::stable_type_id(),
                 DeletionFileKey::schema(),
             );
-            DeletionFileKey {
-                fragment_id: fragment.id,
-                deletion_file: file,
-            }
-            .write_key(&mut builder);
-            if let Some(inline) = &file.inline {
-                builder.write_some();
-                builder.write_bytes(inline);
-            } else {
-                builder.write_none();
+            DeletionFileKey::try_new(fragment.id, file, &dataset.manifest.base_paths)?
+                .write_key(&mut builder);
+            if file.inline.is_none() {
                 write_base_identity(dataset, file.base_id, &mut builder)?;
             }
             Ok(builder.finish())
@@ -233,16 +222,15 @@ pub(super) async fn load_deletions(
         .deletion_file
         .as_ref()
         .ok_or_else(|| Error::internal("row id deletion identity has no deletion file"))?;
+    // Fragment reads use the metadata cache. Share its allocation while keeping
+    // the index-cache entry available when the metadata cache is disabled.
     dataset
         .index_cache
-        .get_or_insert_with_key(RowIdFragmentDeletionKey { deletion }, || async {
-            read_deletion_file(
-                fragment.id,
-                file,
-                &dataset.table_view().dataset_dir_for_deletion(file)?,
-                dataset.object_store(file.base_id).await?.as_ref(),
-            )
-            .await
+        .get_or_insert_unsized_with_key(RowIdFragmentDeletionKey { deletion }, || async {
+            dataset
+                .table_view()
+                .read_deletion_file(fragment.id, file)
+                .await
         })
         .await
 }
@@ -261,6 +249,48 @@ fn write_base_identity(
     } else {
         builder.write_str(&dataset.table_state.uri);
         builder.write_u64(1);
+    }
+    Ok(())
+}
+
+/// Validate that an external deletion file's `base_id`, if present, exists in
+/// the manifest's `base_paths` without performing any I/O or hashing.
+pub(super) fn validate_deletion_base_id(dataset: &Dataset, fragment: &Fragment) -> Result<()> {
+    if let Some(file) = &fragment.deletion_file
+        && file.inline.is_none()
+        && let Some(base_id) = file.base_id
+        && !dataset.manifest.base_paths.contains_key(&base_id)
+    {
+        return Err(Error::invalid_input(format!(
+            "row id index references unknown base_id {base_id}"
+        )));
+    }
+    Ok(())
+}
+
+/// Precompute memoized BLAKE3 digests in parallel for large unhashed inline
+/// row-ID sequences so cold cache-key generation scales across CPU cores.
+pub(super) async fn precompute_inline_digests<'a>(
+    fragments: impl IntoIterator<Item = &'a Fragment>,
+    min_bytes: usize,
+) -> Result<()> {
+    let unhashed: Vec<InlineRowIds> = fragments
+        .into_iter()
+        .filter_map(|fragment| match &fragment.row_id_meta {
+            Some(RowIdMeta::Inline(inline)) if inline.len() > min_bytes && !inline.has_digest() => {
+                Some(inline.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    if unhashed.len() >= 2 {
+        spawn_cpu(move || {
+            unhashed.into_par_iter().for_each(|inline| {
+                let _ = inline.digest();
+            });
+            Ok::<_, Error>(())
+        })
+        .await?;
     }
     Ok(())
 }
@@ -293,12 +323,6 @@ pub(super) fn sequence_identity(
             )
         })?;
         write_base_identity(dataset, file.base_id, &mut builder)?;
-        // The same file may be projected through a different physical column.
-        for (field, column) in file.fields.iter().zip(file.column_indices.iter()) {
-            if *field == ROW_ID_FIELD_ID {
-                builder.write_u32(*column as u32);
-            }
-        }
     }
     Ok(builder.finish())
 }
@@ -325,19 +349,19 @@ pub(super) mod tests {
     use crate::dataset::write::CommitBuilder;
     use crate::dataset::{ProjectionRequest, WriteParams};
     use crate::session::Session;
-    use crate::session::index_caches::PreparedRowIdFragmentKey;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     #[test]
     fn registry_reclaims_expired_metadata_without_losing_live_builds() {
         let registry = RowIdFragmentRegistry::default();
+        let namespace = CacheNamespace::root().child("memory://");
         let key = |id: u128| PreparedRowIdFragmentKey {
             source: InternalCacheKey::from_bytes(id.to_le_bytes()),
             deletion: None,
         };
-        let live = registry.for_fragment("memory://", &key(0)).unwrap();
+        let live = registry.for_fragment(namespace, &key(0)).unwrap();
         let expired: Vec<_> = (1..=256)
-            .map(|id| registry.for_fragment("memory://", &key(id)).unwrap())
+            .map(|id| registry.for_fragment(namespace, &key(id)).unwrap())
             .collect();
         let weak = Arc::downgrade(&expired[0]);
         drop(expired);
@@ -346,10 +370,10 @@ pub(super) mod tests {
         // Churn through unrelated sources after a large set of readers expires.
         // Metadata must stay bounded while the live source keeps its same lock.
         for id in 257..=2304 {
-            drop(registry.for_fragment("memory://", &key(id)).unwrap());
+            drop(registry.for_fragment(namespace, &key(id)).unwrap());
             assert!(Arc::ptr_eq(
                 &live,
-                &registry.for_fragment("memory://", &key(0)).unwrap()
+                &registry.for_fragment(namespace, &key(0)).unwrap()
             ));
         }
         let fragments = registry.fragments.lock().unwrap();
@@ -393,18 +417,21 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn fragment_identity_resolves_base_and_column() {
+    async fn fragment_identity_resolves_base_column_and_file_version() {
         let mut dataset = dataset(true).await;
         let mut fragment = dataset.manifest.fragments[0].clone();
-        let file = fragment.row_lineage_file(ROW_ID_FIELD_ID).unwrap().unwrap();
-        let path = file.path.clone();
-        let initial = sequence_identity(&dataset, &fragment).unwrap();
-        let file = fragment
+        let carrier = fragment
             .files
-            .iter_mut()
-            .find(|file| file.path == path)
+            .iter()
+            .position(|file| file.fields.contains(&ROW_ID_FIELD_ID))
             .unwrap();
-        file.base_id = Some(9);
+        fragment.files[carrier].file_minor_version = 1;
+        let v2_1 = sequence_identity(&dataset, &fragment).unwrap();
+        fragment.files[carrier].file_minor_version = 2;
+        let initial = sequence_identity(&dataset, &fragment).unwrap();
+        assert_ne!(v2_1, initial);
+
+        fragment.files[carrier].base_id = Some(9);
         Arc::make_mut(&mut dataset.manifest).base_paths.insert(
             9,
             BasePath::new(9, "s3://first/root".to_owned(), None, true),
@@ -417,11 +444,7 @@ pub(super) mod tests {
         );
         assert_ne!(first, sequence_identity(&dataset, &fragment).unwrap());
         let second = sequence_identity(&dataset, &fragment).unwrap();
-        let file = fragment
-            .files
-            .iter_mut()
-            .find(|file| file.path == path)
-            .unwrap();
+        let file = &mut fragment.files[carrier];
         let position = file
             .fields
             .iter()

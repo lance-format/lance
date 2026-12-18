@@ -15,7 +15,6 @@ use arrow::array::builder::{ListBuilder, StringBuilder};
 use arrow::array::{Array, ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use arrow_ipc::reader::StreamReader;
-use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion_common::DataFusionError;
 use datafusion_physical_plan::{
@@ -36,6 +35,7 @@ use lance::{Dataset, dataset::scanner::Scanner};
 use lance_core::Error as LanceError;
 use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY_POSITION;
 use lance_core::{Error, ROW_ADDR, Result, box_error};
+use lance_derive::async_trait;
 use lance_index::progress::noop_progress;
 use lance_index::registry::IndexPluginRegistry;
 use lance_index::scalar::lance_format::LanceIndexStore;
@@ -143,14 +143,14 @@ impl ObjectType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CreateTableMode {
+pub(crate) enum CreateTableMode {
     Create,
     ExistOk,
     Overwrite,
 }
 
 impl CreateTableMode {
-    fn parse(mode: Option<&str>) -> Result<Self> {
+    pub(crate) fn parse(mode: Option<&str>) -> Result<Self> {
         match mode {
             None => Ok(Self::Create),
             Some(mode) if mode.eq_ignore_ascii_case("create") => Ok(Self::Create),
@@ -171,7 +171,7 @@ impl CreateTableMode {
         }
     }
 
-    fn write_mode(self) -> WriteMode {
+    pub(crate) fn write_mode(self) -> WriteMode {
         match self {
             Self::Overwrite => WriteMode::Overwrite,
             Self::Create | Self::ExistOk => WriteMode::Create,
@@ -1549,7 +1549,7 @@ impl ManifestNamespace {
         dataset_version: u64,
         trained_index: ManifestTrainedIndex,
     ) -> Result<IndexMetadata> {
-        Ok(IndexMetadata {
+        let mut metadata = IndexMetadata {
             uuid: trained_index.uuid,
             fields: vec![lance_schema.field_id(trained_index.column_name)?],
             covering_fields: vec![],
@@ -1563,7 +1563,12 @@ impl ManifestNamespace {
             files: Some(index_files_to_table(trained_index.created_index.files)),
             clustering_id: None,
             metadata: Default::default(),
-        })
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+        // Trained from the table's rows: the current layout.
+        metadata.minor_version = lance::index::current_minor_version(&metadata).unwrap_or_default();
+        Ok(metadata)
     }
 
     fn manifest_fragment_bitmap(manifest: &Manifest) -> Result<RoaringBitmap> {
@@ -1707,14 +1712,10 @@ impl ManifestNamespace {
     fn manifest_schema() -> Arc<ArrowSchema> {
         Arc::new(ArrowSchema::new(vec![
             // Set unenforced primary key on object_id for bloom filter conflict detection
-            Field::new("object_id", DataType::Utf8, false).with_metadata(
-                [(
-                    LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
-                    "0".to_string(),
-                )]
-                .into_iter()
-                .collect(),
-            ),
+            Field::new("object_id", DataType::Utf8, false).with_metadata(HashMap::from([(
+                LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+                "0".to_string(),
+            )])),
             Field::new("object_type", DataType::Utf8, false),
             Field::new("location", DataType::Utf8, true),
             Field::new("metadata", DataType::Utf8, true),
@@ -2135,7 +2136,7 @@ impl ManifestNamespace {
             lance_table::format::Transaction::try_from(&transaction).map_err(CommitError::from)?;
         dataset
             .commit_handler()
-            .commit(
+            .commit_with_transaction_id(
                 manifest,
                 indices,
                 &base_path,
@@ -2143,6 +2144,8 @@ impl ManifestNamespace {
                 write_manifest_file_to_path,
                 naming_scheme,
                 Some(inline_transaction),
+                &transaction.uuid,
+                transaction.read_version,
             )
             .await
             .map(|_location| ())
@@ -2713,6 +2716,67 @@ impl ManifestNamespace {
         }
 
         Ok(locations)
+    }
+
+    /// List every table registered in the manifest, in the root and in all child
+    /// namespaces, as `(table id, location)` pairs.
+    ///
+    /// When `include_declared` is false, tables whose location has no committed
+    /// manifest yet are skipped.
+    pub(crate) async fn list_all_manifest_tables(
+        &self,
+        include_declared: bool,
+    ) -> Result<Vec<(Vec<String>, String)>> {
+        let (mut scanner, has_escaped_ids) = self.manifest_scanner().await?;
+        scanner.filter("object_type = 'table'").map_err(|e| {
+            lance_core::Error::from(NamespaceError::Internal {
+                message: format!("Failed to filter: {:?}", e),
+            })
+        })?;
+        scanner.project(&["object_id", "location"]).map_err(|e| {
+            lance_core::Error::from(NamespaceError::Internal {
+                message: format!("Failed to project: {:?}", e),
+            })
+        })?;
+
+        let batches = Self::execute_scanner(scanner).await?;
+        let mut entries = Vec::new();
+        for batch in batches {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let object_id_array = Self::get_string_column(&batch, "object_id")?;
+            let location_array = Self::get_string_column(&batch, "location")?;
+            for i in 0..batch.num_rows() {
+                let (mut id, name) = Self::parse_object_id(&Self::canonical_object_id(
+                    object_id_array.value(i),
+                    has_escaped_ids,
+                ));
+                id.push(name);
+                entries.push((id, location_array.value(i).to_string()));
+            }
+        }
+
+        if include_declared {
+            return Ok(entries);
+        }
+
+        let mut stream = futures::stream::iter(entries.into_iter().map(|entry| async move {
+            if self.location_has_actual_manifests(&entry.1).await? {
+                Ok::<_, Error>(Some(entry))
+            } else {
+                Ok::<_, Error>(None)
+            }
+        }))
+        .buffered(DECLARED_FILTER_CONCURRENCY);
+
+        let mut filtered = Vec::new();
+        while let Some(result) = stream.next().await {
+            if let Some(entry) = result? {
+                filtered.push(entry);
+            }
+        }
+        Ok(filtered)
     }
 
     /// Insert an entry into the manifest table
@@ -3403,7 +3467,7 @@ impl LanceNamespace for ManifestNamespace {
         let dir_name = if let Some(existing_table) = &existing_table {
             existing_table.location.clone()
         } else if namespace.is_empty() && self.dir_listing_enabled {
-            format!("{}.lance", table_name)
+            root_table_dir_name(&table_name)?
         } else {
             Self::generate_dir_name(&object_id)
         };
@@ -3584,7 +3648,11 @@ impl LanceNamespace for ManifestNamespace {
                     .await?;
                 let table_uri = Self::construct_full_uri(&self.root, &info.location)?;
 
-                // Delete from manifest first
+                // Keep the registration if the backend cannot address its directory.
+                self.object_store
+                    .preflight_remove_dir_all(&table_path)
+                    .boxed()
+                    .await?;
                 self.delete_from_manifest(&object_id).boxed().await?;
 
                 // Remove the table directory
@@ -4020,7 +4088,7 @@ impl LanceNamespace for ManifestNamespace {
         // Otherwise, use hash-based naming: {hash}_{object_id}
         let dir_name = if namespace.is_empty() && self.dir_listing_enabled {
             // Root table with directory listing enabled: use {table_name}.lance
-            format!("{}.lance", table_name)
+            root_table_dir_name(&table_name)?
         } else {
             // Child namespace table or dir listing disabled: use hash-based naming
             Self::generate_dir_name(&object_id)
@@ -4389,6 +4457,22 @@ impl LanceNamespace for ManifestNamespace {
     }
 }
 
+/// The directory of a root table in a listed namespace, `{table_name}.lance`.
+///
+/// The name must be one literal path segment, or the table would resolve to
+/// another table's directory or to one outside the namespace root.
+pub(crate) fn root_table_dir_name(table_name: &str) -> Result<String> {
+    if table_name.contains(['/', '\\']) || table_name.chars().any(char::is_control) {
+        return Err(NamespaceError::InvalidInput {
+            message: format!(
+                "Table name {table_name:?} must not contain '/', '\\' or control characters"
+            ),
+        }
+        .into());
+    }
+    Ok(format!("{table_name}.lance"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -4421,7 +4505,14 @@ mod tests {
         TableExistsRequest,
     };
     use lance_table::feature_flags::FLAG_UNKNOWN;
-    use lance_table::format::Fragment;
+    use lance_table::format::{
+        Fragment, IndexMetadata, Manifest, Transaction as ManifestTransaction,
+    };
+    use lance_table::io::commit::{
+        CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
+        RenameCommitHandler,
+    };
+    use object_store::path::Path;
     use rstest::rstest;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
@@ -5908,6 +5999,107 @@ mod tests {
         // separate _transactions/*.txn file.
         assert!(manifest.transaction_section.is_some());
         assert!(manifest.transaction_file.is_none());
+    }
+
+    /// The `__manifest` overwrite always inlines its transaction, so only the
+    /// inline case exists on this path.
+    #[tokio::test]
+    async fn test_manifest_commit_passes_transaction_id_to_commit_handler() {
+        /// Records `(transaction_uuid, read_version, inline)` for every attempt
+        /// that reaches it through `commit_with_transaction_id`.
+        #[derive(Debug, Default)]
+        struct RecordingCommitHandler {
+            attempts: std::sync::Mutex<Vec<(String, u64, bool)>>,
+        }
+
+        #[lance_derive::async_trait]
+        impl CommitHandler for RecordingCommitHandler {
+            async fn commit(
+                &self,
+                manifest: &mut Manifest,
+                indices: Option<Vec<IndexMetadata>>,
+                base_path: &Path,
+                object_store: &ObjectStore,
+                manifest_writer: ManifestWriter,
+                naming_scheme: ManifestNamingScheme,
+                transaction: Option<ManifestTransaction>,
+            ) -> std::result::Result<ManifestLocation, CommitError> {
+                RenameCommitHandler
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            }
+
+            async fn commit_with_transaction_id(
+                &self,
+                manifest: &mut Manifest,
+                indices: Option<Vec<IndexMetadata>>,
+                base_path: &Path,
+                object_store: &ObjectStore,
+                manifest_writer: ManifestWriter,
+                naming_scheme: ManifestNamingScheme,
+                transaction: Option<ManifestTransaction>,
+                transaction_uuid: &str,
+                read_version: u64,
+            ) -> std::result::Result<ManifestLocation, CommitError> {
+                self.attempts.lock().unwrap().push((
+                    transaction_uuid.to_string(),
+                    read_version,
+                    transaction.is_some(),
+                ));
+                RenameCommitHandler
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            }
+        }
+
+        let temp_dir = TempStdDir::default();
+        let temp_path = temp_dir.to_str().unwrap();
+        let mut manifest_ns = create_manifest_namespace(temp_path, false).await;
+        let recorder = Arc::new(RecordingCommitHandler::default());
+        let manifest_dataset =
+            DatasetBuilder::from_uri(format!("{temp_path}/{MANIFEST_TABLE_NAME}"))
+                .with_commit_handler(recorder.clone())
+                .load()
+                .await
+                .unwrap();
+        manifest_ns.manifest_dataset = DatasetConsistencyWrapper::new(manifest_dataset);
+
+        manifest_ns
+            .insert_into_manifest_with_metadata(
+                vec![ManifestEntry {
+                    object_id: "table".to_string(),
+                    object_type: ObjectType::Table,
+                    location: Some("table.lance".to_string()),
+                    metadata: None,
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let dataset_guard = manifest_ns.manifest_dataset.get().await.unwrap();
+        assert!(dataset_guard.manifest().transaction_section.is_some());
+        let persisted = dataset_guard.read_transaction().await.unwrap().unwrap();
+        assert_eq!(
+            *recorder.attempts.lock().unwrap(),
+            vec![(persisted.uuid, persisted.read_version, true)]
+        );
     }
 
     #[tokio::test]

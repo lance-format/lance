@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -25,7 +26,7 @@ use lance::io::exec::fts::{FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerEx
 use lance::{BlobArrayBuilder, Dataset, blob_field};
 use lance_core::datatypes::BLOB_V2_DESC_TYPE;
 use lance_datafusion::utils::PARTITIONS_SEARCHED_METRIC;
-use lance_file::version::LanceFileVersion;
+use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_index::IndexType;
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::tokenizer::DocumentGranularity;
@@ -65,6 +66,14 @@ fn batch() -> RecordBatch {
 }
 
 async fn dataset(stable: bool, indexed: bool) -> Dataset {
+    dataset_with_version(stable, indexed, None).await
+}
+
+async fn dataset_with_version(
+    stable: bool,
+    indexed: bool,
+    version: Option<LanceFileVersion>,
+) -> Dataset {
     let batch = batch();
     let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
     let mut dataset = Dataset::write(
@@ -73,6 +82,7 @@ async fn dataset(stable: bool, indexed: bool) -> Dataset {
         Some(WriteParams {
             max_rows_per_file: 2,
             enable_stable_row_ids: stable,
+            data_storage_version: version,
             ..Default::default()
         }),
     )
@@ -133,6 +143,56 @@ async fn query(ctx: &SessionContext, sql: &str) -> RecordBatch {
     let schema = frame.schema().as_arrow().clone();
     let batches = frame.collect().await.unwrap();
     arrow_select::concat::concat_batches(&Arc::new(schema), &batches).unwrap()
+}
+
+#[rstest]
+#[case::simple("hybrid_fts", vec![0, 1, 2])]
+#[case::raw("raw_fts", vec![0, 2])]
+#[tokio::test]
+async fn hybrid_fts_index_name(
+    #[case] index_name: &str,
+    #[case] expected: Vec<i32>,
+    #[values(false, true)] dataset_sql: bool,
+    #[values(false, true)] weighted: bool,
+) {
+    let mut dataset = dataset(false, true).await;
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("raw_fts".into()),
+            &InvertedIndexParams::default()
+                .base_tokenizer("raw".into())
+                .stem(false)
+                .remove_stop_words(false),
+            false,
+        )
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+    let mut options = json!({
+        "index_name": index_name, "vector_candidates": 1, "fts_candidates": 3, "limit": 4,
+    });
+    if weighted {
+        options["fusion"] = json!("weighted");
+        options["alpha"] = json!(0.0);
+    }
+    let sql = format!("SELECT id FROM {} ORDER BY id", relation(options));
+    let result = if dataset_sql {
+        let batches = dataset
+            .sql(&sql)
+            .table_name("docs")
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap()
+    } else {
+        query(&context(dataset, 2, 2), &sql).await
+    };
+    assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &expected);
 }
 
 async fn collect_indexed(
@@ -213,6 +273,105 @@ async fn collect_indexed(
     batches
 }
 
+/// Weighted fusion must produce the same rows through `Dataset.sql` as through
+/// the registered table function, since the two paths share only `fuse_candidates`.
+#[rstest]
+#[case::rrf(None)]
+#[case::weighted(Some(0.3))]
+#[tokio::test]
+async fn hybrid_dataset_sql_matches_registered_function(#[case] alpha: Option<f64>) {
+    let data = Arc::new(dataset(true, true).await);
+    let ctx = context(data.clone(), 2, 32);
+    let mut options = json!({});
+    if let Some(alpha) = alpha {
+        options["fusion"] = json!("weighted");
+        options["alpha"] = json!(alpha);
+    }
+    let sql = format!(
+        "SELECT id, _rowid, _relevance_score FROM {} ORDER BY _relevance_score DESC, _rowid",
+        relation(options)
+    );
+    let expected = query(&ctx, &sql).await;
+    let batches = data
+        .sql(&sql)
+        .table_name("docs")
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].schema(), expected.schema());
+    let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn hybrid_dataset_sql_resolves_only_the_selected_table() {
+    let data = dataset(false, false).await;
+    let other = record_batch!(("id", Int32, [42]), ("_rowid", UInt64, [9])).unwrap();
+    let error = data
+        .sql(&format!("SELECT id FROM {}", relation(json!({}))))
+        .register_arrow("docs", vec![other.clone()])
+        .unwrap()
+        .build()
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("hybrid table docs is not registered"),
+        "{error}"
+    );
+
+    let batches = data
+        .sql("SELECT id FROM hybrid")
+        .with_row_id(true)
+        .register_arrow("hybrid", vec![other])
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    assert_eq!(batches[0], record_batch!(("id", Int32, [42])).unwrap());
+}
+
+#[rstest]
+#[case::before_fusion(true, 1)]
+#[case::after_fusion(false, 0)]
+#[tokio::test]
+async fn hybrid_dataset_sql_filter_position(#[case] before: bool, #[case] expected: i64) {
+    let data = dataset(false, false).await;
+    let options = if before {
+        json!({"limit": 1, "filter": "id <> 1"})
+    } else {
+        json!({"limit": 1})
+    };
+    let sql = format!(
+        "SELECT COUNT(*) AS n FROM {} WHERE id <> 1",
+        relation(options)
+    );
+    let batches = data
+        .sql(&sql)
+        .table_name("docs")
+        .with_row_id(true)
+        .with_row_addr(true)
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].num_columns(), 1);
+    assert_eq!(
+        batches[0]["n"].as_primitive::<Int64Type>().value(0),
+        expected
+    );
+}
+
 #[rstest]
 #[case::flat_addresses(false, false, 1, 1024)]
 #[case::flat_stable(true, false, 4, 1)]
@@ -270,6 +429,158 @@ async fn hybrid_union_rrf(
         if stable { 2 } else { 1 << 32 }
     );
     assert_eq!(result, query(&ctx, &sql).await);
+}
+
+// Each branch keeps two candidates, so min-max normalization maps its best
+// candidate to 1 and its worst to 0 whatever the distance or BM25 magnitudes
+// are. The vector branch ranks rows 0 then 1; the full-text branch ranks row 1
+// ("needle needle") then row 2. Stable row IDs equal `id`.
+#[rstest]
+// Row 1 is best in the full-text branch; rows 0 and 2 tie at 0.
+#[case::text_only(0.0, [1, 0, 2], [1.0, 0.0, 0.0])]
+#[case::mixed(0.3, [1, 0, 2], [0.7, 0.3, 0.0])]
+// Rows 0 and 1 tie at 0.5 and resolve by row ID.
+#[case::balanced(0.5, [0, 1, 2], [0.5, 0.5, 0.0])]
+// Row 0 is best in the vector branch; rows 1 and 2 tie at 0.
+#[case::vector_only(1.0, [0, 1, 2], [1.0, 0.0, 0.0])]
+#[tokio::test]
+async fn hybrid_weighted_fusion(
+    #[case] alpha: f64,
+    #[case] expected_rows: [u64; 3],
+    #[case] expected_relevance: [f64; 3],
+    #[values(false, true)] indexed: bool,
+) {
+    let ctx = context(Arc::new(dataset(true, indexed).await), 4, 1);
+    let table = relation(json!({"fusion":"weighted","alpha":alpha}));
+    let result = query(
+        &ctx,
+        &format!(
+            "SELECT _rowid, _relevance_score FROM {table} ORDER BY _relevance_score DESC, _rowid"
+        ),
+    )
+    .await;
+    assert_eq!(
+        result["_rowid"].as_primitive::<UInt64Type>().values(),
+        &expected_rows
+    );
+    let scores = result["_relevance_score"]
+        .as_primitive::<Float64Type>()
+        .values();
+    for (actual, expected) in scores.iter().zip(expected_relevance) {
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    }
+}
+
+#[tokio::test]
+async fn hybrid_weighted_equal_values() {
+    let ctx = context(Arc::new(dataset(true, false).await), 2, 2);
+    let table = relation(json!({
+        "fusion":"weighted", "vector_candidates":1, "fts_candidates":1, "limit":3,
+    }));
+    let result = query(
+        &ctx,
+        &format!(
+            "SELECT _rowid, _relevance_score FROM {table} ORDER BY _relevance_score DESC, _rowid"
+        ),
+    )
+    .await;
+    let scores = result["_relevance_score"]
+        .as_primitive::<Float64Type>()
+        .values();
+    // A single candidate per branch normalizes to 0.5, scaled by its weight.
+    // The vector branch keeps row 0 and the full-text branch row 1.
+    assert_eq!(scores, &[0.25, 0.25]);
+    assert_eq!(
+        result["_rowid"].as_primitive::<UInt64Type>().values(),
+        &[0, 1]
+    );
+}
+
+#[tokio::test]
+async fn hybrid_weighted_empty_branch() {
+    let ctx = context(Arc::new(dataset(true, false).await), 2, 2);
+    let options = json!({
+        "vector_candidates":2, "fts_candidates":2, "limit":3,
+        "fusion":"weighted", "alpha":0.5, "with_row_id":true,
+    })
+    .to_string()
+    .replace('\'', "''");
+    // No row contains the term, so only the vector branch contributes. With
+    // two distinct distances the best candidate normalizes to 1 and the worst
+    // to 0, independently of the distance magnitudes.
+    let sql = format!(
+        "SELECT id, _relevance_score FROM hybrid('docs', '{{\"column\":\"embedding\",\"q\":[0,0]}}', '{{\"match\":{{\"column\":\"text\",\"terms\":\"absent\"}}}}', '{options}') ORDER BY _relevance_score DESC, _rowid"
+    );
+    let result = query(&ctx, &sql).await;
+    assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[0, 1]);
+    assert_eq!(
+        result["_relevance_score"]
+            .as_primitive::<Float64Type>()
+            .values(),
+        &[0.5, 0.0]
+    );
+}
+
+/// Weighted fusion runs before the payload take, so the V1 legacy address path
+/// (`AddRowAddrExec` over fused winners) must still return the correct
+/// `_rowaddr` for each row. Only `Dataset.sql` exposes `_rowaddr`.
+#[rstest]
+#[case::rrf(None)]
+#[case::weighted(Some(0.5))]
+#[tokio::test]
+async fn hybrid_legacy_row_addr(#[case] alpha: Option<f64>) {
+    let data = dataset_with_version(true, false, Some(LanceFileVersion::Legacy)).await;
+    assert_eq!(
+        data.manifest().data_storage_format.lance_file_format(),
+        ConcreteFileVersion::V1
+    );
+    let mut options = json!({"vector_candidates":2, "fts_candidates":2, "limit":3});
+    if let Some(alpha) = alpha {
+        options["fusion"] = json!("weighted");
+        options["alpha"] = json!(alpha);
+    }
+    let sql = format!("SELECT id, _rowaddr FROM {} ORDER BY id", relation(options));
+    let batches = data
+        .sql(&sql)
+        .table_name("docs")
+        .with_row_addr(true)
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    let result = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+    let ids = result["id"].as_primitive::<Int32Type>().values();
+    assert_eq!(ids, &[0, 1, 2]);
+
+    // The surviving rows must carry the addresses the dataset assigns to them,
+    // not the fused positions.
+    let mut reference = data.scan();
+    reference.with_row_address();
+    reference.project(&["id"]).unwrap();
+    let reference = reference.try_into_batch().await.unwrap();
+    let by_id: HashMap<i32, u64> = reference["id"]
+        .as_primitive::<Int32Type>()
+        .values()
+        .iter()
+        .copied()
+        .zip(
+            reference["_rowaddr"]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied(),
+        )
+        .collect();
+    let addresses = result["_rowaddr"].as_primitive::<UInt64Type>();
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(
+            Some(&addresses.value(index)),
+            by_id.get(id),
+            "row addr for id {id}"
+        );
+    }
 }
 
 fn final_payload_readers(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
@@ -422,7 +733,9 @@ async fn hybrid_pinned_snapshot_and_deletions(#[case] stable: bool) {
 
 #[rstest]
 #[case::no_rows(json!({"filter":"id < 0"}), 0)]
+#[case::no_rows_weighted(json!({"filter":"id < 0","fusion":"weighted"}), 0)]
 #[case::vector_only(json!({"filter":"id = 0"}), 1)]
+#[case::vector_only_weighted(json!({"filter":"id = 0","fusion":"weighted"}), 1)]
 #[case::hidden_row_id(json!({"with_row_id":false}), 3)]
 #[tokio::test]
 async fn hybrid_empty_and_schema(#[case] options: Value, #[case] rows: usize) {
@@ -454,6 +767,12 @@ async fn hybrid_empty_and_schema(#[case] options: Value, #[case] rows: usize) {
 #[case::zero_limit(json!({"limit":0}), "limit")]
 #[case::fractional_limit(json!({"limit":1.5}), "invalid hybrid options JSON")]
 #[case::zero_rrf(json!({"rrf_k":0}), "rrf_k")]
+#[case::rrf_k_with_weighted(json!({"fusion":"weighted","rrf_k":30}), "rrf_k requires fusion")]
+#[case::alpha_defaulted_fusion(json!({"alpha":0.5}), "alpha requires fusion")]
+#[case::alpha_with_rrf(json!({"fusion":"rrf","alpha":0.5}), "alpha requires fusion")]
+#[case::negative_alpha(json!({"fusion":"weighted","alpha":-0.1}), "alpha must be in [0, 1]")]
+#[case::large_alpha(json!({"fusion":"weighted","alpha":1.5}), "alpha must be in [0, 1]")]
+#[case::unknown_fusion(json!({"fusion":"linear"}), "unknown variant")]
 #[case::unknown(json!({"offset":1}), "unknown field")]
 #[case::wrong_boolean(json!({"with_row_id":"true"}), "boolean")]
 #[case::volatile(json!({"filter":"random() > 0.5"}), "deterministic")]

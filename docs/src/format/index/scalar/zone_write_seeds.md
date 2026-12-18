@@ -6,8 +6,29 @@ divided into zones, normally 8,192 rows each, with one statistics record per zon
 The table layer can use these statistics for zone pruning, aggregate them for
 fragment or index segment pruning, or build an index without rereading the column.
 
-This proposal defines version 1 seeds. It does not change the ZoneMap index format
-or enable version 1 writes; implementation follows separately.
+This proposal defines version 1 seeds. It does not change the ZoneMap index format.
+Writers emit version 1 seeds once a table opts in through
+`lance.zone_write_seeds.version` (see
+[Reader and writer compatibility](#reader-and-writer-compatibility)).
+
+## Table configuration
+
+Columns with a seeded ZoneMap index (`use_seeds=true`) get the seeds that index
+requests. Other columns are seeded only when the table sets
+`lance.zone_write_seeds.enabled`, with zone size and null-position collection
+controlled by `lance.zone_write_seeds.rows_per_zone` and
+`lance.zone_write_seeds.store_null_bitmap`. These keys only choose which
+columns are seeded; the seed version follows `lance.zone_write_seeds.version`.
+Which column types are seeded is up to the writer. A writer may also skip
+configured seeds in the write that creates the dataset, in an overwrite, for data
+files in the legacy file format, or for a column whose seed another index type
+provides.
+An index build reads these seeds only when the index uses seeds. An index created
+without an explicit `use_seeds` takes the default for the column's type: `false`
+for fixed-width types of 8 bytes or less, so reusing the configured seeds for those
+columns requires creating the index with `use_seeds=true`, and `true` for
+variable-length and wider types.
+See [Table Config](../../table/table_config.md) for types and defaults.
 
 ## Arrow Rust ordering
 
@@ -101,4 +122,8 @@ Activation is explicit, not triggered by opening a table. Both bits remain set
 in derived snapshots, including clone and restore, even after dropping an index.
 Historical snapshots are unchanged; version 0 and version 1 seeds may coexist.
 
-The bit remains reserved and unsupported until runtime support is implemented.
+A commit that explicitly writes `lance.zone_write_seeds.version = 1` sets
+`FLAG_ZONE_WRITE_SEEDS` in both `reader_feature_flags` and
+`writer_feature_flags`; an inherited `1` does not. Once set, the flag stays set
+and writers emit version 1 seeds unless the key is explicitly `0`. Without the
+flag, writers emit version 0 seeds.

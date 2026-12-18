@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional, Union
 
 import pyarrow as pa
 
+from lance.cuvs import is_cuvs_accelerator, prepare_global_ivf_pq_on_cuvs
 from lance.dependencies import numpy as np
 from lance.indices.ivf import IvfModel
 from lance.indices.pq import PqModel
@@ -56,9 +57,7 @@ class IndicesBuilder:
         """
         self.dataset = dataset
         self.column = self._normalize_column(column)
-        self.dimension = self._vector_dimension(
-            self.dataset.schema.field(self.column[0]).type
-        )
+        self.dimension = self._vector_dimension(self._field(self.column[0]).type)
 
     def train_ivf(
         self,
@@ -112,11 +111,16 @@ class IndicesBuilder:
         fragment_ids: list[int], optional
             If provided, train using only the specified fragments from the dataset.
         """
+        if is_cuvs_accelerator(accelerator):
+            raise NotImplementedError(
+                "For accelerator='cuvs', use IndicesBuilder.prepare_global_ivf_pq "
+                "to train the IVF centroids and PQ codebook together."
+            )
         num_rows = self._count_rows(fragment_ids)
         num_partitions = self._determine_num_partitions(num_partitions, num_rows)
         self._verify_ivf_sample_rate(sample_rate, num_partitions, num_rows)
         distance_type = self._normalize_distance_type(distance_type)
-        self._verify_ivf_params(num_partitions)
+        num_partitions = self._verify_ivf_params(num_partitions)
 
         if accelerator is None:
             from lance.lance import indices
@@ -136,6 +140,12 @@ class IndicesBuilder:
             if fragment_ids is not None:
                 raise NotImplementedError(
                     "fragment_ids is not supported with accelerator IVF training"
+                )
+            if self.column[0] not in self.dataset.schema.names:
+                # The accelerated trainer reads the column as a top-level one.
+                raise NotImplementedError(
+                    f"Accelerator IVF training does not support the nested column "
+                    f"{self.column[0]}; use accelerator=None"
                 )
             # Use accelerator to train ivf centroids
             from lance.vector import train_ivf_centroids_on_accelerator
@@ -233,30 +243,50 @@ class IndicesBuilder:
         max_iters: int = 50,
         num_bits: int = 8,
         fragment_ids: Optional[list[int]] = None,
-    ) -> dict:
+    ) -> dict[str, pa.FixedSizeListArray]:
         """
-        Perform global training for IVF+PQ using existing CPU training paths and
-        return preprocessed artifacts for distributed builds.
+        Train an IVF model and PQ codebook for use in subsequent index builds.
 
         Parameters
         ----------
+        accelerator: str | torch.Device, optional
+            Uses CPU training by default. ``"cuda"`` and ``"mps"`` use PyTorch
+            for IVF training. ``"cuvs"`` uses the optional ``pylance-cuvs`` backend
+            to train both models on the current dataset snapshot.
         fragment_ids: list[int], optional
             If provided, train using only the specified fragments from the dataset.
+            cuVS requires the entire dataset snapshot.
 
         Returns
         -------
-        dict
+        dict[str, pyarrow.FixedSizeListArray]
             A dictionary with two entries:
-            - "ivf_centroids": pyarrow.FixedSizeListArray of centroids
-            - "pq_codebook": pyarrow.FixedSizeListArray of PQ codebook
-
-        Notes
-        -----
-        This method uses the existing CPU training path by delegating to
-        `IndicesBuilder.train_ivf` (indices.train_ivf_model) and
-        `IndicesBuilder.train_pq` (indices.train_pq_model). No public method
-        names elsewhere are changed.
+            - "ivf_centroids": centroids
+            - "pq_codebook": PQ codebook
         """
+        if is_cuvs_accelerator(accelerator):
+            if fragment_ids is not None:
+                raise NotImplementedError(
+                    "accelerator='cuvs' requires a whole-dataset build"
+                )
+            num_rows = self._count_rows()
+            num_partitions = self._determine_num_partitions(num_partitions, num_rows)
+            num_subvectors = self._normalize_pq_params(num_subvectors, self.dimension)
+            native_dataset = self.dataset._ds
+            return prepare_global_ivf_pq_on_cuvs(
+                native_dataset.uri,
+                self.column[0],
+                dataset_version=native_dataset.version(),
+                dimension=self.dimension,
+                distance_type=self._normalize_distance_type(distance_type),
+                num_partitions=num_partitions,
+                num_sub_vectors=num_subvectors,
+                sample_rate=sample_rate,
+                max_iters=max_iters,
+                num_bits=num_bits,
+                storage_options=native_dataset.latest_storage_options(),
+            )
+
         # Global IVF training
         ivf_model = self.train_ivf(
             num_partitions,
@@ -573,6 +603,7 @@ class IndicesBuilder:
             num_partitions = int(num_partitions)
         elif not isinstance(num_partitions, int):
             raise TypeError(f"num_partitions must be int, got {type(num_partitions)}")
+        return num_partitions
 
     def _normalize_distance_type(self, distance_type):
         if not isinstance(distance_type, str) or distance_type.lower() not in [
@@ -593,9 +624,7 @@ class IndicesBuilder:
 
         # validate args
         for c in column:
-            if c not in self.dataset.schema.names:
-                raise KeyError(f"{c} not found in schema")
-            field = self.dataset.schema.field(c)
+            field = self._field(c)
             vector_type = self._describe_vector_type(field.type)
             if vector_type is None:
                 raise TypeError(
@@ -614,6 +643,14 @@ class IndicesBuilder:
                 )
 
         return column
+
+    def _field(self, column: str) -> pa.Field:
+        # Resolve the column the way create_index does, so nested vector
+        # columns such as "item.vector" are found by their field path.
+        lance_field = self.dataset._ds.lance_schema.field_case_insensitive(column)
+        if lance_field is None:
+            raise KeyError(f"{column} not found in schema")
+        return lance_field.to_arrow()
 
     def _vector_dimension(self, data_type):
         vector_type = self._describe_vector_type(data_type)

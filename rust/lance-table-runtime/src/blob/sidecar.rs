@@ -18,6 +18,7 @@ use super::locate::{BlobLocator, StoredBlob};
 use super::read_blob_files;
 use crate::Table;
 use crate::blob::{BlobDescriptor, BlobDescriptorArrayBuilder, BlobRange};
+use crate::optimize::budget::ActiveBatchReservation;
 
 #[derive(Clone)]
 pub(super) struct Source {
@@ -62,6 +63,7 @@ impl SidecarRewrite {
         values: &StructArray,
         rows: &[u64],
         field: &Field,
+        batch_reservation: Option<&ActiveBatchReservation>,
     ) -> Result<ArrayRef> {
         if values.len() != rows.len() {
             return Err(Error::internal(
@@ -77,12 +79,18 @@ impl SidecarRewrite {
         // Inline payloads are copied into the output. Read them in one planned
         // read, which coalesces neighbours, instead of a round trip per row.
         let mut inline_files = Vec::new();
+        let mut inline_total_bytes: u64 = 0;
         for (row, row_addr) in rows.iter().copied().enumerate() {
             if let Some(blob @ (StoredBlob::Empty | StoredBlob::Inline { .. })) =
                 StoredBlob::parse(values, row)?
             {
-                inline_files.push(locator.locate(&blob, row_addr).await?);
+                let file = locator.locate(&blob, row_addr).await?;
+                inline_total_bytes = inline_total_bytes.saturating_add(file.size());
+                inline_files.push(file);
             }
+        }
+        if let Some(reservation) = batch_reservation {
+            reservation.grow_by(inline_total_bytes);
         }
         let mut inline_payloads = read_blob_files(inline_files.iter().map(Some))
             .try_into_stream()

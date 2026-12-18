@@ -5,18 +5,23 @@ use super::*;
 use crate::dataset::index::LanceIndexStoreExt;
 use arrow_array::{RecordBatch, RecordBatchIterator, StringArray, UInt64Array, record_batch};
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::physical_plan::collect;
+use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions, collect};
 use lance_index::scalar::IndexStore;
 use lance_index::scalar::inverted::METADATA_FILE;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use rstest::rstest;
 
 #[rstest]
-#[case::small_index(1)]
-#[case::large_index(20)]
-#[case::no_index(0)]
+#[case::small_index(1, None)]
+#[case::large_index(20, None)]
+#[case::no_index(0, None)]
+#[case::named_small_index(1, Some("case_sensitive"))]
+#[case::named_large_index(20, Some("case_sensitive"))]
 #[tokio::test]
-async fn explicit_empty_segments_score_only_input_with_index_tokenizer(#[case] indexed_rows: u32) {
+async fn explicit_empty_segments_score_only_input_with_index_tokenizer(
+    #[case] indexed_rows: u32,
+    #[case] index_name: Option<&str>,
+) {
     let mut dataset = lance_datagen::gen_batch()
         .col(
             "text",
@@ -38,13 +43,25 @@ async fn explicit_empty_segments_score_only_input_with_index_tokenizer(#[case] i
             .await
             .unwrap();
     }
+    if let Some(index_name) = index_name {
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some(index_name.to_owned()),
+                &params.lower_case(false),
+                false,
+            )
+            .await
+            .unwrap();
+    }
     let corpus = record_batch!(
         (
             "text",
             Utf8,
             ["hello orange", "hello purple", "HELLO silver"]
         ),
-        ("_rowid", UInt64, [10, 11, 12])
+        ("_rowaddr", UInt64, [10, 11, 12])
     )
     .unwrap();
     let input =
@@ -52,32 +69,44 @@ async fn explicit_empty_segments_score_only_input_with_index_tokenizer(#[case] i
     let query = MatchQuery::new("hello".into())
         .with_column(Some("text".into()))
         .with_document_granularity(DocumentGranularity::Row);
-    let exec = Arc::new(
-        FlatMatchQueryExec::new_with_segments(
-            Arc::new(dataset),
-            query,
-            FtsSearchParams::default(),
-            input,
-            vec![],
+    let mut exec = FlatMatchQueryExec::new_with_segments(
+        Arc::new(dataset),
+        query,
+        FtsSearchParams::default(),
+        input,
+        vec![],
+    )
+    .unwrap();
+    if let Some(index_name) = index_name {
+        exec = exec.with_index_name(index_name).unwrap();
+    }
+    let exec = exec.with_limit(10);
+    let children = exec.children().into_iter().cloned().collect();
+    let exec = Arc::new(exec)
+        .replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )
-        .unwrap(),
-    );
+        .unwrap();
+    let rebuilt = exec.downcast_ref::<FlatMatchQueryExec>().unwrap();
+    assert_eq!(rebuilt.index_name(), index_name);
+    assert_eq!(rebuilt.preset_segments().unwrap().len(), 0);
     // N=3 and every document has length=avgdl=2. Indexed rows must affect
     // neither N nor DF. Only the configured index tokenizer folds case.
     for _ in 0..2 {
         let batches = collect(exec.clone(), Default::default()).await.unwrap();
         let batch = arrow::compute::concat_batches(&exec.schema(), &batches).unwrap();
-        let mut ids = batch["_rowid"]
+        let mut ids = batch["_rowaddr"]
             .as_any()
             .downcast_ref::<UInt64Array>()
             .unwrap()
             .values()
             .to_vec();
         ids.sort_unstable();
-        let (expected_ids, expected_score) = if indexed_rows > 0 {
+        let (expected_ids, expected_score) = if indexed_rows > 0 && index_name.is_none() {
             (vec![10, 11, 12], (8_f32 / 7.0).ln())
         } else {
-            // The unindexed SimpleTokenizer has no lowercase filter: DF=2.
+            // The unindexed default and named case-sensitive index both retain case: DF=2.
             (vec![10, 11], 1.6_f32.ln())
         };
         assert_eq!(ids, expected_ids);
@@ -157,7 +186,7 @@ async fn explicit_empty_segments_retain_complete_persisted_tokenizer(
     let corpus = RecordBatch::try_from_iter([
         ("text", text),
         (
-            "_rowid",
+            "_rowaddr",
             Arc::new(UInt64Array::from(vec![10, 11, 12])) as arrow_array::ArrayRef,
         ),
     ])
@@ -180,7 +209,7 @@ async fn explicit_empty_segments_retain_complete_persisted_tokenizer(
     for _ in 0..2 {
         let batches = collect(exec.clone(), Default::default()).await.unwrap();
         let result = arrow::compute::concat_batches(&exec.schema(), &batches).unwrap();
-        let mut actual_ids = result["_rowid"]
+        let mut actual_ids = result["_rowaddr"]
             .as_primitive::<arrow_array::types::UInt64Type>()
             .values()
             .to_vec();

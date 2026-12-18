@@ -142,18 +142,17 @@ async fn read_fri_external_range(
     let end = file
         .offset
         .checked_add(file.size)
-        .and_then(|n| usize::try_from(n).ok())
         .ok_or_else(|| Error::corrupt_file_named("FRI details", "external FRI range overflow"))?;
     store
         .open(path)
         .await?
-        .get_range(file.offset as usize..end)
+        .get_range_u64(file.offset..end)
         .await
         .map_err(Error::from)
 }
 
 /// An FRI entry's raw external details bytes, read from storage.
-async fn read_fri_external_file(
+pub(super) async fn read_fri_external_file(
     dataset: &Table,
     index: &IndexMetadata,
     file: &ExternalFile,
@@ -213,6 +212,8 @@ pub async fn build_frag_reuse_index_metadata(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     // Spares the commit's history check from reading the file back.
     if let Some(Content::External(file)) = &proto.content {
@@ -461,6 +462,8 @@ pub async fn frag_reuse_entry_appending(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     })
 }
 
@@ -519,6 +522,8 @@ pub async fn build_tagged_frag_reuse_entry(
         files: None,
         clustering_id: None,
         metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     })
 }
 

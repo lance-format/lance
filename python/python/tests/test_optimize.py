@@ -5,7 +5,9 @@ import multiprocessing
 import pickle
 import random
 import re
+import shutil
 import threading
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -13,9 +15,12 @@ import lance
 import numpy as np
 import pyarrow as pa
 import pytest
+from lance.commit import CommitConflictError
+from lance.dataset import LANCE_COMMIT_MESSAGE_KEY
 from lance.file import LanceFileReader
 from lance.lance import Compaction
 from lance.optimize import (
+    CompactionCommitError,
     CompactionOptions,
     CompactionTask,
     OptimizeIndexMerge,
@@ -55,6 +60,54 @@ def test_compaction_options_keys_are_optional():
     assert CompactionOptions.__required_keys__ == frozenset()
     assert "source_budget_mode" in CompactionOptions.__optional_keys__
     assert "data_cache_bytes" in CompactionOptions.__optional_keys__
+    assert "reclaim_dead_columns" in CompactionOptions.__optional_keys__
+
+
+@pytest.mark.parametrize("api", ["plan", "plan_with_budget", "execute", "commit"])
+def test_compaction_none_uses_dataset_defaults(tmp_path: Path, api):
+    data = pa.table({"a": range(12)})
+    dataset = lance.write_dataset(data, tmp_path / "dataset", max_rows_per_file=2)
+    configured_options = {
+        "target_rows_per_fragment": 4,
+        "max_rows_per_group": 2,
+        "materialize_deletions": False,
+        "materialize_deletions_threshold": 0.25,
+        "defer_index_remap": True,
+    }
+    dataset.update_config(
+        {
+            f"lance.compaction.{key}": str(value).lower()
+            for key, value in configured_options.items()
+        }
+    )
+    options: CompactionOptions = {
+        "target_rows_per_fragment": None,
+        "max_rows_per_group": None,
+        "materialize_deletions": None,
+        "materialize_deletions_threshold": None,
+        "defer_index_remap": None,
+    }
+
+    if api in ("plan", "plan_with_budget"):
+        if api == "plan":
+            plan = Compaction.plan(dataset, options)
+        else:
+            plan = Compaction.plan_with_budget(dataset, options).plan
+        planned_options = json.loads(plan.json())["options"]
+        for key, value in configured_options.items():
+            assert planned_options[key] == value
+        assert len(plan.tasks) == 3
+    else:
+        if api == "execute":
+            metrics = Compaction.execute(dataset, options)
+        else:
+            tasks = Compaction.plan(dataset, {}).tasks
+            metrics = Compaction.commit(
+                dataset, [task.execute(dataset) for task in tasks], options
+            )
+        assert metrics.fragments_removed == 6
+        assert metrics.fragments_added == 3
+        assert dataset.to_table().sort_by("a") == data
 
 
 @pytest.mark.parametrize("api", ["optimizer", "execute", "plan"])
@@ -112,13 +165,48 @@ def test_compaction_data_cache_bytes_validation(tmp_path: Path, api):
         pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
     )
     options = dict(target_rows_per_fragment=4, data_cache_bytes=-1)
-    with pytest.raises(OverflowError):
+    with pytest.raises(ValueError, match="data_cache_bytes is out of range: -1"):
         if api == "optimizer":
             dataset.optimize.compact_files(**options)
         elif api == "execute":
             Compaction.execute(dataset, options)
         else:
             Compaction.plan(dataset, options)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "target_rows_per_fragment",
+        "max_rows_per_group",
+        "max_bytes_per_file",
+        "min_bytes_per_file",
+        "num_threads",
+        "batch_size",
+        "max_source_fragments",
+    ],
+)
+@pytest.mark.parametrize("value", [-1, 2**128])
+def test_compaction_rejects_out_of_range_options(tmp_path: Path, option, value):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
+    )
+    message = f"^{option} is out of range: {value}$"
+    with pytest.raises(ValueError, match=message):
+        dataset.optimize.compact_files(**{option: value})
+    with pytest.raises(ValueError, match=message):
+        Compaction.plan(dataset, {option: value})
+    # Options are checked even when there are no results to commit.
+    with pytest.raises(ValueError, match=message):
+        Compaction.commit(dataset, [], {option: value})
+
+
+def test_compaction_option_wrong_type_raises_type_error(tmp_path: Path):
+    dataset = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "dataset", max_rows_per_file=2
+    )
+    with pytest.raises(TypeError):
+        Compaction.plan(dataset, {"num_threads": "invalid"})
 
 
 @pytest.mark.parametrize("mode", ["reencode", "try_binary_copy", "force_binary_copy"])
@@ -231,6 +319,78 @@ def test_compact_files_source_budgets(tmp_path: Path):
         dataset.optimize.compact_files(source_budget_mode="invalid")
 
 
+def test_plan_with_budget_idle_and_blocked(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8)}), tmp_path / "ds", max_rows_per_file=2
+    )
+    caps = {"max_source_rows": 1, "max_source_fragments": 1, "max_source_bytes": 1}
+    idle = Compaction.plan_with_budget(ds, {**caps, "target_rows_per_fragment": 2})
+    blocked = Compaction.plan_with_budget(ds, {**caps, "target_rows_per_fragment": 4})
+    assert idle.plan.tasks == blocked.plan.tasks == []
+    assert idle.source_budget.candidate_tasks == 0
+    assert not idle.source_budget.is_blocked and not idle.source_budget.budget_exhausted
+    assert idle.source_budget.limiting_budgets == ()
+    assert idle.source_budget.next_task_source_rows is None
+
+    budget = blocked.source_budget
+    assert budget.is_blocked and budget.budget_exhausted
+    assert (budget.candidate_tasks, budget.selected_tasks) == (2, 0)
+    assert (budget.selected_source_rows, budget.selected_source_fragments) == (0, 0)
+    assert budget.selected_source_bytes == idle.source_budget.selected_source_bytes == 0
+    assert (budget.next_task_source_rows, budget.next_task_source_fragments) == (4, 2)
+    assert budget.next_task_source_bytes == sum(
+        f.metadata.files[0].file_size_bytes for f in ds.get_fragments()[:2]
+    )
+    assert budget.limiting_budgets == ("fragments", "rows", "bytes")
+
+
+@pytest.mark.parametrize("mode", ["hard", "soft"])
+def test_plan_with_budget_runs_admitted_tasks(tmp_path, mode):
+    data = pa.table({"id": range(8)})
+    ds = lance.write_dataset(data, tmp_path / "ds", max_rows_per_file=2)
+    options = {"target_rows_per_fragment": 4, "source_budget_mode": mode}
+    if mode == "hard":
+        options["max_source_rows"] = 4
+    else:
+        options["max_source_bytes"] = 1
+    plan, budget = Compaction.plan_with_budget(ds, options)
+    assert plan == Compaction.plan(ds, options)
+    assert plan.read_version == ds.version
+    assert (budget.selected_tasks, budget.candidate_tasks) == (1, 2)
+    assert budget.budget_exhausted and not budget.is_blocked
+    assert (budget.selected_source_rows, budget.selected_source_fragments) == (4, 2)
+    assert (budget.next_task_source_rows, budget.next_task_source_fragments) == (4, 2)
+    assert budget.next_task_source_bytes is None
+    if mode == "hard":
+        assert budget.limiting_budgets == ("rows",)
+        assert budget.selected_source_bytes is None
+    else:
+        assert budget.limiting_budgets == ("bytes",)
+        assert budget.selected_source_bytes > 1
+
+    (task,) = pickle.loads(pickle.dumps(plan)).tasks
+    Compaction.commit(ds, [task.execute(ds)])
+    assert lance.dataset(ds.uri).to_table().sort_by("id") == data
+    remaining = Compaction.plan_with_budget(ds, options)
+    assert remaining.source_budget.selected_tasks == 1
+    assert not remaining.source_budget.budget_exhausted
+
+
+def test_plan_with_budget_unrecorded_source_bytes(tmp_path):
+    fixture = Path(__file__).resolve().parents[3] / "test_data/v0.7.5/with_deletions"
+    ds = lance.dataset(shutil.copytree(fixture, tmp_path / "ds"))
+    options = {"max_source_bytes": 1, "materialize_deletions_threshold": 0}
+    with pytest.raises(OSError, match="no size recorded"):
+        Compaction.plan_with_budget(ds, options)
+    _, budget = Compaction.plan_with_budget(
+        ds, {**options, "source_budget_mode": "soft"}
+    )
+    assert (budget.candidate_tasks, budget.selected_tasks) == (1, 1)
+    assert budget.selected_source_rows == 90
+    assert budget.selected_source_bytes is None
+    assert not budget.budget_exhausted and not budget.is_blocked
+
+
 def test_compact_files_max_source_fragments(tmp_path: Path):
     rows_per_fragment = 256 * 1024
     dataset = lance.write_dataset(
@@ -292,6 +452,85 @@ def test_compact_files_repacks_columns(tmp_path: Path):
     assert [f.fragment_id for f in dataset.get_fragments()] == [0, 1]
 
 
+def test_compact_files_reclaims_dead_columns(tmp_path: Path):
+    dataset = _backfilled(tmp_path)
+    uri = tmp_path / "dataset"
+    original_version = dataset.version
+    original = dataset.to_table()
+    dataset.drop_columns(["b"])
+    expected = dataset.to_table()
+
+    fragments = dataset.get_fragments()
+    fragment_ids = [f.fragment_id for f in fragments]
+    old_paths = [uri / "data" / f.metadata.files[0].path for f in fragments]
+    other_files = [f.metadata.files[1:] for f in fragments]
+    assert not Compaction.plan(dataset, {"target_rows_per_fragment": 4}).tasks
+    opts: CompactionOptions = {"reclaim_dead_columns": True, "scope": "repack_columns"}
+    plan = Compaction.plan(dataset, opts)
+    reported = Compaction.plan_with_budget(dataset, opts)
+    assert reported.plan == plan
+    assert (
+        reported.source_budget.candidate_tasks
+        == reported.source_budget.selected_tasks
+        == 2
+    )
+    assert [task.kind for task in plan.tasks] == ["repack_columns"] * 2
+    assert [task.repack_files for task in plan.tasks] == [[[0]]] * 2
+
+    metrics = dataset.optimize.compact_files(
+        reclaim_dead_columns=True, scope="repack_columns"
+    )
+    assert (metrics.files_added, metrics.files_removed) == (2, 2)
+    assert (metrics.fragments_added, metrics.fragments_removed) == (0, 0)
+    fragments = dataset.get_fragments()
+    assert [f.fragment_id for f in fragments] == fragment_ids
+    assert [f.metadata.files[:-1] for f in fragments] == other_files
+    assert all(path.exists() for path in old_paths)
+    assert lance.dataset(uri, version=original_version).to_table() == original
+    assert dataset.to_table() == expected
+
+    version = dataset.version
+    assert not Compaction.plan(dataset, opts).tasks
+    metrics = dataset.optimize.compact_files(
+        reclaim_dead_columns=True, scope="repack_columns"
+    )
+    assert (metrics.files_added, metrics.files_removed) == (0, 0)
+    assert dataset.version == version
+
+    dataset.cleanup_old_versions(retain_versions=1)
+    assert not any(path.exists() for path in old_paths)
+    for files in other_files:
+        assert all((uri / "data" / f.path).exists() for f in files)
+    assert lance.dataset(uri).to_table() == expected
+
+
+@pytest.mark.parametrize("api", ["optimizer", "plan", "plan_with_budget"])
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"scope": "rewrite_fragments"}, "scope=rewrite_fragments"),
+        ({"compaction_mode": "force_binary_copy"}, "compaction_mode=force_binary_copy"),
+    ],
+)
+def test_reclaim_dead_columns_rejects_incompatible_options(
+    tmp_path, api, options, message
+):
+    dataset = _backfilled(tmp_path)
+    dataset.drop_columns(["b"])
+    version = dataset.version
+    data_dir = tmp_path / "dataset" / "data"
+    files = set(data_dir.iterdir())
+    with pytest.raises(ValueError, match=message):
+        if api == "optimizer":
+            dataset.optimize.compact_files(reclaim_dead_columns=True, **options)
+        else:
+            getattr(Compaction, api)(
+                dataset, dict(reclaim_dead_columns=True, **options)
+            )
+    assert dataset.version == version
+    assert set(data_dir.iterdir()) == files
+
+
 def test_distributed_repack(tmp_path: Path):
     dataset = _backfilled(tmp_path)
     expected = dataset.to_table()
@@ -338,16 +577,30 @@ def test_commit_leaves_dataset_at_the_rewrite_when_the_repack_fails(tmp_path: Pa
     lance.dataset(uri).drop_columns(["c"])
     planned_version = dataset.version
 
-    with pytest.raises(OSError, match="Retryable commit conflict"):
+    with pytest.raises(
+        CompactionCommitError, match="Retryable commit conflict"
+    ) as raised:
         Compaction.commit(dataset, results)
 
     latest = lance.dataset(uri)
+    for error in (raised.value, pickle.loads(pickle.dumps(raised.value))):
+        assert isinstance(error, OSError)
+        assert isinstance(error.__cause__, CommitConflictError)
+        assert error.__cause__.retryable
+        assert error.rewrite.status == "published"
+        assert error.rewrite.version == latest.version
+        assert error.rewrite.metrics.fragments_added == 1
+        assert error.rewrite.metrics.fragments_removed == 2
+        assert error.repack == ("not_published", None, None)
     assert dataset.version == latest.version > planned_version + 1
     # The rewrite landed and the repack did not.
     fragments = dataset.get_fragments()
     assert len(fragments) == 2
     assert [len(f.metadata.files) for f in fragments if f.fragment_id == 0] == [2]
     assert dataset.to_table() == latest.to_table()
+    metrics = Compaction.commit(dataset, [])
+    assert metrics.files_added == metrics.fragments_added == 0
+    assert lance.dataset(uri).version == latest.version
 
 
 @pytest.mark.parametrize(
@@ -827,41 +1080,6 @@ def test_index_remapping_multiple_rewrite_tasks(tmp_path: Path):
     assert index_frag_ids[0] in frag_ids
 
 
-SRID_RECORDING_REFUSED = "not supported by this build of Lance"
-
-
-@pytest.fixture(scope="module")
-def srid_recording_enabled() -> bool:
-    """Whether this build records row-address moves with stable row ids.
-
-    Found by compacting, as the gate is lance-table's debug assertions, which
-    CI's profile turns off for lance-table but not for pylance.
-    """
-    dataset = lance.write_dataset(
-        pa.table({"i": range(4)}),
-        "memory://srid_recording_probe",
-        max_rows_per_file=2,
-        enable_stable_row_ids=True,
-    )
-    try:
-        metrics = dataset.optimize.compact_files(defer_index_remap=True)
-    except OSError as error:
-        if SRID_RECORDING_REFUSED not in str(error):
-            raise
-        return False
-    assert metrics.fragments_removed == 2
-    assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    return True
-
-
-def assert_nothing_recorded(base_dir: Path, version: int):
-    dataset = lance.dataset(base_dir)
-    assert dataset.version == version
-    assert not any(
-        idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices()
-    )
-
-
 @pytest.mark.parametrize(
     ("enable_stable_row_ids", "index_type"),
     [(False, "BTREE"), (True, "ZONEMAP"), (True, "BITMAP"), (True, None)],
@@ -870,7 +1088,6 @@ def test_defer_index_remap(
     tmp_path: Path,
     enable_stable_row_ids: bool,
     index_type: Optional[str],
-    srid_recording_enabled: bool,
 ):
     base_dir = tmp_path / "dataset"
     data = pa.table({"i": range(6_000), "val": range(6_000)})
@@ -890,11 +1107,6 @@ def test_defer_index_remap(
     before = dataset.scanner(
         columns=["i"], with_row_id=True, with_row_address=True
     ).to_table()
-    if enable_stable_row_ids and not srid_recording_enabled:
-        with pytest.raises(OSError, match=SRID_RECORDING_REFUSED):
-            dataset.optimize.compact_files(**options)
-        assert_nothing_recorded(base_dir, dataset.version)
-        return
     dataset.optimize.compact_files(**options)
 
     dataset = lance.dataset(base_dir)
@@ -921,7 +1133,6 @@ def test_defer_index_remap_via_commit_options(
     tmp_path: Path,
     use_commit_options: bool,
     enable_stable_row_ids: bool,
-    srid_recording_enabled: bool,
 ):
     """Compaction.commit respects defer_index_remap passed in options.
 
@@ -946,11 +1157,6 @@ def test_defer_index_remap_via_commit_options(
         num_threads=1,
         defer_index_remap=enable_stable_row_ids,
     )
-    if enable_stable_row_ids and not srid_recording_enabled:
-        with pytest.raises(OSError, match=SRID_RECORDING_REFUSED):
-            Compaction.plan(dataset, options=plan_options)
-        assert_nothing_recorded(base_dir, dataset.version)
-        return
     plan = Compaction.plan(dataset, options=plan_options)
     rewrites = [task.execute(dataset) for task in plan.tasks]
 
@@ -976,31 +1182,26 @@ def test_defer_index_remap_via_commit_options(
 
 
 def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
-    tmp_path: Path, srid_recording_enabled: bool
+    tmp_path: Path,
 ):
     base_dir = tmp_path / "dataset"
-    data = pa.table({"i": range(3_000), "category": ["a", "b", "c"] * 1_000})
+    vectors = np.random.default_rng(0).random((3_000, 8), dtype=np.float32)
+    data = vec_to_table(vectors).append_column("i", pa.array(range(3_000)))
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
     )
-    # NGram still stores row IDs; new Bitmap indexes now store row addresses.
-    dataset.create_scalar_index("category", "NGRAM")
+    # Every scalar index type now stores row addresses; vector indices still
+    # store stable row IDs.
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     options = dict(target_rows_per_fragment=3_000, defer_index_remap=True)
-    refusal = "category_idx" if srid_recording_enabled else SRID_RECORDING_REFUSED
-    with pytest.raises(OSError, match=refusal):
+    with pytest.raises(OSError, match=r"vector_idx.*stores stable row IDs"):
         dataset.optimize.compact_files(**options)
 
-    dataset.drop_index("category_idx")
-    if not srid_recording_enabled:
-        with pytest.raises(OSError, match=SRID_RECORDING_REFUSED):
-            dataset.optimize.compact_files(**options)
-        assert_nothing_recorded(base_dir, dataset.version)
-        assert dataset.to_table(filter="i = 7")["i"].to_pylist() == [7]
-        return
+    dataset.drop_index("vector_idx")
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    with pytest.raises(ValueError, match="fragment reuse index"):
-        dataset.create_scalar_index("category", "NGRAM")
+    with pytest.raises(ValueError, match="vector indices store stable row IDs"):
+        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     # A BTree stores row addresses, which the history translates.
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()
@@ -1013,12 +1214,9 @@ def rows_with_identity(dataset) -> pa.Table:
     ).to_table()
 
 
-def start_recording(
-    base_dir: Path, srid_recording_enabled: bool, index_type: str = "ZONEMAP"
-) -> Optional[pa.Table]:
+def start_recording(base_dir: Path, index_type: str = "ZONEMAP") -> pa.Table:
     """A table with stable row ids and an index of `index_type` that recorded
-    one compaction, and its rows before it; None where this build refuses to
-    record."""
+    one compaction, and its rows before it."""
     data = pa.table({"i": range(4_000)})
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
@@ -1033,11 +1231,6 @@ def start_recording(
         excluded_fragment_ids=[0, 1],
         num_threads=1,
     )
-    if not srid_recording_enabled:
-        with pytest.raises(OSError, match=SRID_RECORDING_REFUSED):
-            dataset.optimize.compact_files(**options)
-        assert_nothing_recorded(base_dir, dataset.version)
-        return None
     dataset.optimize.compact_files(**options)
     return before
 
@@ -1088,12 +1281,10 @@ def assert_rows_keep_their_ids(before: pa.Table, dataset):
 
 @pytest.mark.parametrize("index_type", ["ZONEMAP", "BLOOMFILTER", "BTREE"])
 def test_public_compaction_records_only_when_deferred_with_stable_row_ids(
-    tmp_path: Path, srid_recording_enabled: bool, index_type: str
+    tmp_path: Path, index_type: str
 ):
     base_dir = tmp_path / "dataset"
-    before = start_recording(base_dir, srid_recording_enabled, index_type)
-    if before is None:
-        return
+    before = start_recording(base_dir, index_type)
     dataset = lance.dataset(base_dir)
     history = frag_reuse_uuid(dataset)
     if index_type == "BTREE":
@@ -1134,12 +1325,10 @@ def test_public_compaction_records_only_when_deferred_with_stable_row_ids(
 
 
 def test_raw_rewrite_without_recording_falls_back_to_scans_with_stable_row_ids(
-    tmp_path: Path, srid_recording_enabled: bool
+    tmp_path: Path,
 ):
     base_dir = tmp_path / "dataset"
-    before = start_recording(base_dir, srid_recording_enabled)
-    if before is None:
-        return
+    before = start_recording(base_dir)
     dataset = lance.dataset(base_dir)
     history = frag_reuse_uuid(dataset)
     lance.write_dataset(
@@ -1181,13 +1370,9 @@ def test_raw_rewrite_without_recording_falls_back_to_scans_with_stable_row_ids(
         assert dataset.to_table(filter=f"i = {value}")["i"].to_pylist() == [value]
 
 
-def test_frag_reuse_index_cannot_be_dropped_with_stable_row_ids(
-    tmp_path: Path, srid_recording_enabled: bool
-):
+def test_frag_reuse_index_cannot_be_dropped_with_stable_row_ids(tmp_path: Path):
     base_dir = tmp_path / "dataset"
-    before = start_recording(base_dir, srid_recording_enabled)
-    if before is None:
-        return
+    before = start_recording(base_dir)
     dataset = lance.dataset(base_dir)
     with pytest.raises(ValueError, match="Cannot remove the fragment reuse index"):
         dataset.drop_index("__lance_frag_reuse")
@@ -1513,7 +1698,7 @@ def test_min_bytes_per_file(tmp_path: Path, min_bytes):
     dataset.update_config({"lance.compaction.min_bytes_per_file": "1"})
     options = dict(max_bytes_per_file=1024 * 1024, min_bytes_per_file=min_bytes)
     if min_bytes is not None and (min_bytes <= 0 or min_bytes > 1024 * 1024):
-        error = OverflowError if min_bytes < 0 else OSError
+        error = ValueError if min_bytes < 0 else OSError
         with pytest.raises(error):
             Compaction.plan(dataset, options)
         with pytest.raises(error):
@@ -1533,6 +1718,21 @@ def test_min_bytes_per_file(tmp_path: Path, min_bytes):
     else:
         assert plan.tasks
         assert metrics.fragments_removed == 2
+
+
+def test_optimize_indices_upgrade_option(tmp_path: Path):
+    """An upgrade reaches every entry point; nothing is behind at minor 0."""
+    uri = str(tmp_path / "dataset")
+    dataset = lance.write_dataset(pa.table({"id": range(64)}), uri)
+    dataset.start_tracking_index_minor_versions()
+    dataset.create_scalar_index("id", "BTREE", name="id_idx")
+    [segment] = dataset.describe_indices()[0].segments
+    assert dataset.stats.index_stats("id_idx")["num_segments_behind"] == 0
+
+    dataset.optimize.optimize_indices(max_rows_to_upgrade=1)
+    plan = OptimizeIndices.plan(dataset, {"max_rows_to_upgrade": 1})
+    assert not plan.tasks
+    assert [s.uuid for s in dataset.describe_indices()[0].segments] == [segment.uuid]
 
 
 def test_optimize_indices_rejects_unknown_options(tmp_path: Path):
@@ -1704,6 +1904,187 @@ def test_optimize_indices_consolidate(tmp_path: Path, distributed: bool):
     assert nearest["id"].to_pylist() == [175]
 
 
+def _vector_table(start: int, rows: int) -> pa.Table:
+    vectors = np.random.default_rng(start).random((rows, 8), dtype=np.float32)
+    return vec_to_table(vectors).append_column(
+        "id", pa.array(range(start, start + rows))
+    )
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_optimize_indices_consolidate_selected(tmp_path: Path, distributed: bool):
+    """A segment selection merges the chosen segments only, in one process or
+    as a plan committed with the same options."""
+
+    uri = str(tmp_path / "dataset")
+    dataset = lance.write_dataset(_vector_table(0, 100), uri)
+    dataset.create_index(
+        "vector", index_type="IVF_FLAT", num_partitions=2, name="vector_idx"
+    )
+    for start in (100, 150):
+        dataset = lance.write_dataset(_vector_table(start, 50), uri, mode="append")
+        dataset.optimize.optimize_indices(num_indices_to_merge=0)
+    (index,) = dataset.describe_indices()
+    old = index.segments
+    assert [sorted(segment.fragment_ids) for segment in old] == [[0], [1], [2]]
+
+    # Both spellings of a segment id select it; the 100-row segment stays.
+    options = {
+        "index_names": ["vector_idx"],
+        "segments_to_consolidate": [old[1].uuid, uuid.UUID(old[2].uuid)],
+    }
+    if distributed:
+        plan = OptimizeIndices.plan(dataset, options)
+        assert len(plan.merges) == 1
+        results = [task.execute(dataset) for task in plan.tasks]
+        merged = plan.merges[0].execute(dataset, results)
+        OptimizeIndices.commit(dataset, [merged], options)
+    else:
+        dataset.optimize.optimize_indices(**options)
+
+    (index,) = dataset.describe_indices()
+    assert {tuple(segment.fragment_ids) for segment in index.segments} == {(0,), (1, 2)}
+    assert any(segment.uuid == old[0].uuid for segment in index.segments)
+    vector = dataset.to_table(columns=["vector"], filter="id = 175")["vector"][0]
+    nearest = dataset.to_table(
+        columns=["id"], nearest={"column": "vector", "q": vector.as_py(), "k": 1}
+    )
+    assert nearest["id"].to_pylist() == [175]
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_optimize_indices_split_selected_segment(tmp_path: Path, distributed: bool):
+    """A segment selection with max_rows_per_segment splits a segment larger
+    than the limit into several."""
+
+    # One fragment per 50 rows, so one segment covers two fragments.
+    uri = str(tmp_path / "dataset")
+    dataset = lance.write_dataset(_vector_table(0, 100), uri, max_rows_per_file=50)
+    dataset.create_index(
+        "vector", index_type="IVF_FLAT", num_partitions=2, name="vector_idx"
+    )
+    (index,) = dataset.describe_indices()
+    (old,) = index.segments
+    assert sorted(old.fragment_ids) == [0, 1]
+
+    options = {
+        "index_names": ["vector_idx"],
+        # Any iterable, not only a list.
+        "segments_to_consolidate": (old.uuid,),
+        "max_rows_per_segment": 50,
+    }
+    if distributed:
+        plan = OptimizeIndices.plan(dataset, options)
+        assert len(plan.merges) == 2
+        results = [task.execute(dataset) for task in plan.tasks]
+        merged = [merge.execute(dataset, results) for merge in plan.merges]
+        OptimizeIndices.commit(dataset, merged, options)
+    else:
+        dataset.optimize.optimize_indices(**options)
+
+    (index,) = dataset.describe_indices()
+    assert [sorted(segment.fragment_ids) for segment in index.segments] == [[0], [1]]
+    vector = dataset.to_table(columns=["vector"], filter="id = 25")["vector"][0]
+    nearest = dataset.to_table(
+        columns=["id"], nearest={"column": "vector", "q": vector.as_py(), "k": 1}
+    )
+    assert nearest["id"].to_pylist() == [25]
+
+
+def test_optimize_indices_consolidate_selected_invalid(tmp_path: Path):
+    """A selection needs distinct segments of exactly one index, no row budget
+    and no other way to pick the work."""
+
+    uri = str(tmp_path / "dataset")
+    dataset = lance.write_dataset(_vector_table(0, 100), uri)
+    dataset.create_index(
+        "vector", index_type="IVF_FLAT", num_partitions=2, name="vector_idx"
+    )
+    (segment,) = dataset.describe_indices()[0].segments
+
+    for options, error in [
+        # Core reports empty, repeated and unnamed selections in one sentence;
+        # each condition is matched by the part of it that only it triggers.
+        (
+            {"index_names": ["vector_idx"], "segments_to_consolidate": []},
+            "a segment selection needs",
+        ),
+        (
+            {
+                "index_names": ["vector_idx"],
+                "segments_to_consolidate": [segment.uuid] * 2,
+            },
+            "needs distinct segments",
+        ),
+        # No index name to consolidate.
+        ({"segments_to_consolidate": [segment.uuid]}, "exactly one index name"),
+        (
+            {
+                "index_names": ["vector_idx", "other"],
+                "segments_to_consolidate": [segment.uuid],
+            },
+            "exactly one index name",
+        ),
+        (
+            {
+                "index_names": ["vector_idx"],
+                "segments_to_consolidate": [segment.uuid],
+                "max_rows_to_consolidate": 100,
+            },
+            "takes no row budget",
+        ),
+        (
+            {
+                "index_names": ["vector_idx"],
+                "segments_to_consolidate": [segment.uuid],
+                "num_indices_to_merge": 1,
+            },
+            "requires positive row limits",
+        ),
+        (
+            {
+                "index_names": ["vector_idx"],
+                "segments_to_consolidate": [segment.uuid],
+                "retrain": True,
+            },
+            "requires positive row limits",
+        ),
+        (
+            {
+                "index_names": ["vector_idx"],
+                "segments_to_consolidate": [segment.uuid],
+                "enable_partition_rebalancing": True,
+            },
+            "requires positive row limits",
+        ),
+    ]:
+        # The in-process path reports core input errors as OSError.
+        with pytest.raises(OSError, match=error):
+            dataset.optimize.optimize_indices(**options)
+
+    # A segment id that is not a uuid fails before the options reach the core.
+    with pytest.raises(ValueError, match="invalid index segment uuid"):
+        dataset.optimize.optimize_indices(
+            index_names=["vector_idx"], segments_to_consolidate=["not-a-uuid"]
+        )
+    # The plan path classifies the same input errors as ValueError.
+    with pytest.raises(ValueError, match="exactly one index name"):
+        OptimizeIndices.plan(dataset, {"segments_to_consolidate": [segment.uuid]})
+
+    # A lone id iterates as characters, so both spellings are refused, as is
+    # an item that is neither spelling.
+    for lone in (segment.uuid, uuid.UUID(segment.uuid), [1]):
+        with pytest.raises(TypeError, match="iterable of str or uuid.UUID"):
+            dataset.optimize.optimize_indices(
+                index_names=["vector_idx"], segments_to_consolidate=lone
+            )
+
+    # None, the documented default, selects nothing.
+    dataset.optimize.optimize_indices(
+        index_names=["vector_idx"], segments_to_consolidate=None
+    )
+
+
 def test_read_transaction_of_a_compaction_that_rewrites_an_index(tmp_path: Path):
     # Compacting a stable-row-id table rewrites its BTREE index; the commit's
     # transaction must read back with every RewrittenIndex field.
@@ -1754,3 +2135,218 @@ def test_compaction_while_the_handle_is_borrowed(tmp_path: Path):
     assert ds.version > version_before
     assert len(ds.get_fragments()) == 1
     assert sorted(ds.to_table()["a"].to_pylist()) == list(range(40))
+
+
+def test_cleanup_frag_reuse_index(tmp_path: Path):
+    base_dir = tmp_path / "dataset"
+    data = pa.table({"i": range(6_000), "val": range(6_000)})
+    dataset = lance.write_dataset(data, base_dir, max_rows_per_file=1_000)
+    dataset.create_scalar_index("i", "BTREE")
+    dataset.delete("i < 500")
+    dataset.optimize.compact_files(
+        target_rows_per_fragment=2_000, defer_index_remap=True, num_threads=1
+    )
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+
+    # Before indices catch up, cleanup must retain the generation and be a no-op.
+    version_before_catchup = dataset.version
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.version == version_before_catchup
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+    assert dataset.to_table(filter="i = 2500")["i"].to_pylist() == [2500]
+
+    # Catch the scalar index up, then prune obsolete generations.
+    dataset.create_scalar_index("i", "BTREE", replace=True)
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 0
+    assert dataset.to_table(filter="i = 2500")["i"].to_pylist() == [2500]
+
+    # Running cleanup again when already at zero versions is a no-op.
+    version_after_prune = dataset.version
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.version == version_after_prune
+
+
+def test_cleanup_frag_reuse_index_no_fri_is_noop(tmp_path: Path):
+    base_dir = tmp_path / "dataset"
+    dataset = lance.write_dataset(pa.table({"i": range(100)}), base_dir)
+    version_before = dataset.version
+
+    dataset.optimize.cleanup_frag_reuse_index()
+
+    assert dataset.version == version_before
+    assert not any(
+        idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices()
+    )
+
+
+def test_cleanup_frag_reuse_index_concurrent_conflict(tmp_path: Path):
+    base_dir = tmp_path / "dataset"
+    data = pa.table({"i": range(6_000), "val": range(6_000)})
+    dataset = lance.write_dataset(data, base_dir, max_rows_per_file=1_000)
+    dataset.create_scalar_index("i", "BTREE")
+    dataset.optimize.compact_files(
+        target_rows_per_fragment=2_000, defer_index_remap=True, num_threads=1
+    )
+    dataset.create_scalar_index("i", "BTREE", replace=True)
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+
+    stale = lance.dataset(base_dir)
+    dataset.optimize.cleanup_frag_reuse_index()
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 0
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        stale.optimize.cleanup_frag_reuse_index()
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    version_latest = stale.version
+    stale.optimize.cleanup_frag_reuse_index()
+    assert stale.version == version_latest
+
+
+def test_compaction_commit_message(tmp_path: Path):
+    # 1. Standard compact_files with commit_message
+    ds1 = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "ds1", max_rows_per_file=2
+    )
+    ds1.optimize.compact_files(
+        target_rows_per_fragment=4,
+        num_threads=1,
+        commit_message="Compact small files",
+    )
+    reopened1 = lance.dataset(tmp_path / "ds1")
+    assert reopened1.read_transaction(reopened1.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Compact small files"
+    }
+
+    # 2. commit_message takes precedence over transaction_properties key
+    ds2 = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "ds2", max_rows_per_file=2
+    )
+    ds2.optimize.compact_files(
+        target_rows_per_fragment=4,
+        num_threads=1,
+        commit_message="Preferred message",
+        transaction_properties={
+            "job_id": "compact-1",
+            LANCE_COMMIT_MESSAGE_KEY: "Ignored",
+        },
+    )
+    reopened2 = lance.dataset(tmp_path / "ds2")
+    assert reopened2.read_transaction(reopened2.version).transaction_properties == {
+        "job_id": "compact-1",
+        LANCE_COMMIT_MESSAGE_KEY: "Preferred message",
+    }
+
+    # 3. Column repack path
+    ds3 = lance.write_dataset(pa.table({"a": range(4)}), tmp_path / "ds3")
+    ds3.add_columns({"c1": "a + 1"})
+    ds3.add_columns({"c2": "a + 2"})
+    ds3.optimize.compact_files(
+        max_data_files_per_fragment=1,
+        scope="repack_columns",
+        num_threads=1,
+        commit_message="Repack columns",
+    )
+    reopened3 = lance.dataset(tmp_path / "ds3")
+    assert reopened3.read_transaction(reopened3.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Repack columns"
+    }
+
+    # 4. Distributed Compaction.plan + Compaction.commit
+    ds4 = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "ds4", max_rows_per_file=2
+    )
+    plan = Compaction.plan(
+        ds4,
+        {
+            "target_rows_per_fragment": 4,
+            "num_threads": 1,
+            "commit_message": "Plan option",
+        },
+    )
+    results = [task.execute(ds4) for task in plan.tasks]
+    Compaction.commit(
+        ds4,
+        results,
+        options={
+            "commit_message": "Distributed compact",
+            "transaction_properties": {"worker": "w1"},
+        },
+    )
+    reopened4 = lance.dataset(tmp_path / "ds4")
+    assert reopened4.read_transaction(reopened4.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Distributed compact",
+        "worker": "w1",
+    }
+
+    # 5. Passing None leaves transaction_properties unset
+    ds5 = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "ds5", max_rows_per_file=2
+    )
+    Compaction.execute(
+        ds5,
+        {
+            "target_rows_per_fragment": 4,
+            "num_threads": 1,
+            "commit_message": None,
+            "transaction_properties": None,
+        },
+    )
+    reopened5 = lance.dataset(tmp_path / "ds5")
+    assert reopened5.read_transaction(reopened5.version).transaction_properties == {}
+
+
+def test_optimize_indices_and_cleanup_frag_reuse_commit_message(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table({"i": range(20)}), tmp_path / "ds", max_rows_per_file=10
+    )
+    ds.create_scalar_index("i", "BTREE")
+    lance.write_dataset(pa.table({"i": range(20, 30)}), tmp_path / "ds", mode="append")
+    ds.checkout_latest()
+
+    # 1. optimize_indices: commit_message overrides transaction_properties
+    ds.optimize.optimize_indices(
+        commit_message="Optimize indices",
+        transaction_properties={
+            "job": "idx-1",
+            LANCE_COMMIT_MESSAGE_KEY: "Ignored",
+        },
+    )
+    reopened = lance.dataset(tmp_path / "ds")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        "job": "idx-1",
+        LANCE_COMMIT_MESSAGE_KEY: "Optimize indices",
+    }
+
+    # 2. Distributed OptimizeIndices.commit with commit_message
+    lance.write_dataset(pa.table({"i": range(30, 40)}), tmp_path / "ds", mode="append")
+    ds.checkout_latest()
+    plan = OptimizeIndices.plan(ds)
+    built = [OptimizeIndexTask.execute(task, ds) for task in plan.tasks]
+    merged = [OptimizeIndexMerge.execute(merge, ds, built) for merge in plan.merges]
+    OptimizeIndices.commit(
+        ds, merged, {"commit_message": "Distributed optimize indices"}
+    )
+    reopened = lance.dataset(tmp_path / "ds")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Distributed optimize indices"
+    }
+
+    # 3. cleanup_frag_reuse_index with commit_message
+    ds.optimize.compact_files(
+        target_rows_per_fragment=100,
+        defer_index_remap=True,
+        num_threads=1,
+    )
+    ds.create_scalar_index("i", "BTREE", replace=True)
+    ds.optimize.cleanup_frag_reuse_index(commit_message="Cleanup frag reuse")
+    reopened = lance.dataset(tmp_path / "ds")
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Cleanup frag reuse"
+    }
+
+    # No-op cleanup when nothing remains to trim succeeds without error
+    ds.optimize.cleanup_frag_reuse_index(commit_message="No-op cleanup")

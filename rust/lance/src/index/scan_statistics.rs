@@ -39,6 +39,7 @@ use super::field_dependencies::described_field_ids;
 use super::lifecycle::DerivedIndexListing;
 use super::loading::DatasetIndexInternalExt;
 use super::loading::recover_scalar_query_domain;
+use super::provenance::{plain_fts_coverage_requires_verification, plain_fts_rewrite_candidates};
 use super::scalar::{IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY};
 use super::segment::{
     index_is_usable, index_type_is_known, segment_has_vector_details, unsupported_index_version,
@@ -57,8 +58,8 @@ mod physical;
 
 use physical::collect_physical_statistics;
 pub use physical::{
-    IndexScanEntryCount, IndexScanEntryUnit, IndexScanFtsStatistics, IndexScanScalarStatistics,
-    IndexTermStatistics,
+    IndexLabelStatistics, IndexNGramStatistics, IndexScanEntryCount, IndexScanEntryUnit,
+    IndexScanFtsStatistics, IndexScanScalarStatistics, IndexTermStatistics,
 };
 
 /// Controls how much storage inspection is allowed when collecting index scan statistics.
@@ -76,7 +77,7 @@ pub struct IndexScanStatisticsOptions {
 }
 
 impl IndexScanStatisticsOptions {
-    /// Allow fragment-reuse resolution, legacy JSON and vector coverage
+    /// Allow fragment-reuse resolution, legacy FTS, JSON and vector coverage
     /// verification, and IVF model inspection.
     ///
     /// This may read index files and open a handle per eligible segment.
@@ -102,8 +103,9 @@ impl IndexScanStatisticsOptions {
         self
     }
 
-    /// Inspect native scalar lookups, summaries, and file footers for stored
-    /// structure and exact entry counts where supported.
+    /// Inspect scalar lookups, summaries, file footers, and projected key
+    /// dictionaries for stored structure and exact entry counts where supported.
+    /// Use the keyed lookup methods to read individual posting values.
     pub fn with_scalar_stats(mut self, include_scalar_stats: bool) -> Self {
         self.include_scalar_stats = include_scalar_stats;
         self
@@ -631,6 +633,18 @@ async fn collect_manifest_statistics(
     let mut has_json = false;
     let mut covered = RoaringBitmap::new();
     let mut stale = HashMap::new();
+    let check_plain_fts = dataset.manifest().uses_stable_row_ids();
+    let fts_withdrawals = if check_plain_fts
+        && (options.include_segment_stats
+            || (options.include_coverage_gaps && reuse_coverage.is_some()))
+        && segments
+            .iter()
+            .any(|segment| plain_fts_coverage_requires_verification(segment))
+    {
+        Some(dataset.fts_withdrawals(index_name).await?)
+    } else {
+        None
+    };
     for stored in segments {
         let segment_context = format!("{context}, segment {}", stored.uuid);
         let configuration = recorded_configuration(stored)
@@ -694,7 +708,16 @@ async fn collect_manifest_statistics(
                     bitmap &= verified;
                     bitmap
                 })
-        } else if needs_type_recovery && json_domain.is_none() {
+        } else if let Some(removed) = fts_withdrawals
+            .as_ref()
+            .and_then(|withdrawals| withdrawals.get(&stored.uuid))
+        {
+            registered.map(|coverage| coverage - removed)
+        } else if (needs_type_recovery && json_domain.is_none())
+            || (check_plain_fts
+                && fts_withdrawals.is_none()
+                && !plain_fts_rewrite_candidates(dataset, stored).is_empty())
+        {
             None
         } else if dataset.manifest().uses_stable_row_ids()
             && stored.legacy_json_coverage_requires_verification()

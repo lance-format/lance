@@ -10,6 +10,8 @@
 //! query semantics. Tests live below and in
 //! `dataset/tests/dataset_scanner_plans.rs`.
 
+use crate::io::exec::AddRowAddrExec;
+use crate::io::exec::utils::row_id_mask_to_row_addr_domain;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -31,18 +33,17 @@ use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion_physical_plan::projection::ProjectionExec;
 use lance_arrow::SchemaExt as ArrowSchemaExt;
-use lance_core::ROW_ID;
 use lance_core::datatypes::OnMissing;
-use lance_index::IndexCriteria;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
     CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery, Operator, PhraseQuery,
-    fill_fts_query_column, uses_fuzzy_expansion,
+    fill_fts_query_column,
 };
 use lance_index::scalar::inverted::{
-    CombinedFieldsBM25Scorer, DocumentGranularity, INVERTED_INDEX_VERSION_V2,
+    CombinedFieldsBM25Scorer, DocumentGranularity, FtsIdentityDomain, INVERTED_INDEX_VERSION_V2,
     INVERTED_INDEX_VERSION_V3, PreparedFtsQueryLeaf, SCORE_COL, SCORE_FIELD, fts_schema,
     prepare_fts_global_statistics,
 };
@@ -54,12 +55,11 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
-use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar::fetch_index_details;
 use crate::index::scalar::inverted::{
-    fts_index_fragment_bitmap, load_segment_details, load_segments, normalize_inverted_details,
-    resolve_fts_field, resolve_query_document_granularity, validate_combined_fields_target_column,
+    load_segment_details, normalize_inverted_details, resolve_fts_field,
+    resolve_query_document_granularity, validate_combined_fields_target_column,
 };
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::fts::segments::open_fts_segments_without_coverage;
@@ -75,9 +75,10 @@ use crate::io::exec::{
 };
 use crate::{Error, Result};
 
+use super::minhash::UncoveredRowIdentity;
 use super::{FilterPlan, PlannedFilteredScan, Scanner, fts_indexed_columns};
 
-enum FtsOverlayPlan {
+pub(super) enum FtsOverlayPlan {
     Unchanged(Option<Vec<IndexMetadata>>),
     RowLevel {
         stale_rows: IndexVisibility,
@@ -168,7 +169,7 @@ fn collect_phrase_columns(query: &FtsQuery, columns: &mut HashSet<String>) {
     }
 }
 
-async fn load_physical_fts_details(
+pub(super) async fn load_physical_fts_details(
     dataset: &Dataset,
     column: &str,
     segment: &IndexMetadata,
@@ -214,7 +215,9 @@ fn supports_compound_scorer(query: &FtsQuery) -> bool {
 
 fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
     match query {
-        FtsQuery::Match(query) => query.fuzziness == Some(0),
+        // The residual path matches exact analyzed terms. A leaf that expands
+        // its vocabulary needs the indexed plus flat fallback.
+        FtsQuery::Match(query) => !query.expands_vocabulary(),
         // MemWAL phrase matching currently collapses tokenizer position gaps.
         // Keep phrase queries on the established fallback until it can retain
         // those gaps exactly (notably when stop words are configured).
@@ -226,7 +229,7 @@ fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
         FtsQuery::MultiMatch(query) => query
             .match_queries
             .iter()
-            .all(|query| query.fuzziness == Some(0)),
+            .all(|query| !query.expands_vocabulary()),
         FtsQuery::Boolean(query) => query
             .should
             .iter()
@@ -236,6 +239,30 @@ fn supports_indexed_stats_residual_compound(query: &FtsQuery) -> bool {
         // The compound scorer scores each leaf from one column's index, which a
         // cross-field blend cannot be expressed as.
         FtsQuery::CombinedFields(_) => false,
+    }
+}
+
+/// Whether any leaf picks its terms from the vocabulary, as fuzzy and
+/// `last_as_prefix` leaves do. Those terms come from every fragment, not only
+/// the scanned ones, so the leaf result depends on what is unindexed anywhere.
+fn has_vocabulary_expansion(query: &FtsQuery) -> bool {
+    match query {
+        FtsQuery::Match(query) => query.expands_vocabulary(),
+        FtsQuery::Phrase(_) => false,
+        FtsQuery::MultiMatch(query) => query
+            .match_queries
+            .iter()
+            .any(|query| query.expands_vocabulary()),
+        FtsQuery::CombinedFields(_) => false,
+        FtsQuery::Boost(query) => {
+            has_vocabulary_expansion(&query.positive) || has_vocabulary_expansion(&query.negative)
+        }
+        FtsQuery::Boolean(query) => query
+            .should
+            .iter()
+            .chain(&query.must)
+            .chain(&query.must_not)
+            .any(has_vocabulary_expansion),
     }
 }
 
@@ -304,7 +331,7 @@ pub fn zero_candidate_plan(
     Ok(Arc::new(SortExec::new(ordering, single_partition)))
 }
 
-fn validate_fts_query_contract(query: &FtsQuery) -> Result<()> {
+pub(super) fn validate_fts_query_contract(query: &FtsQuery) -> Result<()> {
     fn validate_multiplier(name: &str, value: f32) -> Result<()> {
         if value.is_finite() && value >= 0.0 {
             Ok(())
@@ -318,10 +345,8 @@ fn validate_fts_query_contract(query: &FtsQuery) -> Result<()> {
     match query {
         FtsQuery::Match(query) => validate_multiplier("MatchQuery boost", query.boost),
         FtsQuery::Phrase(_) => Ok(()),
-        // Nothing to re-check: the weights are private and every constructor,
-        // including `Deserialize`, goes through `try_with_boosts`, which enforces a
-        // finite value in `[MIN_BOOST, MAX_BOOST]`, stricter than the non-negative
-        // contract checked here.
+        // The combined-fields builders validate both the column weights and
+        // query boost, including on deserialization.
         FtsQuery::CombinedFields(_) => Ok(()),
         FtsQuery::Boost(query) => {
             validate_multiplier("BoostQuery negative_boost", query.negative_boost)?;
@@ -362,8 +387,7 @@ fn normalize_fts_zero_boosts(query: &mut FtsQuery) {
 
     match query {
         FtsQuery::Match(query) => normalize_zero(&mut query.boost),
-        // combined_fields weights are validated into `[1.0, 2^20]`, so no zero
-        // to normalize.
+        // CombinedFieldsQuery normalizes its boost at construction.
         FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => {}
         FtsQuery::Boost(query) => {
             normalize_zero(&mut query.negative_boost);
@@ -388,44 +412,131 @@ fn normalize_fts_zero_boosts(query: &mut FtsQuery) {
     }
 }
 
-/// Keep AUTO fuzziness exact at the public dataset-planning boundary.
-///
-/// Low-level index preparation already understands `fuzziness=None`, but a
-/// partial dataset plan must prepare one vocabulary across indexed and current
-/// unindexed rows. AUTO activation is deferred until OSS-2105 lands that
-/// current-row preparation atomically. Until then, recursively rewrite AUTO to
-/// exact while preserving explicit positive fuzziness.
-pub fn apply_dataset_planner_auto_fuzziness_compatibility_gate(query: &mut FtsQuery) {
-    match query {
-        FtsQuery::Match(query) => {
-            query.fuzziness.get_or_insert(0);
+fn flatten_leftmost_boolean_clauses(
+    clauses: Vec<FtsQuery>,
+    can_flatten: impl Fn(&lance_index::scalar::inverted::query::BooleanQuery) -> bool,
+    extract: impl Fn(lance_index::scalar::inverted::query::BooleanQuery) -> Vec<FtsQuery>,
+) -> Vec<FtsQuery> {
+    let mut iter = clauses.into_iter();
+    let Some(first) = iter.next() else {
+        return Vec::new();
+    };
+    match first {
+        FtsQuery::Boolean(inner) if can_flatten(&inner) => {
+            let mut flattened = extract(inner);
+            flattened.extend(iter);
+            flattened
         }
-        // combined_fields matches terms exactly; it has no fuzziness setting.
-        FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => {}
-        FtsQuery::Boost(query) => {
-            apply_dataset_planner_auto_fuzziness_compatibility_gate(&mut query.positive);
-            apply_dataset_planner_auto_fuzziness_compatibility_gate(&mut query.negative);
-        }
-        FtsQuery::MultiMatch(query) => {
-            for match_query in &mut query.match_queries {
-                match_query.fuzziness.get_or_insert(0);
+        other => std::iter::once(other).chain(iter).collect(),
+    }
+}
+
+fn flatten_all_boolean_clauses(
+    clauses: Vec<FtsQuery>,
+    can_flatten: impl Fn(&lance_index::scalar::inverted::query::BooleanQuery) -> bool,
+    extract: impl Fn(lance_index::scalar::inverted::query::BooleanQuery) -> Vec<FtsQuery>,
+) -> Vec<FtsQuery> {
+    let mut flattened = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        match clause {
+            FtsQuery::Boolean(inner) if can_flatten(&inner) => {
+                flattened.extend(extract(inner));
             }
+            other => flattened.push(other),
         }
-        FtsQuery::Boolean(query) => {
-            for child in query
-                .should
-                .iter_mut()
-                .chain(&mut query.must)
-                .chain(&mut query.must_not)
-            {
-                apply_dataset_planner_auto_fuzziness_compatibility_gate(child);
+    }
+    flattened
+}
+
+fn can_unwrap_single_clause_boolean_child(child: &FtsQuery) -> bool {
+    match child {
+        // Keep zero-boost Match queries inside the compound scorer so
+        // `ScaleScorer(0.0)` preserves exact row-id tie breaking before top-k
+        // cutoff on datasets without stable-row-id tie completion.
+        FtsQuery::Match(query) => query.boost.is_finite() && query.boost > 0.0,
+        // Top-level cross-column MultiMatch intentionally bypasses
+        // `CrossColumnCompoundFtsScorer` (see `supports_compound_scorer`),
+        // whereas a Boolean-wrapped cross-column MultiMatch opts into it.
+        FtsQuery::MultiMatch(_) => collect_fts_columns_in_order(child).len() <= 1,
+        FtsQuery::Phrase(_)
+        | FtsQuery::Boost(_)
+        | FtsQuery::Boolean(_)
+        | FtsQuery::CombinedFields(_) => true,
+    }
+}
+
+fn normalize_boolean_query(
+    boolean: &mut lance_index::scalar::inverted::query::BooleanQuery,
+) -> Option<FtsQuery> {
+    for child in boolean
+        .should
+        .iter_mut()
+        .chain(&mut boolean.must)
+        .chain(&mut boolean.must_not)
+    {
+        normalize_fts_query(child);
+    }
+
+    // Flatten only the leftmost nested same-polarity Boolean in `must`/`should`
+    // so IEEE-754 `f32` left-associative summation `((a + b) + c)` stays 0-ULP
+    // bit-exact (`a + (b + c)` stays nested).
+    boolean.must = flatten_leftmost_boolean_clauses(
+        std::mem::take(&mut boolean.must),
+        |inner| !inner.must.is_empty() && inner.should.is_empty() && inner.must_not.is_empty(),
+        |inner| inner.must,
+    );
+    boolean.should = flatten_leftmost_boolean_clauses(
+        std::mem::take(&mut boolean.should),
+        |inner| !inner.should.is_empty() && inner.must.is_empty() && inner.must_not.is_empty(),
+        |inner| inner.should,
+    );
+    // `must_not` never contributes to score, so flattening pure-`should` at any
+    // index preserves exact membership (`NOT (A OR B) == NOT A AND NOT B`).
+    boolean.must_not = flatten_all_boolean_clauses(
+        std::mem::take(&mut boolean.must_not),
+        |inner| !inner.should.is_empty() && inner.must.is_empty() && inner.must_not.is_empty(),
+        |inner| inner.should,
+    );
+
+    if !boolean.must_not.is_empty() {
+        return None;
+    }
+    match (boolean.must.as_slice(), boolean.should.as_slice()) {
+        ([only], []) if can_unwrap_single_clause_boolean_child(only) => boolean.must.pop(),
+        ([], [only]) if can_unwrap_single_clause_boolean_child(only) => boolean.should.pop(),
+        _ => None,
+    }
+}
+
+/// Structurally normalize redundant `Boolean` wrappers before FTS planning.
+///
+/// - Recursively flattens leftmost same-polarity nested `Boolean` queries when
+///   the inner node has no `must_not` and no clauses of the opposite polarity
+///   (preserving 0-ULP left-associative `f32` score summation), and flattens
+///   pure-`should` nested `Boolean` inside `must_not`.
+/// - Unwraps single-clause `Boolean` queries with no `must_not` so single-leaf
+///   shapes on fully-indexed tables plan directly as bare `Match`/`Phrase`
+///   (`MatchQueryExec`/`PhraseQueryExec -> Wand::search`).
+pub(super) fn normalize_fts_query(query: &mut FtsQuery) {
+    match query {
+        FtsQuery::Match(_)
+        | FtsQuery::Phrase(_)
+        | FtsQuery::MultiMatch(_)
+        | FtsQuery::CombinedFields(_) => {}
+        FtsQuery::Boost(boost) => {
+            normalize_fts_query(&mut boost.positive);
+            normalize_fts_query(&mut boost.negative);
+        }
+        FtsQuery::Boolean(boolean) => {
+            if let Some(unwrapped) = normalize_boolean_query(boolean) {
+                *query = unwrapped;
             }
         }
     }
 }
 
 /// A restricted corpus scan must count every document before selecting output rows.
-enum FlatMatchFilter<'a> {
+pub(super) enum FlatMatchFilter<'a> {
     BeforeScoring(&'a ExprFilterPlan),
     AtEmission(PreFilterSource),
 }
@@ -486,7 +597,7 @@ impl Scanner {
         let column = columns.into_iter().next().ok_or_else(|| {
             Error::invalid_input("fts_global_statistics query does not reference a column")
         })?;
-        let segments = load_segments(&self.dataset, &column, document_granularity)
+        let segments = self.fts_segments(&column, document_granularity)
             .await?
             .ok_or_else(|| {
                 Error::invalid_input(format!(
@@ -693,8 +804,8 @@ impl Scanner {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = input.schema();
         let group_expr = vec![(
-            expressions::col(ROW_ID, schema.as_ref())?,
-            ROW_ID.to_string(),
+            expressions::col(ROW_ADDR, schema.as_ref())?,
+            ROW_ADDR.to_string(),
         )];
         let input = Arc::new(RepartitionExec::try_new(
             input,
@@ -716,8 +827,9 @@ impl Scanner {
         document_granularity: DocumentGranularity,
         accum: &mut RoaringBitmap,
     ) -> Result<bool> {
-        let Some(fragment_bitmap) =
-            fts_index_fragment_bitmap(&self.dataset, column, document_granularity).await?
+        let Some(fragment_bitmap) = self
+            .fts_fragment_bitmap(column, document_granularity)
+            .await?
         else {
             return Ok(false);
         };
@@ -819,7 +931,10 @@ impl Scanner {
         }
     }
 
-    async fn fragments_covered_by_fts_query(&self, query: &FtsQuery) -> Result<RoaringBitmap> {
+    pub(super) async fn fragments_covered_by_fts_query(
+        &self,
+        query: &FtsQuery,
+    ) -> Result<RoaringBitmap> {
         let all_fragments = self.get_fragments_as_bitmap();
 
         let mut referenced_fragments = RoaringBitmap::new();
@@ -1124,7 +1239,9 @@ impl Scanner {
     ) -> Result<FullTextSearchQuery> {
         let mut resolved = query.clone();
         normalize_fts_zero_boosts(&mut resolved.query);
-        if resolved.query.is_missing_column() {
+        if let Some(index) = self.named_fts_index().await? {
+            self.bind_named_fts_query(&mut resolved.query, index)?;
+        } else if resolved.query.is_missing_column() {
             if Self::query_requests_list_element(&resolved.query) {
                 return Err(Error::invalid_input(
                     "ListElement FTS queries must explicitly specify a field path".to_string(),
@@ -1134,10 +1251,14 @@ impl Scanner {
             resolved.query = fill_fts_query_column(&resolved.query, &indexed_columns, false)?;
             Self::set_missing_query_granularity(&mut resolved.query, DocumentGranularity::Row);
         }
-        apply_dataset_planner_auto_fuzziness_compatibility_gate(&mut resolved.query);
-        resolved.query = self
-            .resolve_fts_query_document_granularity(resolved.query)
-            .await?;
+        resolved
+            .query
+            .validate_json_path_targets(self.dataset.schema())?;
+        if self.fts_index_name().is_none() {
+            resolved.query = self
+                .resolve_fts_query_document_granularity(resolved.query)
+                .await?;
+        }
         self.fts_document_granularity(&resolved.query)?;
         Ok(resolved)
     }
@@ -1163,6 +1284,38 @@ impl Scanner {
         params.with_limit(search_limit)
     }
 
+    async fn can_unwrap_root_boolean_to_single_leaf(&self, leaf: &FtsQuery) -> Result<bool> {
+        if self.fast_search {
+            return Ok(true);
+        }
+        let column = match leaf {
+            FtsQuery::Match(query) => query.column.as_deref(),
+            FtsQuery::Phrase(query) => query.column.as_deref(),
+            _ => return Ok(true),
+        };
+        let Some(column) = column else {
+            return Ok(false);
+        };
+        let document_granularity = self.fts_document_granularity(leaf)?;
+        let Some(index) = self
+            .fts_index_metadata(column, document_granularity)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
+        let is_fuzzy = matches!(
+            leaf,
+            FtsQuery::Match(query) if query.expands_vocabulary()
+        );
+        let relevant_unindexed = if is_fuzzy {
+            all_unindexed
+        } else {
+            self.retain_target_fragments(all_unindexed)
+        };
+        Ok(relevant_unindexed.is_empty())
+    }
+
     // Create an execution plan to do full text search
     pub(super) async fn fts(
         &self,
@@ -1170,8 +1323,8 @@ impl Scanner {
         query: &FullTextSearchQuery,
         params: FtsSearchParams,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let query = &query.query;
-        validate_fts_query_contract(query)?;
+        let raw_query = &query.query;
+        validate_fts_query_contract(raw_query)?;
 
         // TODO: Could maybe walk the query here to find all the indices that will be
         // involved in the query to calculate a more accuarate required_fragments than
@@ -1179,17 +1332,34 @@ impl Scanner {
         let prefilter_source = self
             .prefilter_source(
                 filter_plan,
-                self.fragments_covered_by_fts_query(query).await?,
+                self.fragments_covered_by_fts_query(raw_query).await?,
             )
             .await?;
         // Choose corpus-aware scoring only for a resolved root Match or Phrase. Recursive
         // leaves retain their existing scoring and approximation contracts.
         if let Some(plan) = self
-            .plan_corpus_query(query, &params, filter_plan, &prefilter_source)
+            .plan_corpus_query(raw_query, &params, filter_plan, &prefilter_source)
             .await?
         {
             return Ok(plan);
         }
+        // Normalize Boolean wrappers after `plan_corpus_query` so a root
+        // Boolean never switches into corpus-aware `SharedFtsScorer`. On
+        // partial index coverage (non-`fast_search`), keep a root single-clause
+        // Boolean wrapped so `HybridCompoundQueryExec` / `BooleanQueryExec`
+        // preserve exact pre-existing BM25 statistics and cursor continuity.
+        let mut normalized_query = raw_query.clone();
+        normalize_fts_query(&mut normalized_query);
+        let query = if matches!(raw_query, FtsQuery::Boolean(_))
+            && matches!(normalized_query, FtsQuery::Match(_) | FtsQuery::Phrase(_))
+            && !self
+                .can_unwrap_root_boolean_to_single_leaf(&normalized_query)
+                .await?
+        {
+            raw_query
+        } else {
+            &normalized_query
+        };
         // Data overlay masking blocks stale rows from indexed leaves and re-evaluates only those
         // rows from their current values on the flat-text path.
         let fts_exec = self
@@ -1243,28 +1413,37 @@ impl Scanner {
                 .all(|fragment| fragment.deletion_file.is_none())
             && supports_indexed_stats_residual_compound(query);
 
+        let expands_vocabulary = has_vocabulary_expansion(query);
+
         let segment_groups = futures::future::try_join_all(columns.into_iter().map(|column| {
             let phrase_columns = &phrase_columns;
             async move {
-                let index = self
-                    .dataset
-                    .load_scalar_index(
-                        IndexCriteria::default()
-                            .for_column(&column)
-                            .supports_fts()
-                            .with_fts_document_granularity(document_granularity),
-                    )
+                let index = self.fts_index_metadata(&column, document_granularity)
                     .await?;
                 let Some(index) = index else {
                     return Ok(None);
                 };
 
+                // A standalone expanding leaf builds its vocabulary from every
+                // fragment, so unindexed fragments and overlays outside the
+                // scan targets can change its terms. The compound scorer only
+                // sees indexed terms, so either one sends such a tree to the
+                // fallback.
+                let overlay_scope = if expands_vocabulary {
+                    self.dataset.fragments()
+                } else {
+                    target_fragments
+                };
                 let (unindexed_fragments, overlay_plan) = futures::future::try_join(
                     self.dataset.unindexed_fragments(&index.name),
-                    self.fts_overlay_plan(&column, document_granularity, target_fragments),
+                    self.fts_overlay_plan(&column, document_granularity, overlay_scope),
                 )
                 .await?;
-                let unindexed_fragments = self.retain_target_fragments(unindexed_fragments);
+                let unindexed_fragments = if expands_vocabulary && !self.fast_search {
+                    unindexed_fragments
+                } else {
+                    self.retain_target_fragments(unindexed_fragments)
+                };
                 let has_bounded_residual = allow_indexed_stats_residual
                     && has_bounded_query_local_residual_rows(&unindexed_fragments);
                 if !unindexed_fragments.is_empty()
@@ -1283,7 +1462,7 @@ impl Scanner {
                 let segments = match overlay_plan {
                     FtsOverlayPlan::Unchanged(Some(segments)) => segments,
                     FtsOverlayPlan::Unchanged(None) => {
-                        load_segments(&self.dataset, &column, document_granularity)
+                        self.fts_segments(&column, document_granularity)
                             .await?
                             .ok_or_else(|| {
                                 Error::invalid_input(format!(
@@ -1366,10 +1545,13 @@ impl Scanner {
                 } else {
                     resolved.canonical_path.clone()
                 };
+                // The residual rows are ranked against the indexed arm's
+                // hits on the identifier its postings store, so they are read
+                // by address too (see `fts_score_sort_exprs`).
                 let scan_projection = self
                     .dataset
                     .empty_projection()
-                    .with_row_id()
+                    .with_row_addr()
                     .union_columns(&[scan_column], OnMissing::Error)?;
                 let PlannedFilteredScan { plan, .. } = self
                     .filtered_read(
@@ -1382,25 +1564,31 @@ impl Scanner {
                         None,
                     )
                     .await?;
-                return Ok(Some(Arc::new(HybridCompoundQueryExec::new(
+                let mut exec = HybridCompoundQueryExec::new(
                     self.dataset.clone(),
                     query.clone(),
                     params.clone(),
                     column,
                     segments,
                     plan,
-                ))));
+                );
+                if let Some(index_name) = self.fts_index_name() {
+                    exec = exec.with_index_name(index_name)?;
+                }
+                return Ok(Some(Arc::new(exec)));
             }
-            return Ok(Some(Arc::new(
-                CompoundQueryExec::new_with_segments(
-                    self.dataset.clone(),
-                    query.clone(),
-                    params.clone(),
-                    prefilter_source.clone(),
-                    segments,
-                )
-                .with_external_mask(self.external_row_mask.clone()),
-            )));
+            let mut exec = CompoundQueryExec::new_with_segments(
+                self.dataset.clone(),
+                query.clone(),
+                params.clone(),
+                prefilter_source.clone(),
+                segments,
+            )
+            .with_external_mask(self.external_row_mask.clone());
+            if let Some(index_name) = self.fts_index_name() {
+                exec = exec.with_index_name(index_name)?;
+            }
+            return Ok(Some(Arc::new(exec)));
         }
 
         let mut coverage_groups = segment_groups.iter();
@@ -1554,8 +1742,8 @@ impl Scanner {
 
                 let schema = children[0].schema();
                 let group_expr = vec![(
-                    expressions::col(ROW_ID, schema.as_ref())?,
-                    ROW_ID.to_string(),
+                    expressions::col(ROW_ADDR, schema.as_ref())?,
+                    ROW_ADDR.to_string(),
                 )];
 
                 let fts_node = UnionExec::try_new(children)?;
@@ -1649,7 +1837,7 @@ impl Scanner {
                     );
                 }
 
-                let boolean_schema = fts_schema(document_granularity);
+                let boolean_schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
                 let should = build_boolean_query_children_with_schema(
                     BoolSlot::Should,
                     should,
@@ -1709,15 +1897,9 @@ impl Scanner {
             Error::internal("FTS Phrase query granularity was not resolved".to_string())
         })?;
         resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
-        let output_schema = fts_schema(document_granularity);
+        let output_schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let index = self
-            .dataset
-            .load_scalar_index(
-                IndexCriteria::default()
-                    .for_column(&column)
-                    .supports_fts()
-                    .with_fts_document_granularity(document_granularity),
-            )
+            .fts_index_metadata(&column, document_granularity)
             .await?;
         let target_fragments: &[Fragment] = self
             .fragments
@@ -1793,7 +1975,8 @@ impl Scanner {
                 let overlay_block = stale_rows.block_mask().await?;
                 let segments = match preset_segments {
                     Some(segments) => segments,
-                    None => load_segments(&self.dataset, &column, document_granularity)
+                    None => self
+                        .fts_segments(&column, document_granularity)
                         .await?
                         .ok_or_else(|| {
                             Error::internal(format!(
@@ -1819,6 +2002,9 @@ impl Scanner {
                     segments,
                     document_granularity,
                 );
+                if let Some(index_name) = self.fts_index_name() {
+                    phrase_exec = phrase_exec.with_index_name(index_name)?;
+                }
                 if let Some(overlay_block) = overlay_block {
                     phrase_exec = phrase_exec.with_overlay_block(overlay_block);
                 }
@@ -1888,7 +2074,7 @@ impl Scanner {
         // The flat arm runs a phrase as an AND match of its terms that must also match
         // their positions, as `plan_phrase_query` does.
         let (phrase, match_query, match_params) = match query {
-            FtsQuery::Match(query) if query.fuzziness == Some(0) => {
+            FtsQuery::Match(query) if !query.expands_vocabulary() => {
                 (None, query.clone(), params.clone())
             }
             FtsQuery::Phrase(query)
@@ -1940,17 +2126,12 @@ impl Scanner {
         {
             return Ok(Some(Arc::new(EmptyExec::new(fts_schema(
                 DocumentGranularity::Row,
+                FtsIdentityDomain::RowAddr,
             )))));
         }
 
         let index = self
-            .dataset
-            .load_scalar_index(
-                IndexCriteria::default()
-                    .for_column(column)
-                    .supports_fts()
-                    .with_fts_document_granularity(DocumentGranularity::Row),
-            )
+            .fts_index_metadata(column, DocumentGranularity::Row)
             .await?;
         let (corpus_fragments, segments) = if let Some(index) = index {
             // Keep the full residual corpus, including fragments outside candidate selection.
@@ -1966,7 +2147,8 @@ impl Scanner {
             };
             let segments = match segments {
                 Some(segments) => segments,
-                None => load_segments(&self.dataset, column, DocumentGranularity::Row)
+                None => self
+                    .fts_segments(column, DocumentGranularity::Row)
                     .await?
                     .ok_or_else(|| Error::internal("FTS index has no physical segments"))?,
             };
@@ -2006,8 +2188,8 @@ impl Scanner {
             Some(segments) => {
                 let shared_scorer = Arc::new(SharedFtsScorer::new());
                 let indexed_plan: Arc<dyn ExecutionPlan> = match phrase {
-                    Some(phrase) => Arc::new(
-                        PhraseQueryExec::new_with_segments_and_document_granularity(
+                    Some(phrase) => {
+                        let mut exec = PhraseQueryExec::new_with_segments_and_document_granularity(
                             self.dataset.clone(),
                             phrase.clone(),
                             params.clone(),
@@ -2016,10 +2198,14 @@ impl Scanner {
                             DocumentGranularity::Row,
                         )
                         .with_shared_scorer(shared_scorer.clone())
-                        .with_external_mask(self.external_row_mask.clone()),
-                    ),
-                    None => Arc::new(
-                        MatchQueryExec::new_with_segments_and_document_granularity(
+                        .with_external_mask(self.external_row_mask.clone());
+                        if let Some(index_name) = self.fts_index_name() {
+                            exec = exec.with_index_name(index_name)?;
+                        }
+                        Arc::new(exec)
+                    }
+                    None => {
+                        let mut exec = MatchQueryExec::new_with_segments_and_document_granularity(
                             self.dataset.clone(),
                             match_query.clone(),
                             params.clone(),
@@ -2028,8 +2214,12 @@ impl Scanner {
                             DocumentGranularity::Row,
                         )
                         .with_shared_scorer(shared_scorer.clone())
-                        .with_external_mask(self.external_row_mask.clone()),
-                    ),
+                        .with_external_mask(self.external_row_mask.clone());
+                        if let Some(index_name) = self.fts_index_name() {
+                            exec = exec.with_index_name(index_name)?;
+                        }
+                        Arc::new(exec)
+                    }
                 };
                 (Some(indexed_plan), Some(shared_scorer))
             }
@@ -2072,16 +2262,10 @@ impl Scanner {
             Error::internal("FTS Match query granularity was not resolved".to_string())
         })?;
         resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
-        let output_schema = fts_schema(document_granularity);
+        let output_schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
 
         let index = self
-            .dataset
-            .load_scalar_index(
-                IndexCriteria::default()
-                    .for_column(&column)
-                    .supports_fts()
-                    .with_fts_document_granularity(document_granularity),
-            )
+            .fts_index_metadata(&column, document_granularity)
             .await?;
 
         // Get target fragments
@@ -2093,7 +2277,7 @@ impl Scanner {
             return Ok(Arc::new(EmptyExec::new(output_schema)));
         }
 
-        let is_fuzzy = uses_fuzzy_expansion(query.fuzziness);
+        let is_fuzzy = query.expands_vocabulary();
         let (match_plan, flat_match_plan, shared_scorer) = match &index {
             Some(index) => {
                 let all_unindexed = self.dataset.unindexed_fragments(&index.name).await?;
@@ -2214,6 +2398,9 @@ impl Scanner {
                         document_granularity,
                     ),
                 };
+                if let Some(index_name) = self.fts_index_name() {
+                    match_exec = match_exec.with_index_name(index_name)?;
+                }
                 if let Some(overlay_block) = overlay_block {
                     match_exec = match_exec.with_overlay_block(overlay_block);
                 }
@@ -2327,20 +2514,19 @@ impl Scanner {
             plan,
             Partitioning::RoundRobinBatch(1),
         )?);
-        let sort_expr = PhysicalSortExpr {
-            expr: expressions::col(SCORE_COL, plan.schema().as_ref())?,
-            options: SortOptions {
-                descending: true,
-                nulls_first: false,
-            },
-        };
+        // Both children now identify their documents the same way -- the flat
+        // side projects the `_rowaddr` the indexed side's postings store -- so
+        // this sort can carry a tiebreak at last. Score alone left a tie to
+        // arrival order, and the union's children are read concurrently, so the
+        // fetch below kept a different member of the tie run to run.
+        let sort_exprs = Self::fts_score_sort_exprs(plan.schema().as_ref())?;
         Ok(Arc::new(
-            SortExec::new([sort_expr].into(), plan).with_fetch(params.limit),
+            SortExec::new(sort_exprs.into(), plan).with_fetch(params.limit),
         ))
     }
 
     /// Plan match query on unindexed fragments
-    async fn plan_flat_match_query(
+    pub(super) async fn plan_flat_match_query(
         &self,
         fragments: Vec<Fragment>,
         stale_rows: IndexVisibility,
@@ -2386,8 +2572,21 @@ impl Scanner {
         {
             tail_scan.batch_size_bytes(16 * 1024 * 1024);
         }
+        if candidate_filter.is_some() {
+            // The scorer sees the whole residual corpus and the candidate filter
+            // picks output rows at emission. Stale rows outside the scan targets
+            // must still be read, or an expanding leaf would choose its terms
+            // without them and change its answer with the fragment selection.
+            tail_scan.fragments = None;
+        }
         let mut plan = tail_scan
-            .plan_uncovered_rows_scan(fragments, stale_rows, vec![scan_column], filter_plan)
+            .plan_uncovered_rows_scan(
+                fragments,
+                stale_rows,
+                vec![scan_column],
+                filter_plan,
+                UncoveredRowIdentity::RowAddr,
+            )
             .await?;
         if resolved.has_lists() {
             plan = Arc::new(FtsDocumentExec::new(plan, resolved.clone()));
@@ -2402,6 +2601,9 @@ impl Scanner {
             document_granularity,
             document_column,
         );
+        if let Some(index_name) = self.fts_index_name() {
+            flat_match_plan = flat_match_plan.with_index_name(index_name)?;
+        }
         if let Some(shared_scorer) = shared_scorer {
             flat_match_plan = flat_match_plan.with_shared_scorer(shared_scorer);
         }
@@ -2410,26 +2612,106 @@ impl Scanner {
         }
         let flat_match_plan: Arc<dyn ExecutionPlan> = Arc::new(flat_match_plan);
         // Unindexed fragments and stale rows never reach the index-side prefilter,
-        // so apply the external row-address mask to the flat FTS results here
-        // (mirrors the ANN flat branch). Applied before the caller's top-k so
-        // masked-out rows do not consume result slots.
+        // so the external mask is applied to the flat FTS results here (mirrors
+        // the ANN flat branch). Applied before the caller's top-k so masked-out
+        // rows do not consume result slots.
+        //
+        // `with_row_id_prefilter` takes the mask in the dataset's logical row-id
+        // space, while this branch emits the row addresses the FTS path ranks
+        // on, so it is translated first -- the same translation
+        // `build_prefilter` does for the indexed sibling's copy of it.
+        // Without it a stable-row-id search would filter addresses against row
+        // ids and drop allowed rows.
         if let Some(mask) = self.external_row_mask.clone() {
-            return Ok(Arc::new(RowAddrMaskFilterExec::new(flat_match_plan, mask)));
+            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
+                flat_match_plan,
+                mask,
+            )));
         }
         Ok(flat_match_plan)
     }
 
+    /// Which query shapes preserve the index's tie order -- and which do not.
+    ///
+    /// This is cut 4 of the four a bounded FTS query passes through, and the
+    /// one whose key the other three have to agree with; see "Ordering and
+    /// cutoffs in a bounded search" in the `lance_index::scalar::inverted`
+    /// module docs for what each of them ranks on today.
+    ///
+    /// The inverted index cuts its top-k on `(score DESC, segment ASC,
+    /// partition ASC, doc id ASC)`, a total order, so a bounded search returns a
+    /// prefix of the order it emits in and `limit`/`offset` paging through a tie
+    /// neither skips nor repeats a row. That guarantee survives only where
+    /// nothing re-cuts the result on a *different* key.
+    ///
+    /// **Holds** for a single-column `Match`/`Phrase` over a fully indexed
+    /// dataset: [`Self::combine_fts_leaf_plans`] returns the indexed plan
+    /// unwrapped, so no sort sits above the leaf and the limit node slices the
+    /// order the index emitted. Both segment searches merge through one shared
+    /// `merge_segment_hits`, so neither shape can drift onto a score-only cut,
+    /// and the shared cross-partition floor admits scores equal to a sibling's
+    /// floor so a tied winner is never pruned before the merge can rank it.
+    ///
+    /// **Does not hold**, today, in two places:
+    ///
+    /// * `Match`/`Phrase` over a dataset with *unindexed fragments*. The indexed
+    ///   and flat plans are unioned and sorted on score alone, with no tiebreak.
+    ///   A `SortExec` carrying a fetch runs DataFusion's `TopK`, which rejects a
+    ///   row tying the heap max and so keeps whichever tied rows arrive first --
+    ///   and the union's `RepartitionExec` does not preserve input order, so
+    ///   arrival is a race between the two subtrees. Which tied rows survive,
+    ///   and the order they emit in, both vary run to run.
+    /// * `MultiMatch`. Its arms are bounded by the page's own `limit + offset`
+    ///   and each selects by the index's doc-identity order, while this sort
+    ///   re-cuts the union on `(score, _rowaddr)`. Widening the page admits arm
+    ///   hits whose addresses interleave with the ones already returned, so a page
+    ///   can repeat a row and drop another -- deterministically, which makes it
+    ///   harder to notice than a race.
+    ///
+    /// `CombinedFields` is **not** affected: `combined_fields_search` selects on
+    /// `(score DESC, stored identifier ASC)` -- the row address for an
+    /// address-domain segment, which is the key this sort applies -- and its
+    /// flat child is unbounded, so the re-cut sees every candidate.
+    ///
+    /// Closing either gap needs more than a tiebreak key. Lucene and
+    /// Elasticsearch pair the `(score, shard, doc)` order with cursor
+    /// pagination (`search_after` over a point-in-time view) precisely because
+    /// offset paging has to re-run the query wider for every page and re-cut the
+    /// result; Elasticsearch caps `from`/`size` at `index.max_result_window` and
+    /// steers deep paging to the cursor instead. Fixing these here means either
+    /// adopting a cursor, or carrying the index's tiebreak out as a sort column
+    /// through the `AggregateExec` that dedups by row id. Left to a follow-up.
+    ///
+    /// # Sort keys
+    ///
     /// Sort keys for an FTS plan whose scores come from more than one source, or
     /// from a source that does not sort.
     ///
-    /// `row_id ASC` is a required second key, not a nicety: a score-only sort over
-    /// concurrently read sources breaks ties by arrival order, so equal-scoring
-    /// documents would come back in a different order run to run and
-    /// `limit`/`offset` pagination could skip and repeat rows. `combined_fields`
-    /// needs it for the same reason: `combined_fields_search` visits candidates in
-    /// ascending row-id order, so its top-k is reproducible, but it does not order
-    /// ties itself (`ScoredDoc` compares on score alone), so this sort is what
-    /// decides which of two equal-scoring rows comes first.
+    /// `_rowaddr ASC` is a required second key, not a nicety: a score-only sort
+    /// over concurrently read sources breaks ties by arrival order, so
+    /// equal-scoring documents would come back in a different order run to run
+    /// and `limit`/`offset` pagination could skip and repeat rows.
+    /// `combined_fields` needs it for the same reason: `combined_fields_search`
+    /// visits candidates in ascending stored-identifier order, so its top-k is
+    /// reproducible, but it does not order ties itself (`ScoredDoc` compares on
+    /// score alone), so this sort is what decides which of two equal-scoring
+    /// rows comes first.
+    ///
+    /// The second key is the row *address* because that is the identifier every
+    /// FTS source ranks on -- the one its postings store, and the one the flat
+    /// siblings project (see
+    /// [`FTS_SCHEMA`](lance_index::scalar::inverted::FTS_SCHEMA)). Keying the
+    /// sort on anything else would reorder ties *after* each source had already
+    /// cut its own top-k on them, which is how paging a tie skips and repeats
+    /// rows: each source keeps the lowest-address members of the tie group
+    /// while the sort promotes different ones.
+    ///
+    /// What this does *not* promise is a tie order that survives compaction for
+    /// a reader that does not pin a dataset version: a row's address moves when
+    /// it is rewritten. Same-version determinism and pagination consistency are
+    /// the contract, and they are what ties need (any delete already shifts
+    /// `docCount`/`avgdl`/`docFreq` and so moves the scores themselves).
     fn fts_score_sort_exprs(schema: &ArrowSchema) -> Result<[PhysicalSortExpr; 2]> {
         Ok([
             PhysicalSortExpr {
@@ -2440,7 +2722,7 @@ impl Scanner {
                 },
             },
             PhysicalSortExpr {
-                expr: expressions::col(ROW_ID, schema)?,
+                expr: expressions::col(ROW_ADDR, schema)?,
                 options: SortOptions {
                     descending: false,
                     nulls_first: false,
@@ -2486,6 +2768,7 @@ impl Scanner {
         if self.fragments.as_ref().is_some_and(Vec::is_empty) {
             return Ok(Arc::new(EmptyExec::new(fts_schema(
                 DocumentGranularity::Row,
+                FtsIdentityDomain::RowAddr,
             ))));
         }
 
@@ -2506,13 +2789,7 @@ impl Scanner {
         let mut needs_whole_corpus = false;
         for column in query.column_names() {
             let column_uncovered: RoaringBitmap = match self
-                .dataset
-                .load_scalar_index(
-                    IndexCriteria::default()
-                        .for_column(column)
-                        .supports_fts()
-                        .with_fts_document_granularity(DocumentGranularity::Row),
-                )
+                .fts_index_metadata(column, DocumentGranularity::Row)
                 .await?
             {
                 Some(index) => {
@@ -2544,7 +2821,11 @@ impl Scanner {
             {
                 FtsOverlayPlan::Unchanged(_) => {}
                 FtsOverlayPlan::RowLevel { stale_rows, .. } => {
-                    column_stale_rows = stale_rows.result_rows().await?.clone();
+                    // Addresses, not the overlay's own result domain: both
+                    // consumers key by address -- the index side looks each row
+                    // up in `docs` to subtract its pre-overlay statistics, and
+                    // the flat side allows it through a row-address stats mask.
+                    column_stale_rows = stale_rows.physical_selection();
                     for (&fragment_id, offsets) in stale_rows.physical_rows() {
                         *stale_addresses.entry(fragment_id).or_default() |= offsets;
                     }
@@ -2607,7 +2888,7 @@ impl Scanner {
         // children must score against.
         let index_exec = |covered: Option<RoaringBitmap>,
                           shared_scorer: Option<Arc<SharedFtsScorer<CombinedFieldsBM25Scorer>>>|
-         -> Arc<dyn ExecutionPlan> {
+         -> Result<Arc<dyn ExecutionPlan>> {
             let mut exec = CombinedFieldsQueryExec::new(
                 self.dataset.clone(),
                 query.clone(),
@@ -2615,6 +2896,9 @@ impl Scanner {
                 prefilter_source.clone(),
             )
             .with_external_mask(self.external_row_mask.clone());
+            if let Some(index_name) = self.fts_index_name() {
+                exec = exec.with_index_name(index_name)?;
+            }
             if let Some(covered) = covered {
                 exec = exec.with_covered_fragments(covered);
             }
@@ -2624,7 +2908,7 @@ impl Scanner {
             if let Some(shared_scorer) = shared_scorer {
                 exec = exec.with_shared_scorer(shared_scorer);
             }
-            Arc::new(exec)
+            Ok(Arc::new(exec))
         };
 
         // Every target column covers every target fragment, with no overlay-stale
@@ -2632,7 +2916,7 @@ impl Scanner {
         // by score with the top-k limit applied, so no union/sort is needed, and
         // there are no fragments to restrict the prefilter to.
         if uncovered_fragments.is_empty() && stale_rows.is_empty() {
-            return Ok(index_exec(None, None));
+            return index_exec(None, None);
         }
         // `fast_search` is index-only by contract, but must still drop the
         // partially covered fragments and the stale rows so no partial or
@@ -2643,9 +2927,10 @@ impl Scanner {
             if covered.is_empty() {
                 return Ok(Arc::new(EmptyExec::new(fts_schema(
                     DocumentGranularity::Row,
+                    FtsIdentityDomain::RowAddr,
                 ))));
             }
-            return Ok(index_exec(Some(covered), None));
+            return index_exec(Some(covered), None);
         }
 
         // A legacy segment names no stale rows, so nothing can be folded on top of the
@@ -2700,7 +2985,7 @@ impl Scanner {
             flat_plan
         } else {
             let union = UnionExec::try_new(vec![
-                index_exec(Some(covered), shared_scorer.clone()),
+                index_exec(Some(covered), shared_scorer.clone())?,
                 flat_plan,
             ])?;
             Arc::new(RepartitionExec::try_new(
@@ -2773,7 +3058,13 @@ impl Scanner {
         let mut corpus_scanner = self.clone();
         corpus_scanner.external_row_mask = None;
         let mut plan = corpus_scanner
-            .plan_uncovered_rows_scan(fragments, stale_rows, columns, &ExprFilterPlan::default())
+            .plan_uncovered_rows_scan(
+                fragments,
+                stale_rows,
+                columns,
+                &ExprFilterPlan::default(),
+                UncoveredRowIdentity::RowAddr,
+            )
             .await?;
         // A nested target column needs a flat alias so the exec can resolve it by
         // name in the batch schema. A list-bearing one gets its flat column from
@@ -2793,17 +3084,24 @@ impl Scanner {
             stats_scope,
             emit_prefilter,
         )?;
+        if let Some(index_name) = self.fts_index_name() {
+            flat_plan = flat_plan.with_index_name(index_name)?;
+        }
         if let Some(shared_scorer) = shared_scorer {
             flat_plan = flat_plan.with_shared_scorer(shared_scorer);
         }
         let flat_plan: Arc<dyn ExecutionPlan> = Arc::new(flat_plan);
         // The rows this side scores never reach an index-side prefilter, so the
-        // external row-address mask is applied to its output here, as the flat
-        // MatchQuery branch does. It restricts what is emitted, not the corpus the
-        // scores are computed against, so both children of a mixed plan keep
-        // scoring against the same statistics.
+        // external mask is applied to its output here, as the flat MatchQuery
+        // branch does -- translated out of the logical row-id space
+        // `with_row_id_prefilter` takes it in, for the same reason. It restricts
+        // what is emitted, not the corpus the scores are computed against, so
+        // both children of a mixed plan keep scoring against the same statistics.
         if let Some(mask) = self.external_row_mask.clone() {
-            return Ok(Arc::new(RowAddrMaskFilterExec::new(flat_plan, mask)));
+            let mask = row_id_mask_to_row_addr_domain(&self.dataset, mask).await?;
+            return Ok(Arc::new(RowAddrMaskFilterExec::new_by_row_addr(
+                flat_plan, mask,
+            )));
         }
         Ok(flat_plan)
     }
@@ -2814,7 +3112,7 @@ impl Scanner {
     /// re-evaluated from current values. A legacy segment without fragment coverage falls back
     /// to a full target scan when a relevant overlay exists because its indexed row set is
     /// unknown.
-    async fn fts_overlay_plan(
+    pub(super) async fn fts_overlay_plan(
         &self,
         column: &str,
         document_granularity: DocumentGranularity,
@@ -2824,8 +3122,7 @@ impl Scanner {
             return Ok(FtsOverlayPlan::Unchanged(None));
         }
 
-        let Some(segments) = load_segments(&self.dataset, column, document_granularity).await?
-        else {
+        let Some(segments) = self.fts_segments(column, document_granularity).await? else {
             return Ok(FtsOverlayPlan::Unchanged(None));
         };
 
@@ -2892,13 +3189,17 @@ impl Scanner {
                     input
                 };
 
-                Ok(Arc::new(FlatMatchFilterExec::new_with_resolved_field(
+                let mut exec = FlatMatchFilterExec::new_with_resolved_field(
                     input,
                     self.dataset.clone(),
                     match_query.clone(),
                     q.params(),
                     resolved,
-                )))
+                );
+                if let Some(index_name) = self.fts_index_name() {
+                    exec = exec.with_index_name(index_name)?;
+                }
+                Ok(Arc::new(exec))
             }
             _ => Err(Error::not_supported(
                 "Only Match queries are supported currently when using FTS as a post-filter",
@@ -2957,31 +3258,55 @@ impl Scanner {
                 } else {
                     input
                 };
+                // The flat scorer identifies its documents the way every FTS
+                // node does, by row address, so vector candidates carrying only
+                // a `_rowid` get one derived before they are scored.
+                let input = if input.schema().column_with_name(ROW_ADDR).is_none() {
+                    Arc::new(AddRowAddrExec::try_new(input, self.dataset.clone(), 0)?)
+                        as Arc<dyn ExecutionPlan>
+                } else {
+                    input
+                };
                 let input = if resolved.has_lists() {
                     Arc::new(FtsDocumentExec::new(input, resolved)) as Arc<dyn ExecutionPlan>
                 } else {
                     input
                 };
 
-                Ok(Arc::new(FlatMatchQueryExec::new_with_document_granularity(
+                let mut exec = FlatMatchQueryExec::new_with_document_granularity(
                     self.dataset.clone(),
                     match_query.clone(),
                     q.params(),
                     input,
                     document_granularity,
                     document_column,
-                )))
+                );
+                if let Some(index_name) = self.fts_index_name() {
+                    exec = exec.with_index_name(index_name)?;
+                }
+                Ok(Arc::new(exec))
             }
             _ => {
                 let default_filter = ExprFilterPlan::default();
                 let fts_plan = self.fts(&default_filter, q, q.params()).await?;
 
-                let vector_row_id = Column::new_with_schema(ROW_ID, input.schema().as_ref())?;
-                let fts_row_id = Column::new_with_schema(ROW_ID, fts_plan.schema().as_ref())?;
+                // An FTS plan identifies its hits by row address, so the vector
+                // candidates it re-ranks have to carry one to join on. A vector
+                // scan already projecting `_rowaddr` keeps the column it has;
+                // otherwise one is derived from its `_rowid` here and dropped
+                // again below, so the join is the only thing that sees it.
+                let vector_carries_row_addr = input.schema().column_with_name(ROW_ADDR).is_some();
+                let input = if vector_carries_row_addr {
+                    input
+                } else {
+                    Arc::new(AddRowAddrExec::try_new(input, self.dataset.clone(), 0)?)
+                };
+                let vector_row_addr = Column::new_with_schema(ROW_ADDR, input.schema().as_ref())?;
+                let fts_row_addr = Column::new_with_schema(ROW_ADDR, fts_plan.schema().as_ref())?;
                 let join = HashJoinExec::try_new(
                     input,
                     fts_plan,
-                    vec![(Arc::new(vector_row_id), Arc::new(fts_row_id))],
+                    vec![(Arc::new(vector_row_addr), Arc::new(fts_row_addr))],
                     None,
                     &JoinType::Inner,
                     None,
@@ -2992,13 +3317,22 @@ impl Scanner {
 
                 let schema = join.schema();
                 let mut projection_exprs = Vec::new();
-                let mut contain_rowid = false;
+                let mut seen_row_id = false;
+                let mut seen_row_addr = false;
                 for field in schema.fields() {
                     if field.name() == ROW_ID {
-                        if contain_rowid {
+                        if seen_row_id {
                             continue;
                         }
-                        contain_rowid = true;
+                        seen_row_id = true;
+                    }
+                    if field.name() == ROW_ADDR {
+                        // Both sides joined on it; keep at most the one the
+                        // caller asked for, and none if it was only derived.
+                        if seen_row_addr || !vector_carries_row_addr {
+                            continue;
+                        }
+                        seen_row_addr = true;
                     }
                     projection_exprs.push((
                         Arc::new(Column::new_with_schema(field.name(), schema.as_ref())?)
@@ -3016,10 +3350,24 @@ impl Scanner {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::num::NonZeroUsize;
 
+    use arrow::datatypes::{Float32Type, Int32Type};
+    use arrow_array::RecordBatchIterator;
+    use arrow_array::cast::AsArray;
+    use futures::TryStreamExt;
+    use lance_index::IndexType;
+    use lance_index::scalar::InvertedIndexParams;
     use lance_index::scalar::inverted::query::{
         BooleanQuery, BoostQuery, FtsQuery, MatchQuery, MultiMatchQuery, Occur, PhraseQuery,
+    };
+
+    use super::*;
+    use crate::dataset::WriteParams;
+    use crate::dataset::scanner::{MetadataRequest, PageRequest};
+    use crate::index::DatasetIndexExt;
+    use crate::io::exec::fts::search_after::{
+        last_indexed_search_after_stats_for_column, reset_indexed_search_after_stats_for_column,
     };
 
     #[test]
@@ -3124,69 +3472,6 @@ mod tests {
     }
 
     #[test]
-    fn test_dataset_planner_defers_auto_fuzziness_recursively() {
-        fn collect_fuzziness(query: &FtsQuery, values: &mut Vec<Option<u32>>) {
-            match query {
-                FtsQuery::Match(query) => values.push(query.fuzziness),
-                FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_) => {}
-                FtsQuery::Boost(query) => {
-                    collect_fuzziness(&query.positive, values);
-                    collect_fuzziness(&query.negative, values);
-                }
-                FtsQuery::MultiMatch(query) => {
-                    values.extend(query.match_queries.iter().map(|query| query.fuzziness));
-                }
-                FtsQuery::Boolean(query) => {
-                    for child in query
-                        .should
-                        .iter()
-                        .chain(&query.must)
-                        .chain(&query.must_not)
-                    {
-                        collect_fuzziness(child, values);
-                    }
-                }
-            }
-        }
-
-        let auto_match = |terms: &str| {
-            MatchQuery::new(terms.to_owned())
-                .with_fuzziness(None)
-                .into()
-        };
-        let mut multi_match = MultiMatchQuery::try_new(
-            "multi".to_owned(),
-            vec!["title".to_owned(), "body".to_owned()],
-        )
-        .unwrap();
-        multi_match.match_queries[0].fuzziness = None;
-        multi_match.match_queries[1].fuzziness = Some(1);
-        let boost = BoostQuery::new(
-            auto_match("positive"),
-            MatchQuery::new("negative".to_owned())
-                .with_fuzziness(Some(0))
-                .into(),
-            None,
-        );
-        let mut query: FtsQuery = BooleanQuery::new([
-            (Occur::Should, auto_match("root")),
-            (Occur::Must, FtsQuery::MultiMatch(multi_match)),
-            (Occur::MustNot, boost.into()),
-        ])
-        .into();
-
-        apply_dataset_planner_auto_fuzziness_compatibility_gate(&mut query);
-
-        let mut fuzziness = Vec::new();
-        collect_fuzziness(&query, &mut fuzziness);
-        assert_eq!(
-            fuzziness,
-            [Some(0), Some(0), Some(1), Some(0), Some(0)],
-            "AUTO must become exact without changing explicit fuzzy or exact leaves"
-        );
-    }
-
-    #[test]
     fn test_compound_scorer_shape_supports_cross_column_boolean_queries() {
         let query = FtsQuery::Boolean(BooleanQuery::new([
             (
@@ -3251,5 +3536,588 @@ mod tests {
         collect_phrase_columns(&query, &mut columns);
 
         assert_eq!(columns, HashSet::from(["body".to_string()]));
+    }
+
+    #[test]
+    fn test_normalize_fts_query_unwraps_and_flattens_preserving_semantics() {
+        let m = |terms: &str| {
+            FtsQuery::Match(
+                MatchQuery::new(terms.to_string()).with_column(Some("text".to_string())),
+            )
+        };
+        let phrase = FtsQuery::Phrase(
+            PhraseQuery::new("alpha beta".to_string()).with_column(Some("text".to_string())),
+        );
+
+        // 1. Single-clause Boolean (must / should / nested) unwraps to bare Match / Phrase.
+        let mut single_must = FtsQuery::Boolean(BooleanQuery::new([(Occur::Must, m("alpha"))]));
+        normalize_fts_query(&mut single_must);
+        assert_eq!(single_must, m("alpha"));
+        assert!(!supports_compound_scorer(&single_must));
+
+        let mut single_should_phrase =
+            FtsQuery::Boolean(BooleanQuery::new([(Occur::Should, phrase.clone())]));
+        normalize_fts_query(&mut single_should_phrase);
+        assert_eq!(single_should_phrase, phrase);
+        assert!(!supports_compound_scorer(&single_should_phrase));
+
+        let mut deep_single = FtsQuery::Boolean(BooleanQuery::new([(
+            Occur::Must,
+            FtsQuery::Boolean(BooleanQuery::new([(Occur::Should, m("alpha"))])),
+        )]));
+        normalize_fts_query(&mut deep_single);
+        assert_eq!(deep_single, m("alpha"));
+
+        // 2. Left-associative same-polarity nested Boolean flattens recursively,
+        //    whereas right-nested `a + (b + c)` stays nested for 0-ULP f32 exactness.
+        let mut left_nested_must = FtsQuery::Boolean(BooleanQuery::new([
+            (
+                Occur::Must,
+                FtsQuery::Boolean(BooleanQuery::new([
+                    (
+                        Occur::Must,
+                        FtsQuery::Boolean(BooleanQuery::new([
+                            (Occur::Must, m("alpha")),
+                            (Occur::Must, m("beta")),
+                        ])),
+                    ),
+                    (Occur::Must, m("gamma")),
+                ])),
+            ),
+            (Occur::Must, m("delta")),
+        ]));
+        normalize_fts_query(&mut left_nested_must);
+        assert_eq!(
+            left_nested_must,
+            FtsQuery::Boolean(BooleanQuery::new([
+                (Occur::Must, m("alpha")),
+                (Occur::Must, m("beta")),
+                (Occur::Must, m("gamma")),
+                (Occur::Must, m("delta")),
+            ]))
+        );
+        assert!(supports_compound_scorer(&left_nested_must));
+
+        let right_nested_should_orig = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Should, m("alpha")),
+            (
+                Occur::Should,
+                FtsQuery::Boolean(BooleanQuery::new([
+                    (Occur::Should, m("beta")),
+                    (Occur::Should, m("gamma")),
+                ])),
+            ),
+        ]));
+        let mut right_nested_should = right_nested_should_orig.clone();
+        normalize_fts_query(&mut right_nested_should);
+        assert_eq!(right_nested_should, right_nested_should_orig);
+
+        let mut left_nested_should = FtsQuery::Boolean(BooleanQuery::new([
+            (
+                Occur::Should,
+                FtsQuery::Boolean(BooleanQuery::new([
+                    (Occur::Should, m("alpha")),
+                    (Occur::Should, m("beta")),
+                ])),
+            ),
+            (Occur::Should, m("gamma")),
+        ]));
+        normalize_fts_query(&mut left_nested_should);
+        assert_eq!(
+            left_nested_should,
+            FtsQuery::Boolean(BooleanQuery::new([
+                (Occur::Should, m("alpha")),
+                (Occur::Should, m("beta")),
+                (Occur::Should, m("gamma")),
+            ]))
+        );
+
+        // 3. Pure-should inside must_not flattens (`NOT (A OR B) == NOT A AND NOT B`).
+        let mut nested_must_not = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, m("alpha")),
+            (
+                Occur::MustNot,
+                FtsQuery::Boolean(BooleanQuery::new([
+                    (Occur::Should, m("bad1")),
+                    (Occur::Should, m("bad2")),
+                ])),
+            ),
+        ]));
+        normalize_fts_query(&mut nested_must_not);
+        assert_eq!(
+            nested_must_not,
+            FtsQuery::Boolean(BooleanQuery::new([
+                (Occur::Must, m("alpha")),
+                (Occur::MustNot, m("bad1")),
+                (Occur::MustNot, m("bad2")),
+            ]))
+        );
+
+        // 4. Semantic boundaries that MUST NOT be collapsed:
+        //    - must_not prevents unwrapping
+        let with_must_not_orig = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, m("alpha")),
+            (Occur::MustNot, m("blocked")),
+        ]));
+        let mut with_must_not = with_must_not_orig.clone();
+        normalize_fts_query(&mut with_must_not);
+        assert_eq!(with_must_not, with_must_not_orig);
+
+        //    - opposite polarity nested Boolean (e.g. `(a OR b) AND c`) MUST NOT flatten
+        let opposite_orig = FtsQuery::Boolean(BooleanQuery::new([
+            (
+                Occur::Must,
+                FtsQuery::Boolean(BooleanQuery::new([
+                    (Occur::Should, m("alpha")),
+                    (Occur::Should, m("beta")),
+                ])),
+            ),
+            (Occur::Must, m("gamma")),
+        ]));
+        let mut opposite = opposite_orig.clone();
+        normalize_fts_query(&mut opposite);
+        assert_eq!(opposite, opposite_orig);
+
+        //    - inner must_not prevents flattening into outer must
+        let inner_must_not_orig = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, m("alpha")),
+            (
+                Occur::Must,
+                FtsQuery::Boolean(BooleanQuery::new([
+                    (Occur::Must, m("beta")),
+                    (Occur::MustNot, m("blocked")),
+                ])),
+            ),
+        ]));
+        let mut inner_must_not = inner_must_not_orig.clone();
+        normalize_fts_query(&mut inner_must_not);
+        assert_eq!(inner_must_not, inner_must_not_orig);
+
+        //    - zero-boost Match stays inside Boolean so ScaleScorer(0.0) keeps exact tie-breaking
+        let zero_boost_orig = FtsQuery::Boolean(BooleanQuery::new([(
+            Occur::Must,
+            FtsQuery::Match(
+                MatchQuery::new("alpha".to_string())
+                    .with_column(Some("text".to_string()))
+                    .with_boost(0.0),
+            ),
+        )]));
+        let mut zero_boost = zero_boost_orig.clone();
+        normalize_fts_query(&mut zero_boost);
+        assert_eq!(zero_boost, zero_boost_orig);
+
+        //    - cross-column MultiMatch wrapped in Boolean stays wrapped for CrossColumnCompoundFtsScorer
+        let cross_mm_orig = FtsQuery::Boolean(BooleanQuery::new([(
+            Occur::Must,
+            FtsQuery::MultiMatch(
+                MultiMatchQuery::try_new(
+                    "alpha".to_string(),
+                    vec!["title".to_string(), "body".to_string()],
+                )
+                .unwrap(),
+            ),
+        )]));
+        let mut cross_mm = cross_mm_orig.clone();
+        normalize_fts_query(&mut cross_mm);
+        assert_eq!(cross_mm, cross_mm_orig);
+        assert!(supports_compound_scorer(&cross_mm));
+
+        //    - Boost unwraps outer redundant Boolean and normalizes its positive/negative children
+        let mut wrapped_boost = FtsQuery::Boolean(BooleanQuery::new([(
+            Occur::Must,
+            FtsQuery::Boost(BoostQuery::new(
+                FtsQuery::Boolean(BooleanQuery::new([(Occur::Must, m("alpha"))])),
+                FtsQuery::Boolean(BooleanQuery::new([(Occur::Should, m("penalty"))])),
+                Some(0.5),
+            )),
+        )]));
+        normalize_fts_query(&mut wrapped_boost);
+        assert_eq!(
+            wrapped_boost,
+            FtsQuery::Boost(BoostQuery::new(m("alpha"), m("penalty"), Some(0.5)))
+        );
+
+        //    - CombinedFields unwraps outer redundant Boolean (stays off compound scorer)
+        let cf = FtsQuery::CombinedFields(
+            CombinedFieldsQuery::try_new(
+                "alpha".to_string(),
+                vec!["title".to_string(), "body".to_string()],
+            )
+            .unwrap(),
+        );
+        let mut wrapped_cf = FtsQuery::Boolean(BooleanQuery::new([(Occur::Must, cf.clone())]));
+        normalize_fts_query(&mut wrapped_cf);
+        assert_eq!(wrapped_cf, cf);
+        assert!(!supports_compound_scorer(&wrapped_cf));
+
+        //    - Invalid empty Boolean is never silently dropped
+        let empty_orig = FtsQuery::Boolean(BooleanQuery::new(Vec::<(Occur, FtsQuery)>::new()));
+        let mut empty = empty_orig.clone();
+        normalize_fts_query(&mut empty);
+        assert_eq!(empty, empty_orig);
+    }
+
+    #[tokio::test]
+    async fn test_planner_normalizes_boolean_plans_and_search_after_pages() {
+        mock_instant::thread_local::MockClock::set_system_time(std::time::Duration::from_secs(
+            1_700_000_000,
+        ));
+        const COL: &str = "norm_plan_text";
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            (
+                "norm_plan_text",
+                Utf8,
+                [
+                    "alpha beta gamma",
+                    "alpha beta beta gamma",
+                    "alpha gamma",
+                    "beta gamma",
+                    "alpha beta",
+                    "alpha",
+                    "beta",
+                    "gamma"
+                ]
+            )
+        )
+        .unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![batch].into_iter().map(Ok), schema),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &[COL],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default()
+                    .with_position(true)
+                    .stem(false)
+                    .remove_stop_words(false),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let leaf = |terms: &str| {
+            FtsQuery::Match(MatchQuery::new(terms.to_string()).with_column(Some(COL.to_string())))
+        };
+
+        // 1. Single-clause Boolean unwraps and plans as MatchQueryExec (not CompoundFtsScorer).
+        let single_match_bool =
+            FtsQuery::Boolean(BooleanQuery::new([(Occur::Must, leaf("alpha"))]));
+        let mut scanner = dataset.scan();
+        scanner
+            .full_text_search(FullTextSearchQuery::new_query(single_match_bool.clone()))
+            .unwrap()
+            .limit(Some(4), None)
+            .unwrap();
+        let single_plan = scanner.explain_plan(false).await.unwrap();
+        assert!(
+            single_plan.contains("MatchQuery:"),
+            "single-clause Boolean must plan as MatchQueryExec:\n{single_plan}"
+        );
+        assert!(
+            !single_plan.contains("CompoundFtsScorer"),
+            "single-clause Boolean must not plan as CompoundFtsScorer:\n{single_plan}"
+        );
+
+        // 2. Single-clause Boolean wrapping Phrase plans as PhraseQueryExec.
+        let single_phrase_bool = FtsQuery::Boolean(BooleanQuery::new([(
+            Occur::Should,
+            FtsQuery::Phrase(
+                PhraseQuery::new("alpha beta".to_string()).with_column(Some(COL.to_string())),
+            ),
+        )]));
+        let mut scanner = dataset.scan();
+        scanner
+            .full_text_search(FullTextSearchQuery::new_query(single_phrase_bool))
+            .unwrap()
+            .limit(Some(4), None)
+            .unwrap();
+        let phrase_plan = scanner.explain_plan(false).await.unwrap();
+        assert!(
+            phrase_plan.contains("PhraseQuery:"),
+            "single-clause Boolean wrapping Phrase must plan as PhraseQueryExec:\n{phrase_plan}"
+        );
+        assert!(
+            !phrase_plan.contains("CompoundFtsScorer"),
+            "single-clause Phrase Boolean must not plan as CompoundFtsScorer:\n{phrase_plan}"
+        );
+
+        // 3. Nested same-polarity Boolean flattens cleanly and returns bit-exact results
+        //    identical to bare MatchQuery("alpha beta gamma", And).
+        let nested_must = FtsQuery::Boolean(BooleanQuery::new([
+            (
+                Occur::Must,
+                FtsQuery::Boolean(BooleanQuery::new([
+                    (Occur::Must, leaf("alpha")),
+                    (Occur::Must, leaf("beta")),
+                ])),
+            ),
+            (Occur::Must, leaf("gamma")),
+        ]));
+        let bare_and = FtsQuery::Match(
+            MatchQuery::new("alpha beta gamma".to_string())
+                .with_column(Some(COL.to_string()))
+                .with_operator(Operator::And),
+        );
+        let run_ids_scores = |q: FtsQuery| {
+            let dataset = dataset.clone();
+            async move {
+                let mut scanner = dataset.scan();
+                scanner
+                    .project(&["id"])
+                    .unwrap()
+                    .full_text_search(FullTextSearchQuery::new_query(q))
+                    .unwrap()
+                    .limit(Some(5), None)
+                    .unwrap();
+                let batch = scanner.try_into_batch().await.unwrap();
+                let ids = batch["id"].as_primitive::<Int32Type>().values();
+                let scores = batch[SCORE_COL].as_primitive::<Float32Type>().values();
+                ids.iter()
+                    .copied()
+                    .zip(scores.iter().map(|s| s.to_bits()))
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            run_ids_scores(nested_must).await,
+            run_ids_scores(bare_and).await
+        );
+
+        // 4. Cursor pagination (`search_after`) works identically on single-clause Boolean
+        //    (Path 3A: direct `bm25_search_prepared_after`) and multi-clause Boolean (Path 3B).
+        for (expect_indexed_path, query) in [
+            (true, single_match_bool),
+            (
+                false,
+                FtsQuery::Boolean(BooleanQuery::new([
+                    (Occur::Should, leaf("alpha")),
+                    (Occur::Should, leaf("beta")),
+                ])),
+            ),
+        ] {
+            reset_indexed_search_after_stats_for_column(COL);
+            let expected = {
+                let mut scanner = dataset.scan();
+                scanner
+                    .project(&["id"])
+                    .unwrap()
+                    .with_row_address()
+                    .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+                    .unwrap();
+                let batch = scanner.try_into_batch().await.unwrap();
+                let ids = batch["id"].as_primitive::<Int32Type>().values();
+                let addrs = batch[ROW_ADDR]
+                    .as_primitive::<arrow::datatypes::UInt64Type>()
+                    .values();
+                let scores = batch[SCORE_COL].as_primitive::<Float32Type>().values();
+                let mut rows: Vec<(i32, u64, u32)> = ids
+                    .iter()
+                    .copied()
+                    .zip(addrs.iter().copied())
+                    .zip(scores.iter().map(|s| s.to_bits()))
+                    .map(|((id, addr), bits)| (id, addr, bits))
+                    .collect();
+                rows.sort_unstable_by(|left, right| {
+                    f32::from_bits(right.2)
+                        .total_cmp(&f32::from_bits(left.2))
+                        .then_with(|| left.1.cmp(&right.1))
+                });
+                rows
+            };
+            let mut paged = Vec::new();
+            let mut token: Option<String> = None;
+            loop {
+                let mut scanner = dataset.scan();
+                scanner
+                    .project(&["id"])
+                    .unwrap()
+                    .with_row_address()
+                    .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+                    .unwrap();
+                let mut req = PageRequest::new(NonZeroUsize::new(2).unwrap());
+                if let Some(tok) = token.take() {
+                    req = req.with_page_token(tok);
+                }
+                scanner.paginate(req);
+                let mut stream = scanner
+                    .try_into_stream_with_metadata(MetadataRequest::new())
+                    .await
+                    .unwrap();
+                while let Some(batch) = stream.try_next().await.unwrap() {
+                    let ids = batch["id"].as_primitive::<Int32Type>().values();
+                    let addrs = batch[ROW_ADDR]
+                        .as_primitive::<arrow::datatypes::UInt64Type>()
+                        .values();
+                    let scores = batch[SCORE_COL].as_primitive::<Float32Type>().values();
+                    paged.extend(
+                        ids.iter()
+                            .copied()
+                            .zip(addrs.iter().copied())
+                            .zip(scores.iter().map(|s| s.to_bits()))
+                            .map(|((id, addr), bits)| (id, addr, bits)),
+                    );
+                }
+                token = stream.metadata().unwrap().next_page_token.clone();
+                if token.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(paged, expected);
+            let (indexed_limit, _) = last_indexed_search_after_stats_for_column(COL);
+            assert_eq!(
+                indexed_limit > 0,
+                expect_indexed_path,
+                "single-clause Boolean should route through indexed Path 3A search-after"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_single_clause_boolean_preserves_bm25_stats_and_cursor_on_partial_coverage() {
+        mock_instant::thread_local::MockClock::set_system_time(std::time::Duration::from_secs(
+            1_700_000_000,
+        ));
+        const COL: &str = "partial_cov_text";
+        let indexed_batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1]),
+            ("partial_cov_text", Utf8, ["alpha", "alpha"])
+        )
+        .unwrap();
+        let schema = indexed_batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![indexed_batch].into_iter().map(Ok), schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &[COL],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default()
+                    .with_position(true)
+                    .stem(false)
+                    .remove_stop_words(false),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Append 1 unindexed row ("beta") so the table has partial FTS index coverage:
+        // indexed-only stats have N=2, df("alpha")=2 -> idf = ln(1 + 0.5/2.5) ~= 0.1823,
+        // whereas corpus-aware SharedFtsScorer would have N=3, df=2 -> idf = ln(1 + 1.5/2.5) ~= 0.4700.
+        let unindexed_batch =
+            arrow_array::record_batch!(("id", Int32, [2]), ("partial_cov_text", Utf8, ["beta"]))
+                .unwrap();
+        let unindexed_schema = unindexed_batch.schema();
+        dataset
+            .append(
+                RecordBatchIterator::new(
+                    vec![unindexed_batch].into_iter().map(Ok),
+                    unindexed_schema,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let single_bool = FtsQuery::Boolean(BooleanQuery::new([(
+            Occur::Must,
+            FtsQuery::Match(
+                MatchQuery::new("alpha".to_string()).with_column(Some(COL.to_string())),
+            ),
+        )]));
+
+        // 1. Bounded scan must NOT jump to SharedFtsScorer (keeps pre-PR indexed-only BM25 score).
+        let mut bounded_scanner = dataset.scan();
+        bounded_scanner
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(single_bool.clone()))
+            .unwrap()
+            .limit(Some(2), None)
+            .unwrap();
+        let bounded_plan = bounded_scanner.explain_plan(false).await.unwrap();
+        assert!(
+            !bounded_plan.contains("SharedFtsScorer"),
+            "single-clause Boolean on partial coverage must not switch into SharedFtsScorer:\n{bounded_plan}"
+        );
+        let bounded_batch = bounded_scanner.try_into_batch().await.unwrap();
+        let bounded_ids = bounded_batch["id"].as_primitive::<Int32Type>().values();
+        let bounded_scores = bounded_batch[SCORE_COL]
+            .as_primitive::<Float32Type>()
+            .values();
+        assert_eq!(bounded_ids, &[0, 1]);
+        let expected_idf = (1.0_f32 + (2.0 - 2.0 + 0.5) / (2.0 + 0.5)).ln();
+        for &score in bounded_scores {
+            assert!(
+                (score - expected_idf).abs() < 1e-4,
+                "expected indexed-only BM25 score ~{expected_idf}, got {score} (must not jump to corpus-aware ~0.47)"
+            );
+        }
+
+        // 2. Unbounded scan and `search_after` pagination (page_size=1) must stay on Path 3B,
+        //    keep the exact same bit-for-bit scores, and deliver both rows with no skips/duplicates.
+        reset_indexed_search_after_stats_for_column(COL);
+        let mut paged_ids = Vec::new();
+        let mut paged_score_bits = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut scanner = dataset.scan();
+            scanner
+                .project(&["id"])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new_query(single_bool.clone()))
+                .unwrap();
+            let mut req = PageRequest::new(NonZeroUsize::new(1).unwrap());
+            if let Some(tok) = token.take() {
+                req = req.with_page_token(tok);
+            }
+            scanner.paginate(req);
+            let mut stream = scanner
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await
+                .unwrap();
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                paged_ids.extend_from_slice(batch["id"].as_primitive::<Int32Type>().values());
+                paged_score_bits.extend(
+                    batch[SCORE_COL]
+                        .as_primitive::<Float32Type>()
+                        .values()
+                        .iter()
+                        .map(|s| s.to_bits()),
+                );
+            }
+            token = stream.metadata().unwrap().next_page_token.clone();
+            if token.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paged_ids, vec![0, 1]);
+        assert_eq!(
+            paged_score_bits,
+            bounded_scores
+                .iter()
+                .map(|s| s.to_bits())
+                .collect::<Vec<_>>()
+        );
+        let (indexed_limit, _) = last_indexed_search_after_stats_for_column(COL);
+        assert_eq!(
+            indexed_limit, 0,
+            "single-clause Boolean on partial coverage must stay off Path 3A mixed SharedFtsScorer"
+        );
     }
 }

@@ -4,10 +4,12 @@
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+use futures::FutureExt;
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_table_runtime::InsertBuilder as RuntimeInsertBuilder;
+use lance_table_runtime::{InsertBuilder as RuntimeInsertBuilder, Table, WrittenFragments};
 
 use crate::dataset::transaction::Transaction;
+use crate::index::optimize::ZoneMapMaintenance;
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
 use crate::{Dataset, Result};
@@ -103,7 +105,7 @@ impl<'a> InsertBuilder<'a> {
     pub async fn execute(&self, data: Vec<RecordBatch>) -> Result<Dataset> {
         let (params, session) = self.runtime_params();
         let table = Box::pin(self.runtime_builder(&params, &session).execute(data)).await?;
-        Ok(Dataset::from_committed_table(table, session))
+        Ok(Self::finish_insert(table, session, &params).await)
     }
 
     /// Write the data fragments from a stream and commit them into the dataset.
@@ -114,7 +116,77 @@ impl<'a> InsertBuilder<'a> {
                 .execute_stream(DataFusionWriteSource(source)),
         )
         .await?;
-        Ok(Dataset::from_committed_table(table, session))
+        Ok(Self::finish_insert(table, session, &params).await)
+    }
+
+    async fn finish_insert(
+        table: Table,
+        session: Arc<Session>,
+        params: &lance_table_runtime::WriteParams,
+    ) -> Dataset {
+        let dataset = Dataset::from_committed_table(table, session);
+        // Keep maintenance outside the commit hook: it must neither depend
+        // on auto-cleanup nor trigger itself when publishing an index.
+        if params.mode == super::WriteMode::Append && dataset.session.zone_map_maintenance.is_some()
+        {
+            // Keep the optimize future out of the writer's Send bounds.
+            ZoneMapMaintenance::after_append(&dataset, params.skip_auto_cleanup)
+                .boxed()
+                .await;
+        }
+        dataset
+    }
+
+    /// Write data files and return the physical [`WrittenFragments`] without
+    /// wrapping them in a [`Transaction`].
+    pub async fn write_uncommitted_fragments(
+        &self,
+        data: Vec<RecordBatch>,
+    ) -> Result<WrittenFragments> {
+        let (params, session) = self.runtime_params();
+        Box::pin(
+            self.runtime_builder(&params, &session)
+                .write_uncommitted_fragments(data),
+        )
+        .await
+    }
+
+    pub(crate) async fn write_uncommitted_fragments_with_artifacts(
+        &self,
+        data: Vec<RecordBatch>,
+    ) -> Result<(WrittenFragments, super::CommitArtifacts)> {
+        let (params, session) = self.runtime_params();
+        Box::pin(
+            self.runtime_builder(&params, &session)
+                .write_uncommitted_fragments_with_artifacts(data),
+        )
+        .await
+    }
+
+    /// Write data files from a stream and return the physical
+    /// [`WrittenFragments`] without wrapping them in a [`Transaction`].
+    pub async fn write_uncommitted_fragments_stream(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<WrittenFragments> {
+        let (params, session) = self.runtime_params();
+        Box::pin(
+            self.runtime_builder(&params, &session)
+                .write_uncommitted_fragments_stream(DataFusionWriteSource(source)),
+        )
+        .await
+    }
+
+    pub(crate) async fn write_uncommitted_fragments_stream_with_artifacts(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<(WrittenFragments, super::CommitArtifacts)> {
+        let (params, session) = self.runtime_params();
+        Box::pin(
+            self.runtime_builder(&params, &session)
+                .write_uncommitted_fragments_stream_with_artifacts(DataFusionWriteSource(source)),
+        )
+        .await
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -241,7 +313,7 @@ mod test {
     async fn insert_uses_custom_streaming_write_source_schema() {
         struct CustomWriteSource(DataFusionRecordBatchStream);
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl StreamingWriteSource for CustomWriteSource {
             fn arrow_schema(&self) -> SchemaRef {
                 self.0.schema()
@@ -969,5 +1041,419 @@ mod test {
         assert!(last.bytes_written > 0, "final bytes_written must be > 0");
         assert_eq!(last.rows_written, 300, "all 300 rows must be reported");
         assert_eq!(last.files_written, 1, "a single file should be written");
+    }
+
+    /// The entries directly under `<base>/<subdir>`, to compare a prefix before
+    /// and after a write that must not survive.
+    async fn dir_entries(dataset: &Dataset, subdir: &str) -> Vec<String> {
+        let mut entries = dataset
+            .table_state
+            .object_store
+            .read_dir(dataset.table_state.base.clone().join(subdir))
+            .await
+            .unwrap();
+        entries.sort();
+        entries
+    }
+
+    /// A fragment whose commit conclusively cannot publish is removed. Appending
+    /// to a detached version is such a refusal: the fragment is written first,
+    /// and the commit rejects the transaction before it writes any manifest.
+    #[rstest]
+    #[case::fresh_fragment(false)]
+    #[case::reused_fragment(true)]
+    #[tokio::test]
+    async fn failed_commit_reclaims_written_fragments(#[case] reuse_file: bool) {
+        let tmp = TempStrDir::default();
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let dataset = InsertBuilder::new(tmp.as_str())
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+
+        // A detached version, written through the same insert path.
+        let transaction = InsertBuilder::new(Arc::new(dataset.clone()))
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            })
+            .execute_uncommitted(vec![batch.clone()])
+            .await
+            .unwrap();
+        CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_detached(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+        let detached_version = dataset.list_detached_manifests().await.unwrap()[0].version;
+        let detached = Arc::new(dataset.checkout_version(detached_version).await.unwrap());
+
+        let data_before = dir_entries(&detached, "data").await;
+        let rows_before = detached.count_rows(None).await.unwrap();
+
+        let append = WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        let mut builder = InsertBuilder::new(detached.clone()).with_params(&append);
+        if reuse_file {
+            let file = &dataset.manifest.fragments[0].files[0];
+            builder = builder.with_preassigned_data_file_name(file.path.as_str());
+        }
+        let error = builder
+            .execute(vec![batch.clone()])
+            .await
+            .expect_err("a detached version cannot be appended to");
+        assert!(error.to_string().contains("detached version"), "{error}");
+
+        assert_eq!(
+            dir_entries(&detached, "data").await,
+            data_before,
+            "the refused append must not leave its fragment behind"
+        );
+        // Only what this write created is removed: the detached version still
+        // reads back its own rows.
+        assert_eq!(detached.count_rows(None).await.unwrap(), rows_before);
+        let reopened = Dataset::open(tmp.as_str()).await.unwrap();
+        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
+
+        // Control: the same append on the attached version keeps one more file.
+        let appended = InsertBuilder::new(Arc::new(dataset.clone()))
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        assert_eq!(
+            dir_entries(&appended, "data").await.len(),
+            data_before.len() + 1
+        );
+    }
+
+    /// Managed blob writes put their payloads under `_blobs/`, outside any
+    /// fragment's file list, so a refused commit must reclaim them too.
+    #[tokio::test]
+    async fn failed_commit_reclaims_blob_payloads() {
+        use lance_arrow::BLOB_INLINE_SIZE_THRESHOLD_META_KEY;
+
+        use crate::blob::{BlobArrayBuilder, blob_field};
+        use crate::dataset::blob::test_util::managed_blob_schema;
+
+        let tmp = TempStrDir::default();
+        // Payloads above the inline threshold are written as `_blobs/<uuid>.blob`
+        // sidecars rather than inlined into the data file.
+        let mut metadata = blob_field("blob", true).metadata().clone();
+        metadata.insert(
+            BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+            "8".to_string(),
+        );
+        let field = blob_field("blob", true).with_metadata(metadata);
+        let schema = Arc::new(managed_blob_schema(vec![field]));
+        // Above the 64KB default inline cutoff, so the payload is a sidecar
+        // whether or not the field-level threshold survives the write path.
+        const FIRST: &[u8] = &[b'a'; 100 * 1024];
+        const SECOND: &[u8] = &[b'b'; 100 * 1024];
+        const REFUSED: &[u8] = &[b'c'; 100 * 1024];
+        const THIRD: &[u8] = &[b'd'; 100 * 1024];
+        let make_batch = |bytes: &[u8]| {
+            let mut blobs = BlobArrayBuilder::new(1);
+            blobs.push_bytes(bytes).unwrap();
+            RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap()
+        };
+
+        let dataset = InsertBuilder::new(tmp.as_str())
+            .with_params(&WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            })
+            .execute_stream(RecordBatchIterator::new(
+                vec![Ok(make_batch(FIRST))],
+                schema.clone(),
+            ))
+            .await
+            .unwrap();
+        let payloads_after_create = dir_entries(&dataset, "_blobs").await;
+        assert!(
+            !payloads_after_create.is_empty(),
+            "the create must write a dedicated blob payload"
+        );
+
+        let transaction = InsertBuilder::new(Arc::new(dataset.clone()))
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            })
+            .execute_uncommitted(vec![make_batch(SECOND)])
+            .await
+            .unwrap();
+        CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_detached(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+        let detached_version = dataset.list_detached_manifests().await.unwrap()[0].version;
+        let detached = Arc::new(dataset.checkout_version(detached_version).await.unwrap());
+        let payloads_before = dir_entries(&detached, "_blobs").await;
+
+        let error = InsertBuilder::new(detached.clone())
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            })
+            .execute(vec![make_batch(REFUSED)])
+            .await
+            .expect_err("a detached version cannot be appended to");
+        assert!(error.to_string().contains("detached version"), "{error}");
+        assert_eq!(
+            dir_entries(&detached, "_blobs").await,
+            payloads_before,
+            "the refused append must not leave its blob payload behind"
+        );
+
+        // Control: the same append on the attached version keeps its payload.
+        let appended = InsertBuilder::new(Arc::new(dataset.clone()))
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            })
+            .execute(vec![make_batch(THIRD)])
+            .await
+            .unwrap();
+        assert_eq!(
+            dir_entries(&appended, "_blobs").await.len(),
+            payloads_before.len() + 1
+        );
+    }
+
+    /// A create whose manifest landed before the handler reported an error is
+    /// published: reporting the error must not reclaim the fragment it names.
+    #[tokio::test]
+    async fn create_keeps_fragment_when_manifest_landed_before_error() {
+        use std::sync::atomic::Ordering;
+
+        use lance_table::io::commit::CommitHandler;
+
+        use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
+
+        let tmp = TempStrDir::default();
+        let handler = Arc::new(AmbiguousCommitHandler::default());
+        handler.fail_next(AmbiguousFailure::LandAndError);
+        handler
+            .propagate_error_after_success
+            .store(true, Ordering::SeqCst);
+        let commit_handler: Arc<dyn CommitHandler> = handler.clone();
+        let params = WriteParams {
+            commit_handler: Some(commit_handler),
+            ..Default::default()
+        };
+
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let error = InsertBuilder::new(tmp.as_str())
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .expect_err("the injected failure must surface");
+        assert!(
+            error
+                .to_string()
+                .contains("simulated ambiguous commit failure"),
+            "{error}"
+        );
+
+        let dataset = Dataset::open(tmp.as_str()).await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
+        assert_eq!(dir_entries(&dataset, "data").await.len(), 1);
+    }
+
+    /// An append whose manifest landed before the handler reported an error is
+    /// published too, so its fragment must stay readable.
+    #[tokio::test]
+    async fn append_keeps_fragment_when_manifest_landed_before_error() {
+        use std::sync::atomic::Ordering;
+
+        use lance_table::io::commit::CommitHandler;
+
+        use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
+
+        let tmp = TempStrDir::default();
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let dataset = Arc::new(
+            InsertBuilder::new(tmp.as_str())
+                .execute(vec![batch.clone()])
+                .await
+                .unwrap(),
+        );
+
+        let handler = Arc::new(AmbiguousCommitHandler::default());
+        handler.fail_next(AmbiguousFailure::LandAndError);
+        handler
+            .propagate_error_after_success
+            .store(true, Ordering::SeqCst);
+        let commit_handler: Arc<dyn CommitHandler> = handler.clone();
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            commit_handler: Some(commit_handler),
+            ..Default::default()
+        };
+
+        let error = InsertBuilder::new(dataset)
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .expect_err("the injected failure must surface");
+        assert!(
+            error
+                .to_string()
+                .contains("simulated ambiguous commit failure"),
+            "{error}"
+        );
+
+        let reopened = Dataset::open(tmp.as_str()).await.unwrap();
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 6);
+        assert_eq!(dir_entries(&reopened, "data").await.len(), 2);
+    }
+
+    /// An outcome that could not be verified may still have landed, so it keeps
+    /// the fragment and reports the ambiguity.
+    #[tokio::test]
+    async fn unknown_commit_outcome_keeps_fragment() {
+        use lance_table::io::commit::CommitHandler;
+
+        use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
+
+        let tmp = TempStrDir::default();
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let dataset = Arc::new(
+            InsertBuilder::new(tmp.as_str())
+                .execute(vec![batch.clone()])
+                .await
+                .unwrap(),
+        );
+
+        let handler = Arc::new(AmbiguousCommitHandler::default());
+        handler.fail_next(AmbiguousFailure::LandAndErrorWithoutVerification);
+        let commit_handler: Arc<dyn CommitHandler> = handler.clone();
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            commit_handler: Some(commit_handler),
+            ..Default::default()
+        };
+
+        let error = InsertBuilder::new(dataset)
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .expect_err("the injected failure must surface");
+        assert!(error.is_commit_status_unknown(), "{error}");
+
+        let reopened = Dataset::open(tmp.as_str()).await.unwrap();
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 6);
+        assert_eq!(dir_entries(&reopened, "data").await.len(), 2);
+    }
+
+    fn append_fragments_to_composite_tx(
+        read_version: u64,
+        fragments: Vec<lance_table::format::Fragment>,
+    ) -> Transaction {
+        use lance_table::transaction::action::{
+            Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref,
+            UserStep,
+        };
+
+        let mut actions = Vec::new();
+        for (idx, fragment) in fragments.into_iter().enumerate() {
+            let frag_ref = Ref::Local(idx as u32);
+            actions.push(Action::AddFragment(AddFragment::new_unchecked(
+                AddFragmentParts {
+                    id: frag_ref,
+                    physical_rows: fragment.physical_rows.unwrap() as u64,
+                    row_id_meta: fragment.row_id_meta,
+                    last_updated_at_version_meta: fragment.last_updated_at_version_meta,
+                    created_at_version_meta: fragment.created_at_version_meta,
+                    clustering_id: fragment
+                        .clustering_id
+                        .map(|id| Ref::Committed(u64::from(id))),
+                    metadata: Arc::new(fragment.metadata),
+                    data_change: true,
+                },
+            )));
+            for file in fragment.files {
+                let field_ids = file
+                    .fields
+                    .iter()
+                    .copied()
+                    .map(FieldRef::Committed)
+                    .collect();
+                let mut stripped = file;
+                stripped.fields = Arc::from([]);
+                stripped.base_id = None;
+                actions.push(Action::AddDataFile(
+                    AddDataFile::try_new_unchecked(frag_ref, stripped, field_ids, None, true)
+                        .unwrap(),
+                ));
+            }
+        }
+        Transaction::new(
+            read_version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "append", actions,
+            )])),
+            None,
+        )
+    }
+
+    #[rstest]
+    #[case::batch(false)]
+    #[case::stream(true)]
+    #[tokio::test]
+    async fn write_uncommitted_fragments_on_dataset_and_commit_via_composite_operation(
+        #[case] streaming: bool,
+    ) {
+        let tmp = TempStrDir::default();
+        let batch = record_batch!(("id", Int32, [1, 2])).unwrap();
+        let dataset = Arc::new(
+            InsertBuilder::new(tmp.as_str())
+                .execute(vec![batch])
+                .await
+                .unwrap(),
+        );
+
+        let append_batch = record_batch!(("id", Int32, [3, 4, 5])).unwrap();
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            max_rows_per_file: 2,
+            ..Default::default()
+        };
+        let written = if streaming {
+            let stream = Box::pin(RecordBatchStreamAdapter::new(
+                append_batch.schema(),
+                futures::stream::iter([Ok(append_batch)]),
+            )) as DataFusionRecordBatchStream;
+            InsertBuilder::new(dataset.clone())
+                .with_params(&params)
+                .write_uncommitted_fragments_stream(stream)
+                .await
+                .unwrap()
+        } else {
+            InsertBuilder::new(dataset.clone())
+                .with_params(&params)
+                .write_uncommitted_fragments(vec![append_batch])
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(written.mode, WriteMode::Append);
+        assert_eq!(written.fragments.len(), 2);
+        assert_eq!(dataset.version().version, 1);
+
+        let tx = append_fragments_to_composite_tx(dataset.manifest.version, written.fragments);
+        let committed = CommitBuilder::new(dataset)
+            .with_experimental_composite_operations(true)
+            .execute(tx)
+            .await
+            .unwrap();
+        assert_eq!(committed.count_rows(None).await.unwrap(), 5);
     }
 }

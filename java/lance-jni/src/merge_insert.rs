@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::arrow_compat::narrow_reader_for_lance;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
 use crate::traits::import_vec_to_rust;
@@ -8,9 +9,11 @@ use crate::traits::{FromJString, IntoJava};
 use crate::transaction::{CommitMetadata, convert_to_java_transaction};
 use crate::{Error, JNIEnvExt, block_on};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow_schema::Schema as ArrowSchema;
 use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValueGen};
 use jni::sys::jlong;
+use lance::Error as LanceError;
 use lance::dataset::scanner::ExprFilter;
 use lance::dataset::{
     MergeInsertBuilder, MergeInsertJob, MergeInsertWriteMode, MergeStats, SourceDedupeBehavior,
@@ -96,17 +99,21 @@ fn inner_merge_insert<'local>(
     batch_address: jlong,
     action: MergeAction,
 ) -> Result<JObject<'local>> {
-    let job = create_merge_insert_job(env, &jdataset, &jparam)?;
+    let (job, dataset_schema) = create_merge_insert_job(env, &jdataset, &jparam)?;
     let stream_ptr = batch_address as *mut FFI_ArrowArrayStream;
     let source_stream = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
 
+    let source_stream = narrow_reader_for_lance(Box::new(source_stream), &dataset_schema)?;
+
     match action {
         MergeAction::Commit => {
-            let (dataset, stats) = block_on(job.execute_reader(source_stream))?;
+            let (dataset, stats) =
+                block_on(job.execute_reader(source_stream)).map_err(merge_write_error)?;
             MergeResult(BlockingDataset::new(Arc::unwrap_or_clone(dataset)), stats).into_java(env)
         }
         MergeAction::Prepare => {
-            let prepared = block_on(job.execute_uncommitted(source_stream))?;
+            let prepared =
+                block_on(job.execute_uncommitted(source_stream)).map_err(merge_write_error)?;
             let transaction = convert_to_java_transaction(
                 env,
                 prepared.transaction,
@@ -127,7 +134,7 @@ fn inner_merge_insert<'local>(
             )?)
         }
         MergeAction::Analyze => {
-            let source_stream = lance_datafusion::utils::reader_to_stream(Box::new(source_stream));
+            let source_stream = lance_datafusion::utils::reader_to_stream(source_stream);
             let report = block_on(job.analyze_plan_report(source_stream))?;
             let bytes = JObject::from(env.byte_array_from_slice(&report.to_bytes())?);
             Ok(env.new_object(
@@ -139,11 +146,28 @@ fn inner_merge_insert<'local>(
     }
 }
 
+fn merge_write_error(error: LanceError) -> Error {
+    // Join partitions can share an input error, which leaves it wrapped in a
+    // DataFusion error instead of recovering the Lance error by value.
+    if let Some(source) = error.external_source() {
+        let source = source.as_ref() as &(dyn std::error::Error + 'static);
+        for cause in std::iter::successors(Some(source), |cause| cause.source()) {
+            if cause
+                .downcast_ref::<LanceError>()
+                .is_some_and(|cause| matches!(cause.find_root(), LanceError::InvalidInput { .. }))
+            {
+                return Error::input_error(error.to_string());
+            }
+        }
+    }
+    error.into()
+}
+
 fn create_merge_insert_job(
     env: &mut JNIEnv,
     jdataset: &JObject,
     jparam: &JObject,
-) -> Result<MergeInsertJob> {
+) -> Result<(MergeInsertJob, ArrowSchema)> {
     let on = extract_on(env, jparam)?;
     let when_matched = extract_when_matched(env, jparam)?;
     let when_not_matched = extract_when_not_matached(env, jparam)?;
@@ -167,6 +191,8 @@ fn create_merge_insert_job(
         when_not_matched_by_source_delete_expr,
     )?;
 
+    let dataset_arrow_schema: ArrowSchema = dataset.inner.schema().into();
+
     let mut builder = MergeInsertBuilder::try_new(Arc::new(dataset.inner.clone()), on)?;
     if let Some(version) = data_storage_version {
         builder.data_storage_version(LanceFileVersion::from_str(&version)?);
@@ -184,7 +210,7 @@ fn create_merge_insert_job(
     if let Some(dir_id) = mem_wal_dir_id {
         builder.mark_sstables_as_compacted(dir_id, compacted_sstables);
     }
-    Ok(builder.try_build()?)
+    Ok((builder.try_build()?, dataset_arrow_schema))
 }
 
 fn extract_on<'local>(env: &mut JNIEnv<'local>, jparam: &JObject) -> Result<Vec<String>> {

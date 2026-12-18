@@ -3,13 +3,15 @@
 
 use crate::fragment::generate_random_filename;
 use crate::{Table, WriteParams, WriteSeedHook};
+use bytes::Bytes;
+use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::{ColumnInfo, PageInfo as DecPageInfo};
-use lance_file::reader::FileReader as LFReader;
+use lance_file::reader::{CachedFileMetadata, FileReader as LFReader};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions as file_versions;
 use lance_file::writer::{FileWriter, FileWriterOptions};
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
 use lance_table::format::index_seed::SEED_META_KEY_PREFIX;
 use lance_table::format::{DataFile, Fragment};
 use prost::Message;
@@ -17,8 +19,141 @@ use prost_types::Any;
 
 pub(super) mod seed_carry;
 use seed_carry::{OutputSeed, OutputSeedAccumulator};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
+
+pub(super) struct BinaryCopyInput {
+    pub(super) scheduler: FileScheduler,
+    pub(super) metadata: CachedFileMetadata,
+}
+
+impl BinaryCopyInput {
+    pub(super) async fn open(dataset: &Table, file: &DataFile) -> Result<Self> {
+        let (store, path) = dataset.view().resolve_data_file_location(file).await?;
+        let scan = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
+        let scheduler = scan
+            .open_file_with_priority(&path, 0, &file.file_size_bytes)
+            .await?;
+        let metadata = LFReader::read_all_metadata(&scheduler).await?;
+        Ok(Self {
+            scheduler,
+            metadata,
+        })
+    }
+}
+
+/// Preflight and copy visit the same borrowed files in order. Keep the reader
+/// with its metadata so a later open cannot pair a different object with it.
+pub(super) struct BinaryCopyInputs<'a> {
+    pub(super) fragments: &'a [Fragment],
+    buffered: VecDeque<(&'a DataFile, BinaryCopyInput)>,
+    remaining_bytes: usize,
+}
+
+impl<'a> BinaryCopyInputs<'a> {
+    pub(super) fn new(fragments: &'a [Fragment], budget: usize) -> Self {
+        Self {
+            fragments,
+            buffered: VecDeque::new(),
+            remaining_bytes: budget.min(1024 * 1024),
+        }
+    }
+
+    pub(super) fn retain(&mut self, file: &'a DataFile, input: BinaryCopyInput) {
+        // Each retained reader also keeps a scan scheduler alive. Bound both
+        // their count and the estimated bytes per task, independent of fan-in.
+        const MAX_READERS: usize = 16;
+        let size = input.metadata.file_size_bytes;
+        // open_with_size_u64 buffers a complete object up to one block.
+        // A ranged reader could fetch pages from a later object generation.
+        if self.buffered.len() >= MAX_READERS
+            || size > self.remaining_bytes as u64
+            || size > input.scheduler.block_size()
+        {
+            return;
+        }
+        // The whole GET body can be larger than the cached file size.
+        let bytes = input
+            .scheduler
+            .reader()
+            .deep_size_of()
+            .saturating_add(input.metadata.deep_size_of());
+        if bytes <= self.remaining_bytes {
+            self.remaining_bytes -= bytes;
+            self.buffered.push_back((file, input));
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BinaryCopyColBufferStats {
+    pub read_calls: usize,
+    pub max_ranges_per_call: usize,
+    pub max_bytes_per_call: u64,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_BINARY_COPY_COL_BUFFER_STATS: Arc<std::sync::Mutex<BinaryCopyColBufferStats>>;
+}
+
+#[cfg(test)]
+pub async fn with_binary_copy_col_buffer_stats<F, T>(fut: F) -> (T, BinaryCopyColBufferStats)
+where
+    F: std::future::Future<Output = T>,
+{
+    let stats = Arc::new(std::sync::Mutex::new(BinaryCopyColBufferStats::default()));
+    let out = TEST_BINARY_COPY_COL_BUFFER_STATS
+        .scope(stats.clone(), fut)
+        .await;
+    let snapshot = *stats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (out, snapshot)
+}
+
+#[cfg(test)]
+fn record_test_binary_copy_col_buffer_read(ranges: usize, bytes: u64) {
+    let _ = TEST_BINARY_COPY_COL_BUFFER_STATS.try_with(|stats| {
+        let mut guard = stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.read_calls += 1;
+        guard.max_ranges_per_call = guard.max_ranges_per_call.max(ranges);
+        guard.max_bytes_per_call = guard.max_bytes_per_call.max(bytes);
+    });
+}
+
+async fn read_page_batch(scheduler: &FileScheduler, ranges: Vec<Range<u64>>) -> Result<Vec<Bytes>> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    if ranges.is_sorted_by_key(|range| range.start) {
+        return scheduler.submit_request(ranges, 0).await;
+    }
+
+    // Page buffers are listed by encoding role. A tail buffer can sit after
+    // its data buffer, so submit by file offset and restore the page order.
+    let expected = ranges.len();
+    let mut order = (0..expected).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|&index| (ranges[index].start, index));
+    let requests = order.iter().map(|&index| ranges[index].clone()).collect();
+    let buffers = scheduler.submit_request(requests, 0).await?;
+    if buffers.len() != expected {
+        return Err(Error::io(format!(
+            "binary copy: input at '{}' returned {} page buffers, expected {expected}",
+            scheduler.reader().path(),
+            buffers.len(),
+        )));
+    }
+    let mut restored = vec![Bytes::new(); expected];
+    for (index, buffer) in order.into_iter().zip(buffers) {
+        restored[index] = buffer;
+    }
+    Ok(restored)
+}
 
 async fn init_writer_if_necessary(
     dataset: &Table,
@@ -126,17 +261,20 @@ async fn finalize_current_output_file(
 ///
 /// Parameters:
 /// - `dataset`: target dataset (for storage/config and schema).
-/// - `fragments`: fragments to merge via binary copy (assumed consistent versions).
+/// - `inputs`: validated fragments and any fully buffered source files.
 /// - `params`: write parameters (uses `max_rows_per_file`).
 /// - `read_batch_bytes_opt`: optional I/O batch size when coalescing page reads.
-pub async fn rewrite_files_binary_copy(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn rewrite_files_binary_copy(
     version: ConcreteFileVersion,
     dataset: &Table,
-    fragments: &[Fragment],
+    mut inputs: BinaryCopyInputs<'_>,
     params: &WriteParams,
     read_batch_bytes_opt: Option<usize>,
+    col_buffer_batch_bytes_opt: Option<usize>,
     seed_hook: Option<&dyn WriteSeedHook>,
 ) -> Result<Vec<Fragment>> {
+    let fragments = inputs.fragments;
     if fragments.is_empty() || fragments.iter().any(|fragment| fragment.files.is_empty()) {
         return Err(Error::invalid_input(
             "binary copy requires at least one data file",
@@ -179,24 +317,26 @@ pub async fn rewrite_files_binary_copy(
         Some(hook) => hook.index_rows_per_zone(dataset).await?,
         None => Default::default(),
     };
+    let unindexed_rows_per_zone =
+        lance_table::feature_flags::ZoneWriteSeedsConfig::from_config(&dataset.manifest.config)
+            .map_or(
+                lance_table::format::index_seed::ROWS_PER_ZONE_DEFAULT,
+                |config| config.rows_per_zone,
+            );
 
     // Visit each fragment and all of its data files (a fragment may contain multiple files)
     for frag in fragments.iter() {
         for df in frag.files.iter() {
-            let object_store = if let Some(base_id) = df.base_id {
-                dataset.object_store(Some(base_id)).await?
-            } else {
-                dataset.state.object_store.clone()
+            let BinaryCopyInput {
+                scheduler: file_scheduler,
+                metadata: file_meta,
+            } = match inputs
+                .buffered
+                .pop_front_if(|(file, _)| std::ptr::eq(*file, df))
+            {
+                Some((_, input)) => input,
+                None => BinaryCopyInput::open(dataset, df).await?,
             };
-            let full_path = dataset.data_file_dir(df)?.clone().join(df.path.as_str());
-            let scan_scheduler = ScanScheduler::new(
-                object_store.clone(),
-                SchedulerConfig::max_bandwidth(&object_store),
-            );
-            let file_scheduler = scan_scheduler
-                .open_file_with_priority(&full_path, 0, &df.file_size_bytes)
-                .await?;
-            let file_meta = LFReader::read_all_metadata(&file_scheduler).await?;
             let src_column_infos = file_meta.column_infos.clone();
             // Initialize current_page_table
             if current_page_table.is_empty() {
@@ -236,6 +376,12 @@ pub async fn rewrite_files_binary_copy(
 
                         let read_batch_bytes: u64 =
                             read_batch_bytes_opt.unwrap_or(16 * 1024 * 1024) as u64;
+                        // Only batch column-level buffers when explicitly constrained (for
+                        // example under `< 2 GiB` cgroups); on uncapped hosts preserve the
+                        // original single batched submission even with default 16 MiB
+                        // `CompactionOptions::binary_copy_read_batch_bytes`.
+                        let col_buffer_batch_limit =
+                            col_buffer_batch_bytes_opt.map(|bytes| (bytes as u64).max(1));
 
                         let mut page_index = 0;
 
@@ -276,13 +422,9 @@ pub async fn rewrite_files_binary_copy(
                         page_index += 1;
                     }
 
-                    let bytes_vec = if batch_ranges.is_empty() {
-                        Vec::new()
-                    } else {
-                        // read many buffers at once
-                        file_scheduler.submit_request(batch_ranges, 0).await?
-                    };
-                    let mut bytes_iter = bytes_vec.into_iter();
+                    let mut bytes_iter = read_page_batch(&file_scheduler, batch_ranges)
+                        .await?
+                        .into_iter();
 
                     for (local_idx, buffer_count) in batch_counts.iter().enumerate() {
                         // Reconstruct the absolute page index within the source column:
@@ -342,38 +484,60 @@ pub async fn rewrite_files_binary_copy(
                             col_idx
                         )));
                     }
-                    let ranges: Vec<Range<u64>> = src_column_info
-                        .buffer_offsets_and_sizes
-                        .iter()
-                        .filter(|(_, size)| *size > 0)
-                        .map(|(offset, size)| (*offset)..(*offset + *size))
-                        .collect();
-                    let bytes_vec = if ranges.is_empty() {
-                        Vec::new()
-                    } else {
-                        file_scheduler.submit_request(ranges, 0).await?
-                    };
-                    let mut bytes_iter = bytes_vec.into_iter();
-                    for (buffer_idx, (_, size)) in
-                        src_column_info.buffer_offsets_and_sizes.iter().enumerate()
-                    {
-                        let writer = current_writer.as_mut().ok_or_else(|| {
-                            Error::internal("binary copy output writer was not initialized")
-                        })?;
-                        let bytes = if *size == 0 {
-                            None
+                    let mut buffer_index = 0;
+                    while buffer_index < src_column_info.buffer_offsets_and_sizes.len() {
+                        let start_index = buffer_index;
+                        let mut ranges: Vec<Range<u64>> = Vec::new();
+                        let mut batch_bytes: u64 = 0;
+                        for (batch_buffers, (offset, size)) in src_column_info
+                            .buffer_offsets_and_sizes[buffer_index..]
+                            .iter()
+                            .enumerate()
+                        {
+                            let would_exceed = col_buffer_batch_limit.is_some_and(|limit| {
+                                batch_buffers > 0 && batch_bytes.saturating_add(*size) > limit
+                            });
+                            if would_exceed {
+                                break;
+                            }
+                            if *size > 0 {
+                                ranges.push((*offset)..(*offset + *size));
+                            }
+                            batch_bytes = batch_bytes.saturating_add(*size);
+                            buffer_index += 1;
+                        }
+                        let bytes_vec = if ranges.is_empty() {
+                            Vec::new()
                         } else {
-                            Some(bytes_iter.next().ok_or_else(|| {
-                                Error::execution(format!(
-                                    "binary copy: missing column buffer bytes while rewriting data file \
-                                     (column {col_idx}, buffer {buffer_idx}, expected size {size})",
-                                ))
-                            })?)
+                            #[cfg(test)]
+                            record_test_binary_copy_col_buffer_read(ranges.len(), batch_bytes);
+                            read_page_batch(&file_scheduler, ranges).await?
                         };
-                        let (start, written) = writer
-                            .write_external_buffer(bytes.as_deref().unwrap_or_default())
-                            .await?;
-                        col_buffers[col_idx].push((start, written));
+                        let mut bytes_iter = bytes_vec.into_iter();
+                        for (local_idx, (_, size)) in src_column_info.buffer_offsets_and_sizes
+                            [start_index..buffer_index]
+                            .iter()
+                            .enumerate()
+                        {
+                            let buffer_idx = start_index + local_idx;
+                            let writer = current_writer.as_mut().ok_or_else(|| {
+                                Error::internal("binary copy output writer was not initialized")
+                            })?;
+                            let bytes = if *size == 0 {
+                                None
+                            } else {
+                                Some(bytes_iter.next().ok_or_else(|| {
+                                    Error::execution(format!(
+                                        "binary copy: missing column buffer bytes while rewriting data file \
+                                         (column {col_idx}, buffer {buffer_idx}, expected size {size})",
+                                    ))
+                                })?)
+                            };
+                            let (start, written) = writer
+                                .write_external_buffer(bytes.as_deref().unwrap_or_default())
+                                .await?;
+                            col_buffers[col_idx].push((start, written));
+                        }
                     }
                         }
                         Ok(())
@@ -390,7 +554,7 @@ pub async fn rewrite_files_binary_copy(
             total_rows_in_current += file_meta.num_rows;
             if total_rows_in_current >= max_rows_per_file {
                 let output_seeds = if carry_v1_seeds {
-                    seed_acc.finish(&schema, &index_rows_per_zone)?
+                    seed_acc.finish(&schema, &index_rows_per_zone, unindexed_rows_per_zone)?
                 } else {
                     seed_acc.clear();
                     Vec::new()
@@ -428,7 +592,7 @@ pub async fn rewrite_files_binary_copy(
         init_writer_if_necessary(dataset, version, &mut current_writer, &mut current_filename)
             .await?;
         let output_seeds = if carry_v1_seeds {
-            seed_acc.finish(&schema, &index_rows_per_zone)?
+            seed_acc.finish(&schema, &index_rows_per_zone, unindexed_rows_per_zone)?
         } else {
             seed_acc.clear();
             Vec::new()

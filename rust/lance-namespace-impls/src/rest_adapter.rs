@@ -1870,7 +1870,7 @@ mod tests {
 
         macro_rules! forward {
             ($($method:ident($request:ty $(, $data:ident)?) -> $response:ty $(= $answer:expr)?;)*) => {
-                #[async_trait::async_trait]
+                #[lance_derive::async_trait]
                 impl LanceNamespace for RecordingNamespace {
                     $(
                         async fn $method(
@@ -3140,6 +3140,54 @@ mod tests {
                 "Error should be 'Root namespace cannot be dropped', got: {}",
                 err_msg
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_ids_with_spaces_round_trip() {
+            let fixture = RestServerFixture::new().await;
+
+            let ns_id = vec!["my ns".to_string()];
+            fixture
+                .namespace
+                .create_namespace(CreateNamespaceRequest {
+                    id: Some(ns_id.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let table_id = vec!["my ns".to_string(), "my table".to_string()];
+            fixture
+                .namespace
+                .create_table(
+                    CreateTableRequest {
+                        id: Some(table_id.clone()),
+                        ..Default::default()
+                    },
+                    create_test_arrow_data(),
+                )
+                .await
+                .unwrap();
+
+            let tables = fixture
+                .namespace
+                .list_tables(ListTablesRequest {
+                    id: Some(ns_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(tables.tables, vec!["my table".to_string()]);
+
+            let described = fixture
+                .namespace
+                .describe_table(DescribeTableRequest {
+                    id: Some(table_id),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(described.location.is_some());
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4437,6 +4485,55 @@ mod tests {
             assert_eq!(scan_ids(&tag_open).await, vec![1, 2, 3]);
 
             fixture.server_handle.shutdown();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_reference_pages_over_rest() -> Result<()> {
+            let fixture = RestServerFixture::new().await;
+            let ns = &fixture.namespace;
+            let id = Some(vec!["refs".to_string()]);
+            ns.create_table(
+                CreateTableRequest {
+                    id: id.clone(),
+                    ..Default::default()
+                },
+                create_test_arrow_data(),
+            )
+            .await?;
+            for name in ["界", "é"] {
+                let mut tag = CreateTableTagRequest::new(name.into(), 1);
+                tag.id = id.clone();
+                ns.create_table_tag(tag).await?;
+                ns.create_table_branch(CreateTableBranchRequest {
+                    id: id.clone(),
+                    name: format!("feature/{name}"),
+                    ..Default::default()
+                })
+                .await?;
+            }
+            let mut tags = ListTableTagsRequest {
+                id: id.clone(),
+                limit: Some(1),
+                ..Default::default()
+            };
+            let mut branches = ListTableBranchesRequest {
+                id,
+                limit: Some(1),
+                ..Default::default()
+            };
+            for name in ["é", "界"] {
+                let page = ns.list_table_tags(tags.clone()).await?;
+                assert_eq!(page.tags.len(), 1);
+                assert_eq!(page.tags[name].version, 1);
+                tags.page_token = page.page_token;
+                let page = ns.list_table_branches(branches.clone()).await?;
+                assert_eq!(page.branches.len(), 1);
+                assert_eq!(page.branches[&format!("feature/{name}")].parent_version, 1);
+                branches.page_token = page.page_token;
+            }
+            assert!(tags.page_token.is_none() && branches.page_token.is_none());
+            fixture.server_handle.shutdown();
+            Ok(())
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

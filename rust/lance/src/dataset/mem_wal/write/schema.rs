@@ -15,9 +15,11 @@ use super::super::{
     MemTableDataTarget, TOMBSTONE, relax_non_pk_nullability, schema_with_tombstone,
 };
 use crate::blob::logical_to_prepared_blob_schema;
+use crate::dataset::blob::BlobPreprocessor;
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec, validate_index_specs};
 use crate::dataset::mem_wal::memtable::{CacheConfig, MemTable};
 use crate::dataset::mem_wal::wal::WriterCursors;
+use crate::dataset::write::dictionary_budget::DictionaryValueBudget;
 
 /// Whether two maintained sets describe the same indexes.
 pub(super) fn same_index_set(current: &[MemIndexSpec], next: &[MemIndexSpec]) -> bool {
@@ -56,27 +58,44 @@ pub(super) fn validate_against_logical_schema(
     batches: &[RecordBatch],
 ) -> Result<()> {
     for (i, batch) in batches.iter().enumerate() {
-        // Later steps match columns by position, so check names here too.
-        for (col, (expected, actual)) in logical_schema
-            .fields()
-            .iter()
-            .zip(batch.schema().fields())
-            .enumerate()
-        {
-            if expected.name() != actual.name() {
-                return Err(Error::invalid_input(format!(
-                    "batch {i} column {col} is named '{}', but the base table schema \
-                     declares '{}' at that position",
-                    actual.name(),
-                    expected.name()
-                )));
-            }
+        validate_logical_batch(logical_schema, i, batch)?;
+    }
+    Ok(())
+}
+
+fn validate_logical_batch(
+    logical_schema: &Arc<ArrowSchema>,
+    i: usize,
+    batch: &RecordBatch,
+) -> Result<RecordBatch> {
+    // Later steps match columns by position, so check names here too.
+    for (col, (expected, actual)) in logical_schema
+        .fields()
+        .iter()
+        .zip(batch.schema().fields())
+        .enumerate()
+    {
+        if expected.name() != actual.name() {
+            return Err(Error::invalid_input(format!(
+                "batch {i} column {col} is named '{}', but the base table schema \
+                 declares '{}' at that position",
+                actual.name(),
+                expected.name()
+            )));
         }
-        RecordBatch::try_new(logical_schema.clone(), batch.columns().to_vec()).map_err(|e| {
-            Error::invalid_input(format!(
-                "batch {i} does not match the base table schema: {e}"
-            ))
-        })?;
+    }
+    RecordBatch::try_new(logical_schema.clone(), batch.columns().to_vec()).map_err(|e| {
+        Error::invalid_input(format!(
+            "batch {i} does not match the base table schema: {e}"
+        ))
+    })
+}
+
+// The outgoing generation's dictionary values do not count against a fresh
+// fragment. All batches in the incoming write must still fit together.
+fn validate_fresh_dictionary_capacity(schema: &ArrowSchema, batches: &[RecordBatch]) -> Result<()> {
+    if let Some(budget) = DictionaryValueBudget::try_new(schema)? {
+        budget.reserve(batches)?;
     }
     Ok(())
 }
@@ -240,10 +259,30 @@ impl WriterSchema {
         })
     }
 
+    fn delete_key_columns(&self) -> Result<&[String]> {
+        if self.pk_columns.is_empty() {
+            return Err(Error::invalid_input(
+                "delete requires a primary key, but this shard has no primary key columns",
+            ));
+        }
+        Ok(&self.pk_columns)
+    }
+
     /// Whether memtables need a data target, so Blob v2 payloads can be
     /// written before the WAL append.
     fn preassigns_data_target(&self) -> bool {
         self.storage != self.prepared
+    }
+
+    /// Check shaped input against a fresh generation before rotating the current one.
+    pub(super) fn validate_before_freeze(&self, batches: &[RecordBatch]) -> Result<()> {
+        validate_fresh_dictionary_capacity(&self.prepared, batches)?;
+        if self.preassigns_data_target() {
+            for batch in batches {
+                BlobPreprocessor::validate_mem_wal_batch(batch)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether switching between the two would change nothing stored or indexed.
@@ -330,6 +369,41 @@ impl Incoming {
         }
     }
 
+    /// Validate a write before a pressure-driven freeze. The schema can change
+    /// during admission, so the eventual insert still shapes under the lock.
+    pub(super) fn validate_before_freeze(&self, schema: &WriterSchema) -> Result<()> {
+        match self {
+            Self::Rows(batches) => {
+                let has_blobs = schema.preassigns_data_target();
+                for (i, batch) in batches.iter().enumerate() {
+                    // The caller may omit the field metadata identifying a Blob.
+                    let logical = validate_logical_batch(&schema.logical, i, batch)?;
+                    if has_blobs {
+                        BlobPreprocessor::validate_mem_wal_batch(&logical)?;
+                    }
+                }
+                validate_fresh_dictionary_capacity(&schema.prepared, batches)
+            }
+            Self::Tombstones(keys) => {
+                // Use the same Arrow checks as insertion, but avoid allocating
+                // null arrays for every non-key column while under pressure.
+                let pk = schema.delete_key_columns()?;
+                let fields = schema
+                    .prepared
+                    .fields()
+                    .iter()
+                    .filter(|field| pk.contains(field.name()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let key_schema = Arc::new(ArrowSchema::new(fields));
+                for batch in keys {
+                    build_tombstone_batch(batch, &key_schema, pk)?;
+                }
+                validate_fresh_dictionary_capacity(&key_schema, keys)
+            }
+        }
+    }
+
     /// The batches to insert, under `schema`'s storage schema.
     pub(super) fn shape(self, schema: &WriterSchema) -> Result<Vec<RecordBatch>> {
         match self {
@@ -343,13 +417,9 @@ impl Incoming {
                     .collect()
             }
             Self::Tombstones(keys) => {
-                if schema.pk_columns.is_empty() {
-                    return Err(Error::invalid_input(
-                        "delete requires a primary key, but this shard has no primary key columns",
-                    ));
-                }
+                let pk = schema.delete_key_columns()?;
                 keys.iter()
-                    .map(|k| build_tombstone_batch(k, &schema.prepared, &schema.pk_columns))
+                    .map(|k| build_tombstone_batch(k, &schema.prepared, pk))
                     .collect()
             }
         }

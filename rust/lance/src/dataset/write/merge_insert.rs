@@ -50,21 +50,17 @@ use super::{
     TargetBaseInfo, WriteMode, WriteParams, validate_and_resolve_target_bases_with_primary,
 };
 use crate::{
-    Dataset,
-    dataset::blob::BlobPayloadInventory,
-    dataset::rowids::inline_row_lineage_max_bytes,
-    dataset::transaction::{Transaction, UpdatedFragmentOffsets},
-    io::exec::Planner,
+    Dataset, dataset::blob::BlobPayloadInventory, dataset::rowids::inline_row_lineage_max_bytes,
+    dataset::transaction::Transaction, io::exec::Planner,
 };
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
-use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Column as DFColumn, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::{
     catalog::{Session, TableProvider, streaming::StreamingTable},
-    execution::{TaskContext, context::SessionContext},
+    execution::{TaskContext, context::SessionContext, runtime_env::RuntimeEnv},
     logical_expr::{self, Expr, JoinType, TableType},
     physical_expr::{EquivalenceProperties, PhysicalExpr},
     physical_plan::{
@@ -82,18 +78,21 @@ use futures::{
 };
 use lance_core::{
     Error, Result,
-    datatypes::SchemaCompareOptions,
+    datatypes::{BlobV2Layout, SchemaCompareOptions},
     error::{InvalidInputSnafu, box_error},
 };
 use lance_datafusion::exec::{ExecutionAnalysis, LanceExecutionOptions, OneShotPartitionStream};
+use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use lance_select::RowAddrTreeMap;
+#[cfg(test)]
 use lance_table::format::Fragment;
+use lance_table_runtime::blob::blob_v2_layout;
 use lance_table_runtime::write::representation::TableRepresentation;
 use snafu::ResultExt;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -103,6 +102,7 @@ use std::{
 
 use uuid::Uuid;
 
+mod adaptive;
 pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
@@ -120,10 +120,11 @@ fn check_source_schema(
     source: &lance_core::datatypes::Schema,
     target: &lance_core::datatypes::Schema,
     options: &SchemaCompareOptions,
+    version: ConcreteFileVersion,
 ) -> Result<()> {
     source.check_compatible(target, options).or_else(|err| {
-        let source = super::promote_legacy_blob_schema(source)?;
-        let target = super::promote_legacy_blob_schema(target)?;
+        let (source, target) =
+            lance_table_runtime::write::blob_write_comparison_schemas(source, target, version)?;
         source.check_compatible(&target, options).map_err(|_| err)
     })
 }
@@ -138,6 +139,12 @@ pub(crate) fn canonical_source_schema(
     fn canonical_field(source: &Field, target: &Field) -> std::result::Result<Field, ArrowError> {
         let data_type = match (source.data_type(), target.data_type()) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
+                if blob_v2_layout(source) == Some(BlobV2Layout::Logical)
+                    && blob_v2_layout(target) == Some(BlobV2Layout::Logical)
+                {
+                    // The source may carry an external range absent from the target schema.
+                    return Ok(source.clone());
+                }
                 let fields = target_fields
                     .iter()
                     .map(|target_field| {
@@ -290,13 +297,15 @@ pub enum MergeInsertWriteMode {
     /// Let the engine choose.
     ///
     /// Currently always rewrites whole rows, except on the one path that
-    /// predates this enum: a partial-schema update whose join key carries a
-    /// scalar index patches columns, as it has since before there was a way to
-    /// ask for either.
-    // TODO: choose per fragment inside the write sink, where the matched row
-    // count for that fragment is known. That needs a transaction-format change,
-    // because `UpdateMode` is per-commit and the conflict resolver treats
-    // `RewriteColumns` as proof that no row moved.
+    /// predates this enum: a partial-schema update. That path prices both ways
+    /// from the stored column sizes of the matched fragments and uses whichever
+    /// writes fewer bytes in total: patching columns, as it always has, or
+    /// rewriting the matched rows. Ties, merges that insert rows, tables with
+    /// stable row ids or blob columns, partially supplied structs, and V1 files
+    /// patch.
+    ///
+    /// Rewriting the matched rows gives up index coverage of them, as
+    /// [`MergeInsertWriteMode::RewriteRows`] does.
     #[default]
     Auto,
     /// Delete the matched rows and write whole rows into new fragments.
@@ -374,9 +383,15 @@ pub enum WhenMatched {
     DoNothing,
     /// The row is updated (similar to UpdateAll) only for rows where the expression evaluates to
     /// true
+    ///
+    /// Columns are qualified with `source.` or `target.`. An unqualified column refers to the
+    /// target when the source does not carry it, and is rejected as ambiguous when it does.
     UpdateIf(String),
     /// The row is updated (similar to UpdateAll) only for rows where the expression evaluates to
     /// true
+    ///
+    /// Columns are qualified with the `source` or `target` relation. An unqualified column refers
+    /// to the target when the source does not carry it, and is rejected as ambiguous when it does.
     UpdateIfExpr(Expr),
     /// Fail the operation if a match is found
     ///
@@ -540,27 +555,6 @@ impl MergeInsertParams {
     }
 }
 
-/// What [`MergeInsertJob::update_fragments`] wrote.
-#[derive(Debug)]
-pub(super) struct PatchedFragments {
-    /// Existing fragments with column patches or updated row-version metadata.
-    pub updated_fragments: Vec<Fragment>,
-    /// Fragments written for rows that carried no target address.
-    pub new_fragments: Vec<Fragment>,
-    /// Ids of the fields written, so the caller can prune indices covering them.
-    pub fields_modified: Vec<u32>,
-    /// Physical row offsets patched in each updated fragment.
-    ///
-    /// `update_fragments` stamps row-level version metadata with the version it
-    /// was given, which is only a guess: a compatible transaction can commit
-    /// first, making the real commit version later. Handing these offsets to
-    /// `Operation::Update`'s `updated_fragment_offsets` lets `build_manifest`
-    /// re-stamp exactly the patched rows with the version the commit actually
-    /// got. Empty when the dataset does not use stable row ids, since nothing
-    /// reads the metadata then.
-    pub matched_offsets: UpdatedFragmentOffsets,
-}
-
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as
 /// part of a single transaction.
 pub struct MergeInsertJob {
@@ -571,10 +565,13 @@ pub struct MergeInsertJob {
     // The caller's parameters for the data files this job writes. Kept out of
     // `MergeInsertParams`, which the logical plan compares and hashes.
     write_params: Arc<WriteParams>,
-    // A job-local context shared by retry replay, indexed execution, and
-    // partial-update sorting, including across commit retries.
+    // Transaction properties stored on the committed or staged merge-insert transaction.
+    // Kept out of `MergeInsertParams` so `MergeInsertParams` stays `PartialOrd + Hash`.
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
+    // Shared by the replay and write stages, including across commit retries.
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
+    uses_caller_runtime: bool,
 }
 
 /// Build a merge insert operation.
@@ -625,6 +622,8 @@ pub struct MergeInsertBuilder {
     dataset: Arc<Dataset>,
     params: MergeInsertParams,
     write_params: Arc<WriteParams>,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
+    runtime_env: Option<Arc<RuntimeEnv>>,
 }
 
 /// Resolve the merge insert target bases against the base paths registered in
@@ -682,7 +681,8 @@ fn one_shot_provider(stream: SendableRecordBatchStream) -> Result<Arc<dyn TableP
 }
 
 /// Present a merge source with its string and binary columns in the target
-/// table's representations, converted as each scan reads them.
+/// table's representations, and its Arrow JSON text as the stored JSON,
+/// converted as each scan reads them.
 ///
 /// Returns the provider unchanged when no column needs converting, so a
 /// source that already matches keeps its statistics and filter pushdown.
@@ -692,7 +692,7 @@ fn source_in_table_representation(
     version: ConcreteFileVersion,
 ) -> Result<Arc<dyn TableProvider>> {
     let Some(representation) =
-        TableRepresentation::try_new(provider.schema().as_ref(), target, version)
+        TableRepresentation::try_new_with_json(provider.schema().as_ref(), target, version)
     else {
         return Ok(provider);
     };
@@ -707,6 +707,11 @@ fn source_in_table_representation(
 /// A merge source whose scans convert each batch to the target table's
 /// representations, partition by partition, so the order in which each
 /// partition's rows are read is the source's own.
+///
+/// The JSON encoding matters for more than storage: the source is joined
+/// against the table, whose JSON columns are read in the stored form, so a
+/// JSON key given as text has to be encoded before that join or it never
+/// compares equal to a stored document.
 #[derive(Debug)]
 struct TableRepresentationProvider {
     provider: Arc<dyn TableProvider>,
@@ -735,7 +740,11 @@ impl TableProvider for TableRepresentationProvider {
         // Filters stay above this scan: they are written against the
         // converted types, which the source does not have.
         let input = self.provider.scan(state, projection, &[], limit).await?;
-        match TableRepresentation::try_new(input.schema().as_ref(), &self.target, self.version) {
+        match TableRepresentation::try_new_with_json(
+            input.schema().as_ref(),
+            &self.target,
+            self.version,
+        ) {
             Some(representation) => Ok(Arc::new(TableRepresentationExec::new(
                 input,
                 representation,
@@ -1080,20 +1089,6 @@ impl MergeInsertBudget {
             sorted_source_bytes,
             fragment_partitions,
         }
-    }
-}
-
-/// The transaction a merge insert write node built during execution, if the
-/// node ran to completion.
-fn uncommitted_transaction(plan: &dyn ExecutionPlan) -> Option<Transaction> {
-    if let Some(full_exec) = plan.downcast_ref::<exec::FullSchemaMergeInsertExec>() {
-        full_exec.transaction()
-    } else if let Some(in_place_exec) = plan.downcast_ref::<exec::InPlaceMergeInsertExec>() {
-        in_place_exec.transaction()
-    } else if let Some(delete_exec) = plan.downcast_ref::<exec::DeleteOnlyMergeInsertExec>() {
-        delete_exec.transaction()
-    } else {
-        None
     }
 }
 

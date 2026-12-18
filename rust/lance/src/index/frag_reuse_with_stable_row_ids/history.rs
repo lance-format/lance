@@ -42,11 +42,12 @@ pub mod tests {
     use crate::index::frag_reuse_with_stable_row_ids::apply_frag_reuse_with_stable_row_ids_flag;
     use crate::index::loading::load_all_indices;
     use crate::session::Session;
-    use crate::session::caches::TransactionKey;
+    use crate::session::caches::ManifestTransactionKey;
     use crate::utils::test::{
         DatagenExt, FragmentCount, FragmentRowCount, inline_padding_capacity,
         padding_reuse_versions,
     };
+    use lance_table::io::commit::ManifestLocation;
     use lance_table::system_index::frag_reuse::{
         FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
     };
@@ -1456,19 +1457,22 @@ pub mod tests {
         assert_eq!(answers[1], answers[0], "{filter} through {index_name}");
     }
 
-    /// Whether `dataset`'s session caches the transaction of `version` with
-    /// the history a rewrite carries in memory; `None` if it caches none.
-    async fn cached_rewrite_history(dataset: &Dataset, version: u64) -> Option<bool> {
+    /// Whether the cached transaction includes the history carried in memory.
+    async fn cached_rewrite_history(
+        dataset: &Dataset,
+        location: &ManifestLocation,
+    ) -> Option<bool> {
+        let key = ManifestTransactionKey::new(&dataset.table_state.object_store, location)?;
         let transaction = dataset
             .table_state
             .metadata_cache
-            .get_with_key(&TransactionKey { version })
+            .get_with_key(&key)
             .await?;
         let Operation::Rewrite {
             frag_reuse_index, ..
         } = &transaction.operation
         else {
-            panic!("version {version} is not a rewrite");
+            panic!("version {} is not a rewrite", location.version);
         };
         Some(frag_reuse_index.is_some())
     }
@@ -1517,12 +1521,13 @@ pub mod tests {
             ..Default::default()
         };
         compact_files(&mut dataset, options, None).await.unwrap();
-        let rewrite = dataset.manifest.version;
+        let rewrite_location = dataset.manifest_location().clone();
+        let rewrite = rewrite_location.version;
         catch_up_i_idx(&mut dataset).await;
         let recorded = history(&dataset).await;
         let mut cleaner = handle(&dataset).await;
         assert_eq!(
-            cached_rewrite_history(&pre, rewrite).await,
+            cached_rewrite_history(&pre, &rewrite_location).await,
             (!separate_sessions).then_some(true),
             "the rewrite cached in the late index's session"
         );
@@ -1536,7 +1541,10 @@ pub mod tests {
                 )
                 .name("late".into())
                 .await;
-            (created, cached_rewrite_history(pre, rewrite).await)
+            (
+                created,
+                cached_rewrite_history(pre, &rewrite_location).await,
+            )
         };
         let (created, read) = if index_first {
             let late = create_late(&mut pre).await;
@@ -1552,8 +1560,8 @@ pub mod tests {
         };
         assert_eq!(
             read,
-            Some(!separate_sessions),
-            "the rewrite as the late index's commit read it"
+            (!separate_sessions).then_some(true),
+            "catch-up must leave the ordinary transaction cache alone"
         );
 
         if index_first {
@@ -2073,7 +2081,9 @@ pub mod tests {
 
         catch_up_i_idx(&mut dataset).await;
         let before = rows_by_addr(&dataset).await;
-        let options = compaction_of(&dataset, &[6, 7]);
+        // Compact the fragments `i_idx` actually covers ([4, 5]) so `i_idx`
+        // needs this second version while having caught up with the first.
+        let options = compaction_of(&dataset, &[4, 5]);
         compact_files(&mut dataset, options, None).await.unwrap();
         let both = history(&dataset).await;
         assert_eq!(both.len(), 2);
@@ -2335,6 +2345,10 @@ pub mod tests {
                     .merge_existing_index_segments(saved.clone())
                     .await
                     .unwrap();
+                let merged = dataset
+                    .merge_existing_index_segments(vec![merged])
+                    .await
+                    .unwrap();
                 removed_indices.extend(saved.clone());
                 new_indices.push(merged);
             }
@@ -2374,7 +2388,7 @@ pub mod tests {
 
     /// Queries on `i` answer `filter` as a full scan does, whether or not they
     /// can use an index.
-    async fn assert_matches_a_scan(dataset: &Dataset, filter: &str) {
+    async fn assert_matches_a_scan(dataset: &Dataset, filter: &str) -> Vec<i32> {
         let mut answers = Vec::new();
         for use_scalar_index in [false, true] {
             let mut scanner = dataset.scan();
@@ -2391,6 +2405,7 @@ pub mod tests {
         }
         assert!(!answers[0].is_empty(), "{filter}");
         assert_eq!(answers[1], answers[0], "{filter}");
+        answers.pop().unwrap()
     }
 
     /// Four fragments of 50 rows of `i` and `j`, with stable row ids.
@@ -2455,6 +2470,234 @@ pub mod tests {
             .fold(RoaringBitmap::new(), |coverage, bitmap| coverage | bitmap)
     }
 
+    #[tokio::test]
+    async fn test_empty_srid_fri_stamps_manual_manifest_flags() {
+        use lance_table::format::ManifestBuildConfig;
+
+        let dir = TempStrDir::default();
+        let mut dataset = zone_mapped_table(dir.as_str()).await;
+        compact_recorded(&mut dataset, &[0, 1]).await;
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        assert!(history(&dataset).await.is_empty());
+        let entry = frag_reuse_entry(&dataset).await;
+        assert_eq!(entry.index_version, 0);
+
+        let mut manifest = dataset.manifest.as_ref().clone();
+        manifest.version += 1;
+        manifest.reader_feature_flags &= !FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
+        manifest.writer_feature_flags &= !FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
+        crate::dataset::write_manifest_file(
+            &dataset.table_state.object_store,
+            dataset.table_state.commit_handler.as_ref(),
+            &dataset.table_state.base,
+            &mut manifest,
+            Some(vec![entry]),
+            &ManifestBuildConfig::default().with_auto_set_feature_flags(false),
+            dataset.manifest_location().naming_scheme,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.version_id(), manifest.version);
+        let flag = FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS;
+        assert_ne!(reopened.manifest.reader_feature_flags & flag, 0);
+        assert_ne!(reopened.manifest.writer_feature_flags & flag, 0);
+        assert!(reopened.manifest.uses_stable_row_ids());
+        assert!(history(&reopened).await.is_empty());
+    }
+
+    #[rstest]
+    #[case::address_domain(true)]
+    #[case::legacy_row_id_domain(false)]
+    #[tokio::test]
+    async fn test_v2_srid_fri_index_coverage_requires_row_addresses(#[case] address_domain: bool) {
+        use lance_table::transaction::action::{
+            Action, AddIndexSegment, AddIndexSegmentParts, AdjustIndexCoverage,
+            AdjustIndexCoverageParts, CompositeOperation, FieldRef, Ref, UserStep,
+        };
+
+        let dir = TempStrDir::default();
+        let mut dataset = zone_mapped_table(dir.as_str()).await;
+        compact_recorded(&mut dataset, &[2, 3]).await;
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        let mut segment = stage_zone_map(&mut dataset, "i", "zone").await;
+        if !address_domain {
+            // Legacy metadata declares a stable-row-ID domain, which FRI
+            // cannot apply even if the transaction certifies its coverage.
+            segment.index_version = 0;
+            segment.index_details = Some(Arc::new(
+                prost_types::Any::from_msg(&lance_index::pbold::BitmapIndexDetails::default())
+                    .unwrap(),
+            ));
+        }
+        let run = |base: &Dataset, action| {
+            CommitBuilder::new(Arc::new(base.clone()))
+                .with_experimental_composite_operations(true)
+                .execute(Transaction::new(
+                    base.version_id(),
+                    Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                        "change coverage",
+                        vec![action],
+                    )])),
+                    None,
+                ))
+        };
+        let fields: Vec<_> = segment
+            .fields
+            .iter()
+            .copied()
+            .map(FieldRef::Committed)
+            .collect();
+        let added = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            uuid: segment.uuid,
+            name: segment.name.clone(),
+            fields: fields.clone(),
+            covering_fields: vec![],
+            index_details: segment.index_details.clone(),
+            index_version: segment.index_version,
+            minor_version: segment.minor_version,
+            covered_fragments: Some(
+                segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|id| Ref::Committed(u64::from(id)))
+                    .collect(),
+            ),
+            files: segment.files.clone().unwrap(),
+            base: None,
+            created_at: None,
+            dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            data_change: false,
+        })
+        .unwrap();
+        let added = run(&dataset, Action::AddIndexSegment(added)).await;
+        if address_domain {
+            dataset = added.unwrap();
+            assert_answers_through(&dataset, "zone", "i < 150").await;
+        } else {
+            assert_refused(added, "stores stable row IDs");
+            // An old writer could have left an incompatible entry in the
+            // manifest. Use the format writer to install that test fixture.
+            let indices = vec![frag_reuse_entry(&dataset).await, segment.clone()];
+            let mut manifest = dataset.manifest.as_ref().clone();
+            manifest.version += 1;
+            manifest.transaction_file = None;
+            manifest.transaction_section = None;
+            let location = dataset
+                .table_state
+                .commit_handler
+                .commit(
+                    &mut manifest,
+                    Some(indices),
+                    &dataset.table_state.base,
+                    &dataset.table_state.object_store,
+                    write_manifest_file_to_path,
+                    dataset.manifest_location().naming_scheme,
+                    None,
+                )
+                .await
+                .unwrap();
+            dataset = dataset.checkout_version(location.version).await.unwrap();
+        }
+        let adjust = AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+            uuid: segment.uuid,
+            name: segment.name,
+            add_fragments: vec![],
+            remove_fragments: vec![0],
+            fields,
+            covering_fields: vec![],
+        })
+        .unwrap();
+        let adjusted = run(&dataset, Action::AdjustIndexCoverage(adjust)).await;
+        if address_domain {
+            let adjusted = adjusted.unwrap();
+            let segment = adjusted.load_index_by_name("zone").await.unwrap().unwrap();
+            assert!(!segment.fragment_bitmap.unwrap().contains(0));
+            assert_eq!(
+                assert_matches_a_scan(&adjusted, "i < 150").await,
+                (0..150).collect::<Vec<_>>()
+            );
+        } else {
+            assert_refused(adjusted, "stores stable row IDs");
+            assert_eq!(
+                dataset.latest_version_id().await.unwrap(),
+                dataset.version_id()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::attached(false)]
+    #[case::detached(true)]
+    #[tokio::test]
+    async fn test_saved_srid_segment_cannot_replace_current_coverage_after_trim(
+        #[case] detached: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let mut dataset = zone_mapped_table(dir.as_str()).await;
+        let segment = stage_zone_map(&mut dataset, "i", "late").await;
+        dataset
+            .commit_existing_index_segments("late", "i", vec![segment])
+            .await
+            .unwrap();
+        let compacted = compact_recorded(&mut dataset, &[0, 1]).await;
+        let saved = dataset.load_indices_by_name("late").await.unwrap();
+        assert_eq!(
+            coverage_of(&saved, "late"),
+            RoaringBitmap::from_iter([2, 3, compacted])
+        );
+        dataset.drop_index("late").await.unwrap();
+        cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+        assert!(history(&dataset).await.is_empty());
+
+        let fresh = stage_zone_map(&mut dataset, "i", "late").await;
+        dataset
+            .commit_existing_index_segments("late", "i", vec![fresh])
+            .await
+            .unwrap();
+        let current = dataset.load_indices_by_name("late").await.unwrap();
+        let result = commit(
+            &dataset,
+            dataset.version_id(),
+            Operation::CreateIndex {
+                new_indices: saved,
+                removed_indices: current.clone(),
+            },
+            detached,
+        )
+        .await;
+
+        let expected: Vec<i32> = (0..150).collect();
+        match result {
+            Ok(published) => {
+                assert_eq!(assert_matches_a_scan(&published, "i < 150").await, expected);
+            }
+            Err(error) => {
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+                assert!(error.to_string().contains("unverified coverage"), "{error}");
+                let latest = Dataset::open(dir.as_str()).await.unwrap();
+                assert_eq!(latest.version_id(), dataset.version_id());
+                assert_eq!(
+                    latest.load_indices_by_name("late").await.unwrap()[0].uuid,
+                    current[0].uuid
+                );
+                assert_eq!(assert_matches_a_scan(&latest, "i < 150").await, expected);
+                assert_answers_through(&latest, "late", "i < 150").await;
+            }
+        }
+        if detached {
+            let latest = Dataset::open(dir.as_str()).await.unwrap();
+            assert_eq!(latest.version_id(), dataset.version_id());
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum Republished {
         /// Built and never committed: it covers the fragments it was built over.
@@ -2464,14 +2707,13 @@ pub mod tests {
         Saved,
     }
 
-    /// A zone map segment built before a recorded compaction is committed from
-    /// a fresh handle after it. A staged segment covers the fragments the
-    /// compaction retired, so its rows are scanned whether a cleanup no index
-    /// holds back trimmed the record or not. A saved segment covers the
-    /// compaction's output and, while the record is kept, answers through the
-    /// index. Lookups always match a scan. A saved segment committed after the
-    /// record is trimmed is left out: validating that publication is deferred
-    /// with #9947.
+    /// A zone map segment built before a v0 compaction is committed from a
+    /// fresh handle after it. A staged segment keeps its source coverage and
+    /// can answer through the index while the reuse record is available. If
+    /// cleanup trimmed the record before publication, its rows are scanned.
+    /// A previously registered segment also answers through the index while
+    /// the record is retained. Lookups always match a scan. Validating a saved
+    /// segment committed after the record is trimmed is deferred with #9947.
     #[rstest]
     #[case::staged(Republished::Staged, false)]
     #[case::staged_after_a_trim(Republished::Staged, true)]
@@ -2485,6 +2727,7 @@ pub mod tests {
         let uri = dir.as_str();
         let mut dataset = zone_mapped_table(uri).await;
         let mut segment = stage_zone_map(&mut dataset, "i", "late").await;
+        let build_version = dataset.version_id();
         let saved = matches!(republished, Republished::Saved);
         if saved {
             dataset
@@ -2517,9 +2760,23 @@ pub mod tests {
             .await
             .unwrap();
         let coverage = coverage_of(&load_all_indices(&latest).await.unwrap(), "late");
-        if saved && !trimmed {
+        if !trimmed {
             assert_eq!(coverage, RoaringBitmap::from_iter([compacted]));
             assert_answers_through(&latest, "late", "i < 150").await;
+            if !saved {
+                let indices = latest
+                    .table_view()
+                    .to_table()
+                    .load_index_metadata()
+                    .await
+                    .unwrap();
+                let stored = indices.iter().find(|index| index.name == "late").unwrap();
+                assert_eq!(stored.dataset_version, build_version);
+                assert_eq!(
+                    stored.fragment_bitmap.as_ref(),
+                    Some(&RoaringBitmap::from_iter([0, 1, 2, 3]))
+                );
+            }
         } else {
             assert!(coverage.is_empty(), "{coverage:?}");
             assert_matches_a_scan(&latest, "i < 150").await;
@@ -2682,6 +2939,13 @@ pub mod tests {
     ) {
         let dir = TempStrDir::default();
         let (clone, _, base_id, elsewhere) = Box::pin(relocatable_history(&dir, relocation)).await;
+        let clone = clone
+            .reconfigure(crate::dataset::DatasetRuntimeConfig {
+                base_store_params: HashMap::from([(elsewhere.clone(), Default::default())]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         // Read through the replaced manifest first, so a stale resolution
         // would find the history cached at its old location.
         let recorded = history(&clone).await;

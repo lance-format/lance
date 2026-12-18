@@ -16,6 +16,7 @@ package org.lance.ipc;
 import org.lance.Dataset;
 import org.lance.LanceException;
 import org.lance.LockManager;
+import org.lance.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
@@ -71,6 +72,7 @@ public class AsyncScanner implements AutoCloseable {
               dataset,
               options.getFragmentIds(),
               options.getFragmentSlices(),
+              options.getPhysicalRowAddresses(),
               options.getIndexSegments(),
               options.getColumns(),
               options.getSubstraitFilter(),
@@ -82,6 +84,7 @@ public class AsyncScanner implements AutoCloseable {
               options.getOffset(),
               options.getNearest(),
               options.getFullTextQuery(),
+              options.getFullTextIndexName(),
               options.isPrefilter(),
               options.isWithRowId(),
               options.isWithRowAddress(),
@@ -92,6 +95,7 @@ public class AsyncScanner implements AutoCloseable {
               options.getColumnOrderings(),
               options.isUseScalarIndex(),
               options.getIgnoredScalarIndices(),
+              options.getOrderedIndex().toRustString(),
               options.isFastSearch(),
               options.getSubstraitAggregate(),
               options.isIncludeDeletedRows(),
@@ -106,6 +110,7 @@ public class AsyncScanner implements AutoCloseable {
       Dataset dataset,
       Optional<List<Integer>> fragmentIds,
       Optional<List<FragmentSlice>> fragmentSlices,
+      Optional<byte[]> physicalRowAddresses,
       Optional<List<UUID>> indexSegments,
       Optional<List<String>> columns,
       Optional<ByteBuffer> substraitFilter,
@@ -117,6 +122,7 @@ public class AsyncScanner implements AutoCloseable {
       Optional<Long> offset,
       Optional<Query> query,
       Optional<FullTextQuery> fullTextQuery,
+      Optional<String> fullTextIndexName,
       boolean prefilter,
       boolean withRowId,
       boolean withRowAddress,
@@ -127,6 +133,7 @@ public class AsyncScanner implements AutoCloseable {
       Optional<List<ColumnOrdering>> columnOrderings,
       boolean useScalarIndex,
       Optional<List<String>> ignoredScalarIndices,
+      String orderedIndex,
       boolean fastSearch,
       Optional<ByteBuffer> substraitAggregate,
       boolean includeDeletedRows,
@@ -206,7 +213,9 @@ public class AsyncScanner implements AutoCloseable {
   private native void nativeStartScan(long taskId);
 
   /**
-   * Get schema (synchronous operation).
+   * Get the projected schema synchronously. Dictionary fields expose their value type as in {@link
+   * Dataset#getSchema()}. The reader returned by {@link #scanBatchesAsync()} provides the index
+   * vectors and dictionaries separately.
    *
    * @return the schema
    */
@@ -215,7 +224,7 @@ public class AsyncScanner implements AutoCloseable {
       Preconditions.checkArgument(nativeAsyncScannerHandle != 0, "Scanner is closed");
       try (ArrowSchema ffiSchema = ArrowSchema.allocateNew(allocator)) {
         importFfiSchema(ffiSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiSchema, null);
+        return Utils.fromFfi(ffiSchema, allocator);
       }
     }
   }

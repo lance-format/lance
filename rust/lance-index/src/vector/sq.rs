@@ -137,13 +137,28 @@ impl Quantization for ScalarQuantizer {
     type Metadata = ScalarQuantizationMetadata;
     type Storage = ScalarQuantizationStorage;
 
-    fn build(data: &dyn Array, _: DistanceType, params: &Self::BuildParams) -> Result<Self> {
+    fn build(
+        data: &dyn Array,
+        distance_type: DistanceType,
+        params: &Self::BuildParams,
+    ) -> Result<Self> {
         let fsl = data.as_fixed_size_list_opt().ok_or(Error::index(format!(
             "SQ builder: input is not a FixedSizeList: {}",
             data.data_type()
         )))?;
 
-        let mut quantizer = Self::new(params.num_bits, fsl.value_length() as usize);
+        let dimension = fsl.value_length() as usize;
+        if let Some(model) = &params.model {
+            model.validate_for_build(
+                dimension,
+                &fsl.value_type(),
+                distance_type,
+                params.num_bits,
+            )?;
+            return Ok(model.quantizer());
+        }
+
+        let mut quantizer = Self::new(params.num_bits, dimension);
 
         match fsl.value_type() {
             DataType::Float16 => {
@@ -164,6 +179,14 @@ impl Quantization for ScalarQuantizer {
         }
 
         Ok(quantizer)
+    }
+
+    fn build_precomputed(
+        data: &dyn Array,
+        input_distance_type: DistanceType,
+        params: &Self::BuildParams,
+    ) -> Result<Self> {
+        Self::build(data, input_distance_type, params)
     }
 
     fn retrain(&mut self, data: &dyn Array) -> Result<()> {
@@ -279,7 +302,7 @@ mod tests {
         assert_eq!(sq.bounds().start, float_values[0].to_f64());
         assert_eq!(
             sq.bounds().end,
-            float_values.last().cloned().unwrap().to_f64()
+            float_values.last().copied().unwrap().to_f64()
         );
 
         let sq_code = sq.transform::<Float16Type>(&vectors).unwrap();
@@ -308,7 +331,7 @@ mod tests {
         assert_eq!(sq.bounds().start, float_values[0].to_f64().unwrap());
         assert_eq!(
             sq.bounds().end,
-            float_values.last().cloned().unwrap().to_f64().unwrap()
+            float_values.last().copied().unwrap().to_f64().unwrap()
         );
 
         let sq_code = sq.transform::<Float32Type>(&vectors).unwrap();
@@ -335,7 +358,7 @@ mod tests {
 
         sq.update_bounds::<Float64Type>(&vectors).unwrap();
         assert_eq!(sq.bounds().start, float_values[0]);
-        assert_eq!(sq.bounds().end, float_values.last().cloned().unwrap());
+        assert_eq!(sq.bounds().end, float_values.last().copied().unwrap());
 
         let sq_code = sq.transform::<Float64Type>(&vectors).unwrap();
         let sq_values = sq_code

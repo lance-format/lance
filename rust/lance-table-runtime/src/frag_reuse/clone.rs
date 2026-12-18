@@ -248,13 +248,9 @@ pub async fn relocate_tagged_entry_for_clone(
     // source manifest's `base_paths`.
     let registry = store_registry.clone();
     let content = extract_raw_frag_reuse_content(details, |file| async move {
-        let end = file
-            .offset
-            .checked_add(file.size)
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| {
-                Error::corrupt_file_named("FRI details", "external FRI range overflow")
-            })?;
+        let end = file.offset.checked_add(file.size).ok_or_else(|| {
+            Error::corrupt_file_named("FRI details", "external FRI range overflow")
+        })?;
         let (store, indices_dir) = match entry.base_id {
             None => (None, source_base.clone().join(INDICES_DIR)),
             Some(id) => {
@@ -291,7 +287,7 @@ pub async fn relocate_tagged_entry_for_clone(
         store
             .open(&path)
             .await?
-            .get_range(file.offset as usize..end)
+            .get_range_u64(file.offset..end)
             .await
             .map_err(Error::from)
     })
@@ -362,6 +358,8 @@ pub async fn relocate_tagged_entry_for_clone(
             files: entry.files.clone(),
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         },
         spilled,
     ))
@@ -384,6 +382,19 @@ pub async fn collect_tagged_row_map_paths(
     dataset: &Table,
     entry: &IndexMetadata,
 ) -> lance_core::Result<Vec<(String, Path)>> {
+    Ok(collect_tagged_row_map_sources(dataset, entry)
+        .await?
+        .into_iter()
+        .map(|(relative, root, _)| (relative, root))
+        .collect())
+}
+
+/// Collect row-map copy paths with the source base IDs for store resolution.
+#[doc(hidden)]
+pub async fn collect_tagged_row_map_sources(
+    dataset: &Table,
+    entry: &IndexMetadata,
+) -> lance_core::Result<Vec<(String, Path, Option<u32>)>> {
     let ledger = decode_frag_reuse_ledger(dataset, entry).await?;
     if ledger.has_unsupported_transitions() {
         return Err(Error::not_supported(
@@ -421,8 +432,8 @@ pub async fn collect_tagged_row_map_paths(
             .join(FRAG_REUSE_DIR)
             .join(reference.map_id.as_str());
         let mut mapping_size = None;
-        // Deep clone copies these paths through the source table's store.
-        let mut stream = dataset.state.object_store.read_dir_all(&map_dir, None);
+        let store = dataset.object_store(reference.base_id).await?;
+        let mut stream = store.read_dir_all(&map_dir, None);
         loop {
             match stream.try_next().await {
                 Ok(Some(meta)) => {
@@ -443,6 +454,7 @@ pub async fn collect_tagged_row_map_paths(
                     paths.push((
                         format!("{FRAG_REUSE_DIR}/{}/{relative}", reference.map_id),
                         base_root.clone(),
+                        reference.base_id,
                     ));
                 }
                 Ok(None) => break,

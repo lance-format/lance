@@ -16,7 +16,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ::tracing::{Span, field::Empty, instrument};
-use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, Stream};
@@ -24,6 +23,7 @@ use futures::{StreamExt, TryStreamExt, future, stream::BoxStream};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::error::LanceOptionExt;
 use lance_core::utils::parse::{parse_env_as_bool, str_is_truthy};
+use lance_derive::async_trait;
 use list_retry::ListRetryStream;
 use object_store::DynObjectStore;
 use object_store::ObjectStoreExt as OSObjectStoreExt;
@@ -43,15 +43,27 @@ use url::Url;
 
 use super::local::LocalObjectReader;
 #[cfg(target_os = "linux")]
+use crate::direct::DirectObjectReader;
+#[cfg(target_os = "linux")]
 use crate::uring::{UringCurrentThreadReader, UringReader};
 pub mod copy_diagnostics;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 pub(crate) mod dynamic_credentials;
-#[cfg(any(feature = "oss", feature = "huggingface", feature = "tos"))]
+#[cfg(any(
+    feature = "oss",
+    feature = "huggingface",
+    feature = "tos",
+    feature = "tencent"
+))]
 pub(crate) mod dynamic_opendal;
 use copy_diagnostics::{CopyDiagnostics, CopyOperation, CopyOperationObserver};
+#[cfg(any(feature = "aws", feature = "gcp"))]
+mod directory_markers;
 pub(crate) mod hf_throttle;
 mod list_retry;
+mod local_mount;
+#[doc(hidden)]
+pub use local_mount::supports_local_manifest_lock;
 #[cfg(unix)]
 mod local_mutation;
 #[cfg(unix)]
@@ -73,7 +85,18 @@ pub(crate) mod opendal_store;
 pub mod providers;
 pub(crate) mod read_dir;
 pub mod storage_options;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "aws",
+        feature = "azure",
+        feature = "gcp",
+        feature = "oss",
+        feature = "huggingface",
+        feature = "tos",
+        feature = "tencent",
+    )
+))]
 pub(crate) mod test_utils;
 pub mod throttle;
 mod tracing;
@@ -90,6 +113,16 @@ use local_staging::{LocalStagingPaths, remove_local_staging_file};
 #[derive(Clone)]
 struct DecodedFileNames {
     encode_for_read: bool,
+}
+
+/// Keep body retries at the reader boundary, where response metadata is checked.
+#[derive(Clone)]
+pub(crate) struct SnapshotGet;
+
+/// Whether an ETag can identify one generation in a conditional read.
+#[doc(hidden)]
+pub fn strong_etag(etag: &str) -> bool {
+    !etag.is_empty() && etag != "*" && !etag.starts_with("W/")
 }
 
 /// Rewrite the listed files of `dir` to locations that reopen them.
@@ -118,6 +151,8 @@ fn restore_file_locations(result: &mut ListResult, dir: &Path) {
 pub const DEFAULT_LOCAL_IO_PARALLELISM: usize = 8;
 // Cloud disks often need many many threads to saturate the network
 pub const DEFAULT_CLOUD_IO_PARALLELISM: usize = 64;
+
+const LIST_MAX_RETRIES: usize = 5;
 
 /// State observed for one bulk copy. Streamed byte counts advance after the
 /// destination writer accepts a chunk, which may still be buffered locally.
@@ -166,6 +201,15 @@ const DEFAULT_LOCAL_BLOCK_SIZE: usize = 4 * 1024; // 4KB block size
     feature = "goosefs",
 ))]
 const DEFAULT_CLOUD_BLOCK_SIZE: usize = 64 * 1024; // 64KB block size
+
+/// Minimum IOP size for `file+direct://` stores, so that a data page up to this
+/// size is read as a single zero-copy read instead of being split.
+///
+/// A page is about as large as the arrays the writer hands a column: file
+/// format 2.0 splits them at `max_page_bytes` (32 MiB by default), while
+/// 2.1 and later produced 64 MiB pages from 64 MiB write batches. 64 MiB covers
+/// what we observed; larger pages are split as on any other store.
+pub const DIRECT_IO_MIN_IOP_SIZE: u64 = 64 * 1024 * 1024;
 
 pub static DEFAULT_MAX_IOP_SIZE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
     std::env::var("LANCE_MAX_IOP_SIZE")
@@ -258,6 +302,31 @@ pub(crate) fn canonicalize_local_io_result(
     }
 }
 
+/// A permission denial returned by a backend deleting one specific object.
+/// Bulk request errors must never be wrapped in this type.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct DeletePermissionDenied(object_store::Error);
+
+impl std::fmt::Display for DeletePermissionDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for DeletePermissionDenied {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn delete_permission_denied(location: &Path, error: object_store::Error) -> object_store::Error {
+    object_store::Error::PermissionDenied {
+        path: location.to_string(),
+        source: Box::new(DeletePermissionDenied(error)),
+    }
+}
+
 /// Preserve "already gone" across the stream's error type.
 ///
 /// An absent staging file is the outcome the caller wanted, but the generic
@@ -327,6 +396,12 @@ enum MutationBackend {
         external_tag_coordination: bool,
     },
     ETag,
+    Memory,
+    // Requires Lance's transport: a custom connector could replay a write below the SDK guard.
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    SinglePutGeneration {
+        use_version_id: bool,
+    },
     #[cfg(feature = "aws")]
     OpenDalS3,
 }
@@ -343,14 +418,24 @@ pub struct ObjectStore {
     // A capability belongs to the selected physical backend. Public callers
     // can replace `inner` on a clone, in which case the capability no longer applies.
     mutation_backend: Option<(MutationBackend, std::sync::Weak<dyn OSObjectStore>)>,
+    // Set by the provider that constructs the OpenDAL adapter. Keep it bound
+    // to the inner store so a caller replacing `inner` cannot inherit it.
+    opendal_path_encoding: Option<std::sync::Weak<dyn OSObjectStore>>,
     // Bind the provider's commit policy to the selected inner store as well.
     commit_handler_type: Option<(CommitHandlerType, std::sync::Weak<dyn OSObjectStore>)>,
+    // Preserve provenance through known store layers. A custom provider can
+    // replace `inner` directly without clearing the native S3 lister.
+    native_s3_lister_backend: Option<std::sync::Weak<dyn OSObjectStore>>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
+    // A delete-only view of marker keys, bound to the selected physical store.
+    // It passes through the same wrappers as file operations.
+    directory_store: Option<(Arc<dyn OSObjectStore>, std::sync::Weak<dyn OSObjectStore>)>,
     // Whether local writes sync file data and directory entries before returning.
     local_fsync: bool,
     scheme: String,
     block_size: usize,
+    has_explicit_block_size: bool,
     max_iop_size: u64,
     /// Whether to use constant size upload parts for multipart uploads. This
     /// is only necessary for Cloudflare R2.
@@ -436,6 +521,24 @@ pub trait WrappingObjectStore: std::fmt::Debug + Send + Sync {
     /// store being wrapped.
     fn wrap(&self, store_prefix: &str, original: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore>;
 
+    /// Wrap the provider's directory-removal view, when available.
+    ///
+    /// Lance uses the returned view for single-path deletes through
+    /// [`OSObjectStore::delete_stream`]. The supplied view interprets each path
+    /// as a directory marker and applies the provider's path encoding.
+    ///
+    /// The default calls [`Self::wrap`] so existing path rewrites, access checks,
+    /// and metrics also apply to marker cleanup. For example, a mirror can use
+    /// a directory-removal capability on its secondary and forward the primary
+    /// delete through `directory_store`.
+    fn wrap_directory_removal(
+        &self,
+        store_prefix: &str,
+        directory_store: Arc<dyn OSObjectStore>,
+    ) -> Arc<dyn OSObjectStore> {
+        self.wrap(store_prefix, directory_store)
+    }
+
     /// Wrap a store used to read mutable, externally owned blob payloads.
     ///
     /// The default retains `wrapped`, including authorization and observation.
@@ -520,6 +623,18 @@ impl WrappingObjectStore for ChainedWrappingObjectStore {
         self.wrappers
             .iter()
             .fold(original, |acc, wrapper| wrapper.wrap(store_prefix, acc))
+    }
+
+    fn wrap_directory_removal(
+        &self,
+        store_prefix: &str,
+        directory_store: Arc<dyn OSObjectStore>,
+    ) -> Arc<dyn OSObjectStore> {
+        self.wrappers
+            .iter()
+            .fold(directory_store, |store, wrapper| {
+                wrapper.wrap_directory_removal(store_prefix, store)
+            })
     }
 
     fn wrap_with_external_blobs(
@@ -884,9 +999,11 @@ fn local_path_to_url(str_path: &str) -> Result<Url> {
     })
 }
 
+/// Default Hugging Face revision when neither the URL nor storage options specify one.
+pub(crate) const HF_DEFAULT_REVISION: &str = "main";
+
 /// Repository type prefixes accepted by Hugging Face URLs, mapped to the
 /// singular names OpenDAL expects.
-#[cfg(feature = "huggingface")]
 const HF_REPO_TYPE_PREFIXES: [(&str, &str); 8] = [
     ("datasets", "dataset"),
     ("dataset", "dataset"),
@@ -913,7 +1030,6 @@ pub(crate) fn is_hf_repo_type_prefix(host: &str) -> bool {
 /// accepted. The legacy `hf://<owner>/<repo>/<path>` form is accepted and
 /// treated as a model repository. Only the repository segment is split on `@`,
 /// so an `@` in the path remains part of the path.
-#[cfg(feature = "huggingface")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedHfUrl {
     pub repo_type: String,
@@ -922,7 +1038,6 @@ pub(crate) struct ParsedHfUrl {
     pub relative_path: String,
 }
 
-#[cfg(feature = "huggingface")]
 pub(crate) fn parse_hf_url(url: &Url) -> Result<ParsedHfUrl> {
     let host = url.host_str().ok_or_else(|| {
         Error::invalid_input("Huggingface URL must contain a repository type or owner")
@@ -995,7 +1110,6 @@ pub(crate) fn parse_hf_url(url: &Url) -> Result<ParsedHfUrl> {
 /// Reject revisions that cannot be represented unambiguously in an `hf://`
 /// path. A revision that needs a slash or URL escaping can still be selected
 /// with the `hf_revision` or `revision` storage option.
-#[cfg(feature = "huggingface")]
 fn validate_hf_url_revision(revision: &str) -> Result<()> {
     if revision.is_empty() {
         return Err(Error::invalid_input(
@@ -1013,7 +1127,6 @@ fn validate_hf_url_revision(revision: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "huggingface")]
 pub(crate) fn validate_hf_revision_option(key: &str, revision: &str) -> Result<()> {
     if revision.is_empty() || revision.chars().all(char::is_whitespace) {
         return Err(Error::invalid_input(format!(
@@ -1030,7 +1143,6 @@ pub(crate) fn validate_hf_revision_option(key: &str, revision: &str) -> Result<(
 
 /// The revision selected for one `hf://` base, or the option that contradicts
 /// a revision in the URL.
-#[cfg(feature = "huggingface")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HfRevisionResolution {
     Selected(Option<String>),
@@ -1048,7 +1160,6 @@ pub(crate) enum HfRevisionResolution {
 /// reported as a conflict so a pin cannot silently change. Without a URL
 /// revision, `hf_revision` keeps precedence over `revision`, matching the
 /// documented option aliases.
-#[cfg(feature = "huggingface")]
 pub(crate) fn resolve_hf_revision_inner(
     url_revision: Option<&str>,
     storage_options: Option<&HashMap<String, String>>,
@@ -1085,7 +1196,6 @@ pub(crate) fn resolve_hf_revision_inner(
     ))
 }
 
-#[cfg(feature = "huggingface")]
 pub(crate) fn resolve_hf_revision(
     url_revision: Option<&str>,
     storage_options: Option<&HashMap<String, String>>,
@@ -1100,6 +1210,147 @@ pub(crate) fn resolve_hf_revision(
             "Huggingface storage option {key}={option_revision:?} conflicts with revision {url_revision:?} in the URL"
         ))),
     }
+}
+
+fn hf_storage_authority(
+    parsed: &ParsedHfUrl,
+    storage_options: Option<&HashMap<String, String>>,
+) -> Result<String> {
+    if parsed.repo_type == "bucket" {
+        return Ok(format!("bucket/{}", parsed.repo_id));
+    }
+    let revision = resolve_hf_revision(parsed.revision.as_deref(), storage_options)?;
+    Ok(format!(
+        "{}/{}@{}",
+        parsed.repo_type,
+        parsed.repo_id,
+        revision.as_deref().unwrap_or(HF_DEFAULT_REVISION)
+    ))
+}
+
+/// Returns true if `uri` targets local filesystem storage.
+#[doc(hidden)]
+pub fn is_local_storage_uri(uri: &str) -> Result<bool> {
+    let url = uri_to_url(uri)?;
+    Ok(matches!(
+        url.scheme(),
+        "file" | "file-object-store" | "file+uring" | "file+direct"
+    ))
+}
+
+/// Map equivalent storage scheme aliases to one canonical scheme for authority comparison.
+#[doc(hidden)]
+pub fn canonical_storage_scheme(scheme: &str) -> &str {
+    match scheme {
+        "file" | "file-object-store" | "file+uring" | "file+direct" => "file",
+        "s3+ddb" => "s3",
+        "cosn" => "cos",
+        other => other,
+    }
+}
+
+/// Normalize a storage URI into `(canonical_scheme, authority, path)` for
+/// store-boundary and prefix-grant matching.
+#[doc(hidden)]
+pub fn normalized_storage_location(
+    uri: &str,
+    storage_options: Option<&HashMap<String, String>>,
+) -> Result<(String, String, Path)> {
+    storage_location_from_url(&uri_to_url(uri)?, storage_options)
+}
+
+fn storage_location_from_url(
+    url: &Url,
+    storage_options: Option<&HashMap<String, String>>,
+) -> Result<(String, String, Path)> {
+    let scheme = canonical_storage_scheme(url.scheme()).to_string();
+    match scheme.as_str() {
+        "file" => {
+            let path = Path::from_url_path(url.path()).map_err(|e| {
+                Error::invalid_input(format!("Invalid path in URL '{}': {}", url.path(), e))
+            })?;
+            Ok((scheme, String::new(), path))
+        }
+        "memory" => {
+            let mut output = String::new();
+            if let Some(domain) = url.domain() {
+                output.push_str(domain);
+            }
+            output.push_str(url.path());
+            Ok((scheme, String::new(), Path::from(output)))
+        }
+        "hf" => {
+            let parsed = parse_hf_url(url)?;
+            let authority = hf_storage_authority(&parsed, storage_options)?;
+            let path = Path::from_url_path(&parsed.relative_path).map_err(|_| {
+                Error::invalid_input(format!("Invalid path in Huggingface URL: {}", url.path()))
+            })?;
+            Ok((scheme, authority, path))
+        }
+        _ => {
+            let authority = url.authority().to_ascii_lowercase();
+            let path = Path::from_url_path(url.path()).map_err(|e| {
+                Error::invalid_input(format!("Invalid path in URL '{}': {}", url.path(), e))
+            })?;
+            Ok((scheme, authority, path))
+        }
+    }
+}
+
+/// Returns true if `target_uri` belongs to the same storage authority as
+/// `primary_uri` (same canonical scheme and normalized authority/bucket/repo+revision).
+#[doc(hidden)]
+pub fn is_same_storage_authority(
+    primary_uri: &str,
+    primary_options: Option<&HashMap<String, String>>,
+    target_uri: &str,
+) -> Result<bool> {
+    let (primary_scheme, primary_authority, _) =
+        normalized_storage_location(primary_uri, primary_options)?;
+    let (target_scheme, target_authority, _) = normalized_storage_location(target_uri, None)?;
+    Ok(primary_scheme == target_scheme && primary_authority == target_authority)
+}
+
+/// A registered read base can inherit an explicit primary revision option
+/// when its Hugging Face URI does not specify a revision. URI pins and
+/// independent prefix grants keep their own revision identity.
+#[doc(hidden)]
+pub fn is_same_registered_base_authority(
+    primary_uri: &str,
+    primary_options: Option<&HashMap<String, String>>,
+    base_uri: &str,
+) -> Result<bool> {
+    let base_url = uri_to_url(base_uri)?;
+    let base_options = if base_url.scheme() == "hf" && parse_hf_url(&base_url)?.revision.is_none() {
+        primary_options
+    } else {
+        None
+    };
+    let (primary_scheme, primary_authority, _) =
+        normalized_storage_location(primary_uri, primary_options)?;
+    let (base_scheme, base_authority, _) = storage_location_from_url(&base_url, base_options)?;
+    Ok(primary_scheme == base_scheme && primary_authority == base_authority)
+}
+
+/// If `grant_prefix` authorizes `target_uri` (same canonical scheme and
+/// authority, and `target_uri`'s path is under `grant_prefix`'s path), returns
+/// a specificity score (higher means a more specific prefix).
+#[doc(hidden)]
+pub fn storage_prefix_match(grant_prefix: &str, target_uri: &str) -> Result<Option<usize>> {
+    let (grant_scheme, grant_authority, grant_path) =
+        normalized_storage_location(grant_prefix, None)?;
+    let (target_scheme, target_authority, target_path) =
+        normalized_storage_location(target_uri, None)?;
+    if grant_scheme != target_scheme || grant_authority != target_authority {
+        return Ok(None);
+    }
+    if grant_path.as_ref().is_empty() {
+        return Ok(Some(1));
+    }
+    if target_path.prefix_matches(&grant_path) {
+        return Ok(Some(grant_path.parts().count() + 1));
+    }
+    Ok(None)
 }
 
 impl ObjectStore {
@@ -1124,7 +1375,7 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, true).await
+        Self::from_uri_and_params_impl(registry, uri, params, true, false).await
     }
 
     /// Parse a URI and build a fresh object store outside the registry cache.
@@ -1137,7 +1388,28 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, false).await
+        Self::from_uri_and_params_impl(registry, uri, params, false, false).await
+    }
+
+    /// Parse a URI for an authorized table or base read, keeping mutable remote
+    /// revisions (such as unpinned Hugging Face stores) pinned across refreshes.
+    #[doc(hidden)]
+    pub async fn from_uri_and_params_for_authorized_read(
+        registry: Arc<ObjectStoreRegistry>,
+        uri: &str,
+        params: &ObjectStoreParams,
+    ) -> Result<(Arc<Self>, Path)> {
+        Self::from_uri_and_params_impl(registry, uri, params, true, true).await
+    }
+
+    /// Uncached variant of [`Self::from_uri_and_params_for_authorized_read`].
+    #[doc(hidden)]
+    pub async fn from_uri_and_params_for_authorized_read_uncached(
+        registry: Arc<ObjectStoreRegistry>,
+        uri: &str,
+        params: &ObjectStoreParams,
+    ) -> Result<(Arc<Self>, Path)> {
+        Self::from_uri_and_params_impl(registry, uri, params, false, true).await
     }
 
     async fn from_uri_and_params_impl(
@@ -1145,6 +1417,7 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
         use_registry_cache: bool,
+        authorized_read: bool,
     ) -> Result<(Arc<Self>, Path)> {
         #[allow(deprecated)]
         if let Some((store, path)) = params.object_store.as_ref() {
@@ -1171,16 +1444,21 @@ impl ObjectStore {
             // Always wrap with IO tracking
             let tracked_store = io_tracker.wrap("", inner);
 
+            let resolved_block_size = params.resolved_block_size()?;
             let store = Self {
                 inner: tracked_store,
                 external_blob_inner,
                 _external_blob_origin: None,
                 mutation_backend: None,
+                opendal_path_encoding: None,
                 commit_handler_type: None,
+                native_s3_lister_backend: None,
                 local_dir_operations: None,
+                directory_store: None,
                 local_fsync: false,
                 scheme: path.scheme().to_string(),
-                block_size: params.resolved_block_size()?.unwrap_or(64 * 1024),
+                block_size: resolved_block_size.unwrap_or(64 * 1024),
+                has_explicit_block_size: resolved_block_size.is_some(),
                 max_iop_size: *DEFAULT_MAX_IOP_SIZE,
                 use_constant_size_upload_parts: params.use_constant_size_upload_parts,
                 list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or_default(),
@@ -1197,10 +1475,19 @@ impl ObjectStore {
         }
         let url = uri_to_url(uri)?;
 
-        let store = if use_registry_cache {
-            registry.get_store(url.clone(), params).await?
-        } else {
-            registry.new_store(url.clone(), params).await?
+        let store = match (use_registry_cache, authorized_read) {
+            (true, false) => registry.get_store(url.clone(), params).await?,
+            (false, false) => registry.new_store(url.clone(), params).await?,
+            (true, true) => {
+                registry
+                    .get_store_for_authorized_read(url.clone(), params)
+                    .await?
+            }
+            (false, true) => {
+                registry
+                    .new_store_for_authorized_read(url.clone(), params)
+                    .await?
+            }
         };
         // We know the scheme is valid if we got a store back.
         let provider = registry.get_provider(url.scheme()).expect_ok()?;
@@ -1285,7 +1572,7 @@ impl ObjectStore {
 
     /// Returns true if the object store pointed to a local file system.
     pub fn is_local(&self) -> bool {
-        self.scheme == "file" || self.scheme == "file+uring"
+        self.scheme == "file" || self.scheme == "file+uring" || self.scheme == "file+direct"
     }
 
     /// Returns true when object paths directly encode absolute local filesystem paths.
@@ -1294,6 +1581,17 @@ impl ObjectStore {
     /// their inner object-store implementation instead of direct filesystem access.
     pub fn has_direct_local_paths(&self) -> bool {
         self.has_absolute_local_mapping() && self.is_local() && !self.has_wrapper()
+    }
+
+    /// File durability policy for an unwrapped native store with absolute paths.
+    #[doc(hidden)]
+    pub fn native_initial_manifest_fsync(&self) -> Option<bool> {
+        (self.has_absolute_local_mapping()
+            && matches!(
+                self.selected_mutation_backend(),
+                Some(MutationBackend::Local { .. })
+            ))
+        .then_some(self.local_fsync)
     }
 
     fn has_absolute_local_mapping(&self) -> bool {
@@ -1333,7 +1631,7 @@ impl ObjectStore {
         path: &Path,
     ) -> object_store::Result<Option<(Bytes, object_store::UpdateVersion)>> {
         let if_match: Option<String> = match self.selected_mutation_backend() {
-            Some(MutationBackend::ETag) => None,
+            Some(MutationBackend::ETag | MutationBackend::Memory) => None,
             #[cfg(feature = "aws")]
             Some(MutationBackend::OpenDalS3) => {
                 // The OpenDAL bridge can obtain metadata and bytes in separate
@@ -1351,6 +1649,45 @@ impl ObjectStore {
             }
             _ => return Ok(None),
         };
+        self.read_update_version(path, if_match).await.map(Some)
+    }
+
+    /// Read a document with a per-write generation for [Self::replace_if_current].
+    /// Returns `None` when a backend can reuse a validator for identical writes.
+    pub async fn read_for_generation_update(
+        &self,
+        path: &Path,
+    ) -> object_store::Result<Option<(Bytes, object_store::UpdateVersion)>> {
+        let use_version_id = match self.selected_mutation_backend() {
+            Some(MutationBackend::Memory) => false,
+            #[cfg(any(feature = "gcp", feature = "azure"))]
+            Some(MutationBackend::SinglePutGeneration { use_version_id }) => use_version_id,
+            _ => return Ok(None),
+        };
+        let (bytes, version) = self.read_update_version(path, None).await?;
+        let valid = if use_version_id {
+            version
+                .version
+                .as_deref()
+                .and_then(|s| s.parse::<std::num::NonZeroU64>().ok())
+                .is_some()
+        } else {
+            version.e_tag.as_deref().is_some_and(strong_etag)
+        };
+        if !valid {
+            return Err(object_store::Error::Generic {
+                store: "ObjectStore",
+                source: format!("missing or invalid generation for {path}").into(),
+            });
+        }
+        Ok(Some((bytes, version)))
+    }
+
+    async fn read_update_version(
+        &self,
+        path: &Path,
+        if_match: Option<String>,
+    ) -> object_store::Result<(Bytes, object_store::UpdateVersion)> {
         let options = object_store::GetOptions {
             if_match: if_match.clone(),
             ..Default::default()
@@ -1380,13 +1717,13 @@ impl ObjectStore {
                 source: format!("missing ETag for conditional update of {path}").into(),
             });
         }
-        Ok(Some((
+        Ok((
             bytes,
             object_store::UpdateVersion {
                 e_tag: meta.e_tag,
                 version: meta.version,
             },
-        )))
+        ))
     }
 
     /// Replace a document using the validator from [Self::read_for_update].
@@ -1399,6 +1736,24 @@ impl ObjectStore {
         version: object_store::UpdateVersion,
     ) -> object_store::Result<WriteResult> {
         let options = object_store::PutOptions::from(PutMode::Update(version));
+        #[cfg(any(feature = "gcp", feature = "azure"))]
+        if matches!(
+            self.selected_mutation_backend(),
+            Some(MutationBackend::SinglePutGeneration { .. })
+        ) {
+            // Multipart completion need not implement the single PUT's precondition.
+            let limit = crate::object_writer::initial_upload_size();
+            if payload.content_length() > limit {
+                return Err(object_store::Error::NotSupported {
+                    source: format!("conditional replacement of {path} exceeds the single PUT threshold of {limit} bytes").into(),
+                });
+            }
+            let mut options = options;
+            options
+                .extensions
+                .insert(throttle::GenerationPut::default());
+            return self.put_payload_opts(path, payload, options).await;
+        }
         #[cfg(feature = "aws")]
         if matches!(self.scheme(), "s3" | "s3+ddb") && self.selected_mutation_backend().is_some() {
             let mut options = options;
@@ -1458,11 +1813,61 @@ impl ObjectStore {
         Ok(None)
     }
 
+    /// Resolve a local reference even when its final components do not exist.
+    /// A dangling symlink has no proven physical identity.
+    #[doc(hidden)]
+    pub async fn resolve_local_reference(&self, path: &Path) -> Result<Option<PathBuf>> {
+        let local = if let Some(operations) = &self.local_dir_operations {
+            operations.directory_to_filesystem(path)?
+        } else if self.has_absolute_local_mapping() {
+            PathBuf::from(super::local::to_local_path(path))
+        } else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || {
+            for ancestor in local.ancestors() {
+                match ancestor.canonicalize() {
+                    Ok(root) if ancestor == local => return Ok(Some(root)),
+                    Ok(root) => {
+                        let suffix = local.strip_prefix(ancestor).unwrap();
+                        if suffix
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                        {
+                            return Ok(Some(root.join(suffix)));
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        // canonicalize follows links. Only peel off a component
+                        // when the directory entry itself is absent.
+                        match ancestor.symlink_metadata() {
+                            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                            Ok(_) => return Ok(None),
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| Error::io(format!("Failed to resolve local reference {path}: {e}")))?
+    }
+
     pub fn is_cloud(&self) -> bool {
         if self.is_local() || self.scheme == "memory" || self.scheme == "shared-memory" {
             return false;
         }
         true
+    }
+
+    /// Whether reads from this store use direct I/O (`file+direct://`): each
+    /// read is one `O_DIRECT` read returned as a zero-copy buffer, so
+    /// splitting a request into smaller reads only adds a reassembly copy.
+    pub fn is_direct_io(&self) -> bool {
+        self.scheme == "file+direct"
     }
 
     /// Whether this object store prefers the lite scheduler.
@@ -1481,6 +1886,10 @@ impl ObjectStore {
         self.block_size
     }
 
+    pub(crate) fn has_explicit_block_size(&self) -> bool {
+        self.has_explicit_block_size
+    }
+
     /// Bytes one multipart upload of `total_bytes` to this store can hold in
     /// memory at once. See [`crate::object_writer::upload_memory_bound_bytes`].
     pub fn upload_memory_bound_bytes(&self, total_bytes: u64) -> u64 {
@@ -1494,6 +1903,13 @@ impl ObjectStore {
         self.max_iop_size
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_max_iop_size_for_test(&self, max_iop_size: u64) -> Self {
+        let mut cloned = self.clone();
+        cloned.max_iop_size = max_iop_size;
+        cloned
+    }
+
     /// Return this store with a different block-size hint.
     ///
     /// The backing object store and I/O tracker are shared. Only the block size
@@ -1501,6 +1917,7 @@ impl ObjectStore {
     pub fn with_block_size(&self, block_size: usize) -> Self {
         let mut cloned = self.clone();
         cloned.block_size = block_size;
+        cloned.has_explicit_block_size = true;
         cloned
     }
 
@@ -1532,6 +1949,29 @@ impl ObjectStore {
         Ok(self)
     }
 
+    /// Return this store with `lister` serving [`Self::read_dir_page`].
+    ///
+    /// `lister` must list the same objects as [`Self::inner`], through the backend's native
+    /// paging API. Directory pages are then pushed down to the backend instead of listing
+    /// the whole directory to page through it. [`Self::try_new`] cannot tell whether a
+    /// type-erased store can page natively, so providers outside this crate attach the lister
+    /// here. A wrapper the registry applies later wraps the lister along with `inner`.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use lance_io::object_store::ObjectStore;
+    /// use object_store::list::PaginatedListStore;
+    ///
+    /// fn with_native_paging(store: ObjectStore, lister: Arc<dyn PaginatedListStore>) -> ObjectStore {
+    ///     store.with_paginated_lister(lister)
+    /// }
+    /// ```
+    pub fn with_paginated_lister(mut self, lister: Arc<dyn PaginatedListStore>) -> Self {
+        self.paginated_lister = Some(lister);
+        self
+    }
+
     /// The amount of parallelism to use for I/O operations, always at least 1.
     ///
     /// The first call fixes the limit for this store and its clones. Without an
@@ -1542,7 +1982,21 @@ impl ObjectStore {
     pub fn io_parallelism(&self) -> usize {
         self.io_parallelism
             .override_value()
-            .unwrap_or(self.io_parallelism.default)
+            .unwrap_or(self.default_io_parallelism())
+    }
+
+    /// Return the provider's default I/O parallelism before store and environment overrides.
+    ///
+    /// ```
+    /// # use lance_io::object_store::{ObjectStore, DEFAULT_LOCAL_IO_PARALLELISM};
+    /// assert_eq!(ObjectStore::local().default_io_parallelism(), DEFAULT_LOCAL_IO_PARALLELISM);
+    /// ```
+    pub fn default_io_parallelism(&self) -> usize {
+        self.io_parallelism.default
+    }
+
+    pub(crate) fn has_explicit_io_parallelism(&self) -> bool {
+        self.io_parallelism.override_value().is_some()
     }
 
     pub(crate) fn scheduler_error_mode(&self) -> SchedulerErrorMode {
@@ -1604,22 +2058,91 @@ impl ObjectStore {
         self.io_tracker.incremental_stats()
     }
 
-    /// Apply a [`WrappingObjectStore`] to both `inner` and `paginated_lister` together.
+    /// Whether the backing adapter percent-decodes path parts for storage.
     ///
-    /// Keeps both halves in sync: a wrapper returning `None` from
-    /// [`WrappingObjectStore::wrap_paginated`] clears the lister so that
-    /// [`Self::read_dir_page`] falls back through the (already-wrapped) `inner`.
+    /// This follows the selected OpenDAL implementation through Lance wrappers
+    /// and is independent of the store URI scheme.
+    #[doc(hidden)]
+    pub fn uses_opendal_path_encoding(&self) -> bool {
+        self.opendal_path_encoding
+            .as_ref()
+            .is_some_and(|inner| inner.ptr_eq(&Arc::downgrade(&self.inner)))
+    }
+
+    /// Returns the key used by this adapter for comparisons within the same store.
+    /// OpenDAL may accept multiple request paths for the same object.
+    #[doc(hidden)]
+    pub fn object_key<'a>(&self, path: &'a Path) -> Cow<'a, str> {
+        let raw = path.as_ref();
+        #[cfg(any(
+            feature = "aws",
+            feature = "gcp",
+            feature = "azure",
+            feature = "oss",
+            feature = "tencent",
+            feature = "huggingface",
+            feature = "tos",
+            feature = "goosefs",
+        ))]
+        if self.uses_opendal_path_encoding() && (raw.contains('%') || raw.trim() != raw) {
+            return Cow::Owned(opendal::raw::normalize_path(
+                &opendal::raw::percent_decode_path(raw),
+            ));
+        }
+        Cow::Borrowed(raw)
+    }
+
+    fn set_opendal_path_encoding(&mut self, uses_opendal_path_encoding: bool) {
+        self.opendal_path_encoding =
+            uses_opendal_path_encoding.then(|| Arc::downgrade(&self.inner));
+    }
+
+    fn selected_directory_store(&self) -> Option<Arc<dyn OSObjectStore>> {
+        self.directory_store.as_ref().and_then(|(store, backend)| {
+            backend
+                .ptr_eq(&Arc::downgrade(&self.inner))
+                .then(|| store.clone())
+        })
+    }
+
+    fn set_directory_store(&mut self, store: Option<Arc<dyn OSObjectStore>>) {
+        self.directory_store = store.map(|store| (store, Arc::downgrade(&self.inner)));
+    }
+
+    fn has_native_s3_lister(&self) -> bool {
+        self.native_s3_lister_backend
+            .as_ref()
+            .is_some_and(|inner| inner.ptr_eq(&Arc::downgrade(&self.inner)))
+    }
+
+    fn set_native_s3_lister(&mut self, native_s3_lister_backend: bool) {
+        self.native_s3_lister_backend =
+            native_s3_lister_backend.then(|| Arc::downgrade(&self.inner));
+    }
+
+    /// Apply a [`WrappingObjectStore`] to the file, external-blob, directory-removal,
+    /// and paginated listing views.
+    ///
+    /// If [`WrappingObjectStore::wrap_paginated`] returns `None`,
+    /// [`Self::read_dir_page`] falls back to the wrapped store.
     pub fn apply_wrapper(&mut self, wrapper: &dyn WrappingObjectStore) {
+        let uses_opendal_path_encoding = self.uses_opendal_path_encoding();
         let commit_handler_type = self.commit_handler_type();
+        let native_s3_lister_backend = self.has_native_s3_lister();
         let external = self
             .external_blob_inner
             .as_ref()
             .map(|external| &external.inner)
             .unwrap_or(&self.inner)
             .clone();
+        let directory_store = self
+            .selected_directory_store()
+            .map(|store| wrapper.wrap_directory_removal(&self.store_prefix, store));
         let (inner, external) =
             wrapper.wrap_with_external_blobs(&self.store_prefix, self.inner.clone(), external);
         self.inner = inner;
+        self.set_directory_store(directory_store);
+        self.set_opendal_path_encoding(uses_opendal_path_encoding);
         self.commit_handler_type =
             commit_handler_type.map(|kind| (kind, Arc::downgrade(&self.inner)));
         self.external_blob_inner = Some(ExternalBlobStore::new(external));
@@ -1627,6 +2150,7 @@ impl ObjectStore {
             .paginated_lister
             .take()
             .and_then(|lister| wrapper.wrap_paginated(&self.store_prefix, lister));
+        self.set_native_s3_lister(native_s3_lister_backend && self.paginated_lister.is_some());
     }
 
     /// Derive an external-blob read view without reopening the provider.
@@ -1657,6 +2181,7 @@ impl ObjectStore {
         }
         let mut store = self.as_ref().clone();
         store.inner = external.inner.clone();
+        store.set_opendal_path_encoding(self.uses_opendal_path_encoding());
         store.paginated_lister = None;
         store.external_blob_inner = None;
         store._external_blob_origin = Some(self.clone());
@@ -1670,13 +2195,49 @@ impl ObjectStore {
     /// Parameters
     /// - ``path``: Absolute path to the file.
     pub async fn open(&self, path: &Path) -> Result<Box<dyn Reader>> {
+        self.open_range_reader(path, None).await
+    }
+
+    /// Open a reader that can fetch individual ranges even for small files.
+    ///
+    /// `known_size` is the file length in bytes. Pass `Some` to use a stored
+    /// length without checking it against the object. With `None`, the reader
+    /// looks up the length when it needs it.
+    ///
+    /// Use [`Self::open_with_size_u64`] to allow whole-file buffering for small files.
+    ///
+    /// ```
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use object_store::path::Path;
+    /// # async fn example(store: &ObjectStore, path: &Path) -> lance_core::Result<()> {
+    /// let reader = store.open_range_reader(path, Some(1024)).await?;
+    /// let bytes = reader.get_range_u64(1000..1024).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn open_range_reader(
+        &self,
+        path: &Path,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
         match self.scheme.as_str() {
             "file" if self.has_direct_local_paths() => {
                 LocalObjectReader::open_with_tracker(
                     path,
                     self.block_size,
+                    known_size,
+                    Arc::new(self.io_tracker.clone()),
+                    io_parallelism,
                     None,
+                )
+                .await
+            }
+            #[cfg(target_os = "linux")]
+            "file+direct" if self.has_direct_local_paths() => {
+                DirectObjectReader::open_with_tracker(
+                    path,
+                    self.block_size,
+                    known_size,
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
                 )
@@ -1693,7 +2254,7 @@ impl ObjectStore {
                     UringCurrentThreadReader::open(
                         path,
                         self.block_size,
-                        None,
+                        known_size,
                         Arc::new(self.io_tracker.clone()),
                         self.io_parallelism.override_value(),
                     )
@@ -1702,7 +2263,7 @@ impl ObjectStore {
                     UringReader::open(
                         path,
                         self.block_size,
-                        None,
+                        known_size,
                         Arc::new(self.io_tracker.clone()),
                         self.io_parallelism.override_value(),
                     )
@@ -1710,11 +2271,11 @@ impl ObjectStore {
                 }
             }
             _ => Ok(Box::new(
-                CloudObjectReader::new(
+                CloudObjectReader::new_with_size_u64(
                     self.inner.clone(),
                     path.clone(),
                     self.block_size,
-                    None,
+                    known_size,
                     self.download_retry_count,
                 )?
                 .with_transport_stats(self.is_cloud())
@@ -1728,11 +2289,32 @@ impl ObjectStore {
     /// This size may either have been retrieved from a list operation or
     /// cached metadata. By passing in the known size, we can skip a HEAD / metadata
     /// call.
+    #[deprecated(note = "Use `open_with_size_u64` to pass the full file length")]
     pub async fn open_with_size(&self, path: &Path, known_size: usize) -> Result<Box<dyn Reader>> {
-        let io_parallelism = self.io_parallelism();
+        self.open_with_size_u64(path, known_size as u64).await
+    }
+
+    /// Open a reader using the known byte length, including files larger than the address space.
+    ///
+    /// ```
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use object_store::path::Path;
+    /// # async fn example(store: &ObjectStore, path: &Path) -> lance_core::Result<()> {
+    /// let reader = store.open_with_size_u64(path, (1u64 << 32) + 8).await?;
+    /// let tail = reader.get_range_u64((1u64 << 32)..(1u64 << 32) + 8).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn open_with_size_u64(
+        &self,
+        path: &Path,
+        known_size: u64,
+    ) -> Result<Box<dyn Reader>> {
         // If we know the file is really small, we can read the whole thing
         // as a single request.
-        if known_size <= self.block_size {
+        if known_size <= self.block_size.min(isize::MAX as usize) as u64 {
+            // Opening a reader fixes the store's I/O parallelism on first use.
+            self.io_parallelism();
+            let known_size = known_size as usize;
             let reader = if self.is_cloud() {
                 SmallReader::new_with_transport_stats(
                     self.inner.clone(),
@@ -1751,56 +2333,41 @@ impl ObjectStore {
             return Ok(Box::new(reader));
         }
 
-        match self.scheme.as_str() {
-            "file" if self.has_direct_local_paths() => {
-                LocalObjectReader::open_with_tracker(
-                    path,
-                    self.block_size,
-                    Some(known_size),
-                    Arc::new(self.io_tracker.clone()),
-                    io_parallelism,
-                )
-                .await
-            }
-            #[cfg(target_os = "linux")]
-            "file+uring" if self.has_direct_local_paths() => {
-                // Check if current-thread mode enabled
-                let use_current_thread = std::env::var("LANCE_URING_CURRENT_THREAD")
-                    .map(|v| str_is_truthy(&v))
-                    .unwrap_or(false);
+        self.open_range_reader(path, Some(known_size)).await
+    }
 
-                if use_current_thread {
-                    UringCurrentThreadReader::open(
-                        path,
-                        self.block_size,
-                        Some(known_size),
-                        Arc::new(self.io_tracker.clone()),
-                        self.io_parallelism.override_value(),
-                    )
-                    .await
-                } else {
-                    UringReader::open(
-                        path,
-                        self.block_size,
-                        Some(known_size),
-                        Arc::new(self.io_tracker.clone()),
-                        self.io_parallelism.override_value(),
-                    )
-                    .await
-                }
-            }
-            _ => Ok(Box::new(
-                CloudObjectReader::new(
-                    self.inner.clone(),
-                    path.clone(),
-                    self.block_size,
-                    Some(known_size),
-                    self.download_retry_count,
-                )?
-                .with_transport_stats(self.is_cloud())
-                .with_io_parallelism(io_parallelism),
-            )),
+    /// Read an immutable published object with the generation from its listing.
+    #[doc(hidden)]
+    pub async fn open_with_expected_generation(
+        &self,
+        path: &Path,
+        size: u64,
+        etag: &str,
+    ) -> Result<Box<dyn Reader>> {
+        let io_parallelism = self.io_parallelism();
+        if self.has_direct_local_paths() {
+            return LocalObjectReader::open_with_tracker(
+                path,
+                self.block_size,
+                Some(size),
+                Arc::new(self.io_tracker.clone()),
+                io_parallelism,
+                Some(etag),
+            )
+            .await;
         }
+        Ok(Box::new(
+            CloudObjectReader::new_with_size_u64(
+                self.inner.clone(),
+                path.clone(),
+                self.block_size,
+                Some(size),
+                self.download_retry_count,
+            )?
+            .with_transport_stats(self.is_cloud())
+            .with_io_parallelism(io_parallelism)
+            .with_expected_generation(etag, size),
+        ))
     }
 
     /// Open a file after verifying its complete length against a checkpoint.
@@ -1814,7 +2381,7 @@ impl ObjectStore {
     /// # use object_store::path::Path;
     /// # async fn example(store: &ObjectStore, path: &Path) -> lance_core::Result<()> {
     /// let reader = store.open_with_expected_size(path, 1024).await?;
-    /// let bytes = reader.get_range(0..16).await?;
+    /// let bytes = reader.get_range_u64(0..16).await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1824,7 +2391,7 @@ impl ObjectStore {
         expected_size: u64,
     ) -> Result<Box<dyn Reader>> {
         self.io_parallelism();
-        if expected_size <= self.block_size as u64 {
+        if expected_size <= self.block_size.min(isize::MAX as usize) as u64 {
             let reader = SmallReader::open_with_expected_size(
                 self.inner.clone(),
                 path.clone(),
@@ -1840,12 +2407,7 @@ impl ObjectStore {
                 "object at '{path}' has {actual_size} bytes, checkpoint expects {expected_size}"
             )));
         }
-        let size = usize::try_from(actual_size).map_err(|_| {
-            Error::invalid_input(format!(
-                "object at '{path}' is too large for this platform: {actual_size} bytes"
-            ))
-        })?;
-        self.open_with_size(path, size).await
+        self.open_with_size_u64(path, actual_size).await
     }
 
     /// Create an [ObjectWriter] from local [std::path::Path]
@@ -1868,6 +2430,21 @@ impl ObjectStore {
     pub async fn create(&self, path: &Path) -> Result<Box<dyn Writer>> {
         self.create_with_diagnostics(path, &CopyDiagnostics::default())
             .await
+    }
+
+    /// Open a writer for a generated dataset data-file path.
+    ///
+    /// Native S3 uses an atomic create-only PUT for single-request uploads when
+    /// conditional PUT is enabled. Multipart uploads use the existing writer.
+    #[doc(hidden)]
+    pub async fn create_new_data_file(&self, path: &Path) -> Result<Box<dyn Writer>> {
+        if matches!(self.scheme(), "s3" | "s3+ddb")
+            && self.selected_mutation_backend() == Some(MutationBackend::ETag)
+        {
+            let writer = ObjectWriter::new(self, path).await?;
+            return Ok(Box::new(writer.with_single_put_mode(PutMode::Create)));
+        }
+        self.create(path).await
     }
 
     async fn create_with_diagnostics(
@@ -1925,6 +2502,44 @@ impl ObjectStore {
     /// Read an object directly, preserving request and body errors separately.
     pub async fn read_object(&self, path: &Path) -> object_store::Result<object_store::GetResult> {
         self.inner.get(path).await
+    }
+
+    /// Open a validated byte range and its metadata from the same response.
+    /// A failed body resumes within the configured retry budget when a
+    /// supported object validator can pin the remaining bytes.
+    ///
+    /// ```
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use object_store::path::Path;
+    /// # async fn read(store: &ObjectStore, path: &Path) -> object_store::Result<()> {
+    /// let (meta, range, body) = store.read_object_stream(path, Default::default()).await?;
+    /// assert_eq!(range, 0..meta.size);
+    /// # drop(body);
+    /// # Ok(()) }
+    /// ```
+    pub async fn read_object_stream(
+        &self,
+        path: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<(ObjectMeta, Range<u64>, crate::traits::ByteStream)> {
+        crate::object_reader::read_stream_with_meta(
+            self.inner.clone(),
+            path,
+            options,
+            self.download_retry_count,
+        )
+        .await
+    }
+
+    /// Read a snapshot whose body retries must verify the resumed generation.
+    #[doc(hidden)]
+    pub async fn read_snapshot_stream(
+        &self,
+        path: &Path,
+        mut options: object_store::GetOptions,
+    ) -> object_store::Result<(ObjectMeta, Range<u64>, crate::traits::ByteStream)> {
+        options.extensions.insert(SnapshotGet);
+        self.read_object_stream(path, options).await
     }
 
     /// Publish a payload without buffering it through a Lance writer.
@@ -2093,7 +2708,23 @@ impl ObjectStore {
                                 .await
                                 .map_err(|error| staging_delete_error(&location, error))?;
                         }
-                        None => inner.delete(&location).await?,
+                        None => inner.delete(&location).await.map_err(|error| {
+                            // LocalFileSystem wraps remove_file's OS error in a private
+                            // error type. Preserve the key before unordered buffering.
+                            if let object_store::Error::Generic {
+                                store: "LocalFileSystem",
+                                source,
+                            } = &error
+                                && let Some(io) = source
+                                    .source()
+                                    .and_then(|e| e.downcast_ref::<std::io::Error>())
+                                && io.kind() == ErrorKind::PermissionDenied
+                                && io.raw_os_error().is_some()
+                            {
+                                return delete_permission_denied(&location, error);
+                            }
+                            error
+                        })?,
                     }
                     Ok(location)
                 }
@@ -2475,7 +3106,9 @@ impl ObjectStore {
             stream_copy_error("source open", source_path, destination_path, source)
         })?;
         let source_size = diagnostics
-            .run(CopyOperation::SourceMetadata, reader.size())
+            .run(CopyOperation::SourceMetadata, async {
+                crate::traits::checked_usize(reader.size_u64().await?)
+            })
             .await
             .map_err(|source| {
                 stream_copy_error("source metadata", source_path, destination_path, source)
@@ -2510,7 +3143,7 @@ impl ObjectStore {
                         start: range.start,
                         end: range.end,
                     },
-                    reader.get_range(range),
+                    reader.get_range_u64(range.start as u64..range.end as u64),
                 )
             };
             let mut current_bytes = read_range(first_range).await.map_err(|source| {
@@ -2673,9 +3306,10 @@ impl ObjectStore {
             // and the streamed copy, avoiding a separate HEAD request.
             let reader = self.open(from).await?;
             let size = diagnostics
-                .run(CopyOperation::SourceMetadata, reader.size())
-                .await? as u64;
+                .run(CopyOperation::SourceMetadata, reader.size_u64())
+                .await?;
             if size > max_single_copy {
+                crate::traits::checked_usize(size)?;
                 let mut writer = self.create_with_diagnostics(to, diagnostics).await?;
                 copy_reader_with_progress(
                     writer.as_mut(),
@@ -2738,7 +3372,7 @@ impl ObjectStore {
         path: Option<Path>,
     ) -> Pin<Box<dyn Stream<Item = Result<ObjectMeta>> + Send>> {
         Box::pin(
-            ListRetryStream::new(self.inner.clone(), path, 5)
+            ListRetryStream::new(self.inner.clone(), path, LIST_MAX_RETRIES)
                 .with_lexical_ordering(self.list_is_lexically_ordered)
                 .map(|m| m.map_err(|e| e.into())),
         )
@@ -2753,6 +3387,24 @@ impl ObjectStore {
         unmodified_since: Option<DateTime<Utc>>,
     ) -> BoxStream<'a, Result<ObjectMeta>> {
         self.inner.read_dir_all(dir_path, unmodified_since)
+    }
+
+    /// Check that the backend can list a directory before a recursive delete.
+    /// Native directory deletion does not require a listing.
+    #[doc(hidden)]
+    pub async fn preflight_remove_dir_all(&self, path: &Path) -> Result<()> {
+        if self.local_dir_operations.is_some()
+            || (self.has_absolute_local_mapping() && self.is_local())
+        {
+            return Ok(());
+        }
+        match self.inner.list(Some(path)).try_next().await {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(object_store::Error::NotSupported { source }) => {
+                Err(Error::not_supported_source(source))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Remove a directory recursively.
@@ -2775,31 +3427,38 @@ impl ObjectStore {
             metrics.record(&result, 0);
             return result;
         }
-        // The deletion stream owns its input; share only the deferred zero-size paths.
-        let deferred = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let deferred_entries = deferred.clone();
-        let files = self.inner.list(Some(&path)).try_filter_map(move |entry| {
-            let deferred_entries = deferred_entries.clone();
-            async move {
-                // OpenDAL directories have size zero. Empty files can be deferred too,
-                // since every child path is longer than its parent directory.
-                if entry.size == 0 {
-                    deferred_entries.lock().await.push(entry.location);
-                    Ok(None)
-                } else {
-                    Ok(Some(entry.location))
+        // Discover directories through the wrapped listing before deleting files.
+        // This also finds empty directories, which files-only listings omit.
+        let directory_store = self.selected_directory_store();
+        let mut directories = Vec::new();
+        if directory_store.is_some() {
+            let mut pending = vec![path.clone()];
+            while let Some(directory) = pending.pop() {
+                let listed = self.inner.list_with_delimiter(Some(&directory)).await?;
+                for child in listed.common_prefixes {
+                    // Some hierarchical stores include the requested directory.
+                    if child != directory && child.prefix_matches(&directory) {
+                        pending.push(child);
+                    }
                 }
+                directories.push(directory);
             }
-        });
+        }
+        let files = self.inner.list(Some(&path)).map_ok(|entry| entry.location);
         // Feed one continuous stream so each backend retains its batching and concurrency.
         self.inner
             .delete_stream(files.boxed())
             .try_for_each(|_| future::ready(Ok(())))
             .await?;
-        let mut deferred = std::mem::take(&mut *deferred.lock().await);
-        deferred.sort_unstable_by_key(|location| std::cmp::Reverse(location.as_ref().len()));
-        for location in deferred {
-            self.inner.delete(&location).await?;
+        if let Some(directory_store) = directory_store {
+            // The traversal records parents before descendants; reversing it
+            // ensures a hierarchical backend never sees a nonempty directory.
+            for directory in directories.into_iter().rev().filter(|path| !path.is_root()) {
+                match directory_store.delete(&directory).await {
+                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
         if self.has_absolute_local_mapping() && self.scheme == "file-object-store" {
             // file-object-store tries to do everything as similarly as possible to the remote
@@ -2807,6 +3466,38 @@ impl ObjectStore {
             return super::local::remove_dir_all(&path);
         }
         Ok(())
+    }
+
+    /// Prune verified direct children without rescanning unrelated sidecar directories.
+    #[doc(hidden)]
+    pub async fn prune_empty_children(&self, root: Path, children: HashSet<Path>) -> Result<()> {
+        if !self.has_absolute_local_mapping() {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(move || {
+            let local = PathBuf::from(super::local::to_local_path(&root));
+            if !std::fs::symlink_metadata(&local)?.is_dir() {
+                return Ok(());
+            }
+            for child in children {
+                if child.parent().as_ref() != Some(&root) {
+                    continue;
+                }
+                // remove_dir never follows a symlink in the final component.
+                if let Err(error) = std::fs::remove_dir(super::local::to_local_path(&child))
+                    && !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::DirectoryNotEmpty
+                            | std::io::ErrorKind::NotADirectory
+                    )
+                {
+                    return Err(error.into());
+                }
+            }
+            Ok(())
+        })
+        .await?
     }
 
     /// Remove eligible materialized empty directories below a local root.
@@ -2914,10 +3605,12 @@ impl ObjectStore {
     /// Convenience function open a reader and make a single request
     ///
     /// If you will be making multiple requests to the path it is more efficient to call [`Self::open`]
-    /// and then call [`Reader::get_range`] multiple times.
+    /// and then call [`Reader::get_range_u64`] multiple times.
     pub async fn read_one_range(&self, path: &Path, range: Range<usize>) -> Result<Bytes> {
         let reader = self.open(path).await?;
-        Ok(reader.get_range(range).await?)
+        Ok(reader
+            .get_range_u64(range.start as u64..range.end as u64)
+            .await?)
     }
 }
 
@@ -3004,22 +3697,37 @@ impl StorageOptions {
     }
 
     /// Create a new instance of [`StorageOptions`]
+    ///
+    /// Environment variables supply `allow_http`, `client_max_retries` and
+    /// `client_retry_timeout` only when the caller has not set them, in any case
+    /// or spelling the readers accept.
     pub fn new(options: HashMap<String, String>) -> Self {
         let mut options = options;
-        if let Ok(value) = std::env::var("AZURE_STORAGE_ALLOW_HTTP") {
-            options.insert("allow_http".into(), value);
+        if !options
+            .keys()
+            .any(|key| key.to_ascii_lowercase().contains("allow_http"))
+        {
+            // AWS_ALLOW_HTTP wins over the Azure variables, as before.
+            let env_value = [
+                "AWS_ALLOW_HTTP",
+                "AZURE_STORAGE_USE_HTTP",
+                "AZURE_STORAGE_ALLOW_HTTP",
+            ]
+            .into_iter()
+            .find_map(|key| std::env::var(key).ok());
+            if let Some(value) = env_value {
+                options.insert("allow_http".into(), value);
+            }
         }
-        if let Ok(value) = std::env::var("AZURE_STORAGE_USE_HTTP") {
-            options.insert("allow_http".into(), value);
-        }
-        if let Ok(value) = std::env::var("AWS_ALLOW_HTTP") {
-            options.insert("allow_http".into(), value);
-        }
-        if let Ok(value) = std::env::var("OBJECT_STORE_CLIENT_MAX_RETRIES") {
-            options.insert("client_max_retries".into(), value);
-        }
-        if let Ok(value) = std::env::var("OBJECT_STORE_CLIENT_RETRY_TIMEOUT") {
-            options.insert("client_retry_timeout".into(), value);
+        for (option, env_key) in [
+            ("client_max_retries", "OBJECT_STORE_CLIENT_MAX_RETRIES"),
+            ("client_retry_timeout", "OBJECT_STORE_CLIENT_RETRY_TIMEOUT"),
+        ] {
+            if !options.keys().any(|key| key.eq_ignore_ascii_case(option))
+                && let Ok(value) = std::env::var(env_key)
+            {
+                options.insert(option.into(), value);
+            }
         }
         Self(options)
     }
@@ -3306,11 +4014,11 @@ impl ObjectStore {
 
     /// Wrap an object store implementation and validate Lance storage options.
     ///
-    /// This is the fallible counterpart to [`Self::new`]. Custom object-store
-    /// providers may use it to reject an invalid `scheduler_error_mode` before
-    /// returning a store. A store returned through [`ObjectStoreRegistry`] is
-    /// validated by the registry independently of which constructor its provider
-    /// uses.
+    /// This is the fallible counterpart to [`Self::new`]. Implementations of
+    /// [`ObjectStoreProvider::new_store`] should use [`Self::try_new_for_provider`]
+    /// to leave instrumentation to the registry. A store returned through
+    /// [`ObjectStoreRegistry`] is validated by the registry independently of
+    /// which constructor its provider uses.
     /// Also rejects zero I/O parallelism and invalid `LANCE_IO_THREADS` values.
     ///
     /// # Examples
@@ -3369,6 +4077,121 @@ impl ObjectStore {
         )
     }
 
+    /// Like [`Self::try_new`], but labels the store with the given `store_prefix`.
+    ///
+    /// [`Self::try_new`] asks the provider the default [`ObjectStoreRegistry`] holds for
+    /// `location`'s scheme for the prefix, and logs a warning and guesses
+    /// `<scheme>$<authority>` when that registry has no such provider. A provider registered
+    /// under its own scheme in another registry computes the prefix itself and passes it here.
+    ///
+    /// `store_prefix` must be what that provider's
+    /// [`ObjectStoreProvider::calculate_object_store_prefix`] returns for `location` and
+    /// `storage_options`. It uniquely identifies the backing store, and wrappers and metrics
+    /// key on it, so it must agree with the prefix the registry computes for the same store.
+    /// It is used as given, without validation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use lance_io::object_store::ObjectStore;
+    /// use object_store::memory::InMemory;
+    /// use url::Url;
+    ///
+    /// # fn main() -> lance_core::Result<()> {
+    /// let store = ObjectStore::try_new_with_store_prefix(
+    ///     Arc::new(InMemory::new()),
+    ///     Url::parse("example://bucket/").expect("valid URL"),
+    ///     "example$bucket",
+    ///     None,
+    ///     None,
+    ///     false,
+    ///     true,
+    ///     64,
+    ///     3,
+    ///     None,
+    /// )?;
+    /// assert_eq!(store.store_prefix, "example$bucket");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_with_store_prefix(
+        store: Arc<DynObjectStore>,
+        location: Url,
+        store_prefix: impl Into<String>,
+        block_size: Option<usize>,
+        wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        use_constant_size_upload_parts: bool,
+        list_is_lexically_ordered: bool,
+        io_parallelism: usize,
+        download_retry_count: usize,
+        storage_options: Option<&HashMap<String, String>>,
+    ) -> Result<Self> {
+        let scheduler_error_mode = parse_scheduler_error_mode(storage_options)?;
+        Self::new_with_scheduler_error_mode(
+            store,
+            location,
+            block_size,
+            wrapper,
+            use_constant_size_upload_parts,
+            list_is_lexically_ordered,
+            io_parallelism,
+            download_retry_count,
+            scheduler_error_mode,
+            store_prefix.into(),
+        )
+    }
+
+    /// Construct the physical store returned by [`ObjectStoreProvider::new_store`].
+    ///
+    /// Validates storage options and I/O parallelism, but leaves tracing, metering,
+    /// wrappers and I/O tracking to [`ObjectStoreRegistry`]. For standalone use,
+    /// use [`Self::try_new_with_store_prefix`] instead. `store_prefix` must be the
+    /// value returned by [`ObjectStoreProvider::calculate_object_store_prefix`].
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lance_io::object_store::ObjectStore;
+    /// use object_store::memory::InMemory;
+    /// use url::Url;
+    ///
+    /// # fn build_provider_store() -> lance_core::Result<()> {
+    /// let store = ObjectStore::try_new_for_provider(
+    ///     Arc::new(InMemory::new()),
+    ///     Url::parse("example://bucket/").expect("valid URL"),
+    ///     "example$bucket", None, false, true, 64, 3, None,
+    /// )?;
+    /// assert_eq!(store.store_prefix, "example$bucket");
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_for_provider(
+        store: Arc<DynObjectStore>,
+        location: Url,
+        store_prefix: impl Into<String>,
+        block_size: Option<usize>,
+        use_constant_size_upload_parts: bool,
+        list_is_lexically_ordered: bool,
+        io_parallelism: usize,
+        download_retry_count: usize,
+        storage_options: Option<&HashMap<String, String>>,
+    ) -> Result<Self> {
+        Self::new_uninstrumented(
+            store,
+            location,
+            block_size,
+            use_constant_size_upload_parts,
+            list_is_lexically_ordered,
+            io_parallelism,
+            download_retry_count,
+            parse_scheduler_error_mode(storage_options)?,
+            store_prefix.into(),
+        )
+    }
+
     fn direct_store_prefix(
         location: &Url,
         storage_options: Option<&HashMap<String, String>>,
@@ -3388,10 +4211,51 @@ impl ObjectStore {
 
     #[allow(clippy::too_many_arguments)]
     fn new_with_scheduler_error_mode(
-        mut store: Arc<DynObjectStore>,
+        store: Arc<DynObjectStore>,
         location: Url,
         block_size: Option<usize>,
         wrapper: Option<Arc<dyn WrappingObjectStore>>,
+        use_constant_size_upload_parts: bool,
+        list_is_lexically_ordered: bool,
+        io_parallelism: usize,
+        download_retry_count: usize,
+        scheduler_error_mode: SchedulerErrorMode,
+        store_prefix: String,
+    ) -> Result<Self> {
+        let metrics_base = metrics_base(&store_prefix, &location);
+        let mut store = Self::new_uninstrumented(
+            store,
+            location,
+            block_size,
+            use_constant_size_upload_parts,
+            list_is_lexically_ordered,
+            io_parallelism,
+            download_retry_count,
+            scheduler_error_mode,
+            store_prefix,
+        )?;
+        meter_store(&mut store.inner, &mut store.io_tracker, &metrics_base);
+
+        if let Some(wrapper) = wrapper {
+            let (inner, external) = wrapper.wrap_with_external_blobs(
+                &store.store_prefix,
+                store.inner.clone(),
+                store.inner,
+            );
+            store.inner = inner;
+            store.external_blob_inner =
+                Some(ExternalBlobStore::new(store.io_tracker.wrap("", external)));
+        }
+
+        store.inner = store.io_tracker.wrap("", store.inner);
+        Ok(store)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_uninstrumented(
+        store: Arc<DynObjectStore>,
+        location: Url,
+        block_size: Option<usize>,
         use_constant_size_upload_parts: bool,
         list_is_lexically_ordered: bool,
         io_parallelism: usize,
@@ -3403,46 +4267,30 @@ impl ObjectStore {
         validate_io_parallelism(io_parallelism)?;
         let io_parallelism =
             ObjectStoreParams::default().resolved_io_parallelism(io_parallelism)?;
+        let has_explicit_block_size = block_size.is_some();
         let block_size = block_size.unwrap_or_else(|| infer_block_size(scheme));
-        let mut io_tracker = IOTracker::default();
-        meter_store(
-            &mut store,
-            &mut io_tracker,
-            &metrics_base(&store_prefix, &location),
-        );
-
-        let (store, external_blob_inner) = match wrapper {
-            Some(wrapper) => {
-                let (store, external) =
-                    wrapper.wrap_with_external_blobs(&store_prefix, store.clone(), store);
-                (
-                    store,
-                    Some(ExternalBlobStore::new(io_tracker.wrap("", external))),
-                )
-            }
-            None => (store, None),
-        };
-
-        // Always wrap with IO tracking
-        let tracked_store = io_tracker.wrap("", store);
 
         Ok(Self {
-            inner: tracked_store,
-            external_blob_inner,
+            inner: store,
+            external_blob_inner: None,
             _external_blob_origin: None,
             mutation_backend: None,
+            opendal_path_encoding: None,
             commit_handler_type: None,
+            native_s3_lister_backend: None,
             local_dir_operations: None,
+            directory_store: None,
             local_fsync: false,
             scheme: scheme.into(),
             block_size,
+            has_explicit_block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts,
             list_is_lexically_ordered,
             io_parallelism,
             download_retry_count,
             scheduler_error_mode,
-            io_tracker,
+            io_tracker: IOTracker::default(),
             store_prefix,
             // Type-erased on the way in, so there is no telling if it can paginate.
             paginated_lister: None,
@@ -3541,9 +4389,9 @@ mod tests {
         assert_ne!(with(&one), ObjectStoreParams::default());
     }
     use super::*;
-    use async_trait::async_trait;
     use bytes::Bytes;
     use lance_core::utils::tempfile::{TempStdDir, TempStdFile, TempStrDir};
+    use lance_derive::async_trait;
     #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
     use object_store::client::{
         HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody,
@@ -3556,6 +4404,156 @@ mod tests {
     };
     use rstest::rstest;
     use serial_test::serial;
+
+    #[cfg(any(feature = "gcp", feature = "azure"))]
+    #[rstest]
+    #[cfg_attr(
+        feature = "gcp",
+        case::gcs("gs://bucket/tag", "x-goog-if-generation-match", "17")
+    )]
+    #[cfg_attr(
+        feature = "azure",
+        case::azure("az://container/tag", "if-match", "\"write-17\"")
+    )]
+    #[tokio::test]
+    async fn test_cloud_generation_update(
+        #[case] uri: &str,
+        #[case] condition: &str,
+        #[case] validator: &str,
+    ) {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method},
+        };
+        let server = MockServer::start().await;
+        let params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([
+                    ("google_base_url".into(), server.uri()),
+                    ("google_storage_token".into(), "token".into()),
+                    ("azure_storage_account_name".into(), "account".into()),
+                    ("azure_storage_endpoint".into(), server.uri()),
+                    ("azure_skip_signature".into(), "true".into()),
+                    ("allow_http".into(), "true".into()),
+                    ("use_opendal".into(), "false".into()),
+                    ("client_max_retries".into(), "2".into()),
+                    ("client_backoff_init_ms".into(), "1".into()),
+                ]),
+            ))),
+            ..Default::default()
+        };
+        let (store, path) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            uri,
+            &params,
+        )
+        .await
+        .unwrap();
+        let response = ResponseTemplate::new(200)
+            .insert_header("last-modified", "Tue, 05 Nov 2024 15:01:15 GMT")
+            .insert_header("etag", "\"write-17\"")
+            .insert_header("x-goog-generation", "17")
+            .set_body_bytes("old");
+        Mock::given(method("GET"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(header(condition, validator))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (body, version) = store
+            .read_for_generation_update(&path)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.as_ref(), b"old");
+        let chunk = Bytes::from_static(&[0; 65536]);
+        let count = crate::object_writer::initial_upload_size() / chunk.len() + 1;
+        let large = std::iter::repeat_n(chunk, count).collect::<PutPayload>();
+        assert!(matches!(
+            store
+                .replace_if_current(&path, large, version.clone())
+                .await,
+            Err(object_store::Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            store
+                .replace_if_current(&path, "new".into(), version.clone())
+                .await,
+            Err(object_store::Error::Precondition { .. })
+        ));
+        server.verify().await;
+        server.reset().await;
+        // A gateway can lose the success response after the new generation is visible.
+        let published = Arc::new(AtomicBool::new(false));
+        let object = published.clone();
+        Mock::given(method("PUT"))
+            .and(header(condition, validator))
+            .respond_with(move |request: &wiremock::Request| {
+                assert_eq!(request.body.as_slice(), b"new");
+                if object.swap(true, Ordering::Relaxed) {
+                    ResponseTemplate::new(412)
+                } else {
+                    ResponseTemplate::new(504)
+                }
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(move |_: &wiremock::Request| {
+                assert!(published.load(Ordering::Relaxed));
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", "Tue, 05 Nov 2024 15:01:15 GMT")
+                    .insert_header("etag", "\"write-18\"")
+                    .insert_header("x-goog-generation", "18")
+                    .set_body_bytes("new")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = store
+            .replace_if_current(&path, "new".into(), version)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, object_store::Error::Generic { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            store
+                .read_for_generation_update(&path)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .as_ref(),
+            b"new"
+        );
+        server.verify().await;
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", "Tue, 05 Nov 2024 15:01:15 GMT")
+                    .insert_header(
+                        "etag",
+                        if uri.starts_with("gs:") {
+                            "\"content\""
+                        } else {
+                            "*"
+                        },
+                    )
+                    .set_body_bytes("old"),
+            )
+            .mount(&server)
+            .await;
+        assert!(store.read_for_generation_update(&path).await.is_err());
+    }
     use std::env::set_current_dir;
     use std::fmt::{Display, Formatter};
     use std::fs::{create_dir_all, write};
@@ -3802,8 +4800,8 @@ mod tests {
 
     async fn read_from_store(store: &ObjectStore, path: &Path) -> Result<String> {
         let test_file_store = store.open(path).await.unwrap();
-        let size = test_file_store.size().await.unwrap();
-        let bytes = test_file_store.get_range(0..size).await.unwrap();
+        let size = test_file_store.size_u64().await.unwrap();
+        let bytes = test_file_store.get_range_u64(0..size).await.unwrap();
         let contents = String::from_utf8(bytes.to_vec()).unwrap();
         Ok(contents)
     }
@@ -3909,6 +4907,56 @@ mod tests {
         ));
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_direct_constructors_instrument_once(
+        #[values(false, true)] explicit_prefix: bool,
+    ) {
+        let backend = Arc::new(InMemory::new());
+        let path = Path::from("item");
+        backend.put(&path, "hello".into()).await.unwrap();
+        let wrapper = Arc::new(IOTracker::default());
+        let store = if explicit_prefix {
+            ObjectStore::try_new_with_store_prefix(
+                backend,
+                Url::parse("example://bucket").unwrap(),
+                "example$bucket",
+                None,
+                Some(wrapper.clone()),
+                false,
+                true,
+                DEFAULT_CLOUD_IO_PARALLELISM,
+                DEFAULT_DOWNLOAD_RETRY_COUNT,
+                None,
+            )
+        } else {
+            ObjectStore::try_new(
+                backend,
+                Url::parse("memory:///").unwrap(),
+                None,
+                Some(wrapper.clone()),
+                false,
+                true,
+                DEFAULT_CLOUD_IO_PARALLELISM,
+                DEFAULT_DOWNLOAD_RETRY_COUNT,
+                None,
+            )
+        }
+        .unwrap();
+        let store = Arc::new(store);
+        for view in [store.clone(), store.for_external_blobs()] {
+            store.io_stats_incremental();
+            wrapper.incremental_stats();
+            let bytes = view.inner.get(&path).await.unwrap().bytes().await.unwrap();
+            assert_eq!(bytes.as_ref(), b"hello");
+            let stats = store.io_stats_snapshot();
+            assert_eq!(stats.read_iops, 1);
+            assert_eq!(stats.read_bytes, 5);
+            assert_eq!(wrapper.stats().read_iops, 1);
+            assert_eq!(wrapper.stats().read_bytes, 5);
+        }
+    }
+
     #[tokio::test]
     async fn test_put_if_absent_rejects_cos() {
         let mut store = ObjectStore::memory();
@@ -4003,7 +5051,7 @@ mod tests {
         );
         assert_eq!(
             mem_store
-                .open_with_size(&path, 1024 * 1024)
+                .open_with_size_u64(&path, 1024 * 1024)
                 .await
                 .unwrap()
                 .io_parallelism(),
@@ -4054,7 +5102,7 @@ mod tests {
                     store.open(&path).await.unwrap();
                 }
                 "small_reader" => {
-                    store.open_with_size(&path, 1).await.unwrap();
+                    store.open_with_size_u64(&path, 1).await.unwrap();
                 }
                 "verified_small_reader" => {
                     store.open_with_expected_size(&path, 1).await.unwrap();
@@ -4117,7 +5165,7 @@ mod tests {
         assert_eq!(store.open(&path).await.unwrap().io_parallelism(), 3);
         assert_eq!(
             store
-                .open_with_size(&path, store.block_size() + 1)
+                .open_with_size_u64(&path, store.block_size() as u64 + 1)
                 .await
                 .unwrap()
                 .io_parallelism(),
@@ -4352,7 +5400,6 @@ mod tests {
         active: Arc<AtomicUsize>,
         peak: Arc<AtomicUsize>,
         deleted: Arc<AtomicUsize>,
-        deferred: Arc<tokio::sync::Mutex<Vec<Path>>>,
     }
 
     impl Display for BatchedDeleteStore {
@@ -4380,12 +5427,13 @@ mod tests {
         }
 
         fn list(&self, _: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-            let deferred = ["dataset", "dataset/data", "dataset/data/empty"]
-                .into_iter()
-                .map(|path| (Path::from(path), 0));
-            let files = (0..20_000)
-                .map(|index| (Path::from(format!("dataset/data/{index:05}.lance")), 128));
-            futures::stream::iter(deferred.chain(files).map(|(location, size)| {
+            let files = (0..20_000).map(|index| {
+                (
+                    Path::from(format!("dataset/data/{index:05}.lance")),
+                    if index % 2 == 0 { 0 } else { 128 },
+                )
+            });
+            futures::stream::iter(files.map(|(location, size)| {
                 Ok(ObjectMeta {
                     location,
                     size,
@@ -4404,7 +5452,6 @@ mod tests {
             let active = self.active.clone();
             let peak = self.peak.clone();
             let deleted = self.deleted.clone();
-            let deferred = self.deferred.clone();
             // Match S3's batching and concurrency, without depending on cloud timing.
             locations
                 .try_chunks(1000)
@@ -4412,24 +5459,14 @@ mod tests {
                     let active = active.clone();
                     let peak = peak.clone();
                     let deleted = deleted.clone();
-                    let deferred = deferred.clone();
                     async move {
                         let chunk = chunk.map_err(|error| error.1)?;
-                        if chunk
-                            .first()
-                            .is_some_and(|path| path.extension() == Some("lance"))
-                        {
-                            assert!(chunk.iter().all(|path| path.extension() == Some("lance")));
-                            let count = active.fetch_add(1, Ordering::SeqCst) + 1;
-                            peak.fetch_max(count, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                            deleted.fetch_add(chunk.len(), Ordering::SeqCst);
-                            active.fetch_sub(1, Ordering::SeqCst);
-                        } else {
-                            assert_eq!(active.load(Ordering::SeqCst), 0);
-                            assert_eq!(deleted.load(Ordering::SeqCst), 20_000);
-                            deferred.lock().await.extend(chunk.iter().cloned());
-                        }
+                        assert!(chunk.iter().all(|path| path.extension() == Some("lance")));
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(count, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        deleted.fetch_add(chunk.len(), Ordering::SeqCst);
+                        active.fetch_sub(1, Ordering::SeqCst);
                         Ok::<_, object_store::Error>(futures::stream::iter(
                             chunk.into_iter().map(Ok),
                         ))
@@ -4457,14 +5494,6 @@ mod tests {
         store.remove_dir_all("dataset").await.unwrap();
         assert_eq!(backend.deleted.load(Ordering::SeqCst), 20_000);
         assert_eq!(backend.peak.load(Ordering::SeqCst), 20);
-        assert_eq!(
-            *backend.deferred.lock().await,
-            [
-                Path::from("dataset/data/empty"),
-                Path::from("dataset/data"),
-                Path::from("dataset")
-            ]
-        );
     }
 
     #[tokio::test]
@@ -4570,6 +5599,21 @@ mod tests {
 
         create_dir_all(path.join("fresh")).unwrap();
         create_dir_all(path.join("verified")).unwrap();
+        create_dir_all(path.join("prunable")).unwrap();
+        store
+            .prune_empty_children(
+                base.clone(),
+                HashSet::from([
+                    base.clone().join("prunable"),
+                    base.clone().join("file_bearing"),
+                    base.clone().join("retained").join("child"),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert!(!path.join("prunable").exists());
+        assert!(path.join("retained").join("child").exists());
+        assert!(path.join("file_bearing").exists());
         store
             .remove_empty_dirs(
                 base.clone(),
@@ -4679,7 +5723,7 @@ mod tests {
                 b"wrapped".as_slice()
             );
             assert_eq!(
-                view.open_with_size(&source, 7)
+                view.open_with_size_u64(&source, 7)
                     .await
                     .unwrap()
                     .get_all()
@@ -4905,7 +5949,7 @@ mod tests {
                 .open(&path)
                 .await
                 .unwrap()
-                .get_range(0..4)
+                .get_range_u64(0..4)
                 .await
                 .unwrap()
                 .as_ref(),
@@ -5001,8 +6045,51 @@ mod tests {
         Writer::shutdown(&mut writer).await.unwrap();
 
         let reader = ObjectStore::open_local(&file_path).await.unwrap();
-        let buf = reader.get_range(0..5).await.unwrap();
+        let buf = reader.get_range_u64(0..5).await.unwrap();
         assert_eq!(buf.as_ref(), b"LOCAL");
+    }
+
+    #[tokio::test]
+    async fn test_local_expected_generation() {
+        let directory = TempStdDir::default();
+        let file = directory.join("manifest");
+        let replacement = directory.join("replacement");
+        let data = b"published";
+        write(&file, data).unwrap();
+        let path = Path::from_filesystem_path(&file).unwrap();
+        let store = ObjectStore::local();
+        let meta = store.inner.head(&path).await.unwrap();
+        let etag = meta.e_tag.unwrap();
+        let bare_etag = etag.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+        let reader = store
+            .open_with_expected_generation(&path, meta.size, &etag)
+            .await
+            .unwrap();
+        let legacy_reader = store
+            .open_with_expected_generation(&path, meta.size, bare_etag)
+            .await
+            .unwrap();
+
+        write(&replacement, b"different").unwrap();
+        // Some filesystems cannot distinguish two writes made in quick succession.
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        std::fs::rename(replacement, file).unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), data);
+        assert_eq!(legacy_reader.get_all().await.unwrap().as_ref(), data);
+        let result = store
+            .open_with_expected_generation(&path, meta.size, &etag)
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("generation changed")
+        );
     }
 
     #[cfg(unix)]
@@ -5708,6 +6795,51 @@ mod tests {
     }
 
     #[test]
+    fn test_explicit_storage_options_override_environment_defaults() {
+        // Other tests read the process environment, so instead of setting these variables here
+        // the test re-runs itself in a child process that starts with them. libtest names the
+        // thread after the running test, so the child's filter cannot drift from this test's name.
+        const CHILD_ENV: &str = "LANCE_TEST_STORAGE_OPTIONS_ENV_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("OBJECT_STORE_CLIENT_MAX_RETRIES", "1")
+                .env("OBJECT_STORE_CLIENT_RETRY_TIMEOUT", "5")
+                .env("AWS_ALLOW_HTTP", "true")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let explicit = StorageOptions::new(HashMap::from([
+            ("CLIENT_MAX_RETRIES".to_string(), "10".to_string()),
+            ("client_retry_timeout".to_string(), "60".to_string()),
+            ("aws_allow_http".to_string(), "false".to_string()),
+        ]));
+        let defaulted = StorageOptions::new(HashMap::new());
+
+        assert_eq!(explicit.client_max_retries(), 10);
+        assert_eq!(explicit.client_retry_timeout(), 60);
+        assert!(!explicit.allow_http());
+        // The environment still supplies values the caller did not set.
+        assert_eq!(defaulted.client_max_retries(), 1);
+        assert_eq!(defaulted.client_retry_timeout(), 5);
+        assert!(defaulted.allow_http());
+    }
+
+    #[test]
     #[serial(server_side_copy_env)]
     fn test_server_side_copy_environment_policy() {
         let previous_value = std::env::var_os(SERVER_SIDE_COPY_ENABLED_ENV);
@@ -6201,7 +7333,8 @@ mod tests {
             ("headers.x-ms-version".to_string(), "2023-11-03".to_string()),
             ("region".to_string(), "us-west-2".to_string()),
         ]));
-        let client_options = opts.client_options().unwrap();
+        #[cfg(not(feature = "gcp"))]
+        opts.client_options().unwrap();
 
         // Verify non-header keys are not consumed as headers by creating
         // another StorageOptions with no headers.* keys.
@@ -6218,7 +7351,7 @@ mod tests {
         {
             use object_store::gcp::GoogleCloudStorageBuilder;
             let _builder = GoogleCloudStorageBuilder::new()
-                .with_client_options(client_options)
+                .with_client_options(opts.client_options().unwrap())
                 .with_url("gs://test-bucket");
         }
     }
@@ -6253,5 +7386,100 @@ mod tests {
             ("access_key_id".to_string(), "AKID".to_string()),
         ]));
         opts.client_options().unwrap();
+    }
+
+    #[test]
+    fn test_storage_authority_and_prefix_matching() {
+        assert!(is_local_storage_uri("/tmp/table.lance").unwrap());
+        assert!(is_local_storage_uri("file:///tmp/table.lance").unwrap());
+        assert!(is_local_storage_uri("file-object-store:///tmp/table.lance").unwrap());
+        assert!(is_local_storage_uri("file+uring:///tmp/table.lance").unwrap());
+        assert!(!is_local_storage_uri("s3://bucket/table.lance").unwrap());
+        assert!(!is_local_storage_uri("memory://table.lance").unwrap());
+        assert!(!is_local_storage_uri("hf://datasets/acme/repo/table.lance").unwrap());
+
+        assert!(is_same_storage_authority("/tmp/a", None, "file-object-store:///var/b").unwrap());
+        assert!(
+            is_same_storage_authority("s3+ddb://bucket/a", None, "s3://bucket/other/b").unwrap()
+        );
+        assert!(!is_same_storage_authority("s3://bucket-a/a", None, "s3://bucket-b/a").unwrap());
+        assert!(is_same_storage_authority("cosn://bucket/a", None, "cos://bucket/b").unwrap());
+        assert!(is_same_storage_authority("memory://table-a", None, "memory://table-b").unwrap());
+        assert!(
+            is_same_storage_authority(
+                "hf://datasets/acme/repo/a",
+                None,
+                "hf://datasets/acme/repo@main/b",
+            )
+            .unwrap()
+        );
+        assert!(
+            !is_same_storage_authority(
+                "hf://datasets/acme/repo@rev-a/a",
+                None,
+                "hf://datasets/acme/repo@rev-b/b",
+            )
+            .unwrap()
+        );
+        let pinned_opts = HashMap::from([("hf_revision".to_string(), "rev-a".to_string())]);
+        assert!(
+            is_same_storage_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo@rev-a/b",
+            )
+            .unwrap()
+        );
+        assert!(
+            !is_same_storage_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo/b",
+            )
+            .unwrap()
+        );
+
+        assert!(
+            is_same_registered_base_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo/b",
+            )
+            .unwrap()
+        );
+        assert!(
+            !is_same_registered_base_authority(
+                "hf://datasets/acme/repo/a",
+                Some(&pinned_opts),
+                "hf://datasets/acme/repo@rev-b/b",
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            storage_prefix_match("hf://datasets/acme/repo@rev-a", "hf://datasets/acme/repo/b",)
+                .unwrap(),
+            None
+        );
+
+        let bucket_score = storage_prefix_match("s3://bucket", "s3://bucket/dir/sub/file")
+            .unwrap()
+            .unwrap();
+        let dir_score = storage_prefix_match("s3://bucket/dir", "s3://bucket/dir/sub/file")
+            .unwrap()
+            .unwrap();
+        let sub_score = storage_prefix_match("s3://bucket/dir/sub", "s3://bucket/dir/sub/file")
+            .unwrap()
+            .unwrap();
+        assert!(bucket_score < dir_score && dir_score < sub_score);
+        assert!(
+            storage_prefix_match("s3://bucket/dir", "s3://bucket/dir2/file")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage_prefix_match("s3://bucket-a/dir", "s3://bucket-b/dir/file")
+                .unwrap()
+                .is_none()
+        );
     }
 }
