@@ -694,7 +694,7 @@ fn inner_plan_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -
 //////////////////////////
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_memwal_ShardingEvaluator_nativeEvaluateWithPaths<'local>(
+pub extern "system" fn Java_org_lance_memwal_ShardingEvaluator_nativeEvaluate<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     arrow_array_addr: jlong,

@@ -60,6 +60,7 @@ public final class ShardingEvaluator {
   /** Evaluate {@code spec} against {@code root} when the spec embeds enough column information. */
   public static ArrowReader evaluate(
       BufferAllocator allocator, VectorSchemaRoot root, ShardingSpec spec) {
+    Preconditions.checkNotNull(spec, "spec must not be null");
     return evaluate(allocator, root, spec, Collections.emptyMap());
   }
 
@@ -70,13 +71,12 @@ public final class ShardingEvaluator {
       Map<Integer, List<String>> sourcePaths) {
     Preconditions.checkNotNull(allocator, "allocator must not be null");
     Preconditions.checkNotNull(root, "root must not be null");
-    Preconditions.checkNotNull(spec, "spec must not be null");
 
     try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
         ArrowArray arrowArray = ArrowArray.allocateNew(allocator);
         ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
       Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
-      nativeEvaluateWithPaths(
+      nativeEvaluate(
           arrowArray.memoryAddress(),
           arrowSchema.memoryAddress(),
           spec,
@@ -147,7 +147,7 @@ public final class ShardingEvaluator {
     return false;
   }
 
-  private static native void nativeEvaluateWithPaths(
+  private static native void nativeEvaluate(
       long arrowArrayAddress,
       long arrowSchemaAddress,
       ShardingSpec spec,
