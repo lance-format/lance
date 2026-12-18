@@ -667,7 +667,8 @@ async fn visit_managed_references(
 /// returned array only to that base, using the same base registry. Reusing
 /// primary-storage objects in a registered base requires a registered base
 /// whose path is spelled exactly like the dataset URI, or resolves to the same
-/// object store and path (so a trailing slash or scheme case is tolerated).
+/// object store and path with the same effective storage options (so a
+/// trailing slash or scheme case is tolerated).
 /// If several match, a base marked `is_dataset_root` wins, then an exact
 /// spelling, then the lowest ID. If none matches, this function returns an
 /// error.
@@ -866,14 +867,17 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
 /// Find the registered base ID that refers to `dataset`'s primary root.
 ///
 /// A base matches when its path is spelled exactly like `dataset.uri()`, or
-/// when its provider-extracted path and store prefix equal the dataset's, so
-/// spellings the provider normalizes (a trailing slash, scheme case, a local
-/// path vs `file://`) still match. Among matches, a base marked
-/// `is_dataset_root` wins, then an exact spelling, then the lowest ID.
+/// when its provider-extracted path, store prefix and effective store params
+/// equal the dataset's, so spellings the provider normalizes (a trailing slash,
+/// scheme case, a local path vs `file://`) still match. Store params are part
+/// of the check because base-scoped options, such as an endpoint, can point a
+/// base with the same bucket and path at another store. Among matches, a base
+/// marked `is_dataset_root` wins, then an exact spelling, then the lowest ID.
 fn find_primary_base_id(dataset: &Table) -> Option<u32> {
     let registry = dataset.session().store_registry();
     let primary_path = &dataset.state.base;
     let primary_store_prefix = &dataset.state.object_store.store_prefix;
+    let primary_store_params = dataset.state.store_params_for_base(None);
 
     let mut best_match: Option<(bool, bool, u32)> = None;
     for base in dataset.manifest.base_paths.values() {
@@ -892,11 +896,14 @@ fn find_primary_base_id(dataset: &Table) -> Option<u32> {
                 continue;
             }
             let store_params = dataset.state.store_params_for_base(Some(base));
-            matches!(
-                provider
-                    .calculate_object_store_prefix_for_match(&url, store_params.storage_options()),
-                Ok(Some(prefix)) if prefix == *primary_store_prefix
-            )
+            store_params == primary_store_params
+                && matches!(
+                    provider.calculate_object_store_prefix_for_match(
+                        &url,
+                        store_params.storage_options()
+                    ),
+                    Ok(Some(prefix)) if prefix == *primary_store_prefix
+                )
         };
         if !location_match {
             continue;
@@ -917,6 +924,7 @@ mod tests {
     use arrow_schema::Schema as ArrowSchema;
     use lance_core::utils::tempfile::TempDir;
     use lance_file::version::LanceFileVersion;
+    use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
     use rstest::rstest;
     use url::Url;
 
@@ -1068,6 +1076,39 @@ mod tests {
         let (table, field) = write_with_bases("memory:///ds", bases).await;
         let prepared = preserve_row0(&table, &field, 2).await.unwrap();
         assert_eq!(blob_id(&prepared), expected);
+    }
+
+    /// A base-scoped option such as an endpoint makes a base a different store
+    /// even when its path and store prefix match, so only the exact spelling
+    /// may refer to the root.
+    #[tokio::test]
+    async fn test_primary_base_rejects_normalized_base_with_scoped_options() {
+        let (field, batch) = blob_input();
+        let params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            store_params: Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(HashMap::from([(
+                        "base_3.aws_endpoint".to_string(),
+                        "http://independent".to_string(),
+                    )])),
+                )),
+                ..Default::default()
+            }),
+            initial_bases: Some(vec![
+                base(1, "memory:///ds", false),
+                base(2, "memory:///other", false),
+                base(3, "memory:///ds/", true),
+            ]),
+            ..Default::default()
+        };
+        let table = InsertBuilder::new("memory:///ds")
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let prepared = preserve_row0(&table, &field, 2).await.unwrap();
+        assert_eq!(blob_id(&prepared), 1);
     }
 
     #[tokio::test]

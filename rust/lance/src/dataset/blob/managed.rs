@@ -312,7 +312,8 @@ fn prefix_location<'a>(prefix: &'a str, scheme: &str) -> Option<&'a str> {
 /// returned array only to that base, using the same base registry. Reusing
 /// primary-storage objects in a registered base requires a registered base
 /// whose path is spelled exactly like the dataset URI, or resolves to the same
-/// object store and path (so a trailing slash or scheme case is tolerated).
+/// object store and path with the same effective storage options (so a
+/// trailing slash or scheme case is tolerated).
 /// If several match, a base marked `is_dataset_root` wins, then an exact
 /// spelling, then the lowest ID. If none matches, this function returns an
 /// error.
