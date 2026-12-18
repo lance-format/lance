@@ -24,6 +24,8 @@ use rand_distr::Zipf;
 
 use self::array::rand_with_distribution;
 
+mod repeat;
+
 #[derive(Copy, Clone, Debug, Default)]
 pub struct RowCount(u64);
 #[derive(Copy, Clone, Debug, Default)]
@@ -2517,6 +2519,7 @@ impl ArrayGeneratorBuilder {
 const MS_PER_DAY: i64 = 86400000;
 
 pub mod array {
+    pub use super::repeat::repeat;
 
     use arrow::datatypes::{Int8Type, Int16Type, Int64Type};
     use arrow_array::types::{

@@ -742,12 +742,12 @@ mod test {
     use arrow_ord::sort::sort_to_indices;
     use arrow_schema::{Field, TimeUnit};
     use arrow_select::concat::concat_batches;
-    use async_trait::async_trait;
     use datafusion::prelude::{Column, SessionContext, lit};
     use futures::stream::BoxStream;
     use lance_arrow::{FixedSizeListArrayExt, SchemaExt};
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{array, gen_batch};
+    use lance_derive::async_trait;
     use lance_file::version::LanceFileVersion;
     use lance_io::object_store::WrappingObjectStore;
     use object_store::list::PaginatedListStore;

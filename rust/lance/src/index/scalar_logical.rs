@@ -11,11 +11,11 @@ use std::future::Future;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
-use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt, TryStreamExt};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_index::metrics::MetricsCollector;
 use lance_index::scalar::{
     AnyQuery, CreatedIndex, ScalarIndex, SearchOptions, SearchResult, UpdateCriteria,
@@ -111,24 +111,24 @@ impl SegmentFanout {
     }
 
     fn lookup<'a>(
-        &self,
-        open: impl Fn(usize) -> Result<BoxStream<'a, Result<RecordBatch>>>,
+        &'a self,
+        open: impl Fn(usize) -> Result<BoxStream<'a, Result<RecordBatch>>> + Clone + Send + 'a,
     ) -> Result<BoxStream<'a, Result<RecordBatch>>> {
-        let local = self
-            .local
-            .iter()
-            .copied()
-            .map(&open)
-            .collect::<Result<Vec<_>>>()?;
-        let remote = self
-            .remote
-            .iter()
-            .copied()
-            .map(open)
-            .collect::<Result<Vec<_>>>()?;
+        // Opening a segment can allocate a hash table for every probe key.
+        // Limit construction as well as polling, including for remote stores.
+        const MAX_ACTIVE: usize = 16;
+        let lane = |indices: &'a [usize], limit: usize| {
+            let mut indices = indices.iter().copied();
+            // Surface unsupported lookups and key type errors synchronously.
+            let first = indices.next().map(&open).transpose()?;
+            let rest = indices.map(open.clone());
+            Ok::<_, Error>(
+                stream::iter(first.into_iter().map(Ok).chain(rest)).try_flatten_unordered(limit),
+            )
+        };
         Ok(stream::select(
-            stream::iter(local).flatten_unordered(self.local_limit),
-            stream::select_all(remote),
+            lane(&self.local, self.local_limit.min(MAX_ACTIVE))?,
+            lane(&self.remote, MAX_ACTIVE)?,
         )
         .boxed())
     }
@@ -311,7 +311,14 @@ impl ScalarIndex for LogicalScalarIndex {
         } else {
             ROW_ID
         };
-        self.fanout.lookup(|i| {
+        // The planner uses an empty probe to check every segment's support.
+        if keys.is_empty() {
+            for segment in &self.segments {
+                drop(segment.lookup(keys.clone(), metrics)?);
+            }
+            return Ok(stream::empty().boxed());
+        }
+        self.fanout.lookup(move |i| {
             let matches = self.segments[i].lookup(keys.clone(), metrics)?;
             Ok(match &self.coverage {
                 Some(coverage) => coverage.restrict_lookup(i, row_column, matches),
@@ -963,8 +970,11 @@ mod tests {
         #[case] local_source: bool,
     ) -> Result<()> {
         let dir = TempStrDir::default();
+        let local_clone_dir = TempStrDir::default();
+        let local_clone_url = url::Url::from_directory_path(local_clone_dir.as_str()).unwrap();
+        let object_store_clone_uri = format!("file-object-store://{}", local_clone_url.path());
         let (source_uri, clone_uri) = if local_source {
-            (dir.as_str(), "memory:///fanout-clone")
+            (dir.as_str(), object_store_clone_uri.as_str())
         } else {
             ("memory:///fanout-source", dir.as_str())
         };
@@ -1045,27 +1055,24 @@ mod tests {
     fn mixed_lookup_holds_local_slots_until_the_child_stream_finishes() {
         use futures::FutureExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let polled = [const { AtomicUsize::new(0) }; 4];
+        let opened = [const { AtomicUsize::new(0) }; 4];
         let plan = SegmentFanout {
             local: vec![0, 1],
             remote: vec![2, 3],
             local_limit: 1,
         };
-        let polled = &polled;
+        let opened = &opened;
         let mut lookup = plan
-            .lookup(|i| {
-                Ok(stream::poll_fn(move |_| {
-                    polled[i].fetch_add(1, Ordering::Relaxed);
-                    std::task::Poll::Pending
-                })
-                .boxed())
+            .lookup(move |i| {
+                opened[i].fetch_add(1, Ordering::Relaxed);
+                Ok(stream::poll_fn(move |_| std::task::Poll::Pending).boxed())
             })
             .unwrap();
         assert!(lookup.next().now_or_never().is_none());
-        assert!(polled[0].load(Ordering::Relaxed) > 0);
-        assert_eq!(polled[1].load(Ordering::Relaxed), 0);
-        assert!(polled[2].load(Ordering::Relaxed) > 0);
-        assert!(polled[3].load(Ordering::Relaxed) > 0);
+        assert!(opened[0].load(Ordering::Relaxed) > 0);
+        assert_eq!(opened[1].load(Ordering::Relaxed), 0);
+        assert!(opened[2].load(Ordering::Relaxed) > 0);
+        assert!(opened[3].load(Ordering::Relaxed) > 0);
     }
 
     #[tokio::test]
@@ -2393,15 +2400,33 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::plain(false)]
+    #[case::json(true)]
     #[tokio::test]
-    async fn test_ngram_segment_merge_rebuilds_after_deferred_compaction() {
+    async fn test_ngram_segment_merge_rebuilds_after_deferred_compaction(#[case] json: bool) {
         let test_dir = TempStrDir::default();
-        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            "text",
-            arrow_schema::DataType::Utf8,
-            true,
-        )]));
-        let make_batch = |values| {
+        let mut field = arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, true);
+        if json {
+            field = field.with_metadata(std::collections::HashMap::from([(
+                lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+            )]));
+        }
+        let schema = Arc::new(arrow_schema::Schema::new(vec![field]));
+        let make_batch = |values: Vec<Option<&str>>| {
+            let values = values
+                .into_iter()
+                .map(|value| {
+                    value.map(|value| {
+                        if json {
+                            serde_json::json!({"x": value}).to_string()
+                        } else {
+                            value.to_string()
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
             arrow_array::RecordBatch::try_new(
                 schema.clone(),
                 vec![Arc::new(arrow_array::StringArray::from(values))],
@@ -2440,11 +2465,23 @@ mod tests {
         .await
         .unwrap();
 
-        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::NGram);
+        let (index_type, params) = if json {
+            (
+                IndexType::Scalar,
+                ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+                    "path": "x", "target_index_type": "ngram",
+                })),
+            )
+        } else {
+            (
+                IndexType::NGram,
+                ScalarIndexParams::for_builtin(BuiltinIndexType::NGram),
+            )
+        };
         let mut segments = Vec::new();
         for fragment in dataset.get_fragments() {
             segments.push(
-                CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::NGram, &params)
+                CreateIndexBuilder::new(&mut dataset, &["text"], index_type, &params)
                     .name("text_ngram".to_string())
                     .fragments(vec![fragment.id() as u32])
                     .execute_uncommitted()
@@ -2456,7 +2493,7 @@ mod tests {
         dataset
             .create_index(
                 &["text"],
-                IndexType::NGram,
+                index_type,
                 Some("compaction_guard".to_string()),
                 &params,
                 false,
@@ -2478,21 +2515,44 @@ mod tests {
         assert!(metrics.fragments_removed > 0 && metrics.fragments_added > 0);
         assert!(dataset.version().version > source_version);
 
-        let direct_commit_err = dataset
-            .commit_existing_index_segments("text_ngram_direct", "text", segments.clone())
-            .await
-            .unwrap_err();
-        assert!(
-            direct_commit_err
-                .to_string()
-                .contains("must be rebuilt or merged")
-        );
+        if !json {
+            let direct_commit_err = dataset
+                .commit_existing_index_segments("text_ngram_direct", "text", segments.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                direct_commit_err
+                    .to_string()
+                    .contains("must be rebuilt or merged")
+            );
+        }
 
+        let old_postings: Vec<_> = segments
+            .iter()
+            .map(|segment| {
+                format!(
+                    "{}/{}",
+                    segment.uuid,
+                    lance_index::scalar::ngram::POSTINGS_FILENAME,
+                )
+            })
+            .collect();
+        let store = dataset.object_store(None).await.unwrap();
+        store.io_stats_incremental();
         let rebuild_version = dataset.version().version;
         let merged = dataset
             .merge_existing_index_segments(segments)
             .await
             .unwrap();
+        let reads = store.io_stats_incremental();
+        assert!(
+            reads.requests.iter().all(|request| {
+                old_postings
+                    .iter()
+                    .all(|file| !request.path.as_ref().ends_with(file))
+            }),
+            "rebuilding must not read the old postings"
+        );
         assert_eq!(merged.dataset_version, rebuild_version);
         dataset
             .commit_existing_index_segments("text_ngram", "text", vec![merged])
@@ -2511,18 +2571,45 @@ mod tests {
             open_named_scalar_index(&dataset, "text", "text_ngram", &NoOpMetricsCollector)
                 .await
                 .unwrap();
+        let query = lance_index::scalar::TextQuery::StringContains("needle".to_string());
+        let query: Arc<dyn lance_index::scalar::AnyQuery> = if json {
+            Arc::new(lance_index::scalar::json::JsonQuery::new(
+                Arc::new(query),
+                "x".into(),
+            ))
+        } else {
+            Arc::new(query)
+        };
         let result = logical
-            .search(
-                &lance_index::scalar::TextQuery::StringContains("needle".to_string()),
-                &NoOpMetricsCollector,
-            )
+            .search(query.as_ref(), &NoOpMetricsCollector)
             .await
             .unwrap();
         let row_addrs = match result {
             SearchResult::AtMost(row_addrs) => row_addrs,
             other => panic!("expected AtMost result from ngram, got {other:?}"),
         };
-        assert_eq!(row_addrs.true_rows().row_addrs().unwrap().count(), 2);
+
+        let predicate = if json {
+            "contains(json_get_string(text, 'x'), 'needle')"
+        } else {
+            "contains(text, 'needle')"
+        };
+        let expected = dataset
+            .scan()
+            .use_scalar_index(false)
+            .with_row_address()
+            .filter(predicate)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected_addrs: RowAddrTreeMap = expected[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(row_addrs.true_rows(), expected_addrs);
     }
 
     #[tokio::test]

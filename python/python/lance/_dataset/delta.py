@@ -31,30 +31,58 @@ class DatasetDelta:
         """
         return self._delta.list_transactions()
 
-    def get_inserted_rows(self) -> pa.RecordBatchReader:
+    def get_inserted_rows(
+        self, columns: list[str] | None = None
+    ) -> pa.RecordBatchReader:
         """
-        Return a streaming RecordBatchReader for inserted rows.
+        Stream rows inserted in the range and still present at the end version.
 
-        Raises ``ValueError`` if either nonzero endpoint lacks stable row IDs.
-        """
-        return self._delta.get_inserted_rows()
-
-    def get_updated_rows(self) -> pa.RecordBatchReader:
-        """
-        Return a streaming RecordBatchReader for updated rows.
-
-        Raises ``ValueError`` if either nonzero endpoint lacks stable row IDs.
-        """
-        return self._delta.get_updated_rows()
-
-    def get_upserted_rows(self) -> pa.RecordBatchReader:
-        """
-        Return a streaming RecordBatchReader for inserted and updated rows.
-
-        Requires stable row ids. The batches include ``_rowid``,
+        Pass user column names, e.g. ``delta.get_inserted_rows(columns=["id"])``,
+        to read only those columns from the end snapshot. By default all user
+        columns are read. The result always includes ``_rowid``,
         ``_row_created_at_version``, and ``_row_last_updated_at_version``.
+        Pass ``columns=[]`` for just these three columns.
+
+        Raises ``ValueError`` if a column is unknown or either nonzero endpoint
+        lacks stable row IDs.
         """
-        return self._delta.get_upserted_rows()
+        return self._delta.get_inserted_rows(columns=columns)
+
+    def get_updated_rows(
+        self, columns: list[str] | None = None
+    ) -> pa.RecordBatchReader:
+        """
+        Stream rows that existed at the start, changed in the range, and are
+        still present at the end version.
+
+        Pass user column names, e.g. ``delta.get_updated_rows(columns=["id"])``,
+        to read those columns in the requested order from the end snapshot.
+        The default, ``None``, reads all user columns. The reader always appends
+        ``_rowid``, ``_row_created_at_version``, and
+        ``_row_last_updated_at_version``. Pass ``columns=[]`` for just these columns.
+
+        Raises ``ValueError`` when creating the reader if a column is unknown in
+        the end snapshot or either nonzero endpoint lacks stable row IDs.
+        """
+        return self._delta.get_updated_rows(columns=columns)
+
+    def get_upserted_rows(
+        self, columns: list[str] | None = None
+    ) -> pa.RecordBatchReader:
+        """
+        Stream rows inserted or updated in the range and still present at the
+        end version. A row inserted and then updated in the range appears once.
+
+        Pass user column names, e.g. ``delta.get_upserted_rows(columns=["id"])``,
+        to read those columns in the requested order from the end snapshot.
+        The default, ``None``, reads all user columns. The reader always appends
+        ``_rowid``, ``_row_created_at_version``, and
+        ``_row_last_updated_at_version``. Pass ``columns=[]`` for just these columns.
+
+        Raises ``ValueError`` when creating the reader if a column is unknown in
+        the end snapshot or either nonzero endpoint lacks stable row IDs.
+        """
+        return self._delta.get_upserted_rows(columns=columns)
 
     def get_deleted_row_ids(self) -> pa.RecordBatchReader:
         """

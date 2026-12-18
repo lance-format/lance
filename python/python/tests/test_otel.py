@@ -35,10 +35,6 @@ def test_index_progress_memory_dataclasses():
         ("test_scalar_index", "test_create_inverted_index_progress_callback"),
         (
             "test_scalar_index",
-            "test_merge_index_metadata_inverted_index_progress_callback",
-        ),
-        (
-            "test_scalar_index",
             "test_create_inverted_index_progress_callback_error_after_completion_is_ignored",
         ),
         ("test_vector_index", "test_create_index_progress_callback_vector"),

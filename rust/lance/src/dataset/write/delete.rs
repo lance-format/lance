@@ -5,7 +5,7 @@ use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::scanner::ExprFilter;
 use crate::{
     Dataset,
-    dataset::transaction::{Operation, Transaction},
+    dataset::transaction::{Operation, Transaction, TransactionBuilder},
     dataset::utils::make_rowid_capture_stream,
 };
 use datafusion::logical_expr::Expr;
@@ -15,13 +15,15 @@ use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, ROW_ID, Result};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
-use roaring::RoaringTreemap;
-use std::collections::BTreeMap;
+use lance_table_runtime::write::{
+    AppliedDeletions, DeletionArtifacts, DeletionWriteOptions, write_deletions,
+};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::CommitBuilder;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
+use super::{CommitArtifacts, CommitBuilder};
 
 /// Result of a delete operation.
 #[derive(Debug, Clone)]
@@ -47,55 +49,6 @@ pub struct UncommittedDelete {
     pub num_deleted_rows: u64,
 }
 
-/// Apply deletions to fragments based on a RoaringTreemap of row IDs.
-///
-/// Returns the set of modified fragments and removed fragments, if any.
-async fn apply_deletions(
-    dataset: &Dataset,
-    removed_row_addrs: &RoaringTreemap,
-) -> Result<(Vec<Fragment>, Vec<u64>)> {
-    let bitmaps = Arc::new(removed_row_addrs.bitmaps().collect::<BTreeMap<_, _>>());
-
-    enum FragmentChange {
-        Unchanged,
-        Modified(Box<Fragment>),
-        Removed(u64),
-    }
-
-    let mut updated_fragments = Vec::new();
-    let mut removed_fragments = Vec::new();
-
-    let mut stream = futures::stream::iter(dataset.get_fragments())
-        .map(move |fragment| {
-            let bitmaps_ref = bitmaps.clone();
-            async move {
-                let fragment_id = fragment.id();
-                if let Some(bitmap) = bitmaps_ref.get(&(fragment_id as u32)) {
-                    match fragment.extend_deletions(*bitmap).await {
-                        Ok(Some(new_fragment)) => {
-                            Ok(FragmentChange::Modified(Box::new(new_fragment.into())))
-                        }
-                        Ok(None) => Ok(FragmentChange::Removed(fragment_id as u64)),
-                        Err(e) => Err(e),
-                    }
-                } else {
-                    Ok(FragmentChange::Unchanged)
-                }
-            }
-        })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
-
-    while let Some(res) = stream.next().await.transpose()? {
-        match res {
-            FragmentChange::Unchanged => {}
-            FragmentChange::Modified(fragment) => updated_fragments.push(*fragment),
-            FragmentChange::Removed(fragment_id) => removed_fragments.push(fragment_id),
-        }
-    }
-
-    Ok((updated_fragments, removed_fragments))
-}
-
 /// Builder for configuring delete operations with retry support
 ///
 /// This operation is similar to SQL's DELETE statement. It allows you to remove
@@ -107,10 +60,11 @@ async fn apply_deletions(
 /// ```
 /// # use lance::{Dataset, Result};
 /// # use lance::dataset::DeleteBuilder;
-/// # use std::sync::Arc;
+/// # use std::{collections::HashMap, sync::Arc};
 /// # async fn example(dataset: Arc<Dataset>) -> Result<()> {
 /// let result = DeleteBuilder::new(dataset, "age > 65")
 ///     .conflict_retries(5)
+///     .with_transaction_properties(HashMap::from([("reason".into(), "retention".into())]))
 ///     .execute()
 ///     .await?;
 /// println!("Deleted {} rows", result.num_deleted_rows);
@@ -124,6 +78,7 @@ pub struct DeleteBuilder {
     filter: ExprFilter,
     conflict_retries: u32,
     retry_timeout: Duration,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 impl DeleteBuilder {
@@ -134,6 +89,7 @@ impl DeleteBuilder {
             filter: ExprFilter::Sql(predicate.into()),
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
+            transaction_properties: None,
         }
     }
 
@@ -144,6 +100,7 @@ impl DeleteBuilder {
             filter: ExprFilter::Datafusion(expr),
             conflict_retries: 10,
             retry_timeout: Duration::from_secs(30),
+            transaction_properties: None,
         }
     }
 
@@ -161,12 +118,19 @@ impl DeleteBuilder {
         self
     }
 
+    /// Set the properties stored on the committed or staged delete transaction.
+    pub fn with_transaction_properties(mut self, properties: HashMap<String, String>) -> Self {
+        self.transaction_properties = Some(Arc::new(properties));
+        self
+    }
+
     /// Execute the delete operation
     pub async fn execute(self) -> Result<DeleteResult> {
         let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
         let job = DeleteJob {
             dataset: self.dataset.clone(),
             filter: self.filter,
+            transaction_properties: self.transaction_properties,
         };
 
         let config = RetryConfig {
@@ -210,20 +174,24 @@ impl DeleteBuilder {
         let job = DeleteJob {
             dataset: self.dataset,
             filter: self.filter,
+            transaction_properties: self.transaction_properties,
         };
         let stage = scope.stages().start("execute");
         let data = job.execute_impl().await?;
         stage.complete();
         let DeleteData {
-            updated_fragments,
-            deleted_fragment_ids,
+            deletions,
             affected_rows,
             num_deleted_rows,
         } = data;
+        let AppliedDeletions {
+            updated_fragments,
+            removed_fragment_ids,
+        } = deletions.into_applied_deletions(job.dataset.table_view())?;
         let transaction = job.build_transaction(
             job.dataset.as_ref(),
             updated_fragments,
-            deleted_fragment_ids,
+            removed_fragment_ids,
         );
         scope.finish();
         Ok(UncommittedDelete {
@@ -239,12 +207,12 @@ impl DeleteBuilder {
 struct DeleteJob {
     dataset: Arc<Dataset>,
     filter: ExprFilter,
+    transaction_properties: Option<Arc<HashMap<String, String>>>,
 }
 
 /// Data returned by delete operation
 struct DeleteData {
-    updated_fragments: Vec<Fragment>,
-    deleted_fragment_ids: Vec<u64>,
+    deletions: DeletionArtifacts,
     affected_rows: Option<RowAddrTreeMap>,
     num_deleted_rows: u64,
 }
@@ -268,7 +236,9 @@ impl DeleteJob {
             deleted_fragment_ids,
             predicate,
         };
-        Transaction::new(dataset.manifest.version, operation, None)
+        TransactionBuilder::new(dataset.manifest.version, operation)
+            .transaction_properties(self.transaction_properties.clone())
+            .build()
     }
 }
 
@@ -293,88 +263,89 @@ impl RetryExecutor<Dataset> for DeleteJob {
         }
 
         // Check if the filter optimized to true (delete everything) or false (delete nothing)
-        let (updated_fragments, deleted_fragment_ids, affected_rows, num_deleted_rows) =
-            if let Some(filter_expr) = scanner.get_expr_filter()? {
-                if matches!(
-                    filter_expr,
-                    Expr::Literal(ScalarValue::Boolean(Some(false)), _)
-                ) {
-                    // Predicate evaluated to false - no deletions
-                    (Vec::new(), Vec::new(), Some(RowAddrTreeMap::new()), 0)
-                } else if matches!(
-                    filter_expr,
-                    Expr::Literal(ScalarValue::Boolean(Some(true)), _)
-                ) {
-                    // Predicate evaluated to true - delete all fragments
-                    let fragments = self.dataset.get_fragments();
-                    let trust_metadata = self.dataset.manifest.writer_version.is_some();
-                    let mut deleted_fragment_ids = Vec::with_capacity(fragments.len());
-                    let mut num_deleted_rows = 0_u64;
-                    let mut fragments_to_count = Vec::new();
-                    for fragment in fragments {
-                        deleted_fragment_ids.push(fragment.id() as u64);
-                        if trust_metadata && let Some(rows) = fragment.metadata().num_rows() {
-                            num_deleted_rows += rows as u64;
-                        } else {
-                            fragments_to_count.push(fragment);
-                        }
+        let (deletions, affected_rows, num_deleted_rows) = if let Some(filter_expr) =
+            scanner.get_expr_filter()?
+        {
+            if matches!(
+                filter_expr,
+                Expr::Literal(ScalarValue::Boolean(Some(false)), _)
+            ) {
+                // Predicate evaluated to false - no deletions
+                (DeletionArtifacts::default(), Some(RowAddrTreeMap::new()), 0)
+            } else if matches!(
+                filter_expr,
+                Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+            ) {
+                // Predicate evaluated to true - delete all fragments
+                let fragments = self.dataset.get_fragments();
+                let trust_metadata = self.dataset.manifest.writer_version.is_some();
+                let mut deleted_fragment_ids = Vec::with_capacity(fragments.len());
+                let mut num_deleted_rows = 0_u64;
+                let mut fragments_to_count = Vec::new();
+                for fragment in fragments {
+                    deleted_fragment_ids.push(fragment.id() as u64);
+                    if trust_metadata && let Some(rows) = fragment.metadata().num_rows() {
+                        num_deleted_rows += rows as u64;
+                    } else {
+                        fragments_to_count.push(fragment);
                     }
-
-                    // Resolve missing or untrustworthy counts before preparing the transaction.
-                    if !fragments_to_count.is_empty() {
-                        num_deleted_rows = futures::stream::iter(fragments_to_count)
-                            .map(|fragment| async move { fragment.count_rows(None).await })
-                            .buffer_unordered(16)
-                            .try_fold(num_deleted_rows, |total, rows| async move {
-                                Ok(total + rows as u64)
-                            })
-                            .await?;
-                    }
-
-                    // When deleting everything, we don't have specific row addresses,
-                    // so better not to emit affected rows.
-                    (Vec::new(), deleted_fragment_ids, None, num_deleted_rows)
-                } else {
-                    // Regular predicate - scan and collect row addresses to delete
-                    let stream = Box::pin(scanner.try_into_stream().await?);
-                    let (stream, row_id_rx) = make_rowid_capture_stream(
-                        stream,
-                        self.dataset.manifest.uses_stable_row_ids(),
-                    )?;
-
-                    // Process the stream to capture row addresses
-                    // We need to consume the stream to trigger the capture
-                    futures::pin_mut!(stream);
-                    while let Some(_batch) = stream.try_next().await? {
-                        // The row addresses are captured automatically by make_rowid_capture_stream
-                    }
-
-                    // Extract the row addresses from the receiver
-                    let removed_row_ids = row_id_rx.try_recv().map_err(|err| {
-                        Error::internal(format!("Failed to receive row ids: {}", err))
-                    })?;
-                    let row_id_index = get_row_id_index(&self.dataset).await?;
-                    let removed_row_addrs = removed_row_ids.row_addrs(row_id_index.as_deref())?;
-
-                    let (fragments, deleted_ids) =
-                        apply_deletions(&self.dataset, &removed_row_addrs).await?;
-                    let num_deleted_rows = removed_row_addrs.len();
-                    let affected_rows = RowAddrTreeMap::from(removed_row_addrs.as_ref().clone());
-                    (
-                        fragments,
-                        deleted_ids,
-                        Some(affected_rows),
-                        num_deleted_rows,
-                    )
                 }
+
+                // Resolve missing or untrustworthy counts before preparing the transaction.
+                if !fragments_to_count.is_empty() {
+                    num_deleted_rows = futures::stream::iter(fragments_to_count)
+                        .map(|fragment| async move { fragment.count_rows(None).await })
+                        .buffer_unordered(16)
+                        .try_fold(num_deleted_rows, |total, rows| async move {
+                            Ok(total + rows as u64)
+                        })
+                        .await?;
+                }
+
+                // When deleting everything, we don't have specific row addresses,
+                // so better not to emit affected rows.
+                (
+                    DeletionArtifacts::new(Vec::new(), deleted_fragment_ids),
+                    None,
+                    num_deleted_rows,
+                )
             } else {
-                // No filter was applied - this shouldn't happen but treat as delete nothing
-                (Vec::new(), Vec::new(), Some(RowAddrTreeMap::new()), 0)
-            };
+                // Regular predicate - scan and collect row addresses to delete
+                let stream = Box::pin(scanner.try_into_stream().await?);
+                let (stream, row_id_rx) =
+                    make_rowid_capture_stream(stream, self.dataset.manifest.uses_stable_row_ids())?;
+
+                // Process the stream to capture row addresses
+                // We need to consume the stream to trigger the capture
+                futures::pin_mut!(stream);
+                while let Some(_batch) = stream.try_next().await? {
+                    // The row addresses are captured automatically by make_rowid_capture_stream
+                }
+
+                // Extract the row addresses from the receiver
+                let removed_row_ids = row_id_rx.try_recv().map_err(|err| {
+                    Error::internal(format!("Failed to receive row ids: {}", err))
+                })?;
+                let row_id_index = get_row_id_index(&self.dataset).await?;
+                let removed_row_addrs = removed_row_ids.row_addrs(row_id_index.as_deref())?;
+
+                let deletions = write_deletions(
+                    self.dataset.table_view(),
+                    &removed_row_addrs,
+                    &DeletionWriteOptions::default(),
+                )
+                .await?;
+                let num_deleted_rows = removed_row_addrs.len();
+                let affected_rows = RowAddrTreeMap::from(removed_row_addrs.as_ref().clone());
+                (deletions, Some(affected_rows), num_deleted_rows)
+            }
+        } else {
+            // No filter was applied - this shouldn't happen but treat as delete nothing
+            (DeletionArtifacts::default(), Some(RowAddrTreeMap::new()), 0)
+        };
 
         Ok(DeleteData {
-            updated_fragments,
-            deleted_fragment_ids,
+            deletions,
             affected_rows,
             num_deleted_rows,
         })
@@ -382,18 +353,26 @@ impl RetryExecutor<Dataset> for DeleteJob {
 
     async fn commit(&self, dataset: Arc<Dataset>, data: Self::Data) -> Result<Self::Result> {
         let DeleteData {
-            updated_fragments,
-            deleted_fragment_ids,
+            deletions,
             affected_rows,
             num_deleted_rows,
         } = data;
+        let deletion_files = deletions.external_relative_paths();
+        let AppliedDeletions {
+            updated_fragments,
+            removed_fragment_ids,
+        } = deletions.into_applied_deletions(dataset.table_view())?;
         let transaction =
-            self.build_transaction(dataset.as_ref(), updated_fragments, deleted_fragment_ids);
+            self.build_transaction(dataset.as_ref(), updated_fragments, removed_fragment_ids);
 
         let mut builder = CommitBuilder::new(dataset);
 
         if let Some(affected_rows) = affected_rows {
             builder = builder.with_affected_rows(affected_rows);
+        }
+        if !deletion_files.is_empty() {
+            builder =
+                builder.with_artifacts(CommitArtifacts::new().with_deletion_files(deletion_files));
         }
 
         let new_dataset = builder.execute(transaction).await.map(Arc::new)?;
@@ -1157,12 +1136,13 @@ mod tests {
         let delete_job = DeleteJob {
             dataset: dataset_arc.clone(),
             filter: ExprFilter::Sql("true".to_string()),
+            transaction_properties: None,
         };
         let delete_data = delete_job.execute_impl().await.unwrap();
 
         // Verify delete preparation captured all fragments for deletion
-        assert_eq!(delete_data.deleted_fragment_ids.len(), 2);
-        assert!(delete_data.updated_fragments.is_empty());
+        assert_eq!(delete_data.deletions.removed_fragment_ids.len(), 2);
+        assert!(delete_data.deletions.updated.is_empty());
 
         // Run a concurrent update operation that commits
         let update_job = UpdateBuilder::new(dataset_arc.clone())
@@ -1374,5 +1354,61 @@ mod tests {
         ids.sort();
         let expected = (0..5).filter(|id| *id != deleted).collect::<Vec<_>>();
         assert_eq!(ids, expected, "{predicate}");
+    }
+
+    #[tokio::test]
+    async fn delete_reclaims_external_deletion_files_on_confirmed_conflict() {
+        let dir = TempStrDir::default();
+        let batch = record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+        let mut dataset = InsertBuilder::new(dir.as_str())
+            .with_params(&WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_1),
+                ..Default::default()
+            })
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+        dataset
+            .update_config(HashMap::from([(
+                "lance.deletions.inline_max_bytes".to_string(),
+                "0".to_string(),
+            )]))
+            .await
+            .unwrap();
+
+        let dataset = Arc::new(dataset);
+        let delete_job = DeleteJob {
+            dataset: dataset.clone(),
+            filter: ExprFilter::Sql("id = 1".to_string()),
+            transaction_properties: None,
+        };
+        let delete_data = delete_job.execute_impl().await.unwrap();
+        let deletion_rel_paths = delete_data.deletions.external_relative_paths();
+        assert_eq!(deletion_rel_paths.len(), 1);
+        let deletion_file = std::path::Path::new(dir.as_str()).join(&deletion_rel_paths[0]);
+        assert!(deletion_file.exists());
+
+        // Overwrite concurrently so the partial delete fails with a definitive conflict.
+        InsertBuilder::new(dir.as_str())
+            .with_params(&WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let err = delete_job
+            .commit(dataset, delete_data)
+            .await
+            .expect_err("partial delete against overwritten dataset must conflict");
+        assert!(
+            matches!(err, Error::IncompatibleTransaction { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            !deletion_file.exists(),
+            "reclaimed deletion file should not exist on disk"
+        );
     }
 }

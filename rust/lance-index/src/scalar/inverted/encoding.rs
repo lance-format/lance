@@ -5,10 +5,12 @@ use std::io::Write;
 
 use super::builder::BLOCK_SIZE;
 use super::index::{PositionStreamCodec, PostingTailCodec};
+use super::search_memory::reserve_vec;
 #[cfg(test)]
 use super::tokenizer::LEGACY_BLOCK_SIZE;
 use super::tokenizer::validate_block_size;
 use arrow::array::LargeBinaryBuilder;
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_bitpacking::{BitPacker, BitPacker4x, BitPacker8x};
 use lance_core::{Error, Result};
 
@@ -987,6 +989,7 @@ pub(super) fn seek_packed_doc_positions(
     unpacked_group_idx: &mut Option<usize>,
     tail_cache: &mut Vec<u32>,
     dst: &mut Vec<u32>,
+    memory: Option<&MemoryReservation>,
 ) -> Result<()> {
     dst.clear();
     if delta_range.start > delta_range.end || delta_range.end > total_deltas {
@@ -1008,6 +1011,9 @@ pub(super) fn seek_packed_doc_positions(
     } else {
         (delta_range.end - 1) / BLOCK_SIZE
     };
+    reserve_vec(dst, delta_range.len(), memory)?;
+    let additional_offsets = (last_needed_group + 1).saturating_sub(group_offsets.len());
+    reserve_vec(group_offsets, additional_offsets, memory)?;
     while group_offsets.len() <= last_needed_group {
         let last = *group_offsets
             .last()
@@ -1064,6 +1070,7 @@ pub(super) fn seek_packed_doc_positions(
         let tail_len = total_deltas - packed_deltas_end;
         if tail_cache.len() != tail_len {
             tail_cache.clear();
+            reserve_vec(tail_cache, tail_len, memory)?;
             tail_cache.reserve(tail_len);
             let mut offset = *group_offsets.get(num_full_groups).ok_or_else(|| {
                 Error::index(format!(
@@ -1179,23 +1186,29 @@ pub fn decompress_posting_list_with_tail_codec_and_block_size(
 }
 
 pub fn decompress_positions(compressed: &arrow::array::LargeBinaryArray) -> Vec<u32> {
-    let num_positions = read_num_positions(compressed);
-    let mut positions: Vec<u32> = Vec::with_capacity(num_positions as usize);
+    let mut positions = Vec::with_capacity(read_num_positions(compressed) as usize);
+    decompress_positions_into(compressed, &mut positions);
+    positions
+}
 
+pub(super) fn decompress_positions_into(
+    compressed: &arrow::array::LargeBinaryArray,
+    positions: &mut Vec<u32>,
+) {
+    positions.clear();
+    let num_positions = read_num_positions(compressed);
     let mut buffer = [0u32; BLOCK_SIZE];
     let num_blocks = num_positions as usize / BLOCK_SIZE;
     for compressed in compressed.iter().skip(1).take(num_blocks) {
         let compressed = compressed.unwrap();
-        decompress_sorted_block(compressed, &mut buffer, &mut positions);
+        decompress_sorted_block(compressed, &mut buffer, positions);
     }
 
     let remainder = num_positions as usize % BLOCK_SIZE;
     if remainder > 0 {
         let compressed_block = compressed.value(num_blocks + 1);
-        decompress_raw_remainder(compressed_block, remainder, &mut positions);
+        decompress_raw_remainder(compressed_block, remainder, positions);
     }
-
-    positions
 }
 
 pub fn read_num_positions(compressed: &arrow::array::LargeBinaryArray) -> u32 {
@@ -1727,6 +1740,7 @@ mod tests {
                     &mut unpacked_group_idx,
                     &mut tail_cache,
                     &mut scratch,
+                    None,
                 )?;
                 assert_eq!(
                     scratch,
@@ -1769,6 +1783,7 @@ mod tests {
                     &mut unpacked_group_idx,
                     &mut tail_cache,
                     &mut scratch,
+                    None,
                 )
                 .is_err()
             );

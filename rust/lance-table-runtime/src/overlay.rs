@@ -41,7 +41,8 @@ pub use selection::{OverlayBatchSelection, OverlayReadSelection};
 pub use writer::{OverlayWriter, WriteOverlayError};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StructArray};
 use arrow_buffer::{NullBuffer, NullBufferBuilder};
@@ -51,12 +52,15 @@ use futures::StreamExt;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
+use lance_file::reader::ReadEstimates;
 use roaring::RoaringBitmap;
+use tokio::sync::OnceCell;
 
-use lance_table::format::DataFile;
+use lance_table::format::{DataFile, Fragment};
 use lance_table::utils::stream::ReadBatchFut;
 
-use crate::fragment::{FileFragment, FragReadConfig, GenericFileReader};
+use crate::fragment::{FileFragment, FragReadConfig, FragmentReadContext, GenericFileReader};
+use crate::read_budget::DecodedColumnWidths;
 
 /// The plan for merging one field's overlays into one batch: which source (base or
 /// a particular overlay) supplies each output row, and which overlay values must be
@@ -311,6 +315,9 @@ pub struct LoadedAtomicField {
     /// descendants are still loaded when they can supply a projected struct
     /// ancestor's validity, but their values are not merged into the output.
     is_value_projected: bool,
+    /// Whether the base read omitted this top-level column because overlays
+    /// supply every selected row (see [`fields_served_by_overlays`]).
+    base_skipped: bool,
     overlays_newest_first: Vec<LoadedAtomicFieldOverlay>,
 }
 
@@ -336,6 +343,21 @@ struct PlannedOverlayFile {
     /// The covered relevant atomic fields to project when the file is opened, so a
     /// single reader serves every value or validity contribution from the file.
     open_projection: Arc<Schema>,
+    /// Reuse successful opens when the budget sizes successive units of the
+    /// same fragment. This reader has no per-unit recorder or buffered body.
+    estimate_reader: OnceCell<Option<Arc<dyn GenericFileReader>>>,
+}
+
+impl PlannedOverlayFile {
+    fn reader_with_stats(
+        reader: &Arc<dyn GenericFileReader>,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Arc<dyn GenericFileReader> {
+        match io_stats {
+            Some(stats) => Arc::from(reader.with_io_stats(stats)),
+            None => reader.clone(),
+        }
+    }
 }
 
 /// One overlay's contribution to one relevant atomic field, before the file is opened.
@@ -356,6 +378,9 @@ struct PlannedAtomicField {
     fetch_projection: Arc<Schema>,
     is_value_projected: bool,
     overlays_newest_first: Vec<PlannedAtomicFieldOverlay>,
+    /// Union of the overlays' coverages, built on first use by a read that no
+    /// single overlay covers.
+    coverage_union: OnceLock<RoaringBitmap>,
 }
 
 struct EnumeratedAtomicField<'a> {
@@ -401,7 +426,17 @@ impl OverlayReadPlanner {
 /// from the newest overlay covering any descendant field. Each contributing overlay
 /// *file* appears once in `files`, shared by every atomic field it covers.
 pub fn plan_overlays(fragment: &FileFragment, projection: &Schema) -> Result<OverlayReadPlanner> {
-    let overlays = &fragment.metadata().overlays;
+    plan_overlays_for_schema(fragment.schema(), fragment.metadata(), projection)
+}
+
+/// Plan `fragment`'s overlay resolution for a projection from schema and coverage metadata
+/// alone, without constructing a [`Table`](crate::Table) or [`FileFragment`].
+pub fn plan_overlays_for_schema(
+    full_schema: &Schema,
+    fragment: &Fragment,
+    projection: &Schema,
+) -> Result<OverlayReadPlanner> {
+    let overlays = &fragment.overlays;
     debug_assert!(
         overlays
             .windows(2)
@@ -421,7 +456,6 @@ pub fn plan_overlays(fragment: &FileFragment, projection: &Schema) -> Result<Ove
         atomic_field_id: i32,
         is_value_projected: bool,
     }
-    let full_schema = fragment.schema();
     let mut atomic_field_infos: Vec<AtomicFieldInfo> = Vec::new();
     let mut leaf_to_atomic_field: HashMap<i32, usize> = HashMap::new();
     for projected_top in &projection.fields {
@@ -465,6 +499,21 @@ pub fn plan_overlays(fragment: &FileFragment, projection: &Schema) -> Result<Ove
         }
     }
 
+    // A Blob is stored under one field ID. Its logical children and the
+    // requested descriptor children differ, so read the same view as the base.
+    let overlay_projection = |ids: &[i32]| {
+        let mut schema = full_schema.project_by_ids(ids, true);
+        for field in projection
+            .fields_pre_order()
+            .filter(|field| field.is_blob_v2())
+        {
+            if let Some(blob) = schema.field_by_id_mut(field.id) {
+                *blob = field.clone();
+            }
+        }
+        Arc::new(schema)
+    };
+
     // Walk overlays newest-first. For each overlay, find the atomic fields it covers and push
     // (newest-first, for free) into their per-atomic field overlay lists.
     let mut files = Vec::new();
@@ -490,7 +539,8 @@ pub fn plan_overlays(fragment: &FileFragment, projection: &Schema) -> Result<Ove
             .collect();
         files.push(PlannedOverlayFile {
             data_file: overlay.data_file.clone(),
-            open_projection: Arc::new(full_schema.project_by_ids(&covered_ids, true)),
+            open_projection: overlay_projection(&covered_ids),
+            estimate_reader: OnceCell::new(),
         });
         for (atomic_field_idx, field_pos) in covered {
             atomic_field_overlays[atomic_field_idx].push(PlannedAtomicFieldOverlay {
@@ -512,9 +562,10 @@ pub fn plan_overlays(fragment: &FileFragment, projection: &Schema) -> Result<Ove
             top_field: Arc::new(info.top_field.clone()),
             ancestor_ids: info.ancestor_ids.clone(),
             struct_ancestor_ids: info.struct_ancestor_ids.clone(),
-            fetch_projection: Arc::new(full_schema.project_by_ids(&[info.atomic_field_id], true)),
+            fetch_projection: overlay_projection(&[info.atomic_field_id]),
             is_value_projected: info.is_value_projected,
             overlays_newest_first,
+            coverage_union: OnceLock::new(),
         });
     }
     Ok(OverlayReadPlanner {
@@ -534,7 +585,7 @@ fn enumerate_atomic_fields(top: &Field) -> Vec<EnumeratedAtomicField<'_>> {
         struct_ancestor_ids: &mut Vec<Vec<i32>>,
         out: &mut Vec<EnumeratedAtomicField<'a>>,
     ) {
-        if field.logical_type.is_struct() {
+        if field.logical_type.is_struct() && !field.is_blob_v2() {
             struct_ancestor_ids.push(path.clone());
             for child in &field.children {
                 path.push(child.id);
@@ -560,7 +611,7 @@ fn enumerate_atomic_fields(top: &Field) -> Vec<EnumeratedAtomicField<'_>> {
 /// Collect the leaf field ids in `field`'s subtree — the ids an overlay stores for
 /// this atomic field (its own id if primitive; its item leaves if a list/map).
 fn collect_leaf_ids(field: &Field, out: &mut Vec<i32>) {
-    if field.children.is_empty() {
+    if field.children.is_empty() || field.is_blob_v2() {
         out.push(field.id);
     } else {
         for child in &field.children {
@@ -840,6 +891,28 @@ pub async fn resolve_overlays(
     read_config: &FragReadConfig,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> Result<Vec<LoadedAtomicField>> {
+    resolve_overlays_with_context(
+        planner,
+        selection,
+        fragment.read_context(),
+        fragment.metadata(),
+        read_config,
+        io_stats,
+    )
+    .await
+}
+
+/// Like [`resolve_overlays`], opening overlay files through a commit-free
+/// [`FragmentReadContext`] and [`Fragment`] metadata without [`Table`](crate::Table)
+/// or [`FileFragment`].
+pub async fn resolve_overlays_with_context(
+    planner: &OverlayReadPlanner,
+    selection: &OverlayReadSelection,
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    read_config: &FragReadConfig,
+    io_stats: Option<Arc<dyn IoStatsRecorder>>,
+) -> Result<Vec<LoadedAtomicField>> {
     // A file is opened only if some atomic field it covers has cells among the requested rows.
     // This is the row-selection pruning: overlays outside the read are skipped.
     let mut file_needed = vec![false; planner.files.len()];
@@ -868,8 +941,14 @@ pub async fn resolve_overlays(
                 if !needed {
                     return Ok::<_, Error>(None);
                 }
-                Ok(fragment
+                if let Some(opened) = file.estimate_reader.get() {
+                    return Ok(opened
+                        .as_ref()
+                        .map(|reader| PlannedOverlayFile::reader_with_stats(reader, io_stats)));
+                }
+                Ok(ctx
                     .open_reader(
+                        fragment,
                         &file.data_file,
                         Some(&file.open_projection),
                         read_config,
@@ -901,11 +980,136 @@ pub async fn resolve_overlays(
                 struct_ancestor_ids: atomic_field.struct_ancestor_ids.clone(),
                 fetch_projection: atomic_field.fetch_projection.clone(),
                 is_value_projected: atomic_field.is_value_projected,
+                base_skipped: false,
                 overlays_newest_first,
             });
         }
     }
     Ok(plans)
+}
+
+/// The ids of the top-level projected fields whose base values a read never uses:
+/// overlays cover every selected row, so routing sends no row to the base column.
+///
+/// Only a top-level primitive or list/map field qualifies. A struct column's shared
+/// validity can still come from the base, and a Blob column reads descriptors
+/// rather than values, so both keep their base read.
+pub(crate) fn fields_served_by_overlays(
+    planner: &OverlayReadPlanner,
+    selection: &OverlayReadSelection,
+) -> Vec<i32> {
+    if selection.num_rows() == 0 {
+        return Vec::new();
+    }
+    planner
+        .atomic_fields
+        .iter()
+        .filter(|plan| {
+            plan.is_value_projected
+                && plan.ancestor_ids.is_empty()
+                && plan.struct_ancestor_ids.is_empty()
+                && !plan.top_field.is_blob()
+                && !plan.top_field.is_blob_v2()
+                && plan.fetch_projection.fields[0].data_type() == plan.top_field.data_type()
+        })
+        .filter(|plan| match plan.overlays_newest_first.as_slice() {
+            [] => false,
+            [only] => selection.is_subset_of(&only.coverage),
+            overlays => {
+                overlays
+                    .iter()
+                    .any(|overlay| selection.is_subset_of(&overlay.coverage))
+                    || selection.is_subset_of(plan.coverage_union.get_or_init(|| {
+                        overlays
+                            .iter()
+                            .fold(RoaringBitmap::new(), |union, overlay| {
+                                union | overlay.coverage.as_ref()
+                            })
+                    }))
+            }
+        })
+        .map(|plan| plan.top_field.id)
+        .collect()
+}
+
+/// Record that the base read omitted `field_ids`, so [`merge_overlay_batch`]
+/// builds those columns from overlay values alone.
+pub(crate) fn mark_base_skipped(plans: &mut [LoadedAtomicField], field_ids: &[i32]) -> Result<()> {
+    for &field_id in field_ids {
+        let plan = plans
+            .iter_mut()
+            .find(|plan| plan.ancestor_ids.is_empty() && plan.top_field.id == field_id)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "no overlay plan for field {field_id}, whose base read was skipped"
+                ))
+            })?;
+        plan.base_skipped = true;
+    }
+    Ok(())
+}
+
+/// Estimate the encoded and decoded overlay values read alongside the base data.
+/// Ranking the ends of each range maps it to a dense range in the overlay file
+/// without enumerating the selected rows. Include possibly shadowed values so
+/// budgeting need not build per-row routing before the read is admitted.
+pub(crate) async fn estimate_overlay_reads_with_context(
+    planner: &OverlayReadPlanner,
+    ranges: &[Range<u64>],
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    read_config: &FragReadConfig,
+    io_stats: Option<&Arc<dyn IoStatsRecorder>>,
+    widths: Option<&DecodedColumnWidths>,
+) -> Result<ReadEstimates> {
+    let estimates = futures::future::try_join_all(planner.atomic_fields.iter().flat_map(|plan| {
+        plan.overlays_newest_first
+            .iter()
+            .map(move |overlay| async move {
+                let rank_before = |offset: u64| {
+                    offset
+                        .checked_sub(1)
+                        .map_or(0, |previous| overlay.coverage.rank(previous as u32))
+                };
+                let overlay_ranges = ranges
+                    .iter()
+                    .map(|range| rank_before(range.start)..rank_before(range.end))
+                    .filter(|range| !range.is_empty())
+                    .collect::<Vec<_>>();
+                if overlay_ranges.is_empty() {
+                    return Ok(ReadEstimates::default());
+                }
+                let file = &planner.files[overlay.file];
+                let reader = file
+                    .estimate_reader
+                    .get_or_try_init(|| async {
+                        ctx.open_overlay_reader_for_estimate(
+                            fragment,
+                            &file.data_file,
+                            &file.open_projection,
+                            read_config,
+                            io_stats.cloned(),
+                        )
+                        .await
+                        .map(|reader| reader.map(Arc::from))
+                    })
+                    .await?;
+                let Some(reader) = reader else {
+                    return Ok(ReadEstimates::default());
+                };
+                PlannedOverlayFile::reader_with_stats(reader, io_stats.cloned())
+                    .estimate_read_with_decoded_widths(
+                        overlay_ranges.into(),
+                        plan.fetch_projection.clone(),
+                        widths,
+                    )
+                    .await
+            })
+    }))
+    .await?;
+    estimates
+        .into_iter()
+        .try_fold(ReadEstimates::default(), ReadEstimates::try_add)
 }
 
 /// Resolve overlays for one base batch: route each relevant atomic field against the
@@ -961,17 +1165,41 @@ pub async fn merge_overlay_batch(
     // The base read and every overlay value read proceed concurrently.
     let (batch, resolved) = futures::future::try_join(base, atomic_field_work).await?;
 
-    let schema = batch.schema();
+    let num_rows = batch.num_rows();
+    let mut fields = batch.schema().fields().to_vec();
     let mut columns = batch.columns().to_vec();
     let mut struct_validities = StructValidityMap::new();
     for (plan, work) in resolved {
+        let idx = match fields.iter().position(|f| f.name() == &plan.top_field.name) {
+            Some(idx) => idx,
+            None if plan.base_skipped => {
+                // Overlays supply every row of this column, so the base read
+                // left it out. Routing never selects the placeholder's rows.
+                fields.push(Arc::new(arrow_schema::Field::from(plan.top_field.as_ref())));
+                columns.push(arrow_array::new_null_array(
+                    &plan.top_field.data_type(),
+                    num_rows,
+                ));
+                if work.is_none() && num_rows > 0 {
+                    return Err(Error::internal(format!(
+                        "overlays were expected to cover every selected row of column {}",
+                        plan.top_field.name
+                    )));
+                }
+                fields.len() - 1
+            }
+            // The plan's column is not in this batch's projection; skip it.
+            None => continue,
+        };
         let Some((routing, fetched)) = work else {
             continue;
         };
-        let Some(idx) = schema.index_of(&plan.top_field.name).ok() else {
-            // The plan's column is not in this batch's projection; skip it.
-            continue;
-        };
+        if plan.base_skipped && routing.indices.iter().any(|(source, _)| *source == 0) {
+            return Err(Error::internal(format!(
+                "column {} routed a row to its skipped base read",
+                plan.top_field.name
+            )));
+        }
         collect_struct_validity_candidates(plan, &routing, &fetched, &mut struct_validities)?;
         if !plan.is_value_projected {
             continue;
@@ -996,8 +1224,16 @@ pub async fn merge_overlay_batch(
     // The splices above mask each rebuilt level's non-nullable children, which
     // may over-null rows the base considered valid; this resolves the final
     // per-row validity from the overlays' own struct validity.
+    let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata().clone(),
+    ));
     apply_struct_validities(schema.as_ref(), &mut columns, struct_validities)?;
-    Ok(RecordBatch::try_new(schema, columns)?)
+    Ok(RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(num_rows)),
+    )?)
 }
 
 /// Fetch one overlay's values at the given `offsets_in_overlay` (sorted, unique):

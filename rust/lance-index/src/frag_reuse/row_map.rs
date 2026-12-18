@@ -35,11 +35,11 @@ use std::sync::Arc;
 use arrow_array::builder::UInt16Builder;
 use arrow_array::{RecordBatch, UInt16Array};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-use async_trait::async_trait;
 use bytes::Bytes;
 use lance_core::datatypes::Schema;
 use lance_core::utils::stable_partition::{CountsMatrix, CountsMatrixBuilder, DEFAULT_BLOCK_ROWS};
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_table::system_index::frag_reuse::row_map::{self, COUNTS_BUFFER_INDEX_KEY, RowMapFile};
 use roaring::RoaringBitmap;
 
@@ -600,7 +600,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl IndexReader for CountingReader {
         async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
             self.inner.read_record_batch(n, batch_size).await

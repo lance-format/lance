@@ -63,33 +63,87 @@ public class DatasetDelta implements Closeable {
 
   private native List<Transaction> nativeListTransactions();
 
-  /** Return a streaming ArrowReader for inserted rows. */
+  /** Stream inserted rows with all user columns. See {@link #getInsertedRows(DeltaScanOptions)}. */
   public ArrowReader getInsertedRows() throws IOException {
-    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
-      Preconditions.checkArgument(nativeDeltaHandle != 0, "DatasetDelta is closed");
-      BufferAllocator allocator = dataset.allocator();
-      try (ArrowArrayStream s = ArrowArrayStream.allocateNew(allocator)) {
-        nativeGetInsertedRows(s.memoryAddress());
-        return Data.importArrayStream(allocator, s);
-      }
-    }
+    return getInsertedRows(DeltaScanOptions.builder().build());
   }
 
-  private native void nativeGetInsertedRows(long streamAddress) throws IOException;
+  /**
+   * Stream rows inserted in the range and still present at the end version.
+   *
+   * <p>Values come from the end snapshot. The reader always includes {@code _rowid}, {@code
+   * _row_created_at_version}, and {@code _row_last_updated_at_version}.
+   *
+   * <pre>{@code
+   * DeltaScanOptions options = DeltaScanOptions.builder().columns(List.of("id")).build();
+   * try (ArrowReader reader = delta.getInsertedRows(options)) {
+   *   // Read the selected columns.
+   * }
+   * }</pre>
+   *
+   * @param options scan options for this read only
+   * @return a reader that the caller must close
+   * @throws IllegalArgumentException if a column is unknown or either nonzero endpoint lacks stable
+   *     row IDs
+   * @throws IOException if the stream cannot be opened
+   */
+  public ArrowReader getInsertedRows(DeltaScanOptions options) throws IOException {
+    return openRowStream(options, this::nativeGetInsertedRows);
+  }
 
-  /** Return a streaming ArrowReader for updated rows. */
+  private native void nativeGetInsertedRows(long streamAddress, DeltaScanOptions options)
+      throws IOException;
+
+  /** Stream updated rows with all user columns. See {@link #getUpdatedRows(DeltaScanOptions)}. */
   public ArrowReader getUpdatedRows() throws IOException {
+    return getUpdatedRows(DeltaScanOptions.builder().build());
+  }
+
+  /**
+   * Stream rows present at both versions that changed within the range.
+   *
+   * <p>Values come from the end snapshot. The reader always appends {@code _rowid}, {@code
+   * _row_created_at_version}, and {@code _row_last_updated_at_version} to the selected user
+   * columns.
+   *
+   * <pre>{@code
+   * DeltaScanOptions options = DeltaScanOptions.builder().columns(List.of("id")).build();
+   * try (ArrowReader reader = delta.getUpdatedRows(options)) {
+   *   // Read the selected columns.
+   * }
+   * }</pre>
+   *
+   * @param options scan options for this read only
+   * @return a reader that the caller must close
+   * @throws NullPointerException if options is null
+   * @throws IllegalArgumentException if the delta is closed, a column is unknown in the end
+   *     snapshot, or either nonzero endpoint lacks stable row IDs
+   * @throws IOException if the stream cannot be opened
+   */
+  public ArrowReader getUpdatedRows(DeltaScanOptions options) throws IOException {
+    return openRowStream(options, this::nativeGetUpdatedRows);
+  }
+
+  private native void nativeGetUpdatedRows(long streamAddress, DeltaScanOptions options)
+      throws IOException;
+
+  @FunctionalInterface
+  private interface RowStreamOpener {
+    void open(long streamAddress, DeltaScanOptions options) throws IOException;
+  }
+
+  private ArrowReader openRowStream(DeltaScanOptions options, RowStreamOpener opener)
+      throws IOException {
+    Preconditions.checkNotNull(options);
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDeltaHandle != 0, "DatasetDelta is closed");
       BufferAllocator allocator = dataset.allocator();
       try (ArrowArrayStream s = ArrowArrayStream.allocateNew(allocator)) {
-        nativeGetUpdatedRows(s.memoryAddress());
+        opener.open(s.memoryAddress(), options);
         return Data.importArrayStream(allocator, s);
       }
     }
   }
-
-  private native void nativeGetUpdatedRows(long streamAddress) throws IOException;
 
   /**
    * Return a streaming ArrowReader of the row ids deleted in the range.

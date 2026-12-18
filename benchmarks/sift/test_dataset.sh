@@ -14,9 +14,12 @@
 # limitations under the License.
 #
 
+set -e
+
 wget ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz
 tar -xzf sift.tar.gz
-rm -rf sift1m_*.lance
+rm -rf sift1m.lance sift1m_query.lance
 ./datagen.py sift/sift_base.fvecs sift1m.lance
+./datagen.py sift/sift_query.fvecs sift1m_query.lance -n 1000
 ./index.py sift1m.lance -i 256 -p 16 -c vector
-./metrics.py sift1m.lance benchmark.csv -i 256
+./metrics.py sift1m.lance benchmark.csv -i 256 -p 16 -q sift1m_query.lance

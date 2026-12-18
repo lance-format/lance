@@ -13,6 +13,10 @@
 //!   charges a fixed delay per listing. Local filesystems have no listing
 //!   latency, so this is the only scenario that can show whether cleanup
 //!   lists its managed subtrees concurrently.
+//! - `cleanup_index_decode`: many manifests whose index sections carry many
+//!   entries, explained with `delete_unverified = false` so every manifest is
+//!   read. Measures how much of cleanup is spent turning the index section
+//!   into `IndexMetadata`.
 //!
 //! The benchmark also counts calls made through the wrapped object store. This
 //! lets a one-request-per-file implementation be compared with a bulk-delete
@@ -36,6 +40,12 @@
 //!   when unset the scenario runs 10, 50 and 100 ms.
 //! - `CLEANUP_BENCH_LATENCY_VERSIONS`: dataset versions for that scenario
 //!   (default: 20, minimum: 2).
+//! - `CLEANUP_BENCH_SKIP_INDEX_DECODE`: set to 1/true/yes to skip the index
+//!   decode scenario.
+//! - `CLEANUP_BENCH_INDEX_VERSIONS`: metadata-only versions committed after the
+//!   indexes are built (default: 64, minimum: 1).
+//! - `CLEANUP_BENCH_INDEX_COUNT`: scalar indexes built on the table, one per
+//!   column (default: 64, minimum: 1).
 //!
 //! Malformed or out-of-range values are rejected instead of silently falling
 //! back to a default or resizing the requested workload. Skip flags also accept
@@ -53,14 +63,17 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
+use arrow_array::{Int32Array, Int64Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{ArrowError, DataType, Field, Schema as ArrowSchema};
-use async_trait::async_trait;
 use bytes::Bytes;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use futures::stream::{BoxStream, StreamExt};
 use lance::dataset::cleanup::{CleanupPolicy, RemovalStats};
 use lance::dataset::{Dataset, WriteMode, WriteParams};
+use lance::index::DatasetIndexExt;
+use lance_derive::async_trait;
+use lance_index::IndexType;
+use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
 use object_store::path::Path;
 use object_store::{
@@ -415,6 +428,68 @@ async fn setup_orphans(orphans: usize) -> (TempDir, Dataset, Arc<DeleteCounters>
     (dir, dataset, counters)
 }
 
+/// Creates a one-row table with `indexes` integer columns, builds one scalar
+/// index per column, then commits `versions - 1` metadata-only versions so many
+/// manifests carry the same index section.
+async fn setup_index_decode(versions: usize, indexes: usize) -> (TempDir, Dataset) {
+    let dir = TempDir::new().unwrap();
+    let uri = file_object_store_uri(&dir.path().join("db"));
+    let schema = Arc::new(ArrowSchema::new(
+        (0..indexes)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int32, false))
+            .collect::<Vec<_>>(),
+    ));
+    let arrays = (0..indexes)
+        .map(|_| Arc::new(Int32Array::from(vec![0])) as Arc<dyn arrow_array::Array>)
+        .collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(schema, arrays).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        &uri,
+        Some(WriteParams {
+            mode: WriteMode::Create,
+            skip_auto_cleanup: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let params = ScalarIndexParams::default();
+    for i in 0..indexes {
+        let column = format!("c{i}");
+        dataset
+            .create_index(
+                &[column.as_str()],
+                IndexType::Scalar,
+                Some(format!("idx-{i}")),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    for version in 1..versions {
+        let value = format!("{version}");
+        dataset
+            .update_config([("bench_index_version", value.as_str())])
+            .await
+            .unwrap();
+    }
+    (dir, dataset)
+}
+
+fn index_decode_policy(dataset: &Dataset) -> CleanupPolicy {
+    CleanupPolicy {
+        before_version: Some(dataset.version().version),
+        // Read every expired manifest: `delete_unverified` would skip them and
+        // bypass the index-section decode this scenario measures.
+        delete_unverified: false,
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    }
+}
+
 fn versions_policy(dataset: &Dataset) -> CleanupPolicy {
     CleanupPolicy {
         before_version: Some(dataset.version().version),
@@ -568,6 +643,49 @@ fn bench_cleanup(c: &mut Criterion) {
     group.finish();
 }
 
+/// Explain a table with many index entries across many manifests.
+///
+/// `delete_unverified = false` forces every expired manifest to be read, so its
+/// index section is decoded. `explain()` runs the same inspection as
+/// `execute()` without deleting, letting the fixture be replayed.
+fn bench_index_decode(c: &mut Criterion) {
+    if env_flag("CLEANUP_BENCH_SKIP_INDEX_DECODE") {
+        return;
+    }
+    let runtime = Runtime::new().unwrap();
+    let versions = env_usize("CLEANUP_BENCH_INDEX_VERSIONS", 64, 1);
+    let indexes = env_usize("CLEANUP_BENCH_INDEX_COUNT", 64, 1);
+    let (dir, dataset) = runtime.block_on(setup_index_decode(versions, indexes));
+    let policy = index_decode_policy(&dataset);
+
+    let explanation = runtime
+        .block_on(dataset.cleanup(policy.clone()).explain())
+        .unwrap();
+    let expected_old = dataset.version().version - 1;
+    assert_eq!(
+        explanation.stats.old_versions, expected_old,
+        "index decode fixture must expire every version but the latest"
+    );
+    let live_indexes = runtime.block_on(dataset.load_indices()).unwrap();
+    assert_eq!(
+        live_indexes.len(),
+        indexes,
+        "index decode fixture must keep every built index in the latest manifest"
+    );
+
+    let mut group = c.benchmark_group("cleanup_index_decode");
+    group.sample_size(env_usize("CLEANUP_BENCH_SAMPLE_SIZE", 10, 10));
+    group.bench_function(BenchmarkId::new("manifests", indexes), |b| {
+        b.iter(|| {
+            runtime
+                .block_on(dataset.cleanup(policy.clone()).explain())
+                .unwrap()
+        });
+    });
+    group.finish();
+    drop(dir);
+}
+
 /// Cleanup against a store that charges a round trip per listing.
 ///
 /// Cleanup lists seven managed subtrees. On a local filesystem those listings
@@ -649,6 +767,6 @@ async fn setup_with_list_delay(versions: usize, delay: std::time::Duration) -> (
 criterion_group! {
     name = benches;
     config = Criterion::default();
-    targets = bench_cleanup, bench_listing_latency
+    targets = bench_cleanup, bench_listing_latency, bench_index_decode
 }
 criterion_main!(benches);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::super::managed_blobs::BlobDescriptorFiles;
 use super::*;
 use crate::dataset::{InsertBuilder, NewColumnTransform};
 use lance_table::format::{DataFile, DeletionFile, DeletionFileType};
@@ -44,6 +45,45 @@ async fn scanned_rows(dataset: &Dataset, version: u64) -> usize {
         .await
         .unwrap()
         .num_rows()
+}
+
+#[tokio::test]
+async fn test_version_as_of_skips_detached_external_versions() {
+    let handler = Arc::new(ExternalManifestCommitHandler {
+        external_manifest_store: Arc::new(IdentifiedStore::default()),
+    });
+    let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+    let dataset = Arc::new(
+        InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                commit_handler: Some(handler.clone()),
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap(),
+    );
+    let detached_version = commit_detached_delete(&dataset, "id = 1").await;
+    assert!(is_detached_version(detached_version));
+
+    let listed_versions: Vec<_> = handler
+        .list_manifest_locations(
+            &dataset.table_state.base,
+            &dataset.table_state.object_store,
+            true,
+        )
+        .map_ok(|location| location.version)
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(listed_versions, [detached_version, dataset.version_id()]);
+    assert_eq!(
+        dataset
+            .version_as_of(DateTime::<Utc>::MAX_UTC)
+            .await
+            .unwrap(),
+        Some(dataset.version_id())
+    );
 }
 
 #[rstest]
@@ -220,6 +260,32 @@ async fn managed_cleanup_with_missing_files(#[case] detached: bool, #[case] shar
         .await
         .unwrap();
 
+    if shared {
+        let deletes = super::base_paths::count_deletes(&fixture);
+        let task = CleanupTask::new(
+            &dataset.cleanup(expire_below(1, false)).fast_path(true),
+            CleanupAction::Execute,
+        )
+        .unwrap();
+        let inspection = Mutex::new(CleanupInspection::default());
+        let expiry = legacy_expiry(&task);
+        // Seed discovery with the detached snapshot before listing the attached one.
+        task.process_manifest_file(
+            appended.manifest_location().clone(),
+            &inspection,
+            &expiry,
+            false,
+        )
+        .await
+        .unwrap();
+        let error = task
+            .process_manifests(&expiry, inspection.into_inner().unwrap())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is_not_found());
+        assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    }
     let result = fixture.run_cleanup(utc_now()).await;
     if detached && !shared {
         result.unwrap();
@@ -237,7 +303,7 @@ async fn managed_cleanup_with_missing_files(#[case] detached: bool, #[case] shar
 /// A detached version's fragment whose blob columns sit in two data files, after
 /// an earlier release removed some of its files: cleanup runs once both data files
 /// are gone, and fails naming the detached version while one of them can still be
-/// read, including when only the deletion file is gone.
+/// read. A missing deletion vector does not affect descriptor discovery.
 #[rstest]
 #[case::added_column(&[1], false)]
 #[case::first_column(&[0], false)]
@@ -262,6 +328,12 @@ async fn managed_cleanup_with_split_blob_files(
     )
     .await
     .unwrap();
+    let single = if removed == [0] {
+        let version = commit_detached_delete(&Arc::new(dataset.clone()), "id = 1").await;
+        Some(dataset.checkout_version(version).await.unwrap())
+    } else {
+        None
+    };
     let mut blobs = BlobArrayBuilder::new(2);
     blobs.push_bytes(b"third").unwrap();
     blobs.push_bytes(b"fourth").unwrap();
@@ -319,10 +391,40 @@ async fn managed_cleanup_with_split_blob_files(
             .unwrap();
     }
 
+    // Seed the single-file snapshot first. Its missing file is also part
+    // of a partially present fragment in the second detached version.
+    if let Some(single) = &single {
+        let deletes = super::base_paths::count_deletes(&fixture);
+        let task = CleanupTask::new(
+            &dataset
+                .cleanup(expire_below(dataset.version_id(), false))
+                .fast_path(true),
+            CleanupAction::Execute,
+        )
+        .unwrap();
+        let inspection = Mutex::new(CleanupInspection::default());
+        let expiry = legacy_expiry(&task);
+        task.process_manifest_file(
+            single.manifest_location().clone(),
+            &inspection,
+            &expiry,
+            false,
+        )
+        .await
+        .unwrap();
+        let error = task
+            .process_manifests(&expiry, inspection.into_inner().unwrap())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.is_not_found(), "{error}");
+        assert_contains!(error.to_string(), format!("detached version {detached}"));
+        assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    }
     // Every attached version but the latest expires.
     MockClock::set_system_time(TimeDelta::days(10).to_std().unwrap());
     let result = fixture.run_cleanup(utc_now()).await;
-    if removed.len() == files.len() {
+    if removed.len() == files.len() || removes_deletion_file {
         result.unwrap();
     } else {
         let error = result.unwrap_err();
@@ -347,7 +449,10 @@ async fn managed_cleanup_with_split_blob_files(
             b"first"
         );
     }
-    assert_eq!(dataset.list_detached_manifests().await.unwrap().len(), 1);
+    assert_eq!(
+        dataset.list_detached_manifests().await.unwrap().len(),
+        1 + usize::from(single.is_some())
+    );
 }
 
 #[tokio::test]
@@ -478,13 +583,13 @@ async fn cleanup_keeps_files_of_a_detached_version_recorded_at_its_staging_copy(
     let dataset = Arc::new(
         InsertBuilder::new(uri.as_str())
             .with_params(&params(WriteMode::Create))
-            .execute(vec![id_batch(0)])
+            .execute(vec![managed_blob_batch()])
             .await
             .unwrap(),
     );
     let append = InsertBuilder::new(dataset.clone())
         .with_params(&params(WriteMode::Append))
-        .execute_uncommitted(vec![id_batch(100)])
+        .execute_uncommitted(vec![managed_blob_batch()])
         .await
         .unwrap();
     let detached = CommitBuilder::new(dataset.clone())
@@ -550,7 +655,7 @@ async fn cleanup_keeps_files_of_a_detached_version_recorded_at_its_staging_copy(
         &staging
     };
     assert!(dataset.table_state.object_store.exists(kept).await.unwrap());
-    assert_eq!(scanned_rows(&latest, detached).await, 200);
+    assert_eq!(scanned_rows(&latest, detached).await, 4);
 }
 
 #[tokio::test]
@@ -659,4 +764,93 @@ async fn cleanup_skips_removed_detached_manifests(#[values(false, true)] on_bran
     // The branch's source version expires, so cleanup also walks the branch.
     MockClock::set_system_time(TimeDelta::days(10).to_std().unwrap());
     fixture.run_cleanup(utc_now()).await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_collects_detached_staging_manifest() {
+    MockClock::set_system_time(std::time::Duration::from_secs(0));
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    let dataset = fixture.open().await.unwrap();
+    let detached_version = lance_table::format::DETACHED_VERSION_MASK | 7;
+    let staging_manifest = dataset
+        .versions_dir()
+        .join(format!("d{detached_version}.manifest-{}", Uuid::new_v4()));
+    dataset
+        .table_state
+        .object_store
+        .put(&staging_manifest, b"orphan")
+        .await
+        .unwrap();
+    assert_eq!(
+        staging_manifest_version(&remove_prefix(&staging_manifest, &dataset.table_state.base)),
+        Some(detached_version)
+    );
+
+    cleanup_old_versions(
+        &dataset,
+        CleanupPolicyBuilder::default()
+            .delete_unverified(true)
+            .build(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        !dataset
+            .table_state
+            .object_store
+            .exists(&staging_manifest)
+            .await
+            .unwrap(),
+        "cleanup retained a detached staging manifest"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_rejects_a_detached_checkout() {
+    let fixture = MockDatasetFixture::try_new().unwrap();
+    fixture.create_some_data().await.unwrap();
+    fixture.append_some_data().await.unwrap();
+    let dataset = Arc::new(*fixture.open().await.unwrap());
+    let delete = DeleteBuilder::new(dataset.clone(), "true")
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let detached = CommitBuilder::new(dataset.clone())
+        .with_detached(true)
+        .execute(delete.transaction)
+        .await
+        .unwrap();
+    assert!(is_detached_version(detached.version_id()));
+    let before = fixture.count_files().await.unwrap();
+
+    // Every attached version is older than the policy's cutoff.
+    let policy = CleanupPolicyBuilder::default()
+        .before_timestamp(utc_now() + TimeDelta::days(1))
+        .build();
+    let operation = detached.cleanup(policy.clone());
+    for error in [
+        operation.explain().await.unwrap_err(),
+        operation.execute().await.unwrap_err(),
+        detached
+            .cleanup_with_policy(policy.clone())
+            .await
+            .unwrap_err(),
+        detached
+            .cleanup_old_versions(TimeDelta::zero(), None, None)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert_contains!(error.to_string(), "detached version");
+    }
+
+    let after = fixture.count_files().await.unwrap();
+    assert_eq!(after.num_manifest_files, before.num_manifest_files);
+    assert_eq!(after.num_bytes, before.num_bytes);
+    assert_eq!(
+        fixture.open().await.unwrap().version_id(),
+        dataset.version_id()
+    );
 }

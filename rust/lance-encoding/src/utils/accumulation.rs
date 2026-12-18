@@ -163,24 +163,39 @@ impl AccumulationQueue {
 
     pub(crate) fn insert_with_pages(
         &mut self,
-        mut array: ArrayRef,
+        array: ArrayRef,
         row_number: u64,
         num_rows: u64,
     ) -> Vec<AccumulatedPage> {
+        self.insert_with_pages_and_extra_bytes(array, row_number, num_rows, 0, 0)
+    }
+
+    pub(crate) fn insert_with_pages_and_extra_bytes(
+        &mut self,
+        mut array: ArrayRef,
+        row_number: u64,
+        num_rows: u64,
+        coalesce_extra_bytes: u64,
+        standalone_extra_bytes: u64,
+    ) -> Vec<AccumulatedPage> {
         let mut pages = Vec::with_capacity(2);
-        if !self.keep_original_array && !self.buffered_arrays.is_empty() {
-            let required_bytes = match flat_copy_sizes(array.as_ref()) {
-                Some((_, compacted_bytes)) => compacted_bytes as u64,
-                None => array.get_array_memory_size() as u64,
-            };
-            if required_bytes > self.remaining_bytes()
-                && let Some(page) = self.take_page(false)
-            {
-                // Do not join a borrowed input that cannot fit to a page whose
-                // buffered values are already detached copies.  Encoding that
-                // mixed page keeps the foreign source allocation alive while
-                // both the copied input and the encoded output are resident.
-                pages.push(page);
+        let mut extra_bytes = standalone_extra_bytes;
+        if !self.buffered_arrays.is_empty() {
+            extra_bytes = coalesce_extra_bytes;
+            if !self.keep_original_array || coalesce_extra_bytes > 0 {
+                let required_bytes = match flat_copy_sizes(array.as_ref()) {
+                    Some((_, compacted_bytes)) => compacted_bytes as u64,
+                    None => array.get_array_memory_size() as u64,
+                }
+                .saturating_add(coalesce_extra_bytes);
+                if required_bytes > self.remaining_bytes()
+                    && let Some(page) = self.take_page(false)
+                {
+                    // Do not join a borrowed input or high-rep/def chunk that cannot fit to an
+                    // already-buffered page; once flushed, price the new chunk standalone.
+                    pages.push(page);
+                    extra_bytes = standalone_extra_bytes;
+                }
             }
         }
 
@@ -189,18 +204,28 @@ impl AccumulationQueue {
             match flat_copy_sizes(array.as_ref()) {
                 Some((copied_bytes, compacted_bytes)) => {
                     let remaining_bytes = self.remaining_bytes();
-                    if copied_bytes <= compacted_bytes && copied_bytes as u64 <= remaining_bytes {
+                    if copied_bytes <= compacted_bytes
+                        && (copied_bytes as u64).saturating_add(extra_bytes) <= remaining_bytes
+                    {
                         array = deep_copy_array(array.as_ref());
-                    } else if compacted_bytes as u64 <= remaining_bytes {
+                    } else if (compacted_bytes as u64).saturating_add(extra_bytes)
+                        <= remaining_bytes
+                    {
                         array = deep_copy_array_sliced(array.as_ref());
                     } else {
-                        // Copy alignment can exceed the budget even when the original fits.
+                        // Copy alignment or serialization workspace exceeds the budget even when
+                        // the original fits.
                         is_full = true;
                     }
                 }
                 // Nested and view arrays retain their existing copy policy.
-                None if array.get_array_memory_size() as u64 <= self.remaining_bytes() => {
+                None if (array.get_array_memory_size() as u64).saturating_add(extra_bytes)
+                    <= self.remaining_bytes() =>
+                {
                     array = deep_copy_array(array.as_ref());
+                }
+                None if extra_bytes > 0 => {
+                    is_full = true;
                 }
                 None => {}
             }
@@ -209,7 +234,10 @@ impl AccumulationQueue {
             self.row_number = row_number;
         }
         self.num_rows += num_rows;
-        self.current_bytes += array.get_array_memory_size() as u64;
+        self.current_bytes = self
+            .current_bytes
+            .saturating_add(array.get_array_memory_size() as u64)
+            .saturating_add(extra_bytes);
         self.buffered_arrays.push(array);
         if (is_full || self.current_bytes > self.cache_bytes)
             && let Some(page) = self.take_page(true)
@@ -225,14 +253,32 @@ impl AccumulationQueue {
         row_number: u64,
         num_rows: u64,
     ) -> Vec<AccumulatedPage> {
+        self.insert_for_page_boundary_with_extra_bytes(array, row_number, num_rows, 0, 0)
+    }
+
+    pub(crate) fn insert_for_page_boundary_with_extra_bytes(
+        &mut self,
+        array: ArrayRef,
+        row_number: u64,
+        num_rows: u64,
+        coalesce_extra_bytes: u64,
+        standalone_extra_bytes: u64,
+    ) -> Vec<AccumulatedPage> {
         let mut pages = Vec::with_capacity(2);
-        let input_bytes = flat_copy_sizes(array.as_ref())
+        let base_input_bytes = flat_copy_sizes(array.as_ref())
             .map(|(_, compacted_bytes)| compacted_bytes as u64)
             .unwrap_or_else(|| array.get_array_memory_size() as u64);
+        let mut extra_bytes = if self.buffered_arrays.is_empty() {
+            standalone_extra_bytes
+        } else {
+            coalesce_extra_bytes
+        };
+        let input_bytes = base_input_bytes.saturating_add(extra_bytes);
         // Keep ordinary page accumulation when the terminal input fits the same budget.
         let coalesce = self.current_bytes.saturating_add(input_bytes) <= self.cache_bytes;
         if !coalesce && let Some(page) = self.take_page(false) {
             pages.push(page);
+            extra_bytes = standalone_extra_bytes;
         }
         if self.row_number == u64::MAX {
             self.row_number = row_number;
@@ -240,7 +286,8 @@ impl AccumulationQueue {
         self.num_rows += num_rows;
         self.current_bytes = self
             .current_bytes
-            .saturating_add(array.get_array_memory_size() as u64);
+            .saturating_add(array.get_array_memory_size() as u64)
+            .saturating_add(extra_bytes);
         self.buffered_arrays.push(array);
         if let Some(page) = self.take_page(true) {
             pages.push(page);
@@ -465,5 +512,75 @@ mod tests {
         let (arrays, first_row, num_rows) = queue.insert(array.clone(), 0, rows as u64).unwrap();
         assert_eq!((first_row, num_rows), (0, rows as u64));
         assert!(Arc::ptr_eq(&arrays[0], &array));
+    }
+
+    #[rstest]
+    #[case::copy_mode(false)]
+    #[case::keep_original_mode(true)]
+    fn test_extra_bytes_triggers_page_flush_before_exceeding_budget(#[case] keep_original: bool) {
+        // 32,768 booleans occupy only 4 KiB as a bit-packed array, yet carry 256 KiB of
+        // structural rep/def serialization workspace. Under a 512 KiB budget, the queue must
+        // flush before accumulating more than ~2 chunks rather than buffering 128 chunks (4 KiB * 128).
+        let chunk: ArrayRef = Arc::new(BooleanArray::from(vec![true; 32_768]));
+        let repdef_extra = 32_768u64 * 8;
+        let mut queue = AccumulationQueue::new(512 * 1024, 0, keep_original);
+
+        assert!(
+            queue
+                .insert_with_pages_and_extra_bytes(chunk.clone(), 0, 1, repdef_extra, repdef_extra)
+                .is_empty()
+        );
+        // Second chunk pushes total past 512 KiB (2 * (4 KiB + 256 KiB) = 520 KiB), so the
+        // first page must flush BEFORE buffering the second chunk.
+        let pages =
+            queue.insert_with_pages_and_extra_bytes(chunk, 1, 1, repdef_extra, repdef_extra);
+        assert_eq!(pages.len(), 1);
+        assert!(!pages[0].includes_inserted_array);
+        assert_eq!(pages[0].num_rows, 1);
+        let tail = queue.flush().unwrap();
+        assert_eq!((tail.1, tail.2), (1, 1));
+    }
+
+    #[rstest]
+    #[case::valid_then_null(false)]
+    #[case::null_then_valid(true)]
+    fn test_mixed_validity_coalesce_extra_bytes_flushes_prior_page_both_orders(
+        #[case] null_first: bool,
+    ) {
+        // Simulates 512 KiB all-valid Boolean chunk (4M values, 0 standalone def_levels)
+        // paired with a 1-row nullable chunk (2 B standalone def_levels) whose combined
+        // serialization would allocate 8 MiB of def_levels under a 1 MiB page budget.
+        let big_valid: ArrayRef = Arc::new(BooleanArray::from(vec![true; 512 * 1024 * 8]));
+        let one_null: ArrayRef = Arc::new(BooleanArray::from(vec![None]));
+        let combined_def_bytes = (512 * 1024 * 8 + 1) as u64 * 2;
+        let mut queue = AccumulationQueue::new(1024 * 1024, 0, false);
+
+        if !null_first {
+            assert!(
+                queue
+                    .insert_with_pages_and_extra_bytes(big_valid, 0, 1, 0, 0)
+                    .is_empty()
+            );
+            let pages =
+                queue.insert_with_pages_and_extra_bytes(one_null, 1, 1, combined_def_bytes, 2);
+            assert_eq!(pages.len(), 1);
+            assert!(!pages[0].includes_inserted_array);
+            assert_eq!(pages[0].row_number, 0);
+            let tail = queue.flush().unwrap();
+            assert_eq!((tail.1, tail.2), (1, 1));
+        } else {
+            assert!(
+                queue
+                    .insert_with_pages_and_extra_bytes(one_null, 0, 1, 2, 2)
+                    .is_empty()
+            );
+            let pages =
+                queue.insert_with_pages_and_extra_bytes(big_valid, 1, 1, combined_def_bytes - 2, 0);
+            assert_eq!(pages.len(), 1);
+            assert!(!pages[0].includes_inserted_array);
+            assert_eq!(pages[0].row_number, 0);
+            let tail = queue.flush().unwrap();
+            assert_eq!((tail.1, tail.2), (1, 1));
+        }
     }
 }

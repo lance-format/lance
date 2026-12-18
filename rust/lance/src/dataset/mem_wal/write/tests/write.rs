@@ -527,7 +527,7 @@ async fn test_sstable_is_indexed() {
     crate::utils::test::assert_plan_node_equals(
         plan,
         "LanceRead: ...full_filter=id = Int32(5)...
-ScalarIndexQuery: query=[id = 5]@id_idx(BTree)",
+ScalarIndexQuery: query=[id = 5]@id_idx(BTree), indexed_rows=10/10",
     )
     .await
     .unwrap();

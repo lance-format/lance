@@ -64,6 +64,7 @@ serde = { workspace = true, optional = true }
 
 # Common dependencies
 async-trait.workspace = true
+lance-derive.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 serde_json = { workspace = true }
@@ -91,6 +92,7 @@ hmac = { version = "0.12", optional = true }
 quick-xml = { version = "0.40", optional = true }
 
 [dev-dependencies]
+lance-io = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tempfile.workspace = true
 wiremock.workspace = true

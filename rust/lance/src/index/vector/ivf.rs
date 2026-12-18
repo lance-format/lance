@@ -9,7 +9,8 @@ use super::{
     LogicalIvfView, derive_hnsw_params,
     pq::{PQIndex, build_pq_model},
     utils::{
-        filter_finite_training_data, maybe_sample_ivf_training_data, sample_unseen_training_data,
+        copy_valid_fsl_rows, field_path_is_nullable, filter_finite_training_data,
+        get_column_from_batch, maybe_sample_ivf_training_data, sample_unseen_training_data,
     },
 };
 use super::{
@@ -41,7 +42,6 @@ use arrow_array::{
 };
 use arrow_buffer::MutableBuffer;
 use arrow_schema::{DataType, Schema};
-use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::TryFutureExt;
 use futures::{
@@ -57,6 +57,7 @@ use lance_core::{
     utils::parse::parse_env_as_bool,
     utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS},
 };
+use lance_derive::async_trait;
 use lance_encoding::decoder::FilterExpression;
 use lance_file::{
     format::MAGIC,
@@ -117,6 +118,7 @@ use lance_io::{
     stream::RecordBatchStream,
     traits::{Reader, WriteExt, Writer},
 };
+use lance_linalg::distance::l2::F32L2Kernel;
 use lance_linalg::distance::{DistanceType, Dot, L2, MetricType};
 use lance_linalg::{distance::Normalize, kernels::normalize_fsl_owned};
 use lance_select::RowAddrTreeMap;
@@ -147,11 +149,13 @@ mod compatibility;
 mod coreset_algo;
 pub mod io;
 mod partition_serde;
+pub(crate) mod search_memory;
 mod shape;
 mod streaming_hamming;
 pub mod v2;
 
-pub(crate) use compatibility::{VectorQueryContract, validate_committed_vector_segments};
+pub use compatibility::VectorQueryContract;
+pub(crate) use compatibility::validate_committed_vector_segments;
 use coreset_algo::{FloatCoresetAlgorithm, HammingCoresetAlgorithm, StreamingCoresetAlgorithm};
 
 // Cache wrapper for vector index trait objects
@@ -854,6 +858,11 @@ pub(crate) async fn optimize_vector_indices(
             index_type_string(sub_index_type, quantization_type)
         )));
     }
+    // Refuse to merge a segment search cannot read, before any output file.
+    let num_to_merge = options.num_indices_to_merge.unwrap_or(1);
+    for index in existing_indices.iter().rev().take(num_to_merge) {
+        check_legacy_segment_readable(index.as_ref())?;
+    }
     // The legacy writers keep every posting of the segments they merge. With
     // stable row ids an updated row keeps its id in its new fragment, so its
     // old entry would stay in the index next to the new one.
@@ -1219,6 +1228,24 @@ pub(crate) async fn optimize_vector_indices_v2(
     };
 
     Ok((new_uuid, summary.indices_merged, summary.files))
+}
+
+/// Fails for a legacy IVF_PQ segment whose 4-bit codes search cannot read,
+/// see [`PQIndex::check_codes_readable`].
+pub(crate) fn check_legacy_segment_readable(index: &dyn VectorIndex) -> Result<()> {
+    let Some(segment) = index.as_any().downcast_ref::<IVFIndex>() else {
+        return Ok(());
+    };
+    let Some(pq) = segment.sub_index.as_any().downcast_ref::<PQIndex>() else {
+        return Ok(());
+    };
+    pq.check_codes_readable().map_err(|err| match err {
+        Error::NotSupported { source, .. } => Error::not_supported(format!(
+            "optimizing vector index segment {}: {source}",
+            segment.uuid
+        )),
+        other => other,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1795,7 +1822,7 @@ pub async fn build_ivf_model(
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<IvfModel> {
-    build_ivf_model_with_sample_loss(
+    build_ivf_model_with_options(
         dataset,
         column,
         dim,
@@ -1803,27 +1830,34 @@ pub async fn build_ivf_model(
         params,
         fragment_ids,
         progress,
-        SampleLoss::Measure,
+        IvfTraining::Standalone,
     )
     .await
 }
 
-/// Whether IVF training from a sample measures the k-means loss over that
-/// sample, which takes one more assignment of every sampled vector to every
-/// centroid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SampleLoss {
-    Measure,
-    /// For an index build, whose merge replaces the model's loss with the one
-    /// its shuffle measured over every row.
-    Skip,
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IvfTraining {
+    /// A caller training a standalone model needs its loss over the sample.
+    Standalone,
+    /// The index shuffle measures loss over every row. Training can skip
+    /// that extra pass and use the build's pairwise f32 L2 reduction.
+    IndexBuild(F32L2Kernel),
+}
+
+impl IvfTraining {
+    fn f32_l2(self) -> F32L2Kernel {
+        match self {
+            Self::Standalone => F32L2Kernel::Standard,
+            Self::IndexBuild(kernel) => kernel,
+        }
+    }
 }
 
 /// [`build_ivf_model`] that measures the training loss only when
-/// `sample_loss` asks for it. Streaming training always reports its loss.
+/// the caller requests it. Streaming training always reports its loss.
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip_all, name = "build_ivf_model")]
-pub(crate) async fn build_ivf_model_with_sample_loss(
+pub(crate) async fn build_ivf_model_with_options(
     dataset: &Dataset,
     column: &str,
     dim: usize,
@@ -1831,7 +1865,7 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
     params: &IvfBuildParams,
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
-    sample_loss: SampleLoss,
+    training: IvfTraining,
 ) -> Result<IvfModel> {
     // Checked before supplied centroids skip training, so the request is
     // rejected either way.
@@ -1887,6 +1921,7 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
                 params,
                 fragment_ids,
                 progress,
+                training.f32_l2(),
             )
             .await?;
             info!(
@@ -1908,7 +1943,7 @@ pub(crate) async fn build_ivf_model_with_sample_loss(
         "Finished loading training data in {:02} seconds",
         start.elapsed().as_secs_f32()
     );
-    train_ivf_model_from_sample_with_loss(training_data, metric_type, params, progress, sample_loss)
+    train_ivf_model_from_sample_with_options(training_data, metric_type, params, progress, training)
         .await
 }
 
@@ -1953,22 +1988,22 @@ pub async fn train_ivf_model_from_sample(
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<IvfModel> {
-    train_ivf_model_from_sample_with_loss(
+    train_ivf_model_from_sample_with_options(
         training_data,
         metric_type,
         params,
         progress,
-        SampleLoss::Measure,
+        IvfTraining::Standalone,
     )
     .await
 }
 
-async fn train_ivf_model_from_sample_with_loss(
+async fn train_ivf_model_from_sample_with_options(
     training_data: FixedSizeListArray,
     metric_type: MetricType,
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
-    sample_loss: SampleLoss,
+    training: IvfTraining,
 ) -> Result<IvfModel> {
     let num_partitions = params.num_partitions.filter(|&k| k > 0).ok_or_else(|| {
         Error::invalid_input(format!(
@@ -2077,7 +2112,7 @@ async fn train_ivf_model_from_sample_with_loss(
         mt,
         params,
         progress,
-        sample_loss,
+        training,
     )
     .await?;
     info!(
@@ -2289,7 +2324,7 @@ impl RemapPageTask {
             .push(page.row_ids.as_ref().unwrap().len() as u32);
         let original_pq = transpose(
             page.code.as_ref().unwrap(),
-            page.pq.code_dim(),
+            page.code_bytes_per_vector(),
             page.row_ids.as_ref().unwrap().len(),
         );
         write_pq_partition_payload(
@@ -2878,6 +2913,15 @@ async fn merge_segments_inner(
     if segments.is_empty() {
         return Err(Error::index("No segment metadata was provided".to_string()));
     }
+    if let Some(aliased) = segments
+        .iter()
+        .find(|segment| !segment.local_fragment_aliases.is_empty())
+    {
+        return Err(Error::not_supported(format!(
+            "Vector index segment '{}' carries local_fragment_aliases, which IVF merge does not support yet",
+            aliased.uuid
+        )));
+    }
     if segments.len() == 1 {
         return Ok(segments.into_iter().next().unwrap());
     }
@@ -3436,7 +3480,8 @@ async fn build_hnsw_from_storage_batch(
                 HNSW::index_vectors(&storage, hnsw_params.clone())
             } else {
                 let storage =
-                    FlatFloatStorage::try_from_batch(batch, &metadata, distance_type, None)?;
+                    FlatFloatStorage::try_from_batch(batch, &metadata, distance_type, None)?
+                        .with_f32_l2(F32L2Kernel::FourAccumulators);
                 HNSW::index_vectors(&storage, hnsw_params.clone())
             }
         }
@@ -3550,7 +3595,7 @@ async fn do_train_ivf_model<T: ArrowPrimitiveType>(
     metric_type: MetricType,
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
-    sample_loss: SampleLoss,
+    training: IvfTraining,
 ) -> Result<IvfModel>
 where
     <T as ArrowPrimitiveType>::Native: Dot + L2 + Normalize,
@@ -3583,25 +3628,26 @@ where
         .with_balance_factor(1.0)
         .with_hierarchical_node_algorithm(params.kmeans_algorithm.clone())
         .with_on_progress(on_progress);
-    let kmeans = lance_index::vector::kmeans::train_kmeans::<T>(
+    let kmeans = lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
         data,
         kmeans_params,
         dimension,
         params.num_partitions.unwrap_or(32),
         params.sample_rate,
+        training.f32_l2(),
     );
     drop(progress_tx);
     progress_worker.await??;
     let kmeans = kmeans?;
-    let loss = match sample_loss {
-        SampleLoss::Measure => {
+    let loss = match training {
+        IvfTraining::Standalone => {
             let training_data = FixedSizeListArray::try_new_from_values(
                 Arc::new(data.clone()) as ArrayRef,
                 dimension as i32,
             )?;
             Some(kmeans.compute_loss(&training_data)?)
         }
-        SampleLoss::Skip => None,
+        IvfTraining::IndexBuild(_) => None,
     };
     Ok(IvfModel::new(
         FixedSizeListArray::try_new_from_values(kmeans.centroids, dimension as i32)?,
@@ -3708,12 +3754,17 @@ fn streaming_ivf_prefetch_depth() -> usize {
         .unwrap_or(DEFAULT_STREAMING_IVF_PREFETCH_DEPTH)
 }
 
-fn streaming_ivf_take_range_rows() -> usize {
+fn streaming_ivf_take_range_rows(byte_width: usize) -> usize {
     std::env::var(STREAMING_IVF_TAKE_RANGE_ROWS_ENV)
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|rows| *rows > 0)
-        .unwrap_or(DEFAULT_STREAMING_IVF_TAKE_RANGE_ROWS)
+        .unwrap_or_else(|| match super::builder::constrained_vector_batch_bytes() {
+            Some(batch_bytes) => {
+                (batch_bytes / byte_width.max(1)).clamp(1, DEFAULT_STREAMING_IVF_TAKE_RANGE_ROWS)
+            }
+            None => DEFAULT_STREAMING_IVF_TAKE_RANGE_ROWS,
+        })
 }
 
 fn streaming_ivf_progress_interval() -> u64 {
@@ -3852,31 +3903,107 @@ fn streaming_local_coreset_k(
         .min(step_sample_size)
 }
 
-fn get_top_level_vector_column(batch: &RecordBatch, column: &str) -> Result<ArrayRef> {
-    batch.column_by_name(column).cloned().ok_or_else(|| {
-        Error::index(format!(
-            "Fixed streaming IVF sampling only supports top-level vector column '{}'",
-            column
-        ))
-    })
+fn streaming_ivf_supports_input(element_type: &DataType, metric_type: MetricType) -> bool {
+    matches!(
+        (element_type, metric_type),
+        (
+            DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Int8,
+            MetricType::L2 | MetricType::Cosine | MetricType::Dot
+        ) | (DataType::UInt8, MetricType::Hamming)
+    )
 }
 
-fn append_fsl_values(
-    values_buf: &mut MutableBuffer,
-    total_rows: &mut usize,
-    array: &ArrayRef,
-    byte_width: usize,
-) -> Result<()> {
-    let fsl = array.as_fixed_size_list();
-    let values = fsl.values();
-    let values_data = values.to_data();
-    let elem_size = byte_width / fsl.value_length() as usize;
-    let offset_bytes = values_data.offset() * elem_size;
-    let total_bytes = fsl.len() * byte_width;
-    let buf = &values_data.buffers()[0].as_slice()[offset_bytes..offset_bytes + total_bytes];
-    values_buf.extend_from_slice(buf);
-    *total_rows += fsl.len();
-    Ok(())
+/// Cheap pre-check before counting dataset rows: returns true when the nominal
+/// IVF training sample (`num_partitions * sample_rate`) exceeds the automatic
+/// streaming memory budget (`memory_limit / 8`).
+pub(super) fn needs_auto_streaming_ivf_check(
+    params: &IvfBuildParams,
+    dim: usize,
+    element_type: &DataType,
+    metric_type: MetricType,
+    is_fsl: bool,
+    memory_limit: Option<u64>,
+) -> bool {
+    if params.streaming_sample_rate.is_some()
+        || params.centroids.is_some()
+        || !matches!(
+            params.kmeans_algorithm,
+            lance_index::vector::kmeans::KMeansAlgorithm::Lloyd
+        )
+        || !is_fsl
+        || params.sample_rate <= 1
+        || !streaming_ivf_supports_input(element_type, metric_type)
+    {
+        return false;
+    }
+    let Some(num_partitions) = params.num_partitions.filter(|&k| k > 0) else {
+        return false;
+    };
+    let Some(limit) = memory_limit.filter(|&l| l > 0) else {
+        return false;
+    };
+    let Some(elem_width) = element_type.primitive_width() else {
+        return false;
+    };
+    let vec_byte_width = (dim as u128).saturating_mul(elem_width as u128);
+    if vec_byte_width == 0 {
+        return false;
+    }
+    let ivf_sample_budget = (limit / 8) as u128;
+    let nominal_bytes = (num_partitions as u128)
+        .saturating_mul(params.sample_rate as u128)
+        .saturating_mul(vec_byte_width);
+    nominal_bytes > ivf_sample_budget
+}
+
+/// Derive streaming IVF parameters automatically for fresh CPU IVF_PQ builds
+/// when the effective sample exceeds `memory_limit / 8`.
+pub(super) fn auto_streaming_ivf_params(
+    params: &IvfBuildParams,
+    dataset_rows: usize,
+    dim: usize,
+    element_type: &DataType,
+    metric_type: MetricType,
+    is_fsl: bool,
+    memory_limit: Option<u64>,
+) -> Option<IvfBuildParams> {
+    if !needs_auto_streaming_ivf_check(params, dim, element_type, metric_type, is_fsl, memory_limit)
+    {
+        return None;
+    }
+    let num_partitions = params.num_partitions?;
+    let limit = memory_limit?;
+    let elem_width = element_type.primitive_width()?;
+    let vec_byte_width = (dim as u128).saturating_mul(elem_width as u128);
+    let ivf_sample_budget = (limit / 8) as u128;
+    let effective_rows = (num_partitions as u128)
+        .saturating_mul(params.sample_rate as u128)
+        .min(dataset_rows as u128);
+    if effective_rows.saturating_mul(vec_byte_width) <= ivf_sample_budget {
+        return None;
+    }
+
+    let centroid_set_bytes = (num_partitions as u128)
+        .saturating_mul(vec_byte_width)
+        .max(1);
+    let step_budget = (ivf_sample_budget / 3).max(vec_byte_width);
+    let max_streaming_rate = params.sample_rate.saturating_sub(1).max(1);
+    let auto_rate = usize::try_from(step_budget / centroid_set_bytes)
+        .unwrap_or(usize::MAX)
+        .clamp(1, max_streaming_rate);
+    let auto_coreset_rate = params.streaming_coreset_rate.or_else(|| {
+        let default_coreset = default_streaming_coreset_rate(params.sample_rate, auto_rate);
+        Some(
+            usize::try_from(step_budget / centroid_set_bytes)
+                .unwrap_or(usize::MAX)
+                .clamp(1, default_coreset),
+        )
+    });
+
+    let mut adjusted = params.clone();
+    adjusted.streaming_sample_rate = Some(auto_rate);
+    adjusted.streaming_coreset_rate = auto_coreset_rate;
+    Some(adjusted)
 }
 
 fn fsl_values_to_fixed_array(
@@ -3919,7 +4046,7 @@ impl<'a> FixedIvfTrainingSampler<'a> {
             "Sample training data: column {} does not exist in schema",
             column
         )))?;
-        if vector_field.nullable
+        if field_path_is_nullable(dataset.schema(), column)
             || !matches!(vector_field.data_type(), DataType::FixedSizeList(_, _))
         {
             return Ok(None);
@@ -3945,7 +4072,8 @@ impl<'a> FixedIvfTrainingSampler<'a> {
         let mut values_buf = MutableBuffer::with_capacity(rows * self.byte_width);
         let mut total_rows = 0;
 
-        let read_ranges = split_ranges_by_row_count(ranges, streaming_ivf_take_range_rows());
+        let read_ranges =
+            split_ranges_by_row_count(ranges, streaming_ivf_take_range_rows(self.byte_width));
         let range_stream = stream::iter(read_ranges.into_iter().map(Ok));
         let batch_readahead = streaming_ivf_prefetch_depth();
         let mut batch_stream = self.dataset.take_scan(
@@ -3954,10 +4082,17 @@ impl<'a> FixedIvfTrainingSampler<'a> {
             batch_readahead,
         );
         while let Some(batch) = batch_stream.try_next().await? {
-            let array = get_top_level_vector_column(&batch, self.column)?;
-            append_fsl_values(&mut values_buf, &mut total_rows, &array, self.byte_width)?;
+            let array = get_column_from_batch(&batch, self.column)?;
+            copy_valid_fsl_rows(
+                &mut values_buf,
+                &mut total_rows,
+                &array,
+                self.byte_width,
+                usize::MAX,
+            )?;
         }
 
+        values_buf.truncate(total_rows * self.byte_width);
         let training_data = fsl_values_to_fixed_array(&self.vector_type, values_buf, total_rows)?;
         let (training_data, mt) = if metric_type == MetricType::Cosine {
             let training_data = normalize_fsl_owned(training_data)?;
@@ -4066,6 +4201,10 @@ struct StreamingCoresetTrainingRequest<'a> {
 /// Cosine input is normalized by the sampler and therefore uses the L2 policy.
 #[async_trait]
 trait StreamingKMeansMetricPolicy: Send + Sync {
+    fn f32_l2(&self) -> F32L2Kernel {
+        F32L2Kernel::Standard
+    }
+
     fn metric_type(&self) -> MetricType;
 
     async fn train_coreset_ivf_model(
@@ -4145,10 +4284,14 @@ trait StreamingFloatKMeansMetricPolicy<T: StreamingKMeansArrowType>:
     }
 }
 
-struct L2MetricPolicy;
+struct L2MetricPolicy(F32L2Kernel);
 
 #[async_trait]
 impl StreamingKMeansMetricPolicy for L2MetricPolicy {
+    fn f32_l2(&self) -> F32L2Kernel {
+        self.0
+    }
+
     fn metric_type(&self) -> MetricType {
         DistanceType::L2
     }
@@ -4270,30 +4413,20 @@ impl StreamingKMeansMetricPolicy for HammingMetricPolicy {
     }
 }
 
-static L2_METRIC_POLICY: L2MetricPolicy = L2MetricPolicy;
+static L2_METRIC_POLICY: L2MetricPolicy = L2MetricPolicy(F32L2Kernel::Standard);
+static HNSW_L2_METRIC_POLICY: L2MetricPolicy = L2MetricPolicy(F32L2Kernel::FourAccumulators);
 static DOT_METRIC_POLICY: DotMetricPolicy = DotMetricPolicy;
 static HAMMING_METRIC_POLICY: HammingMetricPolicy = HammingMetricPolicy;
 
 fn streaming_kmeans_metric_policy(
     metric_type: MetricType,
+    f32_l2: F32L2Kernel,
 ) -> Result<&'static dyn StreamingKMeansMetricPolicy> {
     match metric_type {
+        DistanceType::L2 if f32_l2 == F32L2Kernel::FourAccumulators => Ok(&HNSW_L2_METRIC_POLICY),
         DistanceType::L2 | DistanceType::Cosine => Ok(&L2_METRIC_POLICY),
         DistanceType::Dot => Ok(&DOT_METRIC_POLICY),
         DistanceType::Hamming => Ok(&HAMMING_METRIC_POLICY),
-    }
-}
-
-fn streaming_float_kmeans_metric_policy<T: StreamingKMeansArrowType>(
-    metric_type: MetricType,
-) -> Result<&'static dyn StreamingFloatKMeansMetricPolicy<T>> {
-    match metric_type {
-        DistanceType::L2 | DistanceType::Cosine => Ok(&L2_METRIC_POLICY),
-        DistanceType::Dot => Ok(&DOT_METRIC_POLICY),
-        _ => Err(Error::invalid_input(format!(
-            "floating-point streaming coreset IVF supports L2, Cosine, and Dot training, got {}",
-            metric_type
-        ))),
     }
 }
 
@@ -4326,6 +4459,7 @@ fn validate_finite_kmeans_distance(
 }
 
 struct KMeansStepOptions {
+    f32_l2: F32L2Kernel,
     dimension: usize,
     metric_type: MetricType,
     num_partitions: usize,
@@ -4354,12 +4488,13 @@ where
         // metric policy can also require flat local training.
         kmeans_params = kmeans_params.with_hierarchical_k(1);
     }
-    lance_index::vector::kmeans::train_kmeans::<T>(
+    lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
         data,
         kmeans_params,
         options.dimension,
         options.num_partitions,
         options.sample_rate,
+        options.f32_l2,
     )
 }
 
@@ -4423,7 +4558,8 @@ fn accumulate_refine_assignments<T: StreamingKMeansArrowType>(
         metric_policy.metric_type(),
         f64::MAX,
     );
-    let (membership, distances) = kmeans.compute_membership_and_distances(data)?;
+    let (membership, distances) =
+        kmeans.compute_membership_and_distances_with_l2(data, metric_policy.f32_l2())?;
     let data_values = streaming_kmeans_values::<T>(data)?;
     let mut loss = 0.0;
 
@@ -4474,14 +4610,14 @@ fn update_refined_centroids<T: StreamingKMeansArrowType>(
 
 async fn refine_streaming_kmeans_with_sampler<T: StreamingKMeansArrowType>(
     sampler: &FixedIvfTrainingSampler<'_>,
-    metric_type: MetricType,
+    metric_policy: &dyn StreamingFloatKMeansMetricPolicy<T>,
     streaming_sample_size: usize,
     sample_ranges: &FixedIvfTrainingRanges,
     initial_centroids: &FixedSizeListArray,
     passes: usize,
     on_progress: Arc<dyn Fn(u32, u32) + Send + Sync>,
 ) -> Result<FixedSizeListArray> {
-    let metric_policy = streaming_float_kmeans_metric_policy::<T>(metric_type)?;
+    let metric_type = metric_policy.metric_type();
     let dimension = initial_centroids.value_length() as usize;
     let mut centroids = initial_centroids.clone();
     for pass in 1..=passes {
@@ -4520,7 +4656,7 @@ async fn refine_streaming_kmeans_with_sampler<T: StreamingKMeansArrowType>(
 async fn refine_streaming_kmeans_with_resampling<T: StreamingKMeansArrowType>(
     dataset: &Dataset,
     column: &str,
-    metric_type: MetricType,
+    metric_policy: &dyn StreamingFloatKMeansMetricPolicy<T>,
     total_sample_rate: usize,
     streaming_sample_rate: usize,
     num_partitions: usize,
@@ -4529,7 +4665,7 @@ async fn refine_streaming_kmeans_with_resampling<T: StreamingKMeansArrowType>(
     passes: usize,
     on_progress: Arc<dyn Fn(u32, u32) + Send + Sync>,
 ) -> Result<FixedSizeListArray> {
-    let metric_policy = streaming_float_kmeans_metric_policy::<T>(metric_type)?;
+    let metric_type = metric_policy.metric_type();
     let dimension = initial_centroids.value_length() as usize;
     let mut centroids = initial_centroids.clone();
     for pass in 1..=passes {
@@ -4914,7 +5050,8 @@ fn assign_weighted_points<T: StreamingKMeansArrowType>(
     let centroids = Arc::new(T::from_values(centroid_values.to_vec())) as ArrayRef;
     let kmeans =
         KMeans::with_centroids(centroids, dimension, metric_policy.metric_type(), f64::MAX);
-    let (membership, distances) = kmeans.compute_membership_and_distances(data)?;
+    let (membership, distances) =
+        kmeans.compute_membership_and_distances_with_l2(data, metric_policy.f32_l2())?;
     let data_values = streaming_kmeans_values::<T>(data)?;
     let mut centroid_sums = vec![T::Native::default(); k * dimension];
     let mut cluster_weights = vec![0.0; k];
@@ -5074,6 +5211,7 @@ fn append_local_coreset<T: StreamingKMeansArrowType>(
         None,
         data,
         KMeansStepOptions {
+            f32_l2: metric_policy.f32_l2(),
             dimension,
             metric_type: metric_policy.metric_type(),
             num_partitions: local_k,
@@ -5099,7 +5237,8 @@ fn append_local_coreset<T: StreamingKMeansArrowType>(
         metric_policy.metric_type(),
         f64::MAX,
     );
-    let (membership, distances) = kmeans.compute_membership_and_distances(data)?;
+    let (membership, distances) =
+        kmeans.compute_membership_and_distances_with_l2(data, metric_policy.f32_l2())?;
     let mut weights = vec![0.0; centroids.len()];
     let mut losses = vec![0.0; centroids.len()];
     for (row_idx, (member, distance)) in membership.into_iter().zip(distances).enumerate() {
@@ -5540,6 +5679,7 @@ async fn finish_streaming_ivf_training<T>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn train_streaming_coreset_ivf_model(
     dataset: &Dataset,
     column: &str,
@@ -5548,8 +5688,9 @@ async fn train_streaming_coreset_ivf_model(
     params: &IvfBuildParams,
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    f32_l2: F32L2Kernel,
 ) -> Result<IvfModel> {
-    streaming_kmeans_metric_policy(metric_type)?
+    streaming_kmeans_metric_policy(metric_type, f32_l2)?
         .train_coreset_ivf_model(StreamingCoresetTrainingRequest {
             dataset,
             column,
@@ -5840,6 +5981,7 @@ async fn train_streaming_coreset_ivf_model_with_algorithm<A: StreamingCoresetAlg
     Ok(ivf_model)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn train_streaming_ivf_model(
     dataset: &Dataset,
     column: &str,
@@ -5848,6 +5990,7 @@ async fn train_streaming_ivf_model(
     params: &IvfBuildParams,
     fragment_ids: Option<&[u32]>,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
+    f32_l2: F32L2Kernel,
 ) -> Result<IvfModel> {
     let num_partitions = params.num_partitions.unwrap_or(32);
     if num_partitions > 256 {
@@ -5859,6 +6002,7 @@ async fn train_streaming_ivf_model(
             params,
             fragment_ids,
             progress,
+            f32_l2,
         )
         .await;
     }
@@ -5868,6 +6012,16 @@ async fn train_streaming_ivf_model(
     let mut centroids = params.centroids.clone();
     let mut max_training_vectors = 0;
     let mut total_training_vectors = 0;
+    let selection_rows = match fragment_ids {
+        Some(fragment_ids) => dataset.count_rows_in_fragments(fragment_ids).await?,
+        None => dataset.count_rows(None).await?,
+    };
+    let requested_rows = num_partitions.saturating_mul(total_sample_rate).max(1);
+    let drawn_offsets = matches!(
+        get_vector_type(dataset.schema(), column)?.0,
+        DataType::FixedSizeList(_, _)
+    )
+    .then(|| Arc::new(Mutex::new(RoaringTreemap::new())));
 
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<u64>();
     let progress_worker = {
@@ -5891,34 +6045,76 @@ async fn train_streaming_ivf_model(
 
     let training_result = async {
         let mut step = 0;
+        let mut requested_read = 0usize;
+        let mut has_trained = false;
+        let mut pending_initial: Vec<FixedSizeListArray> = Vec::new();
+        let mut pending_initial_rows = 0usize;
         while remaining_sample_rate > 0 {
-            let step_sample_rate = remaining_sample_rate.min(streaming_sample_rate);
+            // Divide remaining rate evenly across the remaining steps so a small
+            // remainder cannot starve the final step down to 1 row per centroid.
+            let remaining_steps = remaining_sample_rate.div_ceil(streaming_sample_rate);
+            let step_sample_rate = remaining_sample_rate.div_ceil(remaining_steps);
             let step_sample_size = num_partitions * step_sample_rate;
+            remaining_sample_rate -= step_sample_rate;
+            requested_read = requested_read.saturating_add(step_sample_size);
             step += 1;
             info!(
                 "Streaming IVF training: step {}, sample_rate={}, sample_size={}",
                 step, step_sample_rate, step_sample_size
             );
 
+            let max_drawn = (requested_read as u128 * selection_rows as u128
+                / requested_rows as u128) as usize;
             let (training_data, mt) = sample_ivf_training_chunk(
                 dataset,
                 column,
                 step_sample_size,
                 metric_type,
                 fragment_ids,
-                None,
+                drawn_offsets
+                    .as_ref()
+                    .map(|drawn_offsets| (drawn_offsets, max_drawn)),
             )
             .await?;
-            if training_data.len() < num_partitions {
-                return Err(Error::index(format!(
-                    "Not enough training vectors for streaming IVF. Requires at least {} rows but sampled {} rows",
-                    num_partitions,
-                    training_data.len()
-                )));
-            }
+
+            total_training_vectors += training_data.len();
+
+            let (training_data, effective_step_rate) = if !has_trained {
+                if pending_initial_rows + training_data.len() < num_partitions {
+                    if !training_data.is_empty() {
+                        pending_initial_rows += training_data.len();
+                        pending_initial.push(training_data);
+                    }
+                    continue;
+                }
+                let combined = if pending_initial.is_empty() {
+                    training_data
+                } else {
+                    pending_initial.push(training_data);
+                    let refs: Vec<&dyn Array> =
+                        pending_initial.iter().map(|a| a as &dyn Array).collect();
+                    let merged = arrow::compute::concat(&refs)?
+                        .as_fixed_size_list()
+                        .clone();
+                    pending_initial.clear();
+                    pending_initial_rows = 0;
+                    merged
+                };
+                let rate = combined.len().div_ceil(num_partitions).max(1);
+                (combined, rate)
+            } else if training_data.len() < num_partitions {
+                warn!(
+                    "Streaming IVF training step {} sampled {} valid rows (< {} partitions); keeping existing centroids and continuing",
+                    step,
+                    training_data.len(),
+                    num_partitions
+                );
+                continue;
+            } else {
+                (training_data, step_sample_rate)
+            };
 
             max_training_vectors = max_training_vectors.max(training_data.len());
-            total_training_vectors += training_data.len();
             if params.sample_rate >= 1024 && training_data.value_type() == DataType::Float16 {
                 warn!(
                     "Large sample_rate ({} >= 1024) for float16 vectors is possible to result in all zeros cluster centroid",
@@ -5930,24 +6126,30 @@ async fn train_streaming_ivf_model(
                 centroids.clone(),
                 &training_data,
                 KMeansStepOptions {
+                    f32_l2,
                     dimension: training_data.value_length() as usize,
                     metric_type: mt,
-                num_partitions,
-                sample_rate: step_sample_rate,
-                max_iters: params.max_iters,
-                disable_hierarchical: false,
-                on_progress: on_progress.clone(),
-            },
+                    num_partitions,
+                    sample_rate: effective_step_rate,
+                    max_iters: params.max_iters,
+                    disable_hierarchical: false,
+                    on_progress: on_progress.clone(),
+                },
             )?;
             let trained_centroids = Arc::new(FixedSizeListArray::try_new_from_values(
                 kmeans.centroids,
                 dimension as i32,
             )?);
             centroids = Some(trained_centroids);
-
-            remaining_sample_rate -= step_sample_rate;
+            has_trained = true;
         }
 
+        if !has_trained {
+            return Err(Error::index(format!(
+                "Not enough training vectors for streaming IVF. Requires at least {} rows but sampled {} rows",
+                num_partitions, total_training_vectors
+            )));
+        }
         let centroids = centroids.ok_or_else(|| Error::index("No IVF centroids trained"))?;
         Ok(IvfModel::new((*centroids).clone(), None))
     }
@@ -5977,7 +6179,7 @@ async fn train_ivf_model(
     distance_type: DistanceType,
     params: &IvfBuildParams,
     progress: std::sync::Arc<dyn lance_index::progress::IndexBuildProgress>,
-    sample_loss: SampleLoss,
+    training: IvfTraining,
 ) -> Result<IvfModel> {
     assert!(
         distance_type != DistanceType::Cosine,
@@ -5994,7 +6196,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
-                sample_loss,
+                training,
             )
             .await
         }
@@ -6006,7 +6208,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
-                sample_loss,
+                training,
             )
             .await
         }
@@ -6018,7 +6220,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
-                sample_loss,
+                training,
             )
             .await
         }
@@ -6034,7 +6236,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
-                sample_loss,
+                training,
             )
             .await
         }
@@ -6046,7 +6248,7 @@ async fn train_ivf_model(
                 distance_type,
                 params,
                 progress.clone(),
-                sample_loss,
+                training,
             )
             .await
         }
@@ -6109,6 +6311,7 @@ mod tests {
     use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
 
     mod optimize;
+    mod streaming_bounds;
 
     const DIM: usize = 32;
 
@@ -6120,7 +6323,7 @@ mod tests {
         release_callback: Arc<Notify>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl lance_index::progress::IndexBuildProgress for BlockingFailingProgress {
         async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
             Ok(())
@@ -6766,6 +6969,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         // We need to commit this index to the dataset so that it can be found
@@ -6808,6 +7013,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         let prefilter = Arc::new(DatasetPreFilter::new(dataset.clone(), &[index_meta], None));
@@ -6870,6 +7077,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         };
 
         // We need to commit this new index to the dataset so it can be found
@@ -7552,7 +7761,7 @@ mod tests {
             });
 
         // An index build skips the sample loss its shuffle replaces.
-        let without_loss = build_ivf_model_with_sample_loss(
+        let without_loss = build_ivf_model_with_options(
             &dataset,
             "vector",
             DIM,
@@ -7560,7 +7769,7 @@ mod tests {
             &ivf_params,
             None,
             lance_index::progress::noop_progress(),
-            SampleLoss::Skip,
+            IvfTraining::IndexBuild(F32L2Kernel::Standard),
         )
         .await
         .unwrap();
@@ -7735,6 +7944,7 @@ mod tests {
                     &params,
                     None,
                     progress,
+                    F32L2Kernel::Standard,
                 )
                 .await
             }
@@ -7960,7 +8170,7 @@ mod tests {
             progress_calls: AtomicU64,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl IndexBuildProgress for CountingProgress {
             async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
                 Ok(())
@@ -8734,13 +8944,13 @@ mod tests {
     #[test]
     fn test_streaming_metric_policy_maps_cosine_and_sizes_local_coresets() {
         assert_eq!(
-            streaming_kmeans_metric_policy(DistanceType::Cosine)
+            streaming_kmeans_metric_policy(DistanceType::Cosine, F32L2Kernel::Standard)
                 .unwrap()
                 .metric_type(),
             DistanceType::L2
         );
         assert_eq!(
-            streaming_kmeans_metric_policy(DistanceType::Hamming)
+            streaming_kmeans_metric_policy(DistanceType::Hamming, F32L2Kernel::Standard)
                 .unwrap()
                 .metric_type(),
             DistanceType::Hamming
@@ -8896,6 +9106,7 @@ mod tests {
                 None,
                 data,
                 KMeansStepOptions {
+                    f32_l2: F32L2Kernel::Standard,
                     dimension: 1,
                     metric_type: DistanceType::Dot,
                     num_partitions: 2,
@@ -9542,7 +9753,7 @@ mod tests {
         let ranges = FixedIvfTrainingRanges::new(vec![0..2]);
         let fixed = refine_streaming_kmeans_with_sampler::<Float64Type>(
             &sampler,
-            MetricType::L2,
+            &L2_METRIC_POLICY,
             2,
             &ranges,
             &initial,
@@ -9559,7 +9770,7 @@ mod tests {
         let resampled = refine_streaming_kmeans_with_resampling::<Float64Type>(
             &dataset,
             "vector",
-            MetricType::L2,
+            &L2_METRIC_POLICY,
             2,
             2,
             1,
@@ -10427,7 +10638,7 @@ mod tests {
             calls: Arc<Mutex<Vec<(String, u64)>>>,
         }
 
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl IndexBuildProgress for RecordingProgress {
             async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
                 Ok(())

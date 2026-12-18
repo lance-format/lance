@@ -36,6 +36,26 @@ def test_scalar_and_optional_and_list_unchanged():
     )
 
 
+@pytest.mark.parametrize("annotation", [tuple[int, float], tuple[float, int]])
+def test_mixed_tuple_schema_raises(annotation):
+    class Prediction(BaseModel):
+        result: annotation
+
+    with pytest.raises(TypeError, match="same type"):
+        pydantic_to_schema(Prediction)
+
+
+def test_homogeneous_tuple_schema():
+    class Measurements(BaseModel):
+        pair: tuple[int, int]
+        samples: tuple[float, ...]
+
+    assert pydantic_to_schema(Measurements).types == [
+        pa.list_(pa.int64()),
+        pa.list_(pa.float64()),
+    ]
+
+
 def test_nested_model_becomes_struct():
     class Address(BaseModel):
         city: str

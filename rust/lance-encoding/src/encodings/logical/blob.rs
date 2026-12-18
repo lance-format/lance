@@ -333,7 +333,10 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                 .is_null(i)
                 || kind_col.is_null(i)
             {
-                (BlobKind::Inline as u8, 0, 0, 0, "".to_string())
+                // Arrow requires concrete values for the non-nullable descriptor children even on
+                // null rows. Use neutral zero placeholders here; struct/ancestor validity masks
+                // these slots and Lance 2.3 adaptive packed-struct sampling ignores them.
+                (0_u8, 0_u64, 0_u64, 0_u32, "")
             } else {
                 let kind_val = BlobKind::try_from(kind_col.value(i))?;
                 match kind_val {
@@ -351,6 +354,7 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                         let position = packed_position_col.value(i);
                         let size = blob_size_col.value(i);
                         lance_core::utils::blob::validate_managed_reference(uri, position, size)?;
+                        lance_core::utils::blob::validate_managed_payload_path(uri, None)?;
                         (
                             kind_val as u8,
                             position,
@@ -360,7 +364,7 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                             } else {
                                 0
                             },
-                            uri.to_string(),
+                            uri,
                         )
                     }
                     BlobKind::Dedicated => (
@@ -368,10 +372,10 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                         0,
                         blob_size_col.value(i),
                         blob_id_col.value(i),
-                        "".to_string(),
+                        "",
                     ),
                     BlobKind::External => {
-                        let uri = uri_col.value(i).to_string();
+                        let uri = uri_col.value(i);
                         let position = if packed_position_col.is_null(i) {
                             0
                         } else {
@@ -400,7 +404,7 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                         packed_position_col.value(i),
                         blob_size_col.value(i),
                         blob_id_col.value(i),
-                        "".to_string(),
+                        "",
                     ),
                     BlobKind::Inline => {
                         let data_val = data_col.value(i);
@@ -408,13 +412,7 @@ impl FieldEncoder for BlobV2StructuralEncoder {
                         let position =
                             external_buffers.add_buffer(LanceBuffer::from(Buffer::from(data_val)));
 
-                        (
-                            BlobKind::Inline as u8,
-                            position,
-                            blob_len,
-                            0,
-                            "".to_string(),
-                        )
+                        (BlobKind::Inline as u8, position, blob_len, 0, "")
                     }
                 }
             };

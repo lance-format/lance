@@ -43,7 +43,12 @@ pub(in crate::index) async fn merge_segments(
     let sources = downcast_sources::<ListElementIndex>(&opened, merge.segments(), "ListElement")?;
     let (uuid, store) = merge.new_store(dataset)?;
     let created = ListElementIndex::merge_segments(&sources, &store, &filters).await?;
-    Ok(merge.build_metadata(uuid, merge.dataset_version(), coverage, created))
+    Ok(merge.build_metadata(
+        uuid,
+        merge.dataset_version(),
+        coverage,
+        super::BuiltScalarIndex::from_created(created, &store),
+    ))
 }
 
 fn decode(details: &prost_types::Any) -> Result<ListElementIndexDetails> {

@@ -7,7 +7,7 @@ use futures::future::{BoxFuture, Either};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt, TryFutureExt};
 use object_store::path::Path;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
 use std::num::{NonZero, NonZeroU32};
@@ -154,6 +154,13 @@ struct IoQueueState {
     bytes_avail: i64,
     // Pending I/O requests
     pending_requests: BinaryHeap<IoTask>,
+    // Optional per-file concurrency cap when a shared cloud scheduler scales
+    // aggregate IOPs across multiple fragments above `store.io_parallelism()`.
+    per_file_io_capacity: Option<u32>,
+    // In-flight IOP count per file path (populated only when `per_file_io_capacity` is `Some`).
+    in_flight_per_file: HashMap<Path, u32>,
+    // Tasks parked because their file reached `per_file_io_capacity`, keyed by path.
+    blocked_per_file: HashMap<Path, BinaryHeap<IoTask>>,
     // Priorities of in-flight requests
     priorities_in_flight: PrioritiesInFlight,
     // Set when the scheduler is finished to notify the I/O loop to shut down
@@ -168,13 +175,25 @@ struct IoQueueState {
 }
 
 impl IoQueueState {
+    #[cfg(test)]
     fn new(io_capacity: u32, io_buffer_size: u64) -> Self {
+        Self::new_with_per_file_capacity(io_capacity, None, io_buffer_size)
+    }
+
+    fn new_with_per_file_capacity(
+        io_capacity: u32,
+        per_file_io_capacity: Option<u32>,
+        io_buffer_size: u64,
+    ) -> Self {
         Self {
             io_capacity,
             iops_avail: io_capacity,
             io_buffer_size,
             bytes_avail: io_buffer_size as i64,
             pending_requests: BinaryHeap::new(),
+            per_file_io_capacity,
+            in_flight_per_file: HashMap::new(),
+            blocked_per_file: HashMap::new(),
             priorities_in_flight: PrioritiesInFlight::new(io_capacity),
             done_scheduling: false,
             start: Instant::now(),
@@ -188,11 +207,19 @@ impl IoQueueState {
             return None;
         }
 
+        let blocked_iops: usize = self.blocked_per_file.values().map(BinaryHeap::len).sum();
+        let blocked_bytes: u64 = self
+            .blocked_per_file
+            .values()
+            .flat_map(|heap| heap.iter())
+            .map(IoTask::num_bytes)
+            .sum();
         let pending_bytes = self
             .pending_requests
             .iter()
             .map(IoTask::num_bytes)
-            .sum::<u64>();
+            .sum::<u64>()
+            + blocked_bytes;
         let head_task = self.pending_requests.peek();
         let min_in_flight_priority = if self.priorities_in_flight.is_empty() {
             None
@@ -223,7 +250,7 @@ impl IoQueueState {
             io_capacity: u64::from(self.io_capacity),
             iops_available: u64::from(self.iops_avail),
             active_iops: u64::from(self.io_capacity.saturating_sub(self.iops_avail)),
-            pending_iops: self.pending_requests.len() as u64,
+            pending_iops: (self.pending_requests.len() + blocked_iops) as u64,
             pending_bytes,
             bytes_available: self.bytes_avail,
             bytes_reserved: self.io_buffer_size as i64 - self.bytes_avail,
@@ -292,11 +319,51 @@ impl IoQueueState {
     }
 
     fn next_task(&mut self) -> Option<IoTask> {
-        let task = self.pending_requests.peek()?;
-        if self.can_deliver(task) {
+        let Some(per_file_cap) = self.per_file_io_capacity else {
+            let task = self.pending_requests.peek()?;
+            if self.can_deliver(task) {
+                let skip_bytes_accounting = self.no_backpressure || task.bypass_backpressure;
+                self.priorities_in_flight.push(task.priority);
+                self.iops_avail -= 1;
+                if !skip_bytes_accounting {
+                    self.bytes_avail -= task.num_bytes() as i64;
+                    if self.bytes_avail < 0 {
+                        // This can happen when we admit special priority requests
+                        log::debug!(
+                            "Backpressure throttle temporarily exceeded by {} bytes due to priority I/O",
+                            -self.bytes_avail
+                        );
+                    }
+                }
+                return Some(self.pending_requests.pop().unwrap());
+            }
+            return None;
+        };
+
+        loop {
+            let task = self.pending_requests.peek()?;
+            if !self.can_deliver(task) {
+                return None;
+            }
+            let in_flight = self
+                .in_flight_per_file
+                .get(task.reader.path())
+                .copied()
+                .unwrap_or(0);
+            if in_flight >= per_file_cap {
+                let parked = self.pending_requests.pop().unwrap();
+                let path = parked.reader.path().clone();
+                self.blocked_per_file.entry(path).or_default().push(parked);
+                continue;
+            }
+            let task = self.pending_requests.pop().unwrap();
             let skip_bytes_accounting = self.no_backpressure || task.bypass_backpressure;
             self.priorities_in_flight.push(task.priority);
             self.iops_avail -= 1;
+            *self
+                .in_flight_per_file
+                .entry(task.reader.path().clone())
+                .or_insert(0) += 1;
             if !skip_bytes_accounting {
                 self.bytes_avail -= task.num_bytes() as i64;
                 if self.bytes_avail < 0 {
@@ -307,9 +374,7 @@ impl IoQueueState {
                     );
                 }
             }
-            Some(self.pending_requests.pop().unwrap())
-        } else {
-            None
+            return Some(task);
         }
     }
 }
@@ -327,9 +392,23 @@ struct IoQueue {
 }
 
 impl IoQueue {
+    #[cfg(test)]
     fn new(io_capacity: u32, io_buffer_size: u64, stats: IoStats) -> Self {
+        Self::new_with_per_file_capacity(io_capacity, None, io_buffer_size, stats)
+    }
+
+    fn new_with_per_file_capacity(
+        io_capacity: u32,
+        per_file_io_capacity: Option<u32>,
+        io_buffer_size: u64,
+        stats: IoStats,
+    ) -> Self {
         Self {
-            state: Mutex::new(IoQueueState::new(io_capacity, io_buffer_size)),
+            state: Mutex::new(IoQueueState::new_with_per_file_capacity(
+                io_capacity,
+                per_file_io_capacity,
+                io_buffer_size,
+            )),
             notify: Notify::new(),
             stats,
         }
@@ -372,10 +451,30 @@ impl IoQueue {
         }
     }
 
-    fn on_iop_complete(&self) {
+    fn on_iop_complete(&self, file_path: &Path) {
         let (event, should_notify) = {
             let mut state = self.state.lock().unwrap();
             state.iops_avail += 1;
+            if state.per_file_io_capacity.is_some() {
+                if let Some(count) = state.in_flight_per_file.get_mut(file_path) {
+                    *count -= 1;
+                    if *count == 0 {
+                        state.in_flight_per_file.remove(file_path);
+                    }
+                }
+                let unblocked = if let Some(heap) = state.blocked_per_file.get_mut(file_path) {
+                    let task = heap.pop();
+                    if heap.is_empty() {
+                        state.blocked_per_file.remove(file_path);
+                    }
+                    task
+                } else {
+                    None
+                };
+                if let Some(unblocked) = unblocked {
+                    state.pending_requests.push(unblocked);
+                }
+            }
             let should_notify = !state.pending_requests.is_empty();
             (state.scheduler_state_event(), should_notify)
         };
@@ -416,6 +515,7 @@ impl IoQueue {
             };
             if state.no_backpressure
                 || !state.pending_requests.is_empty()
+                || !state.blocked_per_file.is_empty()
                 || state.bytes_avail < num_bytes as i64
             {
                 return false;
@@ -433,15 +533,19 @@ impl IoQueue {
     }
 
     fn close(&self) {
-        let (pending_requests, event) = {
+        let (pending_requests, blocked_requests, event) = {
             let mut state = self.state.lock().unwrap();
             state.done_scheduling = true;
             let pending_requests = std::mem::take(&mut state.pending_requests);
+            let blocked_requests = std::mem::take(&mut state.blocked_per_file);
             let event = state.scheduler_state_event();
-            (pending_requests, event)
+            (pending_requests, blocked_requests, event)
         };
         emit_scheduler_state_event(event, &self.stats);
-        for request in pending_requests {
+        for request in pending_requests
+            .into_iter()
+            .chain(blocked_requests.into_values().flatten())
+        {
             request.cancel(Error::internal(
                 "Scheduler closed before I/O was completed".to_string(),
             ));
@@ -466,6 +570,22 @@ impl IoQueue {
             }
 
             state.pending_requests = retained_requests;
+            if !state.blocked_per_file.is_empty() {
+                let blocked_per_file = std::mem::take(&mut state.blocked_per_file);
+                for (path, heap) in blocked_per_file {
+                    let mut retained_heap = BinaryHeap::with_capacity(heap.len());
+                    for request in heap {
+                        if request.belongs_to(request_cancellation) {
+                            cancelled_requests.push(request);
+                        } else {
+                            retained_heap.push(request);
+                        }
+                    }
+                    if !retained_heap.is_empty() {
+                        state.blocked_per_file.insert(path, retained_heap);
+                    }
+                }
+            }
             let event = state.scheduler_state_event();
             (cancelled_requests, event)
         };
@@ -815,6 +935,7 @@ async fn run_io_loop(tasks: Arc<IoQueue>) {
 
 #[derive(Debug)]
 struct StatsCollector {
+    secondary: Option<Arc<dyn IoStatsRecorder>>,
     iops: AtomicU64,
     requests: AtomicU64,
     bytes_read: AtomicU64,
@@ -823,6 +944,7 @@ struct StatsCollector {
 impl StatsCollector {
     fn new() -> Self {
         Self {
+            secondary: None,
             iops: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
@@ -860,10 +982,67 @@ impl StatsCollector {
 }
 
 impl IoStatsRecorder for StatsCollector {
+    fn reserve_intermediate(&self, bytes: u64) -> Option<Box<dyn std::fmt::Debug + Send + Sync>> {
+        self.secondary.as_ref()?.reserve_intermediate(bytes)
+    }
+
+    fn record_fragments_selected(&self, count: usize) {
+        if let Some(sink) = &self.secondary {
+            sink.record_fragments_selected(count);
+        }
+    }
+
     fn record_request(&self, request: &[Range<u64>]) {
         // Inherent methods take precedence in resolution, so this delegates to
         // the inherent `record_request` above rather than recursing.
-        Self::record_request(self, request)
+        Self::record_request(self, request);
+        if let Some(sink) = &self.secondary {
+            sink.record_request(request);
+        }
+    }
+
+    fn record_request_transform(&self, logical: &[Range<u64>], physical: &[Range<u64>]) {
+        Self::record_request(self, physical);
+        if let Some(sink) = &self.secondary {
+            sink.record_request_transform(logical, physical);
+        }
+    }
+
+    fn records_cloud_reader_attempts(&self) -> bool {
+        self.secondary
+            .as_ref()
+            .is_some_and(|sink| sink.records_cloud_reader_attempts())
+    }
+
+    fn record_cloud_reader_attempt(&self, body_bytes: u64, failed: bool) {
+        if let Some(sink) = &self.secondary {
+            sink.record_cloud_reader_attempt(body_bytes, failed);
+        }
+    }
+
+    fn records_read_lifecycle(&self) -> bool {
+        self.secondary
+            .as_ref()
+            .is_some_and(|sink| sink.records_read_lifecycle())
+    }
+
+    fn record_read_started(&self, queue_time: std::time::Duration) {
+        if let Some(sink) = &self.secondary {
+            sink.record_read_started(queue_time);
+        }
+    }
+
+    fn record_read_completed(&self, read_time: std::time::Duration) {
+        if let Some(sink) = &self.secondary {
+            sink.record_read_completed(read_time);
+        }
+    }
+
+    fn record_aggregated_stats(&self, iops: u64, requests: u64, bytes_read: u64) {
+        self.add(iops, requests, bytes_read);
+        if let Some(sink) = &self.secondary {
+            sink.record_aggregated_stats(iops, requests, bytes_read);
+        }
     }
 }
 
@@ -980,11 +1159,31 @@ impl IoStats {
         Self(Arc::new(StatsCollector::new()))
     }
 
+    /// Create an [`IoStats`] counter that also forwards every I/O event
+    /// (requests, range transforms, lifecycle callbacks, cloud attempts, and
+    /// fragment selections) to a per-call `recorder`.
+    ///
+    /// ```
+    /// use lance_io::scheduler::IoStats;
+    ///
+    /// let outer = IoStats::new();
+    /// let per_call = IoStats::with_recorder(outer.recorder());
+    /// per_call.record_request(&[0..16]);
+    /// assert_eq!(per_call.snapshot().bytes_read, 16);
+    /// assert_eq!(outer.snapshot().bytes_read, 16);
+    /// ```
+    pub fn with_recorder(recorder: Arc<dyn IoStatsRecorder>) -> Self {
+        Self(Arc::new(StatsCollector {
+            secondary: Some(recorder),
+            ..StatsCollector::new()
+        }))
+    }
+
     /// Record a single completed request.  `request` holds the byte ranges as
     /// actually submitted to storage (post coalescing/splitting), so the counts
     /// reflect physical I/O.
     pub fn record_request(&self, request: &[Range<u64>]) {
-        self.0.record_request(request);
+        IoStatsRecorder::record_request(self.0.as_ref(), request);
     }
 
     /// Take an immutable snapshot of the current cumulative counters.
@@ -1003,7 +1202,12 @@ impl IoStats {
     /// fold in I/O measured on a separate scheduler (e.g. the one-time reads
     /// performed while opening an index).
     pub fn add_scan_stats(&self, stats: &ScanStats) {
-        self.0.add(stats.iops, stats.requests, stats.bytes_read);
+        IoStatsRecorder::record_aggregated_stats(
+            self.0.as_ref(),
+            stats.iops,
+            stats.requests,
+            stats.bytes_read,
+        );
     }
 }
 
@@ -1065,6 +1269,7 @@ pub struct ScanScheduler {
     tail_observer: Option<Arc<FileTailObserver>>,
     object_store: Arc<ObjectStore>,
     io_queue: IoQueueType,
+    io_capacity: usize,
     stats: IoStats,
     error_mode: SchedulerErrorMode,
     io_buffer_size: u64,
@@ -1246,9 +1451,30 @@ impl ScanScheduler {
         tail_observer: Option<Arc<FileTailObserver>>,
     ) -> Arc<Self> {
         let error_mode = object_store.scheduler_error_mode();
-        let io_capacity = io_parallelism
+        let requested_capacity = io_parallelism
             .map(|io_parallelism| io_parallelism.get() as usize)
             .unwrap_or_else(|| object_store.io_parallelism());
+        let store_io = object_store.io_parallelism();
+        let (io_capacity, per_file_io_capacity) = if object_store.is_cloud()
+            && requested_capacity > object_store.default_io_parallelism()
+        {
+            if object_store.has_explicit_io_parallelism() {
+                // Explicit store concurrency (`LANCE_IO_THREADS`,
+                // `ObjectStoreParams::io_parallelism`, or
+                // `with_io_parallelism`) must not be amplified above the
+                // configured limit, while still honoring any lower
+                // caller-supplied `io_parallelism` cap.
+                (requested_capacity.min(store_io), None)
+            } else {
+                // Unmodified cloud defaults may scale aggregate IOPs
+                // across fragments while capping each individual file at
+                // `store_io` so one heavy fragment cannot monopolize all
+                // slots.
+                (requested_capacity, u32::try_from(store_io).ok())
+            }
+        } else {
+            (requested_capacity, None)
+        };
         let stats = IoStats::new();
         let use_lite = io_parallelism.is_none()
             && config
@@ -1262,8 +1488,9 @@ impl ScanScheduler {
             ));
             IoQueueType::Lite(io_queue)
         } else {
-            let io_queue = Arc::new(IoQueue::new(
+            let io_queue = Arc::new(IoQueue::new_with_per_file_capacity(
                 io_capacity as u32,
+                per_file_io_capacity,
                 config.io_buffer_size_bytes,
                 stats.clone(),
             ));
@@ -1278,6 +1505,7 @@ impl ScanScheduler {
             tail_observer,
             object_store,
             io_queue,
+            io_capacity,
             stats,
             error_mode,
             io_buffer_size: config.io_buffer_size_bytes,
@@ -1341,6 +1569,7 @@ impl ScanScheduler {
         Ok(FileScheduler {
             reader: reader.into(),
             block_size,
+            has_explicit_block_size: self.object_store.has_explicit_block_size(),
             root: self.clone(),
             base_priority,
             max_iop_size,
@@ -1348,6 +1577,8 @@ impl ScanScheduler {
             extra_stats: None,
             metadata_read_size: None,
             request_planner: None,
+            disable_prefetch: false,
+            allow_cloud_burst_coalescing: false,
         })
     }
 
@@ -1360,6 +1591,25 @@ impl ScanScheduler {
         file_size_bytes: &CachedFileSize,
     ) -> Result<FileScheduler> {
         self.open_file_with_priority(path, 0, file_size_bytes).await
+    }
+
+    /// Open a range reader even when the object fits in one store block.
+    /// Requests can merge adjacent ranges without reading the intervening bytes
+    /// of disjoint ranges.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_io::scheduler::ScanScheduler;
+    /// # use object_store::path::Path;
+    /// # async fn example(scheduler: Arc<ScanScheduler>, path: Path) -> lance_core::Result<()> {
+    /// let file = scheduler.open_file_for_ranges(&path).await?;
+    /// let header = file.submit_single(0..8, 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_file_for_ranges(self: &Arc<Self>, path: &Path) -> Result<FileScheduler> {
+        let reader = self.object_store.open(path).await?;
+        Ok(self.open_reader(reader.into()).with_block_size(0))
     }
 
     /// Open a [`FileScheduler`] over an already-open [`Reader`].
@@ -1376,6 +1626,7 @@ impl ScanScheduler {
         FileScheduler {
             reader,
             block_size: self.object_store.block_size() as u64,
+            has_explicit_block_size: self.object_store.has_explicit_block_size(),
             root: self.clone(),
             base_priority: 0,
             max_iop_size: self.object_store.max_iop_size(),
@@ -1383,6 +1634,8 @@ impl ScanScheduler {
             extra_stats: None,
             metadata_read_size: None,
             request_planner: None,
+            disable_prefetch: false,
+            allow_cloud_burst_coalescing: false,
         }
     }
 
@@ -1412,11 +1665,13 @@ impl ScanScheduler {
             io_queue.clone(),
         ))));
 
+        let reader_path = Arc::new(reader.path().clone());
         for (task_idx, iop) in request.into_iter().enumerate() {
             let dest = dest.clone();
             let io_queue_clone = io_queue.clone();
             let task_cancellation = request_cancellation.clone();
             let callback_cancellation = request_cancellation.clone();
+            let callback_path = reader_path.clone();
             let num_bytes = iop.end - iop.start;
             let task = IoTask {
                 reader: reader.clone(),
@@ -1428,7 +1683,7 @@ impl ScanScheduler {
                     let has_error = data.is_err();
                     let is_fail_fast = callback_cancellation.is_some();
                     if was_admitted && !is_fail_fast {
-                        io_queue_clone.on_iop_complete();
+                        io_queue_clone.on_iop_complete(&callback_path);
                     }
                     {
                         let mut dest = dest.lock().unwrap();
@@ -1450,7 +1705,7 @@ impl ScanScheduler {
                     }
 
                     if was_admitted && is_fail_fast {
-                        io_queue_clone.on_iop_complete();
+                        io_queue_clone.on_iop_complete(&callback_path);
                     }
                 }),
                 request_cancellation: task_cancellation,
@@ -1680,6 +1935,7 @@ pub struct FileScheduler {
     reader: Arc<dyn Reader>,
     root: Arc<ScanScheduler>,
     block_size: u64,
+    has_explicit_block_size: bool,
     base_priority: u64,
     max_iop_size: u64,
     bypass_backpressure: bool,
@@ -1691,6 +1947,12 @@ pub struct FileScheduler {
     /// When set, a request's ranges become reads by this planner's plan
     /// instead of by merging ranges at most `block_size` apart.
     request_planner: Option<Arc<RequestPlanner>>,
+    disable_prefetch: bool,
+    /// Opt-in flag enabling guarded cloud burst coalescing for decoded tabular
+    /// page-data reads that immediately consume and drop raw buffers, leaving
+    /// direct `FileScheduler` callers, cached page initialization, and raw
+    /// slice APIs untouched.
+    allow_cloud_burst_coalescing: bool,
 }
 
 fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) -> bool {
@@ -1702,6 +1964,55 @@ fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) 
 fn is_overlapping(range1: &Range<u64>, range2: &Range<u64>) -> bool {
     range1.start < range2.end && range2.start < range1.end
 }
+
+/// Maximum inter-range gap (256 KiB) bridged when a single cloud request
+/// saturates the scheduler's I/O concurrency (`> CLOUD_BURST_MIN_WAVES * io_capacity`
+/// ranges after baseline `block_size` coalescing).
+///
+/// On high-latency cloud object stores (e.g. S3 ~25 ms RTT, 64 concurrent
+/// connections), once a request queues multiple waves behind `io_capacity`,
+/// eliminating one GET saves ~`RTT / io_capacity` (~0.39 ms) of wall latency
+/// plus per-request CPU and billing overhead. Up to 256 KiB (~0.32 ms at
+/// ~800 MB/s aggregate download rate), bridging the smallest gaps first cuts
+/// multi-wave latency while keeping wire amplification bounded.
+const CLOUD_BURST_COALESCE_MAX_GAP: u64 = 256 * 1024;
+
+/// Maximum span (1 MiB) of a range produced by cloud burst coalescing.
+///
+/// Caps per-GET download time so coalescing never creates multi-megabyte
+/// tail-latency stragglers on a single connection.
+const CLOUD_BURST_COALESCE_MAX_SPAN: u64 = 1024 * 1024;
+
+/// Maximum read-amplification factor (`4x`) relative to the baseline bytes of
+/// coalesce-eligible ranges (`len <= max_span`).
+///
+/// Caps total bridged gap bytes to at most `3x` the eligible baseline payload so
+/// sparse tiny-range reads (such as `512 × 1 KiB` slices spaced `256 KiB` apart
+/// via `BlobFile::read_ranges` or sparse tabular takes) cannot trigger extreme
+/// wire amplification.
+const CLOUD_BURST_MAX_READ_AMPLIFICATION: u64 = 4;
+
+/// Minimum fraction of post-split physical reads (`15%`) that cloud burst
+/// coalescing must eliminate to commit its merges.
+///
+/// Sparse bursts where fewer than 15% of gaps fall within `256 KiB` (such as
+/// page-metadata initialization headers separated by multi-megabyte data pages
+/// during a full scan) save at most ~1 wave while turning tiny metadata GETs
+/// into larger reads. Skipping those low-yield merges preserves exact baseline
+/// scan performance.
+const CLOUD_BURST_MIN_REDUCTION_NUM: u64 = 3;
+const CLOUD_BURST_MIN_REDUCTION_DEN: u64 = 20;
+
+/// Minimum wave depth (`4 * io_capacity`) required before cloud burst
+/// coalescing engages, and the floor below which it stops merging.
+///
+/// Below 4 waves (`<= 256` GETs at default `io_capacity = 64`), reads already
+/// complete in a handful of round trips where a single slower coalesced GET
+/// can offset the wave reduction. Above 4 waves, wall latency is dominated by
+/// sequential RTT queueing behind `io_capacity`. This keeps small/medium takes,
+/// multimodal blob reads, and sequential scans completely untouched while
+/// ensuring coalescing never starves the store's parallel connection pool.
+const CLOUD_BURST_MIN_WAVES: usize = 4;
 
 /// Merges sorted ranges that are at most `block_size` apart into one read.
 fn coalesce_requests(request: &[Range<u64>], block_size: u64) -> Vec<Range<u64>> {
@@ -1719,6 +2030,133 @@ fn coalesce_requests(request: &[Range<u64>], block_size: u64) -> Vec<Range<u64>>
         merged_requests.push(curr_interval);
     }
     merged_requests
+}
+
+/// Secondary smallest-gap-first coalescing for cloud requests that exceed
+/// `min_requests` physical reads after baseline `block_size` coalescing.
+///
+/// Bridges adjacent non-empty ranges whose gap is at most `max_gap` in
+/// ascending gap order while enforcing five invariants:
+/// - remaining non-empty request count never drops below `min_requests`;
+/// - no merged range exceeds `max_span.min(max_iop)`;
+/// - bridged gap bytes never exceed `(CLOUD_BURST_MAX_READ_AMPLIFICATION - 1)`
+///   times the baseline bytes of coalesce-eligible (`len <= max_span`) ranges;
+/// - when `byte_budget > 0`, total planned bytes never exceed `byte_budget`;
+/// - merges are committed only when post-split physical reads drop by at least
+///   `15%`.
+fn coalesce_cloud_burst_requests(
+    merged: Vec<Range<u64>>,
+    max_gap: u64,
+    max_span: u64,
+    max_iop: u64,
+    min_requests: usize,
+    byte_budget: u64,
+) -> Vec<Range<u64>> {
+    let max_span = max_span.min(max_iop);
+    if max_span == 0 {
+        return merged;
+    }
+
+    let mut non_empty_count = 0usize;
+    let mut total_physical_iops = 0u64;
+    let mut total_bytes = 0u64;
+    let mut eligible_bytes = 0u64;
+    for range in &merged {
+        if range.is_empty() {
+            continue;
+        }
+        let len = range.end - range.start;
+        non_empty_count += 1;
+        total_physical_iops = total_physical_iops.saturating_add(len.div_ceil(max_iop));
+        total_bytes = total_bytes.saturating_add(len);
+        if len <= max_span {
+            eligible_bytes = eligible_bytes.saturating_add(len);
+        }
+    }
+    if non_empty_count <= min_requests {
+        return merged;
+    }
+    if byte_budget > 0 && total_bytes >= byte_budget {
+        return merged;
+    }
+    let max_gap_bytes = eligible_bytes.saturating_mul(CLOUD_BURST_MAX_READ_AMPLIFICATION - 1);
+
+    let n = merged.len();
+    let mut candidate_gaps = Vec::with_capacity(n.saturating_sub(1));
+    for i in 0..n - 1 {
+        let left = &merged[i];
+        let right = &merged[i + 1];
+        if left.is_empty() || right.is_empty() {
+            continue;
+        }
+        let gap = right.start.saturating_sub(left.end);
+        let combined_span = right.end.saturating_sub(left.start);
+        if gap <= max_gap && combined_span <= max_span {
+            candidate_gaps.push((gap, i));
+        }
+    }
+    if candidate_gaps.is_empty() {
+        return merged;
+    }
+    candidate_gaps.sort_unstable();
+
+    let starts: Vec<u64> = merged.iter().map(|r| r.start).collect();
+    let mut ends: Vec<u64> = merged.iter().map(|r| r.end).collect();
+    let mut next: Vec<Option<usize>> = (0..n).map(|i| (i + 1 < n).then_some(i + 1)).collect();
+    let mut root_left: Vec<usize> = (0..n).collect();
+
+    fn find_left(parent: &mut [usize], mut idx: usize) -> usize {
+        while parent[idx] != idx {
+            parent[idx] = parent[parent[idx]];
+            idx = parent[idx];
+        }
+        idx
+    }
+
+    let mut added_gap_bytes = 0u64;
+    let mut remaining_non_empty = non_empty_count;
+    for (gap, i) in candidate_gaps {
+        if remaining_non_empty <= min_requests {
+            break;
+        }
+        if added_gap_bytes.saturating_add(gap) > max_gap_bytes {
+            // Candidate gaps are sorted ascending, so no later gap can fit.
+            break;
+        }
+        if byte_budget > 0 && total_bytes.saturating_add(gap) > byte_budget {
+            // Candidate gaps are sorted ascending, so no later gap can fit.
+            break;
+        }
+        let left = find_left(&mut root_left, i);
+        let Some(right) = next[left] else {
+            continue;
+        };
+        let combined_span = ends[right].saturating_sub(starts[left]);
+        if combined_span > max_span {
+            continue;
+        }
+        ends[left] = ends[right];
+        next[left] = next[right];
+        root_left[right] = left;
+        added_gap_bytes = added_gap_bytes.saturating_add(gap);
+        total_bytes = total_bytes.saturating_add(gap);
+        remaining_non_empty -= 1;
+    }
+
+    let saved = non_empty_count - remaining_non_empty;
+    if (saved as u64).saturating_mul(CLOUD_BURST_MIN_REDUCTION_DEN)
+        < total_physical_iops.saturating_mul(CLOUD_BURST_MIN_REDUCTION_NUM)
+    {
+        return merged;
+    }
+
+    let mut result = Vec::with_capacity(n - saved);
+    let mut cur = Some(0);
+    while let Some(idx) = cur {
+        result.push(starts[idx]..ends[idx]);
+        cur = next[idx];
+    }
+    result
 }
 
 /// The reads `planner` plans for sorted ranges. Overlapping ranges share bytes
@@ -1835,31 +2273,76 @@ fn record_sync_read_lifecycle(
     }
 }
 
+/// Minimum dead gap bytes inside a single fetched buffer before
+/// [`slice_request_bytes`] compacts live slices into a tighter allocation so
+/// bridged gap bytes from coalescing are not retained until downstream decoding
+/// completes.
+const COMPACT_MIN_WASTE_BYTES: usize = 64 * 1024;
+
+fn flush_pending_slices(
+    bytes_slot: &mut Bytes,
+    pending_slices: &mut Vec<(usize, usize, usize)>,
+    final_bytes: &mut [Bytes],
+) {
+    if pending_slices.is_empty() {
+        *bytes_slot = Bytes::new();
+        return;
+    }
+    let raw = std::mem::take(bytes_slot);
+    let updated_len = raw.len();
+    let live_bytes: usize = pending_slices
+        .iter()
+        .map(|&(_, start, end)| end - start)
+        .sum();
+    if updated_len.saturating_sub(live_bytes) >= COMPACT_MIN_WASTE_BYTES
+        && live_bytes.saturating_mul(2) <= updated_len
+    {
+        let mut compacted = Vec::with_capacity(live_bytes);
+        for &(_, start, end) in pending_slices.iter() {
+            compacted.extend_from_slice(&raw[start..end]);
+        }
+        drop(raw);
+        let compacted = Bytes::from(compacted);
+        let mut offset = 0;
+        for &(slot, start, end) in pending_slices.iter() {
+            let len = end - start;
+            final_bytes[slot] = compacted.slice(offset..offset + len);
+            offset += len;
+        }
+    } else {
+        for &(slot, start, end) in pending_slices.iter() {
+            final_bytes[slot] = raw.slice(start..end);
+        }
+    }
+    pending_slices.clear();
+}
+
 fn slice_request_bytes(
     request: &[Range<u64>],
     updated_requests: &[Range<u64>],
-    bytes_vec: &[Bytes],
+    mut bytes_vec: Vec<Bytes>,
 ) -> Vec<Bytes> {
     let mut updated_index = 0;
     let mut orig_index = 0;
-    let mut final_bytes = Vec::with_capacity(request.len());
+    let mut final_bytes = vec![Bytes::new(); request.len()];
+    let mut pending_slices: Vec<(usize, usize, usize)> = Vec::new();
     while (updated_index < updated_requests.len()) && (orig_index < request.len()) {
         let updated_range = &updated_requests[updated_index];
         let orig_range = &request[orig_index];
 
         if orig_range.is_empty() {
-            final_bytes.push(Bytes::new());
+            final_bytes[orig_index] = Bytes::new();
             orig_index += 1;
         } else if is_overlapping(updated_range, orig_range) {
             // Undo coalescing and splitting performed before submission.
             let start = (orig_range.start - updated_range.start) as usize;
             if orig_range.end <= updated_range.end {
                 let end = (orig_range.end - updated_range.start) as usize;
-                final_bytes.push(bytes_vec[updated_index].slice(start..end));
+                pending_slices.push((orig_index, start, end));
             } else {
                 let orig_size = orig_range.end - orig_range.start;
                 let mut merged_bytes = Vec::with_capacity(orig_size as usize);
-                merged_bytes.extend_from_slice(&bytes_vec[updated_index].slice(start..));
+                merged_bytes.extend_from_slice(&bytes_vec[updated_index][start..]);
                 let mut copy_offset = merged_bytes.len() as u64;
                 // Later ranges may overlap this one, so keep their search
                 // cursor at this range's first chunk while copying its tail.
@@ -1870,16 +2353,29 @@ fn slice_request_bytes(
                     let bytes_to_take =
                         (orig_size - copy_offset).min(next_range.end - next_range.start);
                     merged_bytes
-                        .extend_from_slice(&bytes_vec[copy_index].slice(0..bytes_to_take as usize));
+                        .extend_from_slice(&bytes_vec[copy_index][0..bytes_to_take as usize]);
                     copy_offset += bytes_to_take;
                 }
-                final_bytes.push(Bytes::from(merged_bytes));
+                final_bytes[orig_index] = Bytes::from(merged_bytes);
             }
             orig_index += 1;
         } else {
+            flush_pending_slices(
+                &mut bytes_vec[updated_index],
+                &mut pending_slices,
+                &mut final_bytes,
+            );
             updated_index += 1;
         }
     }
+    if updated_index < bytes_vec.len() {
+        flush_pending_slices(
+            &mut bytes_vec[updated_index],
+            &mut pending_slices,
+            &mut final_bytes,
+        );
+    }
+    final_bytes.truncate(orig_index);
     final_bytes
 }
 
@@ -1892,13 +2388,39 @@ impl FileScheduler {
     }
 
     fn plan_and_split_requests(&self, request: &[Range<u64>]) -> Vec<Range<u64>> {
+        let max_iop = self.max_iop_size.min(isize::MAX as u64);
         let merged_requests = match &self.request_planner {
             Some(planner) => planned_requests(planner, request, self.block_size),
-            None => coalesce_requests(request, self.block_size),
+            None => {
+                let merged = coalesce_requests(request, self.block_size);
+                if self.allow_cloud_burst_coalescing
+                    && matches!(self.root.io_queue, IoQueueType::Standard(_))
+                    && self.root.object_store.is_cloud()
+                    && self.root.object_store.scheme() != "file-object-store"
+                    && !self.has_explicit_block_size
+                    && !self.disable_prefetch
+                    && self.block_size < CLOUD_BURST_COALESCE_MAX_GAP
+                {
+                    let per_file_capacity = self
+                        .root
+                        .io_capacity
+                        .min(self.root.object_store.io_parallelism());
+                    let min_requests = per_file_capacity.saturating_mul(CLOUD_BURST_MIN_WAVES);
+                    coalesce_cloud_burst_requests(
+                        merged,
+                        CLOUD_BURST_COALESCE_MAX_GAP,
+                        CLOUD_BURST_COALESCE_MAX_SPAN,
+                        max_iop,
+                        min_requests,
+                        self.root.io_buffer_size,
+                    )
+                } else {
+                    merged
+                }
+            }
         };
 
         let mut updated_requests = Vec::with_capacity(merged_requests.len());
-        let max_iop = self.max_iop_size.min(isize::MAX as u64);
         for req in merged_requests {
             if req.is_empty() {
                 updated_requests.push(req);
@@ -1942,7 +2464,7 @@ impl FileScheduler {
 
         async move {
             let bytes_vec = bytes_vec_fut.await?;
-            Ok(slice_request_bytes(&request, &updated_requests, &bytes_vec))
+            Ok(slice_request_bytes(&request, &updated_requests, bytes_vec))
         }
     }
 
@@ -2029,17 +2551,44 @@ impl FileScheduler {
         self.root.io_buffer_size
     }
 
+    /// Opt out of speculative range reads when the caller budgets memory for
+    /// only the requested data. Ordinary I/O still uses the scan scheduler.
+    #[doc(hidden)]
+    pub fn without_prefetch(mut self) -> Self {
+        self.disable_prefetch = true;
+        self
+    }
+
+    /// Opt in to guarded secondary coalescing for multi-wave cloud bursts.
+    ///
+    /// Intended only for decoded tabular page-data reads that consume and drop
+    /// returned buffers immediately rather than caching or returning long-lived
+    /// `Bytes::slice` handles to callers.
+    #[doc(hidden)]
+    pub fn with_cloud_burst_coalescing(mut self) -> Self {
+        self.allow_cloud_burst_coalescing = true;
+        self
+    }
+
+    /// Maximum speculative range size that fits in one physical I/O and
+    /// within the scan scheduler's read-ahead budget, if permitted.
+    #[doc(hidden)]
+    pub fn max_single_prefetch_size(&self) -> Option<u64> {
+        if self.disable_prefetch {
+            return None;
+        }
+        let budget = self.io_buffer_size();
+        Some(if budget == 0 {
+            self.max_iop_size
+        } else {
+            self.max_iop_size.min(budget)
+        })
+    }
+
     pub fn with_priority(&self, priority: u64) -> Self {
         Self {
-            reader: self.reader.clone(),
-            root: self.root.clone(),
-            block_size: self.block_size,
-            max_iop_size: self.max_iop_size,
             base_priority: priority,
-            bypass_backpressure: self.bypass_backpressure,
-            extra_stats: self.extra_stats.clone(),
-            metadata_read_size: self.metadata_read_size,
-            request_planner: self.request_planner.clone(),
+            ..self.clone()
         }
     }
 
@@ -2069,6 +2618,11 @@ impl FileScheduler {
     pub fn metadata_read_size(&self) -> usize {
         self.metadata_read_size
             .map_or_else(|| self.reader.block_size(), NonZero::get)
+    }
+
+    /// The per-read recorder, if one was attached with [`Self::with_io_stats`].
+    pub fn scoped_io_stats(&self) -> Option<Arc<dyn IoStatsRecorder>> {
+        self.extra_stats.clone()
     }
 
     /// Returns a copy of this scheduler that additionally records the I/O it
@@ -2104,6 +2658,7 @@ impl FileScheduler {
     pub fn with_block_size(&self, block_size: u64) -> Self {
         Self {
             block_size,
+            has_explicit_block_size: true,
             ..self.clone()
         }
     }
@@ -2363,7 +2918,7 @@ impl FileScheduler {
                     async move {
                         let tail = tail_fut.await?;
                         bytes_vec.extend(tail);
-                        Ok(slice_request_bytes(&request, &updated_requests, &bytes_vec))
+                        Ok(slice_request_bytes(&request, &updated_requests, bytes_vec))
                     }
                     .boxed(),
                 );
@@ -2402,7 +2957,7 @@ impl FileScheduler {
             BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
         }
 
-        let final_bytes = slice_request_bytes(&request, &updated_requests, &bytes_vec);
+        let final_bytes = slice_request_bytes(&request, &updated_requests, bytes_vec);
         SubmittedRequest::Ready(Ok(final_bytes), reservation)
     }
 
@@ -3482,6 +4037,184 @@ mod tests {
         assert_eq!(second.iops.load(Ordering::Relaxed), 2);
         assert_eq!(second.started.load(Ordering::Relaxed), 2);
         assert_eq!(second.completed.load(Ordering::Relaxed), 2);
+    }
+
+    #[derive(Debug, Default)]
+    struct FullForwardingRecorder {
+        fragments_selected: AtomicU64,
+        requests: AtomicU64,
+        iops: AtomicU64,
+        bytes_read: AtomicU64,
+        logical_ranges: Mutex<Vec<Range<u64>>>,
+        physical_ranges: Mutex<Vec<Range<u64>>>,
+        cloud_attempts: AtomicU64,
+        cloud_bytes: AtomicU64,
+        cloud_failures: AtomicU64,
+        started: AtomicU64,
+        completed: AtomicU64,
+    }
+
+    impl IoStatsRecorder for FullForwardingRecorder {
+        fn record_fragments_selected(&self, count: usize) {
+            self.fragments_selected
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+
+        fn record_request(&self, ranges: &[Range<u64>]) {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            self.iops.fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            self.bytes_read.fetch_add(
+                ranges.iter().map(|r| r.end - r.start).sum(),
+                Ordering::Relaxed,
+            );
+        }
+
+        fn record_request_transform(
+            &self,
+            logical_ranges: &[Range<u64>],
+            physical_ranges: &[Range<u64>],
+        ) {
+            self.logical_ranges
+                .lock()
+                .unwrap()
+                .extend_from_slice(logical_ranges);
+            self.physical_ranges
+                .lock()
+                .unwrap()
+                .extend_from_slice(physical_ranges);
+            self.record_request(physical_ranges);
+        }
+
+        fn records_cloud_reader_attempts(&self) -> bool {
+            true
+        }
+
+        fn record_cloud_reader_attempt(&self, body_bytes: u64, failed: bool) {
+            self.cloud_attempts.fetch_add(1, Ordering::Relaxed);
+            self.cloud_bytes.fetch_add(body_bytes, Ordering::Relaxed);
+            if failed {
+                self.cloud_failures.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn records_read_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn record_read_started(&self, _queue_time: Duration) {
+            self.started.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn record_read_completed(&self, _read_time: Duration) {
+            self.completed.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn record_aggregated_stats(&self, iops: u64, requests: u64, bytes_read: u64) {
+            self.iops.fetch_add(iops, Ordering::Relaxed);
+            self.requests.fetch_add(requests, Ordering::Relaxed);
+            self.bytes_read.fetch_add(bytes_read, Ordering::Relaxed);
+        }
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn io_stats_with_recorder_forwards_all_events_and_isolates_concurrent_reads(
+        #[case] use_lite_scheduler: bool,
+    ) {
+        let forwarded = Arc::new(FullForwardingRecorder::default());
+        let io_stats = IoStats::with_recorder(forwarded.clone());
+        let recorder = io_stats.recorder();
+
+        assert!(recorder.records_cloud_reader_attempts());
+        assert!(recorder.records_read_lifecycle());
+        recorder.record_fragments_selected(3);
+        recorder.record_cloud_reader_attempt(512, false);
+        recorder.record_cloud_reader_attempt(128, true);
+        io_stats.record_request(&[0..64]);
+        recorder.record_request_transform(&[0..10, 20..30], &[0..30]);
+        io_stats.add_scan_stats(&ScanStats {
+            iops: 5,
+            requests: 2,
+            bytes_read: 400,
+        });
+
+        let snap = io_stats.snapshot();
+        assert_eq!(snap.requests, 4);
+        assert_eq!(snap.iops, 7);
+        assert_eq!(snap.bytes_read, 494);
+        assert_eq!(forwarded.fragments_selected.load(Ordering::Relaxed), 3);
+        assert_eq!(forwarded.requests.load(Ordering::Relaxed), 4);
+        assert_eq!(forwarded.iops.load(Ordering::Relaxed), 7);
+        assert_eq!(forwarded.bytes_read.load(Ordering::Relaxed), 494);
+        assert_eq!(
+            *forwarded.logical_ranges.lock().unwrap(),
+            vec![0..10, 20..30]
+        );
+        assert_eq!(*forwarded.physical_ranges.lock().unwrap(), vec![0..30]);
+        assert_eq!(forwarded.cloud_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(forwarded.cloud_bytes.load(Ordering::Relaxed), 640);
+        assert_eq!(forwarded.cloud_failures.load(Ordering::Relaxed), 1);
+
+        // Concurrent reads on one shared FileScheduler/ScanScheduler with distinct
+        // `IoStats::with_recorder` sinks must never cross-contaminate.
+        let path = Path::parse("concurrent-wrapped-stats").unwrap();
+        let object_store = Arc::new(ObjectStore::memory());
+        object_store.put(&path, &vec![0; 16_000]).await.unwrap();
+        let scheduler = ScanScheduler::new(
+            object_store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(use_lite_scheduler),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let shared_file = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap()
+            .with_block_size(0);
+
+        let rec_a = Arc::new(FullForwardingRecorder::default());
+        let rec_b = Arc::new(FullForwardingRecorder::default());
+        let stats_a = IoStats::with_recorder(rec_a.clone());
+        let stats_b = IoStats::with_recorder(rec_b.clone());
+
+        let (res_a, res_b, res_untracked) = tokio::join!(
+            shared_file
+                .with_io_stats(stats_a.recorder())
+                .submit_request(vec![0..500], 0),
+            shared_file
+                .with_io_stats(stats_b.recorder())
+                .submit_request(vec![2_000..3_200, 10_000..10_300], 0),
+            shared_file.submit_request(vec![5_000..5_700], 0),
+        );
+        res_a.unwrap();
+        res_b.unwrap();
+        res_untracked.unwrap();
+
+        let snap_a = stats_a.snapshot();
+        assert_eq!(snap_a.requests, 1);
+        assert_eq!(snap_a.iops, 1);
+        assert_eq!(snap_a.bytes_read, 500);
+        assert_eq!(rec_a.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(rec_a.iops.load(Ordering::Relaxed), 1);
+        assert_eq!(rec_a.bytes_read.load(Ordering::Relaxed), 500);
+        assert_eq!(rec_a.started.load(Ordering::Relaxed), 1);
+        assert_eq!(rec_a.completed.load(Ordering::Relaxed), 1);
+
+        let snap_b = stats_b.snapshot();
+        assert_eq!(snap_b.requests, 1);
+        assert_eq!(snap_b.iops, 2);
+        assert_eq!(snap_b.bytes_read, 1_500);
+        assert_eq!(rec_b.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(rec_b.iops.load(Ordering::Relaxed), 2);
+        assert_eq!(rec_b.bytes_read.load(Ordering::Relaxed), 1_500);
+        assert_eq!(rec_b.started.load(Ordering::Relaxed), 2);
+        assert_eq!(rec_b.completed.load(Ordering::Relaxed), 2);
+
+        let total = scheduler.stats();
+        assert_eq!(total.bytes_read, 500 + 1_500 + 700);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5871,5 +6604,433 @@ mod tests {
         assert_eq!(stats_after_miss_calls.load(Ordering::Acquire), 1);
         assert_eq!(stats_calls.load(Ordering::Acquire), 0);
         assert_eq!(scheduler.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn test_coalesce_cloud_burst_requests_invariants() {
+        let max_iop = 16 * 1024 * 1024;
+
+        // Below min_requests: exact no-op.
+        let small = vec![0..32_000, 132_000..164_000, 264_000..296_000];
+        assert_eq!(
+            coalesce_cloud_burst_requests(
+                small.clone(),
+                256 * 1024,
+                2 * 1024 * 1024,
+                max_iop,
+                3,
+                0
+            ),
+            small
+        );
+
+        // Smallest-gap-first ordering and parallelism floor:
+        // Gaps are [150K, 80K, 200K, 90K] between 32K ranges. With min_requests = 3,
+        // only the two smallest gaps (80K and 90K) are merged.
+        let ranges = vec![
+            0..32_000,
+            182_000..214_000,
+            294_000..326_000,
+            526_000..558_000,
+            648_000..680_000,
+        ];
+        let merged =
+            coalesce_cloud_burst_requests(ranges, 256 * 1024, 2 * 1024 * 1024, max_iop, 3, 0);
+        assert_eq!(merged, vec![0..32_000, 182_000..326_000, 526_000..680_000]);
+
+        // Chained multi-way merge in non-monotonic gap order:
+        // Gaps are [80K, 120K, 70K, 300K] between 32K ranges. 70K merges [2,3],
+        // 80K merges [0,1], then 120K merges [0..=1] with [2..=3] into [0..=3];
+        // 300K > 256K stays split.
+        let chained = vec![
+            0..32_000,
+            112_000..144_000,
+            264_000..296_000,
+            366_000..398_000,
+            698_000..730_000,
+        ];
+        let merged =
+            coalesce_cloud_burst_requests(chained, 256 * 1024, 2 * 1024 * 1024, max_iop, 1, 0);
+        assert_eq!(merged, vec![0..398_000, 698_000..730_000]);
+
+        // Span cap prevents creating oversized merged GETs while allowing other merges.
+        let span_test = vec![
+            0..600_000,
+            700_000..1_300_000,   // span would be 1.3M > 1M cap
+            1_400_000..1_500_000, // gap 100K, combined with [1] is 800K <= 1M
+        ];
+        let merged = coalesce_cloud_burst_requests(span_test, 256 * 1024, 1_000_000, max_iop, 1, 0);
+        assert_eq!(merged, vec![0..600_000, 700_000..1_500_000]);
+
+        // Byte budget stops merging before exceeding io_buffer_size.
+        let budget_test = vec![
+            0..40_000,
+            140_000..180_000, // gap 100K
+            300_000..340_000, // gap 120K
+            480_000..520_000, // gap 140K
+        ];
+        // Initial bytes = 160K. Budget = 270K allows only the 100K gap (total 260K).
+        let merged = coalesce_cloud_burst_requests(
+            budget_test,
+            256 * 1024,
+            2 * 1024 * 1024,
+            max_iop,
+            1,
+            270_000,
+        );
+        assert_eq!(merged, vec![0..180_000, 300_000..340_000, 480_000..520_000]);
+
+        // Empty ranges are never bridged across (avoiding out-of-bounds reads past EOF).
+        let with_empty = vec![
+            0..40_000,
+            140_000..140_000,
+            140_100..180_100,
+            280_100..320_100,
+        ];
+        let merged =
+            coalesce_cloud_burst_requests(with_empty, 256 * 1024, 2 * 1024 * 1024, max_iop, 1, 0);
+        assert_eq!(merged, vec![0..40_000, 140_000..140_000, 140_100..320_100]);
+
+        // Sparse burst where fewer than 15% of reads can be eliminated (1 of 10 = 10%)
+        // returns the original ranges unchanged.
+        let mut sparse = vec![0..40_000, 140_000..180_000];
+        for i in 2..10u64 {
+            let start = i * 1_000_000;
+            sparse.push(start..start + 40_000);
+        }
+        assert_eq!(
+            coalesce_cloud_burst_requests(sparse.clone(), 256 * 1024, 1024 * 1024, max_iop, 1, 0),
+            sparse
+        );
+
+        // Read amplification cap actively bounds merges (4x cap = 3x gap budget)
+        // even when the 15% reduction floor is satisfied.
+        // 10 ranges of 20 KiB = 200 KiB eligible => max 600 KiB gaps => exactly 4
+        // of the 9 150 KiB gaps fit (4/10 = 40% >= 15%), yielding 6 ranges / 800 KiB.
+        let amp_bounded: Vec<Range<u64>> = (0..10u64)
+            .map(|i| {
+                let start = i * 170_000;
+                start..start + 20_000
+            })
+            .collect();
+        let merged =
+            coalesce_cloud_burst_requests(amp_bounded, 256 * 1024, 1024 * 1024, max_iop, 1, 0);
+        assert_eq!(merged.len(), 6);
+        let merged_bytes: u64 = merged.iter().map(|r| r.end - r.start).sum();
+        assert_eq!(merged_bytes, 800_000);
+
+        // Read amplification cap prevents sparse tiny-range reads (e.g. 512 x 1 KiB
+        // slices spaced 256 KiB apart) from inflating wire bytes.
+        let sparse_tiny: Vec<Range<u64>> = (0..512u64)
+            .map(|i| {
+                let start = i * (257 * 1024);
+                start..start + 1024
+            })
+            .collect();
+        assert_eq!(
+            coalesce_cloud_burst_requests(
+                sparse_tiny.clone(),
+                256 * 1024,
+                1024 * 1024,
+                max_iop,
+                256,
+                256 * 1024 * 1024,
+            ),
+            sparse_tiny
+        );
+
+        // An oversized (> max_span) range cannot subsidize gap amplification for tiny ranges.
+        let mut mixed_tiny = vec![0..10 * 1024 * 1024];
+        for i in 0..512u64 {
+            let start = 20 * 1024 * 1024 + i * (257 * 1024);
+            mixed_tiny.push(start..start + 1024);
+        }
+        assert_eq!(
+            coalesce_cloud_burst_requests(
+                mixed_tiny.clone(),
+                256 * 1024,
+                1024 * 1024,
+                max_iop,
+                256,
+                256 * 1024 * 1024,
+            ),
+            mixed_tiny
+        );
+
+        // 15% reduction check is computed against post-split physical IOPs:
+        // one 160 MiB range splits into 10 IOPs + 4 small ranges = 14 total IOPs.
+        // Saving 2 GETs is 50% of small ranges (40% of pre-split count) but only
+        // 2/14 = 14.3% < 15% of post-split physical IOPs, so merges are skipped.
+        let split_heavy = vec![
+            0..160 * 1024 * 1024,
+            170 * 1024 * 1024..170 * 1024 * 1024 + 40_000,
+            170 * 1024 * 1024 + 140_000..170 * 1024 * 1024 + 180_000,
+            170 * 1024 * 1024 + 280_000..170 * 1024 * 1024 + 320_000,
+            170 * 1024 * 1024 + 420_000..170 * 1024 * 1024 + 460_000,
+        ];
+        assert_eq!(
+            coalesce_cloud_burst_requests(
+                split_heavy.clone(),
+                256 * 1024,
+                1024 * 1024,
+                max_iop,
+                3,
+                0,
+            ),
+            split_heavy
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cloud_burst_coalescing_triggers_only_on_default_cloud_bursts() {
+        let num_ranges = 24usize;
+        let range_len = 32 * 1024u64;
+        let gap = 96 * 1024u64; // > 64 KiB default cloud block_size, < 256 KiB burst max gap
+        let stride = range_len + gap;
+        let file_len = (num_ranges as u64) * stride;
+        let payload: Vec<u8> = (0..file_len).map(|i| (i % 251) as u8).collect();
+        let ranges: Vec<Range<u64>> = (0..num_ranges as u64)
+            .map(|i| i * stride..i * stride + range_len)
+            .collect();
+        let baseline_bytes = (num_ranges as u64) * range_len;
+        let path = Path::from("burst_test.bin");
+
+        // Build a cloud-scheme ObjectStore (s3://) backed by InMemory.
+        // Fix io_parallelism explicitly so LANCE_IO_THREADS cannot perturb the test.
+        let mem = Arc::new(object_store::memory::InMemory::new());
+        object_store::ObjectStoreExt::put(mem.as_ref(), &path, payload.clone().into())
+            .await
+            .unwrap();
+        let cloud_store = Arc::new(
+            ObjectStore::new(
+                mem.clone(),
+                url::Url::parse("s3://test-bucket/").unwrap(),
+                None,
+                None,
+                false,
+                true,
+                4, // io_parallelism = 4 => min_requests = 16
+                1,
+                None,
+            )
+            .with_io_parallelism(4)
+            .unwrap(),
+        );
+        assert!(cloud_store.is_cloud());
+        assert!(!cloud_store.has_explicit_block_size());
+
+        let standard_config = SchedulerConfig {
+            io_buffer_size_bytes: 256 << 20,
+            use_lite_scheduler: Some(false),
+        };
+
+        // 0. Default FileScheduler without opt-in (e.g. BlobFile::read_ranges) never
+        //    triggers burst coalescing, even on mixed 1 MiB + sparse 1 KiB pairs.
+        let scheduler = ScanScheduler::new(cloud_store.clone(), standard_config);
+        let raw_file = scheduler
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap();
+        let raw_stats_before = scheduler.stats();
+        let raw_out = raw_file.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(raw_out.len(), ranges.len());
+        let raw_stats_after = scheduler.stats();
+        assert_eq!(
+            raw_stats_after.iops - raw_stats_before.iops,
+            num_ranges as u64
+        );
+        assert_eq!(
+            raw_stats_after.bytes_read - raw_stats_before.bytes_read,
+            baseline_bytes
+        );
+
+        // 1. Opt-in cloud burst coalescing with burst (24 > 4*4 = 16): coalesces down
+        //    to 16 IOPs and returns exact requested slices.
+        let file = raw_file.with_cloud_burst_coalescing();
+        let iops_before = scheduler.stats().iops;
+        let out = file.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(out.len(), ranges.len());
+        for (r, b) in ranges.iter().zip(&out) {
+            assert_eq!(b.as_ref(), &payload[r.start as usize..r.end as usize]);
+        }
+        assert_eq!(scheduler.stats().iops - iops_before, 16);
+
+        // 2. Cloud store below the 4-wave threshold (12 <= 16): untouched (12 IOPs).
+        let iops_before = scheduler.stats().iops;
+        let small_out = file.submit_request(ranges[..12].to_vec(), 0).await.unwrap();
+        assert_eq!(small_out.len(), 12);
+        assert_eq!(scheduler.stats().iops - iops_before, 12);
+
+        // 3. FileScheduler::without_prefetch disables burst coalescing so budgeted
+        //    reads do not fetch uncharged gap bytes.
+        let stats_before = scheduler.stats();
+        let no_prefetch_file = file.clone().without_prefetch();
+        no_prefetch_file
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap();
+        let stats_after = scheduler.stats();
+        assert_eq!(stats_after.iops - stats_before.iops, num_ranges as u64);
+        assert_eq!(
+            stats_after.bytes_read - stats_before.bytes_read,
+            baseline_bytes
+        );
+
+        // 4. Explicit FileScheduler::with_block_size disables burst coalescing (24 IOPs).
+        let iops_before = scheduler.stats().iops;
+        let explicit_file = file.with_block_size(64 * 1024);
+        explicit_file
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(scheduler.stats().iops - iops_before, num_ranges as u64);
+
+        // 5. Explicit ObjectStore::with_block_size disables burst coalescing (24 IOPs).
+        let explicit_store = Arc::new(cloud_store.with_block_size(64 * 1024));
+        let explicit_sched = ScanScheduler::new(explicit_store, standard_config);
+        let explicit_store_file = explicit_sched
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap()
+            .with_cloud_burst_coalescing();
+        explicit_store_file
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(explicit_sched.stats().iops, num_ranges as u64);
+
+        // 6. Lite scheduler (no IOP concurrency cap) disables burst coalescing (24 IOPs).
+        let lite_sched =
+            ScanScheduler::new(cloud_store.clone(), standard_config.with_lite_scheduler());
+        let lite_file = lite_sched
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap()
+            .with_cloud_burst_coalescing();
+        lite_file.submit_request(ranges.clone(), 0).await.unwrap();
+        assert_eq!(lite_sched.stats().iops, num_ranges as u64);
+
+        // 7. Local file-object-store:// scheme never triggers burst coalescing (24 IOPs).
+        let file_obj_store = Arc::new(
+            ObjectStore::new(
+                mem.clone(),
+                url::Url::parse("file-object-store:///tmp/").unwrap(),
+                None,
+                None,
+                false,
+                true,
+                4,
+                1,
+                None,
+            )
+            .with_io_parallelism(4)
+            .unwrap(),
+        );
+        let file_obj_sched = ScanScheduler::new(file_obj_store, standard_config);
+        let file_obj_file = file_obj_sched
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap()
+            .with_cloud_burst_coalescing();
+        file_obj_file
+            .submit_request(ranges.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(file_obj_sched.stats().iops, num_ranges as u64);
+
+        // 8. Non-cloud (memory://) store never triggers burst coalescing (24 IOPs).
+        let local_store = Arc::new(ObjectStore::memory().with_io_parallelism(4).unwrap());
+        local_store.put(&path, &payload).await.unwrap();
+        let local_sched = ScanScheduler::new(local_store, standard_config);
+        let local_file = local_sched
+            .open_file(&path, &CachedFileSize::new(file_len))
+            .await
+            .unwrap()
+            .with_cloud_burst_coalescing();
+        local_file.submit_request(ranges, 0).await.unwrap();
+        assert_eq!(local_sched.stats().iops, num_ranges as u64);
+    }
+
+    #[test]
+    fn test_slice_request_bytes_compacts_sparse_coalesced_buffers() {
+        let updated_len = 512 * 1024usize;
+        let payload: Vec<u8> = (0..updated_len).map(|i| (i % 251) as u8).collect();
+        let raw = Bytes::from(payload.clone());
+        let raw_start = raw.as_ptr() as usize;
+        let raw_end = raw_start + raw.len();
+
+        // Sparse slices totaling 12 KiB out of a 512 KiB coalesced read (>64 KiB waste, <=50% live).
+        let req = vec![
+            0..4096,
+            200_000..204_096,
+            202_048..206_144, // overlaps previous slice
+            500_000..500_000, // empty slice
+        ];
+        let updated = vec![0..updated_len as u64];
+        let out = slice_request_bytes(&req, &updated, vec![raw]);
+        assert_eq!(out.len(), req.len());
+        for (r, b) in req.iter().zip(&out) {
+            assert_eq!(b.as_ref(), &payload[r.start as usize..r.end as usize]);
+            if !r.is_empty() {
+                let ptr = b.as_ptr() as usize;
+                assert!(
+                    ptr < raw_start || ptr >= raw_end,
+                    "sparse slice should be compacted out of the 512 KiB coalesced buffer"
+                );
+            }
+        }
+        // All non-empty compacted slices share one contiguous 12 KiB allocation.
+        assert_eq!(
+            out[1].as_ptr() as usize,
+            out[0].as_ptr() as usize + out[0].len()
+        );
+        assert_eq!(
+            out[2].as_ptr() as usize,
+            out[1].as_ptr() as usize + out[1].len()
+        );
+    }
+
+    #[test]
+    fn test_slice_request_bytes_keeps_dense_reads_zero_copy_and_handles_splits() {
+        // Dense read: >50% live stays zero-copy against the original Bytes buffer.
+        let dense_len = 256 * 1024usize;
+        let dense_payload: Vec<u8> = (0..dense_len).map(|i| (i % 199) as u8).collect();
+        let raw_dense = Bytes::from(dense_payload.clone());
+        let raw_start = raw_dense.as_ptr() as usize;
+        let raw_end = raw_start + raw_dense.len();
+        let dense_req = vec![0..100_000, 120_000..256_000];
+        let out_dense = slice_request_bytes(&dense_req, &[0..dense_len as u64], vec![raw_dense]);
+        assert_eq!(out_dense.len(), 2);
+        for (r, b) in dense_req.iter().zip(&out_dense) {
+            assert_eq!(b.as_ref(), &dense_payload[r.start as usize..r.end as usize]);
+            let ptr = b.as_ptr() as usize;
+            assert!(
+                ptr >= raw_start && ptr < raw_end,
+                "dense slice should remain zero-copy"
+            );
+        }
+
+        // Split range spanning two updated chunks, followed by a sparse slice in the first
+        // chunk and another in the second chunk.
+        let chunk0_payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 173) as u8).collect();
+        let chunk1_payload: Vec<u8> = (0..256 * 1024).map(|i| ((i + 17) % 173) as u8).collect();
+        let mut combined = chunk0_payload.clone();
+        combined.extend_from_slice(&chunk1_payload);
+        let req = vec![
+            0..1024,                // sparse in chunk 0
+            250 * 1024..260 * 1024, // spans chunk 0 -> chunk 1
+            255 * 1024..256 * 1024, // overlapping slice inside chunk 0
+            500 * 1024..504 * 1024, // sparse in chunk 1
+        ];
+        let updated = vec![0..256 * 1024, 256 * 1024..512 * 1024];
+        let out = slice_request_bytes(
+            &req,
+            &updated,
+            vec![Bytes::from(chunk0_payload), Bytes::from(chunk1_payload)],
+        );
+        assert_eq!(out.len(), req.len());
+        for (r, b) in req.iter().zip(&out) {
+            assert_eq!(b.as_ref(), &combined[r.start as usize..r.end as usize]);
+        }
     }
 }

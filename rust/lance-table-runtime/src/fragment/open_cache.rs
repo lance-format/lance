@@ -8,6 +8,8 @@ use lance_core::datatypes::Schema;
 use lance_file::reader::ReaderProjection;
 use lance_table::format::{DataFile, Manifest};
 
+use super::read_context::{FragmentReadContext, ReadMetadata};
+
 /// The part of opening a current-format data file that depends only on the
 /// file's layout (the field ids it holds, the column each maps to and its
 /// format version), the table schema and the read projection.
@@ -27,7 +29,7 @@ pub(super) struct FileOpenState {
     pub(super) physical: Option<PhysicalProjection>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct PhysicalProjection {
     pub(super) legacy_blobs: Arc<HashSet<i32>>,
     pub(super) reader_projection: ReaderProjection,
@@ -63,7 +65,7 @@ impl FileOpenState {
 /// neither address can be reused while it is alive.
 #[derive(Debug)]
 pub struct FragmentOpenCache {
-    manifest: Arc<Manifest>,
+    schema: ReadMetadata,
     projection: Arc<Schema>,
     entries: Mutex<Vec<Arc<FileOpenState>>>,
 }
@@ -95,14 +97,23 @@ impl FragmentOpenCache {
     /// ```
     pub fn new(manifest: Arc<Manifest>, projection: Arc<Schema>) -> Self {
         Self {
-            manifest,
+            schema: ReadMetadata::Manifest(manifest),
             projection,
             entries: Mutex::new(Vec::new()),
         }
     }
 
-    pub(super) fn applies_to(&self, manifest: &Arc<Manifest>, projection: &Schema) -> bool {
-        Arc::ptr_eq(&self.manifest, manifest) && std::ptr::eq(self.projection.as_ref(), projection)
+    /// Create an empty cache anchored to `context`'s schema identity.
+    pub fn for_context(context: &FragmentReadContext, projection: Arc<Schema>) -> Self {
+        Self {
+            schema: context.metadata().clone(),
+            projection,
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn applies_to(&self, anchor: &ReadMetadata, projection: &Schema) -> bool {
+        self.schema.same_identity(anchor) && std::ptr::eq(self.projection.as_ref(), projection)
     }
 
     pub(super) fn get(&self, data_file: &DataFile) -> Option<Arc<FileOpenState>> {

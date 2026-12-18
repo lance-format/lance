@@ -3,7 +3,7 @@
 
 //! Bounded-memory implementation of fragment column updates.
 
-mod late_materialize;
+pub(super) mod late_materialize;
 pub(super) mod skip_null;
 
 use std::collections::HashSet;
@@ -22,6 +22,7 @@ use arrow_schema::{
 use arrow_select::filter::filter_record_batch;
 use datafusion::common::{JoinType, NullEquality, config::ConfigNonZeroUsize};
 use datafusion::error::DataFusionError;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::SessionContext;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
 use datafusion::physical_plan::projection::ProjectionExec;
@@ -34,31 +35,40 @@ use datafusion_physical_plan::joins::SortMergeJoinExec;
 use futures::{StreamExt, stream};
 use lance_arrow::memory::MemoryAccumulator;
 use lance_arrow::{FieldExt, SchemaExt, interleave_batches};
-use lance_core::datatypes::{BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema};
+use lance_core::datatypes::{
+    BlobHandling, BlobV2Layout, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal,
+};
+use lance_core::memory::cgroup_memory_limit_bytes;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::{
     ExecutionStatsCallback, ExecutionSummaryCounts, HardCapBatchSizeExec, LanceExecutionOptions,
     OneShotExec, collect_execution_metrics, new_session_context,
 };
-use lance_datafusion::spill::{materialize_replayable_stream, materialize_stream};
+use lance_datafusion::spill::materialize_stream;
 use lance_datafusion::utils::reader_to_stream;
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 
-use super::fragment::{FileFragment, FragmentUpdateColumnsResult};
+use super::fragment::{FileFragment, FragReadConfig, FragmentUpdateColumnsResult};
 use super::hash_joiner::HashJoiner;
+use super::merge_join::accounting::{expanded_key_bytes, merged_output_row_bytes};
+use super::merge_join::spill::{
+    build_stage6_runtime_env, maybe_trim_allocator_after_wide_chunk,
+    release_new_fragment_data_files_page_cache, should_sync_dirty_page_cache,
+};
+use super::merge_join::{
+    HASH_JOINER_ROW_OVERHEAD_BYTES, SplitRhsResult, cgroup_default_pool_size, encode_key_column,
+    materialize_split_rhs_stream,
+};
+use super::updater::Updater;
 use super::utils::SchemaAdapter;
 use super::{UpdateJoinOptions, UpdateJoinStrategy, WriteParams, blob};
-use late_materialize::{
-    enumerate_stream, materialize_payloads, project_stream, unique_column_name,
-};
+use late_materialize::{materialize_payloads_allowing_oversized_row, unique_column_name};
 use skip_null::{interleave_skipping_nulls, null_mask};
 
 /// Row count used by scans, DataFusion operators, and the physical updater.
 const EXECUTION_BATCH_SIZE: usize = 256;
-/// Default DataFusion memory pool per external-update execution partition.
-const DEFAULT_EXTERNAL_MEMORY_POOL_SIZE_PER_PARTITION: u64 = 256 * 1024 * 1024;
 /// Upper bound for each sort's spill-merge reservation.
 const MAX_SORT_MERGE_RESERVATION: usize = 10 * 1024 * 1024;
 /// Upper bound for a batch entering an external sort.
@@ -74,6 +84,8 @@ const MATERIALIZATION_POOL_FRACTION: usize = 8;
 const EXTERNAL_UPDATE_PARTITIONS: usize = 1;
 /// Base name for the synthetic ordinal used to recover RHS payloads after narrow-key sorts.
 const RHS_ROW_ID_BASE: &str = "__lance_update_rhs_row_id";
+/// Base name for the canonical `RowConverter`-encoded join key column.
+const KEY_ROW_BASE: &str = "__lance_update_key_row";
 
 #[derive(Clone)]
 pub(super) struct UpdateColumnsOptions {
@@ -96,6 +108,13 @@ impl Default for UpdateColumnsOptions {
 
 impl UpdateColumnsOptions {
     fn from_public(options: UpdateJoinOptions) -> Self {
+        Self::from_public_with_cgroup_limit(options, cgroup_memory_limit_bytes())
+    }
+
+    fn from_public_with_cgroup_limit(
+        options: UpdateJoinOptions,
+        cgroup_limit: Option<u64>,
+    ) -> Self {
         let mut execution_options = LanceExecutionOptions {
             use_spilling: true,
             mem_pool_size: options.external_memory_pool_bytes(),
@@ -104,14 +123,31 @@ impl UpdateColumnsOptions {
             batch_size: Some(EXECUTION_BATCH_SIZE),
             ..Default::default()
         };
-        let resolved_pool_size = execution_options
-            .mem_pool_size_with_default(DEFAULT_EXTERNAL_MEMORY_POOL_SIZE_PER_PARTITION);
+        let default_per_partition = cgroup_default_pool_size(cgroup_limit);
+        let resolved_pool_size =
+            execution_options.mem_pool_size_with_default(default_per_partition);
         execution_options.mem_pool_size = Some(resolved_pool_size);
+
+        // Under finite cgroup memory limits, automatically scale the default hash
+        // byte threshold down to `limit / 4` so Auto switches to external SortMerge
+        // before exhausting the container, while still honoring explicit user
+        // `with_hash_thresholds(...)` overrides and preserving full 1 GiB Hash fast
+        // path on ample-memory hosts.
+        let max_hash_bytes = if options.has_explicit_hash_thresholds() {
+            options.max_hash_bytes()
+        } else if let Some(limit) = cgroup_limit {
+            options
+                .max_hash_bytes()
+                .min(usize::try_from(limit / 4).unwrap_or(usize::MAX))
+        } else {
+            options.max_hash_bytes()
+        };
+
         Self {
             execution_options,
             strategy: options.strategy(),
             max_hash_rows: options.max_hash_rows(),
-            max_hash_bytes: options.max_hash_bytes(),
+            max_hash_bytes,
             execution_batch_size: EXECUTION_BATCH_SIZE,
             sort_spill_reservation_bytes: None,
             skip_null: options.skip_null(),
@@ -514,7 +550,7 @@ async fn prepare_rhs(
     let mut unread = reader_to_stream(reader);
     let mut prefetched = Vec::new();
     let mut all_buffers = MemoryAccumulator::default();
-    let mut key_buffers = MemoryAccumulator::default();
+    let mut expanded_key_total = 0usize;
     let mut row_count = 0usize;
 
     while let Some(batch) = unread.next().await {
@@ -523,15 +559,15 @@ async fn prepare_rhs(
             continue;
         }
         all_buffers.record_batch(&batch);
-        key_buffers.record_array(batch.column(key_index).as_ref());
+        expanded_key_total =
+            expanded_key_total.saturating_add(expanded_key_bytes(batch.column(key_index).as_ref()));
         let next_row_count = row_count.checked_add(batch.num_rows());
         let estimated_bytes = next_row_count.and_then(|rows| {
-            key_buffers
-                .total()
+            expanded_key_total
                 .checked_mul(2)
                 .and_then(|key_bytes| all_buffers.total().checked_add(key_bytes))
                 .and_then(|buffer_bytes| {
-                    rows.checked_mul(64)
+                    rows.checked_mul(HASH_JOINER_ROW_OVERHEAD_BYTES)
                         .and_then(|row_bytes| buffer_bytes.checked_add(row_bytes))
                 })
         });
@@ -576,13 +612,12 @@ async fn prepare_rhs(
         }));
     }
 
-    let estimated_bytes = key_buffers
-        .total()
+    let estimated_bytes = expanded_key_total
         .checked_mul(2)
         .and_then(|key_bytes| all_buffers.total().checked_add(key_bytes))
         .and_then(|buffer_bytes| {
             row_count
-                .checked_mul(64)
+                .checked_mul(HASH_JOINER_ROW_OVERHEAD_BYTES)
                 .and_then(|row_bytes| buffer_bytes.checked_add(row_bytes))
         })
         .unwrap_or(usize::MAX);
@@ -622,7 +657,9 @@ pub(super) async fn update_columns_with_options(
     options: UpdateColumnsOptions,
 ) -> Result<FragmentUpdateColumnsResult> {
     options.validate()?;
-    if fragment.schema().field(left_on).is_none() && left_on != ROW_ID && left_on != ROW_ADDR {
+    // Join keys are column names, matched literally like `right_on` below.
+    let left_exists = fragment.schema().fields.iter().any(|f| f.name == left_on);
+    if !left_exists && left_on != ROW_ID && left_on != ROW_ADDR {
         return Err(Error::invalid_input(format!(
             "Column {} does not exist in the left side fragment",
             left_on
@@ -649,7 +686,12 @@ pub(super) async fn update_columns_with_options(
                 field.name()
             )));
         }
-        if fragment.schema().field(field.name()).is_none() {
+        if !fragment
+            .schema()
+            .fields
+            .iter()
+            .any(|f| f.name == *field.name())
+        {
             return Err(Error::invalid_input(format!(
                 "Column {} in right side fragment does not exist in left side fragment",
                 field.name()
@@ -688,6 +730,8 @@ pub(super) async fn update_columns_with_options(
             })
         }
         PreparedRhs::InMemory(batches, stats) => {
+            let pool_size =
+                usize::try_from(options.execution_options.mem_pool_size()).unwrap_or(usize::MAX);
             let result = run_hash_update(
                 fragment,
                 batches,
@@ -696,6 +740,7 @@ pub(super) async fn update_columns_with_options(
                 right_on,
                 write_schema,
                 options.skip_null,
+                pool_size,
             )
             .await;
             if result.is_ok() {
@@ -748,7 +793,9 @@ fn validate_key_types(
         ROW_ID | ROW_ADDR => DataType::UInt64,
         _ => fragment
             .schema()
-            .field(left_on)
+            .fields
+            .iter()
+            .find(|f| f.name == left_on)
             .ok_or_else(|| Error::invalid_input(format!("Column {} does not exist", left_on)))?
             .data_type(),
     };
@@ -762,6 +809,22 @@ fn validate_key_types(
     Ok(())
 }
 
+fn update_batch_budgets(pool_size: usize, constrained_memory: bool) -> (usize, usize) {
+    if constrained_memory {
+        let output_batch_budget = (pool_size / MATERIALIZATION_POOL_FRACTION).max(1);
+        let lhs_read_budget = (output_batch_budget / 2).max(1);
+        (output_batch_budget, lhs_read_budget)
+    } else {
+        // Under ample memory (>= 2 GiB cgroup and >= 256 MiB pool), use larger
+        // streaming chunks (64-128 MiB) so multi-column object-store reads avoid
+        // excessive small-range RTTs while still keeping peak memory far below
+        // unbudgeted full-page reads.
+        let ample_budget = (pool_size / 2).clamp(64 * 1024 * 1024, 128 * 1024 * 1024);
+        (ample_budget, ample_budget)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_hash_update(
     fragment: &FileFragment,
     batches: Vec<RecordBatch>,
@@ -770,6 +833,7 @@ async fn run_hash_update(
     right_on: &str,
     write_schema: Schema,
     skip_null: bool,
+    pool_size: usize,
 ) -> Result<FragmentUpdateColumnsResult> {
     let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
         batches.into_iter().map(Ok),
@@ -781,24 +845,38 @@ async fn run_hash_update(
             .with_skip_null(skip_null),
     );
 
+    let sync_dirty = should_sync_dirty_page_cache(Some(pool_size));
+    let (output_batch_budget, lhs_read_budget) = update_batch_budgets(pool_size, sync_dirty);
+    let write_version = fragment
+        .dataset()
+        .manifest
+        .data_storage_format
+        .lance_file_format();
+
+    // The updater takes field paths, so quote names that contain a backtick.
     let mut read_columns = write_schema
         .fields
         .iter()
-        .map(|field| field.name.clone())
+        .map(|field| format_field_path_minimal(&[&field.name]))
         .collect::<Vec<_>>();
-    if !read_columns.iter().any(|name| name == left_on) {
-        read_columns.push(left_on.to_string());
+    let left_path = format_field_path_minimal(&[left_on]);
+    if !read_columns.contains(&left_path) {
+        read_columns.push(left_path);
     }
     if !read_columns.iter().any(|name| name == ROW_ADDR) {
         read_columns.push(ROW_ADDR.to_string());
     }
     let blob_context = BlobUpdateContext::try_new(fragment, &read_columns, &write_schema).await?;
     let mut updater = fragment
-        .updater(
+        .updater_with_read_budget(
             Some(&read_columns),
             Some((write_schema.clone(), fragment.schema().clone())),
             None,
             blob_context.blob_handling.clone(),
+            write_version,
+            Some(lhs_read_budget as u64),
+            Some(pool_size as u64),
+            Some(pool_size as u64),
         )
         .await?;
     if blob_context.has_blob_v2 {
@@ -806,46 +884,344 @@ async fn run_hash_update(
     }
     let fragment_id = fragment_id(fragment)?;
     let mut matched_offsets = RoaringBitmap::new();
+    let mut fragment_bytes_written = 0usize;
 
-    while let Some(batch) = updater.next().await? {
-        let batch = blob_context.transform_input(fragment, batch).await?;
-        let index_column = batch
-            .column_by_name(left_on)
-            .ok_or_else(|| Error::internal(format!("Updater did not return join key '{left_on}'")))?
-            .clone();
-        let matched_rows = joiner.matched_join_rows(index_column.clone())?;
-        if let Some(addresses) = batch
-            .column_by_name(ROW_ADDR)
-            .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
-        {
-            for (row_index, is_matched) in matched_rows.iter().copied().enumerate() {
-                if !is_matched || addresses.is_null(row_index) {
-                    continue;
+    let result: Result<Fragment> = async {
+        let is_legacy_v1 = updater.is_legacy_v1();
+        let out_schema = joiner.out_schema().clone();
+        let mut cached_blank_row_bytes: Option<usize> = None;
+
+        while let Some(batch) = updater.next().await? {
+            let batch = blob_context.transform_input(fragment, batch).await?;
+            let live_rows = batch.num_rows();
+            if live_rows == 0 {
+                if is_legacy_v1 {
+                    updater
+                        .update(RecordBatch::new_empty(out_schema.clone()))
+                        .await?;
+                } else {
+                    updater
+                        .write_batch_chunk_bounded(
+                            RecordBatch::new_empty(out_schema.clone()),
+                            output_batch_budget,
+                        )
+                        .await?;
+                    updater.finish_batch_chunks(output_batch_budget).await?;
                 }
-                let address = RowAddress::from(addresses.value(row_index));
-                if address.fragment_id() == fragment_id {
-                    matched_offsets.insert(address.row_offset());
+                continue;
+            }
+
+            let index_column = batch
+                .column_by_name(left_on)
+                .ok_or_else(|| {
+                    Error::internal(format!("Updater did not return join key '{left_on}'"))
+                })?
+                .clone();
+
+            let lhs_out_col_indices: Vec<usize> = out_schema
+                .fields()
+                .iter()
+                .map(|f| batch.schema().index_of(f.name()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let rhs_out_col_indices: Vec<usize> = (0..out_schema.fields().len()).collect();
+
+            if is_legacy_v1 {
+                // Guard against a narrow V1 row group being widened by a large matched RHS
+                // value (including opposite-side wide columns under `skip_null`) OR by V1
+                // deletion restoration (`BlankPolicy::Take` copies the first live output row
+                // into every deleted slot in the row group).
+                let indices = joiner.lookup_indices(index_column.clone())?;
+                let null_index = joiner.batches().len();
+                let v1_deleted_rows = updater.peek_next_deleted_count(live_rows as u32)? as usize;
+                let mut estimated_output_bytes = 0usize;
+                for (row_idx, &(batch_i, row_i)) in indices.iter().enumerate().take(live_rows) {
+                    let rhs_sel = (batch_i < null_index).then(|| {
+                        (
+                            &joiner.batches()[batch_i],
+                            rhs_out_col_indices.as_slice(),
+                            row_i,
+                        )
+                    });
+                    let row_bytes = merged_output_row_bytes(
+                        &batch,
+                        &lhs_out_col_indices,
+                        row_idx,
+                        rhs_sel,
+                        skip_null,
+                    );
+                    estimated_output_bytes = estimated_output_bytes.saturating_add(row_bytes);
+                    if row_idx == 0 && v1_deleted_rows > 0 {
+                        estimated_output_bytes = estimated_output_bytes
+                            .saturating_add(row_bytes.saturating_mul(v1_deleted_rows));
+                    }
+                    if estimated_output_bytes > pool_size {
+                        return Err(Error::not_supported(format!(
+                            "Legacy V1 row group update output (~{estimated_output_bytes} bytes \
+                             for {live_rows} live + {v1_deleted_rows} restored deleted rows) \
+                             exceeds memory budget {pool_size} bytes. Migrate the dataset to \
+                             Lance V2 format to stream wide updates."
+                        )));
+                    }
+                }
+                let matched_rows: Vec<bool> =
+                    indices.iter().map(|&(bi, _)| bi < null_index).collect();
+                record_matched_addresses(&batch, &matched_rows, fragment_id, &mut matched_offsets);
+                let (updated_batch, updated_rows_each_column) = joiner
+                    .collect_with_fallback(&batch, index_column, fragment.dataset())
+                    .await?;
+                blob_context
+                    .validate_updates(
+                        &updated_batch,
+                        &matched_rows,
+                        updated_rows_each_column.as_deref(),
+                    )
+                    .await?;
+                fragment_bytes_written =
+                    fragment_bytes_written.saturating_add(updated_batch.get_array_memory_size());
+                updater.update(updated_batch).await?;
+                continue;
+            }
+
+            let indices = joiner.lookup_indices(index_column.clone())?;
+            let null_index = joiner.batches().len();
+            let row_addrs = batch
+                .column_by_name(ROW_ADDR)
+                .and_then(|array| array.as_any().downcast_ref::<UInt64Array>());
+
+            let mut chunk_start = 0usize;
+            let mut chunk_live_bytes = 0usize;
+            let mut chunk_inter_deleted = 0usize;
+            let mut prev_offset: Option<u32> = None;
+
+            for row_idx in 0..live_rows {
+                let (batch_i, row_i) = indices[row_idx];
+                let rhs_sel = (batch_i < null_index).then(|| {
+                    (
+                        &joiner.batches()[batch_i],
+                        rhs_out_col_indices.as_slice(),
+                        row_i,
+                    )
+                });
+                let row_bytes = merged_output_row_bytes(
+                    &batch,
+                    &lhs_out_col_indices,
+                    row_idx,
+                    rhs_sel,
+                    skip_null,
+                );
+                let cur_offset = row_addrs
+                    .filter(|a| !a.is_null(row_idx))
+                    .map(|a| RowAddress::from(a.value(row_idx)).row_offset());
+                let gap = match (prev_offset, cur_offset) {
+                    (Some(prev), Some(cur)) => cur.saturating_sub(prev.saturating_add(1)) as usize,
+                    _ => 0,
+                };
+                let flush_for_unknown_gap = gap > 0 && cached_blank_row_bytes.is_none();
+                let est_blank_bytes = cached_blank_row_bytes.unwrap_or(0);
+                let next_inter_deleted = chunk_inter_deleted.saturating_add(gap);
+                let next_live_bytes = chunk_live_bytes.saturating_add(row_bytes);
+                let next_total_bytes = next_live_bytes
+                    .saturating_add(next_inter_deleted.saturating_mul(est_blank_bytes));
+
+                if row_idx > chunk_start
+                    && (flush_for_unknown_gap || next_total_bytes > output_batch_budget)
+                {
+                    let len = row_idx - chunk_start;
+                    let batch_slice = batch.slice(chunk_start, len);
+                    let key_slice = index_column.slice(chunk_start, len);
+                    let matched_rows: Vec<bool> = indices[chunk_start..row_idx]
+                        .iter()
+                        .map(|&(bi, _)| bi < null_index)
+                        .collect();
+                    record_matched_addresses(
+                        &batch_slice,
+                        &matched_rows,
+                        fragment_id,
+                        &mut matched_offsets,
+                    );
+                    let (updated_chunk, updated_rows_each_column) = joiner
+                        .collect_with_fallback(&batch_slice, key_slice, fragment.dataset())
+                        .await?;
+                    blob_context
+                        .validate_updates(
+                            &updated_chunk,
+                            &matched_rows,
+                            updated_rows_each_column.as_deref(),
+                        )
+                        .await?;
+                    let chunk_bytes = updated_chunk.get_array_memory_size();
+                    fragment_bytes_written = fragment_bytes_written.saturating_add(chunk_bytes);
+                    if cached_blank_row_bytes.is_none() {
+                        cached_blank_row_bytes =
+                            Some(updater.estimate_blank_row_bytes(&updated_chunk)?);
+                    }
+                    updater
+                        .write_batch_chunk_bounded(updated_chunk, output_batch_budget)
+                        .await?;
+                    maybe_trim_allocator_after_wide_chunk(
+                        chunk_bytes.max(chunk_live_bytes),
+                        output_batch_budget,
+                    );
+                    chunk_start = row_idx;
+                    chunk_live_bytes = row_bytes;
+                    chunk_inter_deleted = 0;
+                    prev_offset = cur_offset;
+                } else {
+                    chunk_live_bytes = next_live_bytes;
+                    chunk_inter_deleted = next_inter_deleted;
+                    prev_offset = cur_offset;
                 }
             }
-        }
-        let (updated_batch, updated_rows_each_column) = joiner
-            .collect_with_fallback(&batch, index_column, fragment.dataset())
-            .await?;
-        blob_context
-            .validate_updates(
-                &updated_batch,
-                &matched_rows,
-                updated_rows_each_column.as_deref(),
-            )
-            .await?;
-        updater.update(updated_batch).await?;
-    }
 
-    let updated_fragment = updater.finish().await?;
-    finalize_update(updated_fragment, matched_offsets, &write_schema)
+            if chunk_start < live_rows {
+                let len = live_rows - chunk_start;
+                let batch_slice = if chunk_start == 0 {
+                    batch.clone()
+                } else {
+                    batch.slice(chunk_start, len)
+                };
+                let key_slice = if chunk_start == 0 {
+                    index_column.clone()
+                } else {
+                    index_column.slice(chunk_start, len)
+                };
+                let matched_rows: Vec<bool> = indices[chunk_start..live_rows]
+                    .iter()
+                    .map(|&(bi, _)| bi < null_index)
+                    .collect();
+                record_matched_addresses(
+                    &batch_slice,
+                    &matched_rows,
+                    fragment_id,
+                    &mut matched_offsets,
+                );
+                let (updated_chunk, updated_rows_each_column) = joiner
+                    .collect_with_fallback(&batch_slice, key_slice, fragment.dataset())
+                    .await?;
+                blob_context
+                    .validate_updates(
+                        &updated_chunk,
+                        &matched_rows,
+                        updated_rows_each_column.as_deref(),
+                    )
+                    .await?;
+                let chunk_bytes = updated_chunk.get_array_memory_size();
+                fragment_bytes_written = fragment_bytes_written.saturating_add(chunk_bytes);
+                if cached_blank_row_bytes.is_none() {
+                    cached_blank_row_bytes =
+                        Some(updater.estimate_blank_row_bytes(&updated_chunk)?);
+                }
+                updater
+                    .write_batch_chunk_bounded(updated_chunk, output_batch_budget)
+                    .await?;
+                maybe_trim_allocator_after_wide_chunk(
+                    chunk_bytes.max(chunk_live_bytes),
+                    output_batch_budget,
+                );
+            }
+            updater.finish_batch_chunks(output_batch_budget).await?;
+        }
+
+        updater.finish().await
+    }
+    .await;
+
+    match result {
+        Ok(updated_fragment) => {
+            release_new_fragment_data_files_page_cache(
+                fragment.dataset(),
+                fragment,
+                &updated_fragment,
+                fragment_bytes_written,
+                sync_dirty,
+            )
+            .await;
+            finalize_update(updated_fragment, matched_offsets, &write_schema)
+        }
+        Err(err) => {
+            updater.cleanup_unfinished_writer().await;
+            Err(err)
+        }
+    }
+}
+
+fn record_matched_addresses(
+    batch: &RecordBatch,
+    matched_rows: &[bool],
+    fragment_id: u32,
+    matched_offsets: &mut RoaringBitmap,
+) {
+    if let Some(addresses) = batch
+        .column_by_name(ROW_ADDR)
+        .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
+    {
+        for (row_index, is_matched) in matched_rows.iter().copied().enumerate() {
+            if !is_matched || addresses.is_null(row_index) {
+                continue;
+            }
+            let address = RowAddress::from(addresses.value(row_index));
+            if address.fragment_id() == fragment_id {
+                matched_offsets.insert(address.row_offset());
+            }
+        }
+    }
 }
 
 async fn run_external_update(
+    fragment: &FileFragment,
+    right_stream: SendableRecordBatchStream,
+    left_on: &str,
+    right_on: &str,
+    write_schema: Schema,
+    options: ExternalUpdateOptions,
+) -> Result<FragmentUpdateColumnsResult> {
+    let pool_size =
+        usize::try_from(options.execution_options.mem_pool_size()).unwrap_or(usize::MAX);
+    if !should_sync_dirty_page_cache(Some(pool_size)) {
+        // Under ample memory (>= 2 GiB cgroup and >= 256 MiB pool), execute directly on the
+        // caller's multi-threaded Tokio runtime to keep full parallel spill & object-store throughput.
+        return run_external_update_inner(
+            fragment,
+            right_stream,
+            left_on,
+            right_on,
+            write_schema,
+            options,
+        )
+        .await;
+    }
+
+    // Under constrained memory (< 2 GiB cgroup or < 256 MiB pool), run the single-partition
+    // external sort-merge pipeline on an isolated `current_thread` Tokio runtime (max 2 blocking
+    // threads) so DataFusion/Arrow allocations stay concentrated in 1-2 glibc arenas rather than
+    // scattering across every host worker thread.
+    let owned_fragment = fragment.clone();
+    let left_on = left_on.to_string();
+    let right_on = right_on.to_string();
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|err| {
+                Error::internal(format!(
+                    "Failed to build single-thread external update runtime: {err}"
+                ))
+            })?;
+        rt.block_on(run_external_update_inner(
+            &owned_fragment,
+            right_stream,
+            &left_on,
+            &right_on,
+            write_schema,
+            options,
+        ))
+    })
+    .await
+    .map_err(|err| Error::internal(format!("External update runtime task failed: {err}")))?
+}
+
+async fn run_external_update_inner(
     fragment: &FileFragment,
     right_stream: SendableRecordBatchStream,
     left_on: &str,
@@ -873,7 +1249,23 @@ async fn run_external_update(
         )));
     }
     let input_batch_cap = external_input_batch_cap(pool_size);
-    let materialization_memory_limit = pool_size / MATERIALIZATION_POOL_FRACTION;
+    let materialization_memory_limit = (pool_size / MATERIALIZATION_POOL_FRACTION).max(1);
+    let sync_dirty = should_sync_dirty_page_cache(Some(pool_size));
+    let (output_batch_budget, lhs_read_budget) = update_batch_budgets(pool_size, sync_dirty);
+
+    // Fail fast on oversized legacy V1 row groups before reading/spilling any RHS
+    // data or scanning any LHS payload bytes (16 bytes of V1 offset metadata only).
+    let mut v1_check_cols = write_schema
+        .fields
+        .iter()
+        .map(|field| field.name.clone())
+        .collect::<Vec<_>>();
+    if !v1_check_cols.iter().any(|name| name == left_on) {
+        v1_check_cols.push(left_on.to_string());
+    }
+    fragment
+        .check_legacy_v1_update_budget(&v1_check_cols, pool_size as u64)
+        .await?;
 
     let session = session_context.unwrap_or_else(|| new_session_context(&execution_options));
     let mut state = session.state();
@@ -891,47 +1283,45 @@ async fn run_external_update(
     let task_context = state.task_ctx();
 
     let right_schema = right_stream.schema();
+    let right_key_index = right_schema.index_of(right_on)?;
     let rhs_row_id_name = unique_column_name(&right_schema, RHS_ROW_ID_BASE);
-    let numbered_right = enumerate_stream(right_stream, rhs_row_id_name.clone());
-    let capped_numbered_right = Arc::new(HardCapBatchSizeExec::new(
-        Arc::new(OneShotExec::new(numbered_right)),
-        input_batch_cap,
-    )) as Arc<dyn ExecutionPlan>;
-    let numbered_right_stream = capped_numbered_right.execute(0, task_context.clone())?;
-    let numbered_right_schema = capped_numbered_right.schema();
-    let right_key_index = numbered_right_schema.index_of(right_on)?;
-    let right_row_id_index = numbered_right_schema.index_of(&rhs_row_id_name)?;
-    let (right_payloads, rhs_payload_materialization_metrics) = materialize_replayable_stream(
-        numbered_right_stream,
+    let key_row_name = unique_column_name(&right_schema, KEY_ROW_BASE);
+    let payload_indices = write_schema
+        .fields
+        .iter()
+        .map(|field| right_schema.index_of(&field.name))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let payload_schema = Arc::new(right_schema.project(&payload_indices)?);
+
+    // Stage 2: Single-pass lazy slicing & split RHS materialization into narrow canonical
+    // `RowConverter` keys + rolling payload spill files (eliminating the full-RHS re-read).
+    let SplitRhsResult {
+        narrow_keys,
+        payloads,
+        max_payload_row_bytes,
+        narrow_metrics,
+        payload_metrics,
+    } = materialize_split_rhs_stream(
+        right_stream,
+        right_key_index,
+        &payload_indices,
+        key_row_name.clone(),
+        rhs_row_id_name.clone(),
         task_context.runtime_env(),
+        input_batch_cap,
         materialization_memory_limit,
-        "materializing update RHS payloads",
+        sync_dirty,
     )
     .await?;
-    let narrow_right = project_stream(
-        right_payloads.read()?,
-        vec![right_key_index, right_row_id_index],
-    )?;
+
+    let narrow_right = narrow_keys.into_stream()?;
     let narrow_right_schema = narrow_right.schema();
 
-    let mut scanner = fragment.scan();
-    let mut left_projection = vec![left_on];
-    if left_on != ROW_ADDR {
-        left_projection.push(ROW_ADDR);
-    }
-    scanner
-        .project(&left_projection)?
-        .batch_size(execution_batch_size)
-        .batch_size_bytes(u64::try_from(input_batch_cap).unwrap_or(u64::MAX));
-    let left_stream = scanner.try_into_dfstream(execution_options.clone()).await?;
-
-    let left_source = Arc::new(OneShotExec::new(left_stream)) as Arc<dyn ExecutionPlan>;
+    // Stage 3: Sort narrow RHS encoded keys & deduplicate.
     let right_source = Arc::new(OneShotExec::new(narrow_right)) as Arc<dyn ExecutionPlan>;
-    let sorted_left = sort_by_column(left_source, left_on, input_batch_cap)?;
-    let sorted_right = sort_by_column(right_source, right_on, input_batch_cap)?;
-
+    let sorted_right = sort_by_column(right_source, &key_row_name, input_batch_cap)?;
     let sorted_right_stream = sorted_right.execute(0, task_context.clone())?;
-    let deduplicated_right = deduplicate_sorted_stream(sorted_right_stream, right_on)?;
+    let deduplicated_right = deduplicate_sorted_stream(sorted_right_stream, &key_row_name)?;
     let (deduplicated_right, right_materialization_metrics) = materialize_stream(
         deduplicated_right,
         task_context.runtime_env(),
@@ -941,14 +1331,27 @@ async fn run_external_update(
     .await?;
     let deduplicated_right = Arc::new(OneShotExec::new(deduplicated_right));
 
-    let left_key_index = sorted_left.schema().index_of(left_on)?;
-    let right_key_index = narrow_right_schema.index_of(right_on)?;
+    // Stage 4/5: Narrow LHS key scan + canonical key encoding + SortMergeJoin.
+    let left_stream = scan_left_encoded_keys(
+        fragment,
+        left_on,
+        &key_row_name,
+        execution_batch_size,
+        input_batch_cap,
+        pool_size,
+    )
+    .await?;
+    let left_source = Arc::new(OneShotExec::new(left_stream)) as Arc<dyn ExecutionPlan>;
+    let sorted_left = sort_by_column(left_source, &key_row_name, input_batch_cap)?;
+
+    let left_key_index = sorted_left.schema().index_of(&key_row_name)?;
+    let right_key_index = narrow_right_schema.index_of(&key_row_name)?;
     let join = Arc::new(SortMergeJoinExec::try_new(
         sorted_left.clone(),
         deduplicated_right,
         vec![(
-            Arc::new(Column::new(left_on, left_key_index)) as Arc<dyn PhysicalExpr>,
-            Arc::new(Column::new(right_on, right_key_index)) as Arc<dyn PhysicalExpr>,
+            Arc::new(Column::new(&key_row_name, left_key_index)) as Arc<dyn PhysicalExpr>,
+            Arc::new(Column::new(&key_row_name, right_key_index)) as Arc<dyn PhysicalExpr>,
         )],
         None,
         JoinType::Inner,
@@ -992,9 +1395,6 @@ async fn run_external_update(
     .await?;
     let unsorted_patch_mappings =
         Arc::new(OneShotExec::new(unsorted_patch_mappings)) as Arc<dyn ExecutionPlan>;
-    // Payload materialization retains every source batch referenced by one mapping batch.
-    // Keep the mapping batches capped so a large in-memory sort output cannot retain a wide
-    // fraction of the RHS while it is interleaved.
     let sorted_patch_mappings =
         sort_by_column(unsorted_patch_mappings, &rhs_row_id_name, input_batch_cap)?;
     let sorted_patch_mapping_stream = sorted_patch_mappings.execute(0, task_context.clone())?;
@@ -1006,37 +1406,86 @@ async fn run_external_update(
     )
     .await?;
 
-    let payload_indices = write_schema
-        .fields
-        .iter()
-        .map(|field| right_schema.index_of(&field.name))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let payload_schema = Arc::new(right_schema.project(&payload_indices)?);
-    let patches = materialize_payloads(
+    // Stage 6: Late payload materialization (allowing single rows wider than a slice) +
+    // byte-derived ROW_ADDR sort with per-file page-cache eviction.
+    let patches = materialize_payloads_allowing_oversized_row(
         sorted_patch_mapping_stream,
-        right_payloads.read()?,
+        payloads.into_stream()?,
         &rhs_row_id_name,
         payload_schema,
         materialization_memory_limit,
     )?;
+
+    let wide_sort_output_budget = (materialization_memory_limit / 2).max(1);
+    let wide_sort_batch_size =
+        (wide_sort_output_budget / max_payload_row_bytes.max(1)).clamp(1, execution_batch_size);
+    let mut wide_sort_state = session.state();
+    let wide_sort_reservation =
+        sort_spill_reservation_bytes.max(if max_payload_row_bytes >= 64 * 1024 {
+            (pool_size / 2)
+                .min(
+                    pool_size
+                        .saturating_sub(max_payload_row_bytes)
+                        .max(pool_size / MATERIALIZATION_POOL_FRACTION),
+                )
+                .max(1)
+        } else {
+            sort_spill_reservation_bytes
+        });
+    wide_sort_state
+        .config_mut()
+        .options_mut()
+        .execution
+        .sort_spill_reservation_bytes = wide_sort_reservation;
+    wide_sort_state
+        .config_mut()
+        .options_mut()
+        .execution
+        .batch_size = ConfigNonZeroUsize::try_new(wide_sort_batch_size).map_err(|_| {
+        Error::internal(format!(
+            "Derived wide_sort_batch_size must be greater than zero, got {wide_sort_batch_size}"
+        ))
+    })?;
+    let flush_interval_bytes =
+        materialization_memory_limit.clamp(16 * 1024 * 1024, 32 * 1024 * 1024);
+    let stage6_runtime = if sync_dirty {
+        build_stage6_runtime_env(
+            &task_context.runtime_env(),
+            flush_interval_bytes,
+            sync_dirty,
+        )?
+    } else {
+        task_context.runtime_env()
+    };
+    let wide_sort_task_context = SessionStateBuilder::new_from_existing(wide_sort_state)
+        .with_runtime_env(stage6_runtime)
+        .build()
+        .task_ctx();
+
     let unsorted_patches = Arc::new(OneShotExec::new(patches)) as Arc<dyn ExecutionPlan>;
     let sorted_patches = sort_by_column(unsorted_patches, ROW_ADDR, input_batch_cap)?;
-    let patch_stream = sorted_patches.execute(0, task_context)?;
+    let patch_stream = sorted_patches.execute(0, wide_sort_task_context)?;
 
+    // Stage 7: Bounded LHS Updater + streaming SortedPatchCursor merge.
     let fragment_id = fragment_id(fragment)?;
     let mut patch_cursor = SortedPatchCursor::try_new(patch_stream, fragment_id, skip_null).await?;
     let mut update_projection = write_schema
         .fields
         .iter()
-        .map(|field| field.name.clone())
+        .map(|field| format_field_path_minimal(&[&field.name]))
         .collect::<Vec<_>>();
     if !update_projection.iter().any(|name| name == ROW_ADDR) {
         update_projection.push(ROW_ADDR.to_string());
     }
+    let write_version = fragment
+        .dataset()
+        .manifest
+        .data_storage_format
+        .lance_file_format();
     let blob_context =
         BlobUpdateContext::try_new(fragment, &update_projection, &write_schema).await?;
     let mut updater = fragment
-        .updater(
+        .updater_with_read_budget(
             Some(&update_projection),
             Some((write_schema.clone(), fragment.schema().clone())),
             Some(u32::try_from(execution_batch_size).map_err(|_| {
@@ -1045,46 +1494,95 @@ async fn run_external_update(
                 ))
             })?),
             blob_context.blob_handling.clone(),
+            write_version,
+            Some(lhs_read_budget as u64),
+            // Legacy V1 row-group input budget was already verified up front before reading RHS.
+            None,
+            Some(pool_size as u64),
         )
         .await?;
     if blob_context.has_blob_v2 {
         updater.allow_external_blob_outside_bases();
     }
     let mut matched_offsets = RoaringBitmap::new();
+    let mut fragment_bytes_written = 0usize;
 
-    while let Some(batch) = updater.next().await? {
-        let batch = blob_context.transform_input(fragment, batch).await?;
-        let (updated_batch, matched_rows, updated_rows_each_column) = patch_cursor
-            .merge_batch(&batch, &mut matched_offsets)
-            .await?;
-        for (field, column) in updated_batch
-            .schema()
-            .fields()
-            .iter()
-            .zip(updated_batch.columns())
-        {
-            HashJoiner::check_lance_support_null(field.name(), column, fragment.dataset())?;
+    let write_result: Result<Fragment> = async {
+        let is_legacy_v1 = updater.is_legacy_v1();
+        let mut cached_blank_row_bytes: Option<usize> = None;
+
+        while let Some(batch) = updater.next().await? {
+            let batch = blob_context.transform_input(fragment, batch).await?;
+            if is_legacy_v1 {
+                let v1_deleted_rows =
+                    updater.peek_next_deleted_count(batch.num_rows() as u32)? as usize;
+                let (updated_batch, matched_rows, updated_rows_each_column) = patch_cursor
+                    .merge_batch(&batch, &mut matched_offsets, pool_size, v1_deleted_rows)
+                    .await?;
+                for (field, column) in updated_batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(updated_batch.columns())
+                {
+                    HashJoiner::check_lance_support_null(field.name(), column, fragment.dataset())?;
+                }
+                blob_context
+                    .validate_updates(
+                        &updated_batch,
+                        &matched_rows,
+                        updated_rows_each_column.as_deref(),
+                    )
+                    .await?;
+                fragment_bytes_written =
+                    fragment_bytes_written.saturating_add(updated_batch.get_array_memory_size());
+                updater.update(updated_batch).await?;
+            } else {
+                patch_cursor
+                    .stream_merge_batch_bounded(
+                        &batch,
+                        &mut matched_offsets,
+                        &mut updater,
+                        &blob_context,
+                        fragment.dataset(),
+                        output_batch_budget,
+                        &mut cached_blank_row_bytes,
+                        &mut fragment_bytes_written,
+                    )
+                    .await?;
+            }
         }
-        blob_context
-            .validate_updates(
-                &updated_batch,
-                &matched_rows,
-                updated_rows_each_column.as_deref(),
-            )
-            .await?;
-        updater.update(updated_batch).await?;
+        patch_cursor.ensure_exhausted()?;
+        updater.finish().await
     }
-    patch_cursor.ensure_exhausted()?;
+    .await;
+
+    let updated_fragment = match write_result {
+        Ok(updated_fragment) => {
+            release_new_fragment_data_files_page_cache(
+                fragment.dataset(),
+                fragment,
+                &updated_fragment,
+                fragment_bytes_written,
+                sync_dirty,
+            )
+            .await;
+            updated_fragment
+        }
+        Err(err) => {
+            updater.cleanup_unfinished_writer().await;
+            return Err(err);
+        }
+    };
 
     if let Some(callback) = execution_options.execution_stats_callback.as_ref() {
         let mut counts = ExecutionSummaryCounts::default();
         record_strategy_selection(&mut counts, "sort_merge", preparation_stats);
-        collect_execution_metrics(capped_numbered_right.as_ref(), &mut counts);
-        collect_metric_set(
-            &rhs_payload_materialization_metrics,
-            &mut counts,
-            "rhs_payload_materialization",
-        );
+        // Fold both Stage-2 narrow-key and payload materialization spills under
+        // `rhs_payload_materialization` so `spilled_bytes` stays equal to the sum
+        // of the 8 documented update_join stage buckets.
+        collect_metric_set(&narrow_metrics, &mut counts, "rhs_payload_materialization");
+        collect_metric_set(&payload_metrics, &mut counts, "rhs_payload_materialization");
         collect_execution_metrics(sorted_right.as_ref(), &mut counts);
         collect_spill_metrics(sorted_right.as_ref(), &mut counts, "rhs_sort");
         collect_metric_set(
@@ -1115,8 +1613,77 @@ async fn run_external_update(
         callback(&counts);
     }
 
-    let updated_fragment = updater.finish().await?;
     finalize_update(updated_fragment, matched_offsets, &write_schema)
+}
+
+async fn scan_left_encoded_keys(
+    fragment: &FileFragment,
+    left_on: &str,
+    key_row_name: &str,
+    execution_batch_size: usize,
+    input_batch_cap: usize,
+    pool_size: usize,
+) -> Result<SendableRecordBatchStream> {
+    let with_row_id = left_on == ROW_ID;
+    let read_schema = if left_on == ROW_ADDR || with_row_id {
+        Schema::default()
+    } else {
+        fragment
+            .schema()
+            .project(&[format_field_path_minimal(&[left_on])])?
+    };
+    let batch_size_bytes_cap = u64::try_from(input_batch_cap).unwrap_or(u64::MAX);
+    let mut file_reader_options = fragment
+        .dataset()
+        .file_reader_options()
+        .cloned()
+        .unwrap_or_default();
+    file_reader_options.batch_size_bytes = Some(
+        file_reader_options
+            .batch_size_bytes
+            .map_or(batch_size_bytes_cap, |existing| {
+                existing.min(batch_size_bytes_cap)
+            }),
+    );
+    let read_config = FragReadConfig::default()
+        .with_row_address(true)
+        .with_row_id(with_row_id)
+        .with_file_reader_options(file_reader_options);
+    let reader = fragment
+        .open_with_v20_codec_pool_budget(&read_schema, read_config, Some(pool_size as u64))
+        .await?;
+    let batch_size = u32::try_from(execution_batch_size).map_err(|_| {
+        Error::invalid_input(format!(
+            "UpdateColumnsOptions.execution_batch_size exceeds u32: {execution_batch_size}"
+        ))
+    })?;
+    let left_stream = reader.read_all(batch_size).await?.buffered(1);
+    let out_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new(key_row_name, DataType::LargeBinary, false),
+        ArrowField::new(ROW_ADDR, DataType::UInt64, true),
+    ]));
+    let out_schema_clone = out_schema.clone();
+    let left_on_owned = left_on.to_string();
+    let mapped = left_stream.map(move |batch| {
+        let batch = batch.map_err(|err| DataFusionError::External(Box::new(err)))?;
+        let key_col = batch.column_by_name(&left_on_owned).ok_or_else(|| {
+            DataFusionError::External(Box::new(Error::internal(format!(
+                "Left key scan missing join column '{left_on_owned}'"
+            ))))
+        })?;
+        let addr_col = batch.column_by_name(ROW_ADDR).ok_or_else(|| {
+            DataFusionError::External(Box::new(Error::internal(format!(
+                "Left key scan missing '{ROW_ADDR}'"
+            ))))
+        })?;
+        let encoded =
+            encode_key_column(key_col).map_err(|err| DataFusionError::External(Box::new(err)))?;
+        Ok(RecordBatch::try_new(
+            out_schema_clone.clone(),
+            vec![encoded, addr_col.clone()],
+        )?)
+    });
+    Ok(Box::pin(RecordBatchStreamAdapter::new(out_schema, mapped)))
 }
 
 fn external_input_batch_cap(pool_size: usize) -> usize {
@@ -1384,6 +1951,8 @@ impl SortedPatchCursor {
         &mut self,
         original: &RecordBatch,
         matched_offsets: &mut RoaringBitmap,
+        v1_output_budget: usize,
+        v1_deleted_rows: usize,
     ) -> Result<(RecordBatch, Vec<bool>, Option<Vec<Option<Vec<bool>>>>)> {
         let original_addresses = original
             .column_by_name(ROW_ADDR)
@@ -1410,6 +1979,9 @@ impl SortedPatchCursor {
             })
             .collect::<Result<Vec<_>>>()?;
         let original_payload = RecordBatch::try_new(self.payload_schema.clone(), original_columns)?;
+        let payload_col_indices: Vec<usize> = (0..self.payload_schema.fields().len()).collect();
+        let mut retained_source_bytes = original_payload.get_array_memory_size();
+        let mut estimated_output_bytes = 0usize;
         let mut source_batches = vec![original_payload];
         let mut indices = Vec::with_capacity(original.num_rows());
         let mut matched_rows = Vec::with_capacity(original.num_rows());
@@ -1439,52 +2011,90 @@ impl SortedPatchCursor {
             }
             self.last_original_address = Some(original_value);
 
-            let Some(patch_batch) = self.current_batch.as_ref() else {
-                indices.push((0, row_index));
-                matched_rows.push(false);
-                continue;
-            };
-            let patch_addresses = patch_batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "Sorted patch column '{ROW_ADDR}' must be a UInt64 array"
-                    ))
-                })?;
-            let patch_value = patch_addresses.value(self.current_position);
-            if patch_value < original_value {
-                return Err(Error::internal(format!(
-                    "Sorted patch address {} precedes the current live fragment row {}",
-                    RowAddress::from(patch_value),
-                    original_address
-                )));
-            }
-            if patch_value > original_value {
-                indices.push((0, row_index));
-                matched_rows.push(false);
-                continue;
+            let mut matched_source: Option<(usize, usize)> = None;
+            if let Some(patch_batch) = self.current_batch.as_ref() {
+                let patch_addresses = patch_batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or_else(|| {
+                        Error::internal(format!(
+                            "Sorted patch column '{ROW_ADDR}' must be a UInt64 array"
+                        ))
+                    })?;
+                let patch_value = patch_addresses.value(self.current_position);
+                if patch_value < original_value {
+                    return Err(Error::internal(format!(
+                        "Sorted patch address {} precedes the current live fragment row {}",
+                        RowAddress::from(patch_value),
+                        original_address
+                    )));
+                }
+                if patch_value == original_value {
+                    let source_index = match local_patch_source {
+                        Some((batch_id, source_index)) if batch_id == self.current_batch_id => {
+                            source_index
+                        }
+                        _ => {
+                            let payload_indices =
+                                (1..patch_batch.num_columns()).collect::<Vec<_>>();
+                            let payload = patch_batch.project(&payload_indices)?;
+                            retained_source_bytes = retained_source_bytes
+                                .saturating_add(payload.get_array_memory_size());
+                            if retained_source_bytes > v1_output_budget {
+                                return Err(Error::not_supported(format!(
+                                    "Legacy V1 row group patch sources (~{retained_source_bytes} bytes) \
+                                     exceed memory budget {v1_output_budget} bytes. Migrate the dataset to \
+                                     Lance V2 format to stream wide updates."
+                                )));
+                            }
+                            source_batches.push(payload);
+                            let source_index = source_batches.len() - 1;
+                            local_patch_source = Some((self.current_batch_id, source_index));
+                            source_index
+                        }
+                    };
+                    matched_source = Some((source_index, self.current_position));
+                }
             }
 
-            let source_index = match local_patch_source {
-                Some((batch_id, source_index)) if batch_id == self.current_batch_id => source_index,
-                _ => {
-                    let payload_indices = (1..patch_batch.num_columns()).collect::<Vec<_>>();
-                    let payload = patch_batch.project(&payload_indices)?;
-                    source_batches.push(payload);
-                    let source_index = source_batches.len() - 1;
-                    local_patch_source = Some((self.current_batch_id, source_index));
-                    source_index
+            let out_row_bytes = merged_output_row_bytes(
+                &source_batches[0],
+                &payload_col_indices,
+                row_index,
+                matched_source
+                    .map(|(si, pos)| (&source_batches[si], payload_col_indices.as_slice(), pos)),
+                self.skip_null,
+            );
+            estimated_output_bytes = estimated_output_bytes.saturating_add(out_row_bytes);
+            if row_index == 0 && v1_deleted_rows > 0 {
+                // Legacy V1 deletion restoration (`BlankPolicy::Take`) copies live output
+                // row 0 into every deleted slot in the row group.
+                estimated_output_bytes = estimated_output_bytes
+                    .saturating_add(out_row_bytes.saturating_mul(v1_deleted_rows));
+            }
+            if estimated_output_bytes > v1_output_budget {
+                return Err(Error::not_supported(format!(
+                    "Legacy V1 row group update output (~{estimated_output_bytes} bytes for {} \
+                     live + {v1_deleted_rows} restored deleted rows) exceeds memory budget \
+                     {v1_output_budget} bytes. Migrate the dataset to Lance V2 format to stream \
+                     wide updates.",
+                    original.num_rows()
+                )));
+            }
+
+            if let Some((source_index, patch_pos)) = matched_source {
+                indices.push((source_index, patch_pos));
+                matched_rows.push(true);
+                matched_offsets.insert(original_address.row_offset());
+                self.current_position += 1;
+                if self.current_position == self.current_batch.as_ref().unwrap().num_rows() {
+                    self.load_next_batch().await?;
+                    local_patch_source = None;
                 }
-            };
-            indices.push((source_index, self.current_position));
-            matched_rows.push(true);
-            matched_offsets.insert(original_address.row_offset());
-            self.current_position += 1;
-            if self.current_position == patch_batch.num_rows() {
-                self.load_next_batch().await?;
-                local_patch_source = None;
+            } else {
+                indices.push((0, row_index));
+                matched_rows.push(false);
             }
         }
 
@@ -1496,6 +2106,242 @@ impl SortedPatchCursor {
             (interleave_batches(&source_batches, &indices)?, None)
         };
         Ok((merged, matched_rows, updated_rows_each_column))
+    }
+
+    /// Streaming bounded-memory V2 merge of one LHS `Updater` batch against the sorted
+    /// patch stream, emitting sub-chunks within `output_batch_budget` directly into
+    /// `updater.write_batch_chunk_bounded` + `updater.finish_batch_chunks`.
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_merge_batch_bounded(
+        &mut self,
+        original: &RecordBatch,
+        matched_offsets: &mut RoaringBitmap,
+        updater: &mut Updater,
+        blob_context: &BlobUpdateContext,
+        dataset: &super::Dataset,
+        output_batch_budget: usize,
+        cached_blank_row_bytes: &mut Option<usize>,
+        fragment_bytes_written: &mut usize,
+    ) -> Result<()> {
+        let live_rows = original.num_rows();
+        if live_rows == 0 {
+            updater
+                .write_batch_chunk_bounded(
+                    RecordBatch::new_empty(self.payload_schema.clone()),
+                    output_batch_budget,
+                )
+                .await?;
+            updater.finish_batch_chunks(output_batch_budget).await?;
+            return Ok(());
+        }
+
+        let original_addresses = original
+            .column_by_name(ROW_ADDR)
+            .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "Updater column '{ROW_ADDR}' must be a UInt64 array"
+                ))
+            })?;
+        let original_columns = self
+            .payload_schema
+            .fields()
+            .iter()
+            .map(|field| {
+                original
+                    .column_by_name(field.name())
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::internal(format!(
+                            "Updater did not return update column '{}'",
+                            field.name()
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let original_payload = RecordBatch::try_new(self.payload_schema.clone(), original_columns)?;
+
+        // Buffer per-chunk patch sources (source 0 is set to `original_payload.slice(chunk_start, len)`
+        // right before flushing so `interleave_skipping_nulls` always gets a 0-based fallback batch
+        // whose length matches `indices.len()`).
+        let mut chunk_start = 0usize;
+        let mut patch_sources: Vec<RecordBatch> = Vec::new();
+        let mut indices: Vec<(usize, usize)> = Vec::new();
+        let mut matched_rows: Vec<bool> = Vec::new();
+        let mut local_patch_source: Option<(u64, usize)> = None;
+        let mut chunk_live_bytes = 0usize;
+        let mut chunk_inter_deleted = 0usize;
+        let mut prev_offset: Option<u32> = None;
+
+        macro_rules! flush_chunk {
+            ($end_row:expr) => {{
+                let chunk_len = $end_row - chunk_start;
+                debug_assert_eq!(chunk_len, indices.len());
+                let mut source_batches = Vec::with_capacity(patch_sources.len() + 1);
+                source_batches.push(if chunk_start == 0 && chunk_len == live_rows {
+                    original_payload.clone()
+                } else {
+                    original_payload.slice(chunk_start, chunk_len)
+                });
+                source_batches.extend(patch_sources.drain(..));
+                let (merged, updated_rows_each_column) = if self.skip_null {
+                    let (merged, updated_cols) =
+                        interleave_skipping_nulls(&source_batches, &indices)?;
+                    (merged, Some(updated_cols))
+                } else {
+                    (interleave_batches(&source_batches, &indices)?, None)
+                };
+                drop(source_batches);
+                for (field, column) in merged.schema().fields().iter().zip(merged.columns()) {
+                    HashJoiner::check_lance_support_null(field.name(), column, dataset)?;
+                }
+                blob_context
+                    .validate_updates(&merged, &matched_rows, updated_rows_each_column.as_deref())
+                    .await?;
+                let chunk_bytes = merged.get_array_memory_size();
+                *fragment_bytes_written = fragment_bytes_written.saturating_add(chunk_bytes);
+                if cached_blank_row_bytes.is_none() {
+                    *cached_blank_row_bytes = Some(updater.estimate_blank_row_bytes(&merged)?);
+                }
+                updater
+                    .write_batch_chunk_bounded(merged, output_batch_budget)
+                    .await?;
+                maybe_trim_allocator_after_wide_chunk(
+                    chunk_bytes.max(chunk_live_bytes),
+                    output_batch_budget,
+                );
+                indices.clear();
+                matched_rows.clear();
+                local_patch_source = None;
+                chunk_start = $end_row;
+            }};
+        }
+
+        let lhs_col_indices: Vec<usize> = (0..original_payload.num_columns()).collect();
+        let rhs_col_indices: Vec<usize> = (1..=original_payload.num_columns()).collect();
+
+        for row_index in 0..live_rows {
+            if original_addresses.is_null(row_index) {
+                return Err(Error::internal(format!(
+                    "Updater address is null at row {row_index}"
+                )));
+            }
+            let original_value = original_addresses.value(row_index);
+            let original_address = RowAddress::from(original_value);
+            if original_address.fragment_id() != self.fragment_id {
+                return Err(Error::internal(format!(
+                    "Updater address {original_address} belongs to fragment {}, expected fragment {}",
+                    original_address.fragment_id(),
+                    self.fragment_id
+                )));
+            }
+            if let Some(previous) = self.last_original_address
+                && original_value <= previous
+            {
+                return Err(Error::internal(format!(
+                    "Updater addresses must be strictly increasing: {original_value} follows {previous}"
+                )));
+            }
+            self.last_original_address = Some(original_value);
+
+            let cur_offset = original_address.row_offset();
+            let gap = prev_offset
+                .map(|prev| cur_offset.saturating_sub(prev.saturating_add(1)) as usize)
+                .unwrap_or(0);
+
+            // Check whether current patch matches this live row.
+            let is_match = if let Some(patch_batch) = self.current_batch.as_ref() {
+                let patch_addresses = patch_batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or_else(|| {
+                        Error::internal(format!(
+                            "Sorted patch column '{ROW_ADDR}' must be a UInt64 array"
+                        ))
+                    })?;
+                let patch_value = patch_addresses.value(self.current_position);
+                if patch_value < original_value {
+                    return Err(Error::internal(format!(
+                        "Sorted patch address {} precedes the current live fragment row {}",
+                        RowAddress::from(patch_value),
+                        original_address
+                    )));
+                }
+                patch_value == original_value
+            } else {
+                false
+            };
+
+            let row_bytes = merged_output_row_bytes(
+                &original_payload,
+                &lhs_col_indices,
+                row_index,
+                is_match.then(|| {
+                    (
+                        self.current_batch.as_ref().unwrap(),
+                        rhs_col_indices.as_slice(),
+                        self.current_position,
+                    )
+                }),
+                self.skip_null,
+            );
+
+            let flush_for_unknown_gap = gap > 0 && cached_blank_row_bytes.is_none();
+            let est_blank_bytes = cached_blank_row_bytes.unwrap_or(0);
+            let next_inter_deleted = chunk_inter_deleted.saturating_add(gap);
+            let next_live_bytes = chunk_live_bytes.saturating_add(row_bytes);
+            let next_total_bytes =
+                next_live_bytes.saturating_add(next_inter_deleted.saturating_mul(est_blank_bytes));
+
+            if !indices.is_empty()
+                && (flush_for_unknown_gap || next_total_bytes > output_batch_budget)
+            {
+                flush_chunk!(row_index);
+                chunk_live_bytes = row_bytes;
+                chunk_inter_deleted = 0;
+            } else {
+                chunk_live_bytes = next_live_bytes;
+                chunk_inter_deleted = next_inter_deleted;
+            }
+            prev_offset = Some(cur_offset);
+
+            if !is_match {
+                indices.push((0, row_index - chunk_start));
+                matched_rows.push(false);
+            } else {
+                let patch_batch = self.current_batch.as_ref().unwrap();
+                let source_index = match local_patch_source {
+                    Some((batch_id, source_index)) if batch_id == self.current_batch_id => {
+                        source_index
+                    }
+                    _ => {
+                        let payload_indices = (1..patch_batch.num_columns()).collect::<Vec<_>>();
+                        let payload = patch_batch.project(&payload_indices)?;
+                        patch_sources.push(payload);
+                        // Offset by +1 because source 0 is `original_payload.slice(...)`.
+                        let source_index = patch_sources.len();
+                        local_patch_source = Some((self.current_batch_id, source_index));
+                        source_index
+                    }
+                };
+                indices.push((source_index, self.current_position));
+                matched_rows.push(true);
+                matched_offsets.insert(cur_offset);
+                self.current_position += 1;
+                if self.current_position == patch_batch.num_rows() {
+                    self.load_next_batch().await?;
+                    local_patch_source = None;
+                }
+            }
+        }
+
+        if !indices.is_empty() {
+            flush_chunk!(live_rows);
+            let _ = (&local_patch_source, chunk_start);
+        }
+        updater.finish_batch_chunks(output_batch_budget).await?;
+        Ok(())
     }
 
     fn ensure_exhausted(&self) -> Result<()> {
@@ -1570,1740 +2416,4 @@ fn finalize_update(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-    use std::io;
-    use std::sync::Mutex;
-
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::{Int32Type, UInt64Type};
-    use arrow_array::{
-        ArrayRef, Int32Array, Int64Array, LargeBinaryArray, ListArray, StringArray, record_batch,
-    };
-    use arrow_schema::{ArrowError, Field, Fields};
-    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-    use futures::TryStreamExt;
-    use lance_arrow::ARROW_EXT_NAME_KEY;
-    use lance_arrow::json::ARROW_JSON_EXT_NAME;
-    use lance_core::ROW_LAST_UPDATED_AT_VERSION;
-    use lance_core::utils::tempfile::TempStrDir;
-    use lance_file::version::LanceFileVersion;
-    use lance_table::format::RowIdMeta;
-    use lance_table::rowids::{RowIdSequence, write_row_ids};
-    use rstest::rstest;
-
-    use super::*;
-    use crate::{BlobArrayBuilder, Dataset, blob_field, dataset::WriteParams};
-
-    fn reader(
-        schema: SchemaRef,
-        batches: Vec<std::result::Result<RecordBatch, ArrowError>>,
-    ) -> Box<dyn RecordBatchReader + Send> {
-        Box::new(RecordBatchIterator::new(batches, schema))
-    }
-
-    fn stream_from_batches(
-        schema: SchemaRef,
-        batches: Vec<RecordBatch>,
-    ) -> SendableRecordBatchStream {
-        Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            stream::iter(batches.into_iter().map(Ok)),
-        ))
-    }
-
-    fn options(max_hash_rows: usize, max_hash_bytes: usize) -> UpdateColumnsOptions {
-        UpdateColumnsOptions {
-            max_hash_rows,
-            max_hash_bytes,
-            ..Default::default()
-        }
-    }
-
-    fn update_batch<const N: usize>(keys: [i32; N], values: [Option<i32>; N]) -> RecordBatch {
-        RecordBatch::try_new(
-            Arc::new(ArrowSchema::new(vec![
-                Field::new("key", DataType::Int32, true),
-                Field::new("value", DataType::Int32, true),
-            ])),
-            vec![
-                Arc::new(Int32Array::from(keys.to_vec())),
-                Arc::new(Int32Array::from(values.to_vec())),
-            ],
-        )
-        .unwrap()
-    }
-
-    fn list_batch(keys: Vec<i32>, is_update: bool) -> RecordBatch {
-        const VALUES_PER_ROW: usize = 128;
-        let lists = ListArray::from_iter_primitive::<Int32Type, _, _>(keys.iter().map(|key| {
-            let value = if is_update { *key } else { -1 };
-            Some((0..VALUES_PER_ROW).map(|_| Some(value)).collect::<Vec<_>>())
-        }));
-        let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("key", DataType::Int32, false),
-            Field::new("payload", lists.data_type().clone(), true),
-        ]));
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int32Array::from(keys)) as ArrayRef,
-                Arc::new(lists),
-            ],
-        )
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_prepare_rhs_limits_and_empty_batches() {
-        let defaults = UpdateColumnsOptions::default();
-        assert_eq!(defaults.max_hash_rows, 250_000);
-        assert_eq!(defaults.max_hash_bytes, 1024 * 1024 * 1024);
-
-        let batch = record_batch!(("key", Int32, [1, 2]), ("value", Int32, [10, 20])).unwrap();
-        let schema = batch.schema();
-
-        let prepared = prepare_rhs(
-            reader(schema.clone(), vec![Ok(batch.clone())]),
-            "key",
-            &options(2, usize::MAX),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            prepared,
-            PreparedRhs::InMemory(batches, stats)
-                if batches.len() == 1
-                    && stats.rows_at_selection == 2
-                    && stats.estimated_bytes_at_selection > 0
-        ));
-
-        let prepared = prepare_rhs(
-            reader(schema.clone(), vec![Ok(batch.clone())]),
-            "key",
-            &options(1, usize::MAX),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            prepared,
-            PreparedRhs::External(_, stats)
-                if stats.rows_at_selection == 2
-                    && stats.estimated_bytes_at_selection > 0
-        ));
-
-        let prepared = prepare_rhs(
-            reader(schema.clone(), vec![Ok(batch)]),
-            "key",
-            &options(usize::MAX, 1),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            prepared,
-            PreparedRhs::External(_, stats)
-                if stats.rows_at_selection == 2
-                    && stats.estimated_bytes_at_selection > 1
-        ));
-
-        let prepared = prepare_rhs(reader(schema.clone(), vec![]), "key", &options(1, 1))
-            .await
-            .unwrap();
-        assert!(matches!(
-            prepared,
-            PreparedRhs::Empty(RhsPreparationStats {
-                rows_at_selection: 0,
-                estimated_bytes_at_selection: 0
-            })
-        ));
-
-        let empty = RecordBatch::new_empty(schema.clone());
-        let prepared = prepare_rhs(
-            reader(schema, vec![Ok(empty)]),
-            "key",
-            &options(1, usize::MAX),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            prepared,
-            PreparedRhs::Empty(RhsPreparationStats {
-                rows_at_selection: 0,
-                estimated_bytes_at_selection: 0
-            })
-        ));
-    }
-
-    #[test]
-    fn test_record_strategy_selection() {
-        let mut counts = ExecutionSummaryCounts::default();
-        record_strategy_selection(
-            &mut counts,
-            "sort_merge",
-            RhsPreparationStats {
-                rows_at_selection: 1_003_520,
-                estimated_bytes_at_selection: 96_337_920,
-            },
-        );
-
-        assert_eq!(counts.all_counts["update_join_strategy_sort_merge"], 1);
-        assert_eq!(
-            counts.all_counts["update_join_rhs_rows_at_selection"],
-            1_003_520
-        );
-        assert_eq!(
-            counts.all_counts["update_join_rhs_estimated_bytes_at_selection"],
-            96_337_920
-        );
-    }
-
-    #[test]
-    fn test_external_input_batch_cap_tracks_pool_size() {
-        const MIB: usize = 1024 * 1024;
-
-        assert_eq!(external_input_batch_cap(150 * MIB), 150 * MIB / 8);
-        assert_eq!(external_input_batch_cap(200 * MIB), 25 * MIB);
-        assert_eq!(external_input_batch_cap(0), 1);
-    }
-
-    #[test]
-    fn test_external_execution_defaults_and_explicit_pool() {
-        const MIB: u64 = 1024 * 1024;
-
-        let defaults = UpdateColumnsOptions::from_public(
-            UpdateJoinOptions::default().with_strategy(UpdateJoinStrategy::SortMerge),
-        );
-        assert_eq!(defaults.execution_batch_size, 256);
-        assert_eq!(defaults.execution_options.batch_size, Some(256));
-        assert_eq!(defaults.execution_options.mem_pool_size, Some(256 * MIB));
-
-        let configured = UpdateColumnsOptions::from_public(
-            UpdateJoinOptions::default()
-                .with_strategy(UpdateJoinStrategy::SortMerge)
-                .with_external_memory_pool_bytes(384 * MIB),
-        );
-        assert_eq!(configured.execution_options.mem_pool_size, Some(384 * MIB));
-    }
-
-    #[tokio::test]
-    async fn test_explicit_strategy_overrides_auto_thresholds() {
-        let batch = record_batch!(("key", Int32, [1, 2]), ("value", Int32, [10, 20])).unwrap();
-        let schema = batch.schema();
-
-        let mut force_hash = options(0, 0);
-        force_hash.strategy = UpdateJoinStrategy::Hash;
-        let prepared = prepare_rhs(
-            reader(schema.clone(), vec![Ok(batch.clone())]),
-            "key",
-            &force_hash,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(prepared, PreparedRhs::InMemory(_, _)));
-
-        let mut force_sort_merge = options(usize::MAX, usize::MAX);
-        force_sort_merge.strategy = UpdateJoinStrategy::SortMerge;
-        let prepared = prepare_rhs(reader(schema, vec![Ok(batch)]), "key", &force_sort_merge)
-            .await
-            .unwrap();
-        assert!(matches!(prepared, PreparedRhs::External(_, _)));
-    }
-
-    #[rstest]
-    #[case::no_batches(Vec::new(), false)]
-    #[case::zero_row_batches(vec![RecordBatch::new_empty(update_batch([], []).schema())], false)]
-    #[case::all_null_rows_with_skip_null(vec![update_batch([1, 2], [None, None])], true)]
-    #[tokio::test]
-    async fn test_empty_rhs_is_noop(
-        #[case] update_batches: Vec<RecordBatch>,
-        #[case] skip_null: bool,
-    ) {
-        let test_dir = TempStrDir::default();
-        let input = record_batch!(("key", Int32, [1, 2]), ("value", Int32, [10, 20])).unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
-            test_dir.as_ref(),
-            None,
-        )
-        .await
-        .unwrap();
-        let update_schema = input.schema();
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let original_fragment = fragment.metadata().clone();
-
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(update_schema, update_batches.into_iter().map(Ok).collect()),
-            "key",
-            "key",
-            UpdateColumnsOptions {
-                skip_null,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(result.fragment, original_fragment);
-        assert!(result.fields_modified.is_empty());
-        assert!(result.matched_offsets.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_external_rhs_replays_prefetch_before_remainder_error() {
-        let batch = record_batch!(("key", Int32, [1]), ("value", Int32, [10])).unwrap();
-        let schema = batch.schema();
-        let error = ArrowError::ExternalError(Box::new(io::Error::other("remaining input failed")));
-        let prepared = prepare_rhs(
-            reader(schema, vec![Ok(batch.clone()), Err(error)]),
-            "key",
-            &options(0, usize::MAX),
-        )
-        .await
-        .unwrap();
-        let PreparedRhs::External(mut replayed, _) = prepared else {
-            panic!("row limit should select external preparation");
-        };
-        assert_eq!(replayed.next().await.unwrap().unwrap(), batch);
-        let error = replayed.next().await.unwrap().unwrap_err();
-        assert!(error.to_string().contains("remaining input failed"));
-    }
-
-    #[tokio::test]
-    async fn test_deduplicate_across_batches_with_null_payloads() {
-        let first = record_batch!(
-            ("key", Int32, [None, None, Some(1), Some(1)]),
-            ("value", Int32, [Some(10), None, None, Some(11)])
-        )
-        .unwrap();
-        let second = record_batch!(
-            ("key", Int32, [Some(1), Some(2), Some(2)]),
-            ("value", Int32, [Some(12), Some(20), Some(21)])
-        )
-        .unwrap();
-        let schema = first.schema();
-        let deduplicated = deduplicate_sorted_stream(
-            stream_from_batches(schema.clone(), vec![first, second]),
-            "key",
-        )
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-        let result = arrow::compute::concat_batches(&schema, &deduplicated).unwrap();
-        assert_eq!(
-            result.column_by_name("key").unwrap().as_ref(),
-            &Int32Array::from(vec![None, Some(1), Some(2)])
-        );
-        assert_eq!(
-            result.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![Some(10), None, Some(20)])
-        );
-    }
-
-    #[tokio::test]
-    async fn test_patch_cursor_merges_across_batch_boundaries() {
-        let address = |offset| u64::from(RowAddress::new_from_parts(7, offset));
-        let first_patch = record_batch!(
-            (ROW_ADDR, UInt64, [address(1), address(3)]),
-            ("value", Int32, [101, 103])
-        )
-        .unwrap();
-        let second_patch =
-            record_batch!((ROW_ADDR, UInt64, [address(4)]), ("value", Int32, [104])).unwrap();
-        let patch_schema = first_patch.schema();
-        let mut cursor = SortedPatchCursor::try_new(
-            stream_from_batches(patch_schema, vec![first_patch, second_patch]),
-            7,
-            false,
-        )
-        .await
-        .unwrap();
-        let first_original = record_batch!(
-            ("value", Int32, [10, 11, 12]),
-            (ROW_ADDR, UInt64, [address(0), address(1), address(2)])
-        )
-        .unwrap();
-        let second_original = record_batch!(
-            ("value", Int32, [13, 14, 15]),
-            (ROW_ADDR, UInt64, [address(3), address(4), address(5)])
-        )
-        .unwrap();
-        let mut matched = RoaringBitmap::new();
-        let (first, first_matched, _) = cursor
-            .merge_batch(&first_original, &mut matched)
-            .await
-            .unwrap();
-        let (second, second_matched, _) = cursor
-            .merge_batch(&second_original, &mut matched)
-            .await
-            .unwrap();
-        cursor.ensure_exhausted().unwrap();
-        assert_eq!(first_matched, vec![false, true, false]);
-        assert_eq!(second_matched, vec![true, true, false]);
-        assert_eq!(
-            first.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![10, 101, 12])
-        );
-        assert_eq!(
-            second.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![103, 104, 15])
-        );
-        assert_eq!(matched.iter().collect::<Vec<_>>(), vec![1, 3, 4]);
-    }
-
-    #[tokio::test]
-    async fn test_patch_cursor_rejects_invalid_addresses() {
-        let address =
-            |fragment_id, offset| u64::from(RowAddress::new_from_parts(fragment_id, offset));
-        let duplicate = record_batch!(
-            (ROW_ADDR, UInt64, [address(7, 1), address(7, 1)]),
-            ("value", Int32, [10, 11])
-        )
-        .unwrap();
-        let Err(error) = SortedPatchCursor::try_new(
-            stream_from_batches(duplicate.schema(), vec![duplicate]),
-            7,
-            false,
-        )
-        .await
-        else {
-            panic!("duplicate patch addresses should fail");
-        };
-        assert!(error.to_string().contains("duplicate address"));
-
-        let wrong_fragment =
-            record_batch!((ROW_ADDR, UInt64, [address(8, 1)]), ("value", Int32, [10])).unwrap();
-        let Err(error) = SortedPatchCursor::try_new(
-            stream_from_batches(wrong_fragment.schema(), vec![wrong_fragment]),
-            7,
-            false,
-        )
-        .await
-        else {
-            panic!("wrong-fragment patch addresses should fail");
-        };
-        assert!(error.to_string().contains("expected fragment 7"));
-
-        let nullable_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new(ROW_ADDR, DataType::UInt64, true),
-            Field::new("value", DataType::Int32, true),
-        ]));
-        let null_address = RecordBatch::try_new(
-            nullable_schema.clone(),
-            vec![
-                Arc::new(UInt64Array::from(vec![None])),
-                Arc::new(Int32Array::from(vec![10])),
-            ],
-        )
-        .unwrap();
-        let Err(error) = SortedPatchCursor::try_new(
-            stream_from_batches(nullable_schema, vec![null_address]),
-            7,
-            false,
-        )
-        .await
-        else {
-            panic!("null patch addresses should fail");
-        };
-        assert!(error.to_string().contains("address is null"));
-
-        let out_of_order = record_batch!(
-            (ROW_ADDR, UInt64, [address(7, 2), address(7, 1)]),
-            ("value", Int32, [20, 10])
-        )
-        .unwrap();
-        let Err(error) = SortedPatchCursor::try_new(
-            stream_from_batches(out_of_order.schema(), vec![out_of_order]),
-            7,
-            false,
-        )
-        .await
-        else {
-            panic!("out-of-order patch addresses should fail");
-        };
-        assert!(error.to_string().contains("out of order"));
-    }
-
-    #[tokio::test]
-    async fn test_patch_cursor_rejects_preceding_and_leftover_patches() {
-        let address = |offset| u64::from(RowAddress::new_from_parts(7, offset));
-        let patch = record_batch!(
-            (ROW_ADDR, UInt64, [address(0), address(2)]),
-            ("value", Int32, [100, 102])
-        )
-        .unwrap();
-        let mut cursor =
-            SortedPatchCursor::try_new(stream_from_batches(patch.schema(), vec![patch]), 7, false)
-                .await
-                .unwrap();
-        let original =
-            record_batch!(("value", Int32, [11]), (ROW_ADDR, UInt64, [address(1)])).unwrap();
-        let error = cursor
-            .merge_batch(&original, &mut RoaringBitmap::new())
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("precedes the current live"));
-
-        let patch =
-            record_batch!((ROW_ADDR, UInt64, [address(2)]), ("value", Int32, [102])).unwrap();
-        let cursor =
-            SortedPatchCursor::try_new(stream_from_batches(patch.schema(), vec![patch]), 7, false)
-                .await
-                .unwrap();
-        let error = cursor.ensure_exhausted().unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("after the updater was exhausted")
-        );
-    }
-
-    #[rstest]
-    #[case::legacy(LanceFileVersion::Legacy)]
-    #[case::current(LanceFileVersion::Stable)]
-    #[tokio::test]
-    async fn test_hash_and_external_updates_match_for_unsorted_keys(
-        #[case] file_version: LanceFileVersion,
-    ) {
-        let test_dir = TempStrDir::default();
-        let input = record_batch!(
-            ("key", Int32, [4, 1, 3, 1, 2]),
-            ("value", Int32, [40, 10, 30, 11, 20])
-        )
-        .unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
-            test_dir.as_ref(),
-            Some(WriteParams {
-                data_storage_version: Some(file_version),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        let first_update =
-            record_batch!(("rhs_key", Int32, [3, 1]), ("value", Int32, [300, 100])).unwrap();
-        let second_update =
-            record_batch!(("rhs_key", Int32, [4, 2]), ("value", Int32, [400, 200])).unwrap();
-        let update_schema = first_update.schema();
-
-        let run = |mut fragment: FileFragment, options| {
-            let update_schema = update_schema.clone();
-            let first_update = first_update.clone();
-            let second_update = second_update.clone();
-            async move {
-                update_columns_with_options(
-                    &mut fragment,
-                    reader(update_schema, vec![Ok(first_update), Ok(second_update)]),
-                    "key",
-                    "rhs_key",
-                    options,
-                )
-                .await
-                .unwrap()
-            }
-        };
-        let hash_result = run(
-            dataset.get_fragment(0).unwrap(),
-            options(usize::MAX, usize::MAX),
-        )
-        .await;
-        let external_result = run(dataset.get_fragment(0).unwrap(), options(0, usize::MAX)).await;
-        assert_eq!(
-            hash_result.matched_offsets.iter().collect::<Vec<_>>(),
-            vec![0, 1, 2, 3, 4]
-        );
-        assert_eq!(hash_result.matched_offsets, external_result.matched_offsets);
-
-        let hash_fragment = FileFragment::new(Arc::new(dataset.clone()), hash_result.fragment);
-        let external_fragment =
-            FileFragment::new(Arc::new(dataset.clone()), external_result.fragment);
-        let hash_batch = hash_fragment.scan().try_into_batch().await.unwrap();
-        let external_batch = external_fragment.scan().try_into_batch().await.unwrap();
-        assert_eq!(hash_batch, external_batch);
-        assert_eq!(
-            external_batch.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![400, 100, 300, 100, 200])
-        );
-    }
-
-    #[rstest]
-    #[case::hash(false)]
-    #[case::external(true)]
-    #[tokio::test]
-    async fn test_update_preserves_blob_v2_fallback_values(#[case] is_external: bool) {
-        let test_dir = TempStrDir::default();
-        let mut original_blobs = BlobArrayBuilder::new(3);
-        original_blobs.push_bytes(b"one").unwrap();
-        original_blobs.push_bytes(b"two").unwrap();
-        original_blobs.push_null().unwrap();
-        let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("key", DataType::Int32, false),
-            blob_field("payload", true),
-        ]));
-        let input = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int32Array::from(vec![1, 2, 3])),
-                original_blobs.finish().unwrap(),
-            ],
-        )
-        .unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input)], schema),
-            test_dir.as_ref(),
-            Some(WriteParams {
-                data_storage_version: Some(LanceFileVersion::V2_2),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-
-        let mut updated_blob = BlobArrayBuilder::new(1);
-        updated_blob.push_bytes(b"NEW").unwrap();
-        let update_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("key", DataType::Int32, false),
-            blob_field("payload", true),
-        ]));
-        let update = RecordBatch::try_new(
-            update_schema.clone(),
-            vec![
-                Arc::new(Int32Array::from(vec![2])),
-                updated_blob.finish().unwrap(),
-            ],
-        )
-        .unwrap();
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(update_schema, vec![Ok(update)]),
-            "key",
-            "key",
-            if is_external {
-                options(0, usize::MAX)
-            } else {
-                options(usize::MAX, usize::MAX)
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.matched_offsets.iter().collect::<Vec<_>>(), vec![1]);
-        let fragment_id = result.fragment.id;
-        let updated_dataset = Dataset::commit(
-            test_dir.as_ref(),
-            crate::dataset::transaction::Operation::Update {
-                removed_fragment_ids: vec![],
-                updated_fragments: vec![result.fragment],
-                new_fragments: vec![],
-                fields_modified: result.fields_modified,
-                compacted_sstables: vec![],
-                fields_for_preserving_frag_bitmap: vec![],
-                update_mode: Some(crate::dataset::transaction::UpdateMode::RewriteColumns),
-                inserted_rows_filter: None,
-                mem_wal_dir_id: None,
-                updated_fragment_offsets: Some(
-                    crate::dataset::transaction::UpdatedFragmentOffsets(HashMap::from([(
-                        fragment_id,
-                        result.matched_offsets,
-                    )])),
-                ),
-            },
-            Some(dataset.version().version),
-            None,
-            None,
-            Default::default(),
-            true,
-        )
-        .await
-        .unwrap();
-        let mut scanner = updated_dataset.scan();
-        scanner.blob_handling(BlobHandling::AllBinary);
-        let batch = scanner.try_into_batch().await.unwrap();
-        let payload = batch
-            .column_by_name("payload")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .unwrap();
-        assert_eq!(payload.value(0), b"one");
-        assert_eq!(payload.value(1), b"NEW");
-        assert!(payload.is_null(2));
-    }
-
-    #[rstest]
-    #[case::hash(false)]
-    #[case::external(true)]
-    #[tokio::test]
-    async fn test_duplicate_rhs_keys_are_applied_consistently(#[case] is_external: bool) {
-        let test_dir = TempStrDir::default();
-        let input = record_batch!(
-            ("key", Int32, [2, 1, 2, 1]),
-            ("value", Int32, [-1, -1, -1, -1])
-        )
-        .unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
-            test_dir.as_ref(),
-            None,
-        )
-        .await
-        .unwrap();
-        let first_update =
-            record_batch!(("rhs_key", Int32, [1, 2]), ("value", Int32, [100, 200])).unwrap();
-        let second_update =
-            record_batch!(("rhs_key", Int32, [2, 1]), ("value", Int32, [201, 101])).unwrap();
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(
-                first_update.schema(),
-                vec![Ok(first_update), Ok(second_update)],
-            ),
-            "key",
-            "rhs_key",
-            if is_external {
-                options(0, usize::MAX)
-            } else {
-                options(usize::MAX, usize::MAX)
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            result.matched_offsets.iter().collect::<Vec<_>>(),
-            vec![0, 1, 2, 3]
-        );
-
-        let updated_fragment = FileFragment::new(Arc::new(dataset), result.fragment);
-        let batch = updated_fragment.scan().try_into_batch().await.unwrap();
-        let values = batch
-            .column_by_name("value")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        assert_eq!(values.value(0), values.value(2));
-        assert_eq!(values.value(1), values.value(3));
-        assert!([200, 201].contains(&values.value(0)));
-        assert!([100, 101].contains(&values.value(1)));
-    }
-
-    #[rstest]
-    #[case::hash(false)]
-    #[case::external(true)]
-    #[tokio::test]
-    async fn test_join_key_can_also_be_an_updated_column(#[case] is_external: bool) {
-        let test_dir = TempStrDir::default();
-        let input = record_batch!(("key", Int32, [1, 2]), ("value", Int32, [10, 20])).unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
-            test_dir.as_ref(),
-            None,
-        )
-        .await
-        .unwrap();
-        let update = record_batch!(
-            ("rhs_key", Int32, [2, 1]),
-            ("key", Int32, [22, 11]),
-            ("value", Int32, [200, 100])
-        )
-        .unwrap();
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(update.schema(), vec![Ok(update)]),
-            "key",
-            "rhs_key",
-            if is_external {
-                options(0, usize::MAX)
-            } else {
-                options(usize::MAX, usize::MAX)
-            },
-        )
-        .await
-        .unwrap();
-        let updated_fragment = FileFragment::new(Arc::new(dataset), result.fragment);
-        let batch = updated_fragment.scan().try_into_batch().await.unwrap();
-        assert_eq!(
-            batch.column_by_name("key").unwrap().as_ref(),
-            &Int32Array::from(vec![11, 22])
-        );
-        assert_eq!(
-            batch.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![100, 200])
-        );
-    }
-
-    fn point_fields() -> Fields {
-        Fields::from(vec![
-            Field::new("x", DataType::Int32, true),
-            Field::new("y", DataType::Int32, true),
-        ])
-    }
-
-    fn points(xs: Vec<Option<i32>>, ys: Vec<Option<i32>>, validity: Vec<bool>) -> ArrayRef {
-        Arc::new(StructArray::new(
-            point_fields(),
-            vec![
-                Arc::new(Int32Array::from(xs)),
-                Arc::new(Int32Array::from(ys)),
-            ],
-            Some(validity.into()),
-        ))
-    }
-
-    async fn row_last_updated_versions(dataset: &Dataset) -> Vec<u64> {
-        let mut scanner = dataset.scan();
-        scanner.project(&[ROW_LAST_UPDATED_AT_VERSION]).unwrap();
-        let batch = scanner.try_into_batch().await.unwrap();
-        batch[ROW_LAST_UPDATED_AT_VERSION]
-            .as_primitive::<UInt64Type>()
-            .values()
-            .to_vec()
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_update_skip_null(
-        #[values(false, true)] is_external: bool,
-        #[values(false, true)] skip_null: bool,
-    ) {
-        let test_dir = TempStrDir::default();
-        let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("key", DataType::Int32, false),
-            Field::new("name", DataType::Utf8, true),
-            Field::new("point", DataType::Struct(point_fields()), true),
-        ]));
-        // Fragment 0 holds keys 0..4 and fragment 1 keys 4..8; only fragment 0 is updated.
-        let input = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int32Array::from_iter_values(0..8)),
-                Arc::new(StringArray::from_iter_values(
-                    (0..8).map(|i| format!("old{i}")),
-                )),
-                points(
-                    (0..8).map(Some).collect(),
-                    (0..8).map(Some).collect(),
-                    vec![true; 8],
-                ),
-            ],
-        )
-        .unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input)], schema.clone()),
-            test_dir.as_ref(),
-            Some(WriteParams {
-                max_rows_per_file: 4,
-                enable_stable_row_ids: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        let original_versions = row_last_updated_versions(&dataset).await;
-
-        // Key 0: null name, non-null point with a null child. Key 1: new name, top-level null
-        // point. Key 2 (second batch): every updated column is null. Key 3 is not in the stream.
-        let first_update = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int32Array::from(vec![1, 0])),
-                Arc::new(StringArray::from(vec![Some("new1"), None])),
-                points(vec![None, Some(10)], vec![None, None], vec![false, true]),
-            ],
-        )
-        .unwrap();
-        let second_update = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int32Array::from(vec![2])),
-                Arc::new(StringArray::from(vec![None::<&str>])),
-                points(vec![None], vec![None], vec![false]),
-            ],
-        )
-        .unwrap();
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(schema, vec![Ok(first_update), Ok(second_update)]),
-            "key",
-            "key",
-            UpdateColumnsOptions {
-                skip_null,
-                ..if is_external {
-                    options(0, usize::MAX)
-                } else {
-                    options(usize::MAX, usize::MAX)
-                }
-            },
-        )
-        .await
-        .unwrap();
-        let expected_matched: &[u32] = if skip_null { &[0, 1] } else { &[0, 1, 2] };
-        assert_eq!(
-            result.matched_offsets.iter().collect::<Vec<_>>(),
-            expected_matched
-        );
-
-        let fragment_id = result.fragment.id;
-        let dataset = Dataset::commit(
-            test_dir.as_ref(),
-            crate::dataset::transaction::Operation::Update {
-                removed_fragment_ids: vec![],
-                updated_fragments: vec![result.fragment],
-                new_fragments: vec![],
-                fields_modified: result.fields_modified,
-                compacted_sstables: vec![],
-                fields_for_preserving_frag_bitmap: vec![],
-                update_mode: Some(crate::dataset::transaction::UpdateMode::RewriteColumns),
-                inserted_rows_filter: None,
-                mem_wal_dir_id: None,
-                updated_fragment_offsets: Some(
-                    crate::dataset::transaction::UpdatedFragmentOffsets(HashMap::from([(
-                        fragment_id,
-                        result.matched_offsets,
-                    )])),
-                ),
-            },
-            Some(dataset.version().version),
-            None,
-            None,
-            Default::default(),
-            true,
-        )
-        .await
-        .unwrap();
-
-        let mut expected_versions = original_versions;
-        for &offset in expected_matched {
-            expected_versions[offset as usize] = dataset.version().version;
-        }
-        assert_eq!(row_last_updated_versions(&dataset).await, expected_versions);
-
-        let batch = dataset.scan().try_into_batch().await.unwrap();
-        let (name_0, name_2) = if skip_null {
-            (Some("old0"), Some("old2"))
-        } else {
-            (None, None)
-        };
-        assert_eq!(
-            batch["name"].as_ref(),
-            &StringArray::from(vec![
-                name_0,
-                Some("new1"),
-                name_2,
-                Some("old3"),
-                Some("old4"),
-                Some("old5"),
-                Some("old6"),
-                Some("old7"),
-            ])
-        );
-        // A non-null struct replaces the old one as a whole, null children included.
-        let tail = (3..8).map(Some);
-        let expected_point = if skip_null {
-            points(
-                [Some(10), Some(1), Some(2)]
-                    .into_iter()
-                    .chain(tail.clone())
-                    .collect(),
-                [None, Some(1), Some(2)].into_iter().chain(tail).collect(),
-                vec![true; 8],
-            )
-        } else {
-            let mut validity = vec![true; 8];
-            validity[1] = false;
-            validity[2] = false;
-            points(
-                [Some(10), None, None]
-                    .into_iter()
-                    .chain(tail.clone())
-                    .collect(),
-                [None, None, None].into_iter().chain(tail).collect(),
-                validity,
-            )
-        };
-        assert_eq!(batch["point"].as_ref(), expected_point.as_ref());
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_skip_null_validates_only_updated_blob_references(
-        #[values(false, true)] is_external: bool,
-    ) {
-        let test_dir = TempStrDir::default();
-        let external_dir = TempStrDir::default();
-        let outside_uri = |name: &str| {
-            let path = std::path::Path::new(external_dir.as_ref()).join(name);
-            std::fs::write(&path, name.as_bytes()).unwrap();
-            format!("file://{}", path.display())
-        };
-        let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("key", DataType::Int32, false),
-            Field::new("value", DataType::Int32, true),
-            blob_field("payload", true),
-        ]));
-        // Row 0 references a file outside the registered bases, admitted when it was written.
-        let mut original_blobs = BlobArrayBuilder::new(2);
-        original_blobs.push_uri(outside_uri("admitted")).unwrap();
-        original_blobs.push_bytes(b"inline").unwrap();
-        let input = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int32Array::from(vec![0, 1])),
-                Arc::new(Int32Array::from(vec![0, 1])),
-                original_blobs.finish().unwrap(),
-            ],
-        )
-        .unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input)], schema.clone()),
-            test_dir.as_ref(),
-            Some(WriteParams {
-                data_storage_version: Some(LanceFileVersion::V2_2),
-                allow_external_blob_outside_bases: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        let update_options = || UpdateColumnsOptions {
-            skip_null: true,
-            ..if is_external {
-                options(0, usize::MAX)
-            } else {
-                options(usize::MAX, usize::MAX)
-            }
-        };
-
-        // A scalar change with a null blob keeps the admitted reference without validating it.
-        let mut retained_blobs = BlobArrayBuilder::new(1);
-        retained_blobs.push_null().unwrap();
-        let retain = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int32Array::from(vec![0])),
-                Arc::new(Int32Array::from(vec![10])),
-                retained_blobs.finish().unwrap(),
-            ],
-        )
-        .unwrap();
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(schema.clone(), vec![Ok(retain)]),
-            "key",
-            "key",
-            update_options(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.matched_offsets.iter().collect::<Vec<_>>(), vec![0]);
-        let dataset = Dataset::commit(
-            test_dir.as_ref(),
-            crate::dataset::transaction::Operation::Update {
-                removed_fragment_ids: vec![],
-                updated_fragments: vec![result.fragment],
-                new_fragments: vec![],
-                fields_modified: result.fields_modified,
-                compacted_sstables: vec![],
-                fields_for_preserving_frag_bitmap: vec![],
-                update_mode: Some(crate::dataset::transaction::UpdateMode::RewriteColumns),
-                inserted_rows_filter: None,
-                mem_wal_dir_id: None,
-                updated_fragment_offsets: None,
-            },
-            Some(dataset.version().version),
-            None,
-            None,
-            Default::default(),
-            true,
-        )
-        .await
-        .unwrap();
-        let mut scanner = dataset.scan();
-        scanner.blob_handling(BlobHandling::AllBinary);
-        let batch = scanner.try_into_batch().await.unwrap();
-        assert_eq!(
-            batch.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![10, 1])
-        );
-        let payload = batch.column_by_name("payload").unwrap().as_binary::<i64>();
-        assert_eq!(payload.value(0), b"admitted");
-        assert_eq!(payload.value(1), b"inline");
-
-        // A newly supplied reference outside the registered bases is still rejected.
-        let mut replacement_blobs = BlobArrayBuilder::new(1);
-        replacement_blobs
-            .push_uri(outside_uri("replacement"))
-            .unwrap();
-        let replace = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int32Array::from(vec![0])),
-                Arc::new(Int32Array::from(vec![20])),
-                replacement_blobs.finish().unwrap(),
-            ],
-        )
-        .unwrap();
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let err = update_columns_with_options(
-            &mut fragment,
-            reader(schema, vec![Ok(replace)]),
-            "key",
-            "key",
-            update_options(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("is outside registered external bases"),
-            "{err}"
-        );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_skip_null_validates_blob_references_per_column(
-        #[values(false, true)] is_external: bool,
-    ) {
-        let test_dir = TempStrDir::default();
-        let external_dir = TempStrDir::default();
-        let outside_uri = |name: &str| {
-            let path = std::path::Path::new(external_dir.as_ref()).join(name);
-            std::fs::write(&path, name.as_bytes()).unwrap();
-            format!("file://{}", path.display())
-        };
-        let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("key", DataType::Int32, false),
-            blob_field("a", true),
-            blob_field("b", true),
-        ]));
-        let blobs = |values: [Blob; 2]| {
-            let mut builder = BlobArrayBuilder::new(2);
-            for value in values {
-                match value {
-                    Blob::Null => builder.push_null().unwrap(),
-                    Blob::Bytes(bytes) => builder.push_bytes(bytes).unwrap(),
-                    Blob::Uri(uri) => builder.push_uri(uri).unwrap(),
-                }
-            }
-            builder.finish().unwrap()
-        };
-        // Every stored reference lies outside the registered bases, admitted when it was written.
-        let input = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int32Array::from(vec![0, 1])),
-                blobs([Blob::Uri(outside_uri("a0")), Blob::Uri(outside_uri("a1"))]),
-                blobs([Blob::Uri(outside_uri("b0")), Blob::Uri(outside_uri("b1"))]),
-            ],
-        )
-        .unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input)], schema.clone()),
-            test_dir.as_ref(),
-            Some(WriteParams {
-                data_storage_version: Some(LanceFileVersion::V2_2),
-                allow_external_blob_outside_bases: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        let update = |a: [Blob; 2], b: [Blob; 2]| {
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(Int32Array::from(vec![0, 1])), blobs(a), blobs(b)],
-            )
-            .unwrap();
-            let mut fragment = dataset.get_fragment(0).unwrap();
-            let schema = schema.clone();
-            async move {
-                update_columns_with_options(
-                    &mut fragment,
-                    reader(schema, vec![Ok(batch)]),
-                    "key",
-                    "key",
-                    UpdateColumnsOptions {
-                        skip_null: true,
-                        ..if is_external {
-                            options(0, usize::MAX)
-                        } else {
-                            options(usize::MAX, usize::MAX)
-                        }
-                    },
-                )
-                .await
-            }
-        };
-
-        // Nulls alternate between the columns, so each column keeps a different stored reference.
-        let result = update(
-            [Blob::Null, Blob::Bytes(b"a1-new")],
-            [Blob::Bytes(b"b0-new"), Blob::Null],
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            result.matched_offsets.iter().collect::<Vec<_>>(),
-            vec![0, 1]
-        );
-        let updated = Dataset::commit(
-            test_dir.as_ref(),
-            crate::dataset::transaction::Operation::Update {
-                removed_fragment_ids: vec![],
-                updated_fragments: vec![result.fragment],
-                new_fragments: vec![],
-                fields_modified: result.fields_modified,
-                compacted_sstables: vec![],
-                fields_for_preserving_frag_bitmap: vec![],
-                update_mode: Some(crate::dataset::transaction::UpdateMode::RewriteColumns),
-                inserted_rows_filter: None,
-                mem_wal_dir_id: None,
-                updated_fragment_offsets: None,
-            },
-            Some(dataset.version().version),
-            None,
-            None,
-            Default::default(),
-            true,
-        )
-        .await
-        .unwrap();
-        let mut scanner = updated.scan();
-        scanner.blob_handling(BlobHandling::AllBinary);
-        let batch = scanner.try_into_batch().await.unwrap();
-        let a = batch.column_by_name("a").unwrap().as_binary::<i64>();
-        let b = batch.column_by_name("b").unwrap().as_binary::<i64>();
-        assert_eq!((a.value(0), a.value(1)), (&b"a0"[..], &b"a1-new"[..]));
-        assert_eq!((b.value(0), b.value(1)), (&b"b0-new"[..], &b"b1"[..]));
-
-        // In the same column, a retained reference passes while a new one outside the registered
-        // bases is still rejected.
-        let err = update(
-            [Blob::Null, Blob::Uri(outside_uri("a1-replacement"))],
-            [Blob::Bytes(b"b0-new"), Blob::Null],
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("is outside registered external bases"),
-            "{err}"
-        );
-    }
-
-    enum Blob {
-        Null,
-        Bytes(&'static [u8]),
-        Uri(String),
-    }
-
-    #[tokio::test]
-    async fn test_external_update_offsets_are_fragment_local() {
-        let test_dir = TempStrDir::default();
-        let input = record_batch!(
-            ("key", Int32, [0, 1, 2, 3, 4, 5]),
-            ("value", Int32, [10, 11, 12, 13, 14, 15])
-        )
-        .unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
-            test_dir.as_ref(),
-            Some(WriteParams {
-                max_rows_per_file: 2,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(dataset.get_fragments().len(), 3);
-
-        let update = record_batch!(
-            ("key", Int32, [5, 3, 2, 0]),
-            ("value", Int32, [500, 300, 200, 100])
-        )
-        .unwrap();
-        let mut fragment = dataset.get_fragment(1).unwrap();
-        let original_fragment_id = fragment.metadata().id;
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(update.schema(), vec![Ok(update)]),
-            "key",
-            "key",
-            options(0, usize::MAX),
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.fragment.id, original_fragment_id);
-        assert_eq!(
-            result.matched_offsets.iter().collect::<Vec<_>>(),
-            vec![0, 1]
-        );
-        let updated_fragment = FileFragment::new(Arc::new(dataset), result.fragment);
-        let batch = updated_fragment.scan().try_into_batch().await.unwrap();
-        assert_eq!(
-            batch.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![200, 300])
-        );
-    }
-
-    #[tokio::test]
-    async fn test_external_update_nulls_deletions_and_row_address() {
-        let test_dir = TempStrDir::default();
-        let input = record_batch!(
-            ("key", Int32, [Some(4), None, Some(3), Some(1), Some(2)]),
-            (
-                "value",
-                Int32,
-                [Some(40), Some(10), Some(30), Some(11), Some(20)]
-            )
-        )
-        .unwrap();
-        let mut dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
-            test_dir.as_ref(),
-            None,
-        )
-        .await
-        .unwrap();
-        dataset.delete("key = 3").await.unwrap();
-
-        let update = record_batch!(
-            ("rhs_key", Int32, [None, Some(2), Some(3), Some(9)]),
-            ("value", Int32, [Some(100), None, Some(300), Some(900)])
-        )
-        .unwrap();
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(update.schema(), vec![Ok(update)]),
-            "key",
-            "rhs_key",
-            options(0, usize::MAX),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            result.matched_offsets.iter().collect::<Vec<_>>(),
-            vec![1, 4]
-        );
-        let updated_fragment = FileFragment::new(Arc::new(dataset.clone()), result.fragment);
-        let batch = updated_fragment.scan().try_into_batch().await.unwrap();
-        assert_eq!(
-            batch.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![Some(40), Some(100), Some(11), None])
-        );
-
-        let row_address_update = record_batch!(
-            (
-                ROW_ADDR,
-                UInt64,
-                [
-                    u64::from(RowAddress::new_from_parts(0, 3)),
-                    u64::from(RowAddress::new_from_parts(0, 0))
-                ]
-            ),
-            ("value", Int32, [Some(333), Some(444)])
-        )
-        .unwrap();
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(row_address_update.schema(), vec![Ok(row_address_update)]),
-            ROW_ADDR,
-            ROW_ADDR,
-            options(0, usize::MAX),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            result.matched_offsets.iter().collect::<Vec<_>>(),
-            vec![0, 3]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_external_update_requires_spilling_and_valid_key_types() {
-        let test_dir = TempStrDir::default();
-        let input = record_batch!(("key", Int32, [1]), ("value", Int32, [10])).unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
-            test_dir.as_ref(),
-            None,
-        )
-        .await
-        .unwrap();
-        let update = record_batch!(("key", Int32, [1]), ("value", Int32, [20])).unwrap();
-        let mut no_spill = options(0, usize::MAX);
-        no_spill.execution_options.use_spilling = false;
-        let error = update_columns_with_options(
-            &mut dataset.get_fragment(0).unwrap(),
-            reader(update.schema(), vec![Ok(update)]),
-            "key",
-            "key",
-            no_spill,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("requires DataFusion spill support")
-        );
-
-        let mismatched = record_batch!(("other_key", UInt64, [1]), ("value", Int32, [20])).unwrap();
-        let error = update_columns_with_options(
-            &mut dataset.get_fragment(0).unwrap(),
-            reader(mismatched.schema(), vec![Ok(mismatched)]),
-            "key",
-            "other_key",
-            options(0, usize::MAX),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(error.to_string().contains("left key 'key' has type Int32"));
-        assert!(
-            error
-                .to_string()
-                .contains("right key 'other_key' has type UInt64")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_external_update_non_monotonic_stable_row_ids() {
-        let test_dir = TempStrDir::default();
-        let input = record_batch!(("value", Int32, [0, 1, 2, 3, 4])).unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
-            test_dir.as_ref(),
-            Some(WriteParams {
-                enable_stable_row_ids: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        let stable_row_ids = [50, 10, 40, 20, 30];
-        let sequence = RowIdSequence::from(stable_row_ids.as_slice());
-        let mut metadata = dataset.get_fragment(0).unwrap().metadata().clone();
-        metadata.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
-        let mut fragment = FileFragment::new(Arc::new(dataset.clone()), metadata);
-
-        let update = record_batch!(
-            (ROW_ID, UInt64, [20, 50, 30]),
-            ("value", Int32, [200, 500, 300])
-        )
-        .unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(update.schema(), vec![Ok(update)]),
-            ROW_ID,
-            ROW_ID,
-            options(0, usize::MAX),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            result.matched_offsets.iter().collect::<Vec<_>>(),
-            vec![0, 3, 4]
-        );
-        let updated_fragment = FileFragment::new(Arc::new(dataset), result.fragment);
-        let batch = updated_fragment.scan().try_into_batch().await.unwrap();
-        assert_eq!(
-            batch.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![500, 1, 2, 200, 300])
-        );
-    }
-
-    #[tokio::test]
-    async fn test_external_update_arrow_json_payload() {
-        let test_dir = TempStrDir::default();
-        let mut json_metadata = HashMap::new();
-        json_metadata.insert(
-            ARROW_EXT_NAME_KEY.to_string(),
-            ARROW_JSON_EXT_NAME.to_string(),
-        );
-        let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("key", DataType::Int64, false),
-            Field::new("meta", DataType::Utf8, true).with_metadata(json_metadata.clone()),
-        ]));
-        let input = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int64Array::from(vec![2, 1, 3])),
-                Arc::new(StringArray::from(vec![
-                    r#"{"old":2}"#,
-                    r#"{"old":1}"#,
-                    r#"{"old":3}"#,
-                ])),
-            ],
-        )
-        .unwrap();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input)], schema),
-            test_dir.as_ref(),
-            None,
-        )
-        .await
-        .unwrap();
-        let update_schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("rhs_key", DataType::Int64, false),
-            Field::new("meta", DataType::Utf8, true).with_metadata(json_metadata),
-        ]));
-        let update = RecordBatch::try_new(
-            update_schema.clone(),
-            vec![
-                Arc::new(Int64Array::from(vec![3, 1])),
-                Arc::new(StringArray::from(vec![
-                    r#"{"updated":3}"#,
-                    r#"{"updated":1}"#,
-                ])),
-            ],
-        )
-        .unwrap();
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(update_schema, vec![Ok(update)]),
-            "key",
-            "rhs_key",
-            options(0, usize::MAX),
-        )
-        .await
-        .unwrap();
-        let updated_fragment = FileFragment::new(Arc::new(dataset), result.fragment);
-        let batch = updated_fragment.scan().try_into_batch().await.unwrap();
-        let meta = batch
-            .column_by_name("meta")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        assert_eq!(meta.value(0), r#"{"old":2}"#);
-        assert_eq!(meta.value(1), r#"{"updated":1}"#);
-        assert_eq!(meta.value(2), r#"{"updated":3}"#);
-    }
-
-    #[tokio::test]
-    async fn test_external_update_spills_and_cleans_up() {
-        const ROWS: i32 = 65_536;
-        const MATCHED_ROWS: i32 = 512;
-        const ROWS_PER_BATCH: i32 = 1_024;
-        const MIB: u64 = 1024 * 1024;
-
-        let input_batches = (0..MATCHED_ROWS)
-            .step_by(ROWS_PER_BATCH as usize)
-            .map(|start| {
-                list_batch(
-                    (start..(start + ROWS_PER_BATCH).min(MATCHED_ROWS)).collect(),
-                    false,
-                )
-            })
-            .collect::<Vec<_>>();
-        let input_schema = input_batches[0].schema();
-        let test_dir = TempStrDir::default();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(input_batches.into_iter().map(Ok), input_schema),
-            test_dir.as_ref(),
-            None,
-        )
-        .await
-        .unwrap();
-        let update_batches = (0..ROWS)
-            .step_by(ROWS_PER_BATCH as usize)
-            .map(|start| list_batch((start..start + ROWS_PER_BATCH).rev().collect(), true))
-            .collect::<Vec<_>>();
-        let update_schema = update_batches[0].schema();
-
-        let reported_spills = Arc::new(Mutex::new((0usize, 0usize, 0usize, 0usize, 0usize)));
-        let callback_spills = reported_spills.clone();
-        let execution_options = LanceExecutionOptions {
-            use_spilling: true,
-            mem_pool_size: Some(8 * MIB),
-            max_temp_directory_size: Some(1024 * MIB),
-            batch_size: Some(EXECUTION_BATCH_SIZE),
-            target_partition: Some(1),
-            execution_stats_callback: Some(Arc::new(move |counts| {
-                let mut reported = callback_spills.lock().unwrap();
-                reported.0 += counts.all_counts.get("spill_count").copied().unwrap_or(0);
-                reported.1 += counts.all_counts.get("spilled_bytes").copied().unwrap_or(0);
-                reported.2 += [
-                    "update_join_rhs_payload_materialization_spilled_bytes",
-                    "update_join_rhs_sort_spilled_bytes",
-                    "update_join_rhs_materialization_spilled_bytes",
-                    "update_join_join_pipeline_spilled_bytes",
-                    "update_join_patch_materialization_spilled_bytes",
-                    "update_join_patch_mapping_sort_spilled_bytes",
-                    "update_join_patch_mapping_materialization_spilled_bytes",
-                    "update_join_patch_sort_spilled_bytes",
-                ]
-                .iter()
-                .filter_map(|name| counts.all_counts.get(*name))
-                .sum::<usize>();
-                reported.3 += counts
-                    .all_counts
-                    .get("update_join_rhs_payload_materialization_spilled_bytes")
-                    .copied()
-                    .unwrap_or(0);
-                reported.4 += counts
-                    .all_counts
-                    .get("update_join_rhs_sort_spilled_bytes")
-                    .copied()
-                    .unwrap_or(0);
-            })),
-            skip_logging: true,
-        };
-        let session = new_session_context(&execution_options);
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(
-                update_schema.clone(),
-                update_batches.iter().cloned().map(Ok).collect(),
-            ),
-            "key",
-            "key",
-            UpdateColumnsOptions {
-                execution_options,
-                strategy: UpdateJoinStrategy::SortMerge,
-                session_context: Some(session.clone()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let reported_spills = *reported_spills.lock().unwrap();
-        assert!(reported_spills.0 > 0, "no sort spill files were reported");
-        assert!(reported_spills.1 > 0, "no spilled bytes were reported");
-        assert_eq!(
-            reported_spills.1, reported_spills.2,
-            "stage-labelled spill bytes did not sum to the total"
-        );
-        assert!(
-            reported_spills.3 > 0,
-            "wide RHS payload materialization did not spill"
-        );
-        assert!(
-            reported_spills.4 < reported_spills.3,
-            "narrow RHS sort spilled {} bytes, expected less than the {}-byte wide payload",
-            reported_spills.4,
-            reported_spills.3
-        );
-
-        let updated_fragment = FileFragment::new(Arc::new(dataset.clone()), result.fragment);
-        let batch = updated_fragment.scan().try_into_batch().await.unwrap();
-        assert_eq!(batch.num_rows(), MATCHED_ROWS as usize);
-        let payload = batch
-            .column_by_name("payload")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .unwrap();
-        let first = payload.value(0);
-        let first = first.as_any().downcast_ref::<Int32Array>().unwrap();
-        let last = payload.value(MATCHED_ROWS as usize - 1);
-        let last = last.as_any().downcast_ref::<Int32Array>().unwrap();
-        assert_eq!(first.value(0), 0);
-        assert_eq!(last.value(0), MATCHED_ROWS - 1);
-
-        let progress = session.runtime_env().disk_manager.spilling_progress();
-        assert_eq!(progress.active_files_count, 0);
-        assert_eq!(progress.current_bytes, 0);
-
-        let low_disk_options = LanceExecutionOptions {
-            use_spilling: true,
-            mem_pool_size: Some(8 * MIB),
-            max_temp_directory_size: Some(1),
-            batch_size: Some(EXECUTION_BATCH_SIZE),
-            target_partition: Some(1),
-            ..Default::default()
-        };
-        let low_disk_session = new_session_context(&low_disk_options);
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let original_metadata = fragment.metadata().clone();
-        let error = update_columns_with_options(
-            &mut fragment,
-            reader(update_schema, update_batches.into_iter().map(Ok).collect()),
-            "key",
-            "key",
-            UpdateColumnsOptions {
-                execution_options: low_disk_options,
-                strategy: UpdateJoinStrategy::SortMerge,
-                session_context: Some(low_disk_session.clone()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(error, Error::Arrow { .. }),
-            "unexpected low-disk error: {error:?}"
-        );
-        assert!(error.to_string().contains("exceeded the allowable limit"));
-        assert_eq!(fragment.metadata(), &original_metadata);
-        let progress = low_disk_session
-            .runtime_env()
-            .disk_manager
-            .spilling_progress();
-        assert_eq!(progress.active_files_count, 0);
-        assert_eq!(progress.current_bytes, 0);
-    }
-
-    #[tokio::test]
-    async fn test_external_update_small_input_accepts_low_temp_limit() {
-        const MIB: u64 = 1024 * 1024;
-
-        let input = record_batch!(("key", Int32, [1, 2]), ("value", Int32, [10, 20])).unwrap();
-        let test_dir = TempStrDir::default();
-        let dataset = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(input.clone())], input.schema()),
-            test_dir.as_ref(),
-            None,
-        )
-        .await
-        .unwrap();
-        let update = record_batch!(("key", Int32, [1]), ("value", Int32, [100])).unwrap();
-        let execution_options = LanceExecutionOptions {
-            use_spilling: true,
-            mem_pool_size: Some(8 * MIB),
-            max_temp_directory_size: Some(1),
-            batch_size: Some(EXECUTION_BATCH_SIZE),
-            target_partition: Some(1),
-            ..Default::default()
-        };
-        let session = new_session_context(&execution_options);
-        let mut fragment = dataset.get_fragment(0).unwrap();
-        let result = update_columns_with_options(
-            &mut fragment,
-            reader(update.schema(), vec![Ok(update)]),
-            "key",
-            "key",
-            UpdateColumnsOptions {
-                execution_options,
-                strategy: UpdateJoinStrategy::SortMerge,
-                session_context: Some(session.clone()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.matched_offsets.iter().collect::<Vec<_>>(), vec![0]);
-        let updated_fragment = FileFragment::new(Arc::new(dataset), result.fragment);
-        let batch = updated_fragment.scan().try_into_batch().await.unwrap();
-        assert_eq!(
-            batch.column_by_name("value").unwrap().as_ref(),
-            &Int32Array::from(vec![100, 20])
-        );
-        let progress = session.runtime_env().disk_manager.spilling_progress();
-        assert_eq!(progress.active_files_count, 0);
-        assert_eq!(progress.current_bytes, 0);
-    }
-}
+mod tests;
