@@ -172,7 +172,11 @@ class KMeans:
         assert self.centroids is not None
         self.centroids = _to_device(self.centroids, self.device)
         if self.metric == "cosine":
-            self.centroids = torch.nn.functional.normalize(self.centroids)
+            # The default normalization epsilon underflows in float16 for zero rows.
+            dtype = torch.promote_types(self.centroids.dtype, torch.float32)
+            self.centroids = torch.nn.functional.normalize(self.centroids.to(dtype)).to(
+                self.centroids.dtype
+            )
 
         LOGGER.info(
             "Start kmean training, metric: %s, iters: %s", self.metric, self.max_iters
