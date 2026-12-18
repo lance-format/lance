@@ -1732,10 +1732,10 @@ ds.update_config({
 
 !!! warning
 
-    Auto cleanup runs as part of the commit path. If your writer does not have
-    delete permissions, or you are doing high-frequency writes where the extra
-    latency matters, pass `skip_auto_cleanup=True` to `write_dataset` to skip it
-    on a per-write basis.
+    The Python `lance.write_dataset` API has no per-write option to skip
+    automatic cleanup. If cleanup should run outside your write path, use
+    `ds.optimize.disable_auto_cleanup()` to turn it off for the dataset and
+    [run cleanup separately](#other-cleanup-strategies).
 
 ### Other cleanup strategies
 
