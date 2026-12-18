@@ -194,7 +194,22 @@ impl DirectoryNamespace {
             .into());
         }
 
-        let dataset = match Self::normalized_branch(branch)? {
+        let branch = Self::normalized_branch(branch)?;
+        if branch.is_none()
+            && let Some(version) = version
+            && let Ok(dataset) = self
+                .configured_builder(table_uri)
+                .with_version(version as u64)
+                .load()
+                .await
+        {
+            // Open the requested version directly, so that a head this reader can't
+            // open does not hide a readable older version. A failure falls through to
+            // the latest-then-checkout path below, which classifies it.
+            return Ok(dataset);
+        }
+
+        let dataset = match branch {
             Some(branch) => self.open_validated_branch(table_uri, branch).await?,
             None => self
                 .configured_builder(table_uri)
