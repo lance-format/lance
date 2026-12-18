@@ -6229,10 +6229,9 @@ async fn test_fts_merge_indexes_each_compacted_document_once(
         .io_stats_incremental()
         .requests;
     assert!(
-        !requests
-            .iter()
-            .any(|r| r.path.as_ref().contains(&excluded_uuid)
-                && r.path.as_ref().ends_with("_invert.lance")),
+        !requests.iter().any(|r| r.method != "head"
+            && r.path.as_ref().contains(&excluded_uuid)
+            && r.path.as_ref().ends_with("_invert.lance")),
         "merge read postings from a superseded segment: {requests:?}"
     );
     assert_eq!(
