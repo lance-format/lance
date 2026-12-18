@@ -236,6 +236,11 @@ impl L2 for bf16 {
         assert_equal_lengths(x.len(), y.len());
         L2_BF16.get().call(x, y)
     }
+
+    fn l2_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        L2_BF16_BATCH.get().call(x, batch, dimension, output);
+    }
 }
 
 impl L2 for f16 {
@@ -287,18 +292,35 @@ lance_core::dispatch! {
 }
 
 lance_core::dispatch! {
-    static L2_BF16: Dispatch<PairKernel<bf16>> = &[
+    pub(super) static L2_BF16: Dispatch<PairKernel<bf16>> = &[
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         half_c::L2_BF16_AVX512,
-        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
-        half_c::L2_BF16_AVX2,
-        #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
-        half_c::L2_BF16_NEON,
+        #[cfg(target_arch = "x86_64")]
+        super::bf16::x86::L2_BF16_AVX2,
+        #[cfg(target_arch = "aarch64")]
+        super::bf16::arm::L2_BF16_NEON,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
         half_c::L2_BF16_LASX,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
         half_c::L2_BF16_LSX,
         L2_BF16_SCALAR,
+    ];
+}
+
+lance_core::dispatch! {
+    /// Batch L2 dispatch for `bf16`, mirroring [`L2_BF16`].
+    pub(super) static L2_BF16_BATCH: Dispatch<BatchKernel<bf16>> = &[
+        #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+        half_c::L2_BF16_BATCH_AVX512,
+        #[cfg(target_arch = "x86_64")]
+        super::bf16::x86::L2_BF16_BATCH_AVX2,
+        #[cfg(target_arch = "aarch64")]
+        super::bf16::arm::L2_BF16_BATCH_NEON,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::L2_BF16_BATCH_LASX,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::L2_BF16_BATCH_LSX,
+        L2_BF16_BATCH_SCALAR,
     ];
 }
 
@@ -331,16 +353,37 @@ lance_core::target_kernel! {
     }
 }
 
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(L2_BF16_BATCH_SCALAR: BatchKernel<bf16>)]
+    fn l2_batch_bf16_scalar(x: &[bf16], batch: &[bf16], dimension: usize, output: &mut [f32]) {
+        let x = &x[..dimension];
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = l2_scalar::<bf16, f32, 16>(x, y);
+        }
+    }
+}
+
 /// The `l2_f16` and `l2_bf16` functions in f16.c and bf16.c. build.rs compiles
 /// each file once per SIMD level, suffixing the symbols with the level.
 #[cfg(kernel_support = "half")]
 mod half_c {
-    use half::{bf16, f16};
+    #[cfg(any(
+        all(kernel_support = "avx512_bf16", target_arch = "x86_64"),
+        target_arch = "loongarch64"
+    ))]
+    use half::bf16;
+    use half::f16;
 
     use crate::distance::{BatchKernel, PairKernel};
 
     pub(super) mod ffi {
-        use half::{bf16, f16};
+        #[cfg(any(
+            all(kernel_support = "avx512_bf16", target_arch = "x86_64"),
+            target_arch = "loongarch64"
+        ))]
+        use half::bf16;
+        use half::f16;
 
         unsafe extern "C" {
             #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
@@ -368,10 +411,6 @@ mod half_c {
 
             #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
             pub fn l2_bf16_avx512(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-            #[cfg(target_arch = "x86_64")]
-            pub fn l2_bf16_avx2(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
-            #[cfg(target_arch = "aarch64")]
-            pub fn l2_bf16_neon(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
             pub fn l2_bf16_lasx(ptr1: *const bf16, ptr2: *const bf16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
@@ -490,14 +529,46 @@ mod half_c {
         fn (x: &[bf16], y: &[bf16]) -> f32 => (x.as_ptr(), y.as_ptr(), x.len().min(y.len()) as u32);
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         L2_BF16_AVX512: PairKernel<bf16> = l2_bf16_avx512("avx512fp16", "avx512bf16");
-        #[cfg(target_arch = "x86_64")]
-        L2_BF16_AVX2: PairKernel<bf16> = l2_bf16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
-        #[cfg(target_arch = "aarch64")]
-        L2_BF16_NEON: PairKernel<bf16> = l2_bf16_neon("neon", "fp16");
         #[cfg(target_arch = "loongarch64")]
         L2_BF16_LASX: PairKernel<bf16> = l2_bf16_lasx("lasx");
         #[cfg(target_arch = "loongarch64")]
         L2_BF16_LSX: PairKernel<bf16> = l2_bf16_lsx("lsx");
+    }
+
+    #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+    lance_core::target_kernel! {
+        #[target_features("avx512fp16", "avx512bf16")]
+        #[candidate(pub(super) L2_BF16_BATCH_AVX512: BatchKernel<bf16>)]
+        fn l2_batch_bf16_avx512(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let x = &x[..dim];
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = l2_bf16_avx512(x, y);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    lance_core::target_kernel! {
+        #[target_features("lasx")]
+        #[candidate(pub(super) L2_BF16_BATCH_LASX: BatchKernel<bf16>)]
+        fn l2_batch_bf16_lasx(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let x = &x[..dim];
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = l2_bf16_lasx(x, y);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    lance_core::target_kernel! {
+        #[target_features("lsx")]
+        #[candidate(pub(super) L2_BF16_BATCH_LSX: BatchKernel<bf16>)]
+        fn l2_batch_bf16_lsx(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let x = &x[..dim];
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = l2_bf16_lsx(x, y);
+            }
+        }
     }
 
     // Each candidate must require what build.rs compiled its object for.
@@ -506,7 +577,6 @@ mod half_c {
         use crate::distance::half_c_objects::{HASWELL, same_features};
         assert!(same_features(L2_F16_AVX2.features(), HASWELL));
         assert!(same_features(L2_F16_BATCH_AVX2.features(), HASWELL));
-        assert!(same_features(L2_BF16_AVX2.features(), HASWELL));
     };
     #[cfg(all(target_arch = "x86_64", kernel_support = "avx512_f16"))]
     const _: () = {
@@ -524,13 +594,16 @@ mod half_c {
             L2_BF16_AVX512.features(),
             SAPPHIRE_RAPIDS_BF16
         ));
+        assert!(same_features(
+            L2_BF16_BATCH_AVX512.features(),
+            SAPPHIRE_RAPIDS_BF16
+        ));
     };
     #[cfg(target_arch = "aarch64")]
     const _: () = {
         use crate::distance::half_c_objects::{ARMV8_2_FP16, same_features};
         assert!(same_features(L2_F16_NEON.features(), ARMV8_2_FP16));
         assert!(same_features(L2_F16_BATCH_NEON.features(), ARMV8_2_FP16));
-        assert!(same_features(L2_BF16_NEON.features(), ARMV8_2_FP16));
     };
     #[cfg(target_arch = "loongarch64")]
     const _: () = {
@@ -538,9 +611,11 @@ mod half_c {
         assert!(same_features(L2_F16_LASX.features(), LASX));
         assert!(same_features(L2_F16_BATCH_LASX.features(), LASX));
         assert!(same_features(L2_BF16_LASX.features(), LASX));
+        assert!(same_features(L2_BF16_BATCH_LASX.features(), LASX));
         assert!(same_features(L2_F16_LSX.features(), LSX));
         assert!(same_features(L2_F16_BATCH_LSX.features(), LSX));
         assert!(same_features(L2_BF16_LSX.features(), LSX));
+        assert!(same_features(L2_BF16_BATCH_LSX.features(), LSX));
     };
 }
 
