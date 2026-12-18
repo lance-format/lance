@@ -424,6 +424,55 @@ async fn accounted_scan_rejects_unsupported_shapes(#[case] shape: &str, #[case] 
     assert!(error.to_string().contains(reason), "{error}");
 }
 
+#[rstest]
+#[case::scanner_setter("scanner")]
+#[case::scanner_reader_options("reader")]
+#[case::inherited_reader_options("dataset")]
+#[tokio::test]
+async fn accounted_scan_rejects_byte_batch_size(#[case] source: &str) {
+    let directory = TempStrDir::default();
+    let (dataset, session) = fixture(&directory, 16, false).await;
+    let options = FileReaderOptions {
+        batch_size_bytes: Some(16),
+        ..Default::default()
+    };
+    let dataset = if source == "dataset" {
+        DatasetBuilder::from_uri(directory.as_str())
+            .with_read_params(ReadParams {
+                file_reader_options: Some(options.clone()),
+                session: Some(session),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap()
+    } else {
+        dataset
+    };
+    let mut scanner = dataset.scan();
+    scanner
+        .strict_batch_size(true)
+        .with_strict_batch_memory_accounting(true);
+    match source {
+        "scanner" => {
+            scanner.batch_size_bytes(16);
+        }
+        "reader" => {
+            scanner.with_file_reader_options(options);
+        }
+        "dataset" => {}
+        _ => unreachable!(),
+    }
+    let error = scanner.create_plan().await.unwrap_err();
+    assert!(
+        matches!(error, lance::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("strict_batch_size"), "{message}");
+    assert!(message.contains("batch_size_bytes=16"), "{message}");
+}
+
 #[tokio::test]
 async fn pagination_rejects_strict_scan_accounting() {
     let directory = TempStrDir::default();
