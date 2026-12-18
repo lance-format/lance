@@ -2606,10 +2606,12 @@ impl ManifestNamespace {
     /// writer instead of a percent-encoded single segment (`Path::join`) or an
     /// `EmptySegment` error for accepted inputs like `a//b`. `..` stays rejected to
     /// match `register_table`'s traversal contract rather than silently rewriting
-    /// such input. The result is resolved through the store's provider from the
-    /// URI the writer uses, so it names the writer's directory on every store: the
+    /// such input. The segments are encoded through the store's provider from the
+    /// URI the writer uses, so they name the writer's directory on every store: the
     /// local and cloud providers keep escaped slashes and non-ASCII names literal,
-    /// while the in-memory provider percent-encodes them.
+    /// while the in-memory provider percent-encodes them. They are joined to the
+    /// base path captured at build time, which a relative root does not follow
+    /// when the current directory changes.
     fn join_location(&self, location: &str) -> Result<object_store::path::Path> {
         let mut canonical = String::new();
         for segment in location.split('/') {
@@ -2638,9 +2640,7 @@ impl ManifestNamespace {
             .as_ref()
             .map(|session| session.store_registry())
             .unwrap_or_else(|| Arc::new(ObjectStoreRegistry::default()));
-        match Self::construct_full_uri(&self.root, &canonical)
-            .and_then(|uri| ObjectStore::extract_path_from_uri(registry, &uri))
-        {
+        match Self::provider_path_under_base(registry, &self.root, &self.base_path, &canonical) {
             Ok(path) => Ok(path),
             Err(_) => Ok(object_store::path::Path::parse(format!(
                 "{}/{canonical}",
@@ -4592,6 +4592,23 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// A relative root resolves against the current directory each time it is
+    /// read. Pointing `root` at another relative path after the build stands in
+    /// for a change of directory: the location that drop validates and deletes
+    /// must stay under the base path captured when the namespace was built.
+    #[tokio::test]
+    async fn test_join_location_stays_under_build_time_base_path() {
+        let temp_dir = TempStdDir::default();
+        let mut namespace = create_manifest_namespace(temp_dir.to_str().unwrap(), false).await;
+        let base_path = namespace.base_path.clone();
+        namespace.root = "elsewhere/catalog".to_string();
+
+        assert_eq!(
+            namespace.join_location("ns/./t[1].lance").unwrap(),
+            Path::parse(format!("{base_path}/ns/t[1].lance")).unwrap()
+        );
     }
 
     #[tokio::test]
