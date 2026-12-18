@@ -1210,18 +1210,20 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
     with pytest.raises(ValueError, match="would store stable row IDs"):
         dataset.create_index("vector", "IVF_PQ", name="legacy_idx", **legacy_ivf_pq)
+    # Without the opt-in a new build would store stable row IDs; the IVF_FLAT
+    # already built keeps row addresses.
     dataset.delete_config_keys([VECTOR_ROW_ADDR_DOMAIN])
     with pytest.raises(ValueError, match="would store stable row IDs"):
         dataset.create_index("vector", "IVF_FLAT", name="row_id_idx", num_partitions=1)
-    # The opted-in IVF_FLAT and BTree store row addresses, which the history
-    # translates.
     query = vectors[2_500]
-    # Compaction left no fragment the index was built on, so only an index
-    # that applies the history can find the row without a flat fallback.
+    # Compaction left no fragment the opted-in IVF_FLAT was built on, so only
+    # an index that applies the history can find the row without a flat
+    # fallback.
     nearest = dataset.to_table(
         nearest={"column": "vector", "q": query, "k": 5}, fast_search=True
     )
     assert nearest["i"].to_pylist()[0] == 2_500
+    # A BTree stores row addresses, which the history translates.
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()
     assert dataset.to_table(filter="i = 7")["i"].to_pylist() == [7]
