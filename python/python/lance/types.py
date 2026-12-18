@@ -352,7 +352,8 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
                 if batch_schema is None:
                     batch = _fill_missing_keys(batch)
                 elif inferred:
-                    _reject_new_keys(batch, batch_schema)
+                    yield _conform_to_inferred_schema(batch, batch_schema)
+                    continue
                 yield pa.RecordBatch.from_pylist(batch, schema=batch_schema)
 
         if schema is None and data_obj.features is not None:
@@ -380,17 +381,66 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
     )
 
 
-def _reject_new_keys(rows: list[object], schema: pa.Schema) -> None:
-    # Arrow drops keys outside the schema, which was inferred from earlier rows.
-    names = set(schema.names)
-    for row in rows:
-        if isinstance(row, dict) and not names.issuperset(row):
-            new = sorted(set(row) - names)
+def _conform_to_inferred_schema(rows: list[object], schema: pa.Schema):
+    """Convert rows to a schema that earlier rows inferred, without losing data.
+
+    Arrow drops fields outside ``schema`` and truncates values that its types
+    cannot hold, such as a float in an integer column. Convert the rows on
+    their own first, and fail if either would happen.
+    """
+    own = pa.RecordBatch.from_pylist(_fill_missing_keys(rows))
+    new = _fields_outside(pa.struct(list(own.schema)), pa.struct(list(schema)))
+    if new:
+        raise ValueError(
+            f"Hugging Face IterableDataset rows gained fields {new} after the "
+            "first 1000 rows, which set the inferred schema; pass a schema or "
+            "declare the dataset's features"
+        )
+    for field in own.schema:
+        target = schema.field(field.name).type
+        try:
+            own.column(field.name).cast(target, safe=True)
+        except pa.ArrowInvalid as e:
             raise ValueError(
-                f"Hugging Face IterableDataset rows gained columns {new} after "
-                "the first 1000 rows, which set the inferred schema; pass a "
-                "schema or declare the dataset's features"
-            )
+                f"Hugging Face IterableDataset column {field.name!r} has values "
+                f"that do not fit its type {target}, which the first 1000 rows "
+                "inferred; pass a schema or declare the dataset's features"
+            ) from e
+        except pa.ArrowNotImplementedError:
+            # Older PyArrow cannot cast between some nested types. The
+            # conversion below still checks that the values fit.
+            pass
+    return pa.RecordBatch.from_pylist(rows, schema=schema)
+
+
+def _fields_outside(src: pa.DataType, dst: pa.DataType, path: str = "") -> list:
+    """Return the paths of fields in ``src`` that ``dst`` does not have."""
+    if pa.types.is_struct(src) and pa.types.is_struct(dst):
+        names = {dst.field(i).name: dst.field(i).type for i in range(dst.num_fields)}
+        outside = []
+        for i in range(src.num_fields):
+            child = src.field(i)
+            child_path = f"{path}.{child.name}" if path else child.name
+            if child.name not in names:
+                outside.append(child_path)
+            else:
+                outside += _fields_outside(child.type, names[child.name], child_path)
+        return outside
+    if pa.types.is_map(src) and pa.types.is_map(dst):
+        return _fields_outside(src.key_type, dst.key_type, path) + _fields_outside(
+            src.item_type, dst.item_type, path
+        )
+    if _is_list_type(src) and _is_list_type(dst):
+        return _fields_outside(src.value_type, dst.value_type, path + "[]")
+    return []
+
+
+def _is_list_type(t: pa.DataType) -> bool:
+    return (
+        pa.types.is_list(t)
+        or pa.types.is_large_list(t)
+        or pa.types.is_fixed_size_list(t)
+    )
 
 
 def _undecoded_iterable(data_obj):

@@ -134,8 +134,54 @@ def test_iterable_dataset_without_features_keeps_later_columns(tmp_path: Path):
     source = datasets.IterableDataset.from_generator(
         gen, gen_kwargs={"prefix_rows": 1000}
     )
-    with pytest.raises(OSError, match=r"gained columns \['payload'\]"):
+    with pytest.raises(OSError, match=r"gained fields \['payload'\]"):
         lance.write_dataset(source, tmp_path / "later.lance")
+
+
+@pytest.mark.parametrize(
+    "late_value, error",
+    [
+        ({"a": 1000, "payload": "keep"}, r"gained fields \['meta.payload'\]"),
+        ([{"a": 1000, "payload": "keep"}], r"gained fields \['meta\[\].payload'\]"),
+        (1.5, r"column 'meta' has values that do not fit its type int64"),
+    ],
+    ids=["struct_field", "list_struct_field", "fraction_in_int_column"],
+)
+def test_iterable_dataset_without_features_rejects_lossy_later_rows(
+    tmp_path: Path, late_value, error
+):
+    # The first 1000 rows set the inferred schema. A later row that it can't
+    # hold fails the write instead of losing a field or a fraction.
+    def gen():
+        for i in range(1000):
+            if isinstance(late_value, dict):
+                yield {"id": i, "meta": {"a": i}}
+            elif isinstance(late_value, list):
+                yield {"id": i, "meta": [{"a": i}]}
+            else:
+                yield {"id": i, "meta": i}
+        yield {"id": 1000, "meta": late_value}
+
+    source = datasets.IterableDataset.from_generator(gen)
+    with pytest.raises(OSError, match=error):
+        lance.write_dataset(source, tmp_path / "later.lance")
+
+
+def test_iterable_dataset_without_features_fills_later_sparse_rows(tmp_path: Path):
+    # Later rows may still leave out fields, and widen integers to floats.
+    def gen():
+        for i in range(1000):
+            yield {"id": i, "meta": {"a": i, "b": "x"}, "score": 0.5}
+        yield {"id": 1000, "meta": {"a": 1000}, "score": 2}
+        yield {"id": 1001}
+
+    ds = lance.write_dataset(
+        datasets.IterableDataset.from_generator(gen), tmp_path / "sparse.lance"
+    )
+    assert ds.to_table().slice(1000).to_pylist() == [
+        {"id": 1000, "meta": {"a": 1000, "b": None}, "score": 2.0},
+        {"id": 1001, "meta": None, "score": None},
+    ]
 
 
 def test_iterable_dataset_with_images(tmp_path: Path):
