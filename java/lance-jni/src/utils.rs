@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::sq_model::extract_sq_build_params;
 use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array};
 use arrow_schema::{DataType, Field};
 use jni::JNIEnv;
@@ -20,7 +21,6 @@ use lance_index::IndexParams;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
-use lance_index::vector::sq::builder::SQBuildParams;
 use lance_linalg::distance::DistanceType;
 
 use crate::error::{Error, Result};
@@ -222,6 +222,7 @@ pub fn build_compaction_options(
     data_storage_version: &JObject,            // Optional<String>
     source_budget_mode: Option<&JObject>,      // Optional<String>
     data_cache_bytes: &JObject,                // Optional<Long>
+    io_buffer_size: &JObject,                  // Optional<Long>
     config: &std::collections::HashMap<String, String>,
 ) -> Result<CompactionOptions> {
     let mut compaction_options = CompactionOptions::from_dataset_config(config)?;
@@ -231,6 +232,12 @@ pub fn build_compaction_options(
             lance::Error::invalid_input(format!(
                 "data_cache_bytes must be non-negative, got {bytes}"
             ))
+        })?);
+    }
+
+    if let Some(bytes) = env.get_long_opt(io_buffer_size)? {
+        compaction_options.io_buffer_size = Some(u64::try_from(bytes).map_err(|_| {
+            lance::Error::invalid_input(format!("io_buffer_size must be non-negative, got {bytes}"))
         })?);
     }
 
@@ -574,15 +581,7 @@ pub fn get_vector_index_params(
             let sq_params = env.get_optional_from_method(
                 &vector_index_params_obj,
                 "getSqParams",
-                |env, sq_obj| {
-                    let num_bits = env.call_method(&sq_obj, "getNumBits", "()S", &[])?.s()? as u16;
-                    let sample_rate = env.get_int_as_usize_from_method(&sq_obj, "getSampleRate")?;
-
-                    Ok(SQBuildParams {
-                        num_bits,
-                        sample_rate,
-                    })
-                },
+                extract_sq_build_params,
             )?;
 
             if let Some(sq_params) = sq_params {

@@ -26,14 +26,17 @@ impl JsonParser for MatchQuery {
             .as_f64()
             .map(|v| v as f32)
             .unwrap_or(Self::default_boost());
-        let fuzziness = match &value["fuzziness"] {
-            Value::String(s) if s.eq_ignore_ascii_case("auto") => None,
-            Value::String(s) => {
+        let fuzziness = match value.get("fuzziness") {
+            None => Self::default_fuzziness(),
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("auto") => None,
+            Some(Value::String(s)) => {
                 return Err(Error::invalid_input(format!(
                     "fuzziness must be a non-negative integer or \"auto\", got \"{s}\""
                 )));
             }
-            other => parse_bounded_u64(other, "fuzziness", u32::MAX as u64)?.map(|v| v as u32),
+            Some(other) => {
+                parse_bounded_u64(other, "fuzziness", u32::MAX as u64)?.map(|v| v as u32)
+            }
         };
         let max_expansions = parse_bounded_u64(
             &value["max_expansions"],
@@ -51,6 +54,15 @@ impl JsonParser for MatchQuery {
             parse_bounded_u64(&value["prefix_length"], "prefix_length", u32::MAX as u64)?
                 .map(|v| v as u32)
                 .unwrap_or(0);
+        let last_as_prefix = match value.get("last_as_prefix") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return Err(Error::invalid_input(format!(
+                    "last_as_prefix must be a boolean, got {other}"
+                )));
+            }
+        };
         let document_granularity = parse_document_granularity(value)?;
 
         Ok(Self {
@@ -61,6 +73,7 @@ impl JsonParser for MatchQuery {
             max_expansions,
             operator,
             prefix_length,
+            last_as_prefix,
             document_granularity,
         })
     }
@@ -302,9 +315,35 @@ mod tests {
             max_expansions: 10,
             operator: Operator::And,
             prefix_length: 2,
+            last_as_prefix: false,
             document_granularity: None,
         });
         assert_eq!(fts_query, expected_query);
+    }
+
+    #[test]
+    fn test_from_json_match_last_as_prefix() {
+        let json =
+            r#"{ "match": { "column": "text", "terms": "lazy wal", "last_as_prefix": true } }"#;
+        let FtsQuery::Match(query) = from_json(json).unwrap() else {
+            panic!("expected a match query");
+        };
+        assert!(query.last_as_prefix);
+
+        let json =
+            r#"{ "match": { "column": "text", "terms": "lazy wal", "last_as_prefix": null } }"#;
+        let FtsQuery::Match(query) = from_json(json).unwrap() else {
+            panic!("expected a match query");
+        };
+        assert!(!query.last_as_prefix);
+
+        for value in ["1", "\"true\"", "[]"] {
+            let json = format!(
+                r#"{{ "match": {{ "column": "text", "terms": "wal", "last_as_prefix": {value} }} }}"#
+            );
+            let err = from_json(&json).unwrap_err().to_string();
+            assert!(err.contains("last_as_prefix must be a boolean"), "{err}");
+        }
     }
 
     #[test]
@@ -323,11 +362,9 @@ mod tests {
             );
         }
 
-        // "auto", in any case like the operator, keeps its "determine
-        // automatically" meaning.
-        for auto in ["auto", "AUTO"] {
+        for auto in [r#""auto""#, r#""AUTO""#, "null"] {
             let json = format!(
-                r#"{{ "match": {{ "column": "text", "terms": "hello", "fuzziness": "{auto}" }} }}"#
+                r#"{{ "match": {{ "column": "text", "terms": "hello", "fuzziness": {auto} }} }}"#
             );
             let FtsQuery::Match(query) = from_json(&json).unwrap() else {
                 panic!("expected match query");
@@ -437,9 +474,7 @@ mod tests {
         }"#;
         let fts_query = from_json(json).unwrap();
         let positive_query = Box::new(FtsQuery::Match(
-            MatchQuery::new("hello".to_string())
-                .with_column(Some("title".to_string()))
-                .with_fuzziness(None),
+            MatchQuery::new("hello".to_string()).with_column(Some("title".to_string())),
         ));
         let negative_query = Box::new(FtsQuery::Phrase(
             PhraseQuery::new("world".to_string()).with_column(Some("body".to_string())),
@@ -471,12 +506,8 @@ mod tests {
         }"#;
         let fts_query = from_json(json).unwrap();
         let match_queries = vec![
-            MatchQuery::new("hello".to_string())
-                .with_column(Some("title".to_string()))
-                .with_fuzziness(None),
-            MatchQuery::new("world".to_string())
-                .with_column(Some("body".to_string()))
-                .with_fuzziness(None),
+            MatchQuery::new("hello".to_string()).with_column(Some("title".to_string())),
+            MatchQuery::new("world".to_string()).with_column(Some("body".to_string())),
         ];
         let expected_query = FtsQuery::MultiMatch(MultiMatchQuery { match_queries });
         assert_eq!(fts_query, expected_query);
@@ -507,9 +538,7 @@ mod tests {
         }"#;
         let fts_query = from_json(json).unwrap();
         let must_query = FtsQuery::Match(
-            MatchQuery::new("hello".to_string())
-                .with_column(Some("text".to_string()))
-                .with_fuzziness(None),
+            MatchQuery::new("hello".to_string()).with_column(Some("text".to_string())),
         );
         let should_query = FtsQuery::Phrase(
             PhraseQuery::new("world".to_string()).with_column(Some("text".to_string())),

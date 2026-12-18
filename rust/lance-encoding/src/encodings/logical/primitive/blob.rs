@@ -124,6 +124,18 @@ struct BlobDescriptionPageDecoder {
 }
 
 impl StructuralPageDecoder for BlobDescriptionPageDecoder {
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        self.inner.decoded_bytes(num_rows)
+    }
+
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+        bits_per_value: Option<u64>,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        self.inner.decoded_repeated_bytes(num_rows, bits_per_value)
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         Ok(Box::new(BlobDescriptionDecodePageTask {
             inner: self.inner.drain(num_rows)?,
@@ -477,6 +489,37 @@ impl BlobPageDecoder {
 }
 
 impl StructuralPageDecoder for BlobPageDecoder {
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        let take = usize::try_from(num_rows).map_err(|_| {
+            Error::not_supported("decoded_bytes: blob row count exceeds usize".to_string())
+        })?;
+        if take > self.blobs.len() {
+            return Err(Error::invalid_input(format!(
+                "decoded_bytes requested {take} blob rows, only {} remain",
+                self.blobs.len()
+            )));
+        }
+        let payload_bytes = self
+            .blobs
+            .iter()
+            .take(take)
+            .try_fold(0_u64, |acc, blob| {
+                let len = blob.bytes.as_ref().map_or(0_u64, |b| b.len() as u64);
+                acc.checked_add(len)
+            })
+            .ok_or_else(|| Error::not_supported("decoded_bytes: blob payload overflowed u64"))?;
+        let offset_bytes = num_rows
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(8))
+            .ok_or_else(|| Error::not_supported("decoded_bytes: blob offsets overflowed u64"))?;
+        payload_bytes
+            .checked_add(offset_bytes)
+            .ok_or_else(|| Error::not_supported("decoded_bytes: blob total overflowed u64"))
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         let blobs = self.blobs.drain(0..num_rows as usize).collect::<Vec<_>>();
         Ok(Box::new(BlobDecodePageTask::new(

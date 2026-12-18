@@ -3,14 +3,16 @@
 
 //! Add a new, empty fragment.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
-use super::{Coordinate, Footprint, Ref};
+use super::{Footprint, Ref};
 use crate::format::{Fragment, RowIdMeta, pb, pb_actions};
 use crate::rowids::read_row_ids;
 use crate::rowids::version::RowDatasetVersionMeta;
+use lance_core::Result;
 use lance_core::deepsize::DeepSizeOf;
-use lance_core::{Error, Result};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The contents of an [`AddFragment`], before its caller certifies them with
 /// [`AddFragment::new_unchecked`].
@@ -51,7 +53,23 @@ pub struct AddFragmentParts {
     /// off the fragments it merged, since moving a row does not update it.
     pub last_updated_at_version_meta: Option<RowDatasetVersionMeta>,
     pub created_at_version_meta: Option<RowDatasetVersionMeta>,
-    /// `false` marks a pure rearrangement, e.g. a compaction rewrite. On a
+    /// The clustering definition used for this object. A committed reference
+    /// must be allocated by the read version and exist at apply; a local reference names an
+    /// earlier [`AddClustering`](super::AddClustering) in the same operation.
+    /// `None` makes no clustering claim. Replay re-resolves local references.
+    pub clustering_id: Option<Ref>,
+    /// Generic metadata supplied by the writer, preserved without interpreting
+    /// its keys. Empty means no metadata; replacement fragments do not inherit
+    /// entries from their sources.
+    pub metadata: Arc<HashMap<String, String>>,
+    /// `false` marks a pure rearrangement, e.g. a compaction rewrite: no
+    /// logical row changes, so a change-data-capture reader may skip the
+    /// fragment. Its rows may only be ones moved out of fragments the same
+    /// operation removes with `data_change = false`
+    /// ([`RemoveFragment::new_unchecked`](super::RemoveFragment::new_unchecked)).
+    /// Rows that survive a data-change removal are new to such a reader, so
+    /// they must arrive in a fragment added with `true`. Conflict resolution
+    /// counts a `false` fragment as no new rows. On a
     /// dataset with stable row ids such a fragment must carry all three
     /// lineage sequences, since its rows keep their identity. No action in the
     /// same operation may change such a fragment's values.
@@ -84,8 +102,9 @@ impl AddFragment {
     /// * A lineage sequence given as [`Column`](RowIdMeta::Column) is held by
     ///   the file the operation binds that column to, one entry per row.
     /// * If `data_change` is `false`, every row is one already in the dataset,
-    ///   moved here unchanged, and any lineage sequence given is the one the
-    ///   row already had.
+    ///   moved here unchanged out of a fragment the operation removes with
+    ///   `data_change = false`, and any lineage sequence given is the one the
+    ///   row already had. See [`AddFragmentParts::data_change`].
     ///
     /// Breaking the contract is not undefined behavior, but it commits a table
     /// whose reads fail or return the wrong rows.
@@ -104,9 +123,26 @@ impl AddFragment {
         self.parts
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         if !self.parts.data_change && state.uses_stable_row_ids() {
             self.check_carries_lineage()?;
+        }
+        // Checked here so a later decode failure is always committed state's.
+        match &self.parts.row_id_meta {
+            Some(RowIdMeta::Inline(data)) => {
+                let sequence = read_row_ids(data).map_err(ApplyError::rejection)?;
+                if state.uses_stable_row_ids()
+                    && sequence
+                        .row_id_range()
+                        .is_some_and(|range| state.row_id_pins_base(*range.end()))
+                {
+                    state.note_pins_base_version();
+                }
+            }
+            Some(RowIdMeta::Column) if state.uses_stable_row_ids() => {
+                state.note_pins_base_version();
+            }
+            _ => {}
         }
         let id = state.add_fragment_id(self.parts.id)?;
         if !self.parts.data_change {
@@ -121,8 +157,12 @@ impl AddFragment {
             physical_rows: Some(self.parts.physical_rows as usize),
             last_updated_at_version_meta: self.parts.last_updated_at_version_meta.clone(),
             created_at_version_meta: self.parts.created_at_version_meta.clone(),
-            clustering_id: None,
-            metadata: Default::default(),
+            clustering_id: self
+                .parts
+                .clustering_id
+                .map(|reference| state.resolve_clustering(reference))
+                .transpose()?,
+            metadata: self.parts.metadata.as_ref().clone(),
         });
         Ok(())
     }
@@ -130,7 +170,7 @@ impl AddFragment {
     /// A fragment that only moves rows keeps their identity, so it has to
     /// carry every lineage sequence: apply stamps whatever is left out as if
     /// the rows were new, with fresh row ids and this commit's version.
-    fn check_carries_lineage(&self) -> Result<()> {
+    fn check_carries_lineage(&self) -> ApplyResult<()> {
         let missing = [
             (self.parts.row_id_meta.is_none(), "row ids"),
             (
@@ -148,7 +188,7 @@ impl AddFragment {
         if missing.is_empty() {
             return Ok(());
         }
-        Err(Error::invalid_input(format!(
+        Err(ApplyError::rejected(format!(
             "AddFragment {:?} has data_change = false on a dataset with stable row ids but does \
              not carry its {}; a fragment that only moves rows must carry their row id \
              sequence and both row version sequences, inline or as a column, or be marked as \
@@ -163,47 +203,29 @@ impl AddFragment {
         self.parts.data_change
     }
 
-    /// No coordinate for a local token: the fragment does not exist in the read
-    /// version, so no concurrent writer can be naming it.
+    /// The fragment id needs no part: apply rejects a reserved id already in
+    /// use, so the second operation to spend it retries.
     ///
-    /// A committed id does write one. A reservation is meant to be one writer's
-    /// alone, but nothing in the format enforces that, so two operations handed
-    /// the same range would otherwise each add a fragment at the same id and
-    /// the second commit would silently win.
+    /// Row ids it carries are claimed as an exact set, so two operations
+    /// spending one reservation collide. Ids that cannot be read, from a
+    /// sequence that does not decode or is spilled to a file, make the
+    /// footprint opaque, since it must over-report rather than under-report;
+    /// see <https://github.com/lance-format/lance/issues/11276>.
     ///
-    /// Row ids the fragment arrives carrying are claimed as an exact set, so
-    /// two operations spending one reservation collide. A sequence that does
-    /// not decode takes the table exclusively: apply rejects it anyway, and a
-    /// footprint must not under-report. A spilled sequence lives in a file
-    /// this cannot read, so its ids are unknown and it takes the table
-    /// exclusively too: claiming nothing would let two operations that spend
-    /// one reservation both land with the same ids. That over-reports the
-    /// conflict, which a footprint must do rather than under-report; see
-    /// <https://github.com/lance-format/lance/issues/11276>.
-    ///
-    /// Either form records that rows arrive, which is the one thing about an
-    /// added fragment a concurrent
-    /// [`AssertUniqueKeys`](super::AssertUniqueKeys) has to know. A fragment
-    /// that is not a data change holds rows that were already in the dataset --
-    /// a compaction rewrite -- and brings in no new key.
+    /// A data change records that new rows arrive, for a concurrent
+    /// [`AssertUniqueKeys`](super::AssertUniqueKeys) or a column made required.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        footprint.add_rows();
-        if let Some(id) = self.parts.id.committed() {
-            footprint.write(Coordinate::FragmentExistence(id));
-        }
+        footprint.add_rows(self.parts.data_change);
         match &self.parts.row_id_meta {
             Some(RowIdMeta::Inline(data)) => match read_row_ids(data) {
                 Ok(sequence) => footprint.supply_row_ids(&sequence.to_treemap()),
-                Err(_) => footprint.take_exclusive(),
+                Err(_) => footprint.mark_opaque(),
             },
             // The ids are a hidden column of a data file, which a footprint
             // cannot read. Their set is unknown, so no exact claim can be
             // made and none must be silently skipped.
-            Some(RowIdMeta::Column) => footprint.take_exclusive(),
+            Some(RowIdMeta::Column) => footprint.mark_opaque(),
             None => {}
-        }
-        if self.parts.data_change {
-            footprint.insert_rows();
         }
     }
 }
@@ -254,6 +276,8 @@ impl From<&AddFragment> for pb_actions::AddFragment {
                     }
                 }),
             data_unchanged: !value.parts.data_change,
+            clustering_id: value.parts.clustering_id.map(Into::into),
+            metadata: value.parts.metadata.as_ref().clone(),
         }
     }
 }
@@ -294,6 +318,8 @@ impl TryFrom<pb_actions::AddFragment> for AddFragment {
                 }
             }),
             data_change: !message.data_unchanged,
+            clustering_id: message.clustering_id.map(Ref::try_from).transpose()?,
+            metadata: Arc::new(message.metadata),
         }))
     }
 }
@@ -301,7 +327,8 @@ impl TryFrom<pb_actions::AddFragment> for AddFragment {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::IndexMetadata;
+    use crate::feature_flags::FLAG_OBJECT_METADATA;
+    use crate::format::{ClusteringDefinition, IndexMetadata};
     use crate::rowids::version::RowDatasetVersionSequence;
     use crate::rowids::write_row_ids;
     use crate::transaction::action::test_support::{
@@ -309,6 +336,7 @@ mod tests {
     };
     use crate::transaction::action::{Action, AddDataFile, FieldRef, ReserveFragmentIds};
     use crate::transaction::test_support::{make_stable_row_id_manifest, sample_index_metadata};
+    use lance_core::Error;
     use roaring::RoaringBitmap;
     use rstest::rstest;
 
@@ -319,13 +347,36 @@ mod tests {
             row_id_meta: None,
             last_updated_at_version_meta: None,
             created_at_version_meta: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: true,
         }))
     }
 
-    #[test]
-    fn test_add_fragment_and_data_file_mint_ids() {
-        let manifest = unbacked_manifest();
+    #[rstest]
+    #[case::plain(None, false)]
+    #[case::clustering(Some(7), false)]
+    #[case::metadata(None, true)]
+    #[case::both(Some(7), true)]
+    fn test_add_fragment_and_data_file_mint_ids(
+        #[case] clustering_id: Option<u32>,
+        #[case] has_metadata: bool,
+    ) {
+        let mut manifest = unbacked_manifest();
+        if let Some(id) = clustering_id {
+            manifest.clustering.push(ClusteringDefinition {
+                id,
+                columns: vec![0],
+                provider: "org.example.cluster".into(),
+                version: 1,
+            });
+            manifest.max_clustering_id = id;
+        }
+        let metadata = if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "fragment".into())])
+        } else {
+            HashMap::new()
+        };
         let next = apply(
             &manifest,
             vec![
@@ -335,6 +386,8 @@ mod tests {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: clustering_id.map(|id| Ref::Committed(u64::from(id))),
+                    metadata: Arc::new(metadata.clone()),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -362,6 +415,14 @@ mod tests {
         // The file's field list is stamped in from the action's refs.
         assert_eq!(minted.files[0].fields.as_ref(), &[0]);
         assert_eq!(next.max_fragment_id(), Some(1));
+        assert_eq!(minted.clustering_id, clustering_id);
+        assert_eq!(minted.metadata, metadata);
+        assert_eq!(next.fragments[0], manifest.fragments[0]);
+        assert_eq!(
+            next.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            clustering_id.is_some() || has_metadata
+        );
+        assert_eq!(next.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
     }
 
     #[test]
@@ -533,6 +594,8 @@ mod tests {
             row_id_meta: row_ids.then(|| RowIdMeta::Inline(write_row_ids(&(0..10).into()).into())),
             last_updated_at_version_meta: last_updated.then(versions),
             created_at_version_meta: created.then(versions),
+            clustering_id: None,
+            metadata: Default::default(),
             data_change,
         }))
     }

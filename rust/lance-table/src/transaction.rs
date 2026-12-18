@@ -37,20 +37,26 @@ mod operation;
 mod prepare;
 mod proto;
 mod row_version;
+pub mod staged;
 mod update_map;
 mod validate;
 
+#[cfg(test)]
+mod manifest_build_lookup_tests;
+#[cfg(test)]
+mod mem_wal_schema_change_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 
 pub use builder::{Transaction, TransactionBuilder};
 pub use manifest_build::RANGE_SEGMENTS_CONFIG_KEY;
 pub use operation::{
-    DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex,
-    TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets, reordered_sources,
+    DataOverlayGroup, DataReplacementGroup, FragmentColumnRewrite, Operation, RewriteGroup,
+    RewrittenIndex, TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets, reordered_sources,
 };
 pub use prepare::{FragReuseUpdate, PreparedIndices};
 pub use row_version::has_writer_placed_lineage;
+pub use staged::{StagedChanges, StagedStep};
 pub use update_map::{
     UpdateMap, UpdateMapEntry, translate_config_updates, translate_schema_metadata_updates,
 };

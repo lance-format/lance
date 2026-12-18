@@ -28,5 +28,14 @@ make test
 make integtest
 ```
 
+To check formatting, linting, and types after installing the environment:
+
+```bash
+uv run --no-sync make lint
+```
+
+Python type checks use `ty`. The checked files are configured under
+`[tool.ty.src]` in `pyproject.toml`.
+
 To run the tests on OS X, you may need to increase the default limit on the number of open files:
 `ulimit -n 2048`

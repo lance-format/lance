@@ -321,7 +321,14 @@ impl<'a> Selector<'a> {
                 Path::ArrayIndices(array_indices) => {
                     self.select_array_values_by_indices(item, array_indices)?;
                 }
-                _ => todo!(),
+                // The callers dispatch Root, Current, FilterExpr, and Expr
+                // before this method runs. Reaching one here is an internal
+                // error, so return an error instead of panicking.
+                Path::Root | Path::Current | Path::FilterExpr(_) | Path::Expr(_) => {
+                    return Err(Error::Message(format!(
+                        "unsupported JSONPath segment in item selection: {path}"
+                    )));
+                }
             }
         }
         Ok(true)
@@ -592,14 +599,14 @@ impl<'a> Selector<'a> {
         match op {
             UnaryOperator::Add => {
                 for num in nums {
-                    let owned_num = OwnedJsonb::new(Value::Number(num).to_vec());
+                    let owned_num = OwnedJsonb::new(Value::Number(num).try_to_vec()?);
                     num_vals.push(JsonbItem::Owned(owned_num));
                 }
             }
             UnaryOperator::Subtract => {
                 for num in nums {
                     let neg_num = num.neg()?;
-                    let owned_num = OwnedJsonb::new(Value::Number(neg_num).to_vec());
+                    let owned_num = OwnedJsonb::new(Value::Number(neg_num).try_to_vec()?);
                     num_vals.push(JsonbItem::Owned(owned_num));
                 }
             }
@@ -631,7 +638,7 @@ impl<'a> Selector<'a> {
             BinaryOperator::Modulo => lnum.rem(rnum)?,
             _ => return Ok(vec![]),
         };
-        let owned_num = OwnedJsonb::new(Value::Number(num_val).to_vec());
+        let owned_num = OwnedJsonb::new(Value::Number(num_val).try_to_vec()?);
         Ok(vec![JsonbItem::Owned(owned_num)])
     }
 
@@ -647,7 +654,7 @@ impl<'a> Selector<'a> {
         };
         // Literals are wrapped in a single-element array so they compare like
         // the array of values selected by the other side of the expression.
-        let owned_val = OwnedJsonb::new(Value::Array(vec![value]).to_vec());
+        let owned_val = OwnedJsonb::new(Value::Array(vec![value]).try_to_vec()?);
         Ok(JsonbItem::Owned(owned_val))
     }
 
@@ -744,6 +751,19 @@ impl<'a> Selector<'a> {
         Ok(items)
     }
 
+    /// Converts a `JsonbItem` into a filter-expression value, or `None` for
+    /// items that cannot participate in an expression.
+    fn convert_item_value(item: JsonbItem<'a>) -> Result<Option<PathValue<'a>>> {
+        Ok(match item {
+            JsonbItem::Null => Some(PathValue::Null),
+            JsonbItem::Boolean(v) => Some(PathValue::Boolean(v)),
+            JsonbItem::Number(num) => Some(PathValue::Number(num.as_number()?)),
+            JsonbItem::String(s) => Some(PathValue::String(s)),
+            JsonbItem::Raw(raw) => Some(PathValue::Raw(raw)),
+            _ => None,
+        })
+    }
+
     fn convert_expr_val(
         &mut self,
         item: JsonbItem<'a>,
@@ -756,59 +776,28 @@ impl<'a> Selector<'a> {
 
                 let mut values = Vec::with_capacity(filter_items.len());
                 while let Some(item) = filter_items.pop_front() {
-                    let value = match item {
-                        JsonbItem::Null => PathValue::Null,
-                        JsonbItem::Boolean(v) => PathValue::Boolean(v),
-                        JsonbItem::Number(num) => {
-                            let n = num.as_number()?;
-                            PathValue::Number(n)
-                        }
-                        JsonbItem::String(s) => PathValue::String(s),
+                    match item {
                         JsonbItem::Raw(raw) => {
-                            // collect values in the array.
-                            let array_iter_opt = ArrayIterator::new(raw)?;
-                            if let Some(mut array_iter) = array_iter_opt {
+                            // An array contributes each of its elements; a raw
+                            // scalar contributes the value itself.
+                            if let Some(mut array_iter) = ArrayIterator::new(raw)? {
                                 for item_result in &mut array_iter {
-                                    let item = item_result?;
-                                    let value = match item {
-                                        JsonbItem::Null => PathValue::Null,
-                                        JsonbItem::Boolean(v) => PathValue::Boolean(v),
-                                        JsonbItem::Number(num) => {
-                                            let n = num.as_number()?;
-                                            PathValue::Number(n)
-                                        }
-                                        JsonbItem::String(s) => PathValue::String(s),
-                                        JsonbItem::Raw(raw) => PathValue::Raw(raw),
-                                        _ => {
-                                            continue;
-                                        }
-                                    };
-                                    values.push(value);
+                                    if let Some(value) = Self::convert_item_value(item_result?)? {
+                                        values.push(value);
+                                    }
                                 }
-                            } else {
-                                let jsonb_item = JsonbItem::from_raw_jsonb(raw)?;
-                                let value = match jsonb_item {
-                                    JsonbItem::Null => PathValue::Null,
-                                    JsonbItem::Boolean(v) => PathValue::Boolean(v),
-                                    JsonbItem::Number(num) => {
-                                        let n = num.as_number()?;
-                                        PathValue::Number(n)
-                                    }
-                                    JsonbItem::String(s) => PathValue::String(s),
-                                    JsonbItem::Raw(raw) => PathValue::Raw(raw),
-                                    _ => {
-                                        continue;
-                                    }
-                                };
+                            } else if let Some(value) =
+                                Self::convert_item_value(JsonbItem::from_raw_jsonb(raw)?)?
+                            {
                                 values.push(value);
                             }
-                            continue;
                         }
-                        _ => {
-                            continue;
+                        other => {
+                            if let Some(value) = Self::convert_item_value(other)? {
+                                values.push(value);
+                            }
                         }
-                    };
-                    values.push(value);
+                    }
                 }
                 Ok(ExprValue::Values(values))
             }
@@ -922,7 +911,10 @@ fn elements_at<'a>(
 #[cfg(test)]
 mod tests {
     use super::Selector;
+    use crate::Error;
+    use crate::core::JsonbItem;
     use crate::jsonpath::parse_json_path;
+    use crate::jsonpath::{Expr, Path, PathValue};
     use crate::{OwnedJsonb, RawJsonb};
 
     #[test]
@@ -940,5 +932,26 @@ mod tests {
             reads <= 8,
             "index union read {reads} JEntries for an 8-element prefix"
         );
+    }
+
+    #[test]
+    fn select_by_path_rejects_caller_dispatched_segments() {
+        let array: OwnedJsonb = "[1, 2]".parse().unwrap();
+        let raw = array.as_raw();
+        let paths = [
+            Path::Root,
+            Path::Current,
+            Path::FilterExpr(Box::new(Expr::Value(Box::new(PathValue::Null)))),
+            Path::Expr(Box::new(Expr::Value(Box::new(PathValue::Null)))),
+        ];
+        let mut selector = Selector::new(raw);
+        for path in &paths {
+            selector.items.push_front(JsonbItem::Null);
+            let err = selector.select_by_path(path).unwrap_err();
+            assert!(
+                matches!(err, Error::Message(ref msg) if msg.contains("unsupported JSONPath segment")),
+                "unexpected error: {err}"
+            );
+        }
     }
 }

@@ -13,18 +13,18 @@ use std::{
 };
 
 use arrow::datatypes::{self, UInt8Type};
-use arrow_array::{ArrayRef, ArrowPrimitiveType, PrimitiveArray};
+use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, PrimitiveArray};
 use arrow_array::{
     FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array,
     cast::AsArray,
     types::{Float32Type, UInt64Type},
 };
 use arrow_schema::{DataType, SchemaRef};
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, ROW_ID, Result};
+use lance_derive::async_trait;
 use lance_file::versions::v1::{
     reader::FileReader as V1FileReader, writer::FileWriter as V1FileWriter,
 };
@@ -42,10 +42,10 @@ use serde::{Deserialize, Serialize};
 
 use super::ProductQuantizer;
 use super::distance::{
-    bounded_4bit_scores, build_distance_table_dot, build_distance_table_dot_prepared,
-    build_distance_table_l2, build_distance_table_l2_prepared, compute_pq_distance,
-    compute_pq_distance_4bit_row, compute_pq_distance_4bit_rows, compute_pq_distance_8bit_rows,
-    compute_pq_distance_into, quantize_4bit_distance_table,
+    bounded_4bit_scores, build_distance_table_dot, build_distance_table_dot_canonical,
+    build_distance_table_dot_prepared, build_distance_table_l2, build_distance_table_l2_canonical,
+    build_distance_table_l2_prepared, compute_pq_distance_4bit_row, compute_pq_distance_4bit_rows,
+    compute_pq_distance_8bit_rows, compute_pq_distance_into, quantize_4bit_distance_table,
 };
 use crate::frag_reuse::{FragReuseIndex, FragReuseIndexHandle};
 use crate::scalar::RowIdRemapper;
@@ -56,7 +56,10 @@ use crate::{
         PQ_CODE_COLUMN,
         pq::transform::PQTransformer,
         quantizer::{Quantizer, QuantizerMetadata, QuantizerStorage},
-        storage::{DistCalculator, VectorStore, accumulate_distances_into_heap},
+        storage::{
+            DistCalculator, DistanceCalculatorOptions, QueryResidual, VectorStore,
+            accumulate_distances_into_heap,
+        },
         transform::Transformer,
     },
 };
@@ -324,11 +327,15 @@ impl ProductQuantizationStorage {
 
         if let Some(frag_reuse_index_ref) = frag_reuse_index.as_ref() {
             let transposed_codes = pq_code.values();
+            let has_nulls = row_ids.null_count() > 0;
             let mut new_row_ids = Vec::with_capacity(row_ids.len());
             let mut new_codes = Vec::with_capacity(row_ids.len() * num_sub_vectors);
 
             let row_ids_values = row_ids.values();
             for (i, row_id) in row_ids_values.iter().enumerate() {
+                if has_nulls && row_ids.is_null(i) {
+                    continue;
+                }
                 if let Some(mapped_value) = frag_reuse_index_ref.remap_row_id(*row_id) {
                     new_row_ids.push(mapped_value);
                     new_codes.extend(get_pq_code(
@@ -683,11 +690,15 @@ impl QuantizerStorage for ProductQuantizationStorage {
     // because PQ Storage transposed the PQ codes
     fn remap(&self, mapping: &RowAddrRemap) -> Result<Self> {
         let transposed_codes = self.pq_code.values();
+        let has_nulls = self.row_ids.null_count() > 0;
         let mut new_row_ids = Vec::with_capacity(self.len());
         let mut new_codes = Vec::with_capacity(self.len() * self.metadata.num_sub_vectors);
 
         let row_ids = self.row_ids.values();
         for (i, row_id) in row_ids.iter().enumerate() {
+            if has_nulls && self.row_ids.is_null(i) {
+                continue;
+            }
             match mapping.get(*row_id) {
                 Some(Some(new_id)) => {
                     new_row_ids.push(new_id);
@@ -920,6 +931,29 @@ impl VectorStore for ProductQuantizationStorage {
         }
     }
 
+    fn dist_calculator_canonical_with_scratch<'a>(
+        &'a self,
+        query: ArrayRef,
+        _dist_q_c: f32,
+        _residual: Option<QueryResidual<'a>>,
+        _f32_scratch: &'a mut Vec<f32>,
+        _options: DistanceCalculatorOptions,
+    ) -> Self::DistanceCalculator<'a> {
+        let codebook = self.metadata.codebook.as_ref().unwrap();
+        let codebook_f32 = crate::vector::canonical::array_to_f32_vec(codebook.values().as_ref())
+            .expect("PQ codebook must be a float array");
+        let query_f32 = crate::vector::canonical::array_to_f32_vec(query.as_ref())
+            .expect("PQ query must be a float array");
+        PQDistCalculator::new_canonical(
+            &codebook_f32,
+            self.metadata.nbits,
+            self.metadata.num_sub_vectors,
+            self.pq_code.clone(),
+            &query_f32,
+            self.distance_type,
+        )
+    }
+
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_> {
         let codes = get_pq_code(
             self.pq_code.values(),
@@ -1038,6 +1072,32 @@ impl PQDistCalculator {
         }
     }
 
+    fn new_canonical(
+        codebook: &[f32],
+        num_bits: u32,
+        num_sub_vectors: usize,
+        pq_code: Arc<UInt8Array>,
+        query: &[f32],
+        distance_type: DistanceType,
+    ) -> Self {
+        let distance_table = match distance_type {
+            DistanceType::L2 | DistanceType::Cosine => {
+                build_distance_table_l2_canonical(codebook, num_bits, num_sub_vectors, query)
+            }
+            DistanceType::Dot => {
+                build_distance_table_dot_canonical(codebook, num_bits, num_sub_vectors, query)
+            }
+            _ => unimplemented!("DistanceType is not supported: {:?}", distance_type),
+        };
+        Self {
+            distance_table,
+            num_sub_vectors,
+            pq_code,
+            num_bits,
+            distance_type,
+        }
+    }
+
     fn new_from_codes(
         pairwise_distance_table: &[f32],
         num_bits: u32,
@@ -1070,6 +1130,45 @@ impl PQDistCalculator {
         )
         .map(|v| v as usize)
     }
+    fn compute_distances_into(&self, dists: &mut Vec<f32>) {
+        match self.distance_type {
+            DistanceType::L2 | DistanceType::Dot => {}
+            DistanceType::Cosine => {
+                // it seems we implemented cosine distance at some version,
+                // but from now on, we should use normalized L2 distance.
+                debug_assert!(
+                    false,
+                    "cosine distance should be converted to normalized L2 distance"
+                );
+            }
+            _ => unimplemented!("distance type is not supported: {:?}", self.distance_type),
+        }
+        compute_pq_distance_into(
+            &self.distance_table,
+            self.num_bits,
+            self.num_sub_vectors,
+            self.pq_code.values(),
+            dists,
+        );
+        match self.distance_type {
+            DistanceType::L2 => {}
+            DistanceType::Cosine => {
+                // L2 over normalized vectors:  ||x - y|| = x^2 + y^2 - 2 * xy = 1 + 1 - 2 * xy = 2 * (1 - xy)
+                // Cosine distance: 1 - |xy| / (||x|| * ||y||) = 1 - xy / (x^2 * y^2) = 1 - xy / (1 * 1) = 1 - xy
+                // Therefore, Cosine = L2 / 2
+                for v in dists.iter_mut() {
+                    *v /= 2.0;
+                }
+            }
+            DistanceType::Dot => {
+                let diff = self.num_sub_vectors as f32 - 1.0;
+                for v in dists.iter_mut() {
+                    *v -= diff;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 impl DistCalculator for PQDistCalculator {
@@ -1099,63 +1198,19 @@ impl DistCalculator for PQDistCalculator {
 
     fn distance_all_with_scratch(
         &self,
-        k_hint: usize,
+        _k_hint: usize,
         dists: &mut Vec<f32>,
         _u16_scratch: &mut Vec<u16>,
         _u8_scratch: &mut Vec<u8>,
         _u32_scratch: &mut Vec<u32>,
     ) {
-        if self.distance_type != DistanceType::L2 {
-            *dists = self.distance_all(k_hint);
-            return;
-        }
-        compute_pq_distance_into(
-            &self.distance_table,
-            self.num_bits,
-            self.num_sub_vectors,
-            self.pq_code.values(),
-            dists,
-        );
+        self.compute_distances_into(dists);
     }
 
     fn distance_all(&self, _k_hint: usize) -> Vec<f32> {
-        match self.distance_type {
-            DistanceType::L2 => compute_pq_distance(
-                &self.distance_table,
-                self.num_bits,
-                self.num_sub_vectors,
-                self.pq_code.values(),
-            ),
-            DistanceType::Cosine => {
-                // it seems we implemented cosine distance at some version,
-                // but from now on, we should use normalized L2 distance.
-                debug_assert!(
-                    false,
-                    "cosine distance should be converted to normalized L2 distance"
-                );
-                // L2 over normalized vectors:  ||x - y|| = x^2 + y^2 - 2 * xy = 1 + 1 - 2 * xy = 2 * (1 - xy)
-                // Cosine distance: 1 - |xy| / (||x|| * ||y||) = 1 - xy / (x^2 * y^2) = 1 - xy / (1 * 1) = 1 - xy
-                // Therefore, Cosine = L2 / 2
-                let l2_dists = compute_pq_distance(
-                    &self.distance_table,
-                    self.num_bits,
-                    self.num_sub_vectors,
-                    self.pq_code.values(),
-                );
-                l2_dists.into_iter().map(|v| v / 2.0).collect()
-            }
-            DistanceType::Dot => {
-                let dot_dists = compute_pq_distance(
-                    &self.distance_table,
-                    self.num_bits,
-                    self.num_sub_vectors,
-                    self.pq_code.values(),
-                );
-                let diff = self.num_sub_vectors as f32 - 1.0;
-                dot_dists.into_iter().map(|v| v - diff).collect()
-            }
-            _ => unimplemented!("distance type is not supported: {:?}", self.distance_type),
-        }
+        let mut dists = Vec::new();
+        self.compute_distances_into(&mut dists);
+        dists
     }
 
     fn try_visit_selected_distances(
@@ -2596,7 +2651,7 @@ mod tests {
     async fn test_async_remap_preserves_transposed_codes() {
         #[derive(Debug)]
         struct Mapping(RowAddrRemap);
-        #[async_trait::async_trait]
+        #[lance_derive::async_trait]
         impl lance_index_core::remapping::BatchRowIdRemapper for Mapping {
             async fn remap_row_ids(&self, ids: &[u64]) -> Result<Vec<Option<u64>>> {
                 Ok(ids
@@ -2650,5 +2705,68 @@ mod tests {
         assert_eq!(new_storage.batch.num_columns(), 2);
         assert!(new_storage.batch.column_by_name(ROW_ID).is_some());
         assert!(new_storage.batch.column_by_name(PQ_CODE_COLUMN).is_some());
+    }
+
+    #[rstest]
+    #[case::pq8(8, 16)]
+    #[case::pq4(4, 16)]
+    fn test_dot_distance_all_with_scratch_reuses_buffer_and_matches_distance_all(
+        #[case] num_bits: u32,
+        #[case] num_sub_vectors: usize,
+    ) {
+        let num_centroids = 1usize << num_bits;
+        let distance_table: Vec<f32> = (0..num_sub_vectors * num_centroids)
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.03125)
+            .collect();
+        let bytes_per_row = if num_bits == 4 {
+            num_sub_vectors / 2
+        } else {
+            num_sub_vectors
+        };
+
+        let make_calc = |num_rows: usize| {
+            let codes: Vec<u8> = (0..num_rows * bytes_per_row)
+                .map(|i| ((i * 73 + 19) & 0xff) as u8)
+                .collect();
+            PQDistCalculator {
+                distance_table: distance_table.clone(),
+                pq_code: Arc::new(UInt8Array::from(codes)),
+                num_sub_vectors,
+                num_bits,
+                distance_type: DistanceType::Dot,
+            }
+        };
+
+        let mut dists = Vec::with_capacity(512);
+        dists.resize(512, f32::NAN);
+        let initial_ptr = dists.as_ptr();
+        let initial_cap = dists.capacity();
+        let mut u16_scratch = Vec::new();
+        let mut u8_scratch = Vec::new();
+        let mut u32_scratch = Vec::new();
+
+        for num_rows in [257usize, 33, 0, 512] {
+            let calc = make_calc(num_rows);
+            let expected_per_row: Vec<u32> = (0..num_rows)
+                .map(|id| calc.distance(id as u32).to_bits())
+                .collect();
+            let expected_all: Vec<u32> = calc
+                .distance_all(10)
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            calc.distance_all_with_scratch(
+                10,
+                &mut dists,
+                &mut u16_scratch,
+                &mut u8_scratch,
+                &mut u32_scratch,
+            );
+            assert_eq!(dists.as_ptr(), initial_ptr);
+            assert_eq!(dists.capacity(), initial_cap);
+            let actual: Vec<u32> = dists.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(actual, expected_per_row);
+            assert_eq!(actual, expected_all);
+        }
     }
 }

@@ -17,6 +17,7 @@ use lance_arrow::{FieldExt, RecordBatchExt};
 use lance_core::datatypes::{
     BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_MINIMAL_FIELDS, OnMissing, OnTypeMismatch, Schema,
 };
+use lance_core::memory::cgroup_memory_limit_bytes;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result, is_system_column};
 use lance_datafusion::utils::StreamingWriteSource;
@@ -25,6 +26,12 @@ use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 use roaring::RoaringBitmap;
 
 use super::{FileFragment, FragmentUpdateColumnsResult, duplicate_field_path, relax_nullability};
+use crate::dataset::merge_join::accounting::full_batch_row_bytes;
+use crate::dataset::merge_join::cgroup_default_pool_size;
+use crate::dataset::merge_join::spill::{
+    maybe_trim_allocator_after_wide_chunk, release_new_fragment_data_files_page_cache,
+    should_sync_dirty_page_cache,
+};
 use crate::dataset::utils::SchemaAdapter;
 
 /// How the source's columns map onto the fragment, worked out before any
@@ -132,55 +139,85 @@ impl FileFragment {
             )
             .await?;
 
+        let pool_size = usize::try_from(cgroup_default_pool_size(cgroup_memory_limit_bytes()))
+            .unwrap_or(usize::MAX);
+        let output_batch_budget = (pool_size / 8).max(1);
+        let sync_dirty = should_sync_dirty_page_cache(Some(pool_size));
         let mut matched_offsets = RoaringBitmap::new();
+        let mut fragment_bytes_written = 0usize;
         let written = async {
             let mut leftover = None;
-            let mut rows_consumed = 0;
+            let mut rows_consumed = 0usize;
             // An empty projection reads only the live rows' `_rowaddr`.
             while let Some(batch) = updater.next().await? {
                 let expected = batch[ROW_ADDR].as_primitive::<UInt64Type>().clone();
-                let values = if expected.is_empty() {
-                    vec![columns.empty_values.clone()]
-                } else {
-                    let supplied = next_aligned_rows(
+                if expected.is_empty() {
+                    updater
+                        .write_batch_chunk_bounded(
+                            columns.empty_values.clone(),
+                            output_batch_budget,
+                        )
+                        .await?;
+                    updater.finish_batch_chunks(output_batch_budget).await?;
+                    continue;
+                }
+
+                // Stream aligned rows one bounded chunk at a time directly into the updater
+                // instead of accumulating a Vec<RecordBatch> for the entire `expected.len()`.
+                let mut part_start = 0usize;
+                while part_start < expected.len() {
+                    let remaining = expected.len() - part_start;
+                    let part = next_aligned_chunk(
                         self.id(),
                         &columns.source_schema,
                         &mut stream,
                         &mut leftover,
-                        expected.len(),
+                        remaining,
+                        output_batch_budget,
                     )
                     .await?;
-                    let mut part_start = 0;
-                    for part in &supplied {
-                        self.check_alignment(
-                            &expected.slice(part_start, part.num_rows()),
-                            part,
-                            &columns,
-                            rows_consumed + part_start,
-                        )?;
-                        part_start += part.num_rows();
-                    }
-                    debug_assert_eq!(part_start, expected.len());
-                    rows_consumed += part_start;
-                    supplied
-                        .iter()
-                        .map(|part| self.value_columns(part, &columns))
-                        .collect::<Result<Vec<_>>>()?
-                };
+                    let part_rows = part.num_rows();
+                    self.check_alignment(
+                        &expected.slice(part_start, part_rows),
+                        &part,
+                        &columns,
+                        rows_consumed + part_start,
+                    )?;
+                    let values = self.value_columns(&part, &columns)?;
+                    let chunk_bytes = values.get_array_memory_size();
+                    fragment_bytes_written = fragment_bytes_written.saturating_add(chunk_bytes);
+                    updater
+                        .write_batch_chunk_bounded(values, output_batch_budget)
+                        .await?;
+                    maybe_trim_allocator_after_wide_chunk(chunk_bytes, output_batch_budget);
+                    part_start += part_rows;
+                }
+                debug_assert_eq!(part_start, expected.len());
+                rows_consumed += part_start;
                 matched_offsets.extend(
                     expected
                         .values()
                         .iter()
                         .map(|addr| RowAddress::from(*addr).row_offset()),
                 );
-                updater.update_batches(values).await?;
+                updater.finish_batch_chunks(output_batch_budget).await?;
             }
             self.check_exhausted(&mut stream, leftover).await?;
             updater.finish().await
         }
         .await;
         let mut fragment = match written {
-            Ok(fragment) => fragment,
+            Ok(fragment) => {
+                release_new_fragment_data_files_page_cache(
+                    &self.dataset,
+                    self,
+                    &fragment,
+                    fragment_bytes_written,
+                    sync_dirty,
+                )
+                .await;
+                fragment
+            }
             Err(err) => {
                 updater.cleanup_unfinished_writer().await;
                 return Err(err);
@@ -422,20 +459,19 @@ impl FileFragment {
     }
 }
 
-/// Pull exactly `num_rows` rows from `stream`, carrying any surplus of the last
-/// batch over in `leftover`. Source sub-batches are kept separate so they reach
-/// [`crate::dataset::updater::Updater::update_batches`] without a concatenation
-/// that could overflow a 32-bit variable-width offset.
-async fn next_aligned_rows(
+/// Pull one non-empty aligned chunk (at most `max_rows` rows and bounded by
+/// `max_chunk_bytes`, always advancing by at least 1 row) from `stream`, carrying
+/// any remainder in `leftover`.
+async fn next_aligned_chunk(
     fragment_id: usize,
     source_schema: &SchemaRef,
     stream: &mut SendableRecordBatchStream,
     leftover: &mut Option<RecordBatch>,
-    num_rows: usize,
-) -> Result<Vec<RecordBatch>> {
-    let mut parts = Vec::new();
-    let mut remaining = num_rows;
-    while remaining > 0 {
+    max_rows: usize,
+    max_chunk_bytes: usize,
+) -> Result<RecordBatch> {
+    let budget = max_chunk_bytes.max(1);
+    loop {
         let batch = match leftover.take() {
             Some(batch) => batch,
             None => {
@@ -453,21 +489,33 @@ async fn next_aligned_rows(
         // concatenated one: field metadata such as the JSON extension decides
         // the physical conversion, and a batch may arrive without it.
         let batch = RecordBatch::try_new(source_schema.clone(), batch.columns().to_vec())?;
-        // An empty slice still holds its parent's buffers, so it is dropped
-        // here instead of being kept in `parts`.
-        if batch.num_rows() == 0 {
+        let batch_rows = batch.num_rows();
+        if batch_rows == 0 {
             continue;
         }
-        if batch.num_rows() > remaining {
-            parts.push(batch.slice(0, remaining));
-            *leftover = Some(batch.slice(remaining, batch.num_rows() - remaining));
-            remaining = 0;
+        let capped_rows = batch_rows.min(max_rows);
+        let take_rows = if capped_rows > 1 && batch.get_array_memory_size() > budget {
+            let mut take = 0usize;
+            let mut acc_bytes = 0usize;
+            while take < capped_rows {
+                let row_bytes = full_batch_row_bytes(&batch, take);
+                if take > 0 && acc_bytes.saturating_add(row_bytes) > budget {
+                    break;
+                }
+                acc_bytes = acc_bytes.saturating_add(row_bytes);
+                take += 1;
+            }
+            take.max(1)
         } else {
-            remaining -= batch.num_rows();
-            parts.push(batch);
+            capped_rows
+        };
+
+        if take_rows < batch_rows {
+            *leftover = Some(batch.slice(take_rows, batch_rows - take_rows));
+            return Ok(batch.slice(0, take_rows));
         }
+        return Ok(batch);
     }
-    Ok(parts)
 }
 
 /// Columns are taken by position, so a batch whose columns differ from the
@@ -608,9 +656,22 @@ mod tests {
         ));
         let mut leftover = None;
 
-        let parts = next_aligned_rows(0, &declared, &mut stream, &mut leftover, 3)
+        let mut parts = Vec::new();
+        let mut remaining = 3usize;
+        while remaining > 0 {
+            let part = next_aligned_chunk(
+                0,
+                &declared,
+                &mut stream,
+                &mut leftover,
+                remaining,
+                1024 * 1024,
+            )
             .await
             .unwrap();
+            remaining -= part.num_rows();
+            parts.push(part);
+        }
 
         assert_eq!(
             parts.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(),

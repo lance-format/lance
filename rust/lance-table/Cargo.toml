@@ -23,6 +23,7 @@ arrow-buffer.workspace = true
 arrow-ipc.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
+lance-derive.workspace = true
 aws-credential-types = { workspace = true, optional = true }
 blake3.workspace = true
 aws-sdk-dynamodb = { workspace = true, optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
@@ -30,6 +31,7 @@ byteorder.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
+hex.workspace = true
 log.workspace = true
 num-traits.workspace = true
 object_store.workspace = true

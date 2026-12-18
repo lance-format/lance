@@ -22,6 +22,7 @@
 //! terms of a lock. The trait [CommitLock] can be implemented as a simpler
 //! alternative to [CommitHandler].
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -52,9 +53,14 @@ use url::Url;
 #[cfg(feature = "dynamodb")]
 pub mod dynamodb;
 pub mod external_manifest;
+mod local_initial;
+#[doc(hidden)]
+pub use local_initial::InitialHistoryLock;
 
 use lance_core::{Error, Result};
-use lance_io::object_store::{CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams};
+use lance_io::object_store::{
+    CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams, ObjectStoreRegistry,
+};
 use lance_io::traits::{WriteExt, Writer};
 
 use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
@@ -242,6 +248,10 @@ pub fn write_manifest_file_to_path<'a>(
         Ok(res)
     })
 }
+
+/// Tag names grouped by branch and version. The same name can protect
+/// different snapshots in storage and in the catalog.
+pub type VersionTags = HashMap<String, HashMap<u64, HashSet<String>>>;
 
 #[derive(Debug, Clone)]
 pub struct ManifestLocation {
@@ -728,7 +738,14 @@ fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocatio
     }
 
     if let Some((version, entry, naming_scheme)) = latest_entry {
-        let metadata = entry.metadata()?;
+        // Use `fs::metadata` rather than `DirEntry::metadata`: the latter does
+        // not follow symlinks (e.g., lstat on Unix) and would return the
+        // symlink path length and link metadata instead of the target manifest
+        // file's metadata.
+        let metadata = std::fs::metadata(entry.path())?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
         Ok(Some(ManifestLocation {
             version,
             path: naming_scheme.manifest_path(base, version),
@@ -934,6 +951,47 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
     .boxed()
 }
 
+/// What a handler has established about its entire initial publication call.
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum InitialManifestPublication {
+    #[default]
+    Unverified,
+    NotPublished,
+    Published,
+}
+
+/// Catalog responsible for protecting a table's tagged snapshots.
+#[lance_derive::async_trait]
+pub trait VersionTagResolver: Send + Sync {
+    /// Namespace identity, table identifier and storage root used for commits.
+    fn table_identity(&self) -> (String, &[String], &Path);
+
+    /// Whether storage alone accounts for all versions and their files.
+    /// Return false if deleting a manifest can leave a catalog record behind.
+    ///
+    /// ```
+    /// use lance_table::io::commit::VersionTagResolver;
+    /// fn requires_catalog_retirement(resolver: &dyn VersionTagResolver) -> bool {
+    ///     !resolver.versions_derived_from_storage()
+    /// }
+    /// ```
+    fn versions_derived_from_storage(&self) -> bool {
+        false
+    }
+
+    /// Merge catalog tags into the storage inventory and resolve each pinned
+    /// snapshot once. An incomplete inventory must fail maintenance.
+    async fn resolve_version_tags(
+        &self,
+        table_uri: &str,
+        object_store: &ObjectStore,
+        registry: &ObjectStoreRegistry,
+        store_params: Option<&ObjectStoreParams>,
+        tags: &mut VersionTags,
+    ) -> Result<Vec<(String, ManifestLocation)>>;
+}
+
 /// Handle commits that prevent conflicting writes.
 ///
 /// Commit implementations ensure that if there are multiple concurrent writers
@@ -942,9 +1000,26 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
 /// This trait is also responsible for resolving where the manifests live.
 ///
 // TODO: pub(crate)
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// Catalog that manages tagged versions, if any. Commit decorators must
+    /// forward this method so a write cannot bypass the table's catalog.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.version_tag_resolver().is_none());
+    /// ```
+    fn version_tag_resolver(&self) -> Option<&dyn VersionTagResolver> {
+        None
+    }
+
+    /// A successful commit returns the generation from the final-path write.
+    #[doc(hidden)]
+    fn returns_written_manifest_etag(&self) -> bool {
+        false
+    }
+
     /// Reject a write before the commit stages transaction or manifest files.
     /// A read-only handler can return its usual write error here.
     ///
@@ -1128,6 +1203,14 @@ pub trait CommitHandler: Debug + Send + Sync {
         object_store: &'a ObjectStore,
         since_version: u64,
     ) -> BoxStream<'a, Result<ManifestLocation>> {
+        if self.version_tag_resolver().is_some() {
+            return futures::stream::once(async {
+                Err(Error::not_supported_source(
+                    "A managed commit handler must list registered manifest locations".into(),
+                ))
+            })
+            .boxed();
+        }
         default_list_manifest_locations_since(base_path, object_store, since_version)
     }
 
@@ -1189,6 +1272,67 @@ pub trait CommitHandler: Debug + Send + Sync {
             manifest_writer,
             naming_scheme,
             transaction,
+        )
+        .await
+    }
+
+    /// Whether this handler uses the built-in native filesystem publication path
+    /// when the resolved store supports it. A wrapper must own its whole
+    /// initial publication before reporting a conclusive outcome.
+    #[doc(hidden)]
+    fn uses_native_initial_publication(&self) -> bool {
+        false
+    }
+
+    /// Publish the first attached manifest of a new history, including a clone
+    /// whose first version is greater than one.
+    ///
+    /// The default preserves the handler's normal commit and makes no claim
+    /// about the outcome of an error. A custom handler must not report a
+    /// conclusive loss based on just the last of several publication attempts.
+    #[doc(hidden)]
+    async fn commit_new_history(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+        publication: &mut InitialManifestPublication,
+        initial_lock: Option<&InitialHistoryLock>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        if self.uses_native_initial_publication()
+            && let Some(fsync) = object_store.native_initial_manifest_fsync()
+        {
+            return local_initial::commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+                fsync,
+                publication,
+                initial_lock,
+            )
+            .await;
+        }
+
+        self.commit_with_transaction_id(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+            transaction_uuid,
+            read_version,
         )
         .await
     }
@@ -1629,7 +1773,7 @@ async fn resolve_commit_handler(
             let handler_type = store_handler_type.unwrap_or_else(|| {
                 let scheme = url.as_ref().map_or("file", Url::scheme);
                 match scheme {
-                    "cos" => CommitHandlerType::TencentCos,
+                    "cos" | "cosn" => CommitHandlerType::TencentCos,
                     "file" | "file-object-store" if cfg!(windows) => CommitHandlerType::Rename,
                     // On Windows, a drive letter parses as a one-character scheme.
                     scheme if cfg!(windows) && scheme.len() == 1 => CommitHandlerType::Rename,
@@ -1687,7 +1831,7 @@ static WARNED_ON_UNSAFE_COMMIT: AtomicBool = AtomicBool::new(false);
 /// This will log a warning the first time it is used.
 pub struct UnsafeCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 #[allow(clippy::too_many_arguments)]
 impl CommitHandler for UnsafeCommitHandler {
     fn is_version_not_found_definitive(&self) -> bool {
@@ -1752,7 +1896,7 @@ impl Debug for UnsafeCommitHandler {
 }
 
 /// A commit implementation that uses a lock to prevent conflicting writes.
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait CommitLock: Debug {
     type Lease: CommitLease;
 
@@ -1771,7 +1915,7 @@ pub trait CommitLock: Debug {
     async fn lock(&self, version: u64) -> std::result::Result<Self::Lease, CommitError>;
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 pub trait CommitLease: Send + Sync {
     /// Return the lease, indicating whether the commit was successful.
     ///
@@ -1832,7 +1976,7 @@ impl<L: CommitLease + 'static> Drop for LeaseGuard<L> {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl<T: CommitLock + Send + Sync> CommitHandler for T
 where
     T::Lease: 'static,
@@ -1897,7 +2041,7 @@ where
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl<T: CommitLock + Send + Sync> CommitHandler for Arc<T>
 where
     T::Lease: 'static,
@@ -1939,8 +2083,12 @@ where
 /// This only works for object stores that support atomic rename if not exist.
 pub struct RenameCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for RenameCommitHandler {
+    fn uses_native_initial_publication(&self) -> bool {
+        true
+    }
+
     fn is_manifest_write_once(&self) -> bool {
         true
     }
@@ -2025,8 +2173,16 @@ impl Debug for RenameCommitHandler {
 
 pub struct ConditionalPutCommitHandler;
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
+    fn uses_native_initial_publication(&self) -> bool {
+        true
+    }
+
+    fn returns_written_manifest_etag(&self) -> bool {
+        true
+    }
+
     fn is_manifest_write_once(&self) -> bool {
         true
     }
@@ -2129,7 +2285,7 @@ impl TencentCosCommitHandler {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl CommitHandler for TencentCosCommitHandler {
     fn check_can_commit(&self) -> Result<()> {
         Err(Self::write_error())
@@ -2202,12 +2358,12 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use async_trait::async_trait;
     use bytes::Bytes;
     use lance_core::utils::tempfile::TempObjDir;
     use lance_core::utils::testing::{
         CountingObjectStore, ProxyObjectStore, ProxyObjectStorePolicy,
     };
+    use lance_derive::async_trait;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
         PutOptions, PutPayload, PutResult,
@@ -2962,7 +3118,7 @@ mod tests {
         released: Arc<AtomicBool>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLock for TrackingLock {
         type Lease = TrackingLease;
         async fn lock(&self, _version: u64) -> std::result::Result<Self::Lease, CommitError> {
@@ -2972,7 +3128,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLease for TrackingLease {
         async fn release(&self, _success: bool) -> std::result::Result<(), CommitError> {
             self.released
@@ -2995,7 +3151,7 @@ mod tests {
         released: Arc<AtomicBool>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLock for HangingReleaseLock {
         type Lease = HangingReleaseLease;
         async fn lock(&self, _version: u64) -> std::result::Result<Self::Lease, CommitError> {
@@ -3006,7 +3162,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl CommitLease for HangingReleaseLease {
         async fn release(&self, _success: bool) -> std::result::Result<(), CommitError> {
             // The first release (the explicit one) hangs, simulating a release
@@ -3057,9 +3213,12 @@ mod tests {
         )
     }
 
+    #[rstest::rstest]
+    #[case::cos("cos")]
+    #[case::cosn("cosn")]
     #[tokio::test]
-    async fn test_cos_commit_requires_custom_handler() {
-        let handler = commit_handler_from_url("cos://bucket-a/ds", &None)
+    async fn test_cos_commit_requires_custom_handler(#[case] scheme: &str) {
+        let handler = commit_handler_from_url(&format!("{scheme}://bucket-a/ds"), &None)
             .await
             .unwrap();
         assert_eq!(format!("{:?}", handler), "TencentCosCommitHandler");
@@ -3253,5 +3412,136 @@ mod tests {
              used to follow it drained up to a thousand more, spilling into \
              further listing pages"
         );
+    }
+
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_current_manifest_path_follows_symlink(
+        #[values(ManifestNamingScheme::V1, ManifestNamingScheme::V2)]
+        naming_scheme: ManifestNamingScheme,
+    ) {
+        use lance_core::utils::tempfile::TempStdDir;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempStdDir::default();
+        let blobs_dir = sandbox.join("blobs");
+        let snapshot_base = sandbox.join("snapshots").join("dataset.lance");
+        let versions_dir = snapshot_base.join(VERSIONS_DIR);
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        std::fs::create_dir_all(&versions_dir).unwrap();
+
+        let object_store = ObjectStore::local();
+        let blob_fs_path = blobs_dir.join("manifest_blob");
+        let blob_obj_path = Path::from_absolute_path(&blob_fs_path).unwrap();
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+        write_manifest_file_to_path(&object_store, &mut manifest, None, &blob_obj_path, None)
+            .await
+            .unwrap();
+
+        let target_metadata = std::fs::metadata(&blob_fs_path).unwrap();
+        assert!(
+            target_metadata.len() > 64,
+            "real manifest should be larger than the relative symlink path"
+        );
+
+        let base = Path::from_absolute_path(&snapshot_base).unwrap();
+        let manifest_path = naming_scheme.manifest_path(&base, 1);
+        let manifest_filename = manifest_path.filename().unwrap();
+        // Relative symlink matching HuggingFace Hub's snapshot -> blobs layout.
+        symlink(
+            "../../../blobs/manifest_blob",
+            versions_dir.join(manifest_filename),
+        )
+        .unwrap();
+
+        let location = current_manifest_path(&object_store, &base).await.unwrap();
+        assert_eq!(location.version, 1);
+        assert_eq!(location.naming_scheme, naming_scheme);
+        assert_eq!(location.path, manifest_path);
+        assert_eq!(
+            location.size,
+            Some(target_metadata.len()),
+            "manifest location size must reflect the symlink target, not the symlink path"
+        );
+        assert_eq!(
+            location.e_tag,
+            Some(get_etag(&target_metadata)),
+            "manifest location e_tag must reflect the symlink target"
+        );
+
+        // Opening with the reported size and reading via `read_manifest_proto`
+        // must succeed with the exact target file size.
+        let reader = object_store
+            .open_with_size_u64(&location.path, location.size.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reader.size_u64().await.unwrap(), target_metadata.len());
+        let decoded =
+            crate::io::manifest::read_manifest_proto(&object_store, &location.path, location.size)
+                .await
+                .unwrap();
+        assert_eq!(decoded.version, 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_current_manifest_path_ignores_broken_symlink() {
+        use lance_core::utils::tempfile::TempStdDir;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempStdDir::default();
+        let dataset_dir = sandbox.join("dataset.lance");
+        let versions_dir = dataset_dir.join(VERSIONS_DIR);
+        std::fs::create_dir_all(&versions_dir).unwrap();
+
+        let object_store = ObjectStore::local();
+        let base = Path::from_absolute_path(&dataset_dir).unwrap();
+        let v1_path = ManifestNamingScheme::V1.manifest_path(&base, 1);
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+        write_manifest_file_to_path(&object_store, &mut manifest, None, &v1_path, None)
+            .await
+            .unwrap();
+
+        // Broken symlink for a higher version must not be returned as the latest manifest.
+        symlink("../../../blobs/missing", versions_dir.join("2.manifest")).unwrap();
+
+        let location = current_manifest_path(&object_store, &base).await.unwrap();
+        assert_eq!(location.version, 1);
+        assert_eq!(location.path, v1_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_current_manifest_path_ignores_symlink_to_directory() {
+        use lance_core::utils::tempfile::TempStdDir;
+        use std::os::unix::fs::symlink;
+
+        let sandbox = TempStdDir::default();
+        let target_dir = sandbox.join("not_a_manifest_dir");
+        let dataset_dir = sandbox.join("dataset.lance");
+        let versions_dir = dataset_dir.join(VERSIONS_DIR);
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&versions_dir).unwrap();
+
+        let object_store = ObjectStore::local();
+        let base = Path::from_absolute_path(&dataset_dir).unwrap();
+        let v1_path = ManifestNamingScheme::V1.manifest_path(&base, 1);
+        let mut manifest = test_manifest();
+        manifest.version = 1;
+        write_manifest_file_to_path(&object_store, &mut manifest, None, &v1_path, None)
+            .await
+            .unwrap();
+
+        // A symlink-to-directory at a higher version must fall back cleanly to
+        // listing instead of returning a directory as the latest manifest.
+        symlink(&target_dir, versions_dir.join("2.manifest")).unwrap();
+
+        assert!(current_manifest_local(&base).unwrap().is_none());
+        let location = current_manifest_path(&object_store, &base).await.unwrap();
+        assert_eq!(location.version, 1);
+        assert_eq!(location.path, v1_path);
     }
 }

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::scalar::lance_format::LanceIndexStore;
+use arrow_array::Array;
 use lance_core::cache::LanceCache;
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -64,11 +65,9 @@ fn run(id: u64, positions: bool, coordinates: bool) -> InnerBuilder {
 fn merger(store: Arc<dyn IndexStore>, positions: bool) -> FinalMerge {
     FinalMerge {
         store,
-        target: PartitionWriteTarget::Final,
         budget: 4 << 20,
         target_bytes: None,
         ids: Arc::new(AtomicU64::new(100)),
-        fragment_mask: 0,
         token_format: TokenSetFormat::Fst,
         with_position: positions,
         block_size: 256,
@@ -83,13 +82,8 @@ async fn inputs(
 ) -> Result<WorkerOutput> {
     let mut output = WorkerOutput::default();
     for id in 0..4 {
-        let (id, files) = write_run(
-            run(id, positions, coordinates),
-            store,
-            PartitionWriteTarget::Final,
-            &Stop::default(),
-        )
-        .await?;
+        let (id, files) =
+            write_run(run(id, positions, coordinates), store, &Stop::default()).await?;
         output.partitions.push(id);
         output.files.extend(files);
     }
@@ -114,9 +108,9 @@ async fn final_serialized_target_bounds_grouping_without_changing_memory(
                 .iter()
                 .filter(|file| {
                     [
-                        PartitionWriteTarget::Final.posting_path(*id),
-                        PartitionWriteTarget::Final.token_path(*id),
-                        PartitionWriteTarget::Final.doc_path(*id),
+                        posting_file_path(*id),
+                        token_file_path(*id),
+                        doc_file_path(*id),
                     ]
                     .contains(&file.path)
                 })
@@ -135,9 +129,7 @@ async fn final_serialized_target_bounds_grouping_without_changing_memory(
     let mut rows = Vec::new();
     for id in output.partitions {
         let docs = DocSet::load(
-            store
-                .open_index_file(&PartitionWriteTarget::Final.doc_path(id))
-                .await?,
+            store.open_index_file(&doc_file_path(id)).await?,
             false,
             None,
         )
@@ -206,9 +198,7 @@ async fn merges_persisted_runs_preserving_documents(
     );
     let id = output.partitions[0];
     let docs = DocSet::load(
-        store
-            .open_index_file(&PartitionWriteTarget::Final.doc_path(id))
-            .await?,
+        store.open_index_file(&doc_file_path(id)).await?,
         false,
         None,
     )
@@ -216,15 +206,11 @@ async fn merges_persisted_runs_preserving_documents(
     assert_eq!(docs.len(), 32);
     assert_eq!(docs.coordinate_rank(), if coordinates { 2 } else { 0 });
     let tokens = TokenSet::load(
-        store
-            .open_index_file(&PartitionWriteTarget::Final.token_path(id))
-            .await?,
+        store.open_index_file(&token_file_path(id)).await?,
         TokenSetFormat::Fst,
     )
     .await?;
-    let postings = store
-        .open_index_file(&PartitionWriteTarget::Final.posting_path(id))
-        .await?;
+    let postings = store.open_index_file(&posting_file_path(id)).await?;
     assert_eq!(tokens.len(), 256);
     for term in 0..256 {
         let token_id = tokens.get(&format!("term{term:04}")).unwrap() as usize;
@@ -274,12 +260,7 @@ async fn merges_persisted_runs_preserving_documents(
             .iter()
             .all(|f| !f.path.ends_with(".merge.lance"))
     );
-    assert!(
-        store
-            .open_index_file(&PartitionWriteTarget::Final.posting_path(0))
-            .await
-            .is_err()
-    );
+    assert!(store.open_index_file(&posting_file_path(0)).await.is_err());
     Ok(())
 }
 
@@ -319,13 +300,7 @@ async fn large_position_streams_roundtrip_through_current_file_chunks() -> Resul
             posting.add(doc, PositionRecorder::Position(positions.clone().into()));
         }
         builder.posting_lists.push(posting);
-        let (id, files) = write_run(
-            builder,
-            store.as_ref(),
-            PartitionWriteTarget::Final,
-            &Stop::default(),
-        )
-        .await?;
+        let (id, files) = write_run(builder, store.as_ref(), &Stop::default()).await?;
         input.partitions.push(id);
         input.files.extend(files);
     }
@@ -334,9 +309,7 @@ async fn large_position_streams_roundtrip_through_current_file_chunks() -> Resul
     let output = context.finish(input).await?;
     assert_eq!(output.partitions.len(), 1);
     let id = output.partitions[0];
-    let reader = store
-        .open_index_file(&PartitionWriteTarget::Final.posting_path(id))
-        .await?;
+    let reader = store.open_index_file(&posting_file_path(id)).await?;
     let batch = reader.read_range(0..1, None).await?;
     let schema: Schema = reader.schema().into();
     assert_eq!(
@@ -394,12 +367,7 @@ async fn cancelled_final_merge_retains_inputs() -> Result<()> {
         .expect("cancelled merge must fail");
     assert!(matches!(error, Error::Execution { .. }));
     assert!(error.to_string().contains("cancelled"));
-    assert!(
-        store
-            .open_index_file(&PartitionWriteTarget::Final.posting_path(0))
-            .await
-            .is_ok()
-    );
+    assert!(store.open_index_file(&posting_file_path(0)).await.is_ok());
     Ok(())
 }
 
@@ -411,12 +379,7 @@ async fn metadata_over_budget_keeps_valid_first_level_outputs() -> Result<()> {
     ctx.budget = 16 << 10;
     let output = ctx.finish(input).await?;
     assert_eq!(output.partitions, vec![0, 1, 2, 3]);
-    assert!(
-        store
-            .open_index_file(&PartitionWriteTarget::Final.posting_path(0))
-            .await
-            .is_ok()
-    );
+    assert!(store.open_index_file(&posting_file_path(0)).await.is_ok());
     Ok(())
 }
 
@@ -439,6 +402,7 @@ struct Probe {
     fault: Fault,
     reads: std::sync::atomic::AtomicUsize,
     doc_reads: std::sync::atomic::AtomicUsize,
+    multirow_doc_bytes: std::sync::atomic::AtomicUsize,
     writes: std::sync::atomic::AtomicUsize,
     manifest_live: std::sync::atomic::AtomicUsize,
     manifest_peak: std::sync::atomic::AtomicUsize,
@@ -465,6 +429,7 @@ impl ProbeStore {
                 fault,
                 reads: Default::default(),
                 doc_reads: Default::default(),
+                multirow_doc_bytes: Default::default(),
                 writes: Default::default(),
                 manifest_live: Default::default(),
                 manifest_peak: Default::default(),
@@ -486,7 +451,7 @@ impl lance_core::deepsize::DeepSizeOf for ProbeStore {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl IndexStore for ProbeStore {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -578,7 +543,7 @@ impl Drop for ProbeReader {
     }
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl IndexReader for ProbeReader {
     async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
         self.read_range(
@@ -620,6 +585,11 @@ impl IndexReader for ProbeReader {
             }
         }
         let batch = self.inner.read_range(range, projection).await?;
+        if self.is_documents && projection.is_none() && batch.num_rows() > 1 {
+            self.probe
+                .multirow_doc_bytes
+                .fetch_max(batch.get_array_memory_size(), Ordering::Relaxed);
+        }
         if is_posting {
             self.probe
                 .posting_bytes_peak
@@ -646,7 +616,7 @@ struct ProbeWriter {
     probe: Arc<Probe>,
 }
 
-#[async_trait::async_trait]
+#[lance_derive::async_trait]
 impl crate::scalar::IndexWriter for ProbeWriter {
     async fn write_record_batch(&mut self, batch: RecordBatch) -> Result<u64> {
         if self.probe.fault == Fault::Write {
@@ -702,13 +672,7 @@ async fn small_postings_fill_the_admitted_read_window() -> Result<()> {
             posting.add(0, PositionRecorder::Count(1));
             builder.posting_lists.push(posting);
         }
-        let (id, files) = write_run(
-            builder,
-            inner.as_ref(),
-            PartitionWriteTarget::Final,
-            &Stop::default(),
-        )
-        .await?;
+        let (id, files) = write_run(builder, inner.as_ref(), &Stop::default()).await?;
         input.partitions.push(id);
         input.files.extend(files);
     }
@@ -751,13 +715,7 @@ async fn document_reads_use_admitted_metadata_and_byte_windows() -> Result<()> {
             posting.add(doc, PositionRecorder::Count(1));
         }
         builder.posting_lists.push(posting);
-        let (id, files) = write_run(
-            builder,
-            inner.as_ref(),
-            PartitionWriteTarget::Final,
-            &Stop::default(),
-        )
-        .await?;
+        let (id, files) = write_run(builder, inner.as_ref(), &Stop::default()).await?;
         input.partitions.push(id);
         input.files.extend(files);
     }
@@ -769,6 +727,126 @@ async fn document_reads_use_admitted_metadata_and_byte_windows() -> Result<()> {
     assert!(
         store.probe.doc_reads.load(Ordering::Relaxed) <= 8,
         "admitted lengths and small document files must not require many remote round trips"
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct TextPayload {
+    wide: bool,
+}
+
+impl TextPayload {
+    fn value(&self, address: u64) -> Option<String> {
+        match address {
+            206 if self.wide => Some("w".repeat(256 << 10)),
+            n if n.is_multiple_of(4) => None,
+            n => Some(format!("doc-{n}")),
+        }
+    }
+}
+
+#[lance_derive::async_trait]
+impl crate::scalar::lance_format::FtsDocumentColumns for TextPayload {
+    fn schema(&self, documents: &Schema) -> SchemaRef {
+        let mut schema = documents.clone();
+        schema.fields = schema
+            .fields
+            .iter()
+            .cloned()
+            .chain([
+                Arc::new(Field::new("label", DataType::Utf8, true)),
+                Arc::new(Field::new("bytes", DataType::LargeBinary, true)),
+            ])
+            .collect();
+        schema
+            .metadata
+            .insert("covering_field_ids".into(), "1,2".into());
+        Arc::new(schema)
+    }
+
+    async fn append(&self, documents: RecordBatch, schema: SchemaRef) -> Result<RecordBatch> {
+        let addresses =
+            documents[lance_core::ROW_ADDR].as_primitive::<arrow_array::types::UInt64Type>();
+        let values: Vec<_> = addresses
+            .values()
+            .iter()
+            .map(|&id| self.value(id))
+            .collect();
+        let mut columns = documents.columns().to_vec();
+        columns.push(Arc::new(arrow_array::StringArray::from_iter(
+            values.iter().map(Option::as_deref),
+        )));
+        columns.push(Arc::new(arrow_array::LargeBinaryArray::from_iter(
+            values.iter().map(|v| v.as_ref().map(String::as_bytes)),
+        )));
+        Ok(RecordBatch::try_new(schema, columns)?)
+    }
+}
+
+#[rstest::rstest]
+#[case::short_strings(false)]
+#[case::oversized_value(true)]
+#[tokio::test]
+async fn final_merge_batches_variable_covering_values_in_run_order(
+    #[case] wide: bool,
+) -> Result<()> {
+    let payload = Arc::new(TextPayload { wide });
+    let inner = Arc::new(
+        LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            Path::from("index"),
+            Arc::new(LanceCache::no_cache()),
+        )
+        .with_fts_document_columns(payload.clone()),
+    );
+    let input = inputs(inner.as_ref(), false, false).await?;
+    let probe = ProbeStore::new(inner.clone(), Fault::None);
+    let ctx = merger(Arc::new(probe.clone()), false);
+    let runs = ctx.runs(&input).await?;
+    let (id, _) = ctx
+        .merge_group(&runs)
+        .await?
+        .expect("runs fit the final merge");
+    let reader = inner.open_index_file(&doc_file_path(id)).await?;
+    let batch = reader.read_range(0..reader.num_rows(), None).await?;
+    let expected: Vec<_> = (0..4)
+        .flat_map(|run| (0..8).map(move |row| run * 100 + row))
+        .collect();
+    assert_eq!(
+        batch[lance_core::ROW_ADDR]
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values()
+            .as_ref(),
+        expected
+    );
+    for (row, address) in expected.into_iter().enumerate() {
+        let value = payload.value(address);
+        let texts = batch["label"].as_string::<i32>();
+        let blobs = batch["bytes"].as_binary::<i64>();
+        assert_eq!(
+            (!texts.is_null(row)).then(|| texts.value(row)),
+            value.as_deref()
+        );
+        assert_eq!(
+            (!blobs.is_null(row)).then(|| blobs.value(row)),
+            value.as_ref().map(String::as_bytes)
+        );
+    }
+    let peak = probe.probe.multirow_doc_bytes.load(Ordering::Relaxed) as u64;
+    assert!(
+        peak > 0,
+        "short covered values should share a document read"
+    );
+    assert!(
+        peak <= ctx.budget / 32,
+        "multi-row document read used {peak} bytes"
+    );
+    let payload_reads = probe.probe.doc_reads.load(Ordering::Relaxed) - runs.len();
+    assert!(
+        payload_reads < batch.num_rows() / 2,
+        "{payload_reads} payload reads for {} documents",
+        batch.num_rows()
     );
     Ok(())
 }
@@ -824,12 +902,7 @@ async fn final_failure_preserves_all_inputs(#[case] fault: Fault) -> Result<()> 
     assert!(matches!(error, Error::Execution { .. }));
     assert!(error.to_string().contains("injected final"));
     for id in 0..4 {
-        assert!(
-            inner
-                .open_index_file(&PartitionWriteTarget::Final.posting_path(id))
-                .await
-                .is_ok()
-        );
+        assert!(inner.open_index_file(&posting_file_path(id)).await.is_ok());
     }
     Ok(())
 }
@@ -844,7 +917,7 @@ async fn hot_term_is_rejected_before_posting_reads(#[case] scratch: bool) -> Res
     // Force the first term of every run over the quota using its private
     // manifest. No large allocation is needed to challenge pre-decode admission.
     for id in 0..4 {
-        let path = manifest_path(PartitionWriteTarget::Final, id);
+        let path = manifest_path(id);
         let reader = inner.open_index_file(&path).await?;
         let batch = reader.read_range(0..reader.num_rows(), None).await?;
         let mut columns = batch.columns().to_vec();
@@ -897,12 +970,7 @@ async fn cancellation_joins_paused_final_write() -> Result<()> {
     assert!(matches!(error, Error::Execution { .. }));
     assert!(error.to_string().contains("cancelled"));
     for id in 0..4 {
-        assert!(
-            inner
-                .open_index_file(&PartitionWriteTarget::Final.posting_path(id))
-                .await
-                .is_ok()
-        );
+        assert!(inner.open_index_file(&posting_file_path(id)).await.is_ok());
     }
     Ok(())
 }
@@ -912,13 +980,7 @@ async fn later_group_failure_keeps_previously_merged_sources() -> Result<()> {
     let inner = store();
     let mut input = inputs(inner.as_ref(), true, true).await?;
     for id in 4..8 {
-        let (id, files) = write_run(
-            run(id, true, true),
-            inner.as_ref(),
-            PartitionWriteTarget::Final,
-            &Stop::default(),
-        )
-        .await?;
+        let (id, files) = write_run(run(id, true, true), inner.as_ref(), &Stop::default()).await?;
         input.partitions.push(id);
         input.files.extend(files);
     }
@@ -931,12 +993,7 @@ async fn later_group_failure_keeps_previously_merged_sources() -> Result<()> {
     assert!(matches!(error, Error::Execution { .. }));
     assert!(error.to_string().contains("injected final open"));
     for id in 0..8 {
-        assert!(
-            inner
-                .open_index_file(&PartitionWriteTarget::Final.posting_path(id))
-                .await
-                .is_ok()
-        );
+        assert!(inner.open_index_file(&posting_file_path(id)).await.is_ok());
     }
     Ok(())
 }
@@ -948,13 +1005,7 @@ async fn arrow_dictionary_is_preserved_by_final_merge() -> Result<()> {
     for id in 0..4 {
         let mut builder = run(id, true, false);
         builder.token_set_format = TokenSetFormat::Arrow;
-        let (id, files) = write_run(
-            builder,
-            store.as_ref(),
-            PartitionWriteTarget::Final,
-            &Stop::default(),
-        )
-        .await?;
+        let (id, files) = write_run(builder, store.as_ref(), &Stop::default()).await?;
         input.partitions.push(id);
         input.files.extend(files);
     }
@@ -963,7 +1014,7 @@ async fn arrow_dictionary_is_preserved_by_final_merge() -> Result<()> {
     let output = ctx.finish(input).await?;
     assert_eq!(output.partitions.len(), 1);
     let reader = store
-        .open_index_file(&PartitionWriteTarget::Final.token_path(output.partitions[0]))
+        .open_index_file(&token_file_path(output.partitions[0]))
         .await?;
     let tokens = TokenSet::load(reader, TokenSetFormat::Arrow).await?;
     for term in 0..256 {
@@ -977,13 +1028,8 @@ async fn idle_runs_do_not_keep_manifest_readers_alive() -> Result<()> {
     let inner = store();
     let mut input = WorkerOutput::default();
     for id in 0..16 {
-        let (id, files) = write_run(
-            run(id, false, false),
-            inner.as_ref(),
-            PartitionWriteTarget::Final,
-            &Stop::default(),
-        )
-        .await?;
+        let (id, files) =
+            write_run(run(id, false, false), inner.as_ref(), &Stop::default()).await?;
         input.partitions.push(id);
         input.files.extend(files);
     }

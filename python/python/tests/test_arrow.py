@@ -11,10 +11,11 @@ import lance.arrow
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-import pytest  # pyright: ignore[reportMissingImports]
+import pytest
 from lance.arrow import (
     BFloat16,
     BFloat16Array,
+    FixedShapeImageTensorArray,
     FixedShapeImageTensorType,
     ImageArray,
     ImageURIArray,
@@ -127,6 +128,54 @@ def test_bf16_pandas(provide_pandas):
     pd.testing.assert_series_equal(arr_arrow.to_pandas(), arr_pandas)
 
 
+def test_bf16_pandas_dataframe_ops(provide_pandas):
+    table = pa.table({"x": bfloat16_array([1.0, 2.5, None, 4.0]), "i": [1, 2, 3, 4]})
+    df = table.to_pandas()
+
+    pos = df["i"].to_numpy().argmax()
+    assert df["x"].iloc[pos] == BFloat16(4.0)
+    assert df["x"].iloc[np.int64(-2)] is None
+    assert df.head(2)["x"].tolist() == [BFloat16(1.0), BFloat16(2.5)]
+    assert df.copy()["x"].tolist() == [
+        BFloat16(1.0),
+        BFloat16(2.5),
+        None,
+        BFloat16(4.0),
+    ]
+    assert df[df["i"] > 2]["x"].tolist() == [None, BFloat16(4.0)]
+    assert df.iloc[[3, 0]]["x"].tolist() == [BFloat16(4.0), BFloat16(1.0)]
+    assert df["x"].reindex([1, 5]).tolist() == [BFloat16(2.5), None]
+    assert pd.concat([df, df])["x"].tolist() == df["x"].tolist() * 2
+
+    roundtrip = pa.Table.from_pandas(df[df["i"] > 1], preserve_index=False)
+    assert roundtrip.column("x").combine_chunks() == bfloat16_array([2.5, None, 4.0])
+
+
+def test_bf16_pandas_to_numpy_from_table(provide_pandas):
+    from ml_dtypes import bfloat16
+
+    table = pa.table({"x": bfloat16_array([1.0, 2.5, 4.0])})
+    series = table.to_pandas()["x"]
+
+    np.testing.assert_array_equal(
+        series.to_numpy(), np.array([1.0, 2.5, 4.0], dtype=bfloat16)
+    )
+
+    with_nulls = pa.table({"x": bfloat16_array([1.0, None, 4.0])}).to_pandas()["x"]
+    assert with_nulls.to_numpy().tolist() == [bfloat16(1.0), None, bfloat16(4.0)]
+    filled = with_nulls.to_numpy(na_value=np.nan)
+    assert filled.dtype == bfloat16
+    # Compare as float32, which holds every bfloat16 value exactly: NumPy's NaN check
+    # does not treat bfloat16 NaNs as equal.
+    np.testing.assert_array_equal(
+        filled.astype(np.float32), np.array([1.0, np.nan, 4.0], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(
+        with_nulls.to_numpy(dtype="float32", na_value=np.nan),
+        np.array([1.0, np.nan, 4.0], dtype=np.float32),
+    )
+
+
 def test_bf16_numpy():
     import numpy as np
     from ml_dtypes import bfloat16
@@ -159,6 +208,31 @@ def test_bf16_array_cast():
 
         casted = lance.arrow.cast(bf16_arr, floats.type)
         assert casted == floats
+        assert lance.arrow.cast(bf16_arr, str(floats.type)) == floats
+        assert lance.arrow.cast(bf16_arr, dt.__name__) == floats
+
+    bf16_arr = lance.arrow.cast(pa.array([1.0], pa.float32()), "bfloat16")
+    with pytest.raises(ValueError, match="floating"):
+        lance.arrow.cast(bf16_arr, "int32")
+
+
+def test_bf16_array_cast_with_nulls():
+    for dt in [pa.float16(), pa.float32(), pa.float64()]:
+        floats = pa.array([1.0, None, 3.0, 4.0, None], dt).slice(1)
+        bf16_arr = lance.arrow.cast(floats, "bfloat16")
+        assert isinstance(bf16_arr, BFloat16Array)
+        assert bf16_arr.is_null().to_pylist() == [True, False, False, True]
+        assert bf16_arr[1] == BFloat16(3.0)
+
+        casted = lance.arrow.cast(bf16_arr.slice(1), dt)
+        assert casted.type == dt
+        assert casted.to_pylist() == [3.0, 4.0, None]
+
+    # Element nulls inside a fixed size list survive the cast as well.
+    fsl = pa.FixedSizeListArray.from_arrays(pa.array([1.0, None, 3.0, 4.0]), 2)
+    bf16_fsl = lance.arrow.cast(fsl, pa.list_(lance.arrow.BFloat16Type(), 2))
+    assert bf16_fsl.values.is_null().to_pylist() == [False, True, False, False]
+    assert lance.arrow.cast(bf16_fsl, fsl.type) == fsl
 
 
 def test_bf16_fixed_size_list_cast():
@@ -315,6 +389,19 @@ def test_image_uri_arrays(tmp_path: Path, png_uris):
     assert large_array.to_pylist() == encoded_image_array.to_pylist()
 
 
+def test_image_uri_arrays_with_nulls(png_uris):
+    image_path = Path(__file__).parent / "images" / "1.png"
+    uris = [png_uris[0], None, image_path]
+    image_array = ImageURIArray.from_uris(uris)
+    assert image_array.to_pylist() == [png_uris[0], None, str(image_path)]
+    assert image_array.null_count == 1
+
+    encoded = image_array.read_uris()
+    assert encoded.is_null().to_pylist() == [False, True, False]
+    expected = ImageURIArray.from_uris(png_uris[:1]).read_uris()[0].as_py()
+    assert encoded.to_pylist() == [expected, None, expected]
+
+
 def test_image_tensor_arrays(tmp_path: Path, png_uris):
     n = 10
 
@@ -347,7 +434,7 @@ def test_image_tensor_arrays(tmp_path: Path, png_uris):
     def png_encoder(images):
         import io
 
-        from PIL import Image  # pyright: ignore[reportMissingImports]
+        from PIL import Image
 
         encoded_images = []
         for image in images:
@@ -393,6 +480,94 @@ def test_encoded_image_repr_empty_or_null(png_uris, storage_type, selection, pre
     images = ImageArray.from_array(pa.array([None, png], type=storage_type))
 
     assert repr(images[selection]).endswith(preview)
+
+
+@pytest.mark.parametrize("as_tensor_array", [False, True])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_image_to_tensor_keeps_decoded_pixels(png_uris, as_tensor_array, transposed):
+    encoded_image_array = ImageURIArray.from_uris(png_uris[:3]).read_uris()
+    pixels = np.arange(3 * 2 * 2 * 3, dtype=np.uint8).reshape((3, 2, 2, 3))
+    if transposed:
+        # A transposed array is not contiguous, so Arrow stores it with a permutation.
+        # The images are square, so only the pixel values show a wrong layout.
+        pixels = pixels.transpose(0, 2, 1, 3)
+
+    def decoder(images):
+        assert len(images) == 3
+        if as_tensor_array:
+            return pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
+        return pixels
+
+    tensor_image_array = encoded_image_array.to_tensor(decoder)
+
+    assert isinstance(tensor_image_array, FixedShapeImageTensorArray)
+    assert list(tensor_image_array.type.shape) == [2, 2, 3]
+    assert tensor_image_array.type.arrow_type == pa.uint8()
+    assert np.array_equal(tensor_image_array.to_numpy(), pixels)
+
+
+def test_image_array_from_permuted_tensor_array():
+    pixels = np.arange(2 * 2 * 3 * 4, dtype=np.uint8).reshape((2, 2, 3, 4))
+    # A transposed array is not contiguous, so Arrow stores it with a permutation.
+    pixels = pixels.transpose(0, 2, 1, 3)
+    tensors = pa.FixedShapeTensorArray.from_numpy_ndarray(pixels)
+    assert list(tensors.type.permutation) == [1, 0, 2]
+
+    images = ImageArray.from_array(tensors)
+
+    assert isinstance(images, FixedShapeImageTensorArray)
+    assert list(images.type.shape) == [3, 2, 4]
+    assert np.array_equal(images.to_numpy(), pixels)
+
+
+def test_image_to_tensor_keeps_singleton_axis(png_uris):
+    encoded_image_array = ImageURIArray.from_uris(png_uris[:2]).read_uris()
+    # The stride of a singleton axis is never used, so these strides are
+    # C-contiguous, but Arrow can read them as a permuted layout.
+    pixels = np.lib.stride_tricks.as_strided(
+        np.arange(2 * 2 * 3, dtype=np.uint8), (2, 2, 3, 1), (6, 3, 1, 6)
+    )
+
+    tensor_image_array = encoded_image_array.to_tensor(lambda images: pixels)
+
+    assert list(tensor_image_array.type.shape) == [2, 3, 1]
+    assert np.array_equal(tensor_image_array.to_numpy(), pixels)
+
+
+def test_image_to_tensor_keeps_null_images(png_uris):
+    encoded_image_array = ImageURIArray.from_uris(png_uris[:3]).read_uris()
+    pixels = np.arange(3 * 2 * 3 * 4, dtype=np.uint8).reshape((3, 2, 3, 4))
+    # Arrow stores the transposed array permuted, so its values are reordered.
+    permuted = pa.FixedShapeTensorArray.from_numpy_ndarray(pixels.transpose(0, 2, 1, 3))
+    null_storage = pa.Array.from_buffers(
+        permuted.storage.type,
+        3,
+        [pa.array([True, False, True]).buffers()[1]],
+        children=[permuted.storage.values],
+    )
+    with_null = pa.ExtensionArray.from_storage(permuted.type, null_storage)
+
+    tensor_image_array = encoded_image_array.to_tensor(lambda images: with_null)
+
+    assert list(tensor_image_array.type.shape) == [3, 2, 4]
+    assert tensor_image_array.is_null().to_pylist() == [False, True, False]
+    expected = pixels.transpose(0, 2, 1, 3)
+    for i in (0, 2):
+        assert np.array_equal(
+            np.asarray(tensor_image_array.storage[i].values).reshape(3, 2, 4),
+            expected[i],
+        )
+
+
+def test_image_to_tensor_default_decoder_keeps_null_images(png_uris):
+    # read_uris keeps a null URI null, so the default decoder must accept it.
+    uris = [png_uris[0], None, png_uris[1]]
+    tensor_image_array = ImageURIArray.from_uris(uris).read_uris().to_tensor()
+
+    assert list(tensor_image_array.type.shape) == [1, 1, 4]
+    assert tensor_image_array.is_null().to_pylist() == [False, True, False]
+    pixel = [42, 42, 42, 255]
+    assert tensor_image_array.to_pylist() == [pixel, None, pixel]
 
 
 def test_roundtrip_image_tensor(tmp_path: Path):

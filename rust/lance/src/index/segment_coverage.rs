@@ -97,9 +97,8 @@ impl SegmentCoverage {
     /// Resolve each segment's current coverage when its hits need limiting.
     ///
     /// `None` for a single segment, whose coverage is the union the scan already applies, and
-    /// for row-id hits on a table without stable row ids. Those ids are addresses:
-    /// `LogicalScalarIndex` resolves them as [`SegmentRowDomain::RowAddress`], while FTS
-    /// still leaves them unrestricted (#6283).
+    /// for row-id hits on a table without stable row ids. Callers should pass
+    /// [`SegmentRowDomain::RowAddress`] for those ids so fragment restrictions apply.
     pub(crate) async fn resolve(
         dataset: &Dataset,
         segments: &[&IndexMetadata],
@@ -273,6 +272,8 @@ mod tests {
             files: None,
             clustering_id: None,
             metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
         }
     }
 

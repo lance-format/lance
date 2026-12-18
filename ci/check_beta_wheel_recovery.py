@@ -11,8 +11,9 @@ published tag resolves to and upload it to the same channel.
 This script is the read-only gate in front of that build and upload. It rejects
 any target that is not an existing beta tag, whose GitHub release is not public
 and marked as a pre-release, that does not resolve to the expected commit, or
-whose wheel is already published. With ``--wheel-dir`` it instead checks a
-locally built wheel, so only the expected artifact can be uploaded.
+whose wheel is already published. The expected Python tag comes from that
+commit's PyO3 ABI3 configuration. With ``--wheel-dir`` it checks a locally built
+wheel against ``--sha`` if provided, or against the current checkout.
 
 Run with: python ci/check_beta_wheel_recovery.py --tag v1.2.3-beta.4 --sha <sha>
 """
@@ -23,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,11 +35,9 @@ from packaging.version import Version
 # The beta channel the release workflow uploads to, see python/AGENTS.md.
 FURY_INDEX_URL = "https://pypi.fury.io/lance-format/pylance/"
 WHEEL_DIST = "pylance"
-# pyo3 is built with the abi3-py310 feature, so every wheel of a release shares
-# this tag. They must match the wheel the release workflow would have produced.
-WHEEL_PYTHON_TAG = "cp310"
 WHEEL_ABI_TAG = "abi3"
 WHEEL_PLATFORM_TAG = "win_arm64"
+ABI3_FEATURE = re.compile(r"(?:pyo3/)?abi3-py(?P<version>3\d+)")
 BETA_TAG = re.compile(r"^v(?P<release>\d+\.\d+\.\d+)-beta\.(?P<number>\d+)$")
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 # Wheel file names appear both in the href and as the link text of a simple
@@ -62,11 +62,34 @@ def beta_version(tag: str) -> str:
     return str(Version(f"{match['release']}-beta.{match['number']}"))
 
 
-def wheel_name(tag: str) -> str:
+def abi3_python_tag(manifest: str) -> str:
+    """Read the ABI3 Python floor from the release's Python Cargo manifest."""
+    try:
+        cargo = tomllib.loads(manifest)
+    except tomllib.TOMLDecodeError as error:
+        raise RecoveryError(f"invalid python/Cargo.toml: {error}") from error
+
+    features = cargo.get("features", {}).get("stable-abi", [])
+    # Older releases declared the ABI3 feature directly on the PyO3 dependency.
+    pyo3 = cargo.get("dependencies", {}).get("pyo3", {})
+    if isinstance(pyo3, dict):
+        features = [*features, *pyo3.get("features", [])]
+    tags = {
+        f"cp{match['version']}"
+        for feature in features
+        if (match := ABI3_FEATURE.fullmatch(feature))
+    }
+    if len(tags) != 1:
+        raise RecoveryError(
+            f"expected one PyO3 ABI3 Python floor, found {sorted(tags)}"
+        )
+    return tags.pop()
+
+
+def wheel_name(tag: str, python_tag: str) -> str:
     version = beta_version(tag)
     return (
-        f"{WHEEL_DIST}-{version}"
-        f"-{WHEEL_PYTHON_TAG}-{WHEEL_ABI_TAG}-{WHEEL_PLATFORM_TAG}.whl"
+        f"{WHEEL_DIST}-{version}-{python_tag}-{WHEEL_ABI_TAG}-{WHEEL_PLATFORM_TAG}.whl"
     )
 
 
@@ -114,7 +137,7 @@ def check_wheel_absent(index_html: str, name: str, index_url: str) -> None:
         )
 
 
-def check_built_wheel(wheel_dir: str, tag: str) -> Path:
+def check_built_wheel(wheel_dir: str, tag: str, python_tag: str) -> Path:
     """Check that exactly the expected wheel was built and nothing else."""
     wheels = sorted(Path(wheel_dir).glob("*.whl"))
     if not wheels:
@@ -122,7 +145,7 @@ def check_built_wheel(wheel_dir: str, tag: str) -> Path:
     if len(wheels) > 1:
         found = [wheel.name for wheel in wheels]
         raise RecoveryError(f"expected exactly one wheel in {wheel_dir}, found {found}")
-    expected = wheel_name(tag)
+    expected = wheel_name(tag, python_tag)
     if wheels[0].name != expected:
         raise RecoveryError(f"built {wheels[0].name}, expected {expected}")
     return wheels[0]
@@ -134,21 +157,26 @@ def git(*args: str) -> str:
     ).stdout
 
 
-def github_release(repository: str, tag: str) -> dict:
-    url = (
-        "https://api.github.com/repos/"
-        f"{repository}/releases/tags/{urllib.parse.quote(tag, safe='')}"
-    )
+def github_request(repository: str, path: str, accept: str) -> urllib.request.Request:
     request = urllib.request.Request(
-        url,
+        f"https://api.github.com/repos/{repository}/{path}",
         headers={
-            "Accept": "application/vnd.github+json",
+            "Accept": accept,
             "User-Agent": "lance-beta-wheel-recovery",
         },
     )
     token = os.environ.get("GITHUB_TOKEN")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
+    return request
+
+
+def github_release(repository: str, tag: str) -> dict:
+    request = github_request(
+        repository,
+        f"releases/tags/{urllib.parse.quote(tag, safe='')}",
+        "application/vnd.github+json",
+    )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
@@ -167,6 +195,21 @@ def github_release(repository: str, tag: str) -> dict:
         ) from error
 
 
+def github_manifest(repository: str, sha: str) -> str:
+    request = github_request(
+        repository,
+        f"contents/python/Cargo.toml?ref={sha}",
+        "application/vnd.github.raw+json",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read().decode("utf-8")
+    except (urllib.error.HTTPError, urllib.error.URLError) as error:
+        raise RecoveryError(
+            f"could not read python/Cargo.toml at {sha}: {error}"
+        ) from error
+
+
 def fury_index(url: str) -> str:
     try:
         with urllib.request.urlopen(url, timeout=30) as response:
@@ -180,13 +223,18 @@ def main(
     *,
     run_git=git,
     get_release=github_release,
+    get_manifest=github_manifest,
     get_index=fury_index,
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--tag", required=True, help="existing beta tag, e.g. v1.2.3-beta.4"
     )
-    parser.add_argument("--sha", help="full commit SHA the tag must resolve to")
+    parser.add_argument(
+        "--sha",
+        help="full commit SHA the tag must resolve to. With --wheel-dir, "
+        "read the ABI configuration from this local commit instead of HEAD",
+    )
     parser.add_argument(
         "--repository",
         default=os.environ.get("GITHUB_REPOSITORY"),
@@ -205,15 +253,20 @@ def main(
     args = parser.parse_args(argv)
 
     try:
+        beta_version(args.tag)
         if args.wheel_dir:
-            print(f"verified {check_built_wheel(args.wheel_dir, args.tag)}")
+            source = "HEAD"
+            if args.sha is not None:
+                check_sha(args.sha)
+                source = args.sha
+            python_tag = abi3_python_tag(run_git("show", f"{source}:python/Cargo.toml"))
+            print(f"verified {check_built_wheel(args.wheel_dir, args.tag, python_tag)}")
             return 0
         if not args.sha or not args.repository:
             parser.error(
                 "--sha and --repository are required unless --wheel-dir is set"
             )
         check_sha(args.sha)
-        name = wheel_name(args.tag)
         check_release(get_release(args.repository, args.tag), args.tag)
         # Ask for the peeled ref too, so annotated tags are compared by commit.
         ls_remote = run_git(
@@ -224,6 +277,8 @@ def main(
             f"refs/tags/{args.tag}^{{}}",
         )
         check_tag_commit(ls_remote, args.tag, args.sha)
+        python_tag = abi3_python_tag(get_manifest(args.repository, args.sha))
+        name = wheel_name(args.tag, python_tag)
         check_wheel_absent(get_index(args.index_url), name, args.index_url)
     except RecoveryError as error:
         print(f"::error::{error}")

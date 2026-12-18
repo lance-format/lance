@@ -34,8 +34,8 @@ use std::any::Any;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use futures::Future;
+use lance_derive::async_trait;
 
 use crate::Result;
 use crate::deepsize::Context;
@@ -250,6 +250,30 @@ pub trait CacheBackend: Send + Sync + std::fmt::Debug {
         loader: CacheLoader<'a>,
         codec: Option<CacheCodec>,
     ) -> Result<(CacheEntry, bool)>;
+
+    /// Run a source loader with its cache operation context.
+    ///
+    /// [`LanceCache`](super::LanceCache) calls this hook from inside the
+    /// loader passed to the backend, so hits and coalesced callers skip it.
+    /// It also calls the hook for source loads that bypass cache admission.
+    /// The default just awaits `loader`. An accounting backend can acquire a
+    /// temporary reservation using [`CacheOperationContext::expected_size_bytes`]
+    /// before polling `loader` and release it with an RAII guard on completion,
+    /// error, or cancellation. This hook neither looks up nor publishes entries.
+    ///
+    /// The estimate may describe a different footprint than the final entry's
+    /// eviction weight. A budget spanning publication or nested loads needs
+    /// an explicit transfer to the value's owner. Backend wrappers can forward
+    /// this hook to their inner backend using their normal key mapping.
+    /// Return the loader's result, or an error if it could not be started.
+    async fn load_with_context<'a>(
+        &self,
+        _key: &InternalCacheKey,
+        loader: CacheLoader<'a>,
+        _context: CacheOperationContext,
+    ) -> Result<(CacheEntry, usize)> {
+        loader.await
+    }
 
     /// Largest entry size the backend admits to RAM, in bytes. Defaults to
     /// the total capacity; sharded backends may report a smaller limit.

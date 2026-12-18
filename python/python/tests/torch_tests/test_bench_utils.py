@@ -27,6 +27,28 @@ def test_sort_tensor():
     )
 
 
+def test_sort_tensor_tied_neighbors():
+    distances = torch.tensor([[4.0, 1.0, 3.0, 0.0, 1.0, 2.0]])
+    ids = torch.tensor([[10, 11, 12, 13, 14, 15]])
+
+    values, neighbors = sort_tensors(distances, ids, 2)
+
+    assert values.tolist() == [[0.0, 1.0]]
+    assert neighbors[0, 0].item() == 13
+    assert neighbors[0, 1].item() in (11, 14)
+
+
+@pytest.mark.parametrize("k", [True, None])
+def test_sort_tensor_slice_stop(k):
+    distances = torch.tensor([[3.0, 1.0, 2.0, 0.0]])
+    ids = torch.tensor([[10, 11, 12, 13]])
+
+    values, neighbors = sort_tensors(distances, ids, k)
+
+    assert values.tolist() == [[0.0, 1.0, 2.0, 3.0][:k]]
+    assert neighbors.tolist() == [[13, 11, 12, 10][:k]]
+
+
 def test_ground_truth(tmp_path: Path):
     N = 1000
     NUM_QUERIES = 50
@@ -64,6 +86,60 @@ def test_ground_truth(tmp_path: Path):
 
     assert min(boundary_gaps) > 8e-3, "fixture is too close to the top-k boundary"
     np.testing.assert_array_equal(np.stack(expected), gt.cpu().numpy())
+
+
+@pytest.mark.parametrize("metric", ["L2", "cosine"])
+def test_ground_truth_does_not_save_batches_for_backward(tmp_path, metric):
+    vec = pa.array([[1, 0], [1, 1], [0, 1]], type=pa.list_(pa.float32(), 2))
+    ds = lance.write_dataset(pa.table({"vec": vec}), tmp_path, max_rows_per_file=2)
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"].to_pylist()
+    query = torch.eye(2, requires_grad=True)
+    saved = []
+
+    def pack(tensor):
+        saved.append(tensor.shape)
+        return tensor.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        ids = ground_truth(ds, "vec", query, metric, k=1, batch_size=2, device="cpu")
+
+    assert ids.tolist() == [[row_ids[0]], [row_ids[2]]]
+    assert not saved
+    query.sum().backward()
+    assert torch.equal(query.grad, torch.ones_like(query))
+
+
+@pytest.mark.parametrize("metric", ["L2", "cosine"])
+@pytest.mark.parametrize("all_null", [False, True])
+def test_ground_truth_excludes_null_vectors(tmp_path, metric, all_null):
+    values = [None] * 4 if all_null else [[1, 0], None, [1, 1], [0, 1]]
+    vec = pa.array(values, type=pa.list_(pa.float32(), 2))
+    ds = lance.write_dataset(pa.table({"vec": vec}), tmp_path, max_rows_per_file=2)
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"].to_pylist()
+
+    ids = ground_truth(ds, "vec", torch.eye(2), metric, k=4, batch_size=2, device="cpu")
+
+    expected = [] if all_null else [row_ids[0], row_ids[2], row_ids[3]]
+    assert ids.dtype == torch.int64
+    assert ids.tolist() == [expected, expected[::-1]]
+
+
+@pytest.mark.parametrize("step", [1, -1], ids=["original", "reversed_numpy"])
+def test_ground_truth_scans_all_fragments_on_distributed_rank(
+    tmp_path, monkeypatch, step
+):
+    data = np.eye(4, dtype=np.float32)
+    vec = pa.FixedSizeListArray.from_arrays(data.ravel(), 4)
+    ds = lance.write_dataset(pa.table({"vec": vec}), tmp_path, max_rows_per_file=2)
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"].to_pylist()
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+
+    # Each query's nearest neighbor is itself, including those on the other shard.
+    ids = ground_truth(ds, "vec", data[::step], k=1, device="cpu")
+    assert ids.flatten().tolist() == row_ids[::step]
 
 
 @pytest.mark.gpu

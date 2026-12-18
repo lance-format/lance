@@ -403,6 +403,7 @@ async fn declined_controlled_fast_records_empty_batches() {
         Arc::new(dataset.clone()),
         &dataset.load_indices().await.unwrap(),
         Some(async { Ok(Arc::new(RowAddrMask::AllowList(RowAddrTreeMap::default()))) }.boxed()),
+        /*force_address_domain=*/ false,
     ));
     let budget = row_budget(1);
     let batches = probes
@@ -511,6 +512,55 @@ impl PartitionSearchSource for CutoffSource {
     fn scratch_pool(&self) -> Arc<QueryScratchPool> {
         Arc::new(QueryScratchPool::new(4))
     }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_global_topk_large_k_with_few_rows(
+    #[values(1, 2)] parallelism: i32,
+    #[values(2, usize::MAX)] k: usize,
+) {
+    with_compute_concurrency(NonZeroUsize::new(2).unwrap(), async {
+        let mut query = lazy_test_query(Arc::new(Float32Array::from(vec![0.0])), k, 2);
+        query.query_parallelism = parallelism;
+        let trace = Arc::new(SearchTrace {
+            chunk_bytes: Some(usize::MAX),
+            task_bytes: Some(1),
+            ..Default::default()
+        });
+        let stream = trace
+            .scope(partition_search::search_partitions(
+                Arc::new(CutoffSource {
+                    schedule_sign_bytes: false,
+                    pin_sign_bytes: false,
+                }),
+                true,
+                None,
+                PartitionSearchRequest {
+                    query,
+                    partitions: Arc::new(UInt32Array::from(vec![1, 2])),
+                    q_c_dists: Arc::new(Float32Array::from(vec![0.0; 2])),
+                    start_idx: 0,
+                    end_idx: 2,
+                    pre_filter: Arc::new(NoFilter),
+                    control: None,
+                    metrics: Arc::new(NoOpMetricsCollector),
+                    preloaded_probes: 0,
+                },
+            ))
+            .await
+            .unwrap();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            result_bits(&batches[0]),
+            (vec![300, 200], vec![1f32.to_bits(), 0f32.to_bits()])
+        );
+        let chunks = trace.chunks.lock().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].ranges.len(), parallelism as usize);
+    })
+    .await;
 }
 
 #[rstest]
@@ -788,6 +838,7 @@ async fn native_fast_fallback_respects_filter_refinement_and_bounds(
         Arc::new(dataset.clone()),
         &dataset.load_indices().await.unwrap(),
         Some(async move { Ok(mask) }.boxed()),
+        /*force_address_domain=*/ false,
     ));
     let baseline = Arc::new(SearchTrace {
         force_whole: true,

@@ -40,6 +40,7 @@ use lance_core::{Error, Result};
 mod block_list;
 mod builder;
 mod collector;
+mod count;
 mod data_source;
 pub mod exec;
 mod fts_search;

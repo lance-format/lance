@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
-use lance::dataset::statistics::DatasetStatisticsExt;
+use lance::dataset::refs::{check_valid_branch, tag_name_from_selector};
 use lance::dataset::{
     Dataset, MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched,
     WhenNotMatchedBySource, WriteMode,
 };
 use lance::index::DatasetIndexExt;
 use lance_core::{Error, Result, box_error};
+use lance_derive::async_trait;
 use lance_index::is_system_index;
-use lance_index::scalar::FullTextSearchQuery;
-use lance_linalg::distance::MetricType;
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{
@@ -49,17 +47,47 @@ use lance_namespace::models::{
     UpdateTableTagResponse,
 };
 use lance_table::io::commit::ManifestNamingScheme;
-use object_store::path::Path;
+use object_store::path::{Path, PathPart};
 use object_store::{Error as ObjectStoreError, ObjectStoreExt};
 
 use super::marker::{MarkerFileError, put_marker_file_atomic};
-use super::query::{apply_probe_bounds, build_engine_fts_query};
+use super::query::query_request_for_analysis;
 use super::versions::{ExistingTableVersionResolve, TableDeleteEntry};
 use super::{
     DirectoryNamespace, TableDiscoveryMode, build_column_alterations, build_sql_expressions,
     manifest_feature_flags,
 };
 use crate::merge_insert_on_columns;
+
+mod data_file_sizes;
+
+fn check_branch_cursor(token: &str) -> Result<()> {
+    // OpenDAL lists a native flat branch key with its escaping intact.
+    // Accept that spelling as a cursor without allowing it in mutations.
+    if token.contains('%')
+        && let Ok(name) = Path::from_url_path(token)
+        && PathPart::from(name.as_ref()).as_ref() == token
+    {
+        return check_valid_branch(name.as_ref());
+    }
+    check_valid_branch(token)
+}
+
+// Match directory table and version pagination. A token need not still
+// exist, and an escaped tag selector must keep its original spelling.
+fn reference_page(
+    token: Option<&str>,
+    limit: Option<i32>,
+    validate: impl FnOnce(&str) -> Result<()>,
+) -> Result<(Option<&str>, Option<usize>)> {
+    let after = token.filter(|t| !t.is_empty());
+    if let Some(value) = after {
+        validate(value).map_err(|e| NamespaceError::InvalidInput {
+            message: format!("Invalid reference page_token '{value}': {e}"),
+        })?;
+    }
+    Ok((after, limit.and_then(|n| usize::try_from(n).ok())))
+}
 
 #[async_trait]
 impl LanceNamespace for DirectoryNamespace {
@@ -390,7 +418,18 @@ impl LanceNamespace for DirectoryNamespace {
     ) -> Result<CreateTableResponse> {
         self.record_op("create_table");
         if let Some(manifest_ns) = self.manifest_ns_for_write().await? {
-            return manifest_ns.create_table(request, request_data).await;
+            let identity = request.identity.clone();
+            let mut response = manifest_ns.create_table(request, request_data).await?;
+            // The manifest namespace returns its own storage options, which can hold
+            // the namespace's static credentials. Hand out what describe_table would.
+            response.storage_options = match response.location.as_deref() {
+                Some(location) => {
+                    self.get_storage_options_for_table(location, true, identity.as_deref())
+                        .await?
+                }
+                None => None,
+            };
+            return Ok(response);
         }
 
         Self::validate_dir_only_properties(request.properties.as_ref(), "create_table")?;
@@ -426,10 +465,13 @@ impl LanceNamespace for DirectoryNamespace {
             }
             return Err(err);
         }
+        let storage_options = self
+            .get_storage_options_for_table(&table_uri, true, request.identity.as_deref())
+            .await?;
         Ok(CreateTableResponse {
             version: Some(1),
             location: Some(table_uri),
-            storage_options: self.storage_options.clone(),
+            storage_options,
             properties: request.properties,
             ..Default::default()
         })
@@ -938,32 +980,23 @@ impl LanceNamespace for DirectoryNamespace {
             Some(b) => self.resolve_branch_location(&table_uri, b).await?,
             None => table_uri,
         };
-        let versions = self
-            .list_table_versions_from_storage(&table_uri, true, None)
-            .await?;
-        let table_version = if let Some(requested_version) = request.version {
-            versions
+        let table_version = match request.version {
+            Some(version) => self.find_stored_version(&table_uri, version).await?,
+            None => self
+                .list_table_versions_from_storage(&table_uri, true, None)
+                .await?
                 .into_iter()
-                .find(|version| version.version == requested_version)
-                .ok_or_else(|| {
-                    lance_core::Error::from(NamespaceError::TableVersionNotFound {
-                        message: format!(
-                            "version {} for table {}",
-                            requested_version,
-                            Self::format_table_id_from_request(&request.id)
-                        ),
-                    })
-                })?
-        } else {
-            versions.into_iter().next().ok_or_else(|| {
-                lance_core::Error::from(NamespaceError::TableVersionNotFound {
-                    message: format!(
-                        "latest version for table {}",
-                        Self::format_table_id_from_request(&request.id)
-                    ),
-                })
-            })?
-        };
+                .next(),
+        }
+        .ok_or_else(|| {
+            let version = request
+                .version
+                .map_or_else(|| "latest version".into(), |v| format!("version {v}"));
+            let id = Self::format_table_id_from_request(&request.id);
+            lance_core::Error::from(NamespaceError::TableVersionNotFound {
+                message: format!("{version} for table {id}"),
+            })
+        })?;
 
         Ok(DescribeTableVersionResponse {
             version: Box::new(table_version),
@@ -1581,14 +1614,55 @@ impl LanceNamespace for DirectoryNamespace {
     }
 
     async fn list_all_tables(&self, request: ListTablesRequest) -> Result<ListTablesResponse> {
-        // In dir-only mode there are no child namespaces, so all tables live in the
-        // root directory. This is equivalent to listing the root namespace.
-        let mut tables = self.list_directory_tables().await?;
-        tables = self
-            .filter_declared_tables(tables, request.include_declared.unwrap_or(true))
-            .await?;
-        Self::apply_pagination(&mut tables, request.page_token, request.limit);
-        Ok(ListTablesResponse::new(tables))
+        let mode = self.table_discovery_mode;
+        let include_declared = request.include_declared.unwrap_or(true);
+
+        if mode.has_manifest() {
+            self.ensure_read_manifest().await?;
+        }
+
+        // Tables in child namespaces only exist in the manifest. Root tables come from
+        // the same sources `list_tables` uses for the root namespace.
+        let mut tables = Vec::new();
+        let mut manifest_root_locations = std::collections::HashSet::new();
+        if let Some(manifest_ns) = self.manifest_ns_for_read() {
+            for (id, location) in manifest_ns
+                .list_all_manifest_tables(include_declared)
+                .await?
+            {
+                if id.len() == 1 {
+                    if !mode.uses_manifest_for_root() {
+                        continue;
+                    }
+                    manifest_root_locations.insert(location);
+                }
+                tables.push(super::manifest::ManifestNamespace::str_object_id(&id));
+            }
+        }
+
+        if mode.has_directory_listing() {
+            let dir_tables = self
+                .filter_declared_tables(self.list_directory_tables().await?, include_declared)
+                .await?;
+            for table_name in dir_tables {
+                let full_location = format!("{}/{}.lance", self.root, table_name);
+                let relative_location = format!("{}.lance", table_name);
+                if !manifest_root_locations.contains(&full_location)
+                    && !manifest_root_locations.contains(&relative_location)
+                {
+                    // Encode the name like a manifest ID, so a root table `a$b` does
+                    // not collide with the table `b` in child namespace `a`.
+                    tables.push(super::manifest::ManifestNamespace::str_object_id(&[
+                        table_name,
+                    ]));
+                }
+            }
+        }
+        let next_page_token =
+            Self::apply_pagination(&mut tables, request.page_token, request.limit);
+        let mut response = ListTablesResponse::new(tables);
+        response.page_token = next_page_token;
+        Ok(response)
     }
 
     async fn restore_table(&self, request: RestoreTableRequest) -> Result<RestoreTableResponse> {
@@ -1704,37 +1778,32 @@ impl LanceNamespace for DirectoryNamespace {
     ) -> Result<GetTableStatsResponse> {
         let table_uri = self.resolve_table_location(&request.id).await?;
         let branch = request.branch.as_deref();
-        let dataset = Arc::new(
-            self.load_branch_dataset(&table_uri, branch, None, "get_table_stats")
-                .await?,
-        );
+        let dataset = self
+            .load_branch_dataset(&table_uri, branch, None, "get_table_stats")
+            .await?;
 
-        // Compute total bytes on disk using field-level statistics
-        let data_stats = dataset.calculate_data_stats().await.map_err(|e| {
-            Error::namespace_source(
-                format!(
-                    "Failed to calculate data statistics for table at '{}': {}",
-                    table_uri, e
-                )
-                .into(),
-            )
+        let total_bytes = data_file_sizes::total(&dataset).await.map_err(|e| {
+            Error::namespace_source(format!("Cannot size data files at '{table_uri}': {e}").into())
         })?;
-        let total_bytes: i64 = data_stats
-            .fields
-            .iter()
-            .map(|f| f.bytes_on_disk as i64)
-            .sum();
 
-        // Collect per-fragment row counts
+        // Collect per-fragment row counts, excluding deleted rows
         let fragment_row_futures: Vec<_> = dataset
             .get_fragments()
             .into_iter()
-            .map(|f| async move { f.physical_rows().await })
+            .map(|f| async move { f.count_rows(None).await })
             .collect();
-        let fragment_row_results = futures::future::join_all(fragment_row_futures).await;
-        let mut fragment_row_counts: Vec<i64> = fragment_row_results
+        let mut fragment_row_counts: Vec<i64> = futures::future::try_join_all(fragment_row_futures)
+            .await
+            .map_err(|e| {
+                Error::namespace_source(
+                    format!(
+                        "Failed to count fragment rows for table at '{}': {}",
+                        table_uri, e
+                    )
+                    .into(),
+                )
+            })?
             .into_iter()
-            .filter_map(|r| r.ok())
             .map(|r| r as i64)
             .collect();
 
@@ -1762,13 +1831,18 @@ impl LanceNamespace for DirectoryNamespace {
             FragmentSummary::new(min, max, mean, pct(0.25), pct(0.50), pct(0.75), pct(0.99))
         };
 
-        // Count non-system indices
+        // Segments of the same logical index share a name.
         let indices = dataset.load_indices().await.map_err(|e| {
             Error::namespace_source(
                 format!("Failed to load indices for table at '{}': {}", table_uri, e).into(),
             )
         })?;
-        let num_indices = indices.iter().filter(|m| !is_system_index(m)).count() as i64;
+        let num_indices = indices
+            .iter()
+            .filter(|metadata| !is_system_index(metadata))
+            .map(|metadata| metadata.name.as_str())
+            .collect::<HashSet<_>>()
+            .len() as i64;
 
         let fragment_stats = FragmentStats::new(num_fragments, num_small_fragments, lengths);
         Ok(GetTableStatsResponse::new(
@@ -1812,28 +1886,7 @@ impl LanceNamespace for DirectoryNamespace {
         let verbose = request.verbose.unwrap_or(false);
 
         let mut scanner = dataset.scan();
-        Self::apply_query_params_to_scanner(
-            &mut scanner,
-            request.query.filter.as_deref(),
-            request.query.columns.as_deref(),
-            request.query.vector_column.as_deref(),
-            &request.query.vector,
-            request.query.k,
-            request.query.offset,
-            request.query.prefilter,
-            request.query.bypass_vector_index,
-            request.query.nprobes,
-            request.query.minimum_nprobes,
-            request.query.maximum_nprobes,
-            request.query.ef,
-            request.query.refine_factor,
-            request.query.distance_type.as_deref(),
-            request.query.fast_search,
-            request.query.with_row_id,
-            request.query.lower_bound,
-            request.query.upper_bound,
-            "explain_table_query_plan",
-        )?;
+        Self::apply_query_params_to_scanner(&mut scanner, &request.query)?;
 
         scanner.explain_plan(verbose).await.map_err(|e| {
             Error::namespace_source(
@@ -1861,29 +1914,9 @@ impl LanceNamespace for DirectoryNamespace {
             )
             .await?;
 
+        let query = query_request_for_analysis(request);
         let mut scanner = dataset.scan();
-        Self::apply_query_params_to_scanner(
-            &mut scanner,
-            request.filter.as_deref(),
-            request.columns.as_deref(),
-            request.vector_column.as_deref(),
-            &request.vector,
-            request.k,
-            request.offset,
-            request.prefilter,
-            request.bypass_vector_index,
-            request.nprobes,
-            request.minimum_nprobes,
-            request.maximum_nprobes,
-            request.ef,
-            request.refine_factor,
-            request.distance_type.as_deref(),
-            request.fast_search,
-            request.with_row_id,
-            request.lower_bound,
-            request.upper_bound,
-            "analyze_table_query_plan",
-        )?;
+        Self::apply_query_params_to_scanner(&mut scanner, &query)?;
 
         scanner.analyze_plan().await.map_err(|e| {
             Error::namespace_source(
@@ -2190,187 +2223,9 @@ impl LanceNamespace for DirectoryNamespace {
             .load_branch_dataset(&table_uri, branch, request.version, "query_table")
             .await?;
 
-        // Build scanner
         let mut scanner = dataset.scan();
 
-        let query_array =
-            Self::query_vector_array(&request.vector, request.offset).map_err(|e| {
-                NamespaceError::InvalidInput {
-                    message: format!("Invalid vector search for query_table: {}", e),
-                }
-            })?;
-        let has_vector_query = query_array.is_some();
-
-        // Apply prefilter setting (must be set before nearest)
-        if let Some(prefilter) = request.prefilter {
-            scanner.prefilter(prefilter);
-        }
-
-        // Apply vector search if query vector is provided
-        if let Some(query_array) = query_array {
-            let vector_column = request.vector_column.as_deref().unwrap_or("vector");
-
-            let k = if request.k > 0 {
-                request.k as usize
-            } else {
-                10
-            };
-            scanner
-                .nearest(vector_column, query_array.as_ref(), k)
-                .map_err(|e| NamespaceError::InvalidInput {
-                    message: format!("Invalid vector search: {:?}", e),
-                })?;
-
-            // Apply distance type if specified
-            if let Some(ref distance_type) = request.distance_type {
-                let metric = match distance_type.to_lowercase().as_str() {
-                    "l2" | "euclidean" => MetricType::L2,
-                    "cosine" => MetricType::Cosine,
-                    "dot" | "inner_product" => MetricType::Dot,
-                    "hamming" => MetricType::Hamming,
-                    _ => {
-                        return Err(NamespaceError::InvalidInput {
-                            message: format!("Unknown distance type: {}", distance_type),
-                        }
-                        .into());
-                    }
-                };
-                scanner.distance_metric(metric);
-            }
-
-            apply_probe_bounds(
-                &mut scanner,
-                request.nprobes,
-                request.minimum_nprobes,
-                request.maximum_nprobes,
-            )?;
-
-            // Apply ef (HNSW search effort) if specified
-            if let Some(ef) = request.ef {
-                scanner.ef(ef as usize);
-            }
-
-            // Apply refine_factor if specified
-            if let Some(refine_factor) = request.refine_factor {
-                scanner.refine(refine_factor as u32);
-            }
-
-            // Apply distance bounds if specified
-            if request.lower_bound.is_some() || request.upper_bound.is_some() {
-                scanner.distance_range(request.lower_bound, request.upper_bound);
-            }
-
-            // Apply use_index (inverse of bypass_vector_index)
-            if let Some(bypass) = request.bypass_vector_index {
-                scanner.use_index(!bypass);
-            }
-
-            // Apply fast_search if specified
-            if request.fast_search == Some(true) {
-                scanner.fast_search();
-            }
-        }
-
-        // Apply full text search if specified
-        if let Some(ref fts_query) = request.full_text_query {
-            // Handle string_query (simple string FTS)
-            if let Some(ref string_query) = fts_query.string_query {
-                let mut fts = FullTextSearchQuery::new(string_query.query.clone());
-
-                // Apply column filter if specified
-                if let Some(ref columns) = string_query.columns
-                    && !columns.is_empty()
-                {
-                    fts = fts
-                        .with_columns(columns)
-                        .map_err(|e| NamespaceError::InvalidInput {
-                            message: format!("Invalid FTS columns: {:?}", e),
-                        })?;
-                }
-
-                scanner
-                    .full_text_search(fts)
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid full text search: {:?}", e),
-                    })?;
-            } else if let Some(ref structured_query) = fts_query.structured_query {
-                // Structured FTS: map the namespace query model into the engine FtsQuery.
-                let engine_query = build_engine_fts_query(&structured_query.query)?;
-                let fts = FullTextSearchQuery::new_query(engine_query);
-                scanner
-                    .full_text_search(fts)
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid full text search: {:?}", e),
-                    })?;
-            }
-        }
-
-        // Apply column projection if specified
-        if let Some(ref columns) = request.columns {
-            if let Some(ref column_names) = columns.column_names
-                && !column_names.is_empty()
-            {
-                scanner
-                    .project(column_names)
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid column projection: {:?}", e),
-                    })?;
-            } else if let Some(ref column_aliases) = columns.column_aliases
-                && !column_aliases.is_empty()
-            {
-                // column_aliases is HashMap<String, String> where key is alias, value is SQL expression
-                let transform_pairs: Vec<(String, String)> = column_aliases
-                    .iter()
-                    .map(|(alias, sql)| (alias.clone(), sql.clone()))
-                    .collect();
-                scanner
-                    .project_with_transform(
-                        &transform_pairs
-                            .iter()
-                            .map(|(a, s)| (a.as_str(), s.as_str()))
-                            .collect::<Vec<_>>(),
-                    )
-                    .map_err(|e| NamespaceError::InvalidInput {
-                        message: format!("Invalid column alias expression: {:?}", e),
-                    })?;
-            }
-        }
-
-        // Apply filter if specified
-        if let Some(ref filter) = request.filter
-            && !filter.is_empty()
-        {
-            scanner
-                .filter(filter)
-                .map_err(|e| NamespaceError::InvalidInput {
-                    message: format!("Invalid filter expression: {:?}", e),
-                })?;
-        }
-
-        // Apply with_row_id if requested
-        if request.with_row_id == Some(true) {
-            scanner.with_row_id();
-        }
-
-        // Apply limit if specified (k is the number of results to return)
-        // k == 0 means no limit
-        // Note: For vector search, limit is already applied via nearest()
-        if !has_vector_query && request.k > 0 {
-            let offset = request.offset.map(|o| o as i64);
-            scanner.limit(Some(request.k as i64), offset).map_err(|e| {
-                NamespaceError::InvalidInput {
-                    message: format!("Invalid limit/offset: {:?}", e),
-                }
-            })?;
-        } else if has_vector_query && request.offset.is_some() {
-            // For vector search, offset is handled separately
-            let offset = request.offset.map(|o| o as i64);
-            scanner
-                .limit(None, offset)
-                .map_err(|e| NamespaceError::InvalidInput {
-                    message: format!("Invalid offset: {:?}", e),
-                })?;
-        }
+        Self::apply_query_params_to_scanner(&mut scanner, &request)?;
 
         // Execute the scan and collect results
         let batch = scanner
@@ -2410,11 +2265,16 @@ impl LanceNamespace for DirectoryNamespace {
             .load_dataset(&table_uri, None, "list_table_tags")
             .await?;
 
-        let raw_tags = dataset.tags().list().await.map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!("Failed to list tags for table at '{}': {}", table_uri, e),
-            })
-        })?;
+        let (after, limit) =
+            reference_page(request.page_token.as_deref(), request.limit, |name| {
+                tag_name_from_selector(name).map(drop)
+            })?;
+        let (raw_tags, page_token) =
+            dataset.tags().fetch_page(after, limit).await.map_err(|e| {
+                lance_core::Error::from(NamespaceError::Internal {
+                    message: format!("Failed to list tags for table at '{}': {}", table_uri, e),
+                })
+            })?;
 
         let tags = raw_tags
             .into_iter()
@@ -2428,7 +2288,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         Ok(ListTableTagsResponse {
             tags,
-            page_token: None,
+            page_token,
             ..Default::default()
         })
     }
@@ -2649,14 +2509,23 @@ impl LanceNamespace for DirectoryNamespace {
             .load_dataset(&table_uri, None, "list_table_branches")
             .await?;
 
-        let raw_branches = dataset.list_branches().await.map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!(
-                    "Failed to list branches for table at '{}': {}",
-                    table_uri, e
-                ),
-            })
-        })?;
+        let (after, limit) = reference_page(
+            request.page_token.as_deref(),
+            request.limit,
+            check_branch_cursor,
+        )?;
+        let (raw_branches, page_token) = dataset
+            .branches()
+            .fetch_page(after, limit)
+            .await
+            .map_err(|e| {
+                lance_core::Error::from(NamespaceError::Internal {
+                    message: format!(
+                        "Failed to list branches for table at '{}': {}",
+                        table_uri, e
+                    ),
+                })
+            })?;
 
         let branches = raw_branches
             .into_iter()
@@ -2680,7 +2549,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         Ok(ListTableBranchesResponse {
             branches,
-            page_token: None,
+            page_token,
             ..Default::default()
         })
     }
@@ -2720,6 +2589,11 @@ impl LanceNamespace for DirectoryNamespace {
             transaction_id: None,
             ..Default::default()
         })
+    }
+
+    fn versions_derived_from_storage(&self) -> bool {
+        // Listing and describing versions read the table's manifests directly.
+        true
     }
 
     fn namespace_id(&self) -> String {

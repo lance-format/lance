@@ -22,12 +22,13 @@ use lance::table::format::Fragment;
 use crate::{
     block_on,
     blocking_dataset::{BlockingDataset, NATIVE_DATASET},
+    fragment::{extract_clustering_id, extract_metadata_map},
     traits::{
         FromJObjectWithEnv, IntoJava, export_vec, import_vec_from_method, import_vec_to_rust,
     },
     utils::{
         apply_repack_options, build_compaction_options, to_java_boolean_obj, to_java_float_obj,
-        to_java_list, to_java_long_obj, to_java_optional,
+        to_java_list, to_java_long_obj, to_java_map, to_java_optional,
     },
 };
 
@@ -59,6 +60,7 @@ pub extern "system" fn Java_org_lance_compaction_Compaction_nativePlanCompaction
     max_data_files_per_fragment: JObject,     // Optional<Long>
     scope: JObject,                           // Optional<String>
     data_cache_bytes: JObject,                // Optional<Long>
+    io_buffer_size: JObject,                  // Optional<Long>
     groups: JObject, // List<CompactionGroup>, null to plan the whole dataset
 ) -> JObject<'local> {
     ok_or_throw_with_return!(
@@ -86,6 +88,7 @@ pub extern "system" fn Java_org_lance_compaction_Compaction_nativePlanCompaction
             max_data_files_per_fragment,
             scope,
             data_cache_bytes,
+            io_buffer_size,
             groups
         ),
         JObject::null()
@@ -116,6 +119,7 @@ fn inner_plan_compaction<'local>(
     max_data_files_per_fragment: JObject,     // Optional<Long>
     scope: JObject,                           // Optional<String>
     data_cache_bytes: JObject,                // Optional<Long>
+    io_buffer_size: JObject,                  // Optional<Long>
     groups: JObject, // List<CompactionGroup>, null to plan the whole dataset
 ) -> Result<JObject<'local>> {
     let groups = if groups.is_null() {
@@ -148,6 +152,7 @@ fn inner_plan_compaction<'local>(
         &data_storage_version,
         Some(&source_budget_mode),
         &data_cache_bytes,
+        &io_buffer_size,
         &config,
     )?;
     apply_repack_options(
@@ -172,8 +177,7 @@ fn inner_plan_compaction<'local>(
 }
 
 /// The Java groups hold fragment ids. The planner reads each fragment from the
-/// manifest, so an id is all a group member needs; the Java task has no fields
-/// for output properties, so the groups carry none.
+/// manifest, so an id is all a group member needs.
 fn import_compaction_groups(env: &mut JNIEnv, groups: &JObject) -> Result<Vec<CompactionGroup>> {
     import_vec_to_rust(env, groups, |env, group| {
         let ids = env
@@ -186,8 +190,8 @@ fn import_compaction_groups(env: &mut JNIEnv, groups: &JObject) -> Result<Vec<Co
             .collect();
         Ok(CompactionGroup {
             fragments,
-            output_clustering_id: None,
-            output_metadata: Default::default(),
+            output_clustering_id: extract_clustering_id(env, &group, "getOutputClusteringId")?,
+            output_metadata: extract_metadata_map(env, &group, "getOutputMetadata")?,
         })
     })
 }
@@ -283,6 +287,7 @@ fn inner_commit_compaction<'local>(
         &JObject::null(),
         None,
         &JObject::null(),
+        &JObject::null(),
         &config,
     )?;
     let completed_tasks = import_vec_to_rust(env, &rewrite_results, |env, rewrite_result| {
@@ -328,6 +333,7 @@ pub extern "system" fn Java_org_lance_compaction_CompactionTask_nativeExecute<'l
     max_data_files_per_fragment: JObject,     // Optional<Long>
     scope: JObject,                           // Optional<String>
     data_cache_bytes: JObject,                // Optional<Long>
+    io_buffer_size: JObject,                  // Optional<Long>
 ) -> JObject<'local> {
     ok_or_throw_with_return!(
         env,
@@ -354,7 +360,8 @@ pub extern "system" fn Java_org_lance_compaction_CompactionTask_nativeExecute<'l
             data_storage_version,
             max_data_files_per_fragment,
             scope,
-            data_cache_bytes
+            data_cache_bytes,
+            io_buffer_size
         ),
         JObject::null()
     )
@@ -385,6 +392,7 @@ fn inner_execute_task<'local>(
     max_data_files_per_fragment: JObject,     // Optional<Long>
     scope: JObject,                           // Optional<String>
     data_cache_bytes: JObject,                // Optional<Long>
+    io_buffer_size: JObject,                  // Optional<Long>
 ) -> Result<JObject<'local>> {
     let task_data: TaskData = task_data.extract_object(env)?;
     let config = {
@@ -412,6 +420,7 @@ fn inner_execute_task<'local>(
         &data_storage_version,
         None,
         &data_cache_bytes,
+        &io_buffer_size,
         &config,
     )?;
     apply_repack_options(
@@ -437,7 +446,8 @@ fn inner_execute_task<'local>(
 }
 
 const TASK_DATA_CLASS: &str = "org/lance/compaction/TaskData";
-const TASK_DATA_CONSTRUCTOR_SIG: &str = "(Ljava/util/List;Ljava/util/List;)V";
+const TASK_DATA_CONSTRUCTOR_SIG: &str =
+    "(Ljava/util/List;Ljava/util/List;Ljava/lang/Long;Ljava/util/Map;)V";
 const COMPACTION_METRICS_CLASS: &str = "org/lance/compaction/CompactionMetrics";
 const COMPACTION_METRICS_CONSTRUCTOR_SIG: &str = "(JJJJ)V";
 const COMPACTION_PLAN_CLASS: &str = "org/lance/compaction/CompactionPlan";
@@ -448,26 +458,10 @@ const REWRITE_RESULT_CONSTRUCTOR_SIG: &str = "(Lorg/lance/compaction/CompactionM
 const COMPACTION_OPTIONS_CLASS: &str = "org/lance/compaction/CompactionOptions";
 const COMPACTION_MODE_CLASS: &str = "org/lance/compaction/CompactionMode";
 const SOURCE_BUDGET_MODE_CLASS: &str = "org/lance/compaction/SourceBudgetMode";
-const COMPACTION_OPTIONS_CONSTRUCTOR_SIG: &str = "(Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/List;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;)V";
-
-/// The Java `TaskData` carries no output properties, so a task whose outputs
-/// carry a clustering id or metadata cannot cross into Java without losing
-/// the planner's instruction; it is refused rather than exported stripped.
-fn refuse_output_properties(task: &TaskData) -> Result<()> {
-    if task.output_clustering_id.is_none() && task.output_metadata.is_empty() {
-        return Ok(());
-    }
-    Err(crate::Error::unsupported_error(format!(
-        "a compaction task whose outputs carry clustering definition {:?} and {} metadata \
-         entries cannot be passed through the Java binding, which has no fields for them",
-        task.output_clustering_id,
-        task.output_metadata.len()
-    )))
-}
+const COMPACTION_OPTIONS_CONSTRUCTOR_SIG: &str = "(Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/List;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;Ljava/util/Optional;)V";
 
 impl IntoJava for &TaskData {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        refuse_output_properties(self)?;
         let fragments = export_vec(env, &self.fragments)?;
         let repack_files = match &self.kind {
             CompactionTaskKind::RewriteFragments => JObject::null(),
@@ -489,12 +483,16 @@ impl IntoJava for &TaskData {
                 to_java_list(env, &lists)?
             }
         };
+        let output_clustering_id = to_java_long_obj(env, self.output_clustering_id.map(i64::from))?;
+        let output_metadata = to_java_map(env, &self.output_metadata)?;
         Ok(env.new_object(
             TASK_DATA_CLASS,
             TASK_DATA_CONSTRUCTOR_SIG,
             &[
                 JValueGen::Object(&fragments),
                 JValueGen::Object(&repack_files),
+                JValueGen::Object(&output_clustering_id),
+                JValueGen::Object(&output_metadata),
             ],
         )?)
     }
@@ -600,6 +598,8 @@ impl IntoJava for &CompactionOptions {
         let scope_opt = to_java_optional(env, scope)?;
         let data_cache_bytes = to_java_long_obj(env, self.data_cache_bytes.map(|v| v as i64))?;
         let data_cache_bytes_opt = to_java_optional(env, data_cache_bytes)?;
+        let io_buffer_size = to_java_long_obj(env, self.io_buffer_size.map(|v| v as i64))?;
+        let io_buffer_size_opt = to_java_optional(env, io_buffer_size)?;
 
         Ok(env.new_object(
             COMPACTION_OPTIONS_CLASS,
@@ -625,6 +625,7 @@ impl IntoJava for &CompactionOptions {
                 JValueGen::Object(&max_data_files_per_fragment_opt),
                 JValueGen::Object(&scope_opt),
                 JValueGen::Object(&data_cache_bytes_opt),
+                JValueGen::Object(&io_buffer_size_opt),
             ],
         )?)
     }
@@ -713,13 +714,11 @@ impl FromJObjectWithEnv<TaskData> for JObject<'_> {
                 import_vec_to_rust(env, &repack_files, |env, file| env.get_integers(&file))?;
             CompactionTaskKind::RepackColumns { files }
         };
-        // A Java task carries no output properties: its outputs carry no
-        // definition and no metadata.
         Ok(TaskData {
             fragments: task_data,
             kind,
-            output_clustering_id: None,
-            output_metadata: Default::default(),
+            output_clustering_id: extract_clustering_id(env, self, "getOutputClusteringId")?,
+            output_metadata: extract_metadata_map(env, self, "getOutputMetadata")?,
         })
     }
 }
@@ -775,38 +774,5 @@ impl FromJObjectWithEnv<RewriteResult> for JObject<'_> {
             row_addrs,
             repacked_files,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use lance::dataset::optimize::TaskData;
-
-    use super::refuse_output_properties;
-
-    fn task(clustering_id: Option<u32>, metadata: &[(&str, &str)]) -> TaskData {
-        TaskData {
-            fragments: vec![],
-            kind: Default::default(),
-            output_clustering_id: clustering_id,
-            output_metadata: metadata
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn a_task_with_output_properties_is_refused_and_a_plain_one_passes() {
-        refuse_output_properties(&task(None, &[])).unwrap();
-        for (id, metadata) in [
-            (Some(7), &[][..]),
-            (None, &[("bucket", "3")][..]),
-            (Some(7), &[("bucket", "3")][..]),
-        ] {
-            let error = refuse_output_properties(&task(id, metadata)).unwrap_err();
-            let text = format!("{error:?}");
-            assert!(text.contains("Java binding"), "{text}");
-        }
     }
 }
