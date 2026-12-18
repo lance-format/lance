@@ -23,18 +23,19 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties};
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_datafusion::utils::ExecutionPlanMetricsSetExt;
-use lance_index::metrics::{IndexTimer, IndexTiming};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
 use lance_index::vector::Query;
 use lance_table::format::IndexMetadata;
 
 use super::super::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
-use super::batch_quantized::{QuantizedBatchOptions, QuantizedBatchSearch};
+use super::batch_quantized::{
+    QuantizedBatchOptions, QuantizedBatchSearch, open_vector_segments_for_batch,
+};
 use super::{
-    AnnIndexMetrics, LateSearchBudget, batch_probe, check_segment_contract,
+    AnnIndexMetrics, LateSearchBudget, SegmentPreFilter, batch_probe, check_segment_contract,
     explicit_target_partitions, knn_empty_result_schema, normalize_batch_query_for_index,
-    prefilter_for_segment, segment_ownership_mask,
+    segment_ownership_mask,
 };
 use crate::dataset::Dataset;
 use crate::index::vector::ivf::VectorQueryContract;
@@ -439,31 +440,23 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 .collect::<Vec<_>>();
             let mut first_contract = None;
             let mut deltas = Vec::with_capacity(indices.len());
+            let opened_indices =
+                open_vector_segments_for_batch(&ds, &column, &indices, &metrics.index_metrics)
+                    .await?;
             // Early search: every delta probes each query's initial budget in one
             // shared scan, mirroring the single-query initial search.
-            for index_meta in &indices {
+            for (index_meta, index) in indices.iter().zip(opened_indices) {
                 // A segment's index file may still hold rows for fragments pruned from
                 // its fragment_bitmap (e.g. after an in-place `update_columns`) that a
                 // newer delta now owns. As in the single-query path, search with the
                 // segment's ownership prefilter and drop any unowned row, so the stale
                 // copy is never returned next to the fresh one.
-                let segment_pre_filter =
-                    prefilter_for_segment(ds.clone(), index_meta, pre_filter.clone()).await?;
-                let seg_mask = if has_segment_bitmaps {
-                    segment_ownership_mask(&ds, index_meta).await?
-                } else {
-                    None
+                let ownership_mask = segment_ownership_mask(&ds, index_meta).await?;
+                let segment_pre_filter: Arc<dyn PreFilter> = match &ownership_mask {
+                    Some(mask) => Arc::new(SegmentPreFilter::new(pre_filter.clone(), mask.clone())),
+                    None => pre_filter.clone(),
                 };
-                let index = {
-                    let _open_timer =
-                        IndexTimer::new(&metrics.index_metrics, IndexTiming::IndexOpen);
-                    ds.open_vector_index_for_query(
-                        &column,
-                        &index_meta.uuid,
-                        &metrics.index_metrics,
-                    )
-                    .await?
-                };
+                let seg_mask = has_segment_bitmaps.then_some(ownership_mask).flatten();
                 check_segment_contract(
                     &mut first_contract,
                     index_meta.uuid,
