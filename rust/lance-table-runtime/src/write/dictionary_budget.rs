@@ -380,7 +380,7 @@ mod tests {
         let entries = StructArray::new(
             Fields::from(vec![
                 Field::new("key", DataType::Utf8, false),
-                Field::new("value", data_type.clone(), true),
+                Field::new("value", data_type, true),
             ]),
             vec![
                 Arc::new(StringArray::from_iter_values(
