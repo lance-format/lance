@@ -1355,6 +1355,7 @@ async fn unverified_coverage(
         return Ok(coverage);
     }
     let record = read_staged_coverage_record(dataset, segment).await?;
+    let has_record = record.is_some();
     if record
         .as_ref()
         .is_some_and(|(record, _)| other_detached(record.snapshot_version))
@@ -1448,6 +1449,19 @@ async fn unverified_coverage(
     });
     let mut seen = verified.clone();
     let indexed = indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
+    // The walk below reads every version since the build, which is slow on a
+    // busy table; a record written with the segment avoids it.
+    tracing::warn!(
+        index_uuid = %segment.uuid,
+        built_version = segment.dataset_version,
+        current_version = dataset.manifest.version,
+        reason = if has_record {
+            "coverage record did not settle all coverage"
+        } else {
+            "no coverage record"
+        },
+        "Verifying index coverage by reading every table version since the segment was built"
+    );
     let mut history = History::new(dataset).await?;
     let versions: Vec<_> = history
         .retained

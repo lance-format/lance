@@ -400,6 +400,9 @@ impl Dataset {
             .map(|segment| segment.dataset_version)
             .min()
             .unwrap_or(self.manifest.version);
+        let built_on_this_snapshot = source_segments
+            .iter()
+            .all(|segment| segment.dataset_version == self.manifest.version);
         let field_id = *source_segments[0].fields.first().ok_or_else(|| {
             Error::invalid_input(format!(
                 "CreateIndex: segment {} is missing field ids",
@@ -693,6 +696,14 @@ impl Dataset {
                 }
             } else if has_srid_fri && (all_zonemap || all_bloomfilter) {
                 // Merged zones can retain earlier boundaries.
+                record_built_coverage(self, &merged_segment).await?;
+            } else if built_on_this_snapshot
+                && merged_segment.dataset_version == self.manifest.version
+                && !in_local_optimize_scope()
+            {
+                // Inputs all built on this snapshot make the merge equivalent
+                // to a direct build here, so record it like one; its commit
+                // then need not walk the history since.
                 record_built_coverage(self, &merged_segment).await?;
             } else {
                 record_written_coverage(self, &merged_segment).await?;

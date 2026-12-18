@@ -3026,3 +3026,129 @@ async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
         assert_eq!(indexed, expected, "unexpected rows for age={age}");
     }
 }
+
+/// Two BTree segments staged on one snapshot and merged on it, then
+/// `later` concurrent commits. Returns the table at the merge and the merge.
+async fn merged_at_build(uri: &str, later: impl AsyncFnOnce(Dataset)) -> (Dataset, IndexMetadata) {
+    let params = WriteParams {
+        max_rows_per_file: 10,
+        ..Default::default()
+    };
+    let reader = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_reader_rows(
+            lance_datagen::RowCount::from(20),
+            lance_datagen::BatchCount::from(1),
+        );
+    let mut dataset = Dataset::write(reader, uri, Some(params)).await.unwrap();
+    let staged = crate::utils::test::stage_index_segments(
+        &mut dataset,
+        "id",
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+        "id_idx",
+        vec![0, 1],
+    )
+    .await;
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    assert_eq!(merged.dataset_version, dataset.manifest.version);
+    later(Dataset::open(uri).await.unwrap()).await;
+    (dataset, merged)
+}
+
+async fn append_rows(mut dataset: Dataset) {
+    for start in [100, 200, 300] {
+        let reader = gen_batch()
+            .col("id", array::step_custom::<Int32Type>(start, 1))
+            .into_reader_rows(
+                lance_datagen::RowCount::from(5),
+                lance_datagen::BatchCount::from(1),
+            );
+        dataset.append(reader, None).await.unwrap();
+    }
+}
+
+/// A merge on its inputs' own snapshot leaves a coverage record, so its
+/// rebased commit check reads no table history.
+#[tokio::test]
+async fn test_a_merge_at_its_build_version_commits_without_reading_history() {
+    let test_dir = TempStrDir::default();
+    let (read, merged) = merged_at_build(&test_dir, append_rows).await;
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(latest.manifest.version, read.manifest.version + 3);
+
+    latest.table_state.object_store.io_stats_incremental();
+    let unverified = unverified_coverage_at_commit(
+        &latest,
+        &merged,
+        Some(&read),
+        Some(read.manifest.version),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(unverified.is_empty(), "{unverified:?}");
+    let history_reads = latest
+        .table_state
+        .object_store
+        .io_stats_incremental()
+        .requests
+        .into_iter()
+        .filter(|request| {
+            request.method.starts_with("list") || request.path.as_ref().contains("_versions")
+        })
+        .count();
+    assert_eq!(history_reads, 0);
+}
+
+/// Committing the merge keeps the coverage decisions: appended fragments
+/// stay unindexed, and rows a concurrent update moved are not served stale.
+#[tokio::test]
+async fn test_a_merge_at_its_build_version_commits_the_same_coverage() {
+    let test_dir = TempStrDir::default();
+    let (mut read, merged) = merged_at_build(&test_dir, append_rows).await;
+    read.commit_existing_index_segments("id_idx", "id", vec![merged])
+        .await
+        .unwrap();
+    let covered = read.load_indices_by_name("id_idx").await.unwrap()[0]
+        .fragment_bitmap
+        .clone()
+        .unwrap();
+    assert_eq!(covered, RoaringBitmap::from_iter([0, 1]));
+
+    let test_dir = TempStrDir::default();
+    let (mut read, merged) = merged_at_build(&test_dir, async |dataset| {
+        UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id < 5")
+            .unwrap()
+            .set("id", "id + 1000")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+    })
+    .await;
+    read.commit_existing_index_segments("id_idx", "id", vec![merged])
+        .await
+        .unwrap();
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    // The update deleted the moved rows from fragment 0, which stays covered.
+    let covered = latest.load_indices_by_name("id_idx").await.unwrap()[0]
+        .fragment_bitmap
+        .clone()
+        .unwrap();
+    assert_eq!(covered, RoaringBitmap::from_iter([0, 1]));
+    for (filter, expected) in [("id < 5", 0), ("id >= 1000", 5), ("id < 20", 15)] {
+        let rows = latest
+            .scan()
+            .filter(filter)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap()
+            .num_rows();
+        assert_eq!(rows, expected, "{filter}");
+    }
+}
