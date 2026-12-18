@@ -58,7 +58,8 @@ use crate::index::provenance::{
     in_local_optimize_scope, normalize_staged_coverage_with_built, normalize_staged_publication,
     plain_fts_coverage_requires_verification, prune_stale_segment_coverage, record_built_coverage,
     record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
-    restore_staged_v0_sources, validate_srid_merge_sources, with_local_optimize_coverage,
+    restore_staged_v0_sources, sources_built_on_snapshot, validate_srid_merge_sources,
+    with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -400,9 +401,8 @@ impl Dataset {
             .map(|segment| segment.dataset_version)
             .min()
             .unwrap_or(self.manifest.version);
-        let built_on_this_snapshot = source_segments
-            .iter()
-            .all(|segment| segment.dataset_version == self.manifest.version);
+        let built_on_this_snapshot =
+            sources_built_on_snapshot(self, &source_segments, local_built_indices).await?;
         let field_id = *source_segments[0].fields.first().ok_or_else(|| {
             Error::invalid_input(format!(
                 "CreateIndex: segment {} is missing field ids",
@@ -701,7 +701,7 @@ impl Dataset {
                 && merged_segment.dataset_version == self.manifest.version
                 && !in_local_optimize_scope()
             {
-                // Inputs all built on this snapshot make the merge equivalent
+                // Inputs all proven built on this snapshot make the merge equivalent
                 // to a direct build here, so record it like one; its commit
                 // then need not walk the history since.
                 record_built_coverage(self, &merged_segment).await?;

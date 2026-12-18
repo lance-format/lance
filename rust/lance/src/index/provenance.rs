@@ -1311,6 +1311,44 @@ pub(super) async fn validate_srid_merge_sources(
     Ok(without_build_proof)
 }
 
+/// Whether every source is proven built on `dataset`'s snapshot, by this call's
+/// own build or by a coverage record bound to exactly this snapshot. A stamped
+/// version is not proof: a merge carries its oldest input's version but can hold
+/// values written after it.
+pub(super) async fn sources_built_on_snapshot(
+    dataset: &Dataset,
+    sources: &[IndexMetadata],
+    local_built_indices: &[IndexMetadata],
+) -> Result<bool> {
+    let version = dataset.manifest.version;
+    for source in sources {
+        if source.dataset_version != version {
+            return Ok(false);
+        }
+        let Some(coverage) = &source.fragment_bitmap else {
+            return Ok(false);
+        };
+        let mut unproven = coverage & dataset.fragment_bitmap().as_ref();
+        if let Some(built) = local_built_coverage(local_built_indices, source) {
+            unproven -= built;
+        }
+        if unproven.is_empty() {
+            continue;
+        }
+        let Some(record) = read_staged_coverage_record(dataset, source)
+            .await?
+            .filter(|(record, _)| record.snapshot_version == version)
+        else {
+            return Ok(false);
+        };
+        match staged_v0::validate_build(dataset, source, Some(record)).await? {
+            Some(build) if unproven.is_subset(&build.physical) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 async fn unverified_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,

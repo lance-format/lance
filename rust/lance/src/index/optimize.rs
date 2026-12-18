@@ -4581,6 +4581,63 @@ mod tests {
         }
     }
 
+    /// A merge stamps its oldest input's version but can hold values written
+    /// after it. Merged again on that version, it must not be certified as
+    /// built there: a restore to that version would then serve the newer values.
+    #[tokio::test]
+    async fn test_remerge_on_oldest_input_version_is_not_certified() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let first = CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::BTree, &params)
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let base = dataset.clone();
+        let mut later = rewrite_values(dataset, dir.as_str(), 1, &[3], &[Some(555)]).await;
+        let new = CreateIndexBuilder::new(&mut later, &["value"], IndexType::BTree, &params)
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let merged = later
+            .merge_existing_index_segments(vec![first, new])
+            .await
+            .unwrap();
+        assert_eq!(merged.dataset_version, base.version_id());
+        // Older writers did not record the merge's build snapshot.
+        let proof = later
+            .indice_files_dir(&merged)
+            .unwrap()
+            .join(merged.uuid.to_string())
+            .join(super::super::provenance::STAGED_COVERAGE_FILE);
+        later
+            .object_store_for_index(&merged)
+            .await
+            .unwrap()
+            .delete(&proof)
+            .await
+            .unwrap();
+
+        let remerged = base
+            .merge_existing_index_segments(vec![merged])
+            .await
+            .unwrap();
+        let mut restored = base.clone();
+        restored.restore().await.unwrap();
+        match restored
+            .commit_existing_index_segments(SCALAR_INDEX, "value", vec![remerged])
+            .await
+        {
+            Err(error) => assert!(error.to_string().contains("unverified coverage"), "{error}"),
+            Ok(()) => {
+                assert_eq!(ids_where(&restored, "value = 53").await, vec![53]);
+                assert!(ids_where(&restored, "value = 555").await.is_empty());
+            }
+        }
+    }
+
     #[rstest::rstest]
     #[case::public_commit(false)]
     #[case::raw_rebase_after_cleanup(true)]
