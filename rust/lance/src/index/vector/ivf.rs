@@ -6,7 +6,7 @@
 use super::builder::pipeline::{BuildInput, BuildOptions, VectorInput, build_ivf_index};
 use super::details::target_partition_size_from_details;
 use super::{
-    LogicalIvfView, derive_hnsw_params,
+    LogicalIvfView, VectorIndexParams, build_vector_index, derive_hnsw_params,
     pq::{PQIndex, build_pq_model},
     utils::{
         copy_valid_fsl_rows, field_path_is_nullable, filter_finite_training_data,
@@ -2253,6 +2253,65 @@ pub async fn build_ivf_pq_index(
     )
     .await?;
     Ok(vec![file])
+}
+
+/// Build an `IVF_HNSW_PQ` index under `uuid` without committing it.
+///
+/// This writes the current index format, not the v1 `(0, 2)` files this function
+/// used to produce.
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # use lance::index::DatasetIndexExt;
+/// # use lance::index::vector::VectorIndexParams;
+/// # use lance_index::IndexType;
+/// # use lance_index::vector::{hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams};
+/// # use lance_linalg::distance::MetricType;
+/// # async fn replacement(dataset: &mut Dataset) -> Result<()> {
+/// let params = VectorIndexParams::with_ivf_hnsw_pq_params(
+///     MetricType::L2,
+///     IvfBuildParams::new(16),
+///     HnswBuildParams::default(),
+///     PQBuildParams::new(8, 8),
+/// );
+/// dataset
+///     .create_index(&["vector"], IndexType::Vector, None, &params, false)
+///     .await?;
+/// # Ok(())
+/// # }
+/// ```
+#[deprecated(
+    since = "17.0.0",
+    note = "Use `create_index` with `VectorIndexParams::with_ivf_hnsw_pq_params` instead"
+)]
+#[allow(clippy::too_many_arguments)]
+pub async fn build_ivf_hnsw_pq_index(
+    dataset: &Dataset,
+    column: &str,
+    index_name: &str,
+    uuid: Uuid,
+    metric_type: MetricType,
+    ivf_params: &IvfBuildParams,
+    hnsw_params: &HnswBuildParams,
+    pq_params: &PQBuildParams,
+) -> Result<()> {
+    let params = VectorIndexParams::with_ivf_hnsw_pq_params(
+        metric_type,
+        ivf_params.clone(),
+        hnsw_params.clone(),
+        pq_params.clone(),
+    );
+    build_vector_index(
+        dataset,
+        column,
+        index_name,
+        uuid,
+        &params,
+        None,
+        lance_index::progress::noop_progress(),
+    )
+    .await?;
+    Ok(())
 }
 
 struct RemapPageTask {
@@ -6152,10 +6211,9 @@ mod tests {
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
     use crate::index::prefilter::DatasetPreFilter;
     use crate::index::vector::IndexFileVersion;
-    use crate::index::vector::details::vector_index_details_default;
-    use crate::index::{
-        DatasetIndexExt, loading::DatasetIndexInternalExt, vector::VectorIndexParams,
-    };
+    use crate::index::vector::StageParams;
+    use crate::index::vector::details::{vector_index_details, vector_index_details_default};
+    use crate::index::{DatasetIndexExt, IndexSegment, loading::DatasetIndexInternalExt};
     use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
 
     mod optimize;
@@ -10177,8 +10235,9 @@ mod tests {
         dists
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn test_create_ivf_hnsw_pq() {
+    async fn test_create_ivf_hnsw_pq(#[values(false, true)] deprecated_builder: bool) {
         let test_dir = TempStrDir::default();
         let test_uri = test_dir.as_str();
 
@@ -10248,10 +10307,52 @@ mod tests {
             pq_params,
         );
 
-        dataset
-            .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        if deprecated_builder {
+            let [
+                StageParams::Ivf(ivf),
+                StageParams::Hnsw(hnsw),
+                StageParams::PQ(pq),
+            ] = params.stages.as_slice()
+            else {
+                unreachable!("IVF_HNSW_PQ params have three stages")
+            };
+            let uuid = Uuid::new_v4();
+            #[allow(deprecated)]
+            build_ivf_hnsw_pq_index(
+                &dataset,
+                "vector",
+                "vector_idx",
+                uuid,
+                MetricType::L2,
+                ivf,
+                hnsw,
+                pq,
+            )
             .await
             .unwrap();
+            let segment = IndexSegment::new(
+                uuid,
+                dataset.table_state.fragment_bitmap.as_ref().clone(),
+                [dataset.schema().field("vector").unwrap().id],
+                Arc::new(vector_index_details(&params, None)),
+                crate::index::vector::vector_index_version_for(
+                    &dataset,
+                    params.index_type(),
+                    &params,
+                ) as i32,
+                dataset.version().version,
+                [],
+            );
+            dataset
+                .commit_existing_index_segments("vector_idx", "vector", vec![segment])
+                .await
+                .unwrap();
+        } else {
+            dataset
+                .create_index(&["vector"], IndexType::Vector, None, &params, false)
+                .await
+                .unwrap();
+        }
 
         let query = vector_array.value(0);
         let query = query.as_primitive::<Float32Type>();
