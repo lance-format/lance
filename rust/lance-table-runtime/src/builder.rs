@@ -475,11 +475,13 @@ impl TableBuilder {
                 // Preserve caller-only settings when checking a later catalog
                 // response. Never store another copy of credential values.
                 if let Some(options) = self.options.storage_options() {
-                    catalog.caller_option_keys = options
-                        .keys()
-                        .filter(|key| !namespace_options.contains_key(*key))
-                        .cloned()
-                        .collect();
+                    catalog = catalog.with_caller_option_keys(
+                        options
+                            .keys()
+                            .filter(|key| !namespace_options.contains_key(*key))
+                            .cloned()
+                            .collect(),
+                    );
                 }
                 if let Some(handler) = self.commit_handler.take() {
                     crate::table::validate_commit_handler(&catalog, handler.as_ref())?;

@@ -295,6 +295,7 @@ def dataset(
 
     # Handle namespace resolution in Python
     namespace_client_managed_versioning = False
+    caller_option_keys = None
     if namespace_client is not None:
         if table_id is None:
             raise ValueError(
@@ -318,6 +319,12 @@ def dataset(
         )
 
         namespace_storage_options = response.storage_options
+        if namespace_client_managed_versioning and storage_options:
+            # An option supplied by both parties belongs to the namespace,
+            # even if the two values match at open time.
+            caller_option_keys = (
+                storage_options.keys() - (namespace_storage_options or {}).keys()
+            )
 
         # Merge namespace storage options with user-provided options
         # Namespace options take precedence
@@ -349,6 +356,7 @@ def dataset(
         table_id=table_id,
         namespace_client_managed_versioning=namespace_client_managed_versioning,
         base_store_params=base_store_params,
+        _caller_option_keys=caller_option_keys,
     )
     if version is None and asof is not None:
         ts_cutoff = sanitize_ts(asof)
@@ -383,6 +391,7 @@ def dataset(
                 table_id=table_id,
                 namespace_client_managed_versioning=namespace_client_managed_versioning,
                 base_store_params=base_store_params,
+                _caller_option_keys=caller_option_keys,
             )
     else:
         return ds

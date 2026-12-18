@@ -64,7 +64,7 @@ pub struct LanceNamespaceExternalManifestStore {
     /// trait methods receive is resolved against this to derive which branch a
     /// request targets, so a single store serves every branch of the table.
     table_root: Path,
-    pub(crate) caller_option_keys: HashSet<String>,
+    caller_option_keys: HashSet<String>,
 }
 
 impl LanceNamespaceExternalManifestStore {
@@ -93,6 +93,21 @@ impl LanceNamespaceExternalManifestStore {
             table_uri,
         )?;
         Ok(Self::new(namespace_client, table_id, table_root))
+    }
+
+    /// Record keys supplied only by the caller before merging namespace options.
+    /// Timestamp reads can then preserve them while checking for a moved table.
+    ///
+    /// ```
+    /// # use lance_table_runtime::namespace_manifest::LanceNamespaceExternalManifestStore;
+    /// # fn example(store: LanceNamespaceExternalManifestStore) {
+    /// let store = store.with_caller_option_keys(["endpoint".to_owned()].into());
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub fn with_caller_option_keys(mut self, keys: HashSet<String>) -> Self {
+        self.caller_option_keys = keys;
+        self
     }
 
     /// Derive the branch targeted by `base` (the table root for main, or a
