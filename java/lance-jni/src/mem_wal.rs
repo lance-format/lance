@@ -32,7 +32,7 @@ use lance::dataset::mem_wal::scanner::{
 use lance::dataset::mem_wal::write::{MemTableStats, ShardMemory, WriteStatsSnapshot};
 use lance::dataset::mem_wal::{
     DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, ShardWriterConfig,
-    arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_columns,
+    arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_paths,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
@@ -694,13 +694,13 @@ fn inner_plan_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -
 //////////////////////////
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_memwal_ShardingEvaluator_nativeEvaluate<'local>(
+pub extern "system" fn Java_org_lance_memwal_ShardingEvaluator_nativeEvaluateWithPaths<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     arrow_array_addr: jlong,
     arrow_schema_addr: jlong,
     sharding_spec: JObject<'local>,
-    source_id_to_column: JObject<'local>,
+    source_paths: JObject<'local>,
     stream_addr: jlong,
 ) {
     ok_or_throw_without_return!(
@@ -710,7 +710,7 @@ pub extern "system" fn Java_org_lance_memwal_ShardingEvaluator_nativeEvaluate<'l
             arrow_array_addr,
             arrow_schema_addr,
             sharding_spec,
-            source_id_to_column,
+            source_paths,
             stream_addr,
         )
     );
@@ -721,7 +721,7 @@ fn inner_evaluate_sharding(
     arrow_array_addr: jlong,
     arrow_schema_addr: jlong,
     sharding_spec: JObject,
-    source_id_to_column: JObject,
+    source_paths: JObject,
     stream_addr: jlong,
 ) -> Result<()> {
     let input = import_ffi_array(arrow_array_addr, arrow_schema_addr)?;
@@ -735,9 +735,8 @@ fn inner_evaluate_sharding(
         })?;
     let input_batch = RecordBatch::from(struct_array.clone());
     let spec = sharding_spec_from_java(env, &sharding_spec)?;
-    let source_id_to_column = i32_string_map_from_java(env, source_id_to_column)?;
-    let result =
-        evaluate_sharding_spec_with_source_columns(&input_batch, &spec, &source_id_to_column)?;
+    let source_paths = source_paths_from_java(env, source_paths)?;
+    let result = evaluate_sharding_spec_with_source_paths(&input_batch, &spec, &source_paths)?;
     let schema = result.schema();
     let reader: Box<dyn RecordBatchReader + Send> =
         Box::new(RecordBatchIterator::new([Ok(result)].into_iter(), schema));
@@ -1575,20 +1574,14 @@ fn sharding_field_from_java(env: &mut JNIEnv, field: &JObject) -> Result<Shardin
     })
 }
 
-fn i32_string_map_from_java(env: &mut JNIEnv, map_obj: JObject) -> Result<HashMap<i32, String>> {
-    if map_obj.is_null() {
-        return Ok(HashMap::new());
-    }
-
+fn source_paths_from_java(env: &mut JNIEnv, map_obj: JObject) -> Result<HashMap<i32, Vec<String>>> {
     env.with_local_frame(32, |env| {
         let jmap = JMap::from_env(env, &map_obj)?;
         let mut iter = jmap.iter(env)?;
         let mut map = HashMap::new();
         while let Some((key, value)) = iter.next(env)? {
             let key = env.call_method(&key, "intValue", "()I", &[])?.i()?;
-            let value = JString::from(value);
-            let value: String = env.get_string(&value)?.into();
-            map.insert(key, value);
+            map.insert(key, env.get_strings(&value)?);
         }
         Ok::<_, Error>(map)
     })
