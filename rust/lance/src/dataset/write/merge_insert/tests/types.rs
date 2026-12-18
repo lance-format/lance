@@ -1702,9 +1702,13 @@ async fn test_merge_insert_conversion_keeps_first_seen_order(#[case] source_type
 /// (JSONB), so the source text is converted before the join; handed over as
 /// text it never compared equal and every source row was inserted again, even
 /// a document that exists in the target. Documents are compared by content: a
-/// differently formatted spelling of a stored document matches too.
+/// differently formatted spelling of a stored document matches too. The source
+/// text may be stored as `Utf8View` as well as `Utf8`.
+#[rstest::rstest]
+#[case::utf8(DataType::Utf8)]
+#[case::utf8_view(DataType::Utf8View)]
 #[tokio::test]
-async fn test_merge_insert_on_json_key_matches_text_source() {
+async fn test_merge_insert_on_json_key_matches_text_source(#[case] source_type: DataType) {
     use lance_arrow::ARROW_EXT_NAME_KEY;
     use lance_arrow::json::ARROW_JSON_EXT_NAME;
 
@@ -1757,6 +1761,18 @@ async fn test_merge_insert_on_json_key_matches_text_source() {
         (r#"{"p": "c"}"#, 30),
         (r#"{"p":"d"}"#, 40),
     ]);
+    let source_schema = Arc::new(Schema::new(vec![
+        schema.field(0).clone().with_data_type(source_type.clone()),
+        schema.field(1).clone(),
+    ]));
+    let source = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![
+            arrow_cast::cast(source.column(0), &source_type).unwrap(),
+            source.column(1).clone(),
+        ],
+    )
+    .unwrap();
     let (dataset, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["json".to_string()])
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
@@ -1765,7 +1781,7 @@ async fn test_merge_insert_on_json_key_matches_text_source() {
         .unwrap()
         .execute_reader(Box::new(RecordBatchIterator::new(
             vec![Ok(source)],
-            schema.clone(),
+            source_schema,
         )))
         .await
         .unwrap();
@@ -1785,4 +1801,196 @@ async fn test_merge_insert_on_json_key_matches_text_source() {
     let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
     values.sort();
     assert_eq!(values, vec![1, 20, 30, 40]);
+}
+
+#[tokio::test]
+async fn test_indexed_partial_merge_insert_reclaims_managed_blob_payloads_on_conflict() {
+    use crate::{BlobArrayBuilder, blob_field};
+    use arrow_schema::Schema as ArrowSchema;
+    use lance_table::format::{IndexMetadata, Manifest};
+    use lance_table::io::commit::{
+        CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
+        RenameCommitHandler,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct InjectOverwriteConflictHandler {
+        uri: String,
+        blobs_dir: std::path::PathBuf,
+        schema: Arc<ArrowSchema>,
+        racer_payload: Vec<u8>,
+        saw_staged_blob: Arc<AtomicBool>,
+        inner: RenameCommitHandler,
+    }
+
+    #[lance_derive::async_trait]
+    impl CommitHandler for InjectOverwriteConflictHandler {
+        async fn commit(
+            &self,
+            manifest: &mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            base_path: &object_store::path::Path,
+            object_store: &lance_io::object_store::ObjectStore,
+            manifest_writer: ManifestWriter,
+            naming_scheme: ManifestNamingScheme,
+            transaction: Option<lance_table::format::Transaction>,
+        ) -> std::result::Result<ManifestLocation, CommitError> {
+            if !self.saw_staged_blob.swap(true, Ordering::SeqCst) {
+                let blob_count = std::fs::read_dir(&self.blobs_dir).unwrap().count();
+                assert_eq!(
+                    blob_count, 2,
+                    "indexed partial-schema MergeInsert must write uncommitted _blobs/*.blob payload before commit"
+                );
+                let mut racer_blobs = BlobArrayBuilder::new(1);
+                racer_blobs.push_bytes(&self.racer_payload).unwrap();
+                let racer = RecordBatch::try_new(
+                    self.schema.clone(),
+                    vec![
+                        racer_blobs.finish().unwrap(),
+                        Arc::new(Int64Array::from(vec![99])),
+                        Arc::new(Int64Array::from(vec![99])),
+                    ],
+                )
+                .unwrap();
+                Dataset::write(
+                    RecordBatchIterator::new(vec![Ok(racer)], self.schema.clone()),
+                    &self.uri,
+                    Some(WriteParams {
+                        mode: WriteMode::Overwrite,
+                        data_storage_version: Some(LanceFileVersion::V2_2),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            }
+            self.inner
+                .commit(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    manifest_writer,
+                    naming_scheme,
+                    transaction,
+                )
+                .await
+        }
+    }
+
+    let test_dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        blob_field("blobs", true),
+        Field::new("id", DataType::Int64, true),
+        Field::new("other", DataType::Int64, true),
+    ]));
+    let payload_1 = vec![b'a'; 100 * 1024];
+    let payload_racer = vec![b'b'; 100 * 1024];
+    let payload_conflict = vec![b'c'; 100 * 1024];
+
+    let mut initial_blobs = BlobArrayBuilder::new(1);
+    initial_blobs.push_bytes(&payload_1).unwrap();
+    let initial = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            initial_blobs.finish().unwrap(),
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(Int64Array::from(vec![10])),
+        ],
+    )
+    .unwrap();
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(initial)], schema.clone()),
+        test_dir.as_str(),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let blobs_dir = std::path::Path::new(test_dir.as_str()).join("_blobs");
+    let list_blobs = || -> BTreeSet<String> {
+        std::fs::read_dir(&blobs_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    let initial_blobs_set = list_blobs();
+    assert_eq!(initial_blobs_set.len(), 1);
+
+    let saw_staged_blob = Arc::new(AtomicBool::new(false));
+    let handler = Arc::new(InjectOverwriteConflictHandler {
+        uri: test_dir.as_str().to_string(),
+        blobs_dir: blobs_dir.clone(),
+        schema: schema.clone(),
+        racer_payload: payload_racer,
+        saw_staged_blob: saw_staged_blob.clone(),
+        inner: RenameCommitHandler,
+    });
+    let dataset_with_handler = Arc::new(
+        crate::dataset::DatasetBuilder::from_uri(test_dir.as_str())
+            .with_commit_handler(handler)
+            .load()
+            .await
+            .unwrap(),
+    );
+
+    let mut source_blobs = BlobArrayBuilder::new(1);
+    source_blobs.push_bytes(&payload_conflict).unwrap();
+    let source = RecordBatch::try_new(
+        schema,
+        vec![
+            source_blobs.finish().unwrap(),
+            Arc::new(Int64Array::from(vec![2])),
+            Arc::new(Int64Array::from(vec![0])),
+        ],
+    )
+    .unwrap()
+    .project(&[0, 1])
+    .unwrap();
+    let source_schema = source.schema();
+
+    let err = MergeInsertBuilder::try_new(dataset_with_handler, vec!["id".to_string()])
+        .unwrap()
+        .use_index(true)
+        .when_matched(WhenMatched::DoNothing)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .conflict_retries(0)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source)],
+            source_schema,
+        )))
+        .await
+        .unwrap_err();
+    assert!(saw_staged_blob.load(Ordering::SeqCst));
+    assert!(
+        matches!(
+            err,
+            Error::IncompatibleTransaction { .. }
+                | Error::CommitConflict { .. }
+                | Error::RetryableCommitConflict { .. }
+        ),
+        "{err}"
+    );
+    // Only the initial blob (v1) and racer's overwrite blob (v3) may remain on disk.
+    let remaining = list_blobs();
+    assert_eq!(remaining.len(), 2, "leaked _blobs payload: {remaining:?}");
+    assert!(initial_blobs_set.is_subset(&remaining));
 }

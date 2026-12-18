@@ -46,8 +46,8 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties};
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Time};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, future, stream};
 use itertools::Itertools;
-use lance_core::ROW_ID;
 use lance_core::utils::futures::FinallyStreamExt;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_core::{
     ROW_ID_FIELD,
     utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu},
@@ -76,7 +76,8 @@ use lance_table::format::IndexMetadata;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::{Dataset, ProjectionRequest};
+use crate::dataset::rowids::RowAddrToRowId;
+use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
 use crate::index::vector::ivf::VectorQueryContract;
@@ -86,6 +87,9 @@ use crate::index::vector::ivf::search_memory::{
 };
 use crate::index::vector::ivf::v2::{PreparedRqQuantizedQuery, RabitIndex};
 use crate::index::vector::utils::{get_vector_type, validate_distance_type_for};
+use crate::index::vector::{
+    vector_segments_are_address_domain, vector_segments_row_addr_to_row_id,
+};
 use crate::session::Session;
 use crate::session::index_caches::{
     QuantizedRefinementCache, QuantizedRefinementKey, QuantizedRefinementOptions,
@@ -1958,38 +1962,65 @@ impl LateSearchBudget {
     }
 }
 
-/// The `row_ids` whose vector in `column` is not null, in their original order.
+/// Those of `identifiers` whose vector in `column` is not null, in their
+/// original order.
 ///
 /// A vector index has no entry for a row without a vector, so probing never
 /// reaches one. The fewer-than-k shortcut returns the prefilter rows that
 /// probing has not reached without scoring them, so it must drop these first:
 /// no vector search matches a row that has no vector.
+///
+/// `identifiers` are whatever the segment stores, and `address_domain` says
+/// which that is. They are read and joined in that same domain and returned
+/// in it, so the shortcut hands the rest of the pipeline the identifiers it
+/// already works in. Reading a stored address as if it were a row id resolves
+/// to a different row, or to none at all -- which here looks exactly like a
+/// row whose vector is null, so every allowed row past the first fragment
+/// would silently vanish.
 async fn retain_rows_with_vectors(
     dataset: &Dataset,
     column: &str,
-    row_ids: Vec<u64>,
+    identifiers: Vec<u64>,
+    address_domain: bool,
 ) -> Result<Vec<u64>> {
-    if row_ids.is_empty() {
-        return Ok(row_ids);
+    if identifiers.is_empty() {
+        return Ok(identifiers);
     }
-    let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
-    let batch = dataset.take_rows(&row_ids, projection).await?;
+    let identity = if address_domain { ROW_ADDR } else { ROW_ID };
+    let batch = if address_domain {
+        let dataset = Arc::new(dataset.clone());
+        let projection = Arc::new(
+            ProjectionRequest::try_from_columns([column], dataset.schema())?
+                .into_projection_plan(dataset.clone())?,
+        );
+        TakeBuilder::try_new_from_addresses(dataset, identifiers.clone(), projection)?
+            .with_row_address(true)
+            .execute()
+            .await?
+    } else {
+        let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
+        dataset.take_rows(&identifiers, projection).await?
+    };
     let vectors = KNNVectorDistanceExec::resolve_vector_column(&batch, column)?;
     // Join on the returned identity: a take may omit or reorder rows.
-    let returned_ids = batch
-        .column_by_name(ROW_ID)
-        .ok_or_else(|| Error::internal("take of unseen prefilter rows is missing _rowid"))?
+    let returned = batch
+        .column_by_name(identity)
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "take of unseen prefilter rows is missing {identity}"
+            ))
+        })?
         .as_primitive::<UInt64Type>();
-    let with_vectors = returned_ids
+    let with_vectors = returned
         .values()
         .iter()
         .enumerate()
         .filter(|(row, _)| vectors.is_valid(*row))
-        .map(|(_, row_id)| *row_id)
+        .map(|(_, identifier)| *identifier)
         .collect::<HashSet<_>>();
-    Ok(row_ids
+    Ok(identifiers
         .into_iter()
-        .filter(|row_id| with_vectors.contains(row_id))
+        .filter(|identifier| with_vectors.contains(identifier))
         .collect())
 }
 
@@ -2148,6 +2179,32 @@ impl PreFilter for SegmentPreFilter {
     }
 }
 
+/// Replace a search result's stored row addresses with row ids.
+///
+/// A row whose address no longer resolves -- deleted, or moved by a rewrite
+/// the segment has not caught up with -- is dropped rather than reported under
+/// whatever row now occupies its slot.
+pub fn translate_hits_to_row_ids(
+    batch: RecordBatch,
+    lookup: &RowAddrToRowId,
+) -> DataFusionResult<RecordBatch> {
+    let row_addrs = batch[ROW_ID].as_primitive::<UInt64Type>();
+    let mut row_ids = Vec::with_capacity(row_addrs.len());
+    let mut keep = Vec::with_capacity(row_addrs.len());
+    for (offset, row_addr) in row_addrs.values().iter().enumerate() {
+        if let Some(row_id) = lookup(*row_addr) {
+            row_ids.push(row_id);
+            keep.push(offset as u32);
+        }
+    }
+    let batch = if keep.len() == row_addrs.len() {
+        batch
+    } else {
+        batch.take(&UInt32Array::from(keep))?
+    };
+    Ok(batch.replace_column_by_name(ROW_ID, Arc::new(UInt64Array::from(row_ids)))?)
+}
+
 /// The cached [`SegmentOwnershipMaskKey`] entry of `index` at the dataset's
 /// version; `None` when the segment needs no restriction.
 pub async fn segment_ownership_mask(
@@ -2157,6 +2214,7 @@ pub async fn segment_ownership_mask(
     let Some(owned_fragments) = index.fragment_bitmap.as_ref() else {
         return Ok(None);
     };
+    let address_domain = index.results_are_row_addrs();
     let key = SegmentOwnershipMaskKey {
         uuid: &index.uuid,
         version: dataset.manifest.version,
@@ -2171,6 +2229,11 @@ pub async fn segment_ownership_mask(
             futures::future::OptionFuture::from(DatasetPreFilter::create_restricted_deletion_mask(
                 loader_dataset,
                 owned_fragments.clone(),
+                // This mask is checked against the identifiers the segment
+                // stores, the same way the shared prefilter is, so it follows
+                // the segment's own domain. The cache key names the segment,
+                // whose domain is fixed, so entries never collide.
+                address_domain,
             ))
             .await
             .transpose()
@@ -3155,6 +3218,9 @@ impl ANNIvfSubIndexExec {
             None,
             None,
             None,
+            // These tests build row-id-domain fixtures; the address-domain
+            // shortcut is covered end to end through the scanner.
+            false,
         )
     }
 
@@ -3178,6 +3244,7 @@ impl ANNIvfSubIndexExec {
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
         vector_column: Option<(Arc<Dataset>, String)>,
         memory: Option<SegmentSearchMemory>,
+        address_domain: bool,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let stream = futures::stream::once(async move {
             let max_nprobes = query
@@ -3264,18 +3331,22 @@ impl ANNIvfSubIndexExec {
                             })
                             .collect::<Vec<_>>();
                         if let Some((dataset, column)) = &vector_column {
-                            not_found_addrs =
-                                match retain_rows_with_vectors(dataset, column, not_found_addrs)
-                                    .await
-                                {
-                                    Ok(addrs) => addrs,
-                                    Err(err) => {
-                                        return stream::once(async move {
-                                            Err(DataFusionError::from(err))
-                                        })
-                                        .boxed();
-                                    }
-                                };
+                            not_found_addrs = match retain_rows_with_vectors(
+                                dataset,
+                                column,
+                                not_found_addrs,
+                                address_domain,
+                            )
+                            .await
+                            {
+                                Ok(addrs) => addrs,
+                                Err(err) => {
+                                    return stream::once(
+                                        async move { Err(DataFusionError::from(err)) },
+                                    )
+                                    .boxed();
+                                }
+                            };
                         }
                         let not_found_addrs = UInt64Array::from(not_found_addrs);
                         let not_found_distance =
@@ -3894,6 +3965,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             .try_flatten();
         let memory = PartitionSearchMemory::for_pool(context.memory_pool());
         let memory_pool = context.memory_pool().clone();
+        let address_domain = vector_segments_are_address_domain(indices.iter())?;
         let pre_filter = build_prefilter(
             context,
             partition,
@@ -3905,6 +3977,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 external_mask: self.external_mask.clone(),
             },
             &self.metrics,
+            // A vector search consults the prefilter against the identifiers
+            // its partitions actually store, before anything translates them
+            // to row ids, so the mask must be in that same domain.
+            address_domain,
         )?;
         let direct_take_vec_bytes = direct_take::plan_eligible_vector_byte_width(
             ds.as_ref(),
@@ -3930,6 +4006,12 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             direct_take_vec_bytes.filter(|_| !pre_filter.is_empty() && !pre_filter.deletions_only())
         {
             let original_query = query.clone();
+            // Everything this branch emits -- the direct take and both IVF
+            // arms -- names rows the way the segments do, so its hits are
+            // translated once here, exactly as the ordinary path below does.
+            // It returns early, so it gets no translation otherwise.
+            let translate_ds = ds.clone();
+            let translate_indices = indices.clone();
             let direct_or_ivf = stream::once(async move {
                 let raw_segments: Vec<_> = per_index_stream.try_collect().await?;
                 if raw_segments.is_empty() {
@@ -4168,6 +4250,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     mask.as_ref(),
                                     &metrics,
                                     reservation,
+                                    address_domain,
                                 )
                                 .await?;
                                 return DataFusionResult::Ok(
@@ -4394,6 +4477,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                                 mask.as_ref(),
                                                 &metrics,
                                                 reservation,
+                                                address_domain,
                                             )
                                             .await?;
                                             return DataFusionResult::Ok(
@@ -4423,6 +4507,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                                 None,
                                                 Some((ds.clone(), column.clone())),
                                                 ws.seg_memory,
+                                                address_domain,
                                             )
                                             .boxed()
                                         })
@@ -4557,6 +4642,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 None,
                                 Some((ds, column)),
                                 memory,
+                                address_domain,
                             );
                             DataFusionResult::Ok(early_search.chain(late_search).boxed())
                         }
@@ -4564,6 +4650,20 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     .try_flatten_unordered(None)
                     .boxed();
                 DataFusionResult::Ok(fallback)
+            })
+            .try_flatten();
+            let direct_or_ivf = stream::once(async move {
+                let lookup = vector_segments_row_addr_to_row_id(&translate_ds, &translate_indices)
+                    .await
+                    .map_err(DataFusionError::from)?;
+                Ok::<stream::BoxStream<'static, DataFusionResult<RecordBatch>>, DataFusionError>(
+                    match lookup {
+                        Some(lookup) => direct_or_ivf
+                            .map(move |batch| translate_hits_to_row_ids(batch?, lookup.as_ref()))
+                            .boxed(),
+                        None => direct_or_ivf.boxed(),
+                    },
+                )
             })
             .try_flatten()
             .finally(move || {
@@ -4649,6 +4749,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             None
                         };
 
+                        let row_addr_to_row_id = vector_segments_row_addr_to_row_id(
+                            &ds,
+                            std::slice::from_ref(index_metadata),
+                        )
+                        .await?;
                         let segment_pre_filter = if raw_index.supports_prepared_partition_search()
                             && query.k != 0
                             && query.refine_factor != Some(0)
@@ -4719,8 +4824,16 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             rq_query_context,
                             Some((ds, column)),
                             memory,
+                            address_domain,
                         );
-                        DataFusionResult::Ok(early_search.chain(late_search).boxed())
+                        let hits = early_search.chain(late_search);
+                        let hits = match row_addr_to_row_id {
+                            Some(lookup) => hits
+                                .map(move |batch| translate_hits_to_row_ids(batch?, lookup.as_ref()))
+                                .boxed(),
+                            None => hits.boxed(),
+                        };
+                        DataFusionResult::Ok(hits)
                     }
                 })
                 // Must use flatten_unordered to avoid deadlock.
@@ -4797,6 +4910,11 @@ impl MultivectorScoringExec {
             query,
             properties,
         })
+    }
+
+    /// Returns a reference to the vector query.
+    pub fn query(&self) -> &Query {
+        &self.query
     }
 }
 
@@ -7780,6 +7898,15 @@ mod tests {
         assert_eq!(res[&42], 2.0f32 - ((1.0f32 - 0.1f32) + (1.0f32 - 0.2f32)));
         assert_eq!(res[&7], 2.0f32 - ((1.0f32 - 0.3f32) + (1.0f32 - 0.5f32)));
         assert_eq!(res[&99], 2.0f32 - ((1.0f32 - 0.5f32) + (1.0f32 - 0.3f32)));
+
+        let mut bounded_query = query.clone();
+        bounded_query.lower_bound = Some(0.25);
+        bounded_query.upper_bound = Some(0.75);
+        let bounded_plan = MultivectorScoringExec::try_new(vec![], bounded_query.clone()).unwrap();
+        assert_eq!(bounded_plan.query().column, bounded_query.column);
+        assert_eq!(bounded_plan.query().k, bounded_query.k);
+        assert_eq!(bounded_plan.query().lower_bound, Some(0.25));
+        assert_eq!(bounded_plan.query().upper_bound, Some(0.75));
     }
 
     /// A test dataset for testing the nprobes parameter.

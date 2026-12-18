@@ -5,15 +5,17 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use arrow_array::UInt64Array;
 use futures::future::Either;
-use futures::{Stream, StreamExt, pin_mut, stream};
-use lance_core::Result;
+use futures::{Stream, StreamExt, TryStreamExt, pin_mut, stream};
 use lance_core::utils::{
     address::RowAddress,
     deletion::{DeletionVector, OffsetMapper},
 };
-use lance_table::format::Fragment;
-use lance_table::rowids::FragmentRowOffset;
+use lance_core::{Error, Result};
+use lance_table::format::{Fragment, Manifest};
+use lance_table::rowids::{FragmentRowOffset, compute_row_offset_array};
+use roaring::RoaringBitmap;
 
 use crate::fragment::FragmentReadContext;
 use crate::{FileFragment, Table, TableView};
@@ -123,7 +125,85 @@ async fn map_row_offsets_to_row_addresses<'a>(
     Ok(addresses)
 }
 
+/// Translate successive batches of live addresses from one snapshot.
+#[doc(hidden)]
+pub struct RowOffsetLookup {
+    ctx: FragmentReadContext,
+    manifest: Arc<Manifest>,
+    offsets: HashMap<u32, FragmentRowOffset>,
+    // Fragments whose starting offsets are known but whose deletions are not.
+    pending: RoaringBitmap,
+}
+
+impl RowOffsetLookup {
+    /// Compute dataset offsets, loading deletion vectors as fragments first appear.
+    pub async fn compute(&mut self, addresses: &UInt64Array) -> Result<UInt64Array> {
+        if addresses.values().is_empty() || (!self.offsets.is_empty() && self.pending.is_empty()) {
+            return compute_row_offset_array(addresses, &self.offsets);
+        }
+        let mut ids = addresses
+            .values()
+            .iter()
+            .map(|&addr| RowAddress::from(addr).fragment_id())
+            .collect::<RoaringBitmap>();
+        if self.offsets.is_empty() {
+            let fragments = &self.manifest.fragments;
+            self.offsets = self
+                .ctx
+                .fragment_row_offsets_for(fragments, Some(&ids))
+                .await?;
+            self.pending = fragments
+                .iter()
+                .filter(|f| f.deletion_file.is_some())
+                .map(|f| f.id as u32)
+                .filter(|id| self.offsets[id].deletion_vector.is_none())
+                .collect();
+        } else {
+            // Reuse the prefix sums when later batches introduce new fragments.
+            ids &= &self.pending;
+            if ids.is_empty() {
+                return compute_row_offset_array(addresses, &self.offsets);
+            }
+            let ctx = &self.ctx;
+            let manifest = &self.manifest;
+            let mut reads = stream::iter(ids)
+                .map(|id| async move {
+                    let fragment =
+                        manifest
+                            .find_present_fragment(u64::from(id))
+                            .ok_or_else(|| {
+                                Error::internal(format!("Missing fragment {id} for row offset"))
+                            })?;
+                    let vector = ctx.get_deletion_vector(fragment).await?.ok_or_else(|| {
+                        Error::internal(format!("Missing deletion vector for fragment {id}"))
+                    })?;
+                    Ok::<_, Error>((id, vector))
+                })
+                .buffer_unordered(ctx.storage().object_store.io_parallelism());
+            while let Some((id, vector)) = reads.try_next().await? {
+                let offset = self.offsets.get_mut(&id).ok_or_else(|| {
+                    Error::internal(format!("Missing starting offset for fragment {id}"))
+                })?;
+                offset.deletion_vector = Some(vector);
+                self.pending.remove(id);
+            }
+        }
+        compute_row_offset_array(addresses, &self.offsets)
+    }
+}
+
 impl TableView<'_> {
+    /// Start a lazy offset lookup for one stream of row addresses.
+    #[doc(hidden)]
+    pub fn row_offset_lookup(&self) -> RowOffsetLookup {
+        RowOffsetLookup {
+            ctx: self.read_context(),
+            manifest: self.manifest.clone(),
+            offsets: HashMap::new(),
+            pending: RoaringBitmap::new(),
+        }
+    }
+
     pub(super) async fn row_offsets_to_row_addresses(
         &self,
         row_indices: &[u64],
@@ -138,9 +218,13 @@ impl TableView<'_> {
         .await
     }
 
-    pub(super) async fn fragment_row_offsets(&self) -> Result<HashMap<u32, FragmentRowOffset>> {
+    /// Load offsets for every fragment; when given, only `fragment_ids` need deletion vectors.
+    pub(super) async fn fragment_row_offsets(
+        &self,
+        fragment_ids: Option<&RoaringBitmap>,
+    ) -> Result<HashMap<u32, FragmentRowOffset>> {
         self.read_context()
-            .fragment_row_offsets(&self.manifest.fragments)
+            .fragment_row_offsets_for(&self.manifest.fragments, fragment_ids)
             .await
     }
 }
@@ -179,6 +263,6 @@ impl Table {
     /// Load the starting logical offsets and deletion vectors for this snapshot.
     #[doc(hidden)]
     pub async fn fragment_row_offsets(&self) -> Result<HashMap<u32, FragmentRowOffset>> {
-        self.view().fragment_row_offsets().await
+        self.view().fragment_row_offsets(None).await
     }
 }

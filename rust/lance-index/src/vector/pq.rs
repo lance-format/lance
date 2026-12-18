@@ -420,7 +420,7 @@ impl ProductQuantizer {
     }
 
     fn compute_dot_distance(&self, distance_table: &[f32], code: &UInt8Array) -> Float32Array {
-        let distances = compute_pq_distance(
+        let mut distances = compute_pq_distance(
             distance_table,
             self.num_bits,
             self.num_sub_vectors,
@@ -428,7 +428,9 @@ impl ProductQuantizer {
         );
 
         let diff = self.num_sub_vectors as f32 - 1.0;
-        let distances = distances.into_iter().map(|d| d - diff).collect::<Vec<_>>();
+        for d in &mut distances {
+            *d -= diff;
+        }
         distances.into()
     }
 

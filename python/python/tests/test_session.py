@@ -405,13 +405,12 @@ def test_session_read_memory_limit_splits_wide_scan_requests(tmp_path: Path):
 
     rng = random.Random(42)
     row_count = 256
-    payload = rng.randbytes(64 * 1024)
+    # Isolate wide reads from narrow-page reuse. Distinct values keep the
+    # payload from collapsing to a small dictionary on disk.
     table = pa.table(
         {
-            "id": pa.array(range(row_count), type=pa.int64()),
-            "aux": pa.array(range(row_count), type=pa.int64()),
             "payload": pa.array(
-                [payload if i % 2 == 0 else payload[::-1] for i in range(row_count)],
+                [rng.randbytes(64 * 1024) for _ in range(row_count)],
                 type=pa.binary(),
             ),
         }

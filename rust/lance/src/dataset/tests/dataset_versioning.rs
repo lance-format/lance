@@ -3871,8 +3871,13 @@ async fn test_concurrent_branch_creation_preserves_winner() {
     assert_eq!(contents.parent_branch, None);
 }
 
+#[rstest]
+#[case::failed(AmbiguousFailure::FailOutright)]
+#[case::in_flight(AmbiguousFailure::LandAfterError)]
 #[tokio::test]
-async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
+async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup(
+    #[case] failure: AmbiguousFailure,
+) {
     let tempdir = TempStrDir::default();
     let handler = Arc::new(AmbiguousCommitHandler::default());
     let data = gen_batch()
@@ -3889,15 +3894,17 @@ async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
     )
     .await
     .unwrap();
-    handler.fail_next(AmbiguousFailure::FailOutright);
+    handler.fail_next(failure);
 
     let error = dataset.create_branch("retry", 1, None).await.unwrap_err();
     assert!(matches!(error, Error::IO { .. }), "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains("simulated outright commit failure")
-    );
+    let delayed = failure == AmbiguousFailure::LandAfterError;
+    let expected = if delayed {
+        "simulated manifest write timeout"
+    } else {
+        "simulated outright commit failure"
+    };
+    assert!(error.to_string().contains(expected), "{error}");
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.len(), 1);
     let reservation = branches.get("retry").unwrap();
@@ -3906,6 +3913,32 @@ async fn test_failed_branch_clone_retains_reservation_until_explicit_cleanup() {
     assert!(matches!(error, Error::RefConflict { .. }), "{error}");
     assert!(error.to_string().contains("branch retry already exists"));
 
+    // Both failures look identical to the caller until the write settles.
+    let error = dataset.force_delete_branch("retry").await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("publish-"), "{error}");
+    if delayed {
+        handler.land_delayed_write().await;
+        let landed = dataset.checkout_branch("retry").await.unwrap();
+        assert_eq!(
+            landed.scan().try_into_batch().await.unwrap(),
+            dataset.scan().try_into_batch().await.unwrap()
+        );
+    }
+
+    // The test owns the only writer and now knows its outcome.
+    let store = &dataset.table_state.object_store;
+    let directory = dataset
+        .table_state
+        .base
+        .clone()
+        .join("_refs")
+        .join("intents");
+    let mut intents = store.list(Some(directory));
+    let marker = intents.try_next().await.unwrap().unwrap().location;
+    assert!(intents.try_next().await.unwrap().is_none());
+    store.delete(&marker).await.unwrap();
+    drop(intents);
     dataset.force_delete_branch("retry").await.unwrap();
     let mut branch = dataset.create_branch("retry", 1, None).await.unwrap();
     assert_eq!(
@@ -3996,6 +4029,52 @@ async fn test_branch_clone_preserves_landed_commit(
         dataset.scan().try_into_batch().await.unwrap()
     );
     assert_eq!(branch.versions().await.unwrap().len(), 1);
+    if propagate_error {
+        // Readback proved the write landed despite the handler error.
+        dataset.delete_branch("retry").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_branch_reservation_uses_replaced_object_store() {
+    let original = Dataset::write(
+        id_rows(0, 2),
+        "memory:///table",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let source = &original.table_state.object_store;
+    let replacement = Arc::new(ObjectStore::memory());
+    let mut files = source.list(Some(original.table_state.base.clone()));
+    while let Some(file) = files.try_next().await.unwrap() {
+        let bytes = source.read_one_all(&file.location).await.unwrap();
+        replacement.put(&file.location, &bytes).await.unwrap();
+    }
+
+    // Only the replacement has leftover versions at the destination.
+    let leftover = original
+        .branch_location()
+        .find_branch(Some("candidate"))
+        .unwrap()
+        .path
+        .join("_versions")
+        .join("1.manifest");
+    replacement.put(&leftover, b"leftover").await.unwrap();
+    let rebound = original.with_object_store(replacement.clone(), None);
+    let error = rebound.reserve_branch("candidate", 1).await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+    assert!(error.to_string().contains("leftover version data"));
+    assert!(original.list_branches().await.unwrap().is_empty());
+
+    replacement.delete(&leftover).await.unwrap();
+    let reservation = rebound.reserve_branch("candidate", 1).await.unwrap();
+    let contents = rebound.branches().get("candidate").await.unwrap();
+    assert_eq!(&contents.identifier, reservation.identifier());
+    assert!(original.list_branches().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4255,6 +4334,42 @@ async fn test_reserve_branch_pins_latest_version_of_source_branch() {
     let contents = dataset.branches().get("child").await.unwrap();
     assert_eq!(contents.parent_branch.as_deref(), Some("dev"));
     assert_eq!(contents.parent_version, 2);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_branch_clone_excludes_delete_during_commit(#[values(false, true)] two_phase: bool) {
+    let dir = TempStrDir::default();
+    let root = Dataset::write(id_rows(0, 2), &dir, None).await.unwrap();
+    let mut writer = DatasetBuilder::from_uri(root.uri())
+        .with_commit_handler(Arc::new(DeleteBranchOnCommit {
+            root: root.clone(),
+            after_publish: false,
+            inner: AmbiguousCommitHandler::default(),
+        }))
+        .load()
+        .await
+        .unwrap();
+    // The injected handler propagates the competing delete's error.
+    let result = if two_phase {
+        let reservation = root.reserve_branch("exp", 1).await.unwrap();
+        writer.complete_branch(reservation, None).await
+    } else {
+        writer.create_branch("exp", 1, None).await
+    };
+    // A custom handler's failure is ambiguous. Keep protecting the original
+    // reservation even after the clone call returns.
+    let error = result.unwrap_err();
+    assert!(error.is_commit_status_unknown(), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("branch exp has a conflicting operation"),
+        "{error}"
+    );
+    let delete = root.branches().delete("exp", true).await.unwrap_err();
+    assert!(matches!(delete, Error::RefConflict { .. }), "{delete}");
+    assert_eq!(root.branches().get("exp").await.unwrap().parent_version, 1);
 }
 
 #[tokio::test]
@@ -5035,11 +5150,13 @@ async fn test_delete_branch_with_ref_removed_during_cleanup(#[case] use_object_s
 }
 
 #[rstest]
-#[case::local(false)]
-#[case::object_store(true)]
+#[case::child("a", "a/b")]
+#[case::legacy_parent("a/data", "a")]
 #[tokio::test]
 async fn test_delete_preserves_branch_created_during_cleanup(
-    #[case] use_object_store: bool,
+    #[case] deleted: &'static str,
+    #[case] created: &'static str,
+    #[values(false, true)] use_object_store: bool,
     #[values(false, true)] after_cleanup_listing: bool,
 ) {
     let tempdir = TempDir::default();
@@ -5060,7 +5177,11 @@ async fn test_delete_preserves_branch_created_during_cleanup(
     .await
     .unwrap();
     assert_eq!(dataset.get_fragments().len(), 2);
-    dataset.create_branch("a", 1, None).await.unwrap();
+    if deleted == "a/data" {
+        create_branch_before_name_check(&dataset, deleted).await;
+    } else {
+        dataset.create_branch(deleted, 1, None).await.unwrap();
+    }
 
     let reservation = if after_cleanup_listing {
         Some(dataset.reserve_branch("b", 1).await.unwrap())
@@ -5079,14 +5200,19 @@ async fn test_delete_preserves_branch_created_during_cleanup(
             .build()
             .unwrap()
             .block_on(async move {
-                let mut child = creator.create_branch("a/b", 1, None).await.unwrap();
+                let mut child = creator.create_branch(created, 1, None).await.unwrap();
                 child.append(id_rows(10, 2), None).await.unwrap();
+                child
+                    .tags()
+                    .create("release", child.version().version)
+                    .await
+                    .unwrap();
                 assert_eq!(child.count_rows(None).await.unwrap(), 4);
                 done_tx.send(()).unwrap();
             });
     });
 
-    let target = branch_contents_path(&dataset.table_state.base, "a");
+    let target = branch_contents_path(&dataset.table_state.base, deleted);
     let pending_ref = branch_contents_path(&dataset.table_state.base, "b");
     let unlink_started = AtomicBool::new(false);
     let pending_reads = AtomicUsize::new(0);
@@ -5132,17 +5258,19 @@ async fn test_delete_preserves_branch_created_during_cleanup(
         dataset.branch_location(),
     );
 
-    dataset.delete_branch("a").await.unwrap();
+    dataset.delete_branch(deleted).await.unwrap();
     creator_thread.join().unwrap();
     let branches = dataset.list_branches().await.unwrap();
     assert_eq!(branches.len(), 1 + usize::from(after_cleanup_listing));
     if let Some(reservation) = reservation {
         let independent = dataset.complete_branch(reservation, None).await.unwrap();
         assert_eq!(independent.count_rows(None).await.unwrap(), 2);
-        dataset.create_branch("a", 1, None).await.unwrap();
+        if deleted == "a" {
+            dataset.create_branch(deleted, 1, None).await.unwrap();
+        }
     }
-    assert!(branches.contains_key("a/b"));
-    let child = dataset.checkout_branch("a/b").await.unwrap();
+    assert!(branches.contains_key(created));
+    let child = dataset.checkout_version("release").await.unwrap();
     let batch = child.scan().try_into_batch().await.unwrap();
     assert_eq!(
         batch["id"].as_primitive::<Int32Type>().values().as_ref(),

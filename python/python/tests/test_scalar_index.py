@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import collections.abc
+import gc
 import json
 import os
 import random
@@ -10,7 +11,9 @@ import shutil
 import string
 import subprocess
 import sys
+import textwrap
 import uuid
+import weakref
 import zipfile
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -501,6 +504,294 @@ def test_fts_fragment_build_requires_uncommitted_api(tmp_path):
     ds = lance.write_dataset(pa.table({"text": ["match"]}), tmp_path)
     with pytest.raises(ValueError, match="create_index_uncommitted"):
         ds.create_scalar_index("text", "INVERTED", fragment_ids=[0])
+
+
+def _fts_statistics_fields(payload):
+    """Read only the varint/bytes fields used in native FTS test payloads.
+
+    This test-only reader avoids a protobuf runtime dependency. It is not a
+    Python API or a general decoder for application use.
+    """
+    fields = collections.defaultdict(list)
+    offset = 0
+
+    def varint():
+        nonlocal offset
+        value = 0
+        for shift in range(0, 70, 7):
+            byte = payload[offset]
+            offset += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise AssertionError("invalid test payload varint")
+
+    while offset < len(payload):
+        key = varint()
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            value = varint()
+        else:
+            assert wire == 2, f"unexpected test payload wire type {wire}"
+            size = varint()
+            value = payload[offset : offset + size]
+            offset += size
+            assert len(value) == size
+        fields[field].append(value)
+    return fields
+
+
+@pytest.fixture
+def fts_statistics_dataset(tmp_path):
+    chunks = [
+        ["common apple apple", "common banana", "common apple banana", "common plain"],
+        ["common banana banana banana", "common plain"],
+        [
+            "common kiwi apple",
+            "common apple banana",
+            "common plain plain plain plain",
+            "common banana",
+            "common apple banana",
+        ],
+    ]
+    ds = lance.write_dataset(pa.table({"text": chunks[0]}), tmp_path)
+    ds.create_scalar_index(
+        "text",
+        "INVERTED",
+        name="text_idx",
+        base_tokenizer="simple",
+        lower_case=True,
+        stem=True,
+        remove_stop_words=False,
+    )
+    for texts in chunks[1:]:
+        ds = lance.write_dataset(pa.table({"text": texts}), tmp_path, mode="append")
+        ds.optimize.optimize_indices(index_names=["text_idx"], num_indices_to_merge=0)
+    assert len(ds.describe_indices()[0].segments) == 3
+    return ds
+
+
+@pytest.mark.parametrize("operator", [FullTextOperator.AND, FullTextOperator.OR])
+def test_fts_global_statistics(fts_statistics_dataset, operator):
+    ds = fts_statistics_dataset
+    query = MatchQuery(
+        "COMMON Apple apple BANANA kiwi absentword", "text", operator=operator
+    )
+    payload = ds.fts_global_statistics(query, index_name="text_idx")
+    assert isinstance(payload, bytes)
+    assert payload == ds.fts_global_statistics(query)
+    assert payload == ds.fts_global_statistics(query, index_name="text_idx")
+    message = _fts_statistics_fields(payload)
+    assert message[1] == [1]  # Native V1.
+    assert message[2] == [ds.version]
+    terms = [term.decode() for term in message[3]]
+    assert terms == ["absentword", "appl", "banana", "common", "kiwi"]
+    (corpus_bytes,) = message[4]
+    corpus = _fts_statistics_fields(corpus_bytes)
+    assert corpus[1] == [b"text_idx"]
+    assert corpus[2] == [b"text"]
+    assert corpus[3] == [1]  # Row granularity.
+    assert corpus[4] == [1]  # Document counts, not vocabulary size.
+    assert len(corpus[5]) == 3
+    assert set(corpus[5]) == {
+        uuid.UUID(segment.uuid).bytes for segment in ds.describe_indices()[0].segments
+    }
+    assert corpus[6] == [11]
+    assert corpus[7] == [32]
+    frequencies = {}
+    for item in corpus[8]:
+        item = _fts_statistics_fields(item)
+        term = terms[item[1][0]]
+        assert term not in frequencies
+        frequencies[term] = item[2][0]
+    assert frequencies == {
+        "absentword": 0,
+        "appl": 5,
+        "banana": 6,
+        "common": 11,
+        "kiwi": 1,
+    }
+    (leaf_bytes,) = message[5]
+    leaf = _fts_statistics_fields(leaf_bytes)
+    assert leaf[5] == [1]  # Exact query groups were not lost to expansion.
+    tokens = [_fts_statistics_fields(token) for token in leaf[4]]
+    assert [(terms[token[1][0]], token[2][0]) for token in tokens] == [
+        ("common", 0),
+        ("appl", 1),
+        ("appl", 2),
+        ("banana", 3),
+        ("kiwi", 4),
+        ("absentword", 5),
+    ]
+
+    # Appending matching rows changes the snapshot, not the indexed corpus.
+    latest = lance.write_dataset(
+        pa.table({"text": ["apple kiwi absentword"] * 3}), ds.uri, mode="append"
+    )
+    after = _fts_statistics_fields(
+        latest.fts_global_statistics(query, index_name="text_idx")
+    )
+    assert after[2] == [latest.version]
+    assert after[4] == message[4]
+    assert after[5] == message[5]
+
+
+def test_fts_global_statistics_bytes_ownership(tmp_path):
+    ds = lance.write_dataset(pa.table({"text": ["apple apple", "banana"]}), tmp_path)
+    ds.create_scalar_index("text", "INVERTED", name="text_idx")
+    query = MatchQuery("apple", "text")
+    payload = ds.fts_global_statistics(query, index_name="text_idx")
+    repeated = ds.fts_global_statistics(query, index_name="text_idx")
+    reference = weakref.ref(ds)
+    del ds
+    gc.collect()
+    assert reference() is None
+    assert payload == repeated
+    assert _fts_statistics_fields(payload)[1] == [1]
+
+
+def test_fts_global_statistics_named_index(tmp_path):
+    ds = create_named_fts_dataset(tmp_path)
+    query = MatchQuery("hello", "text")
+    raw = _fts_statistics_fields(ds.fts_global_statistics(query, index_name="raw_idx"))
+    simple = _fts_statistics_fields(
+        ds.fts_global_statistics(query, index_name="simple_idx")
+    )
+    raw_corpus = _fts_statistics_fields(raw[4][0])
+    simple_corpus = _fts_statistics_fields(simple[4][0])
+    assert raw_corpus[1] == [b"raw_idx"]
+    assert simple_corpus[1] == [b"simple_idx"]
+    assert _fts_statistics_fields(raw_corpus[8][0])[2] == [2]
+    assert _fts_statistics_fields(simple_corpus[8][0])[2] == [4]
+
+
+@pytest.mark.parametrize("index_name", ["", "missing_idx", "ngram_idx"])
+def test_fts_global_statistics_invalid_index(tmp_path, index_name):
+    ds = create_named_fts_dataset(tmp_path)
+    ds.create_scalar_index("text", "NGRAM", name="ngram_idx", replace=False)
+    with pytest.raises(ValueError, match=index_name or "empty"):
+        ds.fts_global_statistics(MatchQuery("hello", "text"), index_name=index_name)
+
+
+def test_fts_global_statistics_requires_query_object(fts_statistics_dataset):
+    with pytest.raises(TypeError, match="FullTextQuery"):
+        fts_statistics_dataset.fts_global_statistics("common")
+
+
+def test_fts_global_statistics_releases_gil(tmp_path):
+    # As in the fragment-statistics regression, a Python HTTP responder must
+    # acquire the GIL during native I/O. The subprocess timeout detects a
+    # deadlock; there is no assertion about how fast the export finishes.
+    script = textwrap.dedent(
+        """
+        import re
+        import sys
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from pathlib import Path
+
+        import lance
+        import pyarrow as pa
+        from lance.query import MatchQuery
+
+        local = lance.write_dataset(pa.table({"text": ["common apple"]}), sys.argv[1])
+        local.create_scalar_index("text", "INVERTED", name="text_idx")
+        # Index metadata is read from the manifest even with serialized_manifest.
+        manifests = {
+            f"/bucket/ds/_versions/{path.name}": path.read_bytes()
+            for path in (Path(sys.argv[1]) / "_versions").glob("*.manifest")
+        }
+        assert manifests, "fixture must contain committed manifests"
+        exporting = threading.Event()
+        served = threading.Event()
+
+        class IndexRead(BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = self.path.partition("?")[0]
+                if "/_indices/" in path:
+                    if exporting.is_set():
+                        served.set()
+                    self.send_error(403, "GIL_PROGRESS")
+                    return
+                content = manifests.get(path)
+                if content is None:
+                    self.send_error(404)
+                    return
+                size = len(content)
+                start, end = 0, size - 1
+                byte_range = self.headers.get("Range")
+                if byte_range:
+                    match = re.fullmatch("bytes=([0-9]*)-([0-9]*)", byte_range)
+                    if not match or not any(match.groups()):
+                        self.send_error(416)
+                        return
+                    first, last = match.groups()
+                    if first:
+                        start = int(first)
+                        end = min(int(last), size - 1) if last else size - 1
+                    else:
+                        start = max(size - int(last), 0)
+                    if start > end:
+                        self.send_error(416)
+                        return
+                payload = content[start : end + 1]
+                self.send_response(206 if byte_range else 200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Last-Modified", self.date_time_string(0))
+                self.send_header("ETag", '"fixture-manifest"')
+                self.send_header("Accept-Ranges", "bytes")
+                if byte_range:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
+
+            do_HEAD = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), IndexRead)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            remote = lance.LanceDataset(
+                "s3://bucket/ds", version=local.version,
+                serialized_manifest=local._ds.serialized_manifest(),
+                session=lance.Session(index_cache_size_bytes=0),
+                storage_options={
+                    "aws_access_key_id": "test", "aws_secret_access_key": "test",
+                    "aws_region": "us-east-1", "allow_http": "true",
+                    "aws_endpoint": f"http://127.0.0.1:{server.server_port}",
+                    "client_max_retries": "0",
+                },
+            )
+            exporting.set()
+            try:
+                remote.fts_global_statistics(
+                    MatchQuery("common", "text"), index_name="text_idx"
+                )
+            except OSError:
+                pass
+            else:
+                raise AssertionError("remote index read must fail")
+            finally:
+                exporting.clear()
+            assert served.is_set(), "Python responder did not execute during native I/O"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        """
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
 
 
 def test_create_inverted_index_progress_callback_error_on_last_start_aborts_build(
@@ -1065,6 +1356,36 @@ def test_code_analyzer_acronym_plurals(tmp_path, preserve_original):
         for term, expected in [("url", [0, 5]), ("api", [0, 5]), ("ds", [])]:
             rows = ds.to_table(columns=["id"], full_text_query=MatchQuery(term, "code"))
             assert sorted(rows["id"].to_pylist()) == expected, term
+
+
+@pytest.mark.parametrize(
+    "query, expected_ids",
+    [
+        pytest.param(MatchQuery("variable", "code", fuzziness=0), [0], id="cjk-latin"),
+        pytest.param(
+            MatchQuery("x2", "code", operator=FullTextOperator.AND, fuzziness=0),
+            [1],
+            id="superscript",
+        ),
+        pytest.param(
+            MatchQuery("utf8", "code", operator=FullTextOperator.AND, fuzziness=0),
+            [2, 3, 6],
+            id="fullwidth-and",
+        ),
+        pytest.param(PhraseQuery("utf8", "code"), [2, 6], id="fullwidth-phrase"),
+    ],
+)
+def test_code_analyzer_unicode_identifier_boundaries(tmp_path, query, expected_ids):
+    code = ["日本語Variable", "x²", "ｕｔｆ８", "8 utf", None, ""]
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(code)), "code": code}), tmp_path, max_rows_per_file=2
+    )
+    ds.create_scalar_index(
+        "code", "INVERTED", analyzer="code", split_identifiers=True, with_position=True
+    )
+    ds.insert(pa.table({"id": [6], "code": ["ｕｔｆ８"]}))
+    rows = ds.to_table(columns=["id", "_score"], full_text_query=query)
+    assert sorted(rows["id"].to_pylist()) == expected_ids
 
 
 @pytest.mark.parametrize(
@@ -3088,6 +3409,48 @@ def test_fts_auto_fuzziness(tmp_path, coverage):
         query = MatchQuery(term, "text", **options)
         rows = ds.to_table(columns=["id", "_score"], full_text_query=query)
         assert sorted(rows["id"].to_pylist()) == expected, (term, options)
+
+
+@pytest.mark.parametrize("coverage", ["flat", "partial", "full"])
+def test_fts_last_as_prefix(tmp_path, coverage):
+    data = pa.table(
+        {
+            "id": range(8),
+            "text": [
+                "lazy walrus",
+                "quick fox",
+                "walnut tree",
+                None,
+                "wall street",
+                "lazy wallaby",
+                "lazy cat",
+                "walk",
+            ],
+        }
+    )
+    ds = lance.write_dataset(data.slice(0, 4), tmp_path)
+    if coverage == "partial":
+        ds.create_scalar_index("text", "INVERTED")
+    ds.insert(data.slice(4))
+    if coverage == "full":
+        ds.create_scalar_index("text", "INVERTED")
+
+    and_ = {"operator": FullTextOperator.AND}
+    for terms, options, expected in [
+        ("wal", {"last_as_prefix": False}, []),
+        ("wal", {}, [0, 2, 4, 5, 7]),
+        ("lazy wal", {}, [0, 2, 4, 5, 6, 7]),
+        ("lazy wal", and_, [0, 5]),
+        # Only the last term is a prefix, so `wal` must match exactly.
+        ("wal lazy", and_, []),
+        # The two smallest expansions are `walk` and `wall`.
+        ("wal", {"max_expansions": 2}, [4, 7]),
+        ("lazx wal", {**and_, "fuzziness": 1}, [0, 5]),
+    ]:
+        options = {"last_as_prefix": True, **options}
+        query = MatchQuery(terms, "text", **options)
+        rows = ds.to_table(columns=["id", "_score"], full_text_query=query)
+        assert sorted(rows["id"].to_pylist()) == expected, (terms, options)
 
 
 def test_fts_phrase_query(tmp_path):

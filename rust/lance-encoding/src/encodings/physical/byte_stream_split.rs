@@ -662,6 +662,10 @@ impl MiniBlockDecompressor for ByteStreamSplitDecompressor {
         }))
     }
 
+    fn single_fixed_value_bytes(&self) -> Option<usize> {
+        Some(self.bytes_per_value())
+    }
+
     fn decompress_single_fixed(
         &self,
         buffers: &[&[u8]],

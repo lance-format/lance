@@ -25,8 +25,10 @@ use super::posting::{PostingIterator, find_next_geq, find_next_geq_scalar};
 use super::{TERMINATED_DOC_ID, Wand, intersection};
 
 mod group;
+mod group_window;
 
 use group::{BulkGroup, GroupWindow};
+pub(super) use group_window::MAX_WINDOW_GROUP_MEMBERS;
 
 impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// Bulk conjunction search. The window ends at the nearest next-block
@@ -724,8 +726,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     && j == group.clause
                 {
                     let (docs, pos, end) = group.window_list();
-                    // No position is read through it: phrases keep the
-                    // classic loop when a group is present.
+                    // Only its documents are read: pass B scores, records and
+                    // parks the group through its members.
                     let block_start = 0;
                     wins.push(WindowList {
                         docs,
@@ -1108,9 +1110,19 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         // `position_cursor` reads the right posting entry. The
                         // window block is already decompressed; position blocks
                         // decode lazily and are cached per block.
-                        for ((win, posting), &off) in
-                            wins.iter().zip(self.lead.iter_mut()).zip(offs.iter())
+                        for (j, ((win, posting), &off)) in wins
+                            .iter()
+                            .zip(self.lead.iter_mut())
+                            .zip(offs.iter())
+                            .enumerate()
                         {
+                            if HAS_GROUP
+                                && let Some(group) = group.as_ref()
+                                && j == group.clause
+                            {
+                                group.park_members(posting, index, doc);
+                                continue;
+                            }
                             posting.index = win.block_start + off as usize;
                             posting.current_doc = Some(DocInfo::Raw(RawDocInfo {
                                 doc_id: doc,
@@ -1189,6 +1201,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             }
 
+            if HAS_GROUP && let Some(group) = group.as_ref() {
+                group.leave_window(&mut self.lead[group.clause]);
+            }
             if win_end == TERMINATED_DOC_ID {
                 break;
             }

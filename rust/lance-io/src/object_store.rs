@@ -2463,11 +2463,37 @@ impl ObjectStore {
     /// conditional PUT is enabled. Multipart uploads use the existing writer.
     #[doc(hidden)]
     pub async fn create_new_data_file(&self, path: &Path) -> Result<Box<dyn Writer>> {
+        self.create_new_data_file_with_pending_collector(path, None)
+            .await
+    }
+
+    /// Open a writer for a generated dataset data-file path, optionally binding
+    /// a [`crate::object_writer::PendingSinglePutCollector`] directly to the
+    /// created [`ObjectWriter`] without ambient task-local state.
+    #[doc(hidden)]
+    pub async fn create_new_data_file_with_pending_collector(
+        &self,
+        path: &Path,
+        pending_single_puts: Option<crate::object_writer::PendingSinglePutCollector>,
+    ) -> Result<Box<dyn Writer>> {
         if matches!(self.scheme(), "s3" | "s3+ddb")
             && self.selected_mutation_backend() == Some(MutationBackend::ETag)
         {
-            let writer = ObjectWriter::new(self, path).await?;
-            return Ok(Box::new(writer.with_single_put_mode(PutMode::Create)));
+            let mut writer = ObjectWriter::new(self, path)
+                .await?
+                .with_single_put_mode(PutMode::Create);
+            if let Some(collector) = pending_single_puts {
+                writer = writer.with_pending_single_put_collector(collector);
+            }
+            return Ok(Box::new(writer));
+        }
+        if let Some(collector) = pending_single_puts
+            && !(self.scheme == "file" && self.has_direct_local_paths())
+        {
+            let writer = ObjectWriter::new(self, path)
+                .await?
+                .with_pending_single_put_collector(collector);
+            return Ok(Box::new(writer));
         }
         self.create(path).await
     }

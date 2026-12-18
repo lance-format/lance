@@ -1233,22 +1233,18 @@ pub(super) async fn validate_srid_merge_sources(
     prove_btree_coverage: bool,
 ) -> Result<RoaringBitmap> {
     let v0 = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
-    let mut history = None;
-    let mut historical_sources = Vec::with_capacity(sources.len());
-    for source in sources.iter_mut() {
-        let historical = match &v0 {
-            Some(reuse) => {
-                staged_v0::restore_v0_merge_coverage(
-                    dataset,
-                    source,
-                    registered,
-                    reuse,
-                    &mut history,
-                )
-                .await?
-            }
-            None => None,
-        };
+    let mut historical_sources = vec![None; sources.len()];
+    if let Some(reuse) = &v0 {
+        staged_v0::restore_v0_merge_coverage(
+            dataset,
+            sources,
+            registered,
+            reuse,
+            &mut historical_sources,
+        )
+        .await?;
+    }
+    for (source, historical) in sources.iter().zip(&historical_sources) {
         // A matching historical entry proves the recovered file coverage just
         // as a current entry does. The merge still checks its freshness.
         let known = historical
@@ -1257,7 +1253,6 @@ pub(super) async fn validate_srid_merge_sources(
             .unwrap_or(registered);
         validate_srid_fri_staged_coverage(dataset, source, known, None, local_built_indices)
             .await?;
-        historical_sources.push(historical);
     }
     if v0.is_some() {
         // The caller's bitmaps can be disjoint in different fragment spaces
@@ -1282,11 +1277,9 @@ pub(super) async fn validate_srid_merge_sources(
             continue;
         }
         let registered = historical.as_ref().or_else(|| {
-            registered.iter().find(|stored| {
-                same_physical_segment(stored, source)
-                    && stored.local_fragment_aliases == source.local_fragment_aliases
-                    && stored.minor_version == source.minor_version
-            })
+            registered
+                .iter()
+                .find(|stored| matches_merge_source(stored, source))
         });
         if let Some(physical) = registered.and_then(|stored| stored.fragment_bitmap.as_ref()) {
             unproven -= physical;
@@ -1316,6 +1309,44 @@ pub(super) async fn validate_srid_merge_sources(
         }
     }
     Ok(without_build_proof)
+}
+
+/// Whether every source is proven built on `dataset`'s snapshot, by this call's
+/// own build or by a coverage record bound to exactly this snapshot. A stamped
+/// version is not proof: a merge carries its oldest input's version but can hold
+/// values written after it.
+pub(super) async fn sources_built_on_snapshot(
+    dataset: &Dataset,
+    sources: &[IndexMetadata],
+    local_built_indices: &[IndexMetadata],
+) -> Result<bool> {
+    let version = dataset.manifest.version;
+    for source in sources {
+        if source.dataset_version != version {
+            return Ok(false);
+        }
+        let Some(coverage) = &source.fragment_bitmap else {
+            return Ok(false);
+        };
+        let mut unproven = coverage & dataset.fragment_bitmap().as_ref();
+        if let Some(built) = local_built_coverage(local_built_indices, source) {
+            unproven -= built;
+        }
+        if unproven.is_empty() {
+            continue;
+        }
+        let Some(record) = read_staged_coverage_record(dataset, source)
+            .await?
+            .filter(|(record, _)| record.snapshot_version == version)
+        else {
+            return Ok(false);
+        };
+        match staged_v0::validate_build(dataset, source, Some(record)).await? {
+            Some(build) if unproven.is_subset(&build.physical) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 async fn unverified_coverage(
@@ -1362,6 +1393,7 @@ async fn unverified_coverage(
         return Ok(coverage);
     }
     let record = read_staged_coverage_record(dataset, segment).await?;
+    let has_record = record.is_some();
     if record
         .as_ref()
         .is_some_and(|(record, _)| other_detached(record.snapshot_version))
@@ -1455,6 +1487,19 @@ async fn unverified_coverage(
     });
     let mut seen = verified.clone();
     let indexed = indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
+    // The walk below reads every version since the build, which is slow on a
+    // busy table; a record written with the segment avoids it.
+    tracing::warn!(
+        index_uuid = %segment.uuid,
+        built_version = segment.dataset_version,
+        current_version = dataset.manifest.version,
+        reason = if has_record {
+            "coverage record did not settle all coverage"
+        } else {
+            "no coverage record"
+        },
+        "Verifying index coverage by reading every table version since the segment was built"
+    );
     let mut history = History::new(dataset).await?;
     let versions: Vec<_> = history
         .retained
@@ -1536,6 +1581,12 @@ async fn unverified_coverage(
             super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
     }
     Ok(coverage)
+}
+
+fn matches_merge_source(stored: &IndexMetadata, source: &IndexMetadata) -> bool {
+    same_physical_segment(stored, source)
+        && stored.local_fragment_aliases == source.local_fragment_aliases
+        && stored.minor_version == source.minor_version
 }
 
 fn same_physical_segment(stored: &IndexMetadata, segment: &IndexMetadata) -> bool {

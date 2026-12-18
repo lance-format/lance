@@ -31,6 +31,8 @@ use super::{
 use crate::Table;
 use crate::test_util::{publish_manifest, write_file};
 
+mod scan;
+
 async fn number_table(
     row_id_starts: Option<&[u64]>,
     fragment_deletions: &[&[u32]],
@@ -171,6 +173,7 @@ async fn test_take_selected_deletion_reads(
     #[case] expected_deletion_fragments: &[usize],
     #[case] has_deletions: bool,
     #[case] has_deletion_counts: bool,
+    #[values(false, true)] with_row_offset: bool,
 ) {
     let deleted: &[u32] = if has_deletions { &[0] } else { &[] };
     let (_dir, mut table) = number_table(None, &[deleted; 8]).await;
@@ -186,8 +189,23 @@ async fn test_take_selected_deletion_reads(
         .collect();
     table.state.object_store.io_stats_incremental();
 
-    let batch = table.take(offsets, table.schema()).await.unwrap();
+    let columns: &[&str] = if with_row_offset {
+        &["i", ROW_OFFSET]
+    } else {
+        &["i"]
+    };
+    let projection = table
+        .schema()
+        .project_preserve_system_columns(columns)
+        .unwrap();
+    let batch = table.take(offsets, &projection).await.unwrap();
     assert_eq!(values(&batch), expected_values);
+    if with_row_offset {
+        assert_eq!(
+            batch[ROW_OFFSET].as_primitive::<UInt64Type>().values(),
+            offsets
+        );
+    }
     if offsets.is_empty() {
         assert_eq!(table.state.object_store.io_stats_snapshot().read_iops, 0);
     }

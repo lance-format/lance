@@ -22,7 +22,9 @@ mod write;
 mod write_sources;
 
 #[doc(hidden)]
-pub use clone::{copy_blob_columns, copy_blob_columns_with_initial_lock};
+pub use clone::{
+    copy_blob_columns, copy_blob_columns_with_initial_lock, copy_blob_columns_with_requirements,
+};
 pub(crate) use external::ExternalBaseCandidate;
 #[doc(hidden)]
 pub use external::{
@@ -32,7 +34,8 @@ pub use external::{
 pub use managed::preserve_managed_descriptors;
 #[doc(hidden)]
 pub use managed::{
-    blob_leaf_paths, field_contains_blob, managed_clone_references, managed_column_extents,
+    ColumnBlobReferences, blob_leaf_paths, column_blob_references, field_contains_blob,
+    managed_clone_references, managed_clone_requirements, managed_column_extents,
     managed_column_reference_batches, managed_column_references, managed_references,
     stored_blob_rows,
 };

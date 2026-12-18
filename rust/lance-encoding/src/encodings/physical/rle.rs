@@ -4497,13 +4497,18 @@ mod tests {
             .with_structural_encodings();
 
         // Test both explicit metadata and automatic selection
-        // 1. Test with explicit RLE threshold metadata (also disable BSS)
+        // 1. Test with explicit RLE threshold metadata (also disable BSS and dictionary
+        // encoding so RLE itself is verified).
         let mut metadata_explicit = HashMap::new();
         metadata_explicit.insert(
             "lance-encoding:rle-threshold".to_string(),
             "0.8".to_string(),
         );
         metadata_explicit.insert("lance-encoding:bss".to_string(), "off".to_string());
+        metadata_explicit.insert(
+            "lance-encoding:dict-divisor".to_string(),
+            "100000".to_string(),
+        );
 
         let values = array::cycle::<Int32Type>(vec![i32::MIN, i32::MIN + 1, i32::MIN + 2]);
         let mut generator = array::repeat(values, 4..=4).unwrap();
@@ -4515,9 +4520,13 @@ mod tests {
         // 80% repetition should trigger RLE (> default 50% threshold).
         //
         // Use values with the high bit set so bitpacking can't shrink the values.
-        // Explicitly disable BSS to ensure RLE is tested
+        // Explicitly disable BSS and dictionary encoding to ensure RLE is tested.
         let mut metadata = HashMap::new();
         metadata.insert("lance-encoding:bss".to_string(), "off".to_string());
+        metadata.insert(
+            "lance-encoding:dict-divisor".to_string(),
+            "100000".to_string(),
+        );
 
         let mut values = vec![i32::MIN; 8000]; // 80% repetition
         values.extend(
@@ -4541,6 +4550,10 @@ mod tests {
                 "0.8".to_string(),
             );
             metadata.insert("lance-encoding:bss".to_string(), "off".to_string());
+            metadata.insert(
+                "lance-encoding:dict-divisor".to_string(),
+                "100000".to_string(),
+            );
             metadata.insert(
                 "lance-encoding:compression".to_string(),
                 if cfg!(feature = "zstd") {

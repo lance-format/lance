@@ -245,6 +245,7 @@ impl AddIndexSegment {
         metadata
             .validate_covering_fields()
             .map_err(ApplyError::Internal)?;
+        state.check_index_beside_tagged_history("AddIndexSegment", &metadata)?;
 
         state.add_index_segment(metadata)
     }
@@ -329,11 +330,17 @@ impl AddIndexSegment {
     fn resolve_coverage(
         &self,
         fragments: &[Ref],
-        state: &WorkingManifest,
+        state: &mut WorkingManifest,
     ) -> ApplyResult<RoaringBitmap> {
         fragments
             .iter()
             .map(|fragment| {
+                // Physical index segments built over a locally staged fragment embed
+                // provisional fragment IDs (row addresses), so rebasing across a concurrent
+                // commit that shifts local fragment allocation would misaddress rows.
+                if fragment.local().is_some() {
+                    state.note_pins_base_version();
+                }
                 let id = state.resolve_fragment(*fragment)?;
                 u32::try_from(id).map_err(|_| {
                     ApplyError::rejected(format!(
@@ -606,6 +613,10 @@ mod tests {
     use super::*;
     use crate::feature_flags::FLAG_OBJECT_METADATA;
     use crate::format::{BasePath, ClusteringDefinition, DataFile};
+    use crate::system_index::mem_wal::{MemWalIndexDetails, new_mem_wal_index_meta};
+    use crate::transaction::action::test_support::frag_reuse::{
+        btree_details, history, table, tagged_history, vector_details,
+    };
     use crate::transaction::action::test_support::{
         added_field, apply_with_indices, backed_manifest,
     };
@@ -1453,11 +1464,10 @@ mod tests {
 
     #[test]
     fn test_unrecorded_coverage_is_not_the_same_as_covering_nothing() {
-        let unknown = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
-            covered_fragments: None,
-            ..segment(MEM_WAL_INDEX_NAME, vec![]).into_parts()
-        })
-        .unwrap();
+        let manifest = backed_manifest();
+        let mem_wal =
+            new_mem_wal_index_meta(manifest.version, MemWalIndexDetails::default()).unwrap();
+        let unknown = AddIndexSegment::try_new_unchecked(mem_wal.try_into().unwrap()).unwrap();
         let empty = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             covered_fragments: Some(Vec::new()),
             ..segment("empty", vec![]).into_parts()
@@ -1465,7 +1475,7 @@ mod tests {
         .unwrap();
 
         let (_, indices) = apply_with_indices(
-            &backed_manifest(),
+            &manifest,
             vec![
                 Action::AddIndexSegment(unknown),
                 Action::AddIndexSegment(empty),
@@ -1650,5 +1660,69 @@ mod tests {
         )
         .unwrap();
         assert!(indices.is_empty(), "{indices:?}");
+    }
+
+    /// The tagged history translates row addresses, so on a table with stable
+    /// row ids a segment storing stable row ids cannot join it.
+    #[rstest]
+    #[case::without_details(None, 1, false)]
+    #[case::legacy_vector(vector_details(), 3, false)]
+    #[case::legacy_btree(btree_details(), 0, false)]
+    #[case::btree(btree_details(), 1, true)]
+    fn test_a_segment_beside_a_tagged_history_must_store_row_addresses(
+        #[case] index_details: Option<Arc<prost_types::Any>>,
+        #[case] index_version: i32,
+        #[case] is_allowed: bool,
+    ) {
+        let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            index_details,
+            index_version,
+            ..segment("idx", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+        let uuid = action.parts().uuid;
+
+        let result = apply_with_indices(
+            &table(3, true),
+            vec![Action::AddIndexSegment(action)],
+            vec![tagged_history()],
+        );
+
+        if is_allowed {
+            result.unwrap();
+            return;
+        }
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains("stores stable row ids"), "{message}");
+        assert!(message.contains("'idx'"), "{message}");
+        assert!(message.contains(&uuid.to_string()), "{message}");
+    }
+
+    /// Only a tagged history on a table with stable row ids refuses a segment
+    /// of stable row ids: a legacy history is not bound by the rule, and
+    /// without stable row ids a row id is a row address.
+    #[rstest]
+    #[case::no_history(true, None)]
+    #[case::legacy_history(true, Some(history(0, Vec::new(), Vec::new())))]
+    #[case::row_addresses(false, Some(tagged_history()))]
+    fn test_a_row_id_segment_is_admitted_unless_beside_a_tagged_history_on_stable_row_ids(
+        #[case] stable_row_ids: bool,
+        #[case] history: Option<IndexMetadata>,
+    ) {
+        let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            index_details: vector_details(),
+            index_version: 3,
+            ..segment("idx", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+
+        apply_with_indices(
+            &table(3, stable_row_ids),
+            vec![Action::AddIndexSegment(action)],
+            history.into_iter().collect(),
+        )
+        .unwrap();
     }
 }

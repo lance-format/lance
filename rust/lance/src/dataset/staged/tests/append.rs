@@ -62,7 +62,9 @@ async fn test_append_preserves_object_metadata(
         fragment.clustering_id = clustering_id;
         fragment.metadata = metadata.clone();
     }
-    tx.stage_append(written).unwrap();
+    tx.stage_append(written, super::CommitArtifacts::default())
+        .await
+        .unwrap();
     let staged = tx.staged_dataset().unwrap();
     assert_eq!(staged.manifest.fragments.len(), 3);
     for fragment in staged.manifest.fragments.iter().skip(1) {
@@ -686,7 +688,10 @@ async fn test_rejected_append_keeps_the_previous_snapshot(
         .await
         .unwrap();
     corrupt(&mut written.fragments[0]);
-    let error = tx.stage_append(written).unwrap_err();
+    let error = tx
+        .stage_append(written, super::CommitArtifacts::default())
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains(rejection), "{error}");
     assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
@@ -1538,7 +1543,10 @@ async fn test_append_refuses_a_fragment_its_actions_cannot_express(
         .await
         .unwrap();
     carry(&mut written.fragments[0]);
-    let error = tx.stage_append(written).unwrap_err();
+    let error = tx
+        .stage_append(written, super::CommitArtifacts::default())
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
     assert!(error.to_string().contains(carried_part), "{error}");
     assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
@@ -1569,7 +1577,10 @@ async fn test_unreserved_row_ids_leave_the_previous_snapshot() {
     let assigned = dataset.manifest.next_row_id;
     let sequence = RowIdSequence::from(assigned..assigned + 1);
     written.fragments[0].row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
-    let error = tx.stage_append(written).unwrap_err();
+    let error = tx
+        .stage_append(written, super::CommitArtifacts::default())
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains("reserved"), "{error}");
     assert!(Arc::ptr_eq(&tx.staged_dataset().unwrap(), &before));
@@ -1778,4 +1789,287 @@ async fn test_a_zero_commit_timeout_publishes_nothing() {
     let reopened = Dataset::open(dir.as_str()).await.unwrap();
     assert_eq!(reopened.version_id(), dataset.version_id());
     assert_eq!(ids(&reopened).await, [0, 1, 2, 3]);
+}
+
+fn dir_filenames(path: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return std::collections::BTreeSet::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+fn legacy_blob_batch_v22(id: i32, payload: &[u8]) -> RecordBatch {
+    use arrow_array::LargeBinaryArray;
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_arrow::BLOB_META_KEY;
+
+    let blob_meta = HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("blob", DataType::LargeBinary, true).with_metadata(blob_meta),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![id])) as ArrayRef,
+            Arc::new(LargeBinaryArray::from(vec![Some(payload)])) as ArrayRef,
+        ],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_staged_append_target_base_reclaims_uncommitted_files_on_confirmed_conflict() {
+    let dir = lance_core::utils::tempfile::TempDir::default();
+    let registered_base = dir.std_path().join("registered");
+    std::fs::create_dir_all(&registered_base).unwrap();
+    let registered_uri = format!("file://{}", registered_base.display());
+    let primary_uri = format!("file://{}", dir.std_path().join("primary").display());
+    let dataset = InsertBuilder::new(primary_uri.as_str())
+        .with_params(&WriteParams {
+            initial_bases: Some(vec![lance_table::format::BasePath {
+                id: 1,
+                name: Some("registered".to_string()),
+                is_dataset_root: true,
+                path: registered_uri.clone(),
+            }]),
+            ..Default::default()
+        })
+        .execute(vec![id_batch([0])])
+        .await
+        .unwrap();
+
+    let registered_data_dir = registered_base.join("data");
+    assert!(dir_filenames(&registered_data_dir).is_empty());
+
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    tx.append_with_params(
+        vec![id_batch([1, 2])],
+        &WriteParams {
+            target_bases: Some(vec![1]),
+            ..append_params()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dir_filenames(&registered_data_dir).len(),
+        1,
+        "staged append must write data file to registered base"
+    );
+
+    let _ = tx.scan().unwrap();
+    InsertBuilder::new(Arc::new(dataset.clone()))
+        .with_params(&append_params())
+        .execute(vec![id_batch([99])])
+        .await
+        .unwrap();
+
+    let err = tx.commit().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::RetryableCommitConflict { .. } | Error::CommitConflict { .. }
+        ),
+        "{err}"
+    );
+    assert!(
+        dir_filenames(&registered_data_dir).is_empty(),
+        "confirmed NotPublished conflict must reclaim non-primary target base data files"
+    );
+}
+
+#[tokio::test]
+async fn test_staged_append_stream_mid_stream_failure_reclaims_managed_blob_payloads() {
+    let dir = TempStrDir::default();
+    const COMMITTED_PAYLOAD: &[u8] = &[b'a'; 100 * 1024];
+    const STAGED_PAYLOAD: &[u8] = &[b'b'; 100 * 1024];
+
+    let dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        })
+        .execute(vec![legacy_blob_batch_v22(0, COMMITTED_PAYLOAD)])
+        .await
+        .unwrap();
+
+    let blobs_dir = std::path::Path::new(dir.as_str()).join("_blobs");
+    let committed_blobs = dir_filenames(&blobs_dir);
+    assert_eq!(committed_blobs.len(), 1);
+
+    let batch = legacy_blob_batch_v22(1, STAGED_PAYLOAD);
+    let schema = batch.schema();
+    let stream = futures::stream::iter([
+        Ok(batch),
+        Err(DataFusionError::Execution("mid-stream boom".to_string())),
+    ]);
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    let err = tx
+        .append_stream_with_params(
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream)) as SendableRecordBatchStream,
+            &WriteParams {
+                max_rows_per_file: 1,
+                ..append_params()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("mid-stream boom"), "{err}");
+    assert_eq!(
+        dir_filenames(&blobs_dir),
+        committed_blobs,
+        "mid-stream failure after flushing first batch must reclaim uncommitted _blobs/*.blob payloads"
+    );
+}
+
+#[tokio::test]
+async fn test_staged_append_managed_blob_reclaims_uncommitted_payloads_on_confirmed_conflict() {
+    let dir = TempStrDir::default();
+    const COMMITTED_PAYLOAD: &[u8] = &[b'a'; 100 * 1024];
+    const STAGED_PAYLOAD: &[u8] = &[b'b'; 100 * 1024];
+    const RACER_PAYLOAD: &[u8] = &[b'c'; 100 * 1024];
+
+    let dataset = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        })
+        .execute(vec![legacy_blob_batch_v22(0, COMMITTED_PAYLOAD)])
+        .await
+        .unwrap();
+
+    let blobs_dir = std::path::Path::new(dir.as_str()).join("_blobs");
+    let committed_blobs = dir_filenames(&blobs_dir);
+    assert_eq!(committed_blobs.len(), 1);
+
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    tx.append_with_params(
+        vec![legacy_blob_batch_v22(1, STAGED_PAYLOAD)],
+        &append_params(),
+    )
+    .await
+    .unwrap();
+    let blobs_with_staged = dir_filenames(&blobs_dir);
+    let staged_only: std::collections::BTreeSet<String> = blobs_with_staged
+        .difference(&committed_blobs)
+        .cloned()
+        .collect();
+    assert_eq!(staged_only.len(), 1);
+
+    let _ = tx.scan().unwrap();
+    InsertBuilder::new(Arc::new(dataset.clone()))
+        .with_params(&append_params())
+        .execute(vec![legacy_blob_batch_v22(99, RACER_PAYLOAD)])
+        .await
+        .unwrap();
+    let expected_after_racer: std::collections::BTreeSet<String> = dir_filenames(&blobs_dir)
+        .difference(&staged_only)
+        .cloned()
+        .collect();
+    assert_eq!(expected_after_racer.len(), 2);
+
+    let err = tx.commit().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::RetryableCommitConflict { .. } | Error::CommitConflict { .. }
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        dir_filenames(&blobs_dir),
+        expected_after_racer,
+        "confirmed NotPublished conflict must reclaim uncommitted _blobs/*.blob payloads and keep committed blobs intact"
+    );
+}
+
+#[tokio::test]
+async fn test_staged_append_failed_step_reclaims_target_base_and_blob_artifacts_for_step_only() {
+    let dir = lance_core::utils::tempfile::TempDir::default();
+    let registered_base = dir.std_path().join("registered");
+    std::fs::create_dir_all(&registered_base).unwrap();
+    let registered_uri = format!("file://{}", registered_base.display());
+    let primary_uri = format!("file://{}", dir.std_path().join("primary").display());
+    const COMMITTED_PAYLOAD: &[u8] = &[b'a'; 100 * 1024];
+    const STEP1_PAYLOAD: &[u8] = &[b'b'; 100 * 1024];
+    const FAILED_STEP_PAYLOAD: &[u8] = &[b'c'; 100 * 1024];
+
+    let dataset = InsertBuilder::new(primary_uri.as_str())
+        .with_params(&WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            enable_stable_row_ids: true,
+            initial_bases: Some(vec![lance_table::format::BasePath {
+                id: 1,
+                name: Some("registered".to_string()),
+                is_dataset_root: true,
+                path: registered_uri.clone(),
+            }]),
+            ..Default::default()
+        })
+        .execute(vec![legacy_blob_batch_v22(0, COMMITTED_PAYLOAD)])
+        .await
+        .unwrap();
+
+    let registered_data_dir = registered_base.join("data");
+    let registered_blobs_dir = registered_base.join("_blobs");
+    let target_params = WriteParams {
+        target_bases: Some(vec![1]),
+        ..append_params()
+    };
+
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    tx.append_with_params(
+        vec![legacy_blob_batch_v22(1, STEP1_PAYLOAD)],
+        &target_params,
+    )
+    .await
+    .unwrap();
+    let files_after_step1 = dir_filenames(&registered_data_dir);
+    let blobs_after_step1 = dir_filenames(&registered_blobs_dir);
+    assert_eq!(files_after_step1.len(), 1);
+    assert_eq!(blobs_after_step1.len(), 1);
+
+    let target = tx.append_dataset().unwrap();
+    let (mut written, artifacts) = InsertBuilder::new(target)
+        .with_params(&target_params)
+        .write_uncommitted_fragments_with_artifacts(vec![legacy_blob_batch_v22(
+            2,
+            FAILED_STEP_PAYLOAD,
+        )])
+        .await
+        .unwrap();
+    assert_eq!(dir_filenames(&registered_data_dir).len(), 2);
+    assert_eq!(dir_filenames(&registered_blobs_dir).len(), 2);
+
+    let assigned = dataset.manifest.next_row_id;
+    let sequence = RowIdSequence::from(assigned..assigned + 1);
+    written.fragments[0].row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
+    let err = tx.stage_append(written, artifacts).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+    assert_eq!(
+        dir_filenames(&registered_data_dir),
+        files_after_step1,
+        "failed step must reclaim its non-primary base .lance file while keeping step 1 intact"
+    );
+    assert_eq!(
+        dir_filenames(&registered_blobs_dir),
+        blobs_after_step1,
+        "failed step must reclaim its _blobs/*.blob payload while keeping step 1 intact"
+    );
+
+    let committed = tx.commit().await.unwrap();
+    let reopened = crate::DatasetBuilder::from_uri(primary_uri.as_str())
+        .with_base_store_params(
+            registered_uri,
+            lance_io::object_store::ObjectStoreParams::default(),
+        )
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.manifest.fragments, committed.manifest.fragments);
+    assert_eq!(ids(&reopened).await, [0, 1]);
 }

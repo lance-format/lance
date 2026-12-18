@@ -471,6 +471,44 @@ pub struct MemWalIndexDetails {
 }
 
 impl MemWalIndexDetails {
+    /// A metadata rewrite can mint a new index UUID without changing routing.
+    pub(crate) fn preserves_sharding(&self, previous: &Self) -> bool {
+        self.dir_id == previous.dir_id
+            && self.num_shards == previous.num_shards
+            && self.sharding_specs == previous.sharding_specs
+    }
+
+    /// A new spec must resolve against the schema it lands on. For a retained
+    /// spec, a source already missing before the edit must not block unrelated edits.
+    pub(crate) fn check_sharding_sources(
+        &self,
+        before: Option<&Schema>,
+        after: &Schema,
+    ) -> Result<()> {
+        for spec in &self.sharding_specs {
+            for &id in spec.fields.iter().flat_map(|field| &field.source_ids) {
+                if after.field_by_id(id).is_some() {
+                    continue;
+                }
+                let Some(before) = before else {
+                    return Err(Error::invalid_input(format!(
+                        "MemWAL sharding spec {} references missing field id {id}",
+                        spec.spec_id
+                    )));
+                };
+                if before.field_by_id(id).is_none() {
+                    continue;
+                }
+                let path = before.field_path_minimal(id)?;
+                return Err(Error::invalid_input(format!(
+                    "cannot drop column '{path}' (field id {id}): MemWAL sharding spec {} depends on it",
+                    spec.spec_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether anything has been compacted; until then no index can be behind.
     pub fn tracks_coverage(&self) -> bool {
         !self.compacted_sstables.is_empty() || !self.index_catchup.is_empty()
@@ -589,18 +627,26 @@ pub fn open_mem_wal_index(index: IndexMetadata) -> Result<Arc<MemWalIndex>> {
 /// Rejects with [`Error::StaleMemWal`] unless `indices` carries the MemWAL
 /// `dir_id`. Runs at manifest build, so it also catches commits that never rebase.
 pub fn check_mem_wal_dir_id(indices: &[IndexMetadata], dir_id: &str) -> Result<()> {
+    load_mem_wal_for_dir(indices, dir_id).map(|_| ())
+}
+
+pub(crate) fn load_mem_wal_for_dir(
+    indices: &[IndexMetadata],
+    dir_id: &str,
+) -> Result<MemWalIndexDetails> {
     let Some(index) = indices.iter().find(|idx| idx.name == MEM_WAL_INDEX_NAME) else {
         return Err(Error::stale_mem_wal(format!(
             "the MemWAL `{dir_id}` this commit was built for was removed"
         )));
     };
-    let current = load_mem_wal_index_details(index.clone())?.dir_id;
-    if current != dir_id {
+    let current = load_mem_wal_index_details(index.clone())?;
+    if current.dir_id != dir_id {
         return Err(Error::stale_mem_wal(format!(
-            "the MemWAL `{dir_id}` this commit was built for was replaced by `{current}`"
+            "the MemWAL `{dir_id}` this commit was built for was replaced by `{}`",
+            current.dir_id
         )));
     }
-    Ok(())
+    Ok(current)
 }
 
 /// Update `compacted_sstables` in the MemWAL index.
@@ -821,13 +867,19 @@ pub fn check_schema_change(
     before: &Schema,
     after: &Schema,
 ) -> Result<()> {
-    if !indices.iter().any(|index| index.name == MEM_WAL_INDEX_NAME) {
+    let Some(index) = indices
+        .iter()
+        .find(|index| index.name == MEM_WAL_INDEX_NAME)
+    else {
+        return Ok(());
+    };
+    if before == after {
         return Ok(());
     }
-    match UnsupportedSchemaChange::between(before, after) {
-        Some(change) => Err(Error::invalid_input(change.message())),
-        None => Ok(()),
+    if let Some(change) = UnsupportedSchemaChange::between(before, after) {
+        return Err(Error::invalid_input(change.message()));
     }
+    load_mem_wal_index_details(index.clone())?.check_sharding_sources(Some(before), after)
 }
 
 #[cfg(test)]

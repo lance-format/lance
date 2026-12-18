@@ -7,10 +7,7 @@ use lance_index::scalar::RowAddrTranslatorRef;
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow::{
-    array::{ArrayData, make_array},
-    compute::concat,
-};
+use arrow::array::{ArrayData, make_array};
 use arrow_array::types::UInt64Type;
 use arrow_array::{
     Array, FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array,
@@ -24,15 +21,15 @@ use arrow_select::take::take;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance_arrow::{BufferExt, DataTypeExt, FixedSizeListArrayExt};
+use lance_core::ROW_ID_FIELD;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
-use lance_core::{ROW_ID, ROW_ID_FIELD};
 use lance_derive::async_trait;
 use lance_index::frag_reuse::CompactFragReuseIndex;
 use lance_index::metrics::MetricsCollector;
 use lance_index::vector::ivf::storage::IvfModel;
-use lance_index::vector::pq::storage::{ProductQuantizationStorage, transpose};
+use lance_index::vector::pq::storage::transpose;
 use lance_index::vector::quantizer::{Quantization, QuantizationType, Quantizer};
 use lance_index::vector::v3::subindex::SubIndexType;
 use lance_index::{
@@ -269,7 +266,7 @@ impl PQIndex {
             .iter()
             .skip(vec_idx)
             .step_by(num_vectors)
-            .cloned()
+            .copied()
             .collect()
     }
 }
@@ -747,35 +744,6 @@ pub async fn build_pq_model_in_fragments(
     info!("Trained PQ in: {} seconds", start.elapsed().as_secs_f32());
     Ok(pq)
 }
-
-pub(crate) fn build_pq_storage(
-    distance_type: DistanceType,
-    row_ids: Arc<dyn Array>,
-    code_array: Vec<Arc<dyn Array>>,
-    pq: ProductQuantizer,
-) -> Result<ProductQuantizationStorage> {
-    let pq_arrs = code_array.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
-    let pq_column = concat(&pq_arrs)?;
-    std::mem::drop(code_array);
-
-    let pq_batch = RecordBatch::try_from_iter_with_nullable(vec![
-        (ROW_ID, row_ids, true),
-        (pq.column(), pq_column, false),
-    ])?;
-    let pq_store = ProductQuantizationStorage::new(
-        pq.codebook.clone(),
-        pq_batch,
-        pq.num_bits,
-        pq.code_dim(),
-        pq.dimension,
-        distance_type,
-        false,
-        // TODO: support auto-remap with frag_reuse_index for HNSW
-        None,
-    )?;
-
-    Ok(pq_store)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,6 +757,7 @@ mod tests {
     use arrow_array::types::{Int64Type, UInt8Type};
     use arrow_schema::{Field, Schema};
     use futures::TryStreamExt;
+    use lance_core::ROW_ID;
     use lance_core::utils::tempfile::{TempDir, TempObjFile, TempStrDir};
     use lance_io::object_store::ObjectStore;
     use lance_io::traits::Writer;
@@ -1661,7 +1630,7 @@ mod tests {
         fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
             row_ids
                 .filter(|&row_id| self.row_ids.contains(row_id))
-                .cloned()
+                .copied()
                 .collect()
         }
     }

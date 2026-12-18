@@ -117,6 +117,66 @@ def test_mark_sstables_as_compacted(tmp_path):
     assert dataset.count_rows() == 4
 
 
+def test_lsm_scanner_latest_reads_every_flushed_shard(tmp_path):
+    """A reader that has only the URI sees the rows every shard flushed."""
+    uri = str(tmp_path / "base")
+    dataset = lance.write_dataset(
+        _lookup_table([1, 2, 3], "base"), uri, schema=_LOOKUP_SCHEMA
+    )
+    assert dataset.mem_wal_shard_snapshots() == []
+    assert LsmScanner.latest(dataset).to_table().num_rows == 3
+
+    dataset.initialize_mem_wal()
+    dir_id = dataset.mem_wal_index_details()["dir_id"]
+    shard_a, shard_b = sorted(str(uuid.uuid4()) for _ in range(2))
+    for shard_id, ids, prefix in (
+        (shard_a, [2, 4], "a1"),
+        (shard_a, [4, 5], "a2"),
+        (shard_b, [6], "b1"),
+    ):
+        with dataset.mem_wal_writer(shard_id) as writer:
+            writer.put(_lookup_table(ids, prefix))
+
+    reader = lance.dataset(uri)
+    assert reader.count_rows() == 3
+    snapshots = reader.mem_wal_shard_snapshots()
+    assert [s.shard_id for s in snapshots] == [shard_a, shard_b]
+    assert [g for g, _ in snapshots[0].sstables] == [1, 2]
+    assert [g for g, _ in snapshots[1].sstables] == [1]
+    assert snapshots[0].current_generation == 3
+
+    expected = {1: "base_1", 2: "a1_2", 3: "base_3", 4: "a2_4", 5: "a2_5", 6: "b1_6"}
+    table = LsmScanner.latest(reader).to_table()
+    assert dict(zip(table["id"].to_pylist(), table["name"].to_pylist())) == expected
+    table = LsmScanner.from_snapshots(reader, snapshots).to_table()
+    assert dict(zip(table["id"].to_pylist(), table["name"].to_pylist())) == expected
+
+    # Compacting generation 1 of shard A drops it from the snapshot, so a
+    # later base-table delete of one of its keys is not undone.
+    (
+        reader.merge_insert("id")
+        .when_matched_update_all()
+        .when_not_matched_insert_all()
+        .mark_sstables_as_compacted([CompactedSsTable(shard_a, 1)], dir_id)
+        .execute(_lookup_table([2, 4], "a1"))
+    )
+    reader = lance.dataset(uri)
+    reader.delete("id = 2")
+    reader = lance.dataset(uri)
+    assert [g for g, _ in reader.mem_wal_shard_snapshots()[0].sstables] == [2]
+    table = LsmScanner.latest(reader).to_table()
+    del expected[2]
+    assert dict(zip(table["id"].to_pylist(), table["name"].to_pylist())) == expected
+
+
+def test_lsm_scanner_latest_requires_primary_key(tmp_path):
+    dataset = lance.write_dataset(
+        _append_only_table([1], "base"), str(tmp_path / "base")
+    )
+    with pytest.raises(ValueError, match="no primary key"):
+        LsmScanner.latest(dataset)
+
+
 def test_point_lookup_with_memtables(tmp_path):
     """
     Lookup against a base table that has one SSTable containing an
@@ -545,6 +605,42 @@ def test_lsm_scanner_json_column(tmp_path):
     assert scanner().to_table().sort_by("id") == expected
     assert pa.Table.from_batches(scanner().to_batches()).sort_by("id") == expected
     assert scanner().count_rows() == 2
+
+
+def test_shard_writer_flush_publishes_pending_writes(tmp_path):
+    ds = _mem_wal_dataset(tmp_path)
+    ds.initialize_mem_wal()
+
+    def read_latest():
+        return LsmScanner.latest(lance.dataset(ds.uri)).to_table().sort_by("id")
+
+    with ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        base = _lookup_table([1, 2, 3], "base")
+        batch = _lookup_table([4, 5], "first")
+        writer.put(batch)
+        expected = pa.concat_tables([base, batch])
+        assert writer.lsm_scanner().to_table().sort_by("id") == expected
+        assert read_latest() == base
+
+        writer.flush()
+        assert read_latest() == expected
+        assert len(ds.mem_wal_shard_snapshots()[0].sstables) == 1
+        writer.flush()
+        assert len(ds.mem_wal_shard_snapshots()[0].sstables) == 1
+
+        writer.delete(pa.table({"id": [4]}))
+        writer.put(_lookup_table([5, 6], "second"))
+        assert read_latest() == expected
+        writer.flush()
+        assert read_latest() == pa.concat_tables(
+            [base, _lookup_table([5, 6], "second")]
+        )
+        assert ds.count_rows() == len(base)
+
+    with pytest.raises(OSError, match="already closed"):
+        writer.flush()
 
 
 def test_shard_writer_lsm_scanner_includes_own_sstables(tmp_path):
@@ -1384,6 +1480,15 @@ def _fenced_writer(tmp_path):
     fenced.put(_lookup_table([1], "input"))
     # A second writer on the same shard fences the first one.
     return fenced, ds.mem_wal_writer(shard_id)
+
+
+def test_shard_writer_flush_reports_fencing(tmp_path):
+    fenced, successor = _fenced_writer(tmp_path)
+    with successor:
+        with pytest.raises(OSError, match="Writer fenced"):
+            fenced.flush()
+        with pytest.raises(OSError, match="Writer fenced"):
+            fenced.close()
 
 
 @pytest.mark.parametrize(

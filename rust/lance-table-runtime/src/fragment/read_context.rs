@@ -28,6 +28,7 @@ use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::{BasePath, Fragment, Manifest};
 use lance_table::rowids::{FragmentRowOffset, compute_row_offset_array};
 use object_store::path::Path;
+use roaring::RoaringBitmap;
 
 use crate::base::TableStorage;
 use crate::fragment::{BaseSchedulers, FragReadConfig, FragmentOpenCache, FragmentReader};
@@ -331,9 +332,19 @@ impl FragmentReadContext {
         &self,
         fragments: &[Fragment],
     ) -> Result<HashMap<u32, FragmentRowOffset>> {
+        self.fragment_row_offsets_for(fragments, None).await
+    }
+
+    /// Like [`Self::fragment_row_offsets`], but only `fragment_ids` need deletion vectors.
+    pub(crate) async fn fragment_row_offsets_for(
+        &self,
+        fragments: &[Fragment],
+        fragment_ids: Option<&RoaringBitmap>,
+    ) -> Result<HashMap<u32, FragmentRowOffset>> {
         let mut io_indices = Vec::new();
         for (idx, fragment) in fragments.iter().enumerate() {
-            let can_skip_io = fragment.deletion_file.is_none()
+            let wants_deletions = fragment_ids.is_none_or(|ids| ids.contains(fragment.id as u32));
+            let can_skip_io = (fragment.deletion_file.is_none() || !wants_deletions)
                 && self
                     .trusted_physical_rows(fragment)
                     .and_then(|_| fragment.num_rows())
@@ -527,7 +538,10 @@ pub async fn scan_fragments(
             }
             ReadMetadata::Standalone { .. } => fragments.as_slice(),
         };
-        Some(Arc::new(ctx.fragment_row_offsets(offset_fragments).await?))
+        // Only scanned fragments need deletion vectors; the rest contribute counts.
+        let scanned: RoaringBitmap = fragments.iter().map(|f| f.id as u32).collect();
+        let offsets = ctx.fragment_row_offsets_for(offset_fragments, Some(&scanned));
+        Some(Arc::new(offsets.await?))
     } else {
         None
     };

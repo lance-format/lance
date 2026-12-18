@@ -155,6 +155,7 @@ pub struct CommitBuilder<'a> {
     session: Option<Arc<TableSession>>,
     detached: bool,
     commit_config: CommitConfig,
+    allow_overwrite_rebase: bool,
     retry_timeout: Duration,
     affected_rows: Option<RowAddrTreeMap>,
     inserted_row_count: Option<u64>,
@@ -167,6 +168,7 @@ pub struct CommitBuilder<'a> {
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
     expected_latest_version: Option<u64>,
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 /// Default timeout applied to [`CommitBuilder::execute`] when none is set.
@@ -193,6 +195,7 @@ impl<'a> CommitBuilder<'a> {
             session: None,
             detached: false,
             commit_config: Default::default(),
+            allow_overwrite_rebase: false,
             retry_timeout: default_commit_retry_timeout(),
             affected_rows: None,
             inserted_row_count: None,
@@ -203,7 +206,16 @@ impl<'a> CommitBuilder<'a> {
             inherited_field_ids: false,
             allow_composite_operations: false,
             expected_latest_version: None,
+            pending_data_uploads: None,
         }
+    }
+
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.pending_data_uploads = pending;
+        self
     }
 
     pub(crate) fn with_initial_insert_mode(mut self, mode: WriteMode) -> Self {
@@ -395,6 +407,17 @@ impl<'a> CommitBuilder<'a> {
     /// If a commit operation fails, it will be retried up to `max_retries` times.
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.commit_config.num_retries = max_retries;
+        self.allow_overwrite_rebase = false;
+        self
+    }
+
+    /// Narrow the retry budget to the attempts remaining after earlier
+    /// decision attempts, preserving whether the caller configured non-strict
+    /// overwrite semantics.
+    #[doc(hidden)]
+    pub fn with_remaining_retries(mut self, remaining_retries: u32) -> Self {
+        self.allow_overwrite_rebase |= self.commit_config.num_retries > 0;
+        self.commit_config.num_retries = remaining_retries;
         self
     }
 
@@ -678,11 +701,9 @@ impl<'a> CommitBuilder<'a> {
             }
             table.state.commit_handler = handler.clone();
             table.state.clear_loaded_index_metadata();
-            table.refs = Refs::new(
-                table.state.object_store.clone(),
-                handler.clone(),
-                table.branch_location(),
-            );
+            table
+                .refs
+                .rebind(table.state.object_store.clone(), handler.clone());
         }
         Ok(table)
     }
@@ -724,7 +745,7 @@ impl<'a> CommitBuilder<'a> {
             |table, prepared, max_retries, expected_latest_version| {
                 let mut builder = self.for_table(Arc::new(table));
                 if let Some(max_retries) = max_retries {
-                    builder = builder.with_max_retries(max_retries);
+                    builder = builder.with_remaining_retries(max_retries);
                 }
                 if !prepared.artifacts.is_empty() {
                     builder = builder.with_artifacts(prepared.artifacts);
@@ -1198,6 +1219,8 @@ impl<'a> CommitBuilder<'a> {
                 )
                 .with_retry_timeout(self.retry_timeout)
                 .with_reclaim_on_loss(self.reclaim_on_loss)
+                .with_allow_overwrite_rebase(self.allow_overwrite_rebase)
+                .with_pending_data_uploads(self.pending_data_uploads.clone())
                 .with_affected_rows(self.affected_rows.as_ref())
                 .with_inserted_row_count(self.inserted_row_count)
                 .with_append_idempotency_key(append_idempotency_key);
@@ -1466,7 +1489,9 @@ where
         match decide(current.clone()).await? {
             CommitDecision::NoOp => return Ok(current),
             CommitDecision::Rebaseable(prepared) => {
-                let remaining_retries = (attempt > 1).then(|| budget - attempt + 1);
+                // This decision still gets its first attempt. Only the
+                // remaining attempts after that one count as retries.
+                let remaining_retries = (attempt > 1).then(|| budget - attempt);
                 return commit_one(current, prepared, remaining_retries, None).await;
             }
             CommitDecision::PinnedToReadVersion(prepared) => {

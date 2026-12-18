@@ -12,7 +12,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use humantime::parse_duration;
 use lance_core::{Error, Result};
 use lance_table::feature_flags::validate_auto_cleanup_config;
-use lance_table::format::Manifest;
+use lance_table::format::{Manifest, is_detached_version};
+use lance_table::io::commit::ManifestLocation;
 
 impl CleanupPolicy {
     /// Whether this policy's manifest filters select `manifest`.
@@ -89,24 +90,44 @@ impl CleanupPolicyBuilder {
     /// # Errors
     ///
     /// Returns an error if `n` is zero or the dataset has no attached versions.
-    pub async fn retain_n_versions(mut self, dataset: &Dataset, n: usize) -> Result<Self> {
+    pub async fn retain_n_versions(self, dataset: &Dataset, n: usize) -> Result<Self> {
+        self.retain_at(dataset, n, None).await
+    }
+
+    async fn retain_at(
+        mut self,
+        dataset: &Dataset,
+        n: usize,
+        captured: Option<&[ManifestLocation]>,
+    ) -> Result<Self> {
         if n == 0 {
             return Err(Error::invalid_input(format!(
                 "retain_versions must be greater than 0, got {n}"
             )));
         }
-        let versions = dataset.version_refs().await?;
-        let Some(first_version) = versions.first() else {
-            // Preserve the missing-reference error used by other cleanup policies.
+        let versions = if let Some(locations) = captured {
+            // Several protected paths can describe the same attached version.
+            let mut versions: Vec<_> = locations
+                .iter()
+                .map(|loc| loc.version)
+                .filter(|&version| !is_detached_version(version))
+                .collect();
+            versions.sort_unstable();
+            versions.dedup();
+            versions
+        } else {
+            dataset
+                .version_refs()
+                .await?
+                .into_iter()
+                .map(|v| v.version)
+                .collect()
+        };
+        let Some(&first_retained) = versions.get(versions.len().saturating_sub(n)) else {
             dataset.branch_identifier().await?;
             return Err(Error::not_found(dataset.uri()));
         };
-        self.policy.before_version = if versions.len() <= n {
-            Some(first_version.version)
-        } else {
-            Some(versions[versions.len() - n].version)
-        };
-
+        self.policy.before_version = Some(first_retained);
         Ok(self)
     }
 
@@ -154,6 +175,16 @@ pub(super) async fn build_cleanup_operation<'a>(
     manifest: &Manifest,
     cascade: bool,
 ) -> Result<Option<CleanupOperation<'a>>> {
+    build_cleanup_operation_at(dataset, manifest, cascade, utc_now(), None).await
+}
+
+pub(super) async fn build_cleanup_operation_at<'a>(
+    dataset: &'a Dataset,
+    manifest: &Manifest,
+    cascade: bool,
+    now: DateTime<Utc>,
+    captured: Option<&[ManifestLocation]>,
+) -> Result<Option<CleanupOperation<'a>>> {
     validate_auto_cleanup_config(manifest)?;
     let interval_key = if manifest
         .config
@@ -198,7 +229,7 @@ pub(super) async fn build_cleanup_operation<'a>(
         };
         let timestamp = TimeDelta::from_std(std_older_than)
             .ok()
-            .and_then(|age| utc_now().checked_sub_signed(age))
+            .and_then(|age| now.checked_sub_signed(age))
             .ok_or_else(|| Error::Cleanup {
                 message: format!(
                     "lance.auto_cleanup.older_than={older_than:?} reaches past the earliest \
@@ -219,7 +250,9 @@ pub(super) async fn build_cleanup_operation<'a>(
                 });
             }
         };
-        builder = builder.retain_n_versions(dataset, retain_versions).await?;
+        builder = builder
+            .retain_at(dataset, retain_versions, captured)
+            .await?;
     }
     if let Some(referenced_branch) = manifest.config.get("lance.auto_cleanup.referenced_branch") {
         let clean_referenced: bool = match referenced_branch.parse() {

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
+use futures::{StreamExt, TryStreamExt};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
 use object_store::ObjectStoreExt;
@@ -178,25 +179,41 @@ fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<Strin
     Ok(Some(blake3::hash(&bytes).to_hex().to_string()))
 }
 
+/// The most file identities one record write or check requests at once. A
+/// segment can have hundreds of files, and every commit attempt checks them.
+pub(super) const FILE_IDENTITY_CONCURRENCY: usize = 8;
+
 async fn staged_index_file_identities(
     store: &lance_io::object_store::ObjectStore,
     directory: &object_store::path::Path,
     index_files: &[lance_table::format::IndexFile],
 ) -> Result<Vec<StagedIndexFile>> {
-    let mut files = Vec::with_capacity(index_files.len());
-    for file in index_files {
-        if file.path == STAGED_COVERAGE_FILE {
-            continue;
-        }
-        let path = object_store::path::Path::parse(format!("{directory}/{}", file.path))?;
-        let meta = store.inner.head(&path).await?;
-        files.push(StagedIndexFile {
-            path: file.path.clone(),
-            size: meta.size,
-            etag: meta.e_tag,
-            version: meta.version,
-        });
-    }
+    let concurrency = FILE_IDENTITY_CONCURRENCY.min(store.io_parallelism()).max(1);
+    let requests = index_files
+        .iter()
+        .filter(|file| file.path != STAGED_COVERAGE_FILE)
+        .map(|file| {
+            let path = object_store::path::Path::parse(format!("{directory}/{}", file.path))?;
+            Ok((file.path.clone(), path))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let inner = store.inner.clone();
+    let mut files: Vec<StagedIndexFile> = futures::stream::iter(requests)
+        .map(|(name, path)| {
+            let inner = inner.clone();
+            async move {
+                let meta = inner.head(&path).await?;
+                Ok::<_, Error>(StagedIndexFile {
+                    path: name,
+                    size: meta.size,
+                    etag: meta.e_tag,
+                    version: meta.version,
+                })
+            }
+        })
+        .buffered(concurrency)
+        .try_collect()
+        .await?;
     files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
 }

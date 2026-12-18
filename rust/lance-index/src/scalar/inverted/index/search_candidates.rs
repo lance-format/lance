@@ -59,7 +59,7 @@ pub(in super::super) struct PreparedTermIds {
     /// Unique-term ordinal of each final query token.
     term_by_token: Box<[usize]>,
     term_count: usize,
-    segments: Vec<PreparedSegmentTermIds>,
+    segments: Arc<[PreparedSegmentTermIds]>,
 }
 
 struct PreparedSegmentTermIds {
@@ -72,34 +72,44 @@ struct PreparedSegmentTermIds {
 }
 
 impl PreparedTermIds {
-    pub(in super::super) fn new(term_by_token: Box<[usize]>, term_count: usize) -> Self {
+    pub(in super::super) fn from_segments(
+        indices: &[Arc<InvertedIndex>],
+        term_by_token: Box<[usize]>,
+        term_count: usize,
+        segment_token_ids: Vec<Box<[Option<u32>]>>,
+    ) -> Result<Self> {
         debug_assert!(term_by_token.iter().all(|&term| term < term_count));
-        Self {
+        debug_assert_eq!(indices.len(), segment_token_ids.len());
+        let mut segments = Vec::with_capacity(indices.len());
+        for (segment, ids) in indices.iter().zip(segment_token_ids) {
+            let expected = segment.partitions.len().saturating_mul(term_count);
+            if ids.len() != expected {
+                return Err(Error::internal(format!(
+                    "resolved FTS token id count is {}, expected {expected} for {} partitions and {} terms",
+                    ids.len(),
+                    segment.partitions.len(),
+                    term_count
+                )));
+            }
+            segments.push(PreparedSegmentTermIds {
+                segment: Arc::downgrade(segment),
+                ids,
+            });
+        }
+        Ok(Self {
             term_by_token,
             term_count,
-            segments: Vec::new(),
-        }
+            segments: segments.into(),
+        })
     }
 
-    pub(in super::super) fn push_segment(
-        &mut self,
-        segment: &Arc<InvertedIndex>,
-        ids: Box<[Option<u32>]>,
-    ) -> Result<()> {
-        let expected = segment.partitions.len().saturating_mul(self.term_count);
-        if ids.len() != expected {
-            return Err(Error::internal(format!(
-                "resolved FTS token id count is {}, expected {expected} for {} partitions and {} terms",
-                ids.len(),
-                segment.partitions.len(),
-                self.term_count
-            )));
+    pub(in super::super) fn with_term_by_token(&self, term_by_token: Box<[usize]>) -> Self {
+        debug_assert!(term_by_token.iter().all(|&term| term < self.term_count));
+        Self {
+            term_by_token,
+            term_count: self.term_count,
+            segments: Arc::clone(&self.segments),
         }
-        self.segments.push(PreparedSegmentTermIds {
-            segment: Arc::downgrade(segment),
-            ids,
-        });
-        Ok(())
     }
 
     /// Token ids resolved against exactly this segment object for a query

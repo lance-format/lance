@@ -182,6 +182,22 @@ impl<'a> InsertBuilder<'a> {
         self
     }
 
+    fn should_overlap_data_manifest(&self, schema: Option<&lance_core::datatypes::Schema>) -> bool {
+        let has_blob = schema.is_some_and(|s| {
+            s.fields_pre_order()
+                .any(|field| field.is_blob() || field.is_blob_v2())
+        });
+        self.params.is_some_and(|p| {
+            p.overlap_data_manifest_write
+                && matches!(p.mode, WriteMode::Append)
+                && p.target_bases.is_none()
+                && p.target_base_names_or_paths.is_none()
+                && p.target_all_bases.is_none()
+        }) && self.dest.table().is_some()
+            && self.preassigned_data_file_name.is_none()
+            && !has_blob
+    }
+
     /// Execute the insert operation with the given data.
     ///
     /// This writes the data fragments and commits them into the dataset.
@@ -189,10 +205,37 @@ impl<'a> InsertBuilder<'a> {
         let scope = self.observe()?;
         let stages = scope.stages();
         let write_stage = stages.start("write_fragments");
-        let (written, context) = self.write_uncommitted_fragments_impl(data, false).await?;
-        let transaction = Self::build_transaction(written, &context)?;
+        let schema_hint = data
+            .first()
+            .and_then(|b| lance_core::datatypes::Schema::try_from(b.schema().as_ref()).ok());
+        let pending = self
+            .should_overlap_data_manifest(schema_hint.as_ref())
+            .then(lance_io::object_writer::PendingSinglePutCollector::new);
+        let write_res = self
+            .write_uncommitted_fragments_impl(data, false, true, pending.clone())
+            .await;
+        let (written, context) = match write_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(collector) = pending {
+                    let _ = collector.wait_all().await;
+                }
+                return Err(err);
+            }
+        };
+        let transaction = match Self::build_transaction(written, &context) {
+            Ok(txn) => txn,
+            Err(err) => {
+                if let Some(collector) = pending {
+                    let _ = collector.wait_all().await;
+                }
+                return Err(err);
+            }
+        };
         write_stage.complete();
-        let table = self.do_commit(&context, transaction, &stages).await?;
+        let table = self
+            .do_commit_with_pending(&context, transaction, &stages, pending)
+            .await?;
         scope.finish();
         Ok(table)
     }
@@ -207,12 +250,34 @@ impl<'a> InsertBuilder<'a> {
         // first batch.
         let write_stage = stages.start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
-        let (written, context) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, false)
-            .await?;
-        let transaction = Self::build_transaction(written, &context)?;
+        let pending = self
+            .should_overlap_data_manifest(Some(&schema))
+            .then(lance_io::object_writer::PendingSinglePutCollector::new);
+        let write_res = self
+            .write_uncommitted_fragments_stream_impl(stream, schema, false, true, pending.clone())
+            .await;
+        let (written, context) = match write_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(collector) = pending {
+                    let _ = collector.wait_all().await;
+                }
+                return Err(err);
+            }
+        };
+        let transaction = match Self::build_transaction(written, &context) {
+            Ok(txn) => txn,
+            Err(err) => {
+                if let Some(collector) = pending {
+                    let _ = collector.wait_all().await;
+                }
+                return Err(err);
+            }
+        };
         write_stage.complete();
-        let table = self.do_commit(&context, transaction, &stages).await?;
+        let table = self
+            .do_commit_with_pending(&context, transaction, &stages, pending)
+            .await?;
         scope.finish();
         Ok(table)
     }
@@ -225,10 +290,30 @@ impl<'a> InsertBuilder<'a> {
     ) -> Result<WrittenFragments> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
-        let (written, _) = self.write_uncommitted_fragments_impl(data, true).await?;
+        let (written, _) = self
+            .write_uncommitted_fragments_impl(data, true, false, None)
+            .await?;
         write_stage.complete();
         scope.finish();
         Ok(written)
+    }
+
+    /// Write data files and return both the physical [`WrittenFragments`] and
+    /// owned [`CommitArtifacts`] without wrapping them in a [`Transaction`].
+    #[doc(hidden)]
+    pub async fn write_uncommitted_fragments_with_artifacts(
+        &self,
+        data: Vec<RecordBatch>,
+    ) -> Result<(WrittenFragments, CommitArtifacts)> {
+        let scope = self.observe()?;
+        let write_stage = scope.stages().start("write_fragments");
+        let (written, context) = self
+            .write_uncommitted_fragments_impl(data, true, true, None)
+            .await?;
+        let artifacts = Self::build_commit_artifacts(&written, &context);
+        write_stage.complete();
+        scope.finish();
+        Ok((written, artifacts))
     }
 
     /// Write data files from a stream and return the physical
@@ -241,11 +326,31 @@ impl<'a> InsertBuilder<'a> {
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (written, _) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, true)
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None)
             .await?;
         write_stage.complete();
         scope.finish();
         Ok(written)
+    }
+
+    /// Write data files from a stream and return both the physical
+    /// [`WrittenFragments`] and owned [`CommitArtifacts`] without wrapping
+    /// them in a [`Transaction`].
+    #[doc(hidden)]
+    pub async fn write_uncommitted_fragments_stream_with_artifacts(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<(WrittenFragments, CommitArtifacts)> {
+        let scope = self.observe()?;
+        let write_stage = scope.stages().start("write_fragments");
+        let (stream, schema) = source.into_stream_and_schema().await?;
+        let (written, context) = self
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, true, None)
+            .await?;
+        let artifacts = Self::build_commit_artifacts(&written, &context);
+        write_stage.complete();
+        scope.finish();
+        Ok((written, artifacts))
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -275,18 +380,38 @@ impl<'a> InsertBuilder<'a> {
     pub async fn execute_uncommitted(&self, data: Vec<RecordBatch>) -> Result<Transaction> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
-        let (written, context) = self.write_uncommitted_fragments_impl(data, true).await?;
+        let (written, context) = self
+            .write_uncommitted_fragments_impl(data, true, false, None)
+            .await?;
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
         scope.finish();
         Ok(transaction)
     }
 
-    async fn do_commit(
+    fn build_commit_artifacts(
+        written: &WrittenFragments,
+        context: &WriteContext<'_>,
+    ) -> CommitArtifacts {
+        let mut artifacts = CommitArtifacts::new()
+            .with_data_fragments(written.fragments.clone())
+            .with_target_bases(context.target_bases.clone());
+        if let Some(payloads) = context
+            .created_blob_payloads
+            .as_ref()
+            .filter(|payloads| !payloads.is_empty())
+        {
+            artifacts = artifacts.with_blob_payloads(Some(payloads.clone()));
+        }
+        artifacts
+    }
+
+    async fn do_commit_with_pending(
         &self,
         context: &WriteContext<'_>,
         transaction: Transaction,
         stages: &StageReporter,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
     ) -> Result<Table> {
         let mut commit_builder = CommitBuilder::new(context.dest.clone())
             .use_stable_row_ids(context.params.enable_stable_row_ids)
@@ -296,6 +421,7 @@ impl<'a> InsertBuilder<'a> {
             .with_object_store(context.object_store.clone())
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file)
+            .with_pending_data_uploads(pending)
             .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
 
         if context.dest.table().is_none()
@@ -359,6 +485,8 @@ impl<'a> InsertBuilder<'a> {
         &self,
         data: Vec<RecordBatch>,
         staged: bool,
+        track_blob_payloads: bool,
+        pending_single_puts: Option<lance_io::object_writer::PendingSinglePutCollector>,
     ) -> Result<(WrittenFragments, WriteContext<'_>)> {
         // TODO: This should be able to split the data up based on max_rows_per_file
         // and write in parallel. https://github.com/lance-format/lance/issues/1980
@@ -375,8 +503,14 @@ impl<'a> InsertBuilder<'a> {
         }
         let reader = RecordBatchIterator::new(data.into_iter().map(Ok), schema);
         let (stream, schema) = StreamingWriteSource::into_stream_and_schema(reader).await?;
-        self.write_uncommitted_fragments_stream_impl(stream, schema, staged)
-            .await
+        self.write_uncommitted_fragments_stream_impl(
+            stream,
+            schema,
+            staged,
+            track_blob_payloads,
+            pending_single_puts,
+        )
+        .await
     }
 
     /// Write data files, but don't commit the transaction yet.
@@ -390,7 +524,7 @@ impl<'a> InsertBuilder<'a> {
         let write_stage = scope.stages().start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
         let (written, context) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, true)
+            .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None)
             .await?;
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
@@ -403,6 +537,8 @@ impl<'a> InsertBuilder<'a> {
         stream: SendableRecordBatchStream,
         schema: Schema,
         staged: bool,
+        track_blob_payloads: bool,
+        pending_single_puts: Option<lance_io::object_writer::PendingSinglePutCollector>,
     ) -> Result<(WrittenFragments, WriteContext<'_>)> {
         let mut context = Box::pin(self.resolve_context()).await?;
 
@@ -438,11 +574,12 @@ impl<'a> InsertBuilder<'a> {
         // Reclaimed if the commit in this call fails conclusively. A staged
         // write hands its transaction, and the files it references, to a
         // caller that commits them itself.
-        let created_blob_payloads = if staged || self.preassigned_data_file_name.is_some() {
-            None
-        } else {
-            Some(BlobPayloadInventory::default())
-        };
+        let created_blob_payloads =
+            if (!track_blob_payloads && staged) || self.preassigned_data_file_name.is_some() {
+                None
+            } else {
+                Some(BlobPayloadInventory::default())
+            };
         let (written_fragments, written_schema) = Box::pin(write_fragments(
             context.storage_version,
             context.dest.table(),
@@ -458,6 +595,7 @@ impl<'a> InsertBuilder<'a> {
                 disable_dictionary_split: self.disable_dictionary_split,
                 created_blob_payloads: created_blob_payloads.clone(),
                 seed_hook: self.seed_hook.as_deref(),
+                pending_single_puts,
                 ..Default::default()
             },
         ))

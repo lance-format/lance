@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -46,7 +46,7 @@ use lance::dataset::refs::{BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
-    FragmentSlice, MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
+    MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{
@@ -61,6 +61,7 @@ use lance::dataset::{
     transaction::{Operation, Transaction},
 };
 use lance::index::vector::utils::get_vector_type;
+use lance::index::vector::vector_index_row_addrs_to_row_ids;
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexScanStatisticsOptions, vector::VectorIndexParams,
 };
@@ -436,6 +437,7 @@ fn cutoff_before_now(age_micros: i64, name: &str) -> lance_core::Result<DateTime
 fn cleanup_stats(stats: lance::dataset::cleanup::RemovalStats) -> CleanupStats {
     CleanupStats {
         bytes_removed: stats.bytes_removed,
+        bytes_removed_is_estimate: stats.bytes_removed_is_estimate,
         old_versions: stats.old_versions,
         data_files_removed: stats.data_files_removed,
         transaction_files_removed: stats.transaction_files_removed,
@@ -543,6 +545,12 @@ fn cleanup_explanation(
             .collect(),
         warnings: explanation.warnings,
     }
+}
+
+/// Whether `value` names a version number: a Python `int` or another integer
+/// type, such as a NumPy integer, that converts through `__index__`.
+fn is_version_number(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.cast::<PyInt>().is_ok() || value.hasattr(intern!(value.py(), "__index__"))?)
 }
 
 /// Extract a version number, raising `ValueError` instead of `OverflowError`
@@ -735,7 +743,7 @@ impl Dataset {
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[new]
-    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None))]
+    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None, *, caller_option_keys=None))]
     fn new(
         py: Python,
         uri: String,
@@ -754,6 +762,7 @@ impl Dataset {
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        caller_option_keys: Option<HashSet<String>>,
     ) -> PyResult<Self> {
         let mut params = ReadParams::default();
         if let Some(metadata_cache_size_bytes) = metadata_cache_size_bytes {
@@ -790,7 +799,7 @@ impl Dataset {
         let mut builder = DatasetBuilder::from_uri(&uri).with_read_params(params);
 
         if let Some(ver) = version {
-            if ver.cast::<PyInt>().is_ok() {
+            if is_version_number(&ver)? {
                 builder = builder.with_version(extract_version_number(&ver)?);
             } else if let Ok(v) = ver.cast::<PyString>() {
                 let t: &str = &v.to_string_lossy();
@@ -854,7 +863,8 @@ impl Dataset {
                     tid.clone(),
                     &table_uri,
                 )
-                .infer_error()?;
+                .infer_error()?
+                .with_caller_option_keys(caller_option_keys.unwrap_or_default());
                 let commit_handler: Arc<dyn CommitHandler> =
                     Arc::new(ExternalManifestCommitHandler {
                         external_manifest_store: Arc::new(external_store),
@@ -1265,6 +1275,35 @@ impl Dataset {
             })
     }
 
+    #[getter]
+    fn snapshot_identity(&self) -> Option<String> {
+        self.ds
+            .snapshot_identity()
+            .map(|identity| identity.to_string())
+    }
+
+    #[pyo3(signature = (query, *, index_name = None))]
+    fn fts_global_statistics<'py>(
+        &self,
+        py: Python<'py>,
+        query: PyFullTextQuery,
+        index_name: Option<String>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let dataset = self.ds.clone();
+        let query = FullTextSearchQuery::new_query(query.inner);
+        let statistics = rt()
+            .block_on(Some(py), async move {
+                let mut scanner = dataset.scan();
+                scanner.full_text_search(query)?;
+                if let Some(index_name) = index_name {
+                    scanner.with_fts_index_name(index_name)?;
+                }
+                scanner.fts_global_statistics().await
+            })?
+            .infer_error()?;
+        Ok(PyBytes::new(py, &statistics))
+    }
+
     /// Remap row addresses across compactions still recorded in the
     /// fragment-reuse index. Rows a compaction dropped become null. The index
     /// retains only recent rounds (older ones are pruned as index remap catches
@@ -1316,6 +1355,36 @@ impl Dataset {
             .map(|id| id.and_then(|_| addrs.next().flatten()))
             .collect();
         Ok(PyArrowType(result.to_data()))
+    }
+
+    /// Translate the identifiers a vector index stores into live row ids,
+    /// exactly as a search's hits are translated. An identifier whose row has
+    /// been deleted, or whose fragment is gone, comes back as null, since no
+    /// search reports such a row either. For an index that stores row ids the
+    /// input is returned unchanged.
+    fn vector_index_row_addrs_to_row_ids(
+        &self,
+        py: Python,
+        index_name: String,
+        row_addrs: PyArrowType<ArrayData>,
+    ) -> PyResult<PyArrowType<ArrayData>> {
+        let array = make_array(row_addrs.0);
+        let row_addrs = array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "row addresses must be uint64, got {}",
+                    array.data_type()
+                ))
+            })?;
+        let ids = rt()
+            .block_on(
+                Some(py),
+                vector_index_row_addrs_to_row_ids(self.ds.as_ref(), &index_name, row_addrs.iter()),
+            )?
+            .infer_error()?;
+        Ok(PyArrowType(UInt64Array::from_iter(ids).to_data()))
     }
 
     fn serialized_manifest(&self, py: Python) -> Py<PyAny> {
@@ -1598,14 +1667,7 @@ impl Dataset {
         }
 
         if let Some(fragment_slices) = fragment_slices {
-            let fragment_slices: Vec<FragmentSlice> = fragment_slices
-                .into_iter()
-                .map(|(fragment_id, row_offset, row_count)| FragmentSlice {
-                    fragment_id,
-                    row_offset,
-                    row_count,
-                })
-                .collect();
+            let fragment_slices = crate::scanner::fragment_slices(fragment_slices);
             rt().block_on(
                 Some(self_.py()),
                 scanner.with_fragment_slices(&fragment_slices),
@@ -3038,18 +3100,28 @@ impl Dataset {
         Ok(())
     }
 
-    fn cleanup_frag_reuse_index(&mut self, py: Python<'_>) -> PyResult<()> {
+    #[pyo3(signature = (*, commit_message = None))]
+    fn cleanup_frag_reuse_index(
+        &mut self,
+        py: Python<'_>,
+        commit_message: Option<String>,
+    ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         rt().block_on(
             Some(py),
-            lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut new_self),
+            lance::dataset::index::frag_reuse::cleanup_frag_reuse_index_with_transaction_properties(
+                &mut new_self,
+                props,
+            ),
         )?
         .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
-    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None))]
+    #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None, *, commit_message = None))]
     #[allow(clippy::too_many_arguments)]
     fn create_index(
         &mut self,
@@ -3060,6 +3132,7 @@ impl Dataset {
         train: Option<bool>,
         storage_options: Option<HashMap<String, String>>,
         kwargs: Option<&Bound<PyDict>>,
+        commit_message: Option<String>,
     ) -> PyResult<PyLance<IndexMetadata>> {
         // An external encoder can release Python while it reads a pinned snapshot.
         if let Some(kwargs) = kwargs
@@ -3311,6 +3384,11 @@ impl Dataset {
 
         // Add fragment_ids and index_uuid support
         let has_fragment_ids = fragment_ids.is_some();
+        if has_fragment_ids && commit_message.is_some() {
+            return Err(PyValueError::new_err(
+                "commit_message cannot be set when fragment_ids is provided because fragment-level index builds are uncommitted; pass commit_message to commit_existing_index_segments instead.",
+            ));
+        }
         if let Some(fragment_ids) = fragment_ids {
             builder = builder.fragments(fragment_ids);
         }
@@ -3319,6 +3397,12 @@ impl Dataset {
         }
         if let Some(progress_handler) = progress_handler.as_ref() {
             builder = builder.progress(progress_handler.progress.clone());
+        }
+        if let Some(message) = commit_message {
+            builder = builder.transaction_properties(HashMap::from([(
+                LANCE_COMMIT_MESSAGE_KEY.to_string(),
+                message,
+            )]));
         }
 
         use std::future::IntoFuture;
@@ -3355,27 +3439,39 @@ impl Dataset {
         Ok(PyLance(merged))
     }
 
+    #[pyo3(signature = (index_name, column, segments, *, commit_message = None))]
     fn commit_existing_index_segments(
         &mut self,
         index_name: &str,
         column: &str,
         segments: &Bound<'_, PyAny>,
+        commit_message: Option<String>,
     ) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
         let segments = extract_index_segments(segments)?;
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
         rt().block_on(
             None,
-            new_self.commit_existing_index_segments(index_name, column, segments),
+            new_self.commit_existing_index_segments_with_transaction_properties(
+                index_name, column, segments, props,
+            ),
         )?
         .infer_error()?;
         self.ds = Arc::new(new_self);
         Ok(())
     }
 
-    fn drop_index(&mut self, name: &str) -> PyResult<()> {
+    #[pyo3(signature = (name, *, commit_message = None))]
+    fn drop_index(&mut self, name: &str, commit_message: Option<String>) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
-        rt().block_on(None, new_self.drop_index(name))?
-            .infer_error()?;
+        let props = commit_message
+            .map(|message| HashMap::from([(LANCE_COMMIT_MESSAGE_KEY.to_string(), message)]));
+        rt().block_on(
+            None,
+            new_self.drop_index_with_transaction_properties(name, props),
+        )?
+        .infer_error()?;
         self.ds = Arc::new(new_self);
 
         Ok(())
@@ -3528,21 +3624,13 @@ impl Dataset {
     }
 
     /// Get a snapshot of current IO statistics without resetting counters
-    fn io_stats_snapshot(&self) -> PyResult<IoStats> {
-        let object_store = rt()
-            .block_on(None, self.ds.object_store(None))?
-            .infer_error()?;
-        let stats = object_store.io_stats_snapshot();
-        Ok(IoStats::from_lance(stats))
+    fn io_stats_snapshot(&self) -> IoStats {
+        IoStats::from_lance(self.ds.io_stats_snapshot())
     }
 
     /// Get incremental IO statistics for this dataset
-    fn io_stats_incremental(&self) -> PyResult<IoStats> {
-        let object_store = rt()
-            .block_on(None, self.ds.object_store(None))?
-            .infer_error()?;
-        let stats = object_store.io_stats_incremental();
-        Ok(IoStats::from_lance(stats))
+    fn io_stats_incremental(&self) -> IoStats {
+        IoStats::from_lance(self.ds.io_stats_incremental())
     }
 
     #[staticmethod]
@@ -4401,15 +4489,16 @@ impl Dataset {
                 return Err(PyValueError::new_err("Index has no fields"));
             }
 
-            let schema = self.ds.schema();
-            let field = schema
-                .field_by_id(idx_meta.fields[0])
-                .ok_or_else(|| PyValueError::new_err("Failed to resolve index field"))?;
-            let column_name = &field.name;
+            // A nested column is only found by its full path, not its leaf name.
+            let column = self
+                .ds
+                .schema()
+                .field_path(idx_meta.fields[0])
+                .map_err(|_| PyValueError::new_err("Failed to resolve index field"))?;
 
             let vindex = self
                 .ds
-                .open_vector_index(column_name, &idx_meta.uuid, &NoOpMetricsCollector)
+                .open_vector_index(&column, &idx_meta.uuid, &NoOpMetricsCollector)
                 .await
                 .infer_error()?;
 
@@ -4595,6 +4684,22 @@ impl Dataset {
     /// `maintain_all_indexes` is what distinguishes maintaining every index
     /// the table has from maintaining none: both leave `maintained_indexes`
     /// empty.
+    fn mem_wal_shard_snapshots(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Vec<crate::mem_wal::PyShardSnapshot>> {
+        use lance::dataset::mem_wal::DatasetMemWalExt;
+
+        let ds = self.ds.clone();
+        let snapshots = rt()
+            .block_on(Some(py), async move { ds.mem_wal_shard_snapshots().await })?
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
+        Ok(snapshots
+            .into_iter()
+            .map(|inner| crate::mem_wal::PyShardSnapshot { inner })
+            .collect())
+    }
+
     fn mem_wal_index_details<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         use lance::dataset::mem_wal::DatasetMemWalExt;
 
@@ -5216,7 +5321,7 @@ struct IndexProgressHandler {
 }
 
 fn parse_explicit_ref(reference: Bound<PyAny>) -> PyResult<Ref> {
-    if reference.cast::<PyInt>().is_ok() {
+    if is_version_number(&reference)? {
         Ok(extract_version_number(&reference)?.into())
     } else if let Ok(tag_name) = reference.cast::<PyString>() {
         let tag: &str = &tag_name.to_string_lossy();

@@ -31,12 +31,13 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_encoding::decoder::{FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::{
     CompressiveEncoding, RepDefLayer, compressive_encoding::Compression, page_layout::Layout,
 };
 use lance_file::reader::{FileReader, ReaderProjection};
+use lance_index_core::VECTOR_ROW_ADDR_DOMAIN_VERSION;
 use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_row_ids_async, remap_row_ids_preserving_layout_async,
 };
@@ -45,6 +46,7 @@ use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::IoStats;
 use lance_io::spill::SpillStore;
 use lance_linalg::distance::DistanceType;
+use lance_linalg::distance::l2::F32L2Kernel;
 use lance_select::RowAddrMask;
 use prost::Message;
 use std::{
@@ -825,6 +827,11 @@ pub trait VectorStore: Send + Sync + Sized + Clone {
 
     fn len(&self) -> usize;
 
+    /// Select the pairwise reduction for a temporary build store.
+    fn with_f32_l2(self, _kernel: F32L2Kernel) -> Self {
+        self
+    }
+
     /// Returns true if this graph is empty.
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -841,6 +848,12 @@ pub trait VectorStore: Send + Sync + Sized + Clone {
     /// Borrow row IDs in storage order when they occupy one contiguous buffer.
     /// `None` keeps iterator-based filtering for other storage layouts.
     fn row_ids_slice(&self) -> Option<&[u64]> {
+        None
+    }
+
+    /// Borrow raw float vectors for `IVF_FLAT` canonical cross-ISA scoring.
+    #[doc(hidden)]
+    fn canonical_flat_vectors(&self) -> Option<&arrow_array::FixedSizeListArray> {
         None
     }
 
@@ -865,6 +878,20 @@ pub trait VectorStore: Send + Sync + Sized + Clone {
         _options: DistanceCalculatorOptions,
     ) -> Self::DistanceCalculator<'a> {
         self.dist_calculator(query, dist_q_c)
+    }
+
+    /// Create a cross-ISA bit-identical [DistCalculator] (`CanonicalF32x8NoFma`
+    /// non-FMA portable scalar arithmetic) for deterministic cursor pagination.
+    #[doc(hidden)]
+    fn dist_calculator_canonical_with_scratch<'a>(
+        &'a self,
+        query: ArrayRef,
+        dist_q_c: f32,
+        residual: Option<QueryResidual<'a>>,
+        f32_scratch: &'a mut Vec<f32>,
+        options: DistanceCalculatorOptions,
+    ) -> Self::DistanceCalculator<'a> {
+        self.dist_calculator_with_scratch(query, dist_q_c, residual, f32_scratch, options)
     }
 
     fn dist_calculator_from_id(&self, id: u32) -> Self::DistanceCalculator<'_>;
@@ -1596,10 +1623,106 @@ struct AttachSchemas {
     partition: OnceLock<SchemaRef>,
 }
 
+/// The name a vector index auxiliary file gives its identity column at
+/// `index_version`: [`ROW_ADDR`] from
+/// [`VECTOR_ROW_ADDR_DOMAIN_VERSION`] onward, because a row address is what
+/// such a segment holds, and [`ROW_ID`] below it.
+///
+/// This is the single rule both sides go through: a build picks the column
+/// from the version it will be stamped with, and a reader checks what it
+/// found against the version the manifest declares. The numbers inside are
+/// `u64` either way, so without that check a disagreement would be read as
+/// the wrong numbering system rather than reported.
+pub fn identity_column_for_version(index_version: u32) -> &'static str {
+    if index_version >= VECTOR_ROW_ADDR_DOMAIN_VERSION {
+        ROW_ADDR
+    } else {
+        ROW_ID
+    }
+}
+
+/// The name `schema`'s identity column actually carries, which is what the
+/// storage has to project by. It is the observed name, not the authority on
+/// the domain: [`identity_column_for_version`] is, and a file that disagrees
+/// with the version declaring it is refused when the segment is opened.
+///
+/// Everything above [`IvfQuantizationStorage`] works in terms of [`ROW_ID`]
+/// whichever name the file uses: the storage presents the file's schema with
+/// this column renamed, and every read it issues goes through that schema, so
+/// the batches that come back are named consistently with it.
+pub fn file_identity_column(schema: &lance_core::datatypes::Schema) -> &'static str {
+    if schema.field(ROW_ADDR).is_some() {
+        ROW_ADDR
+    } else {
+        ROW_ID
+    }
+}
+
+/// `batch` with its identity column renamed to [`ROW_ID`]; `batch` itself when
+/// it already uses that name.
+///
+/// The companion of [`schema_with_row_id_identity`] for a reader that decodes
+/// the auxiliary file itself: the decoded batches are named by the file, and
+/// every quantizer storage reads the identity under one name.
+pub fn batch_with_row_id_identity(batch: RecordBatch) -> Result<RecordBatch> {
+    if batch.column_by_name(ROW_ADDR).is_none() {
+        return Ok(batch);
+    }
+    let fields = batch
+        .schema()
+        .fields
+        .iter()
+        .map(|field| {
+            if field.name() == ROW_ADDR {
+                Arc::new(arrow_schema::Field::new(
+                    ROW_ID,
+                    field.data_type().clone(),
+                    field.is_nullable(),
+                ))
+            } else {
+                field.clone()
+            }
+        })
+        .collect::<arrow_schema::Fields>();
+    let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata.clone(),
+    ));
+    Ok(RecordBatch::try_new(schema, batch.columns().to_vec())?)
+}
+
+/// `schema` with its identity column renamed to [`ROW_ID`]; `schema` itself
+/// when it already uses that name.
+///
+/// Public because a few readers decode the auxiliary file without going
+/// through [`IvfQuantizationStorage`] -- prewarm reads partition windows
+/// straight off the reader -- and the batches they produce have to be named
+/// the way every quantizer storage expects whichever name the file uses.
+pub fn schema_with_row_id_identity(
+    schema: &Arc<lance_core::datatypes::Schema>,
+) -> Arc<lance_core::datatypes::Schema> {
+    if file_identity_column(schema) == ROW_ID {
+        return schema.clone();
+    }
+    let mut renamed = schema.as_ref().clone();
+    for field in renamed.fields.iter_mut() {
+        if field.name == ROW_ADDR {
+            field.name = ROW_ID.to_string();
+        }
+    }
+    Arc::new(renamed)
+}
+
 /// Loader to load partitioned PQ storage from disk.
 #[derive(Debug)]
 pub struct IvfQuantizationStorage<Q: Quantization> {
     reader: FileReader,
+    /// The reader's schema with its identity column renamed to [`ROW_ID`];
+    /// see [`file_identity_column`]. Every projection this storage builds
+    /// resolves against this rather than against the reader, so one name
+    /// reaches the quantizer storages, the caches and the remappers whichever
+    /// name the file itself uses.
+    file_schema: Arc<lance_core::datatypes::Schema>,
 
     distance_type: DistanceType,
     quantizer: Option<Quantizer>,
@@ -1893,6 +2016,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         };
 
         Ok(Self {
+            file_schema: schema_with_row_id_identity(reader.schema()),
             reader,
             distance_type,
             quantizer,
@@ -1950,6 +2074,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             None
         };
         Self {
+            file_schema: schema_with_row_id_identity(reader.schema()),
             reader,
             distance_type,
             quantizer,
@@ -2045,7 +2170,12 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             return Ok(());
         }
         self.resident_columns
-            .get_or_load(&self.reader, io_stats, ResidentLoadTrigger::Open)
+            .get_or_load(
+                &self.reader,
+                self.file_schema(),
+                io_stats,
+                ResidentLoadTrigger::Open,
+            )
             .await
             .map(|_| ())
     }
@@ -2134,6 +2264,29 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
 
     pub fn reader(&self) -> &FileReader {
         &self.reader
+    }
+
+    /// Stream rows `range` of the auxiliary file in batches of `batch_size`,
+    /// every column named by [`Self::file_schema`].
+    ///
+    /// Reading through [`Self::reader`] directly yields the identity column
+    /// under the file's own name, which a row-address-domain file spells
+    /// `_rowaddr`; everything downstream of this storage looks for `_rowid`.
+    pub async fn read_range_stream(
+        &self,
+        range: Range<usize>,
+        batch_size: u32,
+        batch_readahead: u32,
+    ) -> Result<std::pin::Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
+        self.reader
+            .read_stream_projected(
+                ReadBatchParams::Range(range),
+                batch_size,
+                batch_readahead,
+                self.whole_file_projection(),
+                FilterExpression::no_filter(),
+            )
+            .await
     }
 
     pub fn ivf(&self) -> &IvfModel {
@@ -2234,7 +2387,24 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
 
     /// The file schema, including the metadata needed to construct its storage.
     pub fn schema(&self) -> SchemaRef {
-        Arc::new(self.reader.schema().as_ref().into())
+        Arc::new(self.file_schema().as_ref().into())
+    }
+
+    /// The file's schema with its identity column renamed to [`ROW_ID`]; see
+    /// [`file_identity_column`]. Everything this storage reads is projected
+    /// through it, so the whole crate sees one name.
+    pub fn file_schema(&self) -> &Arc<lance_core::datatypes::Schema> {
+        &self.file_schema
+    }
+
+    /// Every column of the file, named by [`Self::file_schema`]. A read of
+    /// the whole file goes through this instead of the reader's own default
+    /// projection, which is named by the file.
+    fn whole_file_projection(&self) -> ReaderProjection {
+        lance_file::versions::reader_projection_from_whole_schema(
+            self.file_schema(),
+            self.reader.metadata().version(),
+        )
     }
 
     /// Get the number of partitions in the storage.
@@ -2501,11 +2671,14 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
                 .await?
         } else {
             let reader = self.file_reader(io_stats, None);
+            // Projected rather than read whole, so the batch is named by
+            // `file_schema` and not by the file's own identity column.
             let batches = reader
-                .read_stream(
+                .read_stream_projected(
                     ReadBatchParams::Range(range),
                     u32::MAX,
                     1,
+                    self.whole_file_projection(),
                     FilterExpression::no_filter(),
                 )
                 .await?
@@ -2540,7 +2713,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
         lance_file::versions::reader_projection_from_column_names(
             self.reader.metadata().version(),
-            self.reader.schema(),
+            self.file_schema(),
             &columns,
         )
     }
@@ -2845,7 +3018,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
                 .schema()
                 .field(RABIT_BLOCKED_EX_CODE_COLUMN)
                 .is_some()
-            && self.reader.schema().field(ERROR_FACTORS_COLUMN).is_some()
+            && self.file_schema().field(ERROR_FACTORS_COLUMN).is_some()
     }
 
     /// Project a real plane of this file, without inventing a native low plane.
@@ -3034,7 +3207,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         let build = || -> Result<SchemaRef> {
             let projection = lance_file::versions::reader_projection_from_column_names(
                 self.reader.metadata().version(),
-                self.reader.schema(),
+                self.file_schema(),
                 self.rabit_plane_columns(plane)?,
             )?;
             Ok(Arc::new(arrow_schema::Schema::from(
@@ -3491,7 +3664,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
     fn read_projection(&self, columns: &[&str]) -> Result<(ReaderProjection, SchemaRef)> {
         let projection = lance_file::versions::reader_projection_from_column_names(
             self.reader.metadata().version(),
-            self.reader.schema(),
+            self.file_schema(),
             columns,
         )?;
         let schema = Arc::new(arrow_schema::Schema::from(projection.schema.as_ref()));
@@ -3562,7 +3735,12 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             return Ok(None);
         }
         self.resident_columns
-            .get_or_load(&self.reader, io_stats, ResidentLoadTrigger::Read)
+            .get_or_load(
+                &self.reader,
+                self.file_schema(),
+                io_stats,
+                ResidentLoadTrigger::Read,
+            )
             .await
             .map(Some)
     }
@@ -3601,7 +3779,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         } else {
             let projection = lance_file::versions::reader_projection_from_column_names(
                 self.reader.metadata().version(),
-                self.reader.schema(),
+                self.file_schema(),
                 &file_columns,
             )?;
             let file_schema = Arc::new(arrow_schema::Schema::from(projection.schema.as_ref()));
@@ -3665,7 +3843,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
     ) -> Result<RecordBatch> {
         let projection = lance_file::versions::reader_projection_from_column_names(
             self.reader.version(),
-            self.reader.schema(),
+            self.file_schema(),
             columns,
         )?;
         let schema = Arc::new(projection.schema.as_ref().into());
@@ -3685,18 +3863,21 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
     }
 
     async fn read_vector_range(&self, range: std::ops::Range<usize>) -> Result<RecordBatch> {
+        // Projected rather than read whole, so the batch is named by
+        // `file_schema` and not by the file's own identity column.
         let batches = self
             .reader
-            .read_stream(
+            .read_stream_projected(
                 ReadBatchParams::Range(range),
                 u32::MAX,
                 1,
+                self.whole_file_projection(),
                 FilterExpression::no_filter(),
             )
             .await?
             .try_collect::<Vec<_>>()
             .await?;
-        let schema = Arc::new(self.reader.schema().as_ref().into());
+        let schema = Arc::new(self.file_schema().as_ref().into());
         Ok(concat_batches(&schema, batches.iter())?)
     }
 
@@ -3836,7 +4017,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
             })
             .await;
         }
-        let schema = arrow_schema::Schema::from(self.reader.schema().as_ref());
+        let schema = arrow_schema::Schema::from(self.file_schema().as_ref());
         let code_index = schema.index_of(column)?;
         let code_nullable = schema.field(code_index).is_nullable();
         let code_bytes = match schema.field(code_index).data_type() {

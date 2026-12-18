@@ -219,7 +219,7 @@ async fn commit_artifacts_reclaimed_only_on_confirmed_not_published() {
     let store = table.state.object_store.clone();
     let base = table.state.base.clone();
 
-    // 1. Confirmed NotPublished (e.g. CompositeOperation without opt-in): reclaims data & index dir.
+    // 1. Confirmed NotPublished (e.g. CompositeOperation without opt-in): reclaims data, patch, deletion & index dir.
     let transaction = append_transaction(&table, "early-reject.lance", &[1, 2]).await;
     let Operation::Append { fragments } = &transaction.operation else {
         unreachable!()
@@ -228,14 +228,25 @@ async fn commit_artifacts_reclaimed_only_on_confirmed_not_published() {
         .clone()
         .join("data")
         .join(fragments[0].files[0].path.as_str());
+    let mut patch_file = fragments[0].files[0].clone();
+    patch_file.path = "early-patch.lance".to_string();
+    let patch_path = base.clone().join("data").join("early-patch.lance");
+    store.put(&patch_path, b"patch-bytes").await.unwrap();
+    let del_rel = "_deletions/0-1-99.arrow".to_string();
+    let del_path = base.clone().join("_deletions").join("0-1-99.arrow");
+    store.put(&del_path, b"del-bytes").await.unwrap();
     let idx_dir = table.indices_dir().join(Uuid::new_v4().to_string());
     let idx_file = idx_dir.clone().join("index.idx");
     store.put(&idx_file, b"index-bytes").await.unwrap();
     assert!(store.exists(&data_path).await.unwrap());
+    assert!(store.exists(&patch_path).await.unwrap());
+    assert!(store.exists(&del_path).await.unwrap());
     assert!(store.exists(&idx_file).await.unwrap());
 
     let artifacts = CommitArtifacts::new()
         .with_data_fragments(fragments.clone())
+        .with_data_files(vec![patch_file])
+        .with_deletion_files(vec![del_rel])
         .with_minted_index_dirs(vec![idx_dir.clone()]);
     let composite_reject = Transaction::new(
         table.version_id(),
@@ -249,6 +260,8 @@ async fn commit_artifacts_reclaimed_only_on_confirmed_not_published() {
         .expect_err("unopted composite operation must fail");
     assert!(matches!(err, Error::NotSupported { .. }), "{err}");
     assert!(!store.exists(&data_path).await.unwrap());
+    assert!(!store.exists(&patch_path).await.unwrap());
+    assert!(!store.exists(&del_path).await.unwrap());
     assert!(!store.exists(&idx_file).await.unwrap());
 
     // 2. Timeout / Unknown outcome: artifacts must NOT be deleted.
@@ -379,4 +392,143 @@ async fn detached_commit_reports_manifest_publication() {
         publication,
         ManifestPublication::Published(committed.version_id())
     );
+}
+
+#[tokio::test]
+async fn execute_with_decision_shares_retry_budget_across_pinned_and_rebaseable() {
+    use crate::commit::{CommitDecision, PreparedCommit};
+    use std::sync::atomic::AtomicBool;
+
+    // With max_retries=2 (budget=3): 1 pinned conflict leaves 2 attempts (1 initial + 1 retry)
+    // for the subsequent Rebaseable decision. Injecting 2 conflicts must exhaust after 2
+    // publication attempts on the Rebaseable commit (3 total), not 3.
+    let table = test_commit_table(2, 1).await;
+    let raced = Arc::new(AtomicBool::new(false));
+    let decisions = Arc::new(AtomicU32::new(0));
+    let rebase_handler = Arc::new(ConflictHandler {
+        conflicts: 2,
+        ..Default::default()
+    });
+    let err = Box::pin(
+        CommitBuilder::new(Arc::new(table.clone()))
+            .with_commit_handler(rebase_handler.clone())
+            .with_max_retries(2)
+            .execute_with_decision(|current| {
+                let decision = decisions.fetch_add(1, Ordering::SeqCst) + 1;
+                let raced = raced.clone();
+                async move {
+                    if decision == 1 && !raced.swap(true, Ordering::SeqCst) {
+                        let concurrent =
+                            append_transaction(&current, "racer-budget.lance", &[9]).await;
+                        CommitBuilder::new(Arc::new(current.clone()))
+                            .execute(concurrent)
+                            .await
+                            .unwrap();
+                        let pinned =
+                            append_transaction(&current, "pinned-budget.lance", &[10]).await;
+                        return Ok(CommitDecision::PinnedToReadVersion(PreparedCommit::new(
+                            pinned,
+                        )));
+                    }
+                    let rebaseable =
+                        append_transaction(&current, "rebaseable-budget.lance", &[11]).await;
+                    Ok(CommitDecision::Rebaseable(PreparedCommit::new(rebaseable)))
+                }
+            }),
+    )
+    .await
+    .expect_err("2 conflicts on the remaining 1-retry rebaseable budget must fail");
+    assert!(matches!(err, Error::CommitConflict { .. }), "{err}");
+    assert!(err.to_string().contains("after 1 retries"), "{err}");
+    assert_eq!(decisions.load(Ordering::SeqCst), 2);
+    // Pinned attempt does not reach commit_handler (fails in pre-check), so handler sees
+    // only the 2 rebaseable attempts (1 initial + 1 retry).
+    assert_eq!(rebase_handler.attempts.load(Ordering::SeqCst), 2);
+
+    // With max_retries=0 (budget=1): a single pinned conflict fails immediately without retry.
+    let table_zero = test_commit_table(2, 1).await;
+    let zero_decisions = Arc::new(AtomicU32::new(0));
+    let err = Box::pin(
+        CommitBuilder::new(Arc::new(table_zero))
+            .with_max_retries(0)
+            .execute_with_decision(|current| {
+                zero_decisions.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let concurrent = append_transaction(&current, "racer-zero.lance", &[1]).await;
+                    CommitBuilder::new(Arc::new(current.clone()))
+                        .execute(concurrent)
+                        .await
+                        .unwrap();
+                    let pinned = append_transaction(&current, "pinned-zero.lance", &[2]).await;
+                    Ok(CommitDecision::PinnedToReadVersion(PreparedCommit::new(
+                        pinned,
+                    )))
+                }
+            }),
+    )
+    .await
+    .expect_err("max_retries=0 must not retry after a pinned conflict");
+    assert!(crate::commit::ConcurrentVersion::caused(&err), "{err}");
+    assert_eq!(zero_decisions.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn execute_with_decision_final_attempt_overwrite_rebases() {
+    use crate::commit::{CommitDecision, PreparedCommit};
+    use std::sync::atomic::AtomicBool;
+
+    let table = test_commit_table(2, 1).await;
+    let initial_version = table.version_id();
+    let raced_first = Arc::new(AtomicBool::new(false));
+    let decisions = Arc::new(AtomicU32::new(0));
+
+    // Caller configures non-strict max_retries=1 (budget=2). Attempt 1 hits a pinned
+    // conflict; attempt 2 is the final attempt (remaining_retries=0) and returns a
+    // Rebaseable Overwrite while another concurrent commit lands. It must rebase and
+    // commit instead of silently flipping into strict_overwrite mode.
+    let committed = Box::pin(
+        CommitBuilder::new(Arc::new(table.clone()))
+            .with_max_retries(1)
+            .execute_with_decision(|current| {
+                let decision = decisions.fetch_add(1, Ordering::SeqCst) + 1;
+                let raced_first = raced_first.clone();
+                async move {
+                    if decision == 1 && !raced_first.swap(true, Ordering::SeqCst) {
+                        let concurrent = append_transaction(&current, "racer1.lance", &[9]).await;
+                        CommitBuilder::new(Arc::new(current.clone()))
+                            .execute(concurrent)
+                            .await
+                            .unwrap();
+                        let pinned = append_transaction(&current, "pinned-ow.lance", &[10]).await;
+                        return Ok(CommitDecision::PinnedToReadVersion(PreparedCommit::new(
+                            pinned,
+                        )));
+                    }
+                    // Land another concurrent commit while deciding so the final-attempt
+                    // Overwrite must rebase onto it.
+                    let concurrent = append_transaction(&current, "racer2.lance", &[11]).await;
+                    CommitBuilder::new(Arc::new(current.clone()))
+                        .execute(concurrent)
+                        .await
+                        .unwrap();
+                    let overwrite = Transaction::new(
+                        current.version_id(),
+                        Operation::Overwrite {
+                            fragments: vec![],
+                            schema: current.schema().clone(),
+                            config_upsert_values: None,
+                            initial_bases: None,
+                        },
+                        None,
+                    );
+                    Ok(CommitDecision::Rebaseable(PreparedCommit::new(overwrite)))
+                }
+            }),
+    )
+    .await
+    .expect("final-attempt rebaseable overwrite must rebase when caller set max_retries > 0");
+
+    assert_eq!(decisions.load(Ordering::SeqCst), 2);
+    assert_eq!(committed.version_id(), initial_version + 3);
+    assert_eq!(committed.count_fragments(), 0);
 }

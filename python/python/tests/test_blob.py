@@ -13,6 +13,7 @@ import sys
 import tarfile
 import textwrap
 import threading
+import tracemalloc
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -293,10 +294,12 @@ def test_blob_read_from_binary():
 def test_blob_read_from_binary_with_nulls():
     for blob_type in [pa.binary(), pa.large_binary()]:
         values = pa.array([b"foo", None, b""], type=blob_type)
-        files = list(BlobColumn(values))
-        assert files[1] is None
-        assert files[0].read() == b"foo"
-        assert files[2].read() == b""
+        files = iter(BlobColumn(values))
+        assert next(files).read() == b"foo"
+        missing, empty = files
+        assert missing is None
+        assert empty.read() == b""
+        assert list(files) == []
 
 
 def test_blob_reject_invalid_col():
@@ -1226,11 +1229,12 @@ def test_blob_file_negative_seek_does_not_move_cursor(dataset_with_blobs):
     assert blob.tell() == 2
 
 
-def test_blob_file_read_past_eof_leaves_cursor(dataset_with_blobs):
+@pytest.mark.parametrize(("method", "size"), [("read", -1), ("read", 4), ("read1", 4)])
+def test_blob_file_read_past_eof_leaves_cursor(dataset_with_blobs, method, size):
     with dataset_with_blobs.take_blobs("blobs", indices=[1])[0] as blob:
         past_eof = blob.size() + 1
         assert blob.seek(past_eof) == past_eof
-        assert blob.read() == b""
+        assert getattr(blob, method)(size) == b""
         assert blob.tell() == past_eof
 
 
@@ -1352,6 +1356,42 @@ def test_blob_file_read_middle(tmp_path, dataset_with_blobs):
         assert f.read(1) == b"b"
         assert f.read(1) == b"a"
         assert f.read(1) == b"r"
+
+
+@pytest.mark.parametrize("method", ["read", "read1"])
+def test_blob_file_sized_read_allocates_for_returned_bytes(tmp_path, method):
+    payload = b"0123456789"
+    ds = lance.write_dataset(
+        _complete_blob_table([0], [payload]),
+        tmp_path / "short_read",
+        data_storage_version="2.2",
+    )
+    with ds.take_blobs("blob", indices=[0])[0] as blob:
+        blob.seek(2)
+        read = getattr(blob, method)
+        tracemalloc.start()
+        try:
+            data = read(8 * 1024 * 1024)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert data == payload[2:]
+        assert blob.tell() == len(payload)
+        assert peak < 1024 * 1024
+
+
+def test_blob_file_sized_read_retries_short_reads(monkeypatch):
+    inner = _CountingBlobInner(b"abcdefg")
+    read_up_to = inner._read_up_to
+    monkeypatch.setattr(inner, "_read_up_to", lambda size: read_up_to(min(size, 2)))
+    with BlobFile(inner, buffer_size=0) as blob:
+        assert blob.read1(4) == b"ab"
+        assert blob.tell() == 2
+        assert blob.read(4) == b"cdef"
+        assert blob.tell() == 6
+        assert blob.read(4) == b"g"
+        assert blob.tell() == 7
 
 
 def test_blob_file_buffer_size_configures_inner():
@@ -1507,12 +1547,14 @@ def test_blob_file_readinto_readonly_does_not_advance_cursor():
     assert inner.read_sizes == []
 
 
-def test_blob_file_empty_read_after_close_raises():
-    blob = BlobFile(_CountingBlobInner(b"abcdef"), buffer_size=0)
+def test_blob_file_read_after_close_raises(dataset_with_blobs):
+    blob = dataset_with_blobs.take_blobs("blobs", indices=[1])[0]
     blob.close()
 
-    with pytest.raises(ValueError, match="read of closed file"):
-        blob.read(0)
+    for read in (blob.read, blob.read1):
+        for size in (0, 1):
+            with pytest.raises(ValueError, match="read of closed file"):
+                read(size)
     with pytest.raises(ValueError, match="readinto of closed file"):
         blob.readinto(bytearray())
 
@@ -1582,11 +1624,13 @@ def test_scan_blob(tmp_path, dataset_with_blobs):
 
 
 def test_blob_extension_write_inline(tmp_path):
-    table = pa.table({"blob": lance.blob_array([b"foo", b"bar"])})
+    batch = pa.record_batch([pa.array([1, 2])], names=["feature"])
+    table = pa.table({"blob": lance.blob_array([b"foo", batch.serialize()])})
     ds = lance.write_dataset(
         table,
         tmp_path / "test_ds_v2",
         data_storage_version="2.2",
+        max_rows_per_file=1,
     )
 
     desc = ds.to_table(columns=["blob"]).column("blob").chunk(0)
@@ -1595,6 +1639,8 @@ def test_blob_extension_write_inline(tmp_path):
     blobs = ds.take_blobs("blob", indices=[0, 1])
     with blobs[0] as f:
         assert f.read() == b"foo"
+    with blobs[1] as f:
+        assert pa.ipc.read_record_batch(f, batch.schema) == batch
 
 
 def test_complete_blob_schema_survives_create(tmp_path):
@@ -1677,6 +1723,25 @@ def test_complete_blob_rows_reject_invalid_ranges(tmp_path, use_uri, position, s
             data_storage_version="2.2",
             allow_external_blob_outside_bases=True,
         )
+
+
+def test_mem_wal_rejects_overflowing_blob_range_before_freeze(tmp_path):
+    ds = lance.write_dataset(
+        _complete_blob_table([0], [b"base"]),
+        tmp_path / "ds",
+        data_storage_version="2.2",
+    )
+    ds.initialize_mem_wal()
+    uri = (tmp_path / "source.bin").as_uri()
+    invalid = Blob.from_uri(uri, position=2**64 - 1, size=1)
+    with ds.mem_wal_writer(str(uuid.uuid4()), max_memtable_rows=2) as writer:
+        writer.put(_complete_blob_table([1], [b"pending"]))
+        generation = writer.memtable_stats()["generation"]
+        with pytest.raises(OSError, match="range overflows u64"):
+            writer.put(_complete_blob_table([2, 3], [b"data", invalid]))
+        assert writer.memtable_stats()["generation"] == generation
+        valid = Blob.from_uri(uri, position=2**64 - 2, size=1)
+        writer.put(_complete_blob_table([2], [valid]))
 
 
 @pytest.mark.parametrize("mode", ["reference", "ingest"])
@@ -3404,6 +3469,7 @@ def _lazy_blob_values(dataset):
     [
         pytest.param([b"", b"payload", None], False, id="leading_empty"),
         pytest.param([b"", b"", b""], False, id="all_empty"),
+        pytest.param([None, None, None], False, id="all_null"),
         pytest.param(
             [b"payload", b"", None, b"tail", b""],
             False,
@@ -3423,6 +3489,7 @@ def test_blob_v2_lazy_preserves_empty_and_null(tmp_path, values, has_sidecar):
         pa.Table.from_arrays([lance.blob_array(values)], schema=schema),
         dataset_path,
         data_storage_version="2.2",
+        max_rows_per_file=2,
     )
 
     descriptions = dataset.to_table(columns=["blob"]).column("blob").to_pylist()
@@ -4132,14 +4199,18 @@ class _CountingBlobInner:
     def read_ranges(self, ranges: list[tuple[int, int]]) -> list[bytes]:
         return [self.read_range(offset, length) for offset, length in ranges]
 
-    def read_into(self, b: bytearray) -> int:
+    def _read_up_to(self, size: int) -> bytes:
         if self._pos >= len(self._payload):
-            return 0
-        bytes_read = min(len(b), len(self._payload) - self._pos)
-        self.read_sizes.append(bytes_read)
-        b[:bytes_read] = self._payload[self._pos : self._pos + bytes_read]
-        self._pos += bytes_read
-        return bytes_read
+            return b""
+        data = self._payload[self._pos : self._pos + size]
+        self.read_sizes.append(len(data))
+        self._pos += len(data)
+        return data
+
+    def read_into(self, b: bytearray) -> int:
+        data = self._read_up_to(len(b))
+        b[: len(data)] = data
+        return len(data)
 
 
 def _read_in_8k_chunks(blob: BlobFile) -> bytes:

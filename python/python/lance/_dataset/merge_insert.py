@@ -40,13 +40,18 @@ def _type_contains_blob_v2(data_type: pa.DataType) -> bool:
     return False
 
 
-def _is_native_dataset_source(data_obj: ReaderLike) -> bool:
+def _is_native_dataset_source(
+    data_obj: ReaderLike, schema: Optional[pa.Schema] = None
+) -> bool:
     """Whether a merge can use the Lance dataset handle without a Python scanner."""
     # Local import: ``lance.dataset`` imports this module.
     from ..dataset import LanceDataset
 
+    # The native handle reads the source as stored, so a requested schema
+    # needs the scanner path, which casts the source to it.
     return (
-        type(data_obj) is LanceDataset
+        schema is None
+        and type(data_obj) is LanceDataset
         and not data_obj._default_scan_options
         and not any(_type_contains_blob_v2(field.type) for field in data_obj._ds.schema)
     )
@@ -176,7 +181,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         Keep external source files unchanged until the operation finishes.
         Sources without a repeatability contract retain the replay buffer.
         """
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super(MergeInsertBuilder, self).execute_dataset(data_obj._ds)
         source = _coerce_source(data_obj, schema)
         if source.mode == "replayable":
@@ -209,7 +214,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             The schema of the data.  This only needs to be supplied whenever the data
             source is some kind of generator.
         """
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super(MergeInsertBuilder, self).execute_uncommitted_dataset(
                 data_obj._ds
             )
@@ -634,7 +639,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         - task_wait_time: time spent waiting for scheduled I/O
         - decode_time: time spent decoding, summed over concurrent decode tasks
         """  # noqa: E501
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super(MergeInsertBuilder, self).analyze_plan_dataset(data_obj._ds)
         source = _coerce_source(data_obj, schema)
         if source.mode == "replayable":
@@ -693,7 +698,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> ds.count_rows()
         2
         """
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super()._analyze_plan_report_dataset(data_obj._ds)
         source = _coerce_source(data_obj, schema)
         if source.mode == "replayable":

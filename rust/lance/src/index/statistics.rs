@@ -532,6 +532,11 @@ pub(super) async fn serialize_regular_index_statistics(
             "minor_version": metadata.minor_version,
             "current_minor_version": current_minor_version(metadata),
             "behind": behind,
+            // Which numbering system this segment's stored identifiers are in.
+            // A caller that reads them directly -- `read_index_partition`, say
+            // -- needs it to know whether to translate before reporting a row
+            // id or taking a row.
+            "results_are_row_addrs": metadata.results_are_row_addrs(),
         }));
         indices_stats.push(statistics.statistics);
     }

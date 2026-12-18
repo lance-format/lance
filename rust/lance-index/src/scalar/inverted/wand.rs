@@ -59,6 +59,7 @@ pub(super) use posting::{
 };
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
+use bulk_conjunction::MAX_WINDOW_GROUP_MEMBERS;
 pub use collector::SearchAfterConfig;
 use collector::TopKCollector;
 
@@ -256,6 +257,16 @@ struct AndWindowStats {
     groups_read_for_a_split: usize,
     // Bulk windows a group's split skipped for want of an essential document.
     group_windows_without_essential: usize,
+    // Members a group window moved to the shared documents instead of reading.
+    group_members_probed: usize,
+    // Members a group window's split left unread, summed over the windows.
+    group_members_non_essential: usize,
+    // Documents a group window's pass B took up.
+    group_window_documents: usize,
+    // Group windows under a floor that skipped the split test, and how many
+    // had when the first window split.
+    group_windows_split_test_skipped: usize,
+    split_tests_skipped_before_a_split: Option<usize>,
     // Bulk windows a group's union ended early at one block's worth.
     group_union_cuts: usize,
     // Bulk windows under a floor merged without the frequency prune.
@@ -778,20 +789,35 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // Top-k conjunctions (AND and phrase) over compressed lists use the
         // bulk path: the same block-max window pruning, but candidates come
         // from a slice-level merge over decompressed blocks instead of per-doc
-        // `next()` leapfrogging through boxed iterators. An AND may hold one
-        // same-position group of two members beside other clauses (an
-        // identifier and its subword under `preserve_original`, or a fuzzy
+        // `next()` leapfrogging through boxed iterators. An AND or a phrase
+        // may hold one same-position group of two members beside other clauses
+        // (an identifier and its subword under `preserve_original`, or a fuzzy
         // term with two expansions), which the bulk path reads through its
         // members.
+        // An AND of same-position groups only, such as fuzzy terms or
+        // identifiers under `preserve_original`, streams each group's members
+        // into a window accumulator instead. Its window skip rejects only
+        // documents the per-document rule rejects when no member weighs below
+        // zero (an idf from drifted statistics can).
+        let is_group_window = self.operator == Operator::And
+            && params.phrase_slop.is_none()
+            && self.lead.len() >= 2
+            && self.lead.iter().all(|posting| {
+                posting.is_compressed()
+                    && (2..=MAX_WINDOW_GROUP_MEMBERS).contains(&posting.group_members().len())
+                    && (posting.group_members().iter()).all(|member| member.query_weight >= 0.0)
+            });
         if self.operator == Operator::And
             && !self.lead.is_empty()
             && self.lead.iter().all(|posting| {
                 posting.is_compressed()
-                    && (!posting.has_grouped_terms() || posting.group_members().len() == 2)
+                    && (!posting.has_grouped_terms()
+                        || posting.group_members().len() == 2
+                        || is_group_window)
             })
             && (!self.has_grouped_terms
-                || (params.phrase_slop.is_none()
-                    && self.lead.len() >= 2
+                || is_group_window
+                || (self.lead.len() >= 2
                     && self
                         .lead
                         .iter()
@@ -811,6 +837,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             #[cfg(test)]
             {
                 self.bulk_and_searches += 1;
+            }
+            if is_group_window {
+                return self.and_group_window_search(params, metrics);
             }
             return self.and_bulk_search(params, metrics);
         }

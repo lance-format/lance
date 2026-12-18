@@ -4,7 +4,9 @@
 //! Branch retention and cascaded cleanup.
 
 use super::expiry::VersionExpiry;
-use super::inspection::{is_removed_detached_version, read_listed_manifest};
+use super::inspection::{
+    ManifestBudget, is_removed_detached_version, needs_full_index_metadata, read_listed_manifest,
+};
 use super::locations::remove_prefix;
 use super::{CleanupAction, CleanupInspection, CleanupOperation, CleanupTask, DeleteExecution};
 use crate::Dataset;
@@ -19,11 +21,19 @@ use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::read_manifest;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
+
+pub(super) async fn checkout(dataset: &Dataset, name: &str) -> Result<Dataset> {
+    let table = dataset
+        .table_view()
+        .checkout_branch_with_manifest_observer(name, super::telemetry::record_manifest_open)
+        .await?;
+    Ok(Dataset::from_table(table, dataset.session()))
+}
 
 pub(super) fn cascade_branch_task<'a>(
     mut operation: CleanupOperation<'a>,
@@ -31,6 +41,7 @@ pub(super) fn cascade_branch_task<'a>(
     ignored_manifests: super::ManifestPlan,
     delete_execution: Option<Arc<DeleteExecution>>,
     managed_scan_permits: Option<Arc<Semaphore>>,
+    manifest_budget: Option<Arc<ManifestBudget>>,
 ) -> Result<CleanupTask<'a>> {
     operation.policy.clean_referenced_branches = false;
     operation.policy.error_if_tagged_old_versions = false;
@@ -45,6 +56,7 @@ pub(super) fn cascade_branch_task<'a>(
         false,
         delete_execution,
         managed_scan_permits,
+        manifest_budget,
     )
 }
 
@@ -59,11 +71,24 @@ impl<'a> CleanupTask<'a> {
         &self,
         branches: &[(String, u64)],
         expiry: &VersionExpiry,
+        captured: Option<&[ManifestLocation]>,
     ) -> Result<HashSet<u64>> {
-        let source_versions: HashSet<_> = branches.iter().map(|(_, version)| *version).collect();
+        let mut sources: HashMap<_, _> = branches
+            .iter()
+            .map(|(_, version)| (*version, None))
+            .collect();
+        if let Some(locations) = captured
+            && !sources.is_empty()
+        {
+            for location in locations {
+                if let Some(source) = sources.get_mut(&location.version) {
+                    *source = Some(location);
+                }
+            }
+        }
         let state = &self.dataset.table_state;
         Ok(
-            try_join_all(source_versions.into_iter().map(|version| async move {
+            try_join_all(sources.into_iter().map(|(version, source)| async move {
                 // A version-only policy decides expiry from the version number
                 // alone, so the read survives only for its side effects: the
                 // location stat and the manifest read surface a persistent
@@ -75,7 +100,17 @@ impl<'a> CleanupTask<'a> {
                 if !self.policy.clean_referenced_branches && expiry.is_old_by_version(version) {
                     return Ok(Some(version));
                 }
-                let manifest = if version == self.dataset.manifest.version {
+                // Only absence from the captured inventory proves a distributed
+                // source is gone. A failed read must abort before any cascade.
+                let manifest = if captured.is_some() {
+                    let Some(location) = source else {
+                        return Ok(Some(version));
+                    };
+                    super::telemetry::record_manifest_open();
+                    read_manifest(&state.object_store, &location.path, location.size)
+                        .await
+                        .map(Arc::new)
+                } else if version == self.dataset.manifest.version {
                     Ok(self.dataset.manifest.clone())
                 } else {
                     async {
@@ -102,7 +137,7 @@ impl<'a> CleanupTask<'a> {
                             .is_old(manifest.version, manifest.timestamp())
                             .then_some(version))
                     }
-                    Err(error) if error.is_not_found() => Ok(Some(version)),
+                    Err(error) if captured.is_none() && error.is_not_found() => Ok(Some(version)),
                     Err(error) => Err(error),
                 }
             }))
@@ -222,7 +257,7 @@ impl<'a> CleanupTask<'a> {
             .collect())
     }
 
-    async fn process_branch_referenced_manifests(
+    pub(super) async fn process_branch_referenced_manifests(
         &self,
         branch_root: &Path,
         location: ManifestLocation,
@@ -235,11 +270,15 @@ impl<'a> CleanupTask<'a> {
             location,
             branch_root,
             inspect_lineage,
+            None,
         )
         .await;
-        let (manifest, indexes) = match manifest_and_indexes {
+        let (manifest, indexes, _) = match manifest_and_indexes {
             Ok(manifest_and_indexes) => manifest_and_indexes,
-            Err(error) if is_removed_detached_version(&location, branch_root, &error) => {
+            Err(error)
+                if !matches!(self.action, CleanupAction::DistributedScan)
+                    && is_removed_detached_version(&location, branch_root, &error) =>
+            {
                 debug!(target: "lance::dataset::cleanup",
                     manifest_version = location.version,
                     manifest_path = %location.path,
@@ -278,10 +317,14 @@ impl<'a> CleanupTask<'a> {
         // parent row maps invisibly.
         let mut branch_parent_map_ids: Vec<String> = Vec::new();
         let mut fri_unresolvable = false;
-        for index in indexes.iter() {
-            if index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME
-                && index.index_version != 0
-            {
+        for entry in indexes.iter() {
+            if needs_full_index_metadata(&entry.summary) {
+                let index = entry.metadata.as_ref().ok_or_else(|| {
+                    Error::internal(format!(
+                        "selective index read did not decode fragment reuse entry {}",
+                        entry.summary.uuid
+                    ))
+                })?;
                 match self
                     .branch_frag_reuse_parent_map_ids(
                         branch_root,
@@ -294,7 +337,7 @@ impl<'a> CleanupTask<'a> {
                     Ok(map_ids) => branch_parent_map_ids.extend(map_ids),
                     Err(error) if is_detached_version(manifest.version) && error.is_not_found() => {
                         warn!(target: "lance::dataset::cleanup",
-                            entry_uuid = %index.uuid,
+                            entry_uuid = %entry.summary.uuid,
                             error = %error,
                             "Skipping a fragment reuse index entry of a branch's detached \
                              version whose content is missing"
@@ -302,7 +345,7 @@ impl<'a> CleanupTask<'a> {
                     }
                     Err(error) => {
                         warn!(target: "lance::dataset::cleanup",
-                            entry_uuid = %index.uuid,
+                            entry_uuid = %entry.summary.uuid,
                             error = %error,
                             "Cannot resolve the row-map references of a branch's fragment \
                              reuse index entry; skipping _fri garbage collection for this run"
@@ -367,9 +410,9 @@ impl<'a> CleanupTask<'a> {
                 is_referenced = true;
             }
         }
-        for index in indexes {
-            if parent_base_ids.contains(&index.base_id) {
-                let uuid_str = index.uuid.to_string();
+        for entry in indexes {
+            if parent_base_ids.contains(&entry.summary.base_id) {
+                let uuid_str = entry.summary.uuid.to_string();
                 inspection.referenced_files.index_uuids.insert(uuid_str);
                 is_referenced = true;
             }

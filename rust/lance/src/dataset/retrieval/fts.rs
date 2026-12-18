@@ -12,7 +12,7 @@ use lance_index::{
         InvertedIndex, MemBM25Scorer, PreparedBm25Query,
         builder::ScoredDoc,
         prepare_bm25_query_with_operator,
-        query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion},
+        query::{FtsSearchParams, Operator, Tokens},
         tokenizer::DocumentGranularity,
     },
 };
@@ -303,9 +303,9 @@ impl ResolvedFtsTarget {
         global_scorer: Option<Arc<MemBM25Scorer>>,
         metrics: &dyn MetricsCollector,
     ) -> Result<PreparedBm25Query> {
-        if global_scorer.is_some() && uses_fuzzy_expansion(params.fuzziness) {
+        if global_scorer.is_some() && params.expands_vocabulary() {
             return Err(Error::invalid_input(
-                "a scorer alone does not specify the canonical fuzzy vocabulary",
+                "a scorer alone does not specify the canonical fuzzy or prefix vocabulary",
             ));
         }
         let indices: Vec<_> = self
@@ -427,14 +427,14 @@ pub async fn search_prepared_fts_segments(
         .map(|segment| segment.metadata.clone())
         .collect();
     let mut prefilter = if let Some(scope) = &target.indexed_fragments {
-        DatasetPreFilter::new_restricted_to_fragments_in_domain(
+        DatasetPreFilter::new_restricted_to_fragments(
             dataset.clone(),
             scope.clone(),
             filter,
             target.address_domain,
         )
     } else {
-        DatasetPreFilter::new_with_filter_future_in_domain(
+        DatasetPreFilter::new_with_filter_future(
             dataset.clone(),
             &metadata,
             filter,

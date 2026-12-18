@@ -222,6 +222,14 @@ pub struct WriteParams<S> {
     /// Default is false.
     pub disable_transaction_file: bool,
 
+    /// If true, eligible small single-PUT `Append` writes overlap background
+    /// data-file uploads with pre-commit `_versions/` catch-up, rebase, and
+    /// manifest staging, strictly gating final manifest publication on a
+    /// durability barrier so readers never observe an uncommitted data file.
+    ///
+    /// Default is false.
+    pub overlap_data_manifest_write: bool,
+
     /// Configuration key-value pairs for this write operation.
     /// This can include commit messages, engine information, etc.
     /// this properties map will be persisted as part of Transaction object.
@@ -229,7 +237,8 @@ pub struct WriteParams<S> {
 
     /// New base paths to register in the manifest during dataset creation.
     /// An id of 0 requests an unused id; explicit non-zero ids must not
-    /// collide with existing bases or each other.
+    /// collide with existing bases or each other. Names (when set) and paths
+    /// must not repeat or match those of an existing base.
     /// Only used in CREATE/OVERWRITE modes for manifest registration.
     pub initial_bases: Option<Vec<BasePath>>,
 
@@ -298,6 +307,7 @@ impl<S> Default for WriteParams<S> {
             auto_cleanup: None,
             skip_auto_cleanup: false,
             disable_transaction_file: false,
+            overlap_data_manifest_write: false,
             transaction_properties: None,
             initial_bases: None,
             target_bases: None,
@@ -333,6 +343,7 @@ impl<S> WriteParams<S> {
             auto_cleanup: self.auto_cleanup,
             skip_auto_cleanup: self.skip_auto_cleanup,
             disable_transaction_file: self.disable_transaction_file,
+            overlap_data_manifest_write: self.overlap_data_manifest_write,
             transaction_properties: self.transaction_properties,
             initial_bases: self.initial_bases,
             target_bases: self.target_bases,
@@ -397,7 +408,8 @@ impl<S> WriteParams<S> {
     ///
     /// This specifies new base paths to register in the manifest during dataset creation.
     /// An id of 0 requests an unused id; explicit non-zero ids must not collide
-    /// with existing bases or each other.
+    /// with existing bases or each other. Names (when set) and paths must not
+    /// repeat or match those of an existing base.
     /// Only used in CREATE/OVERWRITE modes for manifest registration.
     pub fn with_initial_bases(self, bases: Vec<BasePath>) -> Self {
         Self {
@@ -424,11 +436,10 @@ impl<S> WriteParams<S> {
     /// This method stores the references in `target_base_names_or_paths` field
     /// to be resolved later at execution time when the dataset manifest is available.
     ///
-    /// Resolution will happen at write execution time and will try to match:
-    /// 1. initial_bases by name
-    /// 2. initial_bases by path
-    /// 3. existing manifest by name
-    /// 4. existing manifest by path
+    /// At write execution time an entry equal to the dataset's URI targets the
+    /// dataset's primary storage. Every other entry must match exactly one base
+    /// in `initial_bases` or the existing manifest, by name or by path; an entry
+    /// that matches more than one base is rejected.
     ///
     /// # Arguments
     ///

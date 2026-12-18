@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use futures::future::BoxFuture;
 use lance_core::utils::backoff::Backoff;
 
 use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_TRANSACTION, TRACE_FILE_AUDIT};
@@ -318,16 +322,28 @@ pub async fn write_transaction_file(
     base_path: &Path,
     transaction: &pb::Transaction,
 ) -> Result<String> {
-    let file_name = format!("{}-{}.txn", transaction.read_version, uuid::Uuid::new_v4());
-    let path = base_path
-        .clone()
-        .join(TRANSACTIONS_DIR)
-        .join(file_name.as_str());
-
-    let buf = transaction.encode_to_vec();
-    object_store.put(&path, &buf).await?;
-
+    let file_name = new_transaction_file_name(transaction);
+    put_transaction_file(object_store, base_path, &file_name, transaction).await?;
     Ok(file_name)
+}
+
+/// A fresh name for a transaction file, unique to this call for the reason
+/// given on [`write_transaction_file`].
+pub(super) fn new_transaction_file_name(transaction: &pb::Transaction) -> String {
+    format!("{}-{}.txn", transaction.read_version, uuid::Uuid::new_v4())
+}
+
+pub(super) async fn put_transaction_file(
+    object_store: &ObjectStore,
+    base_path: &Path,
+    file_name: &str,
+    transaction: &pb::Transaction,
+) -> Result<()> {
+    let path = base_path.clone().join(TRANSACTIONS_DIR).join(file_name);
+    object_store
+        .put(&path, &transaction.encode_to_vec())
+        .await?;
+    Ok(())
 }
 
 /// Transactions serialized above this size are not inlined into the manifest.
@@ -376,6 +392,7 @@ pub async fn write_manifest_file(
         None,
         may_change_schema,
         hooks,
+        None,
     )
     .await
 }
@@ -417,6 +434,45 @@ pub(super) async fn write_manifest_file_for_transaction(
         Some((attempted, submitted, initial_publication)),
         may_change_schema,
         hooks,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_manifest_file_for_transaction_with_barrier(
+    storage: impl FnOnce() -> crate::TableStorage,
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    base_path: &Path,
+    manifest: &mut Manifest,
+    prev_manifest: Option<&Manifest>,
+    indices: Option<Vec<IndexMetadata>>,
+    config: &ManifestBuildConfig,
+    naming_scheme: ManifestNamingScheme,
+    transaction: Option<lance_table::format::Transaction>,
+    attempted: &Transaction,
+    submitted: &mut bool,
+    initial_publication: Option<&mut InitialManifestPublication>,
+    may_change_schema: bool,
+    hooks: CommitHooks<'_>,
+    durability_barrier: Option<BoxFuture<'static, Result<()>>>,
+) -> std::result::Result<ManifestLocation, CommitError> {
+    publish_manifest(
+        object_store,
+        commit_handler,
+        base_path,
+        manifest,
+        indices,
+        config,
+        naming_scheme,
+        transaction,
+        prev_manifest,
+        storage,
+        Some((attempted, submitted, initial_publication)),
+        may_change_schema,
+        hooks,
+        durability_barrier,
     )
     .await
 }
@@ -440,6 +496,7 @@ async fn publish_manifest(
     )>,
     may_change_schema: bool,
     hooks: CommitHooks<'_>,
+    durability_barrier: Option<BoxFuture<'static, Result<()>>>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
     manifest.update_max_field_id();
     validate_paired_feature_flags(manifest)?;
@@ -513,11 +570,7 @@ async fn publish_manifest(
     // The final index section determines this compatibility fence even when
     // the caller supplies the other manifest feature flags.
     apply_frag_reuse_with_stable_row_ids_flag(manifest, index_metadata);
-    if validate_stable_row_id_fri_shape(
-        manifest,
-        index_metadata,
-        lance_table::feature_flags::frag_reuse_with_stable_row_ids_enabled(),
-    )? {
+    if validate_stable_row_id_fri_shape(manifest, index_metadata)? {
         if let Some(hook) = hooks.index {
             hook.validate_stable_row_id_indices(manifest, index_metadata)?;
         } else if index_metadata.iter().any(|index| !is_system_index(index)) {
@@ -568,6 +621,9 @@ async fn publish_manifest(
 
     match attempted {
         Some((attempted, submitted, Some(initial_publication))) => {
+            if let Some(barrier) = durability_barrier {
+                barrier.await.map_err(CommitError::OtherError)?;
+            }
             *submitted = true;
             commit_handler
                 .commit_new_history(
@@ -586,22 +642,55 @@ async fn publish_manifest(
                 .await
         }
         Some((attempted, submitted, None)) => {
-            *submitted = true;
-            commit_handler
-                .commit_with_transaction_id(
-                    manifest,
-                    indices,
-                    base_path,
-                    object_store,
-                    write_manifest_file_to_path,
-                    naming_scheme,
-                    transaction,
-                    &attempted.uuid,
-                    attempted.read_version,
-                )
-                .await
+            if let Some(barrier) = durability_barrier {
+                let barrier_failed = Arc::new(AtomicBool::new(false));
+                let barrier_failed_flag = barrier_failed.clone();
+                let wrapped_barrier: BoxFuture<'static, Result<()>> = Box::pin(async move {
+                    let res = barrier.await;
+                    if res.is_err() {
+                        barrier_failed_flag.store(true, Ordering::Release);
+                    }
+                    res
+                });
+                let res = commit_handler
+                    .commit_with_barrier(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        write_manifest_file_to_path,
+                        naming_scheme,
+                        transaction,
+                        &attempted.uuid,
+                        attempted.read_version,
+                        wrapped_barrier,
+                    )
+                    .await;
+                if !barrier_failed.load(Ordering::Acquire) {
+                    *submitted = true;
+                }
+                res
+            } else {
+                *submitted = true;
+                commit_handler
+                    .commit_with_transaction_id(
+                        manifest,
+                        indices,
+                        base_path,
+                        object_store,
+                        write_manifest_file_to_path,
+                        naming_scheme,
+                        transaction,
+                        &attempted.uuid,
+                        attempted.read_version,
+                    )
+                    .await
+            }
         }
         None => {
+            if let Some(barrier) = durability_barrier {
+                barrier.await.map_err(CommitError::OtherError)?;
+            }
             commit_handler
                 .commit(
                     manifest,
