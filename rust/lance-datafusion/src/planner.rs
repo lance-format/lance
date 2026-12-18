@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::exec::{LanceExecutionOptions, get_session_context};
 use crate::expr::safe_coerce_scalar;
@@ -377,6 +377,7 @@ fn array_literal_element_type(values: &[ScalarValue]) -> ArrowDataType {
 pub struct Planner {
     schema: SchemaRef,
     context_provider: LanceContextProvider,
+    has_backtick_prefix: OnceLock<bool>,
     enable_relations: bool,
 }
 
@@ -385,6 +386,7 @@ impl Planner {
         Self {
             schema,
             context_provider: LanceContextProvider::default(),
+            has_backtick_prefix: OnceLock::new(),
             enable_relations: false,
         }
     }
@@ -395,6 +397,7 @@ impl Planner {
         Self {
             schema,
             context_provider: LanceContextProvider::new(session),
+            has_backtick_prefix: OnceLock::new(),
             enable_relations: false,
         }
     }
@@ -412,8 +415,8 @@ impl Planner {
     /// Resolve a column name using case-insensitive matching against the schema.
     /// Returns the actual field name if found, otherwise returns the original name.
     fn resolve_column_name(&self, name: &str) -> String {
-        // Try exact match first
-        if self.schema.field_with_name(name).is_ok() {
+        // Try exact match first. Avoid listing every field on a miss.
+        if self.schema.fields().find(name).is_some() {
             return name.to_string();
         }
         // Fall back to case-insensitive match
@@ -1393,22 +1396,25 @@ impl Planner {
     /// Note: the returned expression must be passed through `optimize_filter()`
     /// before being passed to `create_physical_expr()`.
     pub fn parse_expr(&self, expr: &str) -> Result<Expr> {
-        // First check if it's a simple column reference (no operators, functions, etc.)
-        // resolve_column_name tries exact match first, then falls back to case-insensitive.
-        // This also covers literal column names containing dots, which must win over a
-        // nested path interpretation.
-        let resolved_name = self.resolve_column_name(expr);
-        if self.schema.field_with_name(&resolved_name).is_ok() {
-            return Ok(Expr::Column(Column::from_name(resolved_name)));
+        // Literal names win. Skip quoted spellings if none can match.
+        if !expr.starts_with('`')
+            || *self.has_backtick_prefix.get_or_init(|| {
+                self.schema
+                    .fields()
+                    .iter()
+                    .any(|f| f.name().starts_with('`'))
+            })
+        {
+            let resolved_name = self.resolve_column_name(expr);
+            if self.schema.fields().find(&resolved_name).is_some() {
+                return Ok(Expr::Column(Column::from_name(resolved_name)));
+            }
         }
 
-        // A single backtick-quoted name is looked up exactly, as the SQL parser
-        // would. Multi-segment paths are left to the SQL parser: unquoted
-        // segments may carry SQL syntax (e.g. `parent.child + 1`) that
-        // `parse_field_path` does not reject.
+        // Match quoted names exactly. Leave paths like `parent.child + 1` to SQL.
         if let Ok(path) = parse_field_path(expr)
             && let [name] = path.as_slice()
-            && self.schema.field_with_name(name).is_ok()
+            && self.schema.fields().find(name).is_some()
         {
             return Ok(Expr::Column(Column::from_name(name)));
         }
@@ -3106,6 +3112,16 @@ mod tests {
         if let (Ok(fast), Ok(sql)) = (fast, sql) {
             assert_eq!(fast, sql);
         }
+    }
+
+    #[test]
+    fn test_parse_expr_literal_backtick_name_beats_quoted_name() {
+        let batch = arrow_array::record_batch!(("`a`", Int32, [1]), ("a", Int32, [2])).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expected = Expr::Column(Column::from_name("`a`"));
+        assert_eq!(planner.parse_expr("`a`").unwrap(), expected);
+        // Reuse the cached guard.
+        assert_eq!(planner.parse_expr("`a`").unwrap(), expected);
     }
 
     /// A literal column whose name contains a dot must win over the nested
