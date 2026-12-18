@@ -4511,9 +4511,9 @@ mod tests {
             )
         }
 
-        fn per_row_floats(offset: f32) -> ArrayRef {
+        fn per_row_floats(start: f32) -> ArrayRef {
             Arc::new(Float32Array::from_iter_values(
-                (0..NUM_ROWS).map(|i| i as f32 + offset),
+                (0..NUM_ROWS).map(|i| i as f32 + start),
             ))
         }
 
