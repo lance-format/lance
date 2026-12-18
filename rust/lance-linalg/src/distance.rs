@@ -83,6 +83,7 @@ mod half_c_objects {
 
 mod arrow;
 mod cosine_multivec;
+mod int8;
 
 pub mod cosine;
 pub mod cosine_u8;
@@ -980,9 +981,12 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::l2(DistanceType::L2, DataType::Float32, 0.0)]
-    #[case::dot(DistanceType::Dot, DataType::Float32, -24.0)]
-    #[case::cosine(DistanceType::Cosine, DataType::Float32, 0.0)]
+    #[case::l2_f32(DistanceType::L2, DataType::Float32, 0.0)]
+    #[case::dot_f32(DistanceType::Dot, DataType::Float32, -24.0)]
+    #[case::cosine_f32(DistanceType::Cosine, DataType::Float32, 0.0)]
+    #[case::l2_i8(DistanceType::L2, DataType::Int8, 0.0)]
+    #[case::dot_i8(DistanceType::Dot, DataType::Int8, -24.0)]
+    #[case::cosine_i8(DistanceType::Cosine, DataType::Int8, 0.0)]
     #[case::hamming(DistanceType::Hamming, DataType::UInt8, 0.0)]
     fn test_arrow_batch_slices_and_null_rows(
         #[case] metric: DistanceType,
@@ -1021,6 +1025,49 @@ mod tests {
             if message.contains("dimension 0")),
             "{error}"
         );
+    }
+
+    #[test]
+    fn test_arrow_batch_int8_child_nulls_zeros_and_query_type_rejection() {
+        // Valid row whose child Int8Array has a null slot with a non-zero backing
+        // byte (`[7, 1]` with validity `[false, true]`): must match legacy
+        // `convert_to_floating_point()` semantics where null slots evaluate as 0.
+        let child = Int8Array::new(
+            ScalarBuffer::from(vec![7i8, 1i8]),
+            Some(arrow_buffer::NullBuffer::from(vec![false, true])),
+        );
+        let vectors = FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Int8, true)),
+            2,
+            Arc::new(child),
+            None,
+        );
+        let query_i8 = Int8Array::from(vec![1i8, 1i8]);
+        let query_f32 = Float32Array::from(vec![1.0f32, 1.0f32]);
+
+        for (dt, expected) in [
+            (DistanceType::L2, 1.0f32),
+            (DistanceType::Dot, 0.0f32),
+            (DistanceType::Cosine, 1.0 - 1.0 / 2.0_f32.sqrt()),
+        ] {
+            // Non-Int8 query must be rejected against Int8 vectors.
+            let err = dt.batch(&query_f32, &vectors).unwrap_err();
+            assert!(
+                matches!(&err, ArrowError::InvalidArgumentError(m)
+                    if m.contains("query type Float32 does not match the stored vector type Int8")),
+                "{dt} accepted Float32 query on Int8 vectors: {err}"
+            );
+
+            let got = dt.batch(&query_i8, &vectors).unwrap();
+            assert_eq!(got.len(), 1);
+            assert!(!got.is_null(0));
+            approx::assert_abs_diff_eq!(got.value(0), expected, epsilon = 1e-6);
+        }
+
+        // Zero query with Cosine produces NaN for every row.
+        let zero_query = Int8Array::from(vec![0i8, 0i8]);
+        let cos = DistanceType::Cosine.batch(&zero_query, &vectors).unwrap();
+        assert!(cos.values().iter().all(|v| v.is_nan()));
     }
 
     #[test]
