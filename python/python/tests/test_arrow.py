@@ -151,6 +151,30 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
     assert roundtrip.column("x").combine_chunks() == bfloat16_array([2.5, None, 4.0])
 
 
+@pytest.mark.parametrize(
+    ("indexer", "expected"),
+    [
+        pytest.param([3, 1, -4, 3], [4.0, None, 1.0, 4.0], id="integer-list"),
+        pytest.param(np.array([2, 0]), [2.5, 1.0], id="integer-array"),
+        pytest.param([], [], id="empty-indexer"),
+        pytest.param([True, False, True, False], [1.0, 2.5], id="boolean-list"),
+        pytest.param(
+            pd.array([True, pd.NA, True, False], dtype="boolean"),
+            [1.0, 2.5],
+            id="nullable-boolean",
+        ),
+    ],
+)
+def test_bf16_pandas_array_indexers(indexer, expected):
+    values = pa.chunked_array([bfloat16_array([1.0, None]), bfloat16_array([2.5, 4.0])])
+    array = pa.table({"x": values}).to_pandas()["x"].array
+
+    actual = array[indexer]
+
+    assert isinstance(actual, PandasBFloat16Array)
+    assert actual.tolist() == bfloat16_array(expected).to_pylist()
+
+
 def test_bf16_pandas_to_numpy_from_table(provide_pandas):
     from ml_dtypes import bfloat16
 
