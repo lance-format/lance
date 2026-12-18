@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Physical repair of fragment-scoped ZoneMap and BloomFilter summaries.
+
+use std::{collections::HashMap, sync::Arc};
+
+use arrow_array::BinaryArray;
+use arrow_schema::DataType;
+use lance_core::cache::LanceCache;
+use lance_core::datatypes::Schema;
+use lance_index::Index;
+use lance_index::scalar::bloomfilter::{
+    BLOOMFILTER_FILENAME, BloomFilterIndex, merge_bloomfilter_indices,
+    read_bloomfilter_scan_summary,
+};
+use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_index::scalar::zonemap::{
+    ReusedZones, ZONEMAP_INDEX_FILENAME, ZoneMapIndex, ZoneMapIndexVersion, ZoneMapSegmentBase,
+    build_zonemap_segment, merge_zonemap_indices_with_filters,
+};
+use lance_index::scalar::{
+    CreatedIndex, IndexStore, ScalarIndex, ScalarIndexParams, TrainingCriteria, TrainingOrdering,
+};
+use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
+use lance_table::format::{IndexDetailsType, IndexMetadata};
+use lance_table::system_index::frag_reuse::ledger::FragReuseLedger;
+use roaring::RoaringBitmap;
+use uuid::Uuid;
+
+use crate::dataset::CommitBuilder;
+use crate::dataset::index::LanceIndexStoreExt;
+use crate::dataset::transaction::{Operation, Transaction};
+use crate::index::DatasetIndexExt;
+use crate::index::frag_reuse::{TaggedHistory, decode_frag_reuse_ledger};
+use crate::index::loading::load_all_indices_by_name;
+use crate::index::scalar::{
+    SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, scan_training_data,
+};
+use crate::index::segment::index_is_usable;
+use crate::{Dataset, Error, Result};
+
+use super::effective_provenance;
+
+// Keep one pass small enough for an index worker. A fragment is indivisible.
+pub(super) const MAX_TRAINING_ROWS: u64 = 2_000_000;
+const MAX_SOURCE_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ZONEMAP_SOURCE_WORKING_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_NEW_SUMMARY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TRAINING_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+
+pub(super) fn supports_repair(segment: &IndexMetadata) -> bool {
+    segment.covering_fields.is_empty()
+        && segment.fields.len() == 1
+        && segment.local_fragment_aliases.is_empty()
+        && segment.fragment_bitmap.is_some()
+        && matches!(
+            segment
+                .index_details
+                .as_ref()
+                .and_then(|details| IndexDetailsType::from_url(&details.type_url)),
+            Some(IndexDetailsType::ZoneMap | IndexDetailsType::BloomFilter)
+        )
+        && index_is_usable(segment)
+}
+
+async fn open_raw(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<Option<Arc<dyn ScalarIndex>>> {
+    if !supports_repair(segment) {
+        return Ok(None);
+    }
+    let Some(encoded_bytes) = segment
+        .total_size_bytes()
+        .filter(|bytes| *bytes <= MAX_SOURCE_INDEX_BYTES)
+    else {
+        return Ok(None);
+    };
+    let details = segment
+        .index_details
+        .as_deref()
+        .expect("validated index details");
+    let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(details)?;
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
+    if IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::ZoneMap) {
+        // open_index_file reads the schema and row count without decoding the
+        // endpoint columns. Compressed file size alone cannot bound them.
+        let reader = store.open_index_file(ZONEMAP_INDEX_FILENAME).await?;
+        if !zonemap_source_fits(encoded_bytes, reader.num_rows() as u64, reader.schema()) {
+            return Ok(None);
+        }
+    }
+    let raw = plugin
+        .load_index(
+            Arc::new(store),
+            details,
+            segment.index_version as u32,
+            None,
+            &LanceCache::no_cache(),
+        )
+        .await?;
+    Ok(Some(raw))
+}
+
+fn fixed_width(data_type: &DataType) -> Option<u64> {
+    match data_type {
+        DataType::Boolean | DataType::Null => Some(1),
+        DataType::FixedSizeBinary(width) => u64::try_from(*width).ok(),
+        data_type => data_type.primitive_width().map(|width| width as u64),
+    }
+}
+
+fn zonemap_source_fits(encoded_bytes: u64, num_zones: u64, schema: &Schema) -> bool {
+    // Use the file's actual field types, including both endpoints. Reserve for
+    // decoded arrays, owned endpoint copies, and writer intermediates.
+    let decoded_bytes_per_zone = schema.fields.iter().try_fold(0u64, |total, field| {
+        Some(total.saturating_add(fixed_width(&field.data_type())?.saturating_add(1)))
+    });
+    decoded_bytes_per_zone.is_some_and(|decoded| {
+        // Allow for per-zone scalars, bounds, and bookkeeping separately from
+        // their buffers. Count the encoded data and sidecars twice.
+        let working = decoded.saturating_mul(4).saturating_add(512);
+        encoded_bytes
+            .saturating_mul(2)
+            .saturating_add(num_zones.saturating_mul(working))
+            <= MAX_ZONEMAP_SOURCE_WORKING_BYTES
+    })
+}
+
+struct TrainingBudget {
+    rows_per_zone: u64,
+    bytes_per_zone: u64,
+    nullable: bool,
+    input_bytes_per_row: u64,
+    rows_left: u64,
+    summary_bytes_left: u64,
+    input_bytes_left: u64,
+}
+
+impl TrainingBudget {
+    async fn new(
+        dataset: &Dataset,
+        reference: &IndexMetadata,
+        raw: &dyn ScalarIndex,
+        max_rows: u64,
+    ) -> Result<Option<Self>> {
+        let Some(field) = dataset.schema().field_by_id(reference.fields[0]) else {
+            return Ok(None);
+        };
+        // The trainer retains decoded input slices across zones and splits.
+        // An old file's size cannot bound newly scanned variable-width values.
+        let Some(key_bytes) = fixed_width(&field.data_type()) else {
+            return Ok(None);
+        };
+        let (rows_per_zone, bytes_per_zone) =
+            if let Some(zones) = raw.as_any().downcast_ref::<ZoneMapIndex>() {
+                let count = raw.statistics()?["num_zones"].as_u64().unwrap_or(1).max(1);
+                let observed = reference.total_size_bytes().unwrap_or(0).div_ceil(count);
+                // Three address fields, three counters, and endpoint validity.
+                (zones.rows_per_zone(), (37 + 2 * key_bytes).max(observed))
+            } else {
+                let store = LanceIndexStore::from_dataset_for_existing(dataset, reference).await?;
+                let summary = read_bloomfilter_scan_summary(&store).await?;
+                let Some(rows_per_zone) = summary.expected_items_per_block else {
+                    return Ok(None);
+                };
+                if summary.num_blocks == 0 {
+                    return Ok(None);
+                }
+                let reader = store.open_index_file(BLOOMFILTER_FILENAME).await?;
+                let filter_bytes = if let Some(value) = reader
+                    .try_prepare_binary_value("bloom_filter_data", 0)
+                    .await?
+                {
+                    value.len()
+                } else {
+                    let first = reader
+                        .read_range(0..1, Some(&["bloom_filter_data"]))
+                        .await?;
+                    let Some(bits) = first.column(0).as_any().downcast_ref::<BinaryArray>() else {
+                        return Ok(None);
+                    };
+                    bits.value_length(0) as u64
+                };
+                (rows_per_zone, 29 + filter_bytes)
+            };
+        Ok((rows_per_zone > 0).then(|| {
+            Self::for_width(
+                rows_per_zone,
+                bytes_per_zone,
+                field.nullable,
+                key_bytes,
+                max_rows,
+            )
+        }))
+    }
+
+    fn for_width(
+        rows_per_zone: u64,
+        bytes_per_zone: u64,
+        nullable: bool,
+        key_bytes: u64,
+        max_rows: u64,
+    ) -> Self {
+        Self {
+            rows_per_zone,
+            bytes_per_zone,
+            nullable,
+            // Include the address column and round up the value validity bits.
+            input_bytes_per_row: key_bytes.saturating_add(8 + u64::from(nullable)),
+            rows_left: max_rows,
+            summary_bytes_left: MAX_NEW_SUMMARY_BYTES,
+            input_bytes_left: MAX_TRAINING_INPUT_BYTES,
+        }
+    }
+
+    fn admit(&mut self, dataset: &Dataset, id: u32) -> bool {
+        let Some(rows) = dataset
+            .get_fragment(id as usize)
+            .and_then(|fragment| fragment.metadata().physical_rows)
+            .map(|rows| rows as u64)
+        else {
+            return false;
+        };
+        self.admit_rows(rows)
+    }
+
+    fn admit_rows(&mut self, rows: u64) -> bool {
+        let summary_bytes = rows
+            .div_ceil(self.rows_per_zone)
+            .saturating_mul(self.bytes_per_zone)
+            .saturating_add(rows.saturating_mul(if self.nullable { 4 } else { 0 }));
+        // Charge the entire selected input. Concurrent splits and the
+        // assembler share slices of these buffers however the work is split.
+        let input_bytes = rows.saturating_mul(self.input_bytes_per_row);
+        if rows > self.rows_left
+            || summary_bytes > self.summary_bytes_left
+            || input_bytes > self.input_bytes_left
+        {
+            return false;
+        }
+        self.rows_left -= rows;
+        self.summary_bytes_left -= summary_bytes;
+        self.input_bytes_left -= input_bytes;
+        true
+    }
+}
+
+async fn train(
+    dataset: &Dataset,
+    reference: &IndexMetadata,
+    raw: &dyn ScalarIndex,
+    params: &ScalarIndexParams,
+    fragments: &RoaringBitmap,
+) -> Result<IndexMetadata> {
+    let column = dataset.schema().field_path(reference.fields[0])?;
+    let mut dataset = dataset.clone();
+    let mut segment = dataset
+        .create_index_builder(&[&column], raw.index_type(), params)
+        .name(reference.name.clone())
+        .replace(true)
+        .fragments(fragments.iter().collect())
+        .execute_uncommitted()
+        .await?;
+    segment.created_at = reference.created_at;
+    Ok(segment)
+}
+
+/// Rewrite the stored summaries for a strict subset of a physical file. The
+/// raw loader applies no FRI or aliases, so this copies original zone bounds
+/// and restricts the stored null positions to the identical address domain.
+async fn retain(
+    dataset: &Dataset,
+    reference: &IndexMetadata,
+    raw: &dyn ScalarIndex,
+    fragments: RoaringBitmap,
+) -> Result<IndexMetadata> {
+    let uuid = Uuid::new_v4();
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+    let created = if let Some(zones) = raw.as_any().downcast_ref::<ZoneMapIndex>() {
+        merge_zonemap_indices_with_filters(&[(zones, &fragments)], &store).await?
+    } else if let Some(filters) = raw.as_any().downcast_ref::<BloomFilterIndex>() {
+        merge_bloomfilter_indices(&[(filters, &fragments)], &store).await?
+    } else {
+        return Err(Error::internal("Expected a ZoneMap or BloomFilter index"));
+    };
+    Ok(replacement_metadata(
+        dataset, reference, uuid, &store, fragments, created,
+    ))
+}
+
+fn replacement_metadata(
+    dataset: &Dataset,
+    reference: &IndexMetadata,
+    uuid: Uuid,
+    store: &LanceIndexStore,
+    fragments: RoaringBitmap,
+    created: CreatedIndex,
+) -> IndexMetadata {
+    IndexMetadata {
+        uuid,
+        dataset_version: dataset.version_id(),
+        fragment_bitmap: Some(fragments),
+        index_details: Some(Arc::new(created.index_details)),
+        index_version: created.index_version as i32,
+        base_id: None,
+        files: Some(store.enrich_table_index_files(created.files)),
+        local_fragment_aliases: Default::default(),
+        ..reference.clone()
+    }
+}
+
+/// A current ZoneMap can write the retained zones and the repaired fragments
+/// as one file, preserving the cold-open fanout of the replaced segment.
+async fn repair_current_zonemap(
+    dataset: &Dataset,
+    reference: &IndexMetadata,
+    zones: &ZoneMapIndex,
+    kept: &RoaringBitmap,
+    refreshed: &RoaringBitmap,
+) -> Result<IndexMetadata> {
+    let field = dataset
+        .schema()
+        .field_by_id(reference.fields[0])
+        .ok_or_else(|| Error::internal("Missing ZoneMap repair field"))?;
+    let column = dataset.schema().field_path(field.id)?;
+    let fragments = refreshed
+        .iter()
+        .map(|id| {
+            dataset
+                .get_fragment(id as usize)
+                .map(|fragment| fragment.metadata().clone())
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Error::internal("Missing ZoneMap repair fragment"))?;
+    let physical_rows = fragments
+        .iter()
+        .map(|fragment| {
+            fragment
+                .physical_rows
+                .map(|rows| (fragment.id, rows as u64))
+        })
+        .collect::<Option<HashMap<_, _>>>()
+        .ok_or_else(|| Error::internal("Missing physical row count for ZoneMap repair"))?;
+    let replaced: Vec<_> = (zones.calculate_included_frags().await? - kept)
+        .into_iter()
+        .map(u64::from)
+        .collect();
+    let scan = scan_training_data(
+        dataset,
+        &column,
+        &TrainingCriteria::new(TrainingOrdering::Addresses).with_row_addr(),
+        Some(TrainingRows::Fragments(fragments)),
+        TrainingScanOptions::with_expected_rows(physical_rows.values().sum()),
+    )
+    .await?;
+    let base = ZoneMapSegmentBase::Update(zones);
+    let reused = ReusedZones::new(base.keeps_null_positions());
+    let uuid = Uuid::new_v4();
+    let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+    let created = build_zonemap_segment(
+        base,
+        &field.data_type(),
+        reused,
+        Some(scan),
+        &physical_rows,
+        &replaced,
+        &store,
+    )
+    .await?;
+    Ok(replacement_metadata(
+        dataset,
+        reference,
+        uuid,
+        &store,
+        kept | refreshed,
+        created,
+    ))
+}
+
+/// Publish from the snapshot used to derive coverage. In particular, a drop
+/// and same-name recreation cannot adopt these segments during a rebase.
+async fn publish(
+    dataset: &mut Dataset,
+    new_indices: Vec<IndexMetadata>,
+    removed_indices: Vec<IndexMetadata>,
+) -> Result<()> {
+    let version = dataset.version_id();
+    let builder = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_expected_latest_version(version)
+        .with_local_built_indices(new_indices.clone());
+    let transaction = Transaction::new(
+        version,
+        Operation::CreateIndex {
+            new_indices,
+            removed_indices,
+        },
+        None,
+    );
+    *dataset = builder.execute(transaction).await?;
+    Ok(())
+}
+
+/// Each rewrite's destinations are fresh table fragments. Preserving valid
+/// untouched zones requires neither reading old table data nor a row map.
+/// Returns false only when the existing maintenance path must handle this
+/// layout. An out-of-budget repair leaves its segment and history in place.
+pub(super) async fn repair_v0_segment(
+    dataset: &mut Dataset,
+    source: &IndexMetadata,
+    coverage: &RoaringBitmap,
+    destinations: &RoaringBitmap,
+) -> Result<bool> {
+    let Some(raw) = open_raw(dataset, source).await? else {
+        return Ok(true);
+    };
+    let physical = raw.calculate_included_frags().await?;
+    let mut kept = coverage & &physical;
+    remove_overlay_stale_frags(
+        &mut kept,
+        &dataset.manifest.fragments,
+        source,
+        dataset.schema(),
+    );
+    // Use only new fragment IDs for training. If a current source has a
+    // stale summary, it must remain outside the published coverage.
+    let refreshed = coverage - &physical;
+    if !refreshed.is_subset(destinations) {
+        return Ok(false);
+    }
+    replace_segment(dataset, source, raw.as_ref(), kept, refreshed, None).await?;
+    Ok(true)
+}
+
+async fn replace_segment(
+    dataset: &mut Dataset,
+    source: &IndexMetadata,
+    raw: &dyn ScalarIndex,
+    kept: RoaringBitmap,
+    refreshed: RoaringBitmap,
+    tagged_snapshot: Option<&[IndexMetadata]>,
+) -> Result<()> {
+    if kept.is_empty() && refreshed.is_empty() {
+        return Ok(());
+    }
+    if !refreshed.is_empty()
+        && Box::pin(TrainingBudget::new(dataset, source, raw, MAX_TRAINING_ROWS))
+            .await?
+            .is_none_or(|mut budget| !refreshed.iter().all(|id| budget.admit(dataset, id)))
+    {
+        log::debug!(
+            "Zoned repair cannot bound this training scope for {}",
+            source.uuid
+        );
+        return Ok(());
+    }
+    // Retained metadata can describe a clustering scope. Keep repaired
+    // descendants separate when the old segment has such annotations.
+    let incoming = if source.clustering_id.is_none()
+        && source.metadata.is_empty()
+        && !kept.is_empty()
+        && !refreshed.is_empty()
+        && let Some(zones) = raw.as_any().downcast_ref::<ZoneMapIndex>()
+        && zones.version() == ZoneMapIndexVersion::CURRENT
+    {
+        vec![
+            Box::pin(repair_current_zonemap(
+                dataset, source, zones, &kept, &refreshed,
+            ))
+            .await?,
+        ]
+    } else {
+        let mut incoming = Vec::new();
+        if !refreshed.is_empty() {
+            let params = raw.derive_index_params()?;
+            incoming.push(train(dataset, source, raw, &params, &refreshed).await?);
+        }
+        if !kept.is_empty() {
+            incoming.push(retain(dataset, source, raw, kept).await?);
+        }
+        incoming
+    };
+    let removed = vec![source.clone()];
+    if let Some(existing) = tagged_snapshot {
+        crate::index::validate_tagged_repair_coverage(dataset, existing, &incoming, &removed)
+            .await?;
+    }
+    publish(dataset, incoming, removed).await
+}
+
+fn lifted_descendants(
+    ledger: &FragReuseLedger,
+    source: &IndexMetadata,
+    provenance: &RoaringBitmap,
+) -> RoaringBitmap {
+    let mut descendants = RoaringBitmap::new();
+    for transition in ledger.transitions() {
+        let sources: RoaringBitmap = transition
+            .sources()
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        let owes_lifted = transition.legacy_dataset_version().is_some_and(|stamp| {
+            source.dataset_version <= stamp && !sources.is_disjoint(provenance)
+        });
+        if owes_lifted || !sources.is_disjoint(&descendants) {
+            descendants -= &sources;
+            descendants.extend(
+                transition
+                    .destinations()
+                    .iter()
+                    .map(|fragment| fragment.id as u32),
+            );
+        }
+    }
+    descendants
+}
+
+/// Lifted v0 records use per-segment retention, even when another file has
+/// already settled every destination of the legacy rewrite.
+pub(super) async fn repair_lifted_segment(
+    dataset: &mut Dataset,
+    source: &IndexMetadata,
+    ledger: &FragReuseLedger,
+    existing: &[IndexMetadata],
+) -> Result<()> {
+    if !existing.iter().all(index_is_usable) {
+        return Ok(());
+    }
+    let Some(stored) = source.fragment_bitmap.as_ref() else {
+        return Ok(());
+    };
+    let provenance = effective_provenance(ledger, stored, source.dataset_version);
+    let descendants = lifted_descendants(ledger, source, &provenance);
+    if descendants.is_empty() {
+        return Ok(());
+    }
+    let Some(raw) = open_raw(dataset, source).await? else {
+        return Ok(());
+    };
+    let physical = raw.calculate_included_frags().await?;
+    let mut kept = &physical & &provenance & dataset.fragment_bitmap().as_ref();
+    remove_overlay_stale_frags(
+        &mut kept,
+        &dataset.manifest.fragments,
+        source,
+        dataset.schema(),
+    );
+
+    let Some(mut history) = TaggedHistory::find(dataset).await? else {
+        return Ok(());
+    };
+    let planner = history.planner(dataset).await?;
+    let segments: Vec<_> = existing.iter().collect();
+    planner.classify(dataset, &segments).await;
+    if segments
+        .iter()
+        .any(|segment| planner.exclusion(segment).is_some())
+    {
+        return Ok(());
+    }
+    let coverage = |segments: &[&IndexMetadata]| {
+        planner
+            .coverage(segments)
+            .into_iter()
+            .fold(RoaringBitmap::new(), |union, coverage| union | coverage)
+    };
+    let siblings: Vec<_> = segments
+        .iter()
+        .copied()
+        .filter(|segment| segment.uuid != source.uuid)
+        .collect();
+    let sibling_coverage = coverage(&siblings);
+    kept -= &sibling_coverage;
+    let refresh = coverage(&segments) - sibling_coverage - &kept;
+    // Only descendants of the legacy rewrite may need a table scan. Leave
+    // unrelated lineage in place if replacing this source would lose it.
+    if !refresh.is_subset(&descendants) {
+        return Ok(());
+    }
+    replace_segment(dataset, source, raw.as_ref(), kept, refresh, Some(existing)).await
+}
+
+/// A tagged partition may take rows from several physical index segments.
+/// Build a complete destination from the current table even if no individual
+/// source can be physically remapped through the partition.
+pub(super) async fn repair_tagged_destinations(
+    dataset: &mut Dataset,
+    name: &str,
+    max_training_rows: u64,
+) -> Result<()> {
+    let Some(entry) = dataset
+        .load_index_by_name(lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+        .await?
+        .filter(|meta| meta.index_version != 0)
+    else {
+        return Ok(());
+    };
+    let ledger = decode_frag_reuse_ledger(dataset, &entry).await?;
+    if ledger.has_unsupported_transitions() {
+        return Ok(());
+    }
+    let existing = load_all_indices_by_name(dataset, name).await?;
+    let Some(reference) = existing.last() else {
+        return Ok(());
+    };
+    let mut provenance = RoaringBitmap::new();
+    let mut direct = RoaringBitmap::new();
+    let live = dataset.fragment_bitmap();
+    for segment in &existing {
+        if !supports_repair(segment) || segment.fields != reference.fields {
+            return Ok(());
+        }
+        let stored = segment.fragment_bitmap.as_ref().expect("verified bitmap");
+        let physical = effective_provenance(&ledger, stored, segment.dataset_version);
+        let mut live_direct = &physical & live.as_ref();
+        remove_overlay_stale_frags(
+            &mut live_direct,
+            &dataset.manifest.fragments,
+            segment,
+            dataset.schema(),
+        );
+        direct |= live_direct;
+        provenance |= physical;
+    }
+    let mut owed = RoaringBitmap::new();
+    for transition in ledger.transitions() {
+        let sources: RoaringBitmap = transition
+            .sources()
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        if sources.is_disjoint(&provenance) {
+            continue;
+        }
+        let destinations: RoaringBitmap = transition
+            .destinations()
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        provenance -= &sources;
+        provenance |= &destinations;
+        owed -= &sources;
+        if transition.legacy_dataset_version().is_none() {
+            owed |= destinations;
+        }
+    }
+    owed &= live.as_ref();
+    owed -= direct;
+    if owed.is_empty() {
+        return Ok(());
+    }
+
+    let Some(raw) = open_raw(dataset, reference).await? else {
+        return Ok(());
+    };
+    let Some(mut budget) = Box::pin(TrainingBudget::new(
+        dataset,
+        reference,
+        raw.as_ref(),
+        max_training_rows,
+    ))
+    .await?
+    else {
+        return Ok(());
+    };
+    let scope: RoaringBitmap = owed
+        .into_iter()
+        .filter(|id| budget.admit(dataset, *id))
+        .collect();
+    if scope.is_empty() {
+        return Ok(());
+    }
+    let params = raw.derive_index_params()?;
+    for sibling in &existing[..existing.len() - 1] {
+        let Some(sibling) = open_raw(dataset, sibling).await? else {
+            return Ok(());
+        };
+        if sibling.index_type() != raw.index_type()
+            || sibling.derive_index_params()?.params != params.params
+        {
+            return Ok(());
+        }
+    }
+    let incoming = vec![train(dataset, reference, raw.as_ref(), &params, &scope).await?];
+    crate::index::validate_tagged_repair_coverage(dataset, &existing, &incoming, &[]).await?;
+    publish(dataset, incoming, Vec::new()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::{Field, Schema as ArrowSchema};
+
+    #[test]
+    fn training_budget_bounds_input_across_zones_and_concurrent_splits() {
+        let mut budget =
+            TrainingBudget::for_width(1_000_000, 37 + 2 * 8192, false, 8192, MAX_TRAINING_ROWS);
+        assert!(!budget.admit_rows(1_000_000));
+        assert!(budget.admit_rows(15_000));
+        assert!(budget.admit_rows(15_000));
+        assert!(!budget.admit_rows(15_000));
+    }
+
+    #[test]
+    fn zonemap_source_budget_accounts_for_compressed_endpoint_payloads() {
+        let schema = |key: DataType| {
+            Schema::try_from(&ArrowSchema::new(vec![
+                Field::new("min", key.clone(), true),
+                Field::new("max", key, true),
+                Field::new("zone_start", DataType::UInt64, false),
+            ]))
+            .unwrap()
+        };
+        let encoded_bytes = 4 * 1024 * 1024;
+        assert!(encoded_bytes < MAX_SOURCE_INDEX_BYTES);
+        assert!(zonemap_source_fits(
+            encoded_bytes,
+            1_000,
+            &schema(DataType::FixedSizeBinary(8192))
+        ));
+        assert!(!zonemap_source_fits(
+            encoded_bytes,
+            220_000,
+            &schema(DataType::FixedSizeBinary(8192))
+        ));
+        assert!(zonemap_source_fits(
+            encoded_bytes,
+            220_000,
+            &schema(DataType::Int64)
+        ));
+        assert!(!zonemap_source_fits(
+            encoded_bytes,
+            1,
+            &schema(DataType::Utf8)
+        ));
+    }
+}

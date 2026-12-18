@@ -190,6 +190,15 @@ pub(crate) struct TrainingScanOptions {
     io_buffer_size: Option<u64>,
 }
 
+impl TrainingScanOptions {
+    pub(crate) fn with_expected_rows(expected_rows: u64) -> Self {
+        Self {
+            expected_rows: Some(expected_rows),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ValueSortedTrainingBounds {
     mem_pool_size: Option<u64>,

@@ -1413,6 +1413,54 @@ async fn decide_partial_composition(
     })
 }
 
+/// Check an explicit, snapshot-pinned replacement for zone maintenance.
+pub async fn validate_tagged_repair_coverage(
+    dataset: &Dataset,
+    existing: &[IndexMetadata],
+    incoming: &[IndexMetadata],
+    removed: &[IndexMetadata],
+) -> Result<()> {
+    let name = incoming.first().map_or("", |index| index.name.as_str());
+    let incoming_fragments = validate_segment_metadata(name, incoming)?;
+    validate_segment_index_details(name, incoming)?;
+    crate::index::segment::validate_segment_params_compatible(existing, incoming)?;
+    let mut history = frag_reuse::TaggedHistory::find(dataset)
+        .await?
+        .ok_or_else(|| Error::internal("Tagged history disappeared during index repair"))?;
+    let planner = history.planner(dataset).await?;
+    let published: Vec<_> = existing
+        .iter()
+        .filter(|segment| removed.iter().all(|old| old.uuid != segment.uuid))
+        .chain(incoming)
+        .collect();
+    planner.classify(dataset, &published).await;
+    for (segment, coverage) in published.iter().zip(planner.coverage(&published)) {
+        if incoming.iter().any(|new| new.uuid == segment.uuid)
+            && segment
+                .fragment_bitmap
+                .as_ref()
+                .is_none_or(|stored| !stored.is_subset(&coverage))
+        {
+            return Err(Error::index(format!(
+                "New maintenance segment {} does not serve its complete fragment scope",
+                segment.uuid
+            )));
+        }
+    }
+    decide_partial_composition(
+        dataset,
+        &mut history,
+        name,
+        existing,
+        incoming,
+        removed,
+        &HashSet::new(),
+        &incoming_fragments,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Decides, on `dataset`'s snapshot, the CreateIndex transaction committing
 /// `segments` as `index_name` on `column`, and whether it has to land on that
 /// snapshot unchanged: true when which segments stay rests on coverage
