@@ -403,10 +403,20 @@ impl ObjectWriter {
             cursor: 0,
             upload_parallelism,
             path: Arc::new(path.clone()),
-            buffer: Vec::with_capacity(initial_upload_size()),
+            // Grow lazily while in UploadState::Started so small single-PUT objects
+            // (manifests, transactions, small data files) avoid allocating a full
+            // initial_upload_size() (5 MiB+) buffer up front.
+            buffer: Vec::new(),
             single_put_mode: PutMode::Overwrite,
             use_constant_size_upload_parts: object_store.use_constant_size_upload_parts,
         })
+    }
+
+    fn current_part_capacity(&self) -> usize {
+        match self.state {
+            UploadState::Started(_) | UploadState::CreatingUpload(_) => initial_upload_size(),
+            _ => self.buffer.capacity(),
+        }
     }
 
     pub(crate) fn with_single_put_mode(mut self, mode: PutMode) -> Self {
@@ -483,9 +493,9 @@ impl ObjectWriter {
                     Poll::Ready(Ok(mut upload)) => {
                         let mut futures = JoinSet::new();
 
-                        // Read before the buffer is swapped out: capacity is the
-                        // part size this body was filled to.
-                        let part_size = mut_self.buffer.capacity();
+                        // Read before the buffer is swapped out: while creating the
+                        // upload, part 0 was filled to initial_upload_size().
+                        let part_size = mut_self.current_part_capacity();
                         let data = Self::next_part_buffer(
                             &mut mut_self.buffer,
                             0,
@@ -593,8 +603,9 @@ impl AsyncWrite for ObjectWriter {
                 ))));
             }
 
-            // Fill buffer up to remaining capacity.
-            let remaining_capacity = self.buffer.capacity() - self.buffer.len();
+            // Fill buffer up to remaining part capacity.
+            let part_capacity = self.current_part_capacity();
+            let remaining_capacity = part_capacity - self.buffer.len();
             let bytes_to_write = std::cmp::min(remaining_capacity, buf.len());
             let next = self.cursor.checked_add(bytes_to_write).ok_or_else(|| {
                 io::Error::new(
@@ -602,6 +613,24 @@ impl AsyncWrite for ObjectWriter {
                     format!("object size exceeds usize::MAX at offset {}", self.cursor),
                 )
             })?;
+            if bytes_to_write > 0 && matches!(self.state, UploadState::Started(_)) {
+                let new_len = self.buffer.len() + bytes_to_write;
+                if new_len > self.buffer.capacity() {
+                    // Grow lazily for small objects, but cap at part_capacity so
+                    // part 0 never overshoots initial_upload_size().
+                    let target_cap = if self.buffer.capacity() == 0 {
+                        new_len.min(part_capacity)
+                    } else {
+                        self.buffer
+                            .capacity()
+                            .saturating_mul(2)
+                            .max(new_len)
+                            .min(part_capacity)
+                    };
+                    let additional = target_cap - self.buffer.len();
+                    self.buffer.reserve_exact(additional);
+                }
+            }
             self.buffer.extend_from_slice(&buf[..bytes_to_write]);
             self.cursor = next;
 
@@ -610,7 +639,7 @@ impl AsyncWrite for ObjectWriter {
             let mut_self = &mut *self;
 
             // Instantiate next request, if available.
-            if mut_self.buffer.capacity() == mut_self.buffer.len() {
+            if part_capacity == mut_self.buffer.len() {
                 match &mut mut_self.state {
                     UploadState::Started(store) => {
                         let path = mut_self.path.clone();
@@ -676,7 +705,7 @@ impl AsyncWrite for ObjectWriter {
             // The final poll can reap parts or finish creating the upload after
             // the checks above, freeing buffer space or an upload slot. Retry
             // instead of returning Pending while progress is already possible.
-            if self.buffer.len() < self.buffer.capacity()
+            if self.buffer.len() < self.current_part_capacity()
                 || matches!(&self.state, UploadState::InProgress { futures, .. }
                     if futures.len() < self.upload_parallelism.get())
             {
@@ -2315,5 +2344,64 @@ mod tests {
             effective_upload_parallelism(0, false, Some(256 * mib), part),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn test_object_writer_grows_initial_buffer_lazily() {
+        let store = LanceObjectStore::memory();
+        let path = Path::from("small-object.lance");
+        let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
+
+        // Opening a writer must not pre-allocate initial_upload_size() (5 MiB+).
+        assert_eq!(writer.buffer.capacity(), 0);
+
+        let payload = vec![0x5a_u8; 4096];
+        writer.write_all(&payload).await.unwrap();
+        assert_eq!(writer.buffer.len(), payload.len());
+        assert!(
+            writer.buffer.capacity() < initial_upload_size(),
+            "expected lazy buffer capacity < {} bytes, got {}",
+            initial_upload_size(),
+            writer.buffer.capacity()
+        );
+
+        let result = Writer::shutdown(&mut writer).await.unwrap();
+        assert_eq!(result.size, payload.len());
+
+        let stored = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(stored.as_ref(), payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn test_object_writer_lazy_buffer_caps_at_initial_upload_size_for_multipart() {
+        let store = LanceObjectStore::memory();
+        let path = Path::from("multipart-lazy.lance");
+        let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
+
+        let part_size = initial_upload_size();
+        let chunk = vec![0x3c_u8; 64 * 1024];
+        let mut written = 0usize;
+        // Write up to 1 byte below the multipart threshold in small chunks.
+        while written + chunk.len() < part_size {
+            writer.write_all(&chunk).await.unwrap();
+            written += chunk.len();
+            assert!(
+                writer.buffer.capacity() <= part_size,
+                "initial buffer capacity {} exceeded initial_upload_size {}",
+                writer.buffer.capacity(),
+                part_size
+            );
+        }
+        let tail = vec![0x7e_u8; (part_size - written) + 128];
+        writer.write_all(&tail).await.unwrap();
+        let expected_len = written + tail.len();
+
+        let result = Writer::shutdown(&mut writer).await.unwrap();
+        assert_eq!(result.size, expected_len);
+
+        let stored = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(stored.len(), expected_len);
+        assert!(stored[..written].iter().all(|&b| b == 0x3c));
+        assert!(stored[written..].iter().all(|&b| b == 0x7e));
     }
 }
