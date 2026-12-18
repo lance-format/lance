@@ -139,9 +139,10 @@ impl PrefilterUnionExec {
         self.format
     }
 
-    /// The live rows of `scope`'s fragments, as an allow list in `domain`.
+    /// The rows of `scope`'s fragments, as an allow list in `domain`.
     ///
-    /// In the address domain this is every physical row of those fragments,
+    /// In the row-id domain of a dataset with stable row ids these are the
+    /// live rows only. Otherwise it is every physical row of those fragments,
     /// deleted ones included: the consumer's own deletion mask removes them.
     pub(super) async fn selection(
         dataset: Arc<Dataset>,
