@@ -1261,22 +1261,21 @@ impl ManifestNamespace {
     ///
     /// `uri_to_url` resolves a relative root against the current directory on every
     /// call, so the root it gives can differ from the one `base_path` was built
-    /// from. Only the provider's encoding of the relative segments is taken from
-    /// the resolved URI; they are joined to `base_path`, captured when the
-    /// namespace was built.
+    /// from. The root is resolved once, and both paths are derived from that one
+    /// URI, so a change of directory between them cannot mix two roots. Only the
+    /// provider's encoding of the relative segments is taken from the resolved
+    /// URI; they are joined to `base_path`, captured when the namespace was built.
     pub(crate) fn provider_path_under_base(
         registry: Arc<ObjectStoreRegistry>,
         root: &str,
         base_path: &Path,
         relative_location: &str,
     ) -> Result<Path> {
-        let resolved_root = ObjectStore::extract_path_from_uri(
-            registry.clone(),
-            &Self::construct_full_uri(root, "")?,
-        )?;
+        let root_uri = Self::construct_full_uri(root, "")?;
+        let resolved_root = ObjectStore::extract_path_from_uri(registry.clone(), &root_uri)?;
         let resolved = ObjectStore::extract_path_from_uri(
             registry,
-            &Self::construct_full_uri(root, relative_location)?,
+            &Self::construct_full_uri(&root_uri, relative_location)?,
         )?;
         let suffix = resolved.prefix_match(&resolved_root).ok_or_else(|| {
             lance_core::Error::from(NamespaceError::Internal {
