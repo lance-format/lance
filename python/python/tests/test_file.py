@@ -970,22 +970,36 @@ def test_session_list_returns_usable_paths(tmp_path):
     assert session.list_with_delimiter("d[0]").objects == ["d[0]/e~f.lance"]
 
 
-def test_session_list_keeps_literal_escapes(tmp_path):
+def test_session_list_rejects_names_without_a_session_path(tmp_path):
     # A file created outside the session with a literal escape in its name has
-    # no session path, so it is listed in its stored form rather than decoded
-    # to the path of the nested file `a/b.lance`.
-    (tmp_path / "a").mkdir()
-    (tmp_path / "a" / "b.lance").write_bytes(b"nested")
-    (tmp_path / "a%2Fb.lance").write_bytes(b"literal")
+    # no session path. Its decoded name is the nested file `a/b.lance`, and its
+    # stored spelling is the name of the sibling the session writes for
+    # "a%2Fb.lance", so listing it fails instead of returning an aliased name.
+    schema = pa.schema([pa.field("x", pa.int64())])
     session = LanceFileSession(str(tmp_path))
-
-    assert session.list_with_delimiter().objects == ["a%2Fb.lance"]
+    with session.open_writer("a/b.lance", schema=schema) as writer:
+        writer.write_batch(pa.table({"x": [1]}))
+    with session.open_writer("a%2Fb.lance", schema=schema) as writer:
+        writer.write_batch(pa.table({"x": [2]}))
     assert sorted(session.list()) == ["a%2Fb.lance", "a/b.lance"]
-    assert not session.contains("a%2Fb.lance")
-    with pytest.raises(OSError, match="not found"):
-        session.delete_file("a%2Fb.lance")
-    assert (tmp_path / "a" / "b.lance").read_bytes() == b"nested"
+    assert session.list_with_delimiter().objects == ["a%2Fb.lance"]
+
+    (tmp_path / "a%2Fb.lance").write_bytes(b"literal")
+    with pytest.raises(OSError, match="no session path"):
+        session.list()
+    with pytest.raises(OSError, match="no session path"):
+        session.list_with_delimiter()
+
+    # Each session name still addresses its own file.
+    assert session.open_reader("a/b.lance").read_all().to_table()["x"].to_pylist() == [
+        1
+    ]
+    assert session.open_reader("a%2Fb.lance").read_all().to_table()[
+        "x"
+    ].to_pylist() == [2]
+    session.delete_file("a%2Fb.lance")
     assert (tmp_path / "a%2Fb.lance").read_bytes() == b"literal"
+    assert (tmp_path / "a" / "b.lance").exists()
 
 
 def test_session_contains(tmp_path):

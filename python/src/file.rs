@@ -471,8 +471,9 @@ pub async fn object_store_from_uri_or_path_with_provider(
 /// which percent-encodes characters such as `#` and `%` in each part. The
 /// decoded parts are returned only when that encoding maps them back to
 /// `location`. Otherwise, as for a file created outside the session with a
-/// literal escape such as `a%2Fb`, decoding could name a different object, so
-/// the encoded path is returned unchanged.
+/// literal escape such as `a%2Fb`, no session path names the object: the
+/// decoded name would address a different file and the stored spelling can be
+/// the name of a sibling the session wrote, so listing it is an error.
 fn relative_display_path(location: &Path, base_path: &Path) -> PyResult<String> {
     let relative_parts = location
         .prefix_match(base_path)
@@ -496,7 +497,11 @@ fn relative_display_path(location: &Path, base_path: &Path) -> PyResult<String> 
     {
         return Ok(decoded);
     }
-    Ok(Path::from_iter(relative_parts).as_ref().to_string())
+    Err(PyErr::new::<pyo3::exceptions::PyOSError, _>(format!(
+        "Cannot list '{}': its name has no session path, so a listed name \
+         would address a different file",
+        location.as_ref()
+    )))
 }
 
 #[pyclass]
