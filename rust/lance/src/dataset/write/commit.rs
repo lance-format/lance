@@ -1465,6 +1465,82 @@ mod tests {
         assert_eq!(committed.manifest.version, 5);
     }
 
+    #[rstest::rstest]
+    #[case::before(0)]
+    #[case::between(1)]
+    #[case::after(2)]
+    #[tokio::test]
+    async fn mixed_batch_rejects_all_members_before_a_corrected_submission(
+        #[case] position: usize,
+    ) {
+        let dir = TempStrDir::default();
+        let base = Arc::new(
+            InsertBuilder::new(dir.as_str())
+                .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
+                .await
+                .unwrap(),
+        );
+        let original_id = base.read_transaction().await.unwrap().unwrap().uuid;
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        let mut valid = Vec::new();
+        for id in [1, 2] {
+            valid.push(
+                InsertBuilder::new(base.clone())
+                    .with_params(&params)
+                    .execute_uncommitted(vec![record_batch!(("id", Int32, [id])).unwrap()])
+                    .await
+                    .unwrap(),
+            );
+        }
+        let mut mixed = valid.clone();
+        mixed.insert(
+            position,
+            Transaction::new(
+                base.version_id(),
+                Operation::Restore {
+                    version: base.version_id(),
+                },
+                None,
+            ),
+        );
+        let Err(error) = CommitBuilder::new(base).execute_batch(mixed).await else {
+            panic!("a batch containing a restore must be rejected");
+        };
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        assert!(
+            error.to_string().contains("Only append transactions"),
+            "{error}"
+        );
+        let public = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(public.version_id(), 1);
+        assert_eq!(
+            public.read_transaction().await.unwrap().unwrap().uuid,
+            original_id
+        );
+        assert_eq!(
+            public.scan().try_into_batch().await.unwrap(),
+            record_batch!(("id", Int32, [0])).unwrap()
+        );
+
+        let result = CommitBuilder::new(Arc::new(public))
+            .execute_batch(valid)
+            .await
+            .unwrap();
+        let head = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(head.version_id(), 2);
+        assert_eq!(
+            head.read_transaction().await.unwrap().unwrap().uuid,
+            result.merged.uuid
+        );
+        assert_eq!(
+            head.scan().try_into_batch().await.unwrap(),
+            record_batch!(("id", Int32, [0, 1, 2])).unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn test_commit_batch() {
         // Create a dataset
