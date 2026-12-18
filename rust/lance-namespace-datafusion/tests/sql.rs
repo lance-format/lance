@@ -11,9 +11,17 @@ use datafusion::prelude::SessionContext;
 use lance::Dataset;
 use lance::dataset::{WriteMode, WriteParams};
 use lance_namespace::LanceNamespace;
-use lance_namespace::models::{CreateNamespaceRequest, RegisterTableRequest};
+use lance_namespace::models::{
+    CreateNamespaceRequest, DescribeNamespaceRequest, DescribeNamespaceResponse,
+    DescribeTableRequest, DescribeTableResponse, ListNamespacesRequest, ListNamespacesResponse,
+    ListTablesRequest, ListTablesResponse, NamespaceExistsRequest, RegisterTableRequest,
+    TableExistsRequest,
+};
 use lance_namespace_datafusion::{NamespaceLevel, SessionBuilder};
-use lance_namespace_impls::DirectoryNamespaceBuilder;
+use lance_namespace_impls::{
+    DirectoryNamespaceBuilder, RestAdapter, RestAdapterConfig, RestAdapterHandle,
+    RestNamespaceBuilder,
+};
 use tempfile::TempDir;
 
 struct Context {
@@ -538,5 +546,206 @@ async fn missing_table_in_default_schema_is_not_an_error() -> DFResult<()> {
         error.to_string().contains("no_such_table") && error.to_string().contains("not found"),
         "{error}"
     );
+    Ok(())
+}
+
+/// Tables a schema has not loaded yet are still listed, so `SHOW TABLES` and
+/// `information_schema.tables` see every table of the namespace.
+#[tokio::test]
+async fn information_schema_lists_unqueried_tables() -> DFResult<()> {
+    use datafusion::prelude::SessionConfig;
+
+    let ns = setup_test_context().await?;
+    let root: Arc<dyn LanceNamespace> = Arc::new(
+        DirectoryNamespaceBuilder::new(ns.root_dir.path().to_string_lossy().to_string())
+            .manifest_enabled(true)
+            .dir_listing_enabled(true)
+            .build()
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?,
+    );
+    let ctx = SessionBuilder::new()
+        .with_root(NamespaceLevel::from_root(root))
+        .with_config(SessionConfig::new().with_information_schema(true))
+        .build()
+        .await?;
+
+    let batches = ctx
+        .sql(
+            "SELECT table_catalog, table_schema, table_name FROM information_schema.tables \
+             WHERE table_schema <> 'information_schema' \
+             ORDER BY table_catalog, table_schema, table_name",
+        )
+        .await?
+        .collect()
+        .await?;
+    let mut tables = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            tables.push(
+                (0..3)
+                    .map(|i| col::<StringArray>(batch, i).value(row).to_string())
+                    .collect::<Vec<_>>()
+                    .join("."),
+            );
+        }
+    }
+    assert_eq!(
+        tables,
+        vec![
+            "retail.sales.customers",
+            "retail.sales.orders",
+            "wholesale.sales2.orders2",
+        ]
+    );
+
+    let schema = ctx.catalog("retail").unwrap().schema("sales").unwrap();
+    assert!(schema.table_exist("orders"));
+    assert!(!schema.table_exist("no_such_table"));
+    Ok(())
+}
+
+/// A namespace that reads tables by name, and answers a request to list
+/// tables with `error`.
+#[derive(Debug)]
+struct ListTablesFails {
+    inner: Arc<dyn LanceNamespace>,
+    error: fn() -> lance::Error,
+}
+
+/// The error the trait's default `list_tables` returns.
+fn list_tables_not_supported() -> lance::Error {
+    lance::Error::not_supported("list_tables not implemented")
+}
+
+fn list_tables_broken() -> lance::Error {
+    lance::Error::io("table listing is broken")
+}
+
+#[async_trait::async_trait]
+impl LanceNamespace for ListTablesFails {
+    async fn list_namespaces(
+        &self,
+        request: ListNamespacesRequest,
+    ) -> lance::Result<ListNamespacesResponse> {
+        self.inner.list_namespaces(request).await
+    }
+
+    async fn describe_namespace(
+        &self,
+        request: DescribeNamespaceRequest,
+    ) -> lance::Result<DescribeNamespaceResponse> {
+        self.inner.describe_namespace(request).await
+    }
+
+    async fn namespace_exists(&self, request: NamespaceExistsRequest) -> lance::Result<()> {
+        self.inner.namespace_exists(request).await
+    }
+
+    async fn list_tables(&self, _request: ListTablesRequest) -> lance::Result<ListTablesResponse> {
+        Err((self.error)())
+    }
+
+    async fn describe_table(
+        &self,
+        request: DescribeTableRequest,
+    ) -> lance::Result<DescribeTableResponse> {
+        self.inner.describe_table(request).await
+    }
+
+    async fn table_exists(&self, request: TableExistsRequest) -> lance::Result<()> {
+        self.inner.table_exists(request).await
+    }
+
+    fn namespace_id(&self) -> String {
+        format!("list-tables-fails({})", self.inner.namespace_id())
+    }
+}
+
+/// The test tables' namespace, whose `list_tables` fails with `error`.
+async fn list_tables_fails(
+    ns: &Context,
+    error: fn() -> lance::Error,
+) -> DFResult<Arc<dyn LanceNamespace>> {
+    let inner: Arc<dyn LanceNamespace> = Arc::new(
+        DirectoryNamespaceBuilder::new(ns.root_dir.path().to_string_lossy().to_string())
+            .manifest_enabled(true)
+            .dir_listing_enabled(true)
+            .build()
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?,
+    );
+    Ok(Arc::new(ListTablesFails { inner, error }))
+}
+
+/// Serves `backend` through the REST adapter, and returns the server and a
+/// REST client of it.
+async fn over_rest(
+    backend: Arc<dyn LanceNamespace>,
+) -> DFResult<(RestAdapterHandle, Arc<dyn LanceNamespace>)> {
+    let config = RestAdapterConfig {
+        port: 0,
+        ..Default::default()
+    };
+    let server = RestAdapter::new(backend, config)
+        .start()
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    let client = RestNamespaceBuilder::new(format!("http://127.0.0.1:{}", server.port())).build();
+    Ok((server, Arc::new(client)))
+}
+
+/// Listing tables is optional: a namespace without it still builds its
+/// catalogs, and its tables are still read by name, directly or through the
+/// REST adapter.
+#[tokio::test(flavor = "multi_thread")]
+async fn namespace_without_list_tables_reads_tables_by_name() -> DFResult<()> {
+    let ns = setup_test_context().await?;
+    let direct = list_tables_fails(&ns, list_tables_not_supported).await?;
+    let (server, rest) = over_rest(Arc::clone(&direct)).await?;
+
+    for root in [direct, rest] {
+        let ctx = SessionBuilder::new()
+            .with_root(NamespaceLevel::from_root(root))
+            .build()
+            .await?;
+
+        let schema = ctx.catalog("retail").unwrap().schema("sales").unwrap();
+        assert!(schema.table_names().is_empty());
+
+        let batches = ctx
+            .sql("SELECT count(*) FROM retail.sales.orders")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(col::<Int64Array>(&batches[0], 0).value(0), 3);
+        assert_eq!(schema.table_names(), vec!["orders".to_string()]);
+        assert!(schema.table_exist("orders"));
+    }
+    server.shutdown();
+    Ok(())
+}
+
+/// Any other failure to list tables still fails building the catalogs,
+/// directly or through the REST adapter.
+#[tokio::test(flavor = "multi_thread")]
+async fn failure_to_list_tables_is_an_error() -> DFResult<()> {
+    let ns = setup_test_context().await?;
+    let direct = list_tables_fails(&ns, list_tables_broken).await?;
+    let (server, rest) = over_rest(Arc::clone(&direct)).await?;
+
+    for root in [direct, rest] {
+        let error = SessionBuilder::new()
+            .with_root(NamespaceLevel::from_root(root))
+            .build()
+            .await
+            .err()
+            .expect("listing tables failed");
+        assert!(
+            error.to_string().contains("table listing is broken"),
+            "{error}"
+        );
+    }
+    server.shutdown();
     Ok(())
 }
