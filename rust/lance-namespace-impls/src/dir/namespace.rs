@@ -2393,16 +2393,28 @@ impl LanceNamespace for DirectoryNamespace {
             .load_branch_dataset(&table_uri, branch, None, "create_table_tag")
             .await?;
 
-        dataset
+        if let Err(err) = dataset
             .tags()
             .create(&request.tag, request.version as u64)
             .await
-            .map_err(|e| match e {
-                Error::RefConflict { .. } => Error::from(NamespaceError::TableTagAlreadyExists {
-                    message: format!("tag '{}' for table at '{}'", request.tag, table_uri),
-                }),
+        {
+            // Publication can conflict with deletion even when the tag is absent.
+            return Err(match err {
+                Error::RefConflict { .. } if dataset.tags().get(&request.tag).await.is_ok() => {
+                    NamespaceError::TableTagAlreadyExists {
+                        message: format!(
+                            "tag '{}' for table at '{}': {err}",
+                            request.tag, table_uri
+                        ),
+                    }
+                    .into()
+                }
+                Error::RefNotFound { message } if branch.is_some() => {
+                    NamespaceError::ConcurrentModification { message }.into()
+                }
                 other => Self::map_tag_error(other, &request.tag, &table_uri),
-            })?;
+            });
+        }
 
         Ok(CreateTableTagResponse {
             transaction_id: None,
@@ -2504,35 +2516,52 @@ impl LanceNamespace for DirectoryNamespace {
         };
 
         let table_uri = self.resolve_table_location(&request.id).await?;
-        let mut dataset = self
+        let dataset = self
             .load_dataset(&table_uri, None, "create_table_branch")
             .await?;
-
-        dataset
-            .create_branch(
+        let missing_source = |err: Error| {
+            Error::from(NamespaceError::InvalidInput {
+                message: format!(
+                    "from_branch/from_version for branch '{}' refers to a source that does not exist: {err}",
+                    request.name
+                ),
+            })
+        };
+        // Before reservation a missing ref is the source. During completion
+        // it means another writer removed the destination we just reserved.
+        let reservation = match dataset
+            .reserve_branch(
                 &request.name,
                 (request.from_branch.as_deref(), from_version),
-                None,
             )
             .await
-            .map_err(|e| {
-                // Missing sources can be detected while reserving the branch name or cloning.
-                // Both phases must preserve the create API's InvalidInput response.
-                if matches!(
-                    e,
-                    lance_core::Error::DatasetNotFound { .. }
-                        | lance_core::Error::VersionNotFound { .. }
-                ) {
-                    NamespaceError::InvalidInput {
-                        message: format!(
-                            "from_branch/from_version for branch '{}' refers to a source that does not exist: {}",
-                            request.name, e
-                        ),
-                    }
-                    .into()
-                } else {
-                    Self::map_branch_error(e, &request.name, &table_uri)
+        {
+            Ok(reservation) => reservation,
+            Err(
+                err @ (Error::DatasetNotFound { .. }
+                | Error::VersionNotFound { .. }
+                | Error::RefNotFound { .. }),
+            ) => {
+                return Err(missing_source(err));
+            }
+            Err(Error::RefConflict { message })
+                if dataset.branches().get(&request.name).await.is_err() =>
+            {
+                return Err(NamespaceError::ConcurrentModification { message }.into());
+            }
+            Err(err) => return Err(Self::map_branch_error(err, &request.name, &table_uri)),
+        };
+        dataset
+            .complete_branch(reservation, None)
+            .await
+            .map_err(|err| match err {
+                Error::DatasetNotFound { .. } | Error::VersionNotFound { .. } => {
+                    missing_source(err)
                 }
+                Error::RefConflict { message } | Error::RefNotFound { message } => {
+                    NamespaceError::ConcurrentModification { message }.into()
+                }
+                other => Self::map_branch_error(other, &request.name, &table_uri),
             })?;
 
         Ok(CreateTableBranchResponse {
