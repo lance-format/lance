@@ -4,6 +4,7 @@
 use super::*;
 
 mod table_stats;
+mod transaction_lookup;
 
 #[tokio::test]
 async fn test_create_table() {
