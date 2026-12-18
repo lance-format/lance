@@ -151,6 +151,31 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
     assert roundtrip.column("x").combine_chunks() == bfloat16_array([2.5, None, 4.0])
 
 
+def test_bf16_pandas_to_numpy_from_table(provide_pandas):
+    from ml_dtypes import bfloat16
+
+    table = pa.table({"x": bfloat16_array([1.0, 2.5, 4.0])})
+    series = table.to_pandas()["x"]
+
+    np.testing.assert_array_equal(
+        series.to_numpy(), np.array([1.0, 2.5, 4.0], dtype=bfloat16)
+    )
+
+    with_nulls = pa.table({"x": bfloat16_array([1.0, None, 4.0])}).to_pandas()["x"]
+    assert with_nulls.to_numpy().tolist() == [bfloat16(1.0), None, bfloat16(4.0)]
+    filled = with_nulls.to_numpy(na_value=np.nan)
+    assert filled.dtype == bfloat16
+    # Compare as float32, which holds every bfloat16 value exactly: NumPy's NaN check
+    # does not treat bfloat16 NaNs as equal.
+    np.testing.assert_array_equal(
+        filled.astype(np.float32), np.array([1.0, np.nan, 4.0], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(
+        with_nulls.to_numpy(dtype="float32", na_value=np.nan),
+        np.array([1.0, np.nan, 4.0], dtype=np.float32),
+    )
+
+
 def test_bf16_numpy():
     import numpy as np
     from ml_dtypes import bfloat16
