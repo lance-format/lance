@@ -328,10 +328,15 @@ impl CombinedFieldsBM25Scorer {
     /// clamp makes the ceiling hold by construction rather than by trusting the
     /// query-level validation of the boosts.
     pub fn doc_weight(&self, tf_prime: f32, dl_prime: f32) -> f32 {
-        if self.avg_doc_length <= 0.0 {
+        Self::doc_weight_at_average(self.avg_doc_length, tf_prime, dl_prime)
+    }
+
+    #[inline]
+    pub(super) fn doc_weight_at_average(average: f32, tf_prime: f32, dl_prime: f32) -> f32 {
+        if average <= 0.0 {
             return 0.0;
         }
-        let doc_norm = K1 * (1.0 - B + B * dl_prime / self.avg_doc_length);
+        let doc_norm = K1 * (1.0 - B + B * dl_prime / average);
         let weight = (K1 + 1.0) * tf_prime / (tf_prime + doc_norm);
         if weight.is_nan() {
             // `Inf / Inf`, or a `NaN` that came in through `tf'` / `dl'` /

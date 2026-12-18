@@ -2887,6 +2887,167 @@ async fn budgeted_fts_open_reads_stock_v22_metadata() -> Result<()> {
 }
 
 #[tokio::test]
+async fn budgeted_fts_bm25f_windows_preserve_native_score_bits() -> Result<()> {
+    use crate::scalar::inverted::{
+        CombinedFieldColumn, combined_fields_score_window_admitted,
+        prepare_combined_fields_admitted,
+    };
+    use datafusion_execution::memory_pool::MemoryConsumer;
+    use lance_file::version::ConcreteFileVersion;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let cache = Arc::new(LanceCache::no_cache());
+    let mut object_store = ObjectStore::memory();
+    let wrapper = RequestWrapper::default();
+    let io = Arc::new(AtomicU64::new(0));
+    let counted = io.clone();
+    wrapper.policy.lock().unwrap().set_before_policy(
+        "count admitted BM25F source operations",
+        Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }),
+    );
+    object_store.apply_wrapper(&wrapper);
+    let object_store = Arc::new(object_store);
+    let mut columns = Vec::new();
+    for (name, weight, text) in [
+        (
+            "title",
+            1.0,
+            ["alpha alpha beta", "beta", "alpha beta", "alpha"],
+        ),
+        (
+            "body",
+            2.5,
+            ["gamma", "gamma gamma", "gamma", "gamma gamma gamma"],
+        ),
+        ("topic", 1.25, ["alpha", "alpha", "beta", "delta"]),
+    ] {
+        let store = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            name.into(),
+            cache.clone(),
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(
+            ("text", Utf8, text.to_vec()),
+            (lance_core::ROW_ADDR, UInt64, [0, 1, 2, 3])
+        )?;
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::once(async move { Ok(batch) }),
+        ));
+        InvertedIndexBuilder::new(InvertedIndexParams::default())
+            .update(stream, &store, None)
+            .await?;
+        let store = Arc::new(store.with_payload_read_budget(memory.clone()));
+        let index = InvertedIndex::load(store, None, cache.as_ref()).await?;
+        columns.push(CombinedFieldColumn {
+            column: name.into(),
+            weight,
+            indices: vec![index],
+            stale_rows: None,
+        });
+    }
+
+    let terms = ["alpha".to_owned(), "beta".to_owned()];
+    let mut frequencies = vec![vec![0; terms.len()]; columns.len()];
+    let mut totals = Vec::new();
+    let mut counts = Vec::new();
+    for (column, frequencies) in columns.iter().zip(&mut frequencies) {
+        let (total, count) = column.indices[0]
+            .accumulate_bm25_stats_admitted(&terms, frequencies, &memory, None)
+            .await?;
+        totals.push(total);
+        counts.push(count);
+    }
+    assert_eq!(counts, [4, 4, 4]);
+    assert_eq!(totals, [7, 7, 4]);
+    assert_eq!(frequencies, [vec![3, 3], vec![0, 0], vec![2, 1]]);
+    let tokens = Tokens::new(
+        vec!["alpha".into(), "beta".into(), "alpha".into()],
+        DocType::Text,
+    );
+    let prepared = prepare_combined_fields_admitted(&columns, &tokens, &memory, None).await?;
+    assert_eq!(prepared.terms(), terms);
+    assert_eq!(prepared.scorer().avg_doc_length(), 7.375);
+    let mask = Arc::new(RowAddrMask::all_rows().also_block(RowAddrTreeMap::from_iter([1])));
+
+    let guard = MemoryConsumer::new("BM25F constrained fixture").register(&pool);
+    guard.try_grow((4 << 20) - pool.reserved() - 16).unwrap();
+    let io_before = io.load(Ordering::Relaxed);
+    let error = combined_fields_score_window_admitted(
+        &columns,
+        prepared.terms(),
+        prepared.scorer(),
+        Operator::Or,
+        0..1,
+        &mask,
+        &NoOpMetricsCollector,
+        &memory,
+    )
+    .await
+    .expect_err("one row still needs an admitted posting decoder");
+    assert!(error.to_string().contains("FTS search"));
+    assert_eq!(io.load(Ordering::Relaxed), io_before);
+    drop(guard);
+
+    let expected = |alpha: f32, beta: f32, length: f32| {
+        let idf = (1.5_f32 / 3.5 + 1.0).ln();
+        let norm = 1.2_f32 * (1.0 - 0.75 + 0.75 * length / 7.375);
+        let contribution = |frequency| idf * ((1.2_f32 + 1.0) * frequency / (frequency + norm));
+        (1.75_f32 * (contribution(alpha) + contribution(beta))).to_bits()
+    };
+    for (operator, boost, expected_rows) in [
+        (
+            Operator::Or,
+            1.75,
+            vec![
+                (0, expected(3.25, 1.0, 6.75)),
+                (2, expected(1.0, 2.25, 5.75)),
+                (3, expected(1.0, 0.0, 9.75)),
+            ],
+        ),
+        (Operator::And, 0.0, vec![(0, 0), (2, 0)]),
+    ] {
+        let query = CombinedFieldsQuery::try_new(
+            "alpha beta alpha".into(),
+            vec!["title".into(), "body".into(), "topic".into()],
+        )?
+        .with_operator(operator)
+        .try_with_boost(boost)?;
+        let mut actual = Vec::new();
+        for row in 0..4 {
+            let results = combined_fields_score_window_admitted(
+                &columns,
+                prepared.terms(),
+                prepared.scorer(),
+                &query,
+                row..row + 1,
+                &mask,
+                &NoOpMetricsCollector,
+                &memory,
+            )
+            .await?;
+            actual.extend(
+                results
+                    .rows
+                    .iter()
+                    .map(|&(address, score)| (address, score.to_bits())),
+            );
+        }
+        assert_eq!(actual, expected_rows);
+    }
+    drop(prepared);
+    drop(columns);
+    drop(memory);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn budgeted_fts_phrase_pages_match_stock_v22_native_scores() -> Result<()> {
     use lance_file::version::ConcreteFileVersion;
 

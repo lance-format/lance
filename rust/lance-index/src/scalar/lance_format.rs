@@ -7,6 +7,7 @@ use super::{IndexBinaryReader, IndexFile, IndexReader, IndexStore, IndexWriter};
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
+use datafusion_execution::memory_pool::MemoryReservation;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, WeakLanceCache};
@@ -132,6 +133,7 @@ pub struct LanceIndexStore {
     /// budget, in which case its readers must not be shared via the reader cache.
     has_custom_io_budget: bool,
     payload_read_budget: Option<Arc<dyn PayloadReadBudget>>,
+    admitted_file_roster: Option<Arc<MemoryReservation>>,
     /// None preserves the normal file-writer default; Some caps its configured column cache.
     write_buffer_size: Option<u64>,
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
@@ -279,6 +281,7 @@ impl LanceIndexStore {
             io_priority: 0,
             has_custom_io_budget: false,
             payload_read_budget: None,
+            admitted_file_roster: None,
             write_buffer_size: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
@@ -317,6 +320,7 @@ impl LanceIndexStore {
             metadata_cache,
             file_sizes: Arc::default(),
             file_metadata_sizes: Arc::default(),
+            admitted_file_roster: None,
             written_metadata_sizes: Arc::default(),
             ..self.clone()
         }
@@ -345,6 +349,13 @@ impl LanceIndexStore {
     pub fn with_payload_read_budget(mut self, budget: Arc<dyn PayloadReadBudget>) -> Self {
         self.payload_read_budget = Some(budget);
         self.metadata_cache = Arc::new(LanceCache::no_cache());
+        self
+    }
+
+    /// Retain the caller's reservation for this store's file-size maps.
+    #[doc(hidden)]
+    pub fn with_admitted_file_roster(mut self, memory: MemoryReservation) -> Self {
+        self.admitted_file_roster = Some(Arc::new(memory));
         self
     }
 

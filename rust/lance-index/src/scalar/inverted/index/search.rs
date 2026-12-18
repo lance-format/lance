@@ -402,6 +402,88 @@ impl InvertedIndex {
         Ok((total_tokens, num_docs, token_docs))
     }
 
+    /// Fold exact modern row-document statistics into a caller-owned term vector.
+    ///
+    /// The caller must keep the vocabulary and accumulator charged to `memory`.
+    /// On error, discard the accumulator. This path visits one partition and one
+    /// posting metadata record at a time and never applies the candidate mask.
+    #[doc(hidden)]
+    pub async fn accumulate_bm25_stats_admitted(
+        &self,
+        terms: &[String],
+        doc_freq: &mut [usize],
+        memory: &FtsSearchMemory,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<(u64, usize)> {
+        let _permit = memory.admit_partition().await;
+        self.accumulate_bm25_stats_with_budget(terms, doc_freq, memory, metrics)
+            .await
+    }
+
+    pub(in crate::scalar::inverted) async fn accumulate_bm25_stats_with_budget(
+        &self,
+        terms: &[String],
+        doc_freq: &mut [usize],
+        memory: &dyn lance_io::scheduler::PayloadReadBudget,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<(u64, usize)> {
+        self.validate_admitted_row_documents(memory)?;
+        if terms.len() != doc_freq.len() {
+            return Err(Error::invalid_input(
+                "FTS statistics must have one slot per term",
+            ));
+        }
+
+        let io_stats = metrics.and_then(|metrics| metrics.io_stats().map(|stats| stats.recorder()));
+        let mut total_tokens = 0_u64;
+        let mut num_docs = 0_usize;
+        for partition in &self.partitions {
+            let stats = partition.docs.stats_with_io_stats(io_stats.clone()).await?;
+            total_tokens = total_tokens
+                .checked_add(stats.total_tokens)
+                .ok_or_else(|| Error::index("FTS corpus token count overflows u64"))?;
+            num_docs = num_docs
+                .checked_add(stats.num_docs)
+                .ok_or_else(|| Error::index("FTS corpus document count overflows usize"))?;
+            for (term, total) in terms.iter().zip(doc_freq.iter_mut()) {
+                if let Some(token_id) = partition.tokens.get(term) {
+                    let count = partition
+                        .inverted_list
+                        .posting_len_for_token(token_id, metrics)
+                        .await?;
+                    *total = total
+                        .checked_add(count)
+                        .ok_or_else(|| Error::index("FTS corpus term frequency overflows usize"))?;
+                }
+            }
+        }
+        Ok((total_tokens, num_docs))
+    }
+
+    pub(in crate::scalar::inverted) fn validate_admitted_row_documents(
+        &self,
+        memory: &dyn lance_io::scheduler::PayloadReadBudget,
+    ) -> Result<()> {
+        let same_budget = |store: &dyn IndexStore| {
+            index_payload_budget(store).is_some_and(|budget| std::ptr::addr_eq(budget, memory))
+        };
+        if !same_budget(self.store.as_ref())
+            || !self.results_are_row_addresses
+            || self.params().get_document_granularity() != DocumentGranularity::Row
+            || !self.deleted_fragments().is_empty()
+            || self.partitions.iter().any(|partition| {
+                !same_budget(partition.store())
+                    || partition.is_legacy()
+                    || partition.docs.modern().is_none()
+            })
+        {
+            return Err(Error::backpressure(
+                "admitted FTS requires modern row-address documents opened with the same query budget",
+            ));
+        }
+        Ok(())
+    }
+
     /// Return BM25 statistics synchronously when every required value is loaded.
     ///
     /// This is an all-or-nothing probe for the full-prewarm query path. It never

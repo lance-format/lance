@@ -134,6 +134,7 @@ async fn prepare_batched_leaves(
                 has_all_query_positions: expanded.has_all_query_positions,
                 can_reuse_scorer: true,
                 term_ids,
+                _admitted_stats: None,
             },
         ));
     }

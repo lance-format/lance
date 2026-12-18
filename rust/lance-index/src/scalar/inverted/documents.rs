@@ -1187,6 +1187,47 @@ impl ResidentAddressProjection {
         }
     }
 
+    /// Fold a native window without building or caching an uncharged reverse
+    /// permutation. The common dense ordered projection uses two binary searches.
+    pub(super) fn visit_address_window(
+        &self,
+        window: Range<u64>,
+        mut visit: impl FnMut(u64, DocId),
+    ) -> Result<()> {
+        if window.is_empty() {
+            return Ok(());
+        }
+        let dense_ordered = match self.try_ordered_row_addresses() {
+            Ok(ordered) => !ordered.has_sparse_live_docs(),
+            Err(RowAddressProjectionOrderError::OutOfOrder { .. }) => false,
+            Err(error @ RowAddressProjectionOrderError::Duplicate { .. }) => {
+                return Err(Error::index(format!(
+                    "invalid FTS row-address projection: {error}"
+                )));
+            }
+        };
+        if dense_ordered {
+            let positions = AddressDocIdLookup::Identity.positions_in_address_range(
+                self,
+                window.start,
+                window.end - 1,
+            );
+            for index in positions {
+                visit(self.stored_address(index), DocId::new(index as u32));
+            }
+        } else {
+            for index in 0..self.len() {
+                let doc_id = DocId::new(index as u32);
+                if let Some(address) = self.address(doc_id)
+                    && window.contains(&address)
+                {
+                    visit(address, doc_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Add only fragments containing a visible document in this projection.
     pub(super) fn extend_candidate_fragments(
         &self,

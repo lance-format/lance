@@ -24,6 +24,7 @@
 //! scoring for a top-k query without changing the top-k it returns; see
 //! [`combined_fields_search`].
 
+mod admitted;
 mod cursor;
 mod flat;
 mod maxscore;
@@ -37,6 +38,9 @@ use std::sync::Arc;
 use lance_core::{Error, Result};
 use lance_select::RowAddrTreeMap;
 
+pub use admitted::{
+    AdmittedCombinedFields, combined_fields_score_window_admitted, prepare_combined_fields_admitted,
+};
 pub use flat::{
     collect_flat_combined_field_stats, flat_combined_fields_search_stream,
     flat_combined_fields_search_with_scorer_stream,
