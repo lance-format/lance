@@ -564,16 +564,12 @@ debugging query performance.</p>
 explicitly stated otherwise. Users may create multiple tables and share tables between threads.
 Operations may run in parallel on the same table, but some operations may lead to conflicts. For
 details see <a href="../../format/table/transaction/#conflict-resolution">conflict resolution</a>.</p>
-<p>Most Lance operations will use multiple threads to perform work in parallel. There are two thread
-pools in lance: the IO thread pool and the compute thread pool. The IO thread pool is used for
-reading and writing data from disk. The compute thread pool is used for performing computations
-on data. The number of threads in each pool can be configured by the user.</p>
-<p>The IO thread pool is used for reading and writing data from disk. The number of threads in the IO
-thread pool is determined by the object store that the operation is working with. Local object stores
-will use 8 threads by default. Cloud object stores will use 64 threads by default. This is a fairly
-conservative default and you may need 128 or 256 threads to saturate network bandwidth on some cloud
-providers. The <code>LANCE_IO_THREADS</code> environment variable can be used to override the number of IO
-threads. If you increase this variable you may also want to increase the <code>io_buffer_size</code>.</p>
+<p>Tune storage request concurrency separately from the compute thread pool. An object store's default
+I/O parallelism is 8 for local storage and 64 for cloud storage. To change it, set
+<code>LANCE_IO_THREADS</code> to a positive integer before opening the dataset. Each store reads the
+environment at construction; an explicit Rust <code>ObjectStoreParams::io_parallelism</code> takes precedence.
+This setting controls how many I/O requests operations can issue in parallel, not how many OS
+threads Lance creates. When increasing concurrency, you may also need to increase <code>io_buffer_size</code>.</p>
 <p>The compute thread pool is used for performing computations on data. The number of threads in the
 compute thread pool is determined by the number of cores on the machine: it is the number of logical
 CPUs minus a reservation for I/O and control tasks, with a minimum of 1. The reservation defaults to
@@ -819,9 +815,9 @@ the scan:</p>
   Scans with unknown row counts or variable-width fields use the budget-based fallback. An explicit
   <code>fragment_readahead</code> takes precedence over <code>LANCE_DEFAULT_FRAGMENT_READAHEAD</code>; either overrides automatic
   window selection.</li>
-<li><code>LANCE_IO_THREADS</code> limits concurrent storage requests for the process. Cloud stores default to 64, which is
-  intended for high-bandwidth, in-region access and can be too aggressive across regions or over the public
-  internet.</li>
+<li><code>LANCE_IO_THREADS</code> sets the storage parallelism used by a scan. Separate scans do not share a
+  process-wide request budget through this setting. The cloud default of 64 can be too aggressive
+  across regions or over the public internet.</li>
 <li><code>io_buffer_size</code> limits buffered I/O bytes and applies backpressure when decoding falls behind.</li>
 <li><code>batch_readahead</code> limits concurrent batch decoding. It does not control the size of storage range requests.</li>
 </ul>
