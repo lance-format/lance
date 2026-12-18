@@ -1828,10 +1828,10 @@ older than a specified duration.</p>
 </span></code></pre></div>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
-<p>Auto cleanup runs as part of the commit path. If your writer does not have
-delete permissions, or you are doing high-frequency writes where the extra
-latency matters, pass <code>skip_auto_cleanup=True</code> to <code>write_dataset</code> to skip it
-on a per-write basis.</p>
+<p>The Python <code>lance.write_dataset</code> API has no per-write option to skip
+automatic cleanup. If cleanup should run outside your write path, use
+<code>ds.optimize.disable_auto_cleanup()</code> to turn it off for the dataset and
+<a href="#other-cleanup-strategies">run cleanup separately</a>.</p>
 </div>
 <h3 id="other-cleanup-strategies">Other cleanup strategies<a class="headerlink" href="#other-cleanup-strategies" title="Permanent link">&para;</a></h3>
 <p>It is common to run cleanup as a periodic background task on a dedicated server
