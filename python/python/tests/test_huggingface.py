@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import math
+from datetime import date, datetime
 from pathlib import Path
 
 import lance
@@ -138,28 +140,46 @@ def test_iterable_dataset_without_features_keeps_later_columns(tmp_path: Path):
         lance.write_dataset(source, tmp_path / "later.lance")
 
 
+UNFIT = r"column 'meta' has values that do not fit its "
+
+
 @pytest.mark.parametrize(
-    "late_value, error",
+    "first_value, late_value, error",
     [
-        ({"a": 1000, "payload": "keep"}, r"gained fields \['meta.payload'\]"),
-        ([{"a": 1000, "payload": "keep"}], r"gained fields \['meta\[\].payload'\]"),
-        (1.5, r"column 'meta' has values that do not fit its type int64"),
+        ({"a": 0}, {"a": 1, "payload": "keep"}, r"gained fields \['meta.payload'\]"),
+        (
+            [{"a": 0}],
+            [{"a": 1, "payload": "keep"}],
+            r"gained fields \['meta\[\].payload'\]",
+        ),
+        (0, 1.5, UNFIT + r"type int64,"),
+        ({"a": 0}, (1.5,), UNFIT + r"type struct<a: int64>,"),
+        ([{"a": 0}], [(1.5,)], UNFIT + r"type list<item: struct<a: int64>>,"),
+        (
+            date(2025, 1, 1),
+            datetime(2025, 1, 1, 12, 30),
+            UNFIT + r"type date32\[day\],",
+        ),
+        (np.float32(0.5), 1e40, UNFIT + r"type float,"),
     ],
-    ids=["struct_field", "list_struct_field", "fraction_in_int_column"],
+    ids=[
+        "struct_field",
+        "list_struct_field",
+        "fraction_in_int_column",
+        "fraction_in_tuple_struct",
+        "fraction_in_list_of_tuple_structs",
+        "time_of_day_in_date_column",
+        "overflow_in_float32_column",
+    ],
 )
 def test_iterable_dataset_without_features_rejects_lossy_later_rows(
-    tmp_path: Path, late_value, error
+    tmp_path: Path, first_value, late_value, error
 ):
     # The first 1000 rows set the inferred schema. A later row that it can't
-    # hold fails the write instead of losing a field or a fraction.
+    # hold fails the write instead of losing a field or changing a value.
     def gen():
         for i in range(1000):
-            if isinstance(late_value, dict):
-                yield {"id": i, "meta": {"a": i}}
-            elif isinstance(late_value, list):
-                yield {"id": i, "meta": [{"a": i}]}
-            else:
-                yield {"id": i, "meta": i}
+            yield {"id": i, "meta": first_value}
         yield {"id": 1000, "meta": late_value}
 
     source = datasets.IterableDataset.from_generator(gen)
@@ -168,19 +188,49 @@ def test_iterable_dataset_without_features_rejects_lossy_later_rows(
 
 
 def test_iterable_dataset_without_features_fills_later_sparse_rows(tmp_path: Path):
-    # Later rows may still leave out fields, and widen integers to floats.
+    # Later rows may still leave out fields, widen integers to floats and dates
+    # to timestamps, write a struct as a tuple, and hold NaN.
     def gen():
         for i in range(1000):
-            yield {"id": i, "meta": {"a": i, "b": "x"}, "score": 0.5}
-        yield {"id": 1000, "meta": {"a": 1000}, "score": 2}
+            yield {
+                "id": i,
+                "meta": {"a": i, "b": "x"},
+                "pair": {"a": i, "b": i},
+                "score": 0.5,
+                "ratio": np.float32(0.25),
+                "when": datetime(2025, 1, 1, 12, 30),
+            }
+        yield {
+            "id": 1000,
+            "meta": {"a": 1000},
+            "pair": (1000, 1001),
+            "score": 2,
+            "ratio": float("nan"),
+            "when": date(2025, 1, 2),
+        }
         yield {"id": 1001}
 
     ds = lance.write_dataset(
         datasets.IterableDataset.from_generator(gen), tmp_path / "sparse.lance"
     )
-    assert ds.to_table().slice(1000).to_pylist() == [
-        {"id": 1000, "meta": {"a": 1000, "b": None}, "score": 2.0},
-        {"id": 1001, "meta": None, "score": None},
+    rows = ds.to_table().slice(1000).to_pylist()
+    assert math.isnan(rows[0].pop("ratio"))
+    assert rows == [
+        {
+            "id": 1000,
+            "meta": {"a": 1000, "b": None},
+            "pair": {"a": 1000, "b": 1001},
+            "score": 2.0,
+            "when": datetime(2025, 1, 2),
+        },
+        {
+            "id": 1001,
+            "meta": None,
+            "pair": None,
+            "score": None,
+            "ratio": None,
+            "when": None,
+        },
     ]
 
 

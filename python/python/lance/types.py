@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import datetime
+import decimal
 import itertools
+import math
 from dataclasses import dataclass
 from functools import singledispatch
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Optional, Union
@@ -384,11 +387,21 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
 def _conform_to_inferred_schema(rows: list[object], schema: pa.Schema):
     """Convert rows to a schema that earlier rows inferred, without losing data.
 
-    Arrow drops fields outside ``schema`` and truncates values that its types
-    cannot hold, such as a float in an integer column. Convert the rows on
-    their own first, and fail if either would happen.
+    Arrow drops fields outside ``schema``, and converting a value to a column
+    type can change it without an error: ``1.5`` becomes ``1`` in an integer
+    column, a timestamp loses its time of day in a date column, and ``1e40``
+    becomes ``inf`` in a float32 column. Convert the rows on their own first,
+    and fail if a field would be dropped or a value would change.
     """
-    own = pa.RecordBatch.from_pylist(_fill_missing_keys(rows))
+    rows = _fill_missing_keys(rows)
+    try:
+        own = pa.RecordBatch.from_pylist(rows)
+    except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
+        raise ValueError(
+            "Cannot check Hugging Face IterableDataset rows after the first 1000 "
+            f"against the schema those rows inferred ({e}); pass a schema or "
+            "declare the dataset's features"
+        ) from e
     new = _fields_outside(pa.struct(list(own.schema)), pa.struct(list(schema)))
     if new:
         raise ValueError(
@@ -396,21 +409,68 @@ def _conform_to_inferred_schema(rows: list[object], schema: pa.Schema):
             "first 1000 rows, which set the inferred schema; pass a schema or "
             "declare the dataset's features"
         )
-    for field in own.schema:
-        target = schema.field(field.name).type
-        try:
-            own.column(field.name).cast(target, safe=True)
-        except pa.ArrowInvalid as e:
-            raise ValueError(
-                f"Hugging Face IterableDataset column {field.name!r} has values "
-                f"that do not fit its type {target}, which the first 1000 rows "
-                "inferred; pass a schema or declare the dataset's features"
-            ) from e
-        except pa.ArrowNotImplementedError:
-            # Older PyArrow cannot cast between some nested types. The
-            # conversion below still checks that the values fit.
-            pass
-    return pa.RecordBatch.from_pylist(rows, schema=schema)
+    columns = []
+    for field in schema:
+        if field.name not in own.schema.names:
+            columns.append(pa.nulls(own.num_rows, field.type))
+            continue
+        column = own.column(field.name)
+        if column.type != field.type:
+            try:
+                column = column.cast(field.type)
+            except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+                # A struct written as a tuple is inferred as a list, which
+                # Arrow does not cast to a struct, so convert the rows' values.
+                try:
+                    column = pa.array(
+                        [row[field.name] for row in rows], type=field.type
+                    )
+                except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
+                    raise _unfit_column_error(field) from e
+            own_values = own.column(field.name).to_pylist()
+            if not _same_value(own_values, column.to_pylist()):
+                raise _unfit_column_error(field)
+        columns.append(column)
+    return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+
+def _unfit_column_error(field: pa.Field) -> ValueError:
+    return ValueError(
+        f"Hugging Face IterableDataset column {field.name!r} has values that do "
+        f"not fit its type {field.type}, which the first 1000 rows inferred; "
+        "pass a schema or declare the dataset's features"
+    )
+
+
+def _same_value(own, converted) -> bool:
+    """Return whether ``converted`` holds the same data as ``own``.
+
+    ``own`` is a value read back from the rows' own inferred type, so a struct
+    written as a tuple is a list, and a dict for a map column is a dict.
+    Widening an int to a float or a date to a timestamp keeps the data.
+    """
+    if isinstance(converted, dict):
+        if isinstance(own, dict):
+            return all(_same_value(own.get(k), v) for k, v in converted.items())
+        converted = list(converted.values())
+    elif isinstance(converted, (list, tuple)) and isinstance(own, dict):
+        own = list(own.items())
+    if isinstance(converted, (list, tuple)):
+        return (
+            isinstance(own, (list, tuple))
+            and len(own) == len(converted)
+            and all(map(_same_value, own, converted))
+        )
+    if isinstance(own, float) and math.isnan(own):
+        return isinstance(converted, float) and math.isnan(converted)
+    if isinstance(own, _NUMBERS) and isinstance(converted, _NUMBERS):
+        return own == converted
+    if type(own) is datetime.date and type(converted) is datetime.datetime:
+        return converted.time() == datetime.time() and converted.date() == own
+    return type(own) is type(converted) and own == converted
+
+
+_NUMBERS = (int, float, decimal.Decimal)
 
 
 def _fields_outside(src: pa.DataType, dst: pa.DataType, path: str = "") -> list:
