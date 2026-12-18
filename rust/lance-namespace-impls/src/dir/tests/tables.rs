@@ -975,6 +975,8 @@ async fn test_relative_root_stays_put_after_chdir_before_first_write() {
         .build()
         .await
         .unwrap();
+    // The root is kept as given, so the locations the namespace returns do not change.
+    assert_eq!(namespace.root, "db");
     std::env::set_current_dir(&second).unwrap();
 
     let mut create = CreateTableRequest::new();
@@ -994,6 +996,27 @@ async fn test_relative_root_stays_put_after_chdir_before_first_write() {
     assert!(!first.join("db").join("t.lance").exists());
     assert!(!second.join("db").join("__manifest").exists());
     assert!(other_sentinel.exists());
+}
+
+/// A `~` root names the home directory, as it does for the store, so the
+/// catalog is opened there and not under a literal `~` in the current directory.
+#[tokio::test]
+async fn test_tilde_root_opens_the_catalog_under_the_home_directory() {
+    let Some(home) = std::env::home_dir() else {
+        return;
+    };
+    let namespace = DirectoryNamespaceBuilder::new("~/lance-ns-tilde-test")
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+
+    let expected = Url::from_directory_path(home.join("lance-ns-tilde-test")).unwrap();
+    assert_eq!(
+        namespace.manifest_root,
+        expected.as_str().trim_end_matches('/')
+    );
+    assert_eq!(namespace.root, "~/lance-ns-tilde-test");
 }
 
 #[tokio::test]

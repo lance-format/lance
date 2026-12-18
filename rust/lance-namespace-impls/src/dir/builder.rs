@@ -7,7 +7,7 @@ use std::sync::Arc;
 use lance::session::Session;
 use lance_core::Result;
 use lance_core::utils::parse::str_to_bool;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, uri_to_url};
 use lance_namespace::error::NamespaceError;
 use object_store::path::Path;
 use tokio::sync::OnceCell;
@@ -579,13 +579,11 @@ impl DirectoryNamespaceBuilder {
     /// - The root path is invalid
     /// - Connection to the storage backend fails
     /// - Storage options are invalid
-    pub async fn build(mut self) -> Result<DirectoryNamespace> {
-        // A relative root is resolved against the current directory each time it
-        // is read. Resolve it once, so the catalog, table locations and drops all
-        // stay under the directory the namespace was built in.
-        self.root = Self::absolute_local_root(self.root);
+    pub async fn build(self) -> Result<DirectoryNamespace> {
+        let manifest_root = Self::manifest_root(&self.root)?;
         let (object_store, base_path) =
-            Self::initialize_object_store(&self.root, &self.storage_options, &self.session).await?;
+            Self::initialize_object_store(&manifest_root, &self.storage_options, &self.session)
+                .await?;
 
         let table_discovery_mode = TableDiscoveryMode::from_flags(
             self.manifest_enabled,
@@ -595,7 +593,7 @@ impl DirectoryNamespaceBuilder {
 
         let manifest_ns = if table_discovery_mode.has_manifest() {
             match manifest::ManifestNamespace::open_from_directory(
-                self.root.clone(),
+                manifest_root.clone(),
                 self.storage_options.clone(),
                 self.session.clone(),
                 object_store.clone(),
@@ -645,6 +643,7 @@ impl DirectoryNamespaceBuilder {
 
         Ok(DirectoryNamespace {
             root: self.root,
+            manifest_root,
             storage_options: self.storage_options,
             session: self.session,
             object_store,
@@ -664,15 +663,19 @@ impl DirectoryNamespaceBuilder {
         })
     }
 
-    /// Make a relative local path absolute against the current directory, and
-    /// return any other root unchanged.
-    fn absolute_local_root(root: String) -> String {
-        if url::Url::parse(&root).is_ok() || !std::path::Path::new(&root).is_relative() {
-            return root;
-        }
-        match std::path::absolute(&root) {
-            Ok(path) => path.to_string_lossy().into_owned(),
-            Err(_) => root,
+    /// The root the store and the catalog are opened from.
+    ///
+    /// A local path root (relative, `~`, or a Windows drive path) is resolved
+    /// against the current directory each time it is read, and the catalog is
+    /// opened lazily, on the first write. Resolve it once here, through the same
+    /// resolver the store uses, so `base_path` and the catalog come from one
+    /// resolution and a later change of directory cannot move the catalog. URI
+    /// roots are kept as given, and `root` itself is kept for the locations the
+    /// namespace returns.
+    fn manifest_root(root: &str) -> Result<String> {
+        match url::Url::parse(root) {
+            Ok(url) if url.scheme().len() > 1 => Ok(root.to_string()),
+            _ => Ok(uri_to_url(root)?.as_str().trim_end_matches('/').to_string()),
         }
     }
 
