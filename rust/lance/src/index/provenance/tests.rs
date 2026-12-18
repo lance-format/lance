@@ -3030,6 +3030,15 @@ async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
 /// Two BTree segments staged on one snapshot and merged on it, then
 /// `later` concurrent commits. Returns the table at the merge and the merge.
 async fn merged_at_build(uri: &str, later: impl AsyncFnOnce(Dataset)) -> (Dataset, IndexMetadata) {
+    let (dataset, staged) = staged_at_build(uri).await;
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    assert_eq!(merged.dataset_version, dataset.manifest.version);
+    later(Dataset::open(uri).await.unwrap()).await;
+    (dataset, merged)
+}
+
+/// Two BTree segments staged on a two-fragment table's current snapshot.
+async fn staged_at_build(uri: &str) -> (Dataset, Vec<IndexMetadata>) {
     let params = WriteParams {
         max_rows_per_file: 10,
         ..Default::default()
@@ -3050,10 +3059,7 @@ async fn merged_at_build(uri: &str, later: impl AsyncFnOnce(Dataset)) -> (Datase
         vec![0, 1],
     )
     .await;
-    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
-    assert_eq!(merged.dataset_version, dataset.manifest.version);
-    later(Dataset::open(uri).await.unwrap()).await;
-    (dataset, merged)
+    (dataset, staged)
 }
 
 async fn append_rows(mut dataset: Dataset) {
@@ -3066,6 +3072,61 @@ async fn append_rows(mut dataset: Dataset) {
             );
         dataset.append(reader, None).await.unwrap();
     }
+}
+
+/// Optimize merges keep to written coverage, even with every input built
+/// on the merge snapshot.
+#[tokio::test]
+async fn test_a_merge_inside_optimize_writes_no_coverage_record() {
+    let test_dir = TempStrDir::default();
+    let (dataset, staged) = staged_at_build(&test_dir).await;
+    let recorded = with_local_optimize_coverage(async {
+        let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+        assert_eq!(merged.dataset_version, dataset.manifest.version);
+        read_staged_coverage_record(&dataset, &merged)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert!(!recorded);
+}
+
+/// An input built on an earlier snapshot is not proven built on this one,
+/// even when the merge is stamped with this snapshot's version.
+#[cfg(feature = "geo")]
+#[tokio::test]
+async fn test_a_merge_of_inputs_from_different_snapshots_writes_no_coverage_record() {
+    use crate::utils::test::geo;
+
+    let test_dir = TempStrDir::default();
+    let (schema, mut batches) = geo::batches(10, 3);
+    let appended = batches.pop().unwrap();
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone());
+    let params = WriteParams {
+        max_rows_per_file: 10,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(reader, &test_dir, Some(params))
+        .await
+        .unwrap();
+    let index_params = ScalarIndexParams::for_builtin(BuiltinIndexType::RTree);
+    let mut staged = geo::stage_rtree_segments(&mut dataset, &index_params, vec![0]).await;
+    dataset
+        .append(RecordBatchIterator::new([Ok(appended)], schema), None)
+        .await
+        .unwrap();
+    staged.extend(geo::stage_rtree_segments(&mut dataset, &index_params, vec![1]).await);
+    assert_eq!(staged[0].dataset_version + 1, staged[1].dataset_version);
+
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    assert_eq!(merged.dataset_version, dataset.manifest.version);
+    assert!(
+        read_staged_coverage_record(&dataset, &merged)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// A merge on its inputs' own snapshot leaves a coverage record, so its

@@ -4584,8 +4584,11 @@ mod tests {
     /// A merge stamps its oldest input's version but can hold values written
     /// after it. Merged again on that version, it must not be certified as
     /// built there: a restore to that version would then serve the newer values.
+    #[rstest::rstest]
+    #[case::without_record(true)]
+    #[case::with_record(false)]
     #[tokio::test]
-    async fn test_remerge_on_oldest_input_version_is_not_certified() {
+    async fn test_remerge_on_oldest_input_version_is_not_certified(#[case] delete_record: bool) {
         let dir = TempStrDir::default();
         let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
@@ -4606,19 +4609,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(merged.dataset_version, base.version_id());
-        // Older writers did not record the merge's build snapshot.
-        let proof = later
-            .indice_files_dir(&merged)
-            .unwrap()
-            .join(merged.uuid.to_string())
-            .join(super::super::provenance::STAGED_COVERAGE_FILE);
-        later
-            .object_store_for_index(&merged)
-            .await
-            .unwrap()
-            .delete(&proof)
-            .await
-            .unwrap();
+        if delete_record {
+            // Older writers did not record the merge's build snapshot.
+            let proof = later
+                .indice_files_dir(&merged)
+                .unwrap()
+                .join(merged.uuid.to_string())
+                .join(super::super::provenance::STAGED_COVERAGE_FILE);
+            later
+                .object_store_for_index(&merged)
+                .await
+                .unwrap()
+                .delete(&proof)
+                .await
+                .unwrap();
+        }
 
         let remerged = base
             .merge_existing_index_segments(vec![merged])
