@@ -4500,6 +4500,7 @@ mod tests {
         }
 
         fn codes(width: usize) -> ArrayRef {
+            // 251 is prime, so no two of the 40 rows get the same codes at any width.
             let values = (0..NUM_ROWS * width).map(|i| (i % 251) as u8);
             Arc::new(
                 FixedSizeListArray::try_new_from_values(
