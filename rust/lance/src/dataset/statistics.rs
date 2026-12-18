@@ -41,8 +41,8 @@ impl Dataset {
         self.io_stats(ObjectStore::io_stats_snapshot)
     }
 
-    /// Read and reset each distinct store counted by [Self::io_stats_snapshot].
-    /// Resets affect all handles sharing a store and occur separately for each store.
+    /// Read and reset each distinct tracker counted by [Self::io_stats_snapshot].
+    /// Resets affect all handles sharing a tracker and occur separately for each tracker.
     ///
     /// ```
     /// # fn measure(dataset: &lance::Dataset) {
@@ -60,10 +60,10 @@ impl Dataset {
             return total;
         }
         let storage = self.table_view().storage();
-        let mut seen = HashSet::from([Arc::as_ptr(primary)]);
+        let mut seen = HashSet::from([primary.io_tracker().counter_id()]);
         for &id in self.manifest.base_paths.keys() {
             if let Some(store) = storage.resolved_object_store(Some(id), &self.manifest.base_paths)
-                && seen.insert(Arc::as_ptr(&store))
+                && seen.insert(store.io_tracker().counter_id())
             {
                 total += collect(&store);
             }

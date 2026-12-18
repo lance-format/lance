@@ -5,10 +5,14 @@ use std::sync::Arc;
 
 use arrow_array::record_batch;
 use lance::dataset::transaction::{Operation, Transaction};
-use lance::dataset::{CommitBuilder, InsertBuilder, WriteDestination, WriteMode, WriteParams};
+use lance::dataset::{
+    CommitBuilder, DatasetRuntimeConfig, InsertBuilder, WriteDestination, WriteMode, WriteParams,
+};
+use lance::session::Session;
 use lance::{Dataset, Error, Result};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_io::object_store::ObjectStore;
+use lance_io::utils::tracking_store::IoStats;
 use lance_table::format::{IndexMetadata, Manifest, Transaction as TableTransaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
@@ -248,5 +252,36 @@ async fn shallow_clone_io_stats_include_base_reads() -> Result<()> {
     assert_eq!(delta.read_bytes, snapshot.read_bytes);
     let reset = clone.io_stats_incremental();
     assert_eq!((reset.read_iops, reset.read_bytes), (0, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn shallow_clone_counts_shared_tracker_once() -> Result<()> {
+    let source = TempStrDir::default();
+    let target = TempStrDir::default();
+    let mut ds = InsertBuilder::new(source.as_str())
+        .with_params(&WriteParams {
+            session: Some(Arc::new(Session::new(0, 0, Default::default()))),
+            ..Default::default()
+        })
+        .execute(vec![record_batch!(("id", Int32, [1, 2]))?])
+        .await?;
+    let clone = ds
+        .shallow_clone(target.as_str(), ds.version_id(), None)
+        .await?
+        .reconfigure(DatasetRuntimeConfig {
+            block_size: Some(8192),
+            ..Default::default()
+        })
+        .await?;
+    clone.io_stats_incremental();
+    clone.take(&[0], clone.schema().clone()).await?;
+    let single = ds.io_stats_snapshot();
+    let snapshot = clone.io_stats_snapshot();
+    let delta = clone.io_stats_incremental();
+    let reads = |stats: &IoStats| (stats.read_iops, stats.read_bytes);
+    assert!(single.read_bytes > 0);
+    assert_eq!(reads(&snapshot), reads(&single));
+    assert_eq!(reads(&delta), reads(&snapshot));
     Ok(())
 }

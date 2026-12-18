@@ -195,6 +195,20 @@ pub struct IOTracker {
 }
 
 impl IOTracker {
+    /// Identity shared by clones, valid while the counters are alive.
+    ///
+    /// ```
+    /// let tracker = lance_io::utils::tracking_store::IOTracker::default();
+    /// assert_eq!(tracker.counter_id(), tracker.clone().counter_id());
+    /// ```
+    pub fn counter_id(&self) -> usize {
+        #[cfg(feature = "test-util")]
+        let counters = &self.stats;
+        #[cfg(not(feature = "test-util"))]
+        let counters = &self.counters;
+        Arc::as_ptr(counters).addr()
+    }
+
     /// Get IO statistics and reset the counters (incremental pattern).
     ///
     /// This returns the accumulated statistics since the last call and resets
