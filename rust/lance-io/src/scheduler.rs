@@ -1624,6 +1624,7 @@ impl ScanScheduler {
         Ok(FileScheduler {
             reader: reader.into(),
             has_store_prefix: true,
+            file_size: Some(file_size_bytes),
             block_size,
             has_explicit_block_size: self.storage.has_explicit_block_size(),
             root: self.clone(),
@@ -1703,6 +1704,7 @@ impl ScanScheduler {
         FileScheduler {
             reader,
             has_store_prefix: false,
+            file_size: None,
             block_size: self.storage.block_size() as u64,
             has_explicit_block_size: self.storage.has_explicit_block_size(),
             root: self.clone(),
@@ -2059,6 +2061,8 @@ impl AsRef<[u8]> for ReservedReadBytes {
 pub struct FileScheduler {
     reader: Arc<dyn Reader>,
     has_store_prefix: bool,
+    /// Size of the file in bytes, when it was known at open.
+    file_size: Option<u64>,
     root: Arc<ScanScheduler>,
     block_size: u64,
     has_explicit_block_size: bool,
@@ -3245,6 +3249,15 @@ impl FileScheduler {
     pub fn store_prefix(&self) -> Option<&str> {
         self.has_store_prefix
             .then_some(self.root.storage.store_prefix.as_str())
+    }
+
+    /// Size of the file in bytes, if it was known when the file was opened.
+    ///
+    /// Files opened with [`ScanScheduler::open_file`] always know their size;
+    /// [`ScanScheduler::open_reader`] and [`ScanScheduler::open_file_for_ranges`]
+    /// do not probe it.
+    pub fn file_size(&self) -> Option<u64> {
+        self.file_size
     }
 
     /// Largest single read this scheduler issues; larger requests are split.

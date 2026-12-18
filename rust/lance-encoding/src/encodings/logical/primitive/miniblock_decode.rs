@@ -989,7 +989,7 @@ impl DecodeMiniBlockTask {
         // rep.len() / def.len() because it doesn't count invisible items
         total_items: u64,
         preamble_action: PreambleAction,
-    ) -> (Range<u64>, Range<u64>) {
+    ) -> Result<(Range<u64>, Range<u64>)> {
         if let Some(rep) = rep {
             let mut rep = rep.as_ref();
             // If there is a preamble and we need to skip it then do that first.  The work is the same
@@ -1017,16 +1017,24 @@ impl DecodeMiniBlockTask {
                     };
                     // It is possible for a chunk to be entirely partial values but if it is then it
                     // should never show up as a preamble to skip
-                    if first_row_start.is_none() {
-                        assert!(preamble_action == PreambleAction::Take);
-                        return (0..total_items, 0..rep.len() as u64);
-                    }
-                    let first_row_start = first_row_start.unwrap();
+                    let Some(first_row_start) = first_row_start else {
+                        if preamble_action == PreambleAction::Skip {
+                            return Err(Error::corrupt_file_named(
+                                "miniblock_levels",
+                                format!(
+                                    "chunk of {} levels has no row start but rows {:?} were requested after its preamble",
+                                    rep.len(),
+                                    range
+                                ),
+                            ));
+                        }
+                        return Ok((0..total_items, 0..rep.len() as u64));
+                    };
                     rep = &rep[first_row_start as usize..];
                     first_row_start
                 }
                 PreambleAction::Absent => {
-                    debug_assert!(rep[0] == max_rep);
+                    debug_assert!(rep.first().is_none_or(|r| *r == max_rep));
                     0
                 }
             };
@@ -1040,9 +1048,20 @@ impl DecodeMiniBlockTask {
                 } else {
                     (items_in_preamble, first_row_start)
                 };
-                return (item_start..items_in_preamble, level_start..first_row_start);
+                return Ok((item_start..items_in_preamble, level_start..first_row_start));
             }
-            assert!(range.start < range.end);
+            // Every row has at least one level, so a non-empty row range over a chunk without
+            // levels can only come from a corrupt page.
+            if range.start > range.end || rep.is_empty() {
+                return Err(Error::corrupt_file_named(
+                    "miniblock_levels",
+                    format!(
+                        "rows {:?} were requested from a chunk with {} repetition levels",
+                        range,
+                        rep.len()
+                    ),
+                ));
+            }
 
             let mut rows_seen = 0;
             let mut new_start = 0;
@@ -1119,7 +1138,7 @@ impl DecodeMiniBlockTask {
                 }
 
                 debug_assert!(new_end <= total_items);
-                (new_start..new_end, new_levels_start..new_levels_end)
+                Ok((new_start..new_end, new_levels_start..new_levels_end))
             } else {
                 // Easy case, there are no invisible items, so we don't need to check for them
                 // The items range and levels range will be the same.  We do still need to walk
@@ -1161,12 +1180,12 @@ impl DecodeMiniBlockTask {
                 }
 
                 debug_assert!(new_end <= total_items);
-                (new_start..new_end, new_start..new_end)
+                Ok((new_start..new_end, new_start..new_end))
             }
         } else {
             // No repetition info, easy case, just use the range as-is and the item
             // and level ranges are the same
-            (range.clone(), range)
+            Ok((range.clone(), range))
         }
     }
 
@@ -1436,7 +1455,7 @@ impl DecodePageTask for DecodeMiniBlockTask {
                 rep.map(AsRef::as_ref),
                 def.map(AsRef::as_ref),
                 instructions.preamble_action,
-            );
+            )?;
             if item_range.end > chunk.items_in_chunk || item_range.start > item_range.end {
                 return Err(lance_core::Error::internal(format!(
                     "Item range {:?} is greater than chunk items in chunk {:?}",
