@@ -669,7 +669,8 @@ async fn visit_managed_references(
 /// whose path is spelled exactly like the dataset URI, or resolves to the same
 /// object store and path (so a trailing slash or scheme case is tolerated).
 /// If several match, a base marked `is_dataset_root` wins, then an exact
-/// spelling, then the lowest ID. Otherwise this function returns an error.
+/// spelling, then the lowest ID. If none matches, this function returns an
+/// error.
 ///
 /// ```
 /// # use std::sync::Arc;
@@ -862,10 +863,13 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
     Ok(builder.finish()?.into_parts().1)
 }
 
-/// Find the registered base ID that resolves to the same storage location as
-/// `dataset`'s primary root. A base matches when its provider-extracted path
-/// and store prefix equal the dataset's, so spellings the provider normalizes
-/// (a trailing slash, scheme case, a local path vs `file://`) still match.
+/// Find the registered base ID that refers to `dataset`'s primary root.
+///
+/// A base matches when its path is spelled exactly like `dataset.uri()`, or
+/// when its provider-extracted path and store prefix equal the dataset's, so
+/// spellings the provider normalizes (a trailing slash, scheme case, a local
+/// path vs `file://`) still match. Among matches, a base marked
+/// `is_dataset_root` wins, then an exact spelling, then the lowest ID.
 fn find_primary_base_id(dataset: &Table) -> Option<u32> {
     let registry = dataset.session().store_registry();
     let primary_path = &dataset.state.base;
