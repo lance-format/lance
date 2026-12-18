@@ -214,7 +214,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json"] }
 roaring = "0.11.4"
 rstest = "0.26.1"
 serde = { version = "^1" }
-serde_json = { version = "1" }
+serde_json = { version = "1.0.157" }
 semver = "1.0"
 serial_test = "3"
 snafu = "0.9"
