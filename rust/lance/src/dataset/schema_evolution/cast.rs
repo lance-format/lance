@@ -4,11 +4,11 @@
 use arrow::compute::{CastOptions, can_cast_types};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Float64Type;
-use arrow_array::{Array, ArrayRef, BooleanArray, StructArray};
+use arrow_array::{Array, ArrayRef, BooleanArray, GenericListArray, OffsetSizeTrait, StructArray};
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_cast::{cast, cast_with_options};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, FieldRef};
 use arrow_select::nullif::nullif;
 
 use crate::{Error, Result};
@@ -42,8 +42,17 @@ pub(super) fn cast_column(name: &str, column: &ArrayRef, to_type: &DataType) -> 
 
 /// In a cast rewrite, both projections follow the original schema order.
 fn cast_projected_column(column: &ArrayRef, to_type: &DataType) -> Result<ArrayRef> {
-    let (DataType::Struct(_), DataType::Struct(fields)) = (column.data_type(), to_type) else {
-        return Ok(cast_with_options(column, to_type, &STRICT)?);
+    let fields = match (column.data_type(), to_type) {
+        (DataType::Struct(_), DataType::Struct(fields)) => fields,
+        // The list can be a projection wrapper around nested cast fields. Keep
+        // its layout unchanged and recurse so struct children stay positional.
+        (DataType::List(_), DataType::List(item)) => {
+            return cast_projected_list::<i32>(column, item);
+        }
+        (DataType::LargeList(_), DataType::LargeList(item)) => {
+            return cast_projected_list::<i64>(column, item);
+        }
+        _ => return Ok(cast_with_options(column, to_type, &STRICT)?),
     };
 
     // A nested field can be renamed to another cast field's old name. Arrow's
@@ -67,6 +76,17 @@ fn cast_projected_column(column: &ArrayRef, to_type: &DataType) -> Result<ArrayR
         columns,
         source.nulls().cloned(),
         source.len(),
+    )?))
+}
+
+fn cast_projected_list<O: OffsetSizeTrait>(column: &ArrayRef, item: &FieldRef) -> Result<ArrayRef> {
+    let source = column.as_list::<O>();
+    let values = cast_projected_column(source.values(), item.data_type())?;
+    Ok(std::sync::Arc::new(GenericListArray::<O>::try_new(
+        item.clone(),
+        source.offsets().clone(),
+        values,
+        source.nulls().cloned(),
     )?))
 }
 

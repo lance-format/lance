@@ -7271,6 +7271,75 @@ mod test {
         Ok(())
     }
 
+    #[rstest]
+    #[case::list("list")]
+    #[case::large_list("large")]
+    #[tokio::test]
+    async fn test_cast_list_struct_columns_with_swapped_names(#[case] layout: &str) -> Result<()> {
+        let wrap = |children: RecordBatch| -> ArrayRef {
+            let item = Arc::new(ArrowField::new(
+                "item",
+                DataType::Struct(children.schema().fields().clone()),
+                true,
+            ));
+            let values: ArrayRef = Arc::new(StructArray::from(children));
+            let nulls = Some(arrow_buffer::NullBuffer::from(vec![true, false, true]));
+            match layout {
+                "list" => Arc::new(ListArray::new(
+                    item,
+                    OffsetBuffer::from_lengths([2, 0, 1]),
+                    values,
+                    nulls,
+                )),
+                "large" => Arc::new(arrow_array::LargeListArray::new(
+                    item,
+                    OffsetBuffer::from_lengths([2, 0, 1]),
+                    values,
+                    nulls,
+                )),
+                _ => unreachable!(),
+            }
+        };
+        let children = record_batch!(
+            ("first", Int32, [Some(12), Some(34), None]),
+            ("second", Int32, [Some(98), None, Some(76)]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let batch = RecordBatch::try_from_iter([("parent", wrap(children))])?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            &test_dir,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::Stable),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        dataset
+            .alter_columns(&[
+                ColumnAlteration::new("parent.item.second".into())
+                    .rename("first".into())
+                    .cast_to(DataType::Int64),
+                ColumnAlteration::new("parent.item.first".into())
+                    .rename("second".into())
+                    .cast_to(DataType::Int64),
+            ])
+            .await?;
+        let expected = record_batch!(
+            ("second", Int64, [Some(12), Some(34), None]),
+            ("first", Int64, [Some(98), None, Some(76)]),
+            ("untouched", Int32, [1, 2, 3])
+        )?;
+        let expected = RecordBatch::try_from_iter([("parent", wrap(expected))])?;
+        let dataset = Dataset::open(&test_dir).await?;
+        assert_eq!(dataset.version().version, 2);
+        assert_eq!(dataset.scan().try_into_batch().await?, expected);
+        dataset.validate().await?;
+        Ok(())
+    }
+
     async fn list_element_schema_dataset() -> Result<Dataset> {
         let values = record_batch!(
             ("age", Int32, [25, 35, 40, 28]),
