@@ -179,6 +179,11 @@ def tokenize(
 
 class CleanupStats:
     bytes_removed: int
+    """Estimated bytes removed. May be a lower bound when
+    ``bytes_removed_is_estimate`` is true."""
+    bytes_removed_is_estimate: bool
+    """True when ``bytes_removed`` may undercount: the fast path derives some
+    sizes without listing."""
     old_versions: int
     data_files_removed: int
     transaction_files_removed: int

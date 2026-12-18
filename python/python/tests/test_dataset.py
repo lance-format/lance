@@ -3590,6 +3590,7 @@ def test_cleanup_old_versions(tmp_path):
     # Ok, defaults to two weeks ago
     stats = dataset.cleanup_old_versions()
     assert stats.bytes_removed == 0
+    assert stats.bytes_removed_is_estimate is False
     assert stats.old_versions == 0
 
     # Ok, can accept timedelta
@@ -3603,6 +3604,7 @@ def test_cleanup_old_versions(tmp_path):
     # Now this call will actually delete the old version
     stats = dataset.cleanup_old_versions(older_than=(datetime.now() - moment))
     assert stats.bytes_removed > 0
+    assert stats.bytes_removed_is_estimate is False
     assert stats.old_versions == 1
 
 

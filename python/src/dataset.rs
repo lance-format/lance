@@ -437,6 +437,7 @@ fn cutoff_before_now(age_micros: i64, name: &str) -> lance_core::Result<DateTime
 fn cleanup_stats(stats: lance::dataset::cleanup::RemovalStats) -> CleanupStats {
     CleanupStats {
         bytes_removed: stats.bytes_removed,
+        bytes_removed_is_estimate: stats.bytes_removed_is_estimate,
         old_versions: stats.old_versions,
         data_files_removed: stats.data_files_removed,
         transaction_files_removed: stats.transaction_files_removed,

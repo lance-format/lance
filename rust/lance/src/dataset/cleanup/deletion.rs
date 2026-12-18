@@ -893,7 +893,11 @@ impl<'a> CleanupTask<'a> {
                 }
             }
         }
-        let cleanup_result = cleanup_result.into_inner().unwrap();
+        let mut cleanup_result = cleanup_result.into_inner().unwrap();
+        // The fast path skips listings, so its byte counts can come from managed
+        // blob extents and manifests whose listed size was missing. The listing
+        // path counts exact object sizes.
+        cleanup_result.stats.bytes_removed_is_estimate = self.fast_path;
         if deletes_files {
             telemetry::record_removals(&cleanup_result.stats);
         }
