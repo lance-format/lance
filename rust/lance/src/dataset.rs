@@ -1816,6 +1816,19 @@ impl Dataset {
         TakeBuilder::try_new_from_ids(self.clone(), row_ids.to_vec(), projection.into())
     }
 
+    /// Create a [`TakeBuilder`] for selecting rows by physical row addresses (`_rowaddr`).
+    pub fn take_by_addresses_builder(
+        self: &Arc<Self>,
+        row_addrs: &[u64],
+        projection: impl Into<ProjectionRequest>,
+    ) -> Result<TakeBuilder> {
+        TakeBuilder::try_new_from_address_projection(
+            self.clone(),
+            row_addrs.to_vec(),
+            projection.into(),
+        )
+    }
+
     /// Take [BlobFile] by row IDs.
     ///
     /// The returned vector has one element per row ID. Null blob values are
