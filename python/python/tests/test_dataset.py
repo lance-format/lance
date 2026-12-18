@@ -2190,6 +2190,133 @@ def test_take_row_ids(tmp_path: Path, enable_stable_row_ids, to_input, columns):
         assert ds.take_row_ids(empty, columns=columns) == expected.slice(0, 0)
 
 
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+@pytest.mark.parametrize(
+    "to_input",
+    [
+        pytest.param(lambda arr: arr.to_pylist(), id="list"),
+        pytest.param(lambda arr: arr, id="array"),
+        pytest.param(
+            lambda arr: pa.chunked_array([arr[:2], arr[2:]]), id="chunked_array"
+        ),
+    ],
+)
+@pytest.mark.parametrize("columns", [None, ["b"], {"doubled": "a * 2"}])
+def test_take_row_addrs(tmp_path: Path, enable_stable_row_ids, to_input, columns):
+    table = pa.table({"a": range(6), "b": ["a", "b", "c", "d", "e", "f"]})
+    ds = lance.write_dataset(
+        table,
+        tmp_path,
+        max_rows_per_file=2,
+        enable_stable_row_ids=enable_stable_row_ids,
+    )
+    if enable_stable_row_ids:
+        # Delete and compact so stable `_rowid` diverges from physical `_rowaddr`.
+        ds.delete("a = 1")
+        ds.optimize.compact_files()
+        ds = lance.dataset(tmp_path)
+
+    full = ds.to_table(with_row_id=True, with_row_address=True)
+    if enable_stable_row_ids:
+        assert full["_rowid"].to_pylist() != full["_rowaddr"].to_pylist()
+
+    indices = [4, 0, 4, 2]
+    row_addrs = full["_rowaddr"].combine_chunks().take(indices)
+    expected = full.select(["a", "b"]).take(indices)
+    if columns == ["b"]:
+        expected = expected.select(["b"])
+    elif isinstance(columns, dict):
+        expected = pa.table({"doubled": [v * 2 for v in expected["a"].to_pylist()]})
+
+    assert ds.take_row_addrs(to_input(row_addrs), columns=columns) == expected
+    assert (
+        ds.take_row_addrs(
+            to_input(row_addrs), columns=columns, missing_row_policy="error"
+        )
+        == expected
+    )
+    for empty in (to_input(row_addrs[:0]), pa.array([]), pa.chunked_array([[]])):
+        assert ds.take_row_addrs(empty, columns=columns) == expected.slice(0, 0)
+
+
+def test_take_row_addrs_deleted_and_missing(tmp_path: Path):
+    table = pa.table({"a": range(4), "b": ["a", "b", "c", "d"]})
+    ds = lance.write_dataset(
+        table, tmp_path, max_rows_per_file=2, enable_stable_row_ids=True
+    )
+    addrs = (
+        ds.to_table(columns=[], with_row_address=True)["_rowaddr"]
+        .combine_chunks()
+        .to_pylist()
+    )
+    ds.delete("a = 1")
+    ds = lance.dataset(tmp_path)
+
+    # Deleted row address is omitted under default "ignore" policy.
+    assert ds.take_row_addrs([addrs[0], addrs[1], addrs[2]], columns=["a"]) == pa.table(
+        {"a": [0, 2]}
+    )
+    # Strict policy raises ValueError on deleted row address.
+    with pytest.raises(ValueError):
+        ds.take_row_addrs(
+            [addrs[0], addrs[1], addrs[2]], columns=["a"], missing_row_policy="error"
+        )
+    # ignore_deletions=True reads the physical slot directly, and cannot be
+    # combined with missing_row_policy="error".
+    assert ds.take_row_addrs(
+        [addrs[0], addrs[1], addrs[2]], columns=["a"], ignore_deletions=True
+    ) == pa.table({"a": [0, 1, 2]})
+    with pytest.raises(ValueError, match="ignore_deletions"):
+        ds.take_row_addrs(
+            [addrs[0], addrs[2]],
+            columns=["a"],
+            ignore_deletions=True,
+            missing_row_policy="error",
+        )
+
+    # System column projections (`_rowid`, `_rowaddr`, `_rowoffset`) work on live rows.
+    sys_cols = ds.take_row_addrs(
+        [addrs[0], addrs[2]], columns=["a", "_rowid", "_rowaddr", "_rowoffset"]
+    )
+    assert sys_cols["a"].to_pylist() == [0, 2]
+    assert sys_cols["_rowaddr"].to_pylist() == [addrs[0], addrs[2]]
+    assert sys_cols["_rowoffset"].to_pylist() == [0, 1]
+    sys_sql = ds.take_row_addrs(
+        [addrs[0], addrs[2]],
+        columns={"addr": "_rowaddr", "offset": "_rowoffset"},
+    )
+    assert sys_sql["addr"].to_pylist() == [addrs[0], addrs[2]]
+    assert sys_sql["offset"].to_pylist() == [0, 1]
+
+    # Deleted row with `_rowoffset` raises OSError (ignore) or ValueError (error).
+    with pytest.raises(OSError):
+        ds.take_row_addrs([addrs[0], addrs[1]], columns=["a", "_rowoffset"])
+    with pytest.raises(ValueError):
+        ds.take_row_addrs(
+            [addrs[0], addrs[1]],
+            columns=["a", "_rowoffset"],
+            missing_row_policy="error",
+        )
+
+    # Unknown fragment and out-of-range offset in an existing fragment both
+    # raise OSError (ignore) or ValueError (error).
+    unknown_fragment_addr = (99 << 32) | 0
+    out_of_range_offset_addr = addrs[0] + 100
+    for bad_addr in (unknown_fragment_addr, out_of_range_offset_addr):
+        with pytest.raises(OSError):
+            ds.take_row_addrs([bad_addr], columns=["a"])
+        with pytest.raises(ValueError):
+            ds.take_row_addrs([bad_addr], columns=["a"], missing_row_policy="error")
+
+    # Invalid policy and invalid input types.
+    with pytest.raises(ValueError, match="missing_row_policy"):
+        ds.take_row_addrs([addrs[0]], missing_row_policy="invalid")
+    with pytest.raises(TypeError):
+        ds.take_row_addrs([addrs[0], None])
+    with pytest.raises(OverflowError):
+        ds.take_row_addrs([-1])
+
+
 @pytest.mark.parametrize(
     ("row_ids", "error", "message"),
     [

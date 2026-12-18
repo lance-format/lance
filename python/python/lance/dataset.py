@@ -2456,6 +2456,83 @@ class LanceDataset(pa.dataset.Dataset):
             ]
         )
 
+    def take_row_addrs(
+        self,
+        row_addrs: Union[List[int], pa.Array, pa.ChunkedArray],
+        columns: Optional[Union[List[str], Dict[str, str]]] = None,
+        *,
+        ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
+    ) -> pa.Table:
+        """Select rows by their physical row addresses, in the requested order.
+
+        Get row addresses from the ``_rowaddr`` column of a scan with
+        ``with_row_address=True`` (or after remapping with
+        :py:meth:`remap_row_addrs`; drop any ``null`` entries produced for
+        compacted-away rows before calling ``take_row_addrs``). These are
+        physical ``(fragment_id, row_offset)`` addresses, distinct from the
+        logical row positions used by :py:meth:`take` and, when stable row IDs
+        are enabled, distinct from ``_rowid`` used by :py:meth:`take_row_ids`.
+
+        Use addresses from the same dataset version. Addresses may change after
+        compaction or other rewrites.
+
+        Parameters
+        ----------
+        row_addrs : list of int, pyarrow.Array or pyarrow.ChunkedArray
+            Physical row addresses (``_rowaddr``) to select. Duplicate addresses
+            produce duplicate rows. Arrow integers, such as a ``_rowaddr`` column,
+            are read without converting each value to Python.
+        columns : list of str, or dict of str to str, default None
+            List of column names to be fetched, or a dictionary mapping output
+            column names to SQL expressions. All columns are fetched if None.
+        ignore_deletions : bool, default False
+            Take rows without filtering through deletion files. Use this only
+            for addresses known to be live. Cannot be combined with
+            ``missing_row_policy="error"``.
+        missing_row_policy : {"ignore", "error"}, default "ignore"
+            How to handle addresses that do not name a live row. With ``"ignore"``,
+            deleted rows are omitted (unless ``ignore_deletions=True``), while an
+            unknown fragment or out-of-range offset raises ``OSError`` (as does a
+            deleted row when ``columns`` reads ``_rowoffset``). With ``"error"``,
+            any deleted or unknown address raises ``ValueError``.
+
+        Returns
+        -------
+        table : pyarrow.Table
+            Selected rows in input order.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]}),
+        ...     "memory://take_row_addrs",
+        ...     enable_stable_row_ids=True,
+        ... )
+        >>> addrs = ds.to_table(
+        ...     columns=[], filter="a > 1", with_row_address=True
+        ... )["_rowaddr"]
+        >>> ds.take_row_addrs(addrs, columns=["b"]).to_pydict()
+        {'b': ['y', 'z']}
+        """
+        columns_with_transform = None
+        if isinstance(columns, dict):
+            columns_with_transform = list(columns.items())
+            columns = None
+        return pa.Table.from_batches(
+            [
+                self._ds.take_row_addrs(
+                    row_addrs,
+                    columns,
+                    columns_with_transform,
+                    ignore_deletions=ignore_deletions,
+                    missing_row_policy=missing_row_policy,
+                )
+            ]
+        )
+
     def _take_rows(
         self,
         row_ids: Union[List[int], pa.Array, pa.ChunkedArray],
