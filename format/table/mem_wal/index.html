@@ -663,14 +663,30 @@ SSTable holds, as the writer's MemTable accounted for it at flush:</p>
 <li><code>primary_key_bytes</code>: total payload size of the primary-key columns over every
   row in <code>physical_rows</code>. Not a per-row size, which varies for a
   variable-length key.</li>
+<li><code>oldest_write_millis</code>: earliest write wall-clock time covered by the SSTable,
+  in UTC milliseconds since the Unix epoch. Writers record it from the clock on
+  the MemTable's first write, or recover it from the oldest replayed WAL entry's
+  modification time after a crash. Base-table cleanup uses <code>oldest_write_millis</code>
+  together with unflushed WAL entry modification times and a 5-minute margin
+  (covering clock skew and the bounded delay between <code>_blobs/</code> upload completion
+  and WAL entry persistence) to protect uncompacted managed blobs under
+  <code>_blobs/</code> (see <a href="../blob/#garbage-collection">Blob v2 Garbage Collection</a>).</li>
+<li><code>blob_bytes</code>: total payload size of out-of-line blob values (managed blobs or
+  legacy sidecars) referenced by the SSTable, summed over every row in
+  <code>physical_rows</code>. Absent when the SSTable has no out-of-line blobs or predates
+  this field.</li>
 </ul>
-<p>All three are estimates of payload, not bounds on what reading the SSTable
+<p>The size fields are estimates of payload, not bounds on what reading the SSTable
 costs: they exclude the per-array structure a reader materializes, and
 <code>primary_key_bytes</code> is not the size of any encoded form of the key. A consumer
 budgeting memory from them adds its own headroom.</p>
-<p>All three are optional. An entry written before they existed records none of
-them, and a reader must not treat an absent value as zero; <code>primary_key_bytes</code>
-is also absent on a table with no primary key.</p>
+<p>All five fields are optional. An entry written before they existed records none
+of them, and a reader must not treat an absent value as zero;
+<code>primary_key_bytes</code> is also absent on a table with no primary key, and
+<code>blob_bytes</code> is absent when the SSTable has no out-of-line blobs. When
+<code>oldest_write_millis</code> is absent on a live (uncompacted) SSTable, base-table
+cleanup must treat the SSTable's write age as unbounded and skip unverified
+<code>_blobs/</code> orphan collection for that run.</p>
 <p>The SSTable directory is a standard Lance dataset written with the base table's data storage version.
 Each SSTable is written as one fragment.
 Additional MemWAL sidecars may be present:</p>
