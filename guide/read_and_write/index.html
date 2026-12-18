@@ -264,6 +264,8 @@
     <a href="../observability/">Observability</a>
         
     <a href="../update_join/">Update Join Strategies</a>
+        
+    <a href="../compaction/">Compaction Algorithm</a>
       </div>
     </details>
       
@@ -1508,7 +1510,9 @@ deleted rows.</p>
 <code>target_rows_per_fragment</code> to <code>dataset.optimize.compact_files(...)</code>,
 Lance will skip any fragments that are already above that row count, and rewrite
 others. Fragments will be merged according to their fragment ids, so the inherent
-ordering of the data will be preserved.</p>
+ordering of the data will be preserved. See <a href="../compaction/">Compaction Algorithm</a>
+for details on candidate selection, boundary splitting, source budgets, and
+re-encode vs. binary copy execution.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>Compaction creates a new version of the table, or two when it both

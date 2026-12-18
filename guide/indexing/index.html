@@ -264,6 +264,8 @@
     <a href="../observability/">Observability</a>
         
     <a href="../update_join/">Update Join Strategies</a>
+        
+    <a href="../compaction/">Compaction Algorithm</a>
       </div>
     </details>
       
@@ -369,7 +371,7 @@
 <p>Vector and MinHash searches remain approximate. Full-text search scores need not match a freshly rebuilt index on every query path.</p>
 <h3 id="compaction-and-rebuilding">Compaction and Rebuilding<a class="headerlink" href="#compaction-and-rebuilding" title="Permanent link">&para;</a></h3>
 <p>Physical rewrites can invalidate row addresses used by indexes. Run compaction before rebuilding or optimizing indexes, and let Lance perform the index remap rather than preserving stale row addresses. Stable row IDs preserve logical row identity across updates and compaction, but they do not by themselves eliminate index maintenance.</p>
-<p>See <a href="../read_and_write/#table-maintenance">Table Maintenance</a> and <a href="../performance/">Performance Guide</a> for compaction, remapping, memory, and cache details.</p>
+<p>See <a href="../read_and_write/#table-maintenance">Table Maintenance</a>, <a href="../compaction/">Compaction Algorithm</a>, and <a href="../performance/">Performance Guide</a> for compaction, remapping, memory, and cache details.</p>
 <h3 id="drop-or-replace-an-index">Drop or Replace an Index<a class="headerlink" href="#drop-or-replace-an-index" title="Permanent link">&para;</a></h3>
 <p>Drop an index by name:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">dataset</span><span class="o">.</span><span class="n">drop_index</span><span class="p">(</span><span class="s2">"id_idx"</span><span class="p">)</span>
