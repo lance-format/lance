@@ -182,6 +182,22 @@ impl<'a> InsertBuilder<'a> {
         self
     }
 
+    fn should_overlap_data_manifest(&self, schema: Option<&lance_core::datatypes::Schema>) -> bool {
+        let has_blob = schema.is_some_and(|s| {
+            s.fields_pre_order()
+                .any(|field| field.is_blob() || field.is_blob_v2())
+        });
+        self.params.is_some_and(|p| {
+            p.overlap_data_manifest_write
+                && matches!(p.mode, WriteMode::Append)
+                && p.target_bases.is_none()
+                && p.target_base_names_or_paths.is_none()
+                && p.target_all_bases.is_none()
+        }) && self.dest.table().is_some()
+            && self.preassigned_data_file_name.is_none()
+            && !has_blob
+    }
+
     /// Execute the insert operation with the given data.
     ///
     /// This writes the data fragments and commits them into the dataset.
@@ -189,12 +205,44 @@ impl<'a> InsertBuilder<'a> {
         let scope = self.observe()?;
         let stages = scope.stages();
         let write_stage = stages.start("write_fragments");
-        let (written, context) = self
-            .write_uncommitted_fragments_impl(data, false, true)
-            .await?;
-        let transaction = Self::build_transaction(written, &context)?;
+        let schema_hint = data
+            .first()
+            .and_then(|b| lance_core::datatypes::Schema::try_from(b.schema().as_ref()).ok());
+        let pending = self
+            .should_overlap_data_manifest(schema_hint.as_ref())
+            .then(lance_io::object_writer::PendingSinglePutCollector::new);
+        let write_res = if let Some(collector) = pending.clone() {
+            lance_io::object_writer::with_pending_single_put_collector(
+                collector,
+                self.write_uncommitted_fragments_impl(data, false, true),
+            )
+            .await
+        } else {
+            self.write_uncommitted_fragments_impl(data, false, true)
+                .await
+        };
+        let (written, context) = match write_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(collector) = pending {
+                    let _ = collector.wait_all().await;
+                }
+                return Err(err);
+            }
+        };
+        let transaction = match Self::build_transaction(written, &context) {
+            Ok(txn) => txn,
+            Err(err) => {
+                if let Some(collector) = pending {
+                    let _ = collector.wait_all().await;
+                }
+                return Err(err);
+            }
+        };
         write_stage.complete();
-        let table = self.do_commit(&context, transaction, &stages).await?;
+        let table = self
+            .do_commit_with_pending(&context, transaction, &stages, pending)
+            .await?;
         scope.finish();
         Ok(table)
     }
@@ -209,12 +257,41 @@ impl<'a> InsertBuilder<'a> {
         // first batch.
         let write_stage = stages.start("write_fragments");
         let (stream, schema) = source.into_stream_and_schema().await?;
-        let (written, context) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, false, true)
-            .await?;
-        let transaction = Self::build_transaction(written, &context)?;
+        let pending = self
+            .should_overlap_data_manifest(Some(&schema))
+            .then(lance_io::object_writer::PendingSinglePutCollector::new);
+        let write_res = if let Some(collector) = pending.clone() {
+            lance_io::object_writer::with_pending_single_put_collector(
+                collector,
+                self.write_uncommitted_fragments_stream_impl(stream, schema, false, true),
+            )
+            .await
+        } else {
+            self.write_uncommitted_fragments_stream_impl(stream, schema, false, true)
+                .await
+        };
+        let (written, context) = match write_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(collector) = pending {
+                    let _ = collector.wait_all().await;
+                }
+                return Err(err);
+            }
+        };
+        let transaction = match Self::build_transaction(written, &context) {
+            Ok(txn) => txn,
+            Err(err) => {
+                if let Some(collector) = pending {
+                    let _ = collector.wait_all().await;
+                }
+                return Err(err);
+            }
+        };
         write_stage.complete();
-        let table = self.do_commit(&context, transaction, &stages).await?;
+        let table = self
+            .do_commit_with_pending(&context, transaction, &stages, pending)
+            .await?;
         scope.finish();
         Ok(table)
     }
@@ -343,11 +420,12 @@ impl<'a> InsertBuilder<'a> {
         artifacts
     }
 
-    async fn do_commit(
+    async fn do_commit_with_pending(
         &self,
         context: &WriteContext<'_>,
         transaction: Transaction,
         stages: &StageReporter,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
     ) -> Result<Table> {
         let mut commit_builder = CommitBuilder::new(context.dest.clone())
             .use_stable_row_ids(context.params.enable_stable_row_ids)
@@ -357,6 +435,7 @@ impl<'a> InsertBuilder<'a> {
             .with_object_store(context.object_store.clone())
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file)
+            .with_pending_data_uploads(pending)
             .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
 
         if context.dest.table().is_none()

@@ -4,7 +4,7 @@
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Instant;
 
@@ -17,7 +17,7 @@ use lance_derive::async_trait;
 use object_store::{MultipartUpload, ObjectStoreExt, PutMode};
 use object_store::{ObjectStore, path::Path};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 use lance_core::{Error, Result};
 use tracing::Instrument;
@@ -28,6 +28,93 @@ use tokio::runtime::Handle;
 
 /// Start at 5MB.
 const INITIAL_UPLOAD_STEP: usize = 1024 * 1024 * 5;
+
+/// Maximum buffered single-PUT object size eligible for deferred upload behind
+/// a [`PendingSinglePutCollector`].
+const MAX_DEFERRED_SINGLE_PUT_BYTES: usize = 16 * 1024 * 1024;
+
+tokio::task_local! {
+    static PENDING_SINGLE_PUTS: PendingSinglePutCollector;
+}
+
+/// Collects background single-PUT uploads started during [`ObjectWriter`]
+/// shutdown so a caller can overlap data-file upload latency with pre-commit
+/// catch-up and manifest staging, then enforce a strict durability barrier
+/// before publishing the manifest.
+#[derive(Clone, Debug, Default)]
+pub struct PendingSinglePutCollector {
+    tasks: Arc<Mutex<Vec<JoinHandle<Result<()>>>>>,
+}
+
+impl PendingSinglePutCollector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if no deferred single-PUT uploads were registered.
+    pub fn is_empty(&self) -> bool {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    fn push(&self, handle: JoinHandle<Result<()>>) {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
+    }
+
+    /// Await all registered single-PUT uploads to completion. Every handle is
+    /// drained before returning so no background upload outlives the barrier;
+    /// if any upload fails, the first error is returned.
+    pub async fn wait_all(&self) -> Result<()> {
+        let handles = {
+            let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let mut first_err: Option<Error> = None;
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(Error::io(format!(
+                            "deferred single-PUT upload task failed: {join_err}"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+/// Run `fut` with `collector` bound to the current Tokio task so eligible
+/// small single-PUT [`ObjectWriter`] shutdowns spawn their upload onto Tokio
+/// and register their durability handle with `collector`.
+pub async fn with_pending_single_put_collector<F, T>(
+    collector: PendingSinglePutCollector,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    PENDING_SINGLE_PUTS.scope(collector, fut).await
+}
+
+fn current_pending_single_put_collector() -> Option<PendingSinglePutCollector> {
+    PENDING_SINGLE_PUTS.try_with(Clone::clone).ok()
+}
 
 pub fn max_upload_parallelism() -> usize {
     static MAX_UPLOAD_PARALLELISM: OnceLock<usize> = OnceLock::new();
@@ -758,12 +845,54 @@ impl AsyncWrite for ObjectWriter {
                     // If we didn't start a multipart upload, we can just do a single put.
                     let part = std::mem::take(&mut mut_self.buffer);
                     let path = mut_self.path.clone();
-                    mut_self.state.started_to_putting_single(
-                        path,
-                        part,
-                        std::mem::take(&mut mut_self.single_put_mode),
-                        mut_self.diagnostics.clone(),
-                    );
+                    let mode = std::mem::take(&mut mut_self.single_put_mode);
+                    let diagnostics = mut_self.diagnostics.clone();
+                    if part.len() <= MAX_DEFERRED_SINGLE_PUT_BYTES
+                        && let Some(collector) = current_pending_single_put_collector()
+                        && let Ok(handle) = Handle::try_current()
+                    {
+                        let size = part.len();
+                        let this = std::mem::replace(
+                            &mut mut_self.state,
+                            UploadState::Done(WriteResult { size, e_tag: None }),
+                        );
+                        let UploadState::Started(store) = this else {
+                            unreachable!();
+                        };
+                        tracing::Span::current().record("part_count", 1_u64);
+                        let started_at = Instant::now();
+                        let span = tracing::Span::current();
+                        let join = handle.spawn(
+                            async move {
+                                diagnostics
+                                    .run(
+                                        CopyOperation::SinglePut,
+                                        store.put_opts(&path, part.into(), mode.into()),
+                                    )
+                                    .await
+                                    .map_err(|source| {
+                                        Error::io(
+                                            UploadFailure::new(
+                                                format!(
+                                                    "single PUT of {path} failed after {:?} ({size} bytes, {})",
+                                                    started_at.elapsed(),
+                                                    upload_settings()
+                                                ),
+                                                source,
+                                            )
+                                            .to_string(),
+                                        )
+                                    })?;
+                                Ok(())
+                            }
+                            .instrument(span),
+                        );
+                        collector.push(join);
+                        return Poll::Ready(Ok(()));
+                    }
+                    mut_self
+                        .state
+                        .started_to_putting_single(path, part, mode, diagnostics);
                 }
                 UploadState::InProgress {
                     upload,

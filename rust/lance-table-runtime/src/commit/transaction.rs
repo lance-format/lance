@@ -39,7 +39,7 @@ use super::lineage::load_attempt_lineage;
 use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, new_transaction_file_name, put_transaction_file,
-    verify_commit_outcome, write_manifest_file_for_transaction,
+    verify_commit_outcome, write_manifest_file_for_transaction_with_barrier,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, slot_backoff_unit, timeout_error};
 use super::transactions::{
@@ -501,6 +501,7 @@ pub struct CommitTransactionOptions<'a> {
     pub tagged_frag_reuse_trim: bool,
     reclaim_on_loss: ReclaimOnLoss,
     allow_overwrite_rebase: bool,
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
     pub(super) publication: Option<&'a mut ManifestPublication>,
 }
 
@@ -522,8 +523,17 @@ impl<'a> CommitTransactionOptions<'a> {
             tagged_frag_reuse_trim: false,
             reclaim_on_loss: ReclaimOnLoss::None,
             allow_overwrite_rebase: false,
+            pending_data_uploads: None,
             publication: None,
         }
+    }
+
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.pending_data_uploads = pending;
+        self
     }
 
     pub fn with_retry_timeout(mut self, retry_timeout: Duration) -> Self {
@@ -835,6 +845,7 @@ pub async fn commit_transaction(
 ) -> Result<(Manifest, ManifestLocation)> {
     let reclaim = options.reclaim_on_loss;
     let publication = options.publication.take();
+    let pending_guard = options.pending_data_uploads.clone();
     let mut attempt = CommitAttemptState {
         uuids: minted_index_uuids(&transaction.operation)
             .into_iter()
@@ -851,6 +862,11 @@ pub async fn commit_transaction(
         &mut attempt,
     ))
     .await;
+    if result.is_err()
+        && let Some(pending) = pending_guard
+    {
+        let _ = pending.wait_all().await;
+    }
     if let Some(publication) = publication {
         *publication = attempt.publication;
     }
@@ -907,6 +923,7 @@ async fn commit_transaction_inner(
         expected_latest_version,
         tagged_frag_reuse_trim,
         allow_overwrite_rebase,
+        mut pending_data_uploads,
         ..
     } = options;
     commit_handler.check_can_commit()?;
@@ -1342,10 +1359,17 @@ async fn commit_transaction_inner(
             )
             .await?;
         }
+        let durability_barrier = pending_data_uploads
+            .take()
+            .filter(|pending| !pending.is_empty())
+            .map(|pending| {
+                Box::pin(async move { pending.wait_all().await })
+                    as futures::future::BoxFuture<'static, Result<()>>
+            });
         let prior_publication = attempt.publication;
         attempt.publication = ManifestPublication::Unknown;
         let mut submitted = false;
-        let result = write_manifest_file_for_transaction(
+        let result = write_manifest_file_for_transaction_with_barrier(
             || dataset.state.to_storage(),
             object_store,
             commit_handler,
@@ -1365,6 +1389,7 @@ async fn commit_transaction_inner(
             None,
             may_change_schema,
             hooks,
+            durability_barrier,
         )
         .await;
         let error = match result {
