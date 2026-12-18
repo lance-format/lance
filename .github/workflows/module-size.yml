@@ -1,5 +1,8 @@
 name: Rust module size
 
+# Also reports, without failing, how much a PR grows each crate's lib-test
+# unit (ci/check_crate_size.py).
+#
 # Annotates PRs that grow a Rust module past 3,000 lines and fails PRs that grow
 # one past 400 KB, where GitHub stops syntax highlighting the diff. Modules in
 # ci/module_size_exceptions.txt only get a warning. The thresholds live in
@@ -13,6 +16,8 @@ on:
     paths:
       - "**.rs"
       - ci/check_module_size.py
+      - ci/check_crate_size.py
+      - ci/repo_metrics.py
       - ci/module_size_exceptions.txt
       - .github/workflows/module-size.yml
 
@@ -39,3 +44,18 @@ jobs:
       # exceptions list against what main will look like after merging.
       - name: Check module sizes
         run: python3 ci/check_module_size.py HEAD^1 HEAD --summary "$GITHUB_STEP_SUMMARY"
+      # The blobless checkout lacks the merge base's blobs, and fetching the
+      # thousands the crate size report reads one at a time takes minutes. A
+      # shallow fetch of that commit into an alternate object store takes
+      # seconds.
+      - name: Fetch merge base sources
+        if: ${{ !cancelled() }}
+        run: |
+          git init -q "$RUNNER_TEMP/base"
+          git -C "$RUNNER_TEMP/base" fetch -q --depth=1 --filter=blob:limit=2m \
+            "$(git remote get-url origin)" "$(git merge-base HEAD^1 HEAD)"
+      - name: Report lib-test unit growth
+        if: ${{ !cancelled() }}
+        env:
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: ${{ runner.temp }}/base/.git/objects
+        run: python3 ci/check_crate_size.py HEAD^1 HEAD --summary "$GITHUB_STEP_SUMMARY"
