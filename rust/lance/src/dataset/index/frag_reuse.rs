@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::Dataset;
+#[cfg(test)]
+use crate::dataset::transaction::Transaction;
 use crate::dataset::transaction::{Operation, TransactionBuilder};
 #[cfg(test)]
 use crate::index::frag_reuse::load_frag_reuse_index_details;

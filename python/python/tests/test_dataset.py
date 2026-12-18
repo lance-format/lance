@@ -16326,6 +16326,15 @@ def test_index_commit_message(tmp_path: Path):
             commit_message="Should fail",
         )
     with pytest.raises(ValueError, match="commit_message"):
+        ds.create_index(
+            "vec",
+            "IVF_FLAT",
+            num_partitions=2,
+            fragment_ids=[0],
+            use_torch=True,
+            commit_message="Should fail",
+        )
+    with pytest.raises(ValueError, match="commit_message"):
         ds.create_scalar_index(
             "id", "BTREE", fragment_ids=[0], commit_message="Should fail"
         )
@@ -16334,6 +16343,13 @@ def test_index_commit_message(tmp_path: Path):
             "vec",
             "IVF_FLAT",
             num_partitions=2,
+            fragment_ids=[0],
+            commit_message="Should fail",
+        )
+    with pytest.raises(ValueError, match="commit_message"):
+        ds.create_index_uncommitted(
+            "id",
+            "ZONEMAP",
             fragment_ids=[0],
             commit_message="Should fail",
         )

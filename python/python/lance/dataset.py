@@ -4491,6 +4491,12 @@ class LanceDataset(pa.dataset.Dataset):
                 "commit_message cannot be set on create_index_uncommitted; "
                 "pass commit_message to commit_existing_index_segments instead."
             )
+        if fragment_ids is not None and commit_message is not None:
+            raise ValueError(
+                "commit_message cannot be set when fragment_ids is provided because "
+                "fragment-level index builds are uncommitted; pass commit_message to "
+                "commit_existing_index_segments instead."
+            )
 
         # Only support building index for 1 column from the API aspect, however
         # the internal implementation might support building multi-column index later.
@@ -5386,6 +5392,11 @@ class LanceDataset(pa.dataset.Dataset):
         Index
             Metadata for the segment that was written by this call.
         """
+        if kwargs.pop("commit_message", None) is not None:
+            raise ValueError(
+                "commit_message cannot be set on create_index_uncommitted; "
+                "pass commit_message to commit_existing_index_segments instead."
+            )
         if covering_columns is not None:
             if not self._is_segment_native_scalar_index_type(index_type):
                 raise ValueError("covering_columns requires an FTS index")
