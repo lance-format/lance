@@ -26,8 +26,11 @@ import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /** Evaluates MemWAL sharding specs against Arrow record batches. */
@@ -44,33 +47,20 @@ public final class ShardingEvaluator {
    * @param allocator allocator used for Arrow C data interface structs
    * @param root input record batch
    * @param spec MemWAL sharding spec to evaluate
-   * @param schema Lance table schema used to resolve spec source field IDs to input column names
+   * @param schema Lance table schema used to resolve spec source field IDs to input field paths
    * @return an Arrow reader containing one result batch with the derived sharding fields
    */
   public static ArrowReader evaluate(
       BufferAllocator allocator, VectorSchemaRoot root, ShardingSpec spec, LanceSchema schema) {
-    Preconditions.checkNotNull(allocator, "allocator must not be null");
-    Preconditions.checkNotNull(root, "root must not be null");
     Preconditions.checkNotNull(spec, "spec must not be null");
     Preconditions.checkNotNull(schema, "schema must not be null");
-
-    try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
-        ArrowArray arrowArray = ArrowArray.allocateNew(allocator);
-        ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
-      Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
-      nativeEvaluate(
-          arrowArray.memoryAddress(),
-          arrowSchema.memoryAddress(),
-          spec,
-          sourceIdToColumnMap(schema),
-          stream.memoryAddress());
-      return Data.importArrayStream(allocator, stream);
-    }
+    return evaluate(allocator, root, spec, sourcePaths(spec, schema));
   }
 
   /** Evaluate {@code spec} against {@code root} when the spec embeds enough column information. */
   public static ArrowReader evaluate(
       BufferAllocator allocator, VectorSchemaRoot root, ShardingSpec spec) {
+    Preconditions.checkNotNull(spec, "spec must not be null");
     return evaluate(allocator, root, spec, Collections.emptyMap());
   }
 
@@ -78,11 +68,9 @@ public final class ShardingEvaluator {
       BufferAllocator allocator,
       VectorSchemaRoot root,
       ShardingSpec spec,
-      Map<Integer, String> sourceIdToColumn) {
+      Map<Integer, List<String>> sourcePaths) {
     Preconditions.checkNotNull(allocator, "allocator must not be null");
     Preconditions.checkNotNull(root, "root must not be null");
-    Preconditions.checkNotNull(spec, "spec must not be null");
-    Preconditions.checkNotNull(sourceIdToColumn, "sourceIdToColumn must not be null");
 
     try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
         ArrowArray arrowArray = ArrowArray.allocateNew(allocator);
@@ -92,33 +80,77 @@ public final class ShardingEvaluator {
           arrowArray.memoryAddress(),
           arrowSchema.memoryAddress(),
           spec,
-          sourceIdToColumn,
+          sourcePaths,
           stream.memoryAddress());
       return Data.importArrayStream(allocator, stream);
     }
   }
 
-  private static Map<Integer, String> sourceIdToColumnMap(LanceSchema schema) {
-    Map<Integer, String> result = new HashMap<>();
-    for (LanceField field : schema.fields()) {
-      collectFieldIds(field, "", result);
+  private static Map<Integer, List<String>> sourcePaths(ShardingSpec spec, LanceSchema schema) {
+    int[] ids = sortedSourceIds(spec);
+    if (ids.length == 0) {
+      return Collections.emptyMap();
     }
-    return result;
+    Map<Integer, List<String>> paths = new HashMap<>();
+    collectPaths(schema.fields(), ids, new ArrayList<>(), paths);
+    return paths;
   }
 
-  private static void collectFieldIds(
-      LanceField field, String prefix, Map<Integer, String> result) {
-    String fullName = prefix.isEmpty() ? field.getName() : prefix + "." + field.getName();
-    result.put(field.getId(), fullName);
-    for (LanceField child : field.getChildren()) {
-      collectFieldIds(child, fullName, result);
+  // Binary search avoids boxing every field ID while walking a wide schema.
+  private static int[] sortedSourceIds(ShardingSpec spec) {
+    int count = 0;
+    for (ShardingField field : spec.fields()) {
+      count += field.sourceIds().size();
     }
+    int[] ids = new int[count];
+    int index = 0;
+    for (ShardingField field : spec.fields()) {
+      for (int id : field.sourceIds()) {
+        ids[index++] = id;
+      }
+    }
+    Arrays.sort(ids);
+
+    // Multiple transforms can share a source. Count it once for early termination.
+    int unique = 0;
+    for (int id : ids) {
+      if (unique == 0 || ids[unique - 1] != id) {
+        ids[unique++] = id;
+      }
+    }
+    return unique == ids.length ? ids : Arrays.copyOf(ids, unique);
+  }
+
+  private static boolean collectPaths(
+      List<LanceField> fields, int[] ids, List<String> parents, Map<Integer, List<String>> paths) {
+    for (LanceField field : fields) {
+      if (Arrays.binarySearch(ids, field.getId()) >= 0) {
+        if (parents.isEmpty()) {
+          paths.put(field.getId(), List.of(field.getName()));
+        } else {
+          parents.add(field.getName());
+          paths.put(field.getId(), List.copyOf(parents));
+          parents.remove(parents.size() - 1);
+        }
+        if (paths.size() == ids.length) {
+          return true;
+        }
+      }
+      if (!field.getChildren().isEmpty()) {
+        parents.add(field.getName());
+        if (collectPaths(field.getChildren(), ids, parents, paths)) {
+          return true;
+        }
+        parents.remove(parents.size() - 1);
+      }
+    }
+    return false;
   }
 
   private static native void nativeEvaluate(
       long arrowArrayAddress,
       long arrowSchemaAddress,
       ShardingSpec spec,
-      Map<Integer, String> sourceIdToColumn,
+      Map<Integer, List<String>> sourcePaths,
       long streamAddress);
 }
