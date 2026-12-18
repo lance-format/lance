@@ -592,9 +592,15 @@ impl SharedWriterState {
             .as_ref()
             .map(|session| session.store_registry())
             .unwrap_or_default();
+        let unregistered_external_blob_policy = self
+            .config
+            .session
+            .as_ref()
+            .map(|session| session.unregistered_external_blob_policy())
+            .unwrap_or(lance_table_runtime::session::UnregisteredExternalBlobPolicy::Allow);
         let source_store_params = self.config.store_params.clone().unwrap_or_default();
         let new_preprocessor = || {
-            BlobPreprocessor::for_mem_wal(
+            Ok(BlobPreprocessor::for_mem_wal(
                 self.object_store.as_ref().clone(),
                 data_dir.clone(),
                 target.data_file_key().to_string(),
@@ -602,7 +608,8 @@ impl SharedWriterState {
                 source_store_registry,
                 source_store_params,
                 memtable.blob_id_allocator(),
-            )
+            )?
+            .with_unregistered_external_blob_policy(unregistered_external_blob_policy))
         };
 
         // A non-durable put becomes visible when its in-memory index apply

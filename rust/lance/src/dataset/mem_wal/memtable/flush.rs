@@ -578,6 +578,8 @@ impl MemTableFlusher {
         let write_params = WriteParams {
             max_rows_per_file: u32::MAX as usize,
             data_storage_version: Some(storage_version.to_selector()),
+            // MemWAL already validated external blob refs (including base_id=0) on WAL put.
+            allow_external_blob_outside_bases: true,
             // Write the generation through the base's store params + session so it
             // uses the same store the base was opened with. Adapted for the
             // generation URI: a path-bound store binding would send this write at
@@ -1614,7 +1616,17 @@ mod tests {
             vec![Arc::new(Int32Array::from(vec![1, 2, 3])), blobs],
         )
         .unwrap();
-        let mut memtable = MemTable::new(schema, 1, vec![]).unwrap();
+        let target = MemTableDataTarget::new(1, fixture.epoch, 8);
+        let mut memtable = MemTable::with_capacity_at_target(
+            schema,
+            1,
+            vec![],
+            crate::dataset::mem_wal::memtable::CacheConfig::default(),
+            8,
+            0,
+            Some(target),
+        )
+        .unwrap();
         let frag_id = memtable.insert(batch).await.unwrap();
         let rows = memtable.batch_store().row_bytes() as u64;
 
