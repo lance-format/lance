@@ -311,10 +311,10 @@ fn prefix_location<'a>(prefix: &'a str, scheme: &str) -> Option<&'a str> {
 /// `None` for primary storage, or `Some(id)` for a registered base. Write the
 /// returned array only to that base, using the same base registry. Reusing
 /// primary-storage objects in a registered base requires a registered base
-/// whose path resolves to the same object store and path as the dataset URI
-/// (spelling differences such as a trailing slash are tolerated); if several
-/// match, a base marked `is_dataset_root` is preferred. Otherwise this function
-/// returns an error.
+/// whose path is spelled exactly like the dataset URI, or resolves to the same
+/// object store and path (so a trailing slash or scheme case is tolerated).
+/// If several match, a base marked `is_dataset_root` wins, then an exact
+/// spelling, then the lowest ID. Otherwise this function returns an error.
 ///
 /// ```
 /// # use std::sync::Arc;

@@ -666,10 +666,10 @@ async fn visit_managed_references(
 /// `None` for primary storage, or `Some(id)` for a registered base. Write the
 /// returned array only to that base, using the same base registry. Reusing
 /// primary-storage objects in a registered base requires a registered base
-/// whose path resolves to the same object store and path as the dataset URI
-/// (spelling differences such as a trailing slash are tolerated); if several
-/// match, a base marked `is_dataset_root` is preferred. Otherwise this function
-/// returns an error.
+/// whose path is spelled exactly like the dataset URI, or resolves to the same
+/// object store and path (so a trailing slash or scheme case is tolerated).
+/// If several match, a base marked `is_dataset_root` wins, then an exact
+/// spelling, then the lowest ID. Otherwise this function returns an error.
 ///
 /// ```
 /// # use std::sync::Arc;
@@ -1036,7 +1036,8 @@ mod tests {
     }
 
     /// When several registered bases resolve to the root, a base marked
-    /// `is_dataset_root` wins, then an exact spelling, then the lowest ID.
+    /// `is_dataset_root` wins, then the one spelled like the dataset URI, then
+    /// the lowest ID.
     #[rstest]
     #[case::root_flag_over_exact_spelling(
         vec![(1, "memory:///ds", false), (3, "memory:///ds/", true)],
@@ -1045,6 +1046,10 @@ mod tests {
     #[case::lowest_id_among_roots(
         vec![(5, "MEMORY:///ds", true), (3, "memory:///ds/", true)],
         3
+    )]
+    #[case::exact_spelling_over_lower_id(
+        vec![(1, "memory:///ds/", false), (4, "memory:///ds", false)],
+        4
     )]
     #[tokio::test]
     async fn test_primary_base_tie_break(
