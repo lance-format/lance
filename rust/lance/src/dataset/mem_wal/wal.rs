@@ -2133,8 +2133,10 @@ impl WalTailer {
 
     /// Fallback boundary-epoch lookup used when the exact entry at
     /// `replay_after` is missing (e.g., pruned by custom/external GC). Scans
-    /// `wal_dir` descending for the highest surviving entry `<= replay_after`
-    /// (such as a preserved fence sentinel).
+    /// all surviving entries `<= replay_after` and returns the **maximum**
+    /// surviving `writer_epoch` (not merely the highest surviving position,
+    /// which could be a lower-epoch orphan sitting above an earlier higher-epoch
+    /// fence sentinel).
     pub(super) async fn find_highest_epoch_at_or_below(
         &self,
         replay_after: u64,
@@ -2162,10 +2164,15 @@ impl WalTailer {
         }
 
         at_or_below.sort_unstable_by(|a, b| b.cmp(a));
+        let mut max_epoch: Option<u64> = None;
         for pos in at_or_below {
             if let Some(entry) = self.read_entry(pos).await? {
-                return Ok(BoundaryEpochAnchor::Found(entry.writer_epoch));
+                max_epoch =
+                    Some(max_epoch.map_or(entry.writer_epoch, |m| m.max(entry.writer_epoch)));
             }
+        }
+        if let Some(epoch) = max_epoch {
+            return Ok(BoundaryEpochAnchor::Found(epoch));
         }
 
         if has_higher_excluding_fence {

@@ -45,6 +45,8 @@ pub(super) struct ReplayResult {
     pub(super) active: MemTable,
     /// One past the highest WAL entry position observed — the next write position.
     pub(super) next_wal_position: u64,
+    /// True if replay skipped at least one lower-epoch post-gap orphan entry.
+    pub(super) skipped_orphans: bool,
 }
 
 /// Replay a shard's WAL into memory, flushing frozen memtables as the batch store
@@ -146,6 +148,7 @@ pub(super) async fn replay_memtable_from_wal(
     let mut reader = WalReplayReader::new(&tailer, start_position, fence_position, &used_prefetch);
     let mut position = start_position;
     let mut last_valid_wal_position = manifest.replay_after_wal_entry_position;
+    let mut skipped_orphans = false;
 
     let mut active = make_memtable(base_generation, 0, None)?;
     let mut last_replayed_generation: Option<u64> = None;
@@ -181,6 +184,7 @@ pub(super) async fn replay_memtable_from_wal(
                 // predecessor never triggers false I/O errors or corrupts
                 // `last_replayed_generation` / `last_valid_wal_position`).
                 if entry.writer_epoch < max_seen_epoch {
+                    skipped_orphans = true;
                     position = position.checked_add(1).ok_or_else(|| {
                         Error::io(format!(
                             "WAL position overflow during replay for shard {}",
@@ -397,6 +401,7 @@ pub(super) async fn replay_memtable_from_wal(
     Ok(ReplayResult {
         active,
         next_wal_position: position,
+        skipped_orphans,
     })
 }
 

@@ -2441,3 +2441,195 @@ async fn test_standalone_wal_appender_fences_after_discovery_if_successor_wrote_
         "stale epoch-1 writer must not land an entry at pos=2 beyond epoch-2 sentinel"
     );
 }
+
+#[tokio::test]
+async fn test_replay_boundary_fallback_uses_maximum_surviving_epoch_not_highest_position() {
+    use lance_index::mem_wal::ShardManifest;
+
+    let (store, base, _) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let dir_id = "dir_max_anchor";
+    let schema = test_schema();
+    let manifest_store = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_id, 0);
+
+    // Epoch 1 claims shard, then Epoch 2 claims shard.
+    let (epoch1, _) = manifest_store.claim_epoch(0).await.unwrap();
+    let (epoch2, _) = manifest_store.claim_epoch(0).await.unwrap();
+    assert_eq!((epoch1, epoch2), (1, 2));
+
+    let wal_dir = shard_wal_path(&base, dir_id, &shard_id);
+    // Construct the exact custom-GC fallback state:
+    // - pos 1: epoch-2 fence sentinel (preserved by GC)
+    // - pos 2: late epoch-1 orphan (higher surviving position <= replay_after, lower epoch!)
+    // - pos 3: GC-pruned epoch-2 boundary (missing; manifest.replay_after = 3)
+    // - pos 4: late epoch-1 orphan (must be skipped because max surviving epoch <= 3 is 2)
+    let p1_sentinel = super::serialize_fence_sentinel(epoch2).unwrap();
+    store
+        .put(&wal_dir.child(wal_entry_filename(1)), &p1_sentinel)
+        .await
+        .unwrap();
+
+    let b2 = make_batch(&schema, 10, 4, 32);
+    let p2_orphan = serialize_appender_batches(&[b2], epoch1, None, Some(1)).unwrap();
+    store
+        .put(&wal_dir.child(wal_entry_filename(2)), &p2_orphan)
+        .await
+        .unwrap();
+
+    let b4 = make_batch(&schema, 20, 4, 32);
+    let p4_orphan = serialize_appender_batches(&[b4], epoch1, None, Some(1)).unwrap();
+    store
+        .put(&wal_dir.child(wal_entry_filename(4)), &p4_orphan)
+        .await
+        .unwrap();
+
+    manifest_store
+        .commit_update(epoch2, |current| ShardManifest {
+            version: current.next_version(),
+            replay_after_wal_entry_position: 3,
+            wal_entry_position_last_seen: 3,
+            ..current.clone()
+        })
+        .await
+        .unwrap();
+
+    // Epoch 3 opens: pos=3 is missing so fallback scans <= 3 ({2, 1}), MUST
+    // seed `max_seen_epoch = max(1, 2) = 2`, and MUST skip epoch-1 orphan at pos=4.
+    let w3 = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        ShardWriterConfig {
+            shard_id,
+            dir_id: dir_id.to_string(),
+            durable_write: true,
+            max_wal_flush_interval: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+        Arc::clone(&schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(w3.epoch(), 3);
+    assert_eq!(
+        w3.memtable_stats().await.unwrap().row_count,
+        0,
+        "boundary fallback must take max surviving epoch (2), not highest position epoch (1), skipping pos=4 orphan"
+    );
+    w3.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_orphan_only_shard_takeover_advances_replay_after_for_empty_disable() {
+    let (store, base, _) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let dir_id = "dir_orphan_empty";
+    let schema = test_schema();
+    let manifest_store = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_id, 0);
+
+    // Case A: Writer 1 (epoch 1) fails at pos=1 while higher pipelined PUT lands
+    // an unacked orphan at pos=2 (`replay_after = 0`).
+    let (epoch1, _) = manifest_store.claim_epoch(0).await.unwrap();
+    let wal_dir = shard_wal_path(&base, dir_id, &shard_id);
+    let b_orphan = make_batch(&schema, 1, 6, 32);
+    let d_orphan = serialize_appender_batches(&[b_orphan], epoch1, None, Some(1)).unwrap();
+    store
+        .put(&wal_dir.child(wal_entry_filename(2)), &d_orphan)
+        .await
+        .unwrap();
+
+    // Writer 2 (epoch 2) opens, bridges pos=1 & seals pos=3, replays 0 rows,
+    // and closes WITHOUT any user writes.
+    let w2 = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        ShardWriterConfig {
+            shard_id,
+            dir_id: dir_id.to_string(),
+            durable_write: true,
+            max_wal_flush_interval: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+        Arc::clone(&schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(w2.epoch(), 2);
+    assert_eq!(w2.memtable_stats().await.unwrap().row_count, 0);
+    w2.close().await.unwrap();
+
+    // Manifest `replay_after_wal_entry_position` MUST advance >= 3 (past orphan
+    // pos=2) so empty-shard disable (`shard_is_empty`) sees zero unflushed data
+    // past `replay_after` without requiring a dummy user write.
+    let m2 = manifest_store.refresh_latest().await.unwrap().unwrap();
+    assert!(
+        m2.replay_after_wal_entry_position >= 3,
+        "orphan-only takeover must advance replay_after >= 3, got {}",
+        m2.replay_after_wal_entry_position
+    );
+    assert!(m2.sstables.is_empty());
+    let tailer = WalTailer::new(Arc::clone(&store), base.clone(), dir_id, shard_id);
+    assert!(
+        tailer
+            .read_entry(m2.replay_after_wal_entry_position + 1)
+            .await
+            .unwrap()
+            .is_none(),
+        "no WAL entries with rows may remain past replay_after on an orphan-only shard"
+    );
+
+    // Case B: Prior writer bridged [pos1=e2 fence, pos2=e1 orphan, pos3=e2 tail]
+    // and crashed BEFORE advancing `replay_after` (still 0). Epoch 3 takeover
+    // skips pos=2 during replay (`skipped_orphans = true`, 0 rows) and MUST
+    // still advance `replay_after` past pos=4 without any user writes.
+    let shard_b = Uuid::new_v4();
+    let manifest_b = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_b, 0);
+    let (e1, _) = manifest_b.claim_epoch(0).await.unwrap();
+    let (e2, _) = manifest_b.claim_epoch(0).await.unwrap();
+    let wal_dir_b = shard_wal_path(&base, dir_id, &shard_b);
+    let s2 = super::serialize_fence_sentinel(e2).unwrap();
+    store
+        .put(&wal_dir_b.child(wal_entry_filename(1)), &s2)
+        .await
+        .unwrap();
+    let b_orphan_b = make_batch(&schema, 10, 4, 32);
+    let d_orphan_b = serialize_appender_batches(&[b_orphan_b], e1, None, Some(1)).unwrap();
+    store
+        .put(&wal_dir_b.child(wal_entry_filename(2)), &d_orphan_b)
+        .await
+        .unwrap();
+    store
+        .put(&wal_dir_b.child(wal_entry_filename(3)), &s2)
+        .await
+        .unwrap();
+
+    let w3 = ShardWriter::open(
+        Arc::clone(&store),
+        base.clone(),
+        "memory:///",
+        ShardWriterConfig {
+            shard_id: shard_b,
+            dir_id: dir_id.to_string(),
+            durable_write: true,
+            max_wal_flush_interval: Some(Duration::from_millis(20)),
+            ..Default::default()
+        },
+        Arc::clone(&schema),
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(w3.epoch(), 3);
+    assert_eq!(w3.memtable_stats().await.unwrap().row_count, 0);
+    w3.close().await.unwrap();
+
+    let m3 = manifest_b.refresh_latest().await.unwrap().unwrap();
+    assert!(
+        m3.replay_after_wal_entry_position >= 4,
+        "takeover after crashed bridge must advance replay_after >= 4, got {}",
+        m3.replay_after_wal_entry_position
+    );
+}
