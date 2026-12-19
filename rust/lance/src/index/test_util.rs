@@ -12,10 +12,9 @@
 //! outside the crate that imports the trait keeps the original call syntax.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use lance_file::reader::FileReader;
-use lance_index::registry::IndexPluginRegistry;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
 use lance_index::scalar::{RowAddrTranslator, RowIdRemapper, ScalarIndexParams};
 use lance_index::vector::VectorIndex;
@@ -43,8 +42,8 @@ pub mod optimize;
 pub mod support;
 
 pub use super::append::{
-    IndexMergeResults, fragment_reuse_affects_segments, is_definition_only_segment,
-    merge_indices_with_unindexed_frags, select_segments_to_merge,
+    IndexMergeResults, fragment_reuse_affects_segments, merge_indices_with_unindexed_frags,
+    select_segments_to_merge,
 };
 pub use super::lifecycle::DerivedIndexListing;
 pub use super::local_fragment_aliases::{LocalFragmentRemapper, alias_cache_namespace};
@@ -61,13 +60,6 @@ pub use super::vector::details::{
 pub const STAGED_COVERAGE_FILE: &str = super::provenance::STAGED_COVERAGE_FILE;
 pub const VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY: &str =
     super::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY;
-
-pub static SCALAR_INDEX_PLUGIN_REGISTRY: &LazyLock<Arc<IndexPluginRegistry>> =
-    &super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY;
-
-pub fn written_minor_version(segment: &IndexMetadata) -> u32 {
-    super::segment::written_minor_version(segment)
-}
 
 pub async fn merge_segments(
     dataset: &Dataset,

@@ -1535,22 +1535,19 @@ mod tests {
     use crate::index::DatasetIndexExt;
 
     use arrow::datatypes::Int32Type;
+    use arrow_array::RecordBatchIterator;
     use arrow_array::cast::AsArray;
-    use arrow_array::{Array, RecordBatchIterator, RecordBatchReader};
 
     use datafusion::common::ScalarValue;
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::utils::{address::RowAddress, tempfile::TempStrDir};
-    use lance_datagen::{self};
     use lance_index::optimize::OptimizeOptions;
 
     use lance_index::scalar::{
-        AnyQuery, FullTextSearchQuery, SargableQuery, SearchResult,
-        inverted::tokenizer::InvertedIndexParams,
+        FullTextSearchQuery, SargableQuery, SearchResult, inverted::tokenizer::InvertedIndexParams,
     };
 
     use std::sync::Arc;
-    use tracing_subscriber::Layer;
 
     /// A failed `execute_uncommitted` must not consume the requested index
     /// name: the method takes `&mut self`, so a caller can hold the builder and

@@ -3011,8 +3011,8 @@ mod tests {
     use arrow::datatypes::Float32Type;
     use arrow_array::cast::AsArray;
     use arrow_array::{
-        Array, FixedSizeListArray, Float32Array, Int32Array, ListArray, RecordBatch,
-        RecordBatchIterator, StringArray, StructArray, UInt64Array,
+        FixedSizeListArray, Float32Array, Int32Array, ListArray, RecordBatch, RecordBatchIterator,
+        StringArray, StructArray, UInt64Array,
     };
     use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field, Schema};
