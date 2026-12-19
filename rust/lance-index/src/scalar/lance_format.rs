@@ -114,7 +114,7 @@ pub struct LanceIndexStore {
     object_store: Arc<ObjectStore>,
     index_dir: Path,
     metadata_cache: Arc<LanceCache>,
-    scheduler: Arc<ScanScheduler>,
+    scheduler: Arc<OnceLock<Arc<ScanScheduler>>>,
     /// Cached file sizes (filename -> size in bytes)
     /// When set, used to avoid HEAD calls when opening files
     // Partition priority views share this immutable map. Cloning all file names
@@ -253,16 +253,12 @@ impl LanceIndexStore {
         metadata_cache: Arc<LanceCache>,
         format_version: ConcreteFileVersion,
     ) -> Self {
-        let scheduler = ScanScheduler::new(
-            object_store.clone(),
-            SchedulerConfig::max_bandwidth(&object_store),
-        );
         let prefetch_permits = prefetch_permits_for(&object_store.inner);
         Self {
             object_store,
             index_dir,
             metadata_cache,
-            scheduler,
+            scheduler: Arc::default(),
             file_sizes: Arc::default(),
             file_metadata_sizes: Arc::default(),
             written_metadata_sizes: Arc::default(),
@@ -274,6 +270,17 @@ impl LanceIndexStore {
             fts_document_batch_bytes: None,
             prefetch_permits,
         }
+    }
+
+    fn scheduler(&self) -> &Arc<ScanScheduler> {
+        // Cache hits can bind a store without opening a file. Start the
+        // request's scheduler only when an operation actually needs it.
+        self.scheduler.get_or_init(|| {
+            ScanScheduler::new(
+                self.object_store.clone(),
+                SchedulerConfig::max_bandwidth(&self.object_store),
+            )
+        })
     }
 
     /// Open another index directory on the same backend and read scheduler.
@@ -428,7 +435,7 @@ impl LanceIndexStore {
             path,
             file,
             metadata,
-            scheduler: self.scheduler.clone(),
+            scheduler: self.scheduler().clone(),
         })
     }
 
@@ -460,7 +467,7 @@ impl LanceIndexStore {
             return Ok(None);
         };
         let file = self
-            .scheduler
+            .scheduler()
             .open_file_for_ranges(&path)
             .await?
             .with_priority(self.io_priority);
@@ -480,7 +487,7 @@ impl LanceIndexStore {
             path,
             file,
             metadata,
-            scheduler: self.scheduler.clone(),
+            scheduler: self.scheduler().clone(),
         }))
     }
 
@@ -502,7 +509,7 @@ impl LanceIndexStore {
         };
         let actual_size = reader.size_u64().await?;
         let file = self
-            .scheduler
+            .scheduler()
             .open_reader(reader.into())
             .with_priority(self.io_priority);
         let metadata_file = if let Some(read_size) = self.validated_metadata_read_size(
@@ -1450,7 +1457,7 @@ impl IndexReader for CurrentIndexReader {
 impl LanceIndexStore {
     #[cfg(test)]
     pub(crate) fn scheduler_stats(&self) -> lance_io::scheduler::ScanStats {
-        self.scheduler.stats()
+        self.scheduler().stats()
     }
 
     pub(super) async fn open_bitmap_postings(&self, name: &str) -> Result<OpenedIndexFile> {
@@ -1513,7 +1520,7 @@ impl LanceIndexStore {
         if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
             let known_size = CachedFileSize::new(metadata.file_size());
             let base_file_scheduler = self
-                .scheduler
+                .scheduler()
                 .open_file_with_priority(&path, self.io_priority, &known_size)
                 .await?;
             let reader = self
@@ -1583,7 +1590,7 @@ impl LanceIndexStore {
                 drop(reader);
                 drop(prefetch_scheduler);
                 let base_file_scheduler = self
-                    .scheduler
+                    .scheduler()
                     .open_reader(inner)
                     .with_priority(self.io_priority);
                 let rebound = self
@@ -1608,7 +1615,7 @@ impl LanceIndexStore {
             .map(|&size| CachedFileSize::new(size))
             .unwrap_or_else(CachedFileSize::unknown);
         let base_file_scheduler = self
-            .scheduler
+            .scheduler()
             .open_file_with_priority(&path, self.io_priority, &cached_size)
             .await?;
         let open_file_scheduler = match &open_io_stats {
@@ -1766,13 +1773,13 @@ impl IndexStore for LanceIndexStore {
         // Unlike `with_io_priority`, this cannot share `scheduler`: the budget belongs to the
         // scheduler. The object store underneath is still shared.
         Arc::new(Self {
-            scheduler: ScanScheduler::new(
+            scheduler: Arc::new(OnceLock::from(ScanScheduler::new(
                 self.object_store.clone(),
                 SchedulerConfig {
                     io_buffer_size_bytes: bytes,
                     ..SchedulerConfig::max_bandwidth(&self.object_store)
                 },
-            ),
+            ))),
             has_custom_io_budget: true,
             ..self.clone()
         })
@@ -1964,6 +1971,27 @@ mod tests {
             128 * 1024 * 1024,
         ));
         Arc::new(LanceIndexStore::new(object_store, test_path, cache))
+    }
+
+    #[tokio::test]
+    async fn default_scheduler_is_shared_and_starts_on_first_read() -> Result<()> {
+        let tempdir = TempDir::default();
+        let (_, store) = concrete_test_store(&tempdir);
+        let view = store.for_index_dir(store.index_dir.clone(), store.metadata_cache.clone());
+        let batch = arrow_array::record_batch!(("values", UInt64, [1, 2, 3]))?;
+        let mut writer = store.new_index_file("values.lance", batch.schema()).await?;
+        writer.write_record_batch(batch.clone()).await?;
+        writer.finish().await?;
+        assert!(store.scheduler.get().is_none());
+        assert!(view.scheduler.get().is_none());
+
+        let reader = view.open_index_file("values.lance").await?;
+        assert_eq!(reader.read_range(0..batch.num_rows(), None).await?, batch);
+        assert!(Arc::ptr_eq(
+            store.scheduler.get().unwrap(),
+            view.scheduler.get().unwrap(),
+        ));
+        Ok(())
     }
 
     #[tokio::test]
@@ -2330,14 +2358,14 @@ mod tests {
         let fallback_stats = lance_io::scheduler::IoStats::new();
         let cached_reader = shared.with_io_stats(cached_stats.recorder()).unwrap();
         let fallback_reader = shared.with_io_stats(fallback_stats.recorder()).unwrap();
-        let before = store.scheduler.stats();
+        let before = store.scheduler_stats();
         let (tag, id) = tokio::try_join!(
             cached_reader.read_range(0..1, Some(&["tag"])),
             fallback_reader.read_range(0..1, Some(&["id"])),
         )?;
         assert_eq!(tag.column(0).to_data(), Int32Array::from(vec![7]).to_data());
         assert_eq!(id.column(0).to_data(), ids.slice(0, 1).to_data());
-        let delta = store.scheduler.stats().bytes_read - before.bytes_read;
+        let delta = store.scheduler_stats().bytes_read - before.bytes_read;
         assert!(delta > 0);
         assert_eq!(cached_stats.snapshot().bytes_read, 0);
         assert_eq!(fallback_stats.snapshot().bytes_read, delta);
@@ -2367,7 +2395,7 @@ mod tests {
                     batch.slice(5, 3)
                 );
             }
-            let before = store.scheduler.stats();
+            let before = store.scheduler_stats();
             for wrong_size in [1, size - 1, size + 1, usize::MAX] {
                 let error = store
                     .open_covering_file(name, wrong_size as u64)
@@ -2379,7 +2407,7 @@ mod tests {
                     "{error}"
                 );
             }
-            assert_eq!(store.scheduler.stats().requests, before.requests);
+            assert_eq!(store.scheduler_stats().requests, before.requests);
         }
 
         // A missing size can still serve winners from the actual file on demand.
@@ -2421,10 +2449,10 @@ mod tests {
 
         // Cold open: the footer/schema/column metadata must be read from storage.
         let _ = object_store.io_stats_incremental();
-        let sched_before = store.scheduler.stats();
+        let sched_before = store.scheduler_stats();
         let first = store.open_index_file(FILE_NAME).await.unwrap();
         let cold_stats = object_store.io_stats_incremental();
-        let sched_after = store.scheduler.stats();
+        let sched_after = store.scheduler_stats();
         assert!(
             cold_stats.read_iops > 0,
             "cold open should read the file tail, got {:?}",
@@ -2435,10 +2463,10 @@ mod tests {
 
         // Warm open through the same store: the cached metadata must be reused
         // and no bytes fetched at all.
-        let sched_before = store.scheduler.stats();
+        let sched_before = store.scheduler_stats();
         let second = store.open_index_file(FILE_NAME).await.unwrap();
         let warm_stats = object_store.io_stats_incremental();
-        let sched_after = store.scheduler.stats();
+        let sched_after = store.scheduler_stats();
         assert_eq!(
             warm_stats.read_iops, 0,
             "warm open must not issue reads, got {:?}",
@@ -3987,7 +4015,7 @@ mod tests {
         let file = writer.finish().await?;
         let reader: Arc<dyn IndexReader> = if let Some(bytes) = byte_budget {
             let scheduler = store
-                .scheduler
+                .scheduler()
                 .open_file_with_priority(
                     &store.index_file_path(&file.path)?,
                     store.io_priority,
