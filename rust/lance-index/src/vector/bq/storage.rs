@@ -65,7 +65,10 @@ use crate::vector::bq::prune::{
 use crate::vector::bq::rotation::{
     apply_fast_rotation, apply_fast_rotation_in_place, fast_rotation_signs_len,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 use crate::vector::bq::sign_unpack::{SIGN_BYTES_512, unpack_512_blocks};
 use crate::vector::bq::transform::{
     ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN,
@@ -4329,7 +4332,19 @@ fn unpack_code_bytes(codes: &FixedSizeListArray, row_stride: usize, unpacked: &m
     }
 }
 
-fn unpack_code_blocks(packed: &[u8], code_len: usize, row_stride: usize, unpacked: &mut [u8]) {
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(super) fn use_unpack_512_neon(code_len: usize, row_stride: usize) -> bool {
+    code_len == SIGN_BYTES_512
+        && row_stride == SIGN_BYTES_512
+        && std::arch::is_aarch64_feature_detected!("neon")
+}
+
+pub(super) fn unpack_code_blocks(
+    packed: &[u8],
+    code_len: usize,
+    row_stride: usize,
+    unpacked: &mut [u8],
+) {
     if packed.is_empty() {
         return;
     }
@@ -4343,10 +4358,17 @@ fn unpack_code_blocks(packed: &[u8], code_len: usize, row_stride: usize, unpacke
         unsafe { unpack_512_blocks(packed, unpacked) };
         return;
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if use_unpack_512_neon(code_len, row_stride) {
+        // SAFETY: the gate verifies NEON, and the caller split both slices
+        // after the same number of full batches.
+        unsafe { unpack_512_blocks(packed, unpacked) };
+        return;
+    }
     unpack_code_blocks_scalar(packed, code_len, row_stride, unpacked);
 }
 
-fn unpack_code_blocks_scalar(
+pub(super) fn unpack_code_blocks_scalar(
     packed: &[u8],
     code_len: usize,
     row_stride: usize,
@@ -5048,7 +5070,7 @@ mod tests {
     fn test_pack_unpack_codes(#[case] code_len: i32) {
         let mut rng = SmallRng::seed_from_u64(19);
         // Test with multiple batch sizes to cover both packed and transposed sections
-        for num_vectors in [10, 32, 50, 64, 100] {
+        for num_vectors in [0, 10, 31, 32, 33, 50, 64, 100] {
             let codes_data: Vec<u8> = (0..num_vectors * code_len).map(|_| rng.random()).collect();
             let original_codes =
                 FixedSizeListArray::try_new_from_values(UInt8Array::from(codes_data), code_len)
