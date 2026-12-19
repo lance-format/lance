@@ -19,15 +19,16 @@ use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::{
     parser::Statement as DFStatement,
+    planner::{IdentNormalizer, object_name_to_table_reference},
     sqlparser::ast::{
         ExcludeSelectItem, Expr, GroupByExpr, Ident, ObjectName, ObjectNamePart, Query, SelectItem,
-        SetExpr, Statement, TableFactor,
+        SetExpr, Statement, TableFactor, VisitMut, VisitorMut, With,
     },
 };
 use futures::TryStreamExt;
 use lance_core::{ROW_ADDR, ROW_ID, datatypes::BlobHandling};
 use lance_datafusion::udf::register_functions;
-use std::sync::Arc;
+use std::{convert::Infallible, ops::ControlFlow, sync::Arc};
 
 /// A SQL builder to prepare options for running SQL queries against a Lance dataset.
 #[derive(Clone, Debug)]
@@ -361,9 +362,17 @@ impl SqlQueryBuilder {
                     register_dataset(&provider)?;
                     let state = ctx.state();
                     if base_plan.is_err() {
-                        protect_direct_wildcards(&mut statement, &columns, |name| {
-                            resolve(name) == dataset_table
-                        });
+                        protect_direct_wildcards(
+                            &mut statement,
+                            &columns,
+                            state.config_options().sql_parser.enable_ident_normalization,
+                            |table| {
+                                table.clone().resolve(
+                                    &catalog_options.default_catalog,
+                                    &catalog_options.default_schema,
+                                ) == dataset_table
+                            },
+                        );
                     }
                     let mut projected = statement.clone();
                     match state.statement_to_plan(statement).await {
@@ -433,117 +442,171 @@ fn subquery_projects_system_columns(plan: &LogicalPlan, columns: &[(bool, &str)]
 /// Keep explicitly referenced system columns in scope when the data-only
 /// plan cannot resolve them. A wildcard over the directly registered dataset
 /// must not implicitly project those columns in a deduplication or set
-/// operation. Do not infer field ownership through joins or aliases that
-/// shadow the registered table.
+/// operation. Visit all query scopes, without assuming lineage through joins
+/// or treating CTE fields as fields of the registered dataset.
 fn protect_direct_wildcards(
     statement: &mut DFStatement,
     columns: &[(bool, &str)],
-    is_dataset: impl Fn(&str) -> bool,
+    normalize_idents: bool,
+    is_dataset: impl Fn(&TableReference) -> bool,
 ) {
-    fn protect_query(
-        query: &mut Query,
-        in_set_operation: bool,
-        columns: &[(bool, &str)],
-        is_dataset: &impl Fn(&str) -> bool,
-    ) {
-        if let Some(with) = &mut query.with {
-            // A CTE can bind the registered table's unqualified name.
-            if with
-                .cte_tables
-                .iter()
-                .any(|cte| is_dataset(&cte.alias.name.to_string()))
-            {
-                return;
-            }
-            for cte in &mut with.cte_tables {
-                protect_query(&mut cte.query, false, columns, is_dataset);
-            }
-        }
-        protect(&mut query.body, in_set_operation, columns, is_dataset);
+    struct WildcardProtector<'a, F> {
+        columns: &'a [(bool, &'a str)],
+        normalize_idents: bool,
+        is_dataset: F,
+        visible_ctes: Vec<String>,
+        query_scopes: Vec<(Option<With>, usize)>,
     }
 
-    fn protect(
-        body: &mut SetExpr,
-        in_set_operation: bool,
-        columns: &[(bool, &str)],
-        is_dataset: &impl Fn(&str) -> bool,
-    ) {
-        match body {
-            SetExpr::Query(query) => {
-                protect_query(query, in_set_operation, columns, is_dataset);
-            }
-            SetExpr::SetOperation { left, right, .. } => {
-                protect(left, true, columns, is_dataset);
-                protect(right, true, columns, is_dataset);
-            }
-            SetExpr::Select(select)
-                if in_set_operation
-                    || select.distinct.is_some()
-                    || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty()) =>
-            {
-                let [from] = select.from.as_slice() else {
-                    return;
-                };
-                let TableFactor::Table {
-                    name,
-                    args: None,
-                    alias,
-                    ..
-                } = &from.relation
-                else {
-                    return;
-                };
-                if !from.joins.is_empty()
-                    || alias
-                        .as_ref()
-                        .is_some_and(|alias| !alias.columns.is_empty())
-                    || !is_dataset(&name.to_string())
-                {
-                    return;
-                }
-                for item in &mut select.projection {
-                    let (SelectItem::Wildcard(options) | SelectItem::QualifiedWildcard(_, options)) =
-                        item
-                    else {
-                        continue;
-                    };
-                    if options.opt_replace.is_some() {
-                        continue;
+    impl<F: Fn(&TableReference) -> bool> WildcardProtector<'_, F> {
+        fn protect(&mut self, body: &mut SetExpr, in_set_operation: bool) {
+            match body {
+                SetExpr::Query(query) if in_set_operation => {
+                    // A parenthesized operand is still a set-operation input.
+                    // It will also be visited independently as a query later.
+                    let previous_ctes = self.visible_ctes.len();
+                    if let Some(with) = &query.with {
+                        let normalizer = IdentNormalizer::new(self.normalize_idents);
+                        self.visible_ctes.extend(
+                            with.cte_tables
+                                .iter()
+                                .map(|cte| normalizer.normalize(cte.alias.name.clone())),
+                        );
                     }
-                    let mut excluded = match options.opt_exclude.take() {
-                        None => Vec::new(),
-                        Some(ExcludeSelectItem::Single(name)) => vec![name],
-                        Some(ExcludeSelectItem::Multiple(names)) => names,
+                    self.protect(&mut query.body, true);
+                    self.visible_ctes.truncate(previous_ctes);
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.protect(left, true);
+                    self.protect(right, true);
+                }
+                SetExpr::Select(select)
+                    if in_set_operation
+                        || select.distinct.is_some()
+                        || !matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty()) =>
+                {
+                    let [from] = select.from.as_slice() else {
+                        return;
                     };
-                    for &(enabled, name) in columns {
-                        if enabled
-                            && !excluded.iter().any(|object| {
-                                matches!(object.0.as_slice(), [part] if part.as_ident()
-                                    .is_some_and(|ident| ident_matches(ident, name)))
-                            })
-                            && !options.opt_except.as_ref().is_some_and(|except| {
-                                std::iter::once(&except.first_element)
-                                    .chain(&except.additional_elements)
-                                    .any(|ident| ident_matches(ident, name))
-                            })
-                        {
-                            excluded.push(ObjectName(vec![ObjectNamePart::Identifier(
-                                Ident::new(name),
-                            )]));
+                    let TableFactor::Table {
+                        name,
+                        args: None,
+                        alias,
+                        ..
+                    } = &from.relation
+                    else {
+                        return;
+                    };
+                    if !from.joins.is_empty()
+                        || alias
+                            .as_ref()
+                            .is_some_and(|alias| !alias.columns.is_empty())
+                    {
+                        return;
+                    }
+                    let Ok(table) =
+                        object_name_to_table_reference(name.clone(), self.normalize_idents)
+                    else {
+                        return;
+                    };
+                    // DataFusion looks up CTEs by normalized TableReference text
+                    // before checking the registered providers.
+                    if self.visible_ctes.contains(&table.to_string()) || !(self.is_dataset)(&table)
+                    {
+                        return;
+                    }
+                    for item in &mut select.projection {
+                        let (SelectItem::Wildcard(options)
+                        | SelectItem::QualifiedWildcard(_, options)) = item
+                        else {
+                            continue;
+                        };
+                        let mut excluded = match options.opt_exclude.take() {
+                            None => Vec::new(),
+                            Some(ExcludeSelectItem::Single(name)) => vec![name],
+                            Some(ExcludeSelectItem::Multiple(names)) => names,
+                        };
+                        for &(enabled, name) in self.columns {
+                            // DataFusion expands EXCLUDE/EXCEPT before applying
+                            // REPLACE. Keep explicit targets in the expansion;
+                            // only implicit metadata should be excluded here.
+                            if enabled
+                                && !options.opt_replace.as_ref().is_some_and(|replace| {
+                                    replace
+                                        .items
+                                        .iter()
+                                        .any(|item| item.column_name.value == name)
+                                })
+                                && !excluded.iter().any(|object| {
+                                    matches!(object.0.as_slice(), [part] if part.as_ident()
+                                        .is_some_and(|ident| ident_matches(ident, name)))
+                                })
+                                && !options.opt_except.as_ref().is_some_and(|except| {
+                                    std::iter::once(&except.first_element)
+                                        .chain(&except.additional_elements)
+                                        .any(|ident| ident_matches(ident, name))
+                                })
+                            {
+                                excluded.push(ObjectName(vec![ObjectNamePart::Identifier(
+                                    Ident::new(name),
+                                )]));
+                            }
+                        }
+                        if !excluded.is_empty() {
+                            options.opt_exclude = Some(ExcludeSelectItem::Multiple(excluded));
                         }
                     }
-                    if !excluded.is_empty() {
-                        options.opt_exclude = Some(ExcludeSelectItem::Multiple(excluded));
-                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
+
+    impl<F: Fn(&TableReference) -> bool> VisitorMut for WildcardProtector<'_, F> {
+        type Break = Infallible;
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+            let previous_ctes = self.visible_ctes.len();
+            // Visit WITH definitions in declaration order, as DataFusion does.
+            // Taking WITH temporarily avoids revisiting them with the scope
+            // of the query body, where every definition is already visible.
+            let mut with = query.with.take();
+            if let Some(with) = &mut with {
+                let normalizer = IdentNormalizer::new(self.normalize_idents);
+                for cte in &mut with.cte_tables {
+                    let alias = normalizer.normalize(cte.alias.name.clone());
+                    let before_definition = self.visible_ctes.len();
+                    if with.recursive {
+                        self.visible_ctes.push(alias.clone());
+                    }
+                    let _ = cte.query.visit(self);
+                    self.visible_ctes.truncate(before_definition);
+                    self.visible_ctes.push(alias);
+                }
+            }
+            self.protect(&mut query.body, false);
+            self.query_scopes.push((with, previous_ctes));
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+            let (with, previous_ctes) = self.query_scopes.pop().unwrap();
+            query.with = with;
+            self.visible_ctes.truncate(previous_ctes);
+            ControlFlow::Continue(())
+        }
+    }
+
     if let DFStatement::Statement(statement) = statement
-        && let Statement::Query(query) = statement.as_mut()
+        && matches!(statement.as_ref(), Statement::Query(_))
     {
-        protect_query(query, false, columns, &is_dataset);
+        let _ = statement.visit(&mut WildcardProtector {
+            columns,
+            normalize_idents,
+            is_dataset,
+            visible_ctes: Vec::new(),
+            query_scopes: Vec::new(),
+        });
     }
 }
 
@@ -1168,6 +1231,116 @@ mod tests {
             .build().await.unwrap()
             .into_batch_records().await.unwrap();
         assert_eq!(result[0]["n"].as_primitive::<Int64Type>().value(0), 2);
+    }
+
+    #[rstest]
+    #[case::replace(
+        "SELECT DISTINCT * REPLACE (id + 10 AS id) FROM dataset WHERE _rowid < 3 ORDER BY id",
+        vec![11, 12]
+    )]
+    #[case::qualified_replace_and_exclude(
+        "SELECT DISTINCT t.* EXCLUDE (_rowaddr) REPLACE (t.id + 10 AS id) FROM dataset t WHERE t._rowid < 3 ORDER BY id",
+        vec![11, 12]
+    )]
+    #[case::replacement_uses_a_metadata_field(
+        "SELECT DISTINCT * REPLACE (_rowid % 2 AS id) FROM dataset WHERE _rowaddr < 3 ORDER BY id",
+        vec![0, 1]
+    )]
+    #[case::explicit_exclusion_wins_over_replacement(
+        "SELECT DISTINCT * EXCLUDE (_rowid) REPLACE (42 AS _rowid) FROM dataset WHERE _rowid < 3 ORDER BY id",
+        vec![1, 2]
+    )]
+    #[case::derived_table(
+        "SELECT * FROM (SELECT DISTINCT * FROM dataset WHERE _rowid < 3) d ORDER BY id",
+        vec![1, 2]
+    )]
+    #[case::nonrecursive_cte_definition_reads_dataset(
+        "WITH dataset AS (SELECT DISTINCT * FROM dataset WHERE _rowid < 3) SELECT * FROM dataset ORDER BY id",
+        vec![1, 2]
+    )]
+    #[case::nested_set_operands(
+        "SELECT * FROM ((SELECT * FROM dataset WHERE _rowid < 3) UNION (SELECT id FROM dataset)) d ORDER BY id",
+        vec![1, 2, 3]
+    )]
+    #[case::filter_subquery(
+        "SELECT id FROM dataset WHERE id IN (SELECT DISTINCT * FROM dataset WHERE _rowid < 3) ORDER BY id",
+        vec![1, 1, 2]
+    )]
+    #[tokio::test]
+    async fn test_sql_metadata_review_wildcards(#[case] sql: &str, #[case] expected: Vec<i32>) {
+        let batch = ids_batch(vec![1, 1, 2, 3]);
+        let input = arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let ds = Dataset::write(input, "memory://", None).await.unwrap();
+        let result = ds
+            .sql(sql)
+            .with_row_id(true)
+            .with_row_addr(true)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let schema = result[0].schema();
+        let fields = schema.field_names();
+        if sql.contains(" IN ") {
+            // An outer data projection can safely append its own metadata.
+            assert_eq!(fields, ["id", "_rowid", "_rowaddr"]);
+        } else {
+            assert_eq!(fields, ["id"]);
+        }
+        let actual: Vec<i32> = result
+            .iter()
+            .flat_map(|batch| {
+                arrow_cast::cast(&batch["id"], &DataType::Int32)
+                    .unwrap()
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn test_sql_metadata_review_explicit_replacement_target() {
+        let batch = ids_batch(vec![1, 1, 2, 3]);
+        let input = arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let ds = Dataset::write(input, "memory://", None).await.unwrap();
+        let result = ds
+            .sql("SELECT DISTINCT * REPLACE (42 AS _rowid) FROM dataset WHERE _rowid < 3 ORDER BY id")
+            .with_row_id(true).with_row_addr(true).build().await.unwrap()
+            .into_batch_records().await.unwrap();
+        assert_eq!(result[0].schema().field_names(), ["id", "_rowid"]);
+        assert_eq!(collect_ids(&result), [1, 2]);
+        assert!(result.iter().all(|batch| {
+            batch["_rowid"]
+                .as_primitive::<Int64Type>()
+                .values()
+                .iter()
+                .all(|id| *id == 42)
+        }));
+    }
+
+    #[tokio::test]
+    async fn test_sql_metadata_review_scalar_subquery_and_cte_provenance() {
+        let batch = ids_batch(vec![1, 1, 2, 3]);
+        let input = arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let ds = Dataset::write(input, "memory://", None).await.unwrap();
+        let result = ds.sql(
+            "WITH dataset(id, _rowid, _rowaddr) AS (VALUES (1, 0, 10), (1, 1, 11)) \
+             SELECT (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM dataset) AS cte_rows) AS cte_count, \
+                    (SELECT COUNT(*) FROM (SELECT DISTINCT * FROM datafusion.public.dataset WHERE _rowid < 3) AS base_rows) AS base_count",
+        ).with_row_id(true).with_row_addr(true).build().await.unwrap()
+         .into_batch_records().await.unwrap();
+        assert_eq!(
+            result[0]["cte_count"].as_primitive::<Int64Type>().value(0),
+            2
+        );
+        assert_eq!(
+            result[0]["base_count"].as_primitive::<Int64Type>().value(0),
+            2
+        );
     }
 
     #[tokio::test]
