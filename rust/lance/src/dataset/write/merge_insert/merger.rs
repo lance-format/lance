@@ -5,7 +5,7 @@ use super::assign_action::{bind_struct_columns, struct_target_columns};
 use super::inserted_rows::{KeyExistenceFilterBuilder, extract_key_value_from_batch};
 use super::{
     InsertedKeyTracker, MergeInsertParams, MergeStats, SourceDedupeBehavior, WhenMatched,
-    WhenNotMatchedBySource, create_duplicate_row_error, format_key_values_on_columns,
+    WhenNotMatchedBySource, create_duplicate_row_error, create_matched_row_error,
 };
 use crate::dataset::utils::CapturedRowIds;
 use crate::io::exec::Planner;
@@ -400,10 +400,7 @@ impl Merger {
             WhenMatched::Fail => {
                 // Any matched row aborts the whole operation.
                 if let Some(row_idx) = (0..in_both.len()).find(|&i| in_both.value(i)) {
-                    return Err(DataFusionError::Execution(format!(
-                        "Merge insert failed: found matching row with key values: {}",
-                        format_key_values_on_columns(&batch, row_idx, &self.params.on)
-                    )));
+                    return Err(create_matched_row_error(&batch, row_idx, &self.params.on));
                 }
             }
             WhenMatched::UpdateAll | WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_) => {

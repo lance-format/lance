@@ -4,10 +4,15 @@
 mod condition;
 mod delete;
 mod in_place;
+mod ledger;
 mod write;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use arrow_schema::SchemaRef;
+use datafusion::common::{DataFusionError, Result as DFResult};
 
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
@@ -31,6 +36,7 @@ use crate::dataset::WhenMatched;
 use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder, UpdateMode};
 use crate::dataset::write::{CommitArtifacts, TargetBaseInfo};
+use ledger::{ControlColumnIndices, MergeCounts};
 
 #[derive(Debug)]
 pub(super) enum MergeInsertWriteResult {
@@ -245,6 +251,32 @@ pub(super) struct MergeInsertMetrics {
     pub num_skipped_duplicates: Count,
 }
 
+/// Where a write node finds its control and data columns, and the schema of
+/// the batches it writes.
+pub(super) struct WriteInputLayout {
+    controls: ControlColumnIndices,
+    /// Input positions of the data columns, in output order.
+    data_column_indices: Vec<usize>,
+    output_schema: SchemaRef,
+}
+
+/// Folds in the duplicates the source stream dropped before the join in
+/// `FirstSeen` mode; a write node only sees the rows that survived.
+fn add_source_skipped_duplicates(
+    stats: &mut MergeStats,
+    source_skipped_duplicates: &AtomicU64,
+) -> DFResult<()> {
+    stats.num_skipped_duplicates = stats
+        .num_skipped_duplicates
+        .checked_add(source_skipped_duplicates.load(Ordering::Relaxed))
+        .ok_or_else(|| {
+            DataFusionError::Execution(
+                "merge insert skipped duplicate count overflowed u64".to_string(),
+            )
+        })?;
+    Ok(())
+}
+
 impl From<&MergeInsertMetrics> for MergeStats {
     fn from(value: &MergeInsertMetrics) -> Self {
         Self {
@@ -276,5 +308,12 @@ impl MergeInsertMetrics {
             num_files_written,
             num_skipped_duplicates,
         }
+    }
+    /// Publishes a ledger's row counts, which `EXPLAIN ANALYZE` reports.
+    fn record_counts(&self, counts: &MergeCounts) {
+        self.num_inserted_rows.add(counts.inserted_rows);
+        self.num_updated_rows.add(counts.updated_rows);
+        self.num_deleted_rows.add(counts.deleted_rows);
+        self.num_skipped_duplicates.add(counts.skipped_duplicates);
     }
 }

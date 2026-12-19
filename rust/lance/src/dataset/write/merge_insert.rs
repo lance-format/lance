@@ -252,6 +252,18 @@ pub fn create_duplicate_row_error(
     ))))
 }
 
+/// Error for a source row that matched a target row under `WhenMatched::Fail`.
+fn create_matched_row_error(
+    batch: &RecordBatch,
+    row_idx: usize,
+    on_columns: &[String],
+) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "Merge insert failed: found matching row with key values: {}",
+        format_key_values_on_columns(batch, row_idx, on_columns)
+    ))
+}
+
 /// Tracks non-null join keys for source rows that will be inserted.
 ///
 /// NULL join keys are deliberately not tracked because merge insert uses SQL

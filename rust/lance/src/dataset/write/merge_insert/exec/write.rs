@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
-use arrow_array::{Array, RecordBatch, UInt8Array, UInt64Array, cast::AsArray, types::UInt64Type};
+use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use arrow_select;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -33,17 +30,15 @@ use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
 use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
 use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
-use roaring::RoaringTreemap;
 
+use super::WriteInputLayout;
+use super::add_source_skipped_duplicates;
+use super::ledger::{ControlColumnIndices, MergeLedger, RowSelection, SharedLedger, lock_ledger};
 use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::rowids::place_carried_row_lineage;
-use crate::dataset::utils::CapturedRowIds;
-use crate::dataset::write::merge_insert::inserted_rows::{
-    KeyExistenceFilter, KeyExistenceFilterBuilder, extract_key_value_from_batch,
-};
+use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilter;
 use crate::dataset::write::merge_insert::{
-    InsertedKeyTracker, MERGE_SOURCE_SENTINEL, SourceDedupeBehavior, canonical_source_schema,
-    create_duplicate_row_error, format_key_values_on_columns, resolve_target_bases,
+    MERGE_SOURCE_SENTINEL, canonical_source_schema, resolve_target_bases,
 };
 use crate::{
     Dataset,
@@ -51,7 +46,6 @@ use crate::{
         TargetBaseInfo, WriteParams, blob_v2_external_base_resolver, cleanup_data_fragments,
         merge_insert::{
             MERGE_ACTION_COLUMN, MergeInsertParams, MergeStats,
-            assign_action::Action,
             exec::{
                 MergeInsertMetrics, MergeInsertOutput, MergeInsertWriteResult,
                 all_preserving_field_ids,
@@ -109,156 +103,6 @@ impl MergeWriteSender {
         match self {
             Self::Unbounded(sender) => sender.send(batch),
             Self::Bounded(sender) => sender.send(batch).await,
-        }
-    }
-}
-
-/// Shared state for merge insert operations to simplify lock management
-struct MergeState {
-    /// Row addresses that need to be deleted, due to a row update or delete action
-    delete_row_addrs: RoaringTreemap,
-    /// Shared collection to capture row ids that need to be updated
-    updating_row_ids: Arc<Mutex<CapturedRowIds>>,
-    /// Track keys of newly inserted rows (not updates).
-    inserted_rows_filter: KeyExistenceFilterBuilder,
-    /// Merge operation metrics
-    metrics: MergeInsertMetrics,
-    /// Whether the dataset uses stable row ids.
-    stable_row_ids: bool,
-    /// Set to track non-null keys of rows inserted by FirstSeen mode
-    processed_insert_keys: InsertedKeyTracker,
-    /// The "on" column names for merge operation
-    on_columns: Vec<String>,
-    /// How to handle duplicate source rows
-    source_dedupe_behavior: SourceDedupeBehavior,
-}
-
-impl MergeState {
-    fn new(
-        metrics: MergeInsertMetrics,
-        stable_row_ids: bool,
-        on_columns: Vec<String>,
-        field_ids: Vec<i32>,
-        source_dedupe_behavior: SourceDedupeBehavior,
-    ) -> Self {
-        Self {
-            delete_row_addrs: RoaringTreemap::new(),
-            updating_row_ids: Arc::new(Mutex::new(CapturedRowIds::new(stable_row_ids))),
-            inserted_rows_filter: KeyExistenceFilterBuilder::new(field_ids),
-            metrics,
-            stable_row_ids,
-            processed_insert_keys: InsertedKeyTracker::default(),
-            on_columns,
-            source_dedupe_behavior,
-        }
-    }
-
-    /// Process a single row based on its action, updating internal state
-    fn process_row_action(
-        &mut self,
-        action: Action,
-        row_idx: usize,
-        row_addr_array: &UInt64Array,
-        row_id_array: &UInt64Array,
-        batch: &RecordBatch,
-    ) -> DFResult<Option<usize>> {
-        match action {
-            Action::Delete => {
-                // Delete action - only delete, don't write back
-                if !row_addr_array.is_null(row_idx) {
-                    let row_addr = row_addr_array.value(row_idx);
-
-                    // A source with duplicate keys matches the same target row
-                    // more than once; apply the same dedupe policy as updates.
-                    // (Target-only deletes from `delete_not_matched_by_source`
-                    // also reach here but never duplicate, so they never trip
-                    // `Fail`.) Each target row has one address, so an address
-                    // already in `delete_row_addrs` marks a duplicate.
-                    if !self.delete_row_addrs.insert(row_addr) {
-                        match self.source_dedupe_behavior {
-                            SourceDedupeBehavior::Fail => {
-                                return Err(create_duplicate_row_error(
-                                    batch,
-                                    row_idx,
-                                    &self.on_columns,
-                                ));
-                            }
-                            SourceDedupeBehavior::FirstSeen => {
-                                self.metrics.num_skipped_duplicates.add(1);
-                                return Ok(None); // Skip this duplicate row
-                            }
-                        }
-                    }
-
-                    self.metrics.num_deleted_rows.add(1);
-                }
-                Ok(None) // Don't keep this row
-            }
-            Action::UpdateAll => {
-                // Update action - delete old row AND insert new data
-                if !row_addr_array.is_null(row_idx) {
-                    let row_addr = row_addr_array.value(row_idx);
-                    let row_id = row_id_array.value(row_idx);
-
-                    // A target row already in `delete_row_addrs` was matched
-                    // earlier in this merge.
-                    if !self.delete_row_addrs.insert(row_addr) {
-                        match self.source_dedupe_behavior {
-                            SourceDedupeBehavior::Fail => {
-                                return Err(create_duplicate_row_error(
-                                    batch,
-                                    row_idx,
-                                    &self.on_columns,
-                                ));
-                            }
-                            SourceDedupeBehavior::FirstSeen => {
-                                self.metrics.num_skipped_duplicates.add(1);
-                                return Ok(None); // Skip this duplicate row
-                            }
-                        }
-                    }
-
-                    if self.stable_row_ids {
-                        self.updating_row_ids.lock().unwrap().capture(&[row_id])?;
-                    }
-                    // Don't count as actual delete - this is an update
-                }
-
-                self.metrics.num_updated_rows.add(1);
-                Ok(Some(row_idx)) // Keep this row for writing
-            }
-            Action::Insert => {
-                if self.source_dedupe_behavior == SourceDedupeBehavior::FirstSeen
-                    && !self
-                        .processed_insert_keys
-                        .insert(batch, row_idx, &self.on_columns)?
-                {
-                    self.metrics.num_skipped_duplicates.add(1);
-                    return Ok(None);
-                }
-
-                // Capture the key value for conflict detection (only for inserts, not updates)
-                if let Some(key_value) =
-                    extract_key_value_from_batch(batch, row_idx, &self.on_columns)
-                {
-                    self.inserted_rows_filter
-                        .insert(key_value)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                }
-                self.metrics.num_inserted_rows.add(1);
-                Ok(Some(row_idx)) // Keep this row for writing
-            }
-            Action::Nothing => {
-                // Do nothing action - keep the row but don't count it
-                Ok(None)
-            }
-            Action::Fail => {
-                // Fail action - return an error to fail the operation
-                Err(datafusion::error::DataFusionError::Execution(format!(
-                    "Merge insert failed: found matching row with key values: {}",
-                    format_key_values_on_columns(batch, row_idx, &self.on_columns)
-                )))
-            }
         }
     }
 }
@@ -360,22 +204,12 @@ impl FullSchemaMergeInsertExec {
     fn create_filtered_write_stream(
         &self,
         input_stream: SendableRecordBatchStream,
-        merge_state: Arc<Mutex<MergeState>>,
+        ledger: SharedLedger,
     ) -> DFResult<SendableRecordBatchStream> {
-        let enable_stable_row_ids = {
-            let state = merge_state.lock().map_err(|e| {
-                datafusion::error::DataFusionError::Internal(format!(
-                    "Failed to lock merge state: {}",
-                    e
-                ))
-            })?;
-            state.stable_row_ids
-        };
-
-        if enable_stable_row_ids {
-            self.create_ordered_update_insert_stream(input_stream, merge_state)
+        if self.dataset.manifest.uses_stable_row_ids() {
+            self.create_ordered_update_insert_stream(input_stream, ledger)
         } else {
-            self.create_streaming_write_stream(input_stream, merge_state)
+            self.create_streaming_write_stream(input_stream, ledger)
         }
     }
 
@@ -386,47 +220,21 @@ impl FullSchemaMergeInsertExec {
     fn create_streaming_write_stream(
         &self,
         input_stream: SendableRecordBatchStream,
-        merge_state: Arc<Mutex<MergeState>>,
+        ledger: SharedLedger,
     ) -> DFResult<SendableRecordBatchStream> {
-        let (_, rowaddr_idx, rowid_idx, action_idx, data_column_indices, output_schema) =
-            self.prepare_stream_schema(input_stream.schema())?;
+        let WriteInputLayout {
+            controls,
+            data_column_indices,
+            output_schema,
+        } = self.prepare_stream_schema(input_stream.schema())?;
 
         let output_schema_clone = output_schema.clone();
         let stream = input_stream.map(move |batch_result| -> DFResult<RecordBatch> {
             let batch = batch_result?;
-            let (row_addr_array, row_id_array, action_array) =
-                Self::extract_control_arrays(&batch, rowaddr_idx, rowid_idx, action_idx)?;
-
-            // Process each row using the shared state
-            let mut keep_rows: Vec<u32> = Vec::with_capacity(batch.num_rows());
-
-            let mut merge_state = merge_state.lock().map_err(|e| {
-                datafusion::error::DataFusionError::Internal(format!(
-                    "Failed to lock merge state: {}",
-                    e
-                ))
-            })?;
-
-            for row_idx in 0..batch.num_rows() {
-                let action_code = action_array.value(row_idx);
-                let action = Action::try_from(action_code).map_err(|e| {
-                    datafusion::error::DataFusionError::Internal(format!(
-                        "Invalid action code {}: {}",
-                        action_code, e
-                    ))
-                })?;
-
-                if merge_state
-                    .process_row_action(action, row_idx, row_addr_array, row_id_array, &batch)?
-                    .is_some()
-                {
-                    keep_rows.push(row_idx as u32);
-                }
-            }
-
+            let selection = lock_ledger(&ledger)?.apply(&controls.view(&batch)?)?;
             Self::create_filtered_batch(
                 &batch,
-                keep_rows,
+                selection.into_row_order(),
                 &data_column_indices,
                 output_schema_clone.clone(),
             )
@@ -446,10 +254,10 @@ impl FullSchemaMergeInsertExec {
     fn create_ordered_update_insert_stream(
         &self,
         input_stream: SendableRecordBatchStream,
-        merge_state: Arc<Mutex<MergeState>>,
+        ledger: SharedLedger,
     ) -> DFResult<SendableRecordBatchStream> {
         let (update_stream, insert_stream, _) =
-            self.split_updates_and_inserts(input_stream, merge_state, false)?;
+            self.split_updates_and_inserts(input_stream, ledger, false)?;
 
         let output_schema = update_stream.schema();
 
@@ -463,39 +271,11 @@ impl FullSchemaMergeInsertExec {
     }
 
     /// Common schema preparation logic
-    #[allow(clippy::type_complexity)]
     fn prepare_stream_schema(
         &self,
         input_schema: arrow_schema::SchemaRef,
-    ) -> DFResult<(
-        arrow_schema::SchemaRef,
-        usize,
-        usize,
-        usize,
-        Vec<usize>,
-        Arc<Schema>,
-    )> {
-        // Find column indices
-        let (rowaddr_idx, _) = input_schema.column_with_name(ROW_ADDR).ok_or_else(|| {
-            datafusion::error::DataFusionError::Internal(
-                "Expected _rowaddr column in merge insert input".to_string(),
-            )
-        })?;
-
-        let (rowid_idx, _) = input_schema.column_with_name(ROW_ID).ok_or_else(|| {
-            datafusion::error::DataFusionError::Internal(
-                "Expected _rowid column in merge insert input".to_string(),
-            )
-        })?;
-
-        let (action_idx, _) = input_schema
-            .column_with_name(MERGE_ACTION_COLUMN)
-            .ok_or_else(|| {
-                datafusion::error::DataFusionError::Internal(format!(
-                    "Expected {} column in merge insert input",
-                    MERGE_ACTION_COLUMN
-                ))
-            })?;
+    ) -> DFResult<WriteInputLayout> {
+        let controls = ControlColumnIndices::locate(&input_schema, "merge insert")?;
 
         // Emit data columns in dataset-schema order, keyed by name. This
         // matters for partial-schema upserts, where `create_plan` adds
@@ -513,9 +293,9 @@ impl FullSchemaMergeInsertExec {
             let name = field.name();
             // Skip special columns: _rowaddr, _rowid, __action, and the
             // source-presence sentinel.
-            if idx == rowaddr_idx
-                || idx == rowid_idx
-                || idx == action_idx
+            if idx == controls.row_addr()
+                || Some(idx) == controls.row_id()
+                || idx == controls.action()
                 || name == ROW_ADDR
                 || name == ROW_ID
                 || name == ROW_CREATED_AT_VERSION
@@ -560,56 +340,11 @@ impl FullSchemaMergeInsertExec {
                 .map_err(datafusion::error::DataFusionError::from)?,
         );
 
-        Ok((
-            input_schema,
-            rowaddr_idx,
-            rowid_idx,
-            action_idx,
+        Ok(WriteInputLayout {
+            controls,
             data_column_indices,
             output_schema,
-        ))
-    }
-
-    /// Extract control arrays from batch
-    fn extract_control_arrays(
-        batch: &RecordBatch,
-        rowaddr_idx: usize,
-        rowid_idx: usize,
-        action_idx: usize,
-    ) -> DFResult<(&UInt64Array, &UInt64Array, &UInt8Array)> {
-        // Get row address, row id and __action arrays
-        let row_addr_array = batch
-            .column(rowaddr_idx)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .ok_or_else(|| {
-                datafusion::error::DataFusionError::Internal(
-                    "Expected UInt64Array for _rowaddr column".to_string(),
-                )
-            })?;
-
-        let row_id_array = batch
-            .column(rowid_idx)
-            .as_any()
-            .downcast_ref::<UInt64Array>()
-            .ok_or_else(|| {
-                datafusion::error::DataFusionError::Internal(
-                    "Expected UInt64Array for _rowid column".to_string(),
-                )
-            })?;
-
-        let action_array = batch
-            .column(action_idx)
-            .as_any()
-            .downcast_ref::<UInt8Array>()
-            .ok_or_else(|| {
-                datafusion::error::DataFusionError::Internal(format!(
-                    "Expected UInt8Array for {} column",
-                    MERGE_ACTION_COLUMN
-                ))
-            })?;
-
-        Ok((row_addr_array, row_id_array, action_array))
+        })
     }
 
     /// Create filtered batch from selected rows
@@ -858,38 +593,31 @@ impl FullSchemaMergeInsertExec {
     fn split_updates_and_inserts(
         &self,
         input_stream: SendableRecordBatchStream,
-        merge_state: Arc<Mutex<MergeState>>,
+        ledger: SharedLedger,
         bounded: bool,
     ) -> DFResult<(
         SendableRecordBatchStream,
         SendableRecordBatchStream,
         Arc<SplitterTask>,
     )> {
-        let (_, rowaddr_idx, rowid_idx, action_idx, data_column_indices, output_schema) =
-            self.prepare_stream_schema(input_stream.schema())?;
-
-        if input_stream
-            .schema()
+        let input_schema = input_stream.schema();
+        let WriteInputLayout {
+            controls,
+            data_column_indices,
+            output_schema,
+        } = self.prepare_stream_schema(input_schema.clone())?;
+        let controls = controls.with_created_at(&input_schema);
+        if input_schema
             .column_with_name(ROW_CREATED_AT_VERSION)
             .is_some()
         {
-            let state = merge_state
-                .lock()
-                .map_err(|e| DataFusionError::Internal(e.to_string()))?;
-            let mut captured = state
-                .updating_row_ids
-                .lock()
-                .map_err(|e| DataFusionError::Internal(e.to_string()))?;
-            if let CapturedRowIds::SequenceStyle { created_at, .. } = &mut *captured {
-                *created_at = Some(RowDatasetVersionSequence::new());
-            }
+            lock_ledger(&ledger)?.track_created_at();
         }
 
         let (update_tx, update_rx) = MergeWriteSender::channel(bounded);
         let (insert_tx, insert_rx) = MergeWriteSender::channel(bounded);
 
         let output_schema_clone = output_schema.clone();
-        let merge_state_clone = merge_state;
 
         // The splitter owns both senders, so a panic inside it drops them and
         // the receivers would see end-of-stream — a partial merge committed
@@ -909,12 +637,10 @@ impl FullSchemaMergeInsertExec {
                             Ok(batch) => {
                                 match Self::process_and_split_batch(
                                     &batch,
-                                    rowaddr_idx,
-                                    rowid_idx,
-                                    action_idx,
+                                    &controls,
                                     &data_column_indices,
                                     output_schema_clone.clone(),
-                                    merge_state_clone.clone(),
+                                    &ledger,
                                 ) {
                                     Ok((update_batch_opt, insert_batch_opt)) => {
                                         if let Some(update_batch) = update_batch_opt
@@ -989,73 +715,15 @@ impl FullSchemaMergeInsertExec {
 
     fn process_and_split_batch(
         batch: &RecordBatch,
-        rowaddr_idx: usize,
-        rowid_idx: usize,
-        action_idx: usize,
+        controls: &ControlColumnIndices,
         data_column_indices: &[usize],
         output_schema: Arc<Schema>,
-        merge_state: Arc<Mutex<MergeState>>,
+        ledger: &SharedLedger,
     ) -> DFResult<(Option<RecordBatch>, Option<RecordBatch>)> {
-        let (row_addr_array, row_id_array, action_array) =
-            Self::extract_control_arrays(batch, rowaddr_idx, rowid_idx, action_idx)?;
-
-        let created_at = batch
-            .column_by_name(ROW_CREATED_AT_VERSION)
-            .map(|array| {
-                array.as_primitive_opt::<UInt64Type>().ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "Expected UInt64 created-at versions in merge insert input".to_string(),
-                    )
-                })
-            })
-            .transpose()?;
-
-        let mut update_indices: Vec<u32> = Vec::new();
-        let mut insert_indices: Vec<u32> = Vec::new();
-
-        {
-            let mut merge_state = merge_state.lock().map_err(|e| {
-                datafusion::error::DataFusionError::Internal(format!(
-                    "Failed to lock merge state: {}",
-                    e
-                ))
-            })?;
-
-            for row_idx in 0..batch.num_rows() {
-                let action_code = action_array.value(row_idx);
-                let action = Action::try_from(action_code).map_err(|e| {
-                    datafusion::error::DataFusionError::Internal(format!(
-                        "Invalid action code {}: {}",
-                        action_code, e
-                    ))
-                })?;
-
-                if merge_state
-                    .process_row_action(action, row_idx, row_addr_array, row_id_array, batch)?
-                    .is_some()
-                {
-                    match action {
-                        Action::UpdateAll => {
-                            update_indices.push(row_idx as u32);
-                            if let Some(created_at) = created_at {
-                                if created_at.is_null(row_idx) {
-                                    return Err(DataFusionError::Internal(
-                                        "Updated row has a null created-at version".to_string(),
-                                    ));
-                                }
-                                merge_state
-                                    .updating_row_ids
-                                    .lock()
-                                    .map_err(|e| DataFusionError::Internal(e.to_string()))?
-                                    .capture_created_at(&[created_at.value(row_idx)]);
-                            }
-                        }
-                        Action::Insert => insert_indices.push(row_idx as u32),
-                        _ => {}
-                    }
-                }
-            }
-        }
+        let RowSelection {
+            updates: update_indices,
+            inserts: insert_indices,
+        } = lock_ledger(ledger)?.apply(&controls.view(batch)?)?;
 
         let update_batch = if !update_indices.is_empty() {
             Some(Self::create_filtered_batch(
@@ -1253,32 +921,37 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             input_stream
         };
 
-        // Step 1: Create shared state and streaming processor for row addresses and write data
-        // Get field IDs for the ON columns from the dataset schema
-        let field_ids: Vec<i32> = self
-            .params
-            .on
-            .iter()
-            .filter_map(|name| self.dataset.schema().field(name).map(|f| f.id))
-            .collect();
-        let merge_state = Arc::new(Mutex::new(MergeState::new(
-            MergeInsertMetrics::new(&self.metrics, partition),
-            self.dataset.manifest.uses_stable_row_ids(),
+        // Step 1: Create the ledger that interprets each joined row's action.
+        let mut ledger = MergeLedger::rewrite_rows(
             self.params.on.clone(),
-            field_ids,
             self.params.source_dedupe_behavior,
-        )));
+            self.dataset.manifest.uses_stable_row_ids(),
+        );
+        // Inserted keys only reach the transaction when the ON columns are the
+        // primary key, so other merges skip collecting them.
+        if self.is_primary_key {
+            // Field IDs for the ON columns from the dataset schema.
+            let field_ids: Vec<i32> = self
+                .params
+                .on
+                .iter()
+                .filter_map(|name| self.dataset.schema().field(name).map(|f| f.id))
+                .collect();
+            ledger = ledger.with_inserted_rows_filter(field_ids);
+        }
+        let ledger: SharedLedger = Arc::new(Mutex::new(ledger));
+        let metrics = MergeInsertMetrics::new(&self.metrics, partition);
         let separate_streams = spill_budget.is_some();
         let (write_data_streams, splitter) = if separate_streams {
             // A spilled sequence must cover every row in its fragment. Inserts
             // need commit-assigned ids and creation versions that can change on
             // rebase, so they cannot share a fragment with spilled updates.
             let (updates, inserts, splitter) =
-                self.split_updates_and_inserts(input_stream, merge_state.clone(), true)?;
+                self.split_updates_and_inserts(input_stream, ledger.clone(), true)?;
             (vec![updates, inserts], Some(splitter))
         } else {
             (
-                vec![self.create_filtered_write_stream(input_stream, merge_state.clone())?],
+                vec![self.create_filtered_write_stream(input_stream, ledger.clone())?],
                 None,
             )
         };
@@ -1291,12 +964,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         let source_blob_columns = self.source_blob_columns.clone();
         let created_blob_payloads = self.created_blob_payloads.clone();
         let caller_write_params = self.write_params.clone();
-        let is_primary_key = self.is_primary_key;
         let pending_data_uploads = self.pending_data_uploads.clone();
-        let updating_row_ids = {
-            let state = merge_state.lock().unwrap();
-            state.updating_row_ids.clone()
-        };
 
         let result_stream = stream::once(async move {
             // Time lazy execution, including upstream waits, rather than stream construction.
@@ -1344,9 +1012,10 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             };
             let lineage_result: lance_core::Result<()> = async {
                 let (row_ids, created_at) = {
-                    let captured = updating_row_ids.lock().map_err(|e| {
-                        Error::internal(format!("Failed to lock captured row lineage: {e}"))
+                    let ledger = ledger.lock().map_err(|e| {
+                        Error::internal(format!("Failed to lock merge ledger: {e}"))
                     })?;
+                    let captured = ledger.captured_row_ids();
                     (
                         captured.row_id_sequence().cloned(),
                         captured.created_at_sequence().cloned(),
@@ -1394,18 +1063,22 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             let total_files_written = updated_files + inserted_files;
 
             // Step 3: Apply deletions to existing fragments
-            let merge_state =
-                Arc::into_inner(merge_state).expect("MergeState should only have 1 reference now");
-            let merge_state =
-                Mutex::into_inner(merge_state).expect("MergeState lock should be available");
-            let delete_row_addrs_clone = merge_state.delete_row_addrs;
-            let inserted_rows_filter = if is_primary_key {
-                Some(KeyExistenceFilter::from_bloom_filter(
-                    &merge_state.inserted_rows_filter,
-                ))
-            } else {
-                None
-            };
+            let outcome = Arc::into_inner(ledger)
+                .ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "Merge ledger is still shared after the write completed".to_string(),
+                    )
+                })?
+                .into_inner()
+                .map_err(|e| {
+                    DataFusionError::Internal(format!("Failed to take merge ledger: {e}"))
+                })?
+                .finish();
+            let delete_row_addrs_clone = outcome.removed_row_addrs;
+            let inserted_rows_filter = outcome
+                .inserted_rows_filter
+                .as_ref()
+                .map(KeyExistenceFilter::from_bloom_filter);
 
             let deletions = match write_deletions(
                 dataset.table_view(),
@@ -1436,23 +1109,11 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
 
             // Step 4: Store physical output for later retrieval
             {
-                // Update write metrics before converting to stats
-                merge_state.metrics.bytes_written.add(total_bytes_written);
-                merge_state
-                    .metrics
-                    .num_files_written
-                    .add(total_files_written);
-
-                // Get the final stats from the shared state
-                let mut stats = MergeStats::from(&merge_state.metrics);
-                stats.num_skipped_duplicates = stats
-                    .num_skipped_duplicates
-                    .checked_add(source_skipped_duplicates.load(Ordering::Relaxed))
-                    .ok_or_else(|| {
-                        DataFusionError::Execution(
-                            "merge insert skipped duplicate count overflowed u64".to_string(),
-                        )
-                    })?;
+                metrics.record_counts(&outcome.counts);
+                metrics.bytes_written.add(total_bytes_written);
+                metrics.num_files_written.add(total_files_written);
+                let mut stats = MergeStats::from(&metrics);
+                add_source_skipped_duplicates(&mut stats, &source_skipped_duplicates)?;
 
                 // Use the full pre-order field list (not just top-level `fields`) so
                 // that nested leaf field ids are included. A merge_insert rewrites whole
@@ -1498,22 +1159,25 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{UInt64Array, record_batch};
+    use arrow_array::record_batch;
     use datafusion::physical_plan::empty::EmptyExec;
+    use futures::TryStreamExt;
     use lance_derive::async_trait;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::Notify;
 
     use crate::dataset::progress::WriteFragmentProgress;
     use crate::dataset::rowids::{load_row_id_sequence, read_spilled_versions};
     use crate::dataset::write::InsertBuilder;
-    use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched, WhenNotMatched};
+    use crate::dataset::write::merge_insert::{
+        MergeInsertBuilder, SourceDedupeBehavior, WhenMatched, WhenNotMatched,
+    };
     use lance_table::format::{ROW_CREATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta};
     use lance_table::rowids::version::write_dataset_versions;
     use rstest::rstest;
 
-    async fn splitter_fixture() -> (FullSchemaMergeInsertExec, Arc<Mutex<MergeState>>) {
+    async fn splitter_fixture() -> (FullSchemaMergeInsertExec, SharedLedger) {
         let batch = record_batch!(("key", UInt32, [0]), ("value", UInt32, [0])).unwrap();
         let schema = batch.schema();
         let dataset = Arc::new(
@@ -1541,14 +1205,12 @@ mod tests {
             Arc::new(WriteParams::default()),
         )
         .unwrap();
-        let state = Arc::new(Mutex::new(MergeState::new(
-            MergeInsertMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
-            true,
+        let ledger = Arc::new(Mutex::new(MergeLedger::rewrite_rows(
             vec!["key".into()],
-            Vec::new(),
             SourceDedupeBehavior::Fail,
+            true,
         )));
-        (exec, state)
+        (exec, ledger)
     }
 
     struct NotifyOnDrop(Arc<Notify>);
@@ -1810,93 +1472,26 @@ mod tests {
     // streams as an error. The task owns the channel senders, so an unwind
     // drops them and the receivers cannot distinguish "writer panicked" from
     // end-of-stream — without a guard, a partial merge is silently committed.
-    // The poisoned `updating_row_ids` mutex stands in for any panic source.
+    // The panicking input stands in for any panic source.
     #[tokio::test]
     async fn splitter_panic_surfaces_as_stream_error() {
-        use arrow_array::Int32Array;
-        use datafusion::physical_plan::empty::EmptyExec;
-        use futures::TryStreamExt;
-
-        let schema = Arc::new(arrow_schema::Schema::new(vec![
-            arrow_schema::Field::new("key", arrow_schema::DataType::UInt64, false),
-            arrow_schema::Field::new("value", arrow_schema::DataType::Int32, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(UInt64Array::from(vec![1u64])),
-                Arc::new(Int32Array::from(vec![42])),
-            ],
+        let (exec, ledger) = splitter_fixture().await;
+        let input_schema = record_batch!(
+            ("key", UInt32, [1]),
+            ("value", UInt32, [42]),
+            (ROW_ADDR, UInt64, [Some(0)]),
+            (ROW_ID, UInt64, [Some(0)]),
+            (MERGE_ACTION_COLUMN, UInt8, [1])
         )
-        .unwrap();
-        let dataset = Dataset::write(
-            arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
-            "memory://splitter-panic",
-            None,
-        )
-        .await
-        .unwrap();
-
-        let job = MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["key".to_string()])
-            .unwrap()
-            .when_matched(WhenMatched::UpdateAll)
-            .when_not_matched(WhenNotMatched::InsertAll)
-            .try_build()
-            .unwrap();
-        let exec = FullSchemaMergeInsertExec::try_new(
-            Arc::new(EmptyExec::new(schema.clone())),
-            Arc::new(dataset),
-            job.params.clone(),
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            Vec::new(),
-            Arc::new(WriteParams::default()),
-        )
-        .unwrap();
-
-        let metrics = MergeInsertMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let merge_state = Arc::new(std::sync::Mutex::new(MergeState::new(
-            metrics,
-            true,
-            vec!["key".to_string()],
-            Vec::new(),
-            SourceDedupeBehavior::Fail,
-        )));
-
-        // Poison the captured-row-ids mutex so the splitter task panics when
-        // the UpdateAll row reaches the capture call.
-        {
-            let poison_target = merge_state.lock().unwrap().updating_row_ids.clone();
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _guard = poison_target.lock().unwrap();
-                panic!("poison the captured row ids mutex");
-            }));
-        }
-
-        let input_schema = Arc::new(arrow_schema::Schema::new(vec![
-            arrow_schema::Field::new("key", arrow_schema::DataType::UInt64, false),
-            arrow_schema::Field::new("value", arrow_schema::DataType::Int32, false),
-            arrow_schema::Field::new(ROW_ADDR, arrow_schema::DataType::UInt64, true),
-            arrow_schema::Field::new(ROW_ID, arrow_schema::DataType::UInt64, true),
-            arrow_schema::Field::new(MERGE_ACTION_COLUMN, arrow_schema::DataType::UInt8, false),
-        ]));
-        let input_batch = RecordBatch::try_new(
-            input_schema.clone(),
-            vec![
-                Arc::new(UInt64Array::from(vec![1u64])),
-                Arc::new(Int32Array::from(vec![42])),
-                Arc::new(UInt64Array::from(vec![1u64 << 32])),
-                Arc::new(UInt64Array::from(vec![7u64])),
-                Arc::new(arrow_array::UInt8Array::from(vec![1u8])), // UpdateAll
-            ],
-        )
-        .unwrap();
+        .unwrap()
+        .schema();
         let input_stream = Box::pin(RecordBatchStreamAdapter::new(
             input_schema,
-            futures::stream::iter(vec![Ok(input_batch)]),
+            stream::once(async { panic!("injected splitter input panic") }),
         ));
 
         let (update_stream, _insert_stream, _splitter) = exec
-            .split_updates_and_inserts(input_stream, merge_state, false)
+            .split_updates_and_inserts(input_stream, ledger, false)
             .unwrap();
 
         let result: DFResult<Vec<RecordBatch>> = update_stream.try_collect().await;
@@ -1907,125 +1502,5 @@ mod tests {
             err.to_string().to_lowercase().contains("panic"),
             "error should name the panic, got: {err}"
         );
-    }
-
-    #[test]
-    fn test_merge_state_duplicate_rowid_detection_fail() {
-        let metrics = MergeInsertMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let mut merge_state = MergeState::new(
-            metrics,
-            false,
-            Vec::new(),
-            Vec::new(),
-            SourceDedupeBehavior::Fail,
-        );
-
-        // Rows 0 and 1 match the same target row.
-        let row_addr_array = UInt64Array::from(vec![1000, 1000, 3000]);
-        let row_id_array = UInt64Array::from(vec![100, 100, 300]);
-
-        let result1 = merge_state.process_row_action(
-            Action::UpdateAll,
-            0,
-            &row_addr_array,
-            &row_id_array,
-            &RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())),
-        );
-        assert!(result1.is_ok(), "First call should succeed");
-
-        let result2 = merge_state.process_row_action(
-            Action::UpdateAll,
-            1,
-            &row_addr_array,
-            &row_id_array,
-            &RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())),
-        );
-        assert!(
-            result2.is_err(),
-            "Second call with duplicate _rowid should fail"
-        );
-
-        let error_msg = result2.unwrap_err().to_string();
-        assert!(
-            error_msg.contains("Ambiguous merge insert")
-                && error_msg.contains("multiple source rows"),
-            "Error message should mention ambiguous merge insert and multiple source rows, got: {}",
-            error_msg
-        );
-
-        let result3 = merge_state.process_row_action(
-            Action::UpdateAll,
-            2,
-            &row_addr_array,
-            &row_id_array,
-            &RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())),
-        );
-        assert!(
-            result3.is_ok(),
-            "Third call with different _rowid should succeed"
-        );
-    }
-
-    #[test]
-    fn test_merge_state_duplicate_rowid_first_seen() {
-        let metrics = MergeInsertMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let mut merge_state = MergeState::new(
-            metrics,
-            false,
-            Vec::new(),
-            Vec::new(),
-            SourceDedupeBehavior::FirstSeen,
-        );
-
-        // Rows 0 and 1 match the same target row.
-        let row_addr_array = UInt64Array::from(vec![1000, 1000, 3000]);
-        let row_id_array = UInt64Array::from(vec![100, 100, 300]);
-
-        let result1 = merge_state.process_row_action(
-            Action::UpdateAll,
-            0,
-            &row_addr_array,
-            &row_id_array,
-            &RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())),
-        );
-        assert!(result1.is_ok(), "First call should succeed");
-        assert_eq!(result1.unwrap(), Some(0), "First row should be kept");
-
-        let result2 = merge_state.process_row_action(
-            Action::UpdateAll,
-            1,
-            &row_addr_array,
-            &row_id_array,
-            &RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())),
-        );
-        assert!(
-            result2.is_ok(),
-            "Second call with duplicate _rowid should succeed with FirstSeen"
-        );
-        assert_eq!(
-            result2.unwrap(),
-            None,
-            "Duplicate row should be skipped (return None)"
-        );
-
-        // Verify the metric was incremented
-        assert_eq!(
-            merge_state.metrics.num_skipped_duplicates.value(),
-            1,
-            "num_skipped_duplicates should be 1"
-        );
-
-        let result3 = merge_state.process_row_action(
-            Action::UpdateAll,
-            2,
-            &row_addr_array,
-            &row_id_array,
-            &RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())),
-        );
-        assert!(
-            result3.is_ok(),
-            "Third call with different _rowid should succeed"
-        );
-        assert_eq!(result3.unwrap(), Some(2), "Third row should be kept");
     }
 }
