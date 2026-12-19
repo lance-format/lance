@@ -3525,7 +3525,7 @@ public class Dataset implements Closeable {
    * <p>{@link #initializeMemWal} must be called before using this method.
    *
    * @param shardId UUID string identifying the write shard
-   * @param config writer configuration; pass {@code null} to use the Lance default configuration
+   * @param config overrides for this writer. Pass {@code null} to use the table defaults.
    * @return a ShardWriter for the shard
    */
   public ShardWriter memWalWriter(String shardId, ShardWriterConfig config) {
@@ -3535,7 +3535,7 @@ public class Dataset implements Closeable {
     }
   }
 
-  /** Get a {@link ShardWriter} for the specified shard using the Lance default configuration. */
+  /** Get a {@link ShardWriter} for the specified shard using the table defaults. */
   public ShardWriter memWalWriter(String shardId) {
     return memWalWriter(shardId, null);
   }

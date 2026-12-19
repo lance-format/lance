@@ -424,13 +424,24 @@ public class MemWalTest {
     String shardId = UUID.randomUUID().toString();
     try (BufferAllocator allocator = new RootAllocator();
         Dataset dataset = writeLookupDataset(allocator, path, new long[] {0}, "base")) {
-      dataset.initializeMemWal(new InitializeMemWalParams());
+      dataset.initializeMemWal(
+          new InitializeMemWalParams()
+              .withWriterConfigDefaults(new ShardWriterConfig().withMaxMemtableRows(1)));
+
+      try (ShardWriter writer = dataset.memWalWriter(shardId);
+          VectorSchemaRoot root = lookupRoot(allocator, new long[] {1, 2}, "writer");
+          ArrowReader reader = toReader(allocator, root)) {
+        IllegalArgumentException error =
+            assertThrows(IllegalArgumentException.class, () -> writer.put(reader));
+        assertTrue(error.getMessage().contains("max_memtable_rows=1"));
+      }
 
       ShardWriterConfig config =
           new ShardWriterConfig()
               .withDurableWrite(true)
               .withMaxWalBufferSize(1)
               .withMaxWalFlushIntervalMs(10)
+              .withMaxMemtableRows(100_000)
               .withMaxMemtableBatches(1);
 
       try (ShardWriter writer = dataset.memWalWriter(shardId, config)) {

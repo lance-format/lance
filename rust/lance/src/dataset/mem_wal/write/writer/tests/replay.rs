@@ -346,6 +346,21 @@ async fn test_doomed_open_does_not_fence_incumbent() {
         "unexpected error: {err}"
     );
 
+    // A zero-capacity batch store used to panic after fencing the incumbent.
+    let err = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        memtable_config_with_pk(shard_id).with_max_memtable_batches(0),
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .err()
+    .expect("a zero batch capacity must be rejected before claiming the shard");
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert!(err.to_string().contains("max_memtable_batches"), "{err}");
+
     // The incumbent is untouched: not fenced, still accepting writes.
     writer_a.check_fenced().await.unwrap();
     writer_a

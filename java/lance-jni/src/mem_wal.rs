@@ -31,7 +31,7 @@ use lance::dataset::mem_wal::scanner::{
 };
 use lance::dataset::mem_wal::write::{MemTableStats, ShardMemory, WriteStatsSnapshot};
 use lance::dataset::mem_wal::{
-    DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, ShardWriterConfig,
+    DatasetMemWalExt, LsmScanner, ShardSnapshot, ShardWriter, WriterOptions,
     arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_paths,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
@@ -118,11 +118,6 @@ fn inner_create_shard_writer<'local>(
 ) -> Result<JObject<'local>> {
     let shard_id: String = env.get_string(&shard_id)?.into();
     let uuid = parse_uuid(&shard_id)?;
-    let writer_config = if config.is_null() {
-        ShardWriterConfig::default()
-    } else {
-        build_writer_config(env, &config)?
-    };
 
     let dataset = {
         let guard =
@@ -130,7 +125,11 @@ fn inner_create_shard_writer<'local>(
         Arc::new(guard.inner.clone())
     };
 
-    let writer = block_on(dataset.mem_wal_writer(uuid, writer_config))?;
+    let mut builder = dataset.mem_wal_writer_builder(uuid);
+    if !config.is_null() {
+        builder = builder.with_options(writer_options(env, &config)?);
+    }
+    let writer = block_on(builder.open())?;
     let blocking = BlockingShardWriter {
         writer,
         shard_id: uuid,
@@ -1072,7 +1071,7 @@ fn inner_initialize_mem_wal(env: &mut JNIEnv, jdataset: JObject, params: JObject
     let unsharded = env.call_method(&params, "unsharded", "()Z", &[])?.z()?;
     let writer_config =
         env.get_optional_from_method(&params, "writerConfigDefaults", |env, config_obj| {
-            build_writer_config(env, &config_obj)
+            writer_options(env, &config_obj)
         })?;
 
     let bucket = match (bucket_column.as_deref(), num_buckets) {
@@ -1110,7 +1109,7 @@ fn inner_initialize_mem_wal(env: &mut JNIEnv, jdataset: JObject, params: JObject
         builder = builder.maintained_indexes(maintained_indexes);
     }
     if let Some(config) = writer_config {
-        builder = builder.writer_config_defaults(config);
+        builder = builder.writer_defaults(config.with_builtin_defaults());
     }
     block_on(builder.execute())?;
     Ok(())
@@ -1300,44 +1299,7 @@ fn import_ffi_array(array_addr: jlong, schema_addr: jlong) -> Result<ArrayRef> {
     Ok(make_array(array_data))
 }
 
-/// Build a [`ShardWriterConfig`] from a Java `ShardWriterConfig` object.
-fn build_writer_config(env: &mut JNIEnv, config: &JObject) -> Result<ShardWriterConfig> {
-    let mut writer_config = ShardWriterConfig::default();
-    if let Some(v) = read_optional_bool(env, config, "durableWrite")? {
-        writer_config = writer_config.with_durable_write(v);
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxWalBufferSize")? {
-        writer_config = writer_config.with_max_wal_buffer_size(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxWalFlushIntervalMs")? {
-        writer_config = writer_config.with_max_wal_flush_interval(Duration::from_millis(v));
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxMemtableSize")? {
-        writer_config = writer_config.with_max_memtable_size(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxMemtableRows")? {
-        writer_config = writer_config.with_max_memtable_rows(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxMemtableBatches")? {
-        writer_config = writer_config.with_max_memtable_batches(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "maxUnflushedMemtableBytes")? {
-        writer_config = writer_config.with_max_unflushed_memtable_bytes(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "manifestScanBatchSize")? {
-        writer_config = writer_config.with_manifest_scan_batch_size(v as usize);
-    }
-    if let Some(v) = read_optional_u64(env, config, "backpressureLogIntervalMs")? {
-        writer_config = writer_config.with_backpressure_log_interval(Duration::from_millis(v));
-    }
-    if let Some(v) = read_optional_u64(env, config, "statsLogIntervalMs")? {
-        let interval = if v == 0 {
-            None
-        } else {
-            Some(Duration::from_millis(v))
-        };
-        writer_config = writer_config.with_stats_log_interval(interval);
-    }
+fn writer_options(env: &mut JNIEnv, config: &JObject) -> Result<WriterOptions> {
     let hnsw_params = import_vec_from_method(
         env,
         config,
@@ -1360,10 +1322,27 @@ fn build_writer_config(env: &mut JNIEnv, config: &JObject) -> Result<ShardWriter
             ))
         },
     )?;
-    for (index_name, params) in hnsw_params {
-        writer_config = writer_config.with_hnsw_params(index_name, params);
-    }
-    Ok(writer_config)
+    Ok(WriterOptions {
+        durable_write: read_optional_bool(env, config, "durableWrite")?,
+        max_wal_buffer_size: read_optional_u64(env, config, "maxWalBufferSize")?
+            .map(|v| v as usize),
+        max_wal_flush_interval: read_optional_u64(env, config, "maxWalFlushIntervalMs")?
+            .map(|ms| Some(Duration::from_millis(ms))),
+        max_memtable_size: read_optional_u64(env, config, "maxMemtableSize")?.map(|v| v as usize),
+        max_memtable_rows: read_optional_u64(env, config, "maxMemtableRows")?.map(|v| v as usize),
+        max_memtable_batches: read_optional_u64(env, config, "maxMemtableBatches")?
+            .map(|v| v as usize),
+        max_unflushed_memtable_bytes: read_optional_u64(env, config, "maxUnflushedMemtableBytes")?
+            .map(|v| v as usize),
+        manifest_scan_batch_size: read_optional_u64(env, config, "manifestScanBatchSize")?
+            .map(|v| v as usize),
+        backpressure_log_interval: read_optional_u64(env, config, "backpressureLogIntervalMs")?
+            .map(Duration::from_millis),
+        stats_log_interval: read_optional_u64(env, config, "statsLogIntervalMs")?
+            .map(|ms| (ms != 0).then(|| Duration::from_millis(ms))),
+        hnsw_params: hnsw_params.into_iter().collect(),
+        ..Default::default()
+    })
 }
 
 fn read_optional_bool(env: &mut JNIEnv, obj: &JObject, method: &str) -> Result<Option<bool>> {

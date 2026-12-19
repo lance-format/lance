@@ -170,12 +170,7 @@ async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case]
             .unwrap();
     }
 
-    let shard = fixture.config.shard_id;
-    let first = fixture
-        .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap();
+    let first = fixture.open_indexed(&fixture.dataset).await;
     fixture.config.dir_id = first.config().dir_id.clone();
     first
         .put(vec![with_note(1, b"packed", "note", "keep")])
@@ -186,10 +181,7 @@ async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case]
     let target = fixture.target(1).await;
     drop(first);
 
-    let old = stale
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap();
+    let old = fixture.open_indexed(&stale).await;
     if retry {
         fixture.stage_legacy_generation(&old, &target, true).await;
     }
@@ -237,11 +229,7 @@ async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case]
     );
 
     let generation_uri = fixture.generation_uri(&target.generation_dir);
-    let latest = fixture
-        .dataset
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap();
+    let latest = fixture.open_indexed(&fixture.dataset).await;
     if let Some(bytes) = file_before {
         assert_eq!(fixture.store.read_one_all(&file).await.unwrap(), bytes);
         assert_eq!(
@@ -339,11 +327,7 @@ async fn stale_owner_can_publish_after_a_non_key_column_drop(
         .await
         .unwrap();
     let stale = fixture.dataset.clone();
-    let shard = fixture.config.shard_id;
-    let first = stale
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap();
+    let first = fixture.open_indexed(&stale).await;
     fixture.config.dir_id = first.config().dir_id.clone();
     first
         .put(vec![row(1, b"packed".as_slice(), "keep")])
@@ -380,13 +364,7 @@ async fn stale_owner_can_publish_after_a_non_key_column_drop(
     } else {
         &stale
     };
-    snapshot
-        .mem_wal_writer(shard, fixture.config.clone())
-        .await
-        .unwrap()
-        .close()
-        .await
-        .unwrap();
+    fixture.open_indexed(snapshot).await.close().await.unwrap();
 
     let manifest = fixture.manifest().await;
     assert_eq!(manifest.sstables.len(), 1);
