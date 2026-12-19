@@ -338,9 +338,9 @@ impl WorkingManifest {
             .map_err(ApplyError::Internal)
     }
 
-    /// Withdraw coverage that segments translating into a fragment rewritten
-    /// in place reach through `ledger`. The rewritten fragment itself was
-    /// already pruned as the tombstone applied.
+    /// Withdraw retired coverage that segments translating into a fragment
+    /// rewritten in place reach through `ledger`. Live coverage was already
+    /// pruned when `rebind_fields` ran.
     fn withdraw_along_lineage(
         &mut self,
         entry: &IndexMetadata,
@@ -352,12 +352,12 @@ impl WorkingManifest {
             .live_fragment_ids()
             .filter_map(|id| u32::try_from(id).ok())
             .collect();
-        Transaction::withdraw_in_place_rewrites(
+        Transaction::withdraw_retired_in_place_rewrites(
             Arc::make_mut(&mut self.indices),
             rebound_fields,
             &self.schema,
             &live,
-            Some(&lineage),
+            &lineage,
         );
     }
 
