@@ -59,9 +59,10 @@ impl PrefilterUnionExec {
     /// fragments, and the scalar mask's physical addresses are converted to row
     /// IDs to be combined with them. Without `missing` the mask is emitted in
     /// the row-address domain. The output batch is tagged with its domain
-    /// either way; read it with [`IndexExprResult::deserialize`]. `scope` bounds the scalar mask; `coverage` records every
-    /// evaluated fragment, including the missing branch. Both children use
-    /// the same immutable dataset snapshot.
+    /// either way; read it with [`IndexExprResult::deserialize`]. `scope`
+    /// bounds the scalar mask; `coverage` records every evaluated fragment,
+    /// including the missing branch. Both children use the same immutable
+    /// dataset snapshot.
     /// Child order for codecs is scalar first, followed by the optional row-ID input.
     /// An empty `scope` removes all scalar matches: without `missing` the result
     /// is an exact empty mask; with `missing` its row-ID matches are retained.
@@ -115,7 +116,7 @@ impl PrefilterUnionExec {
         }
     }
 
-    /// The immutable dataset snapshot whose row IDs the children produce.
+    /// The immutable dataset snapshot whose rows the children select.
     ///
     /// A codec must preserve its URI, version and storage configuration, or resolve
     /// the same snapshot from an external dataset registry before decoding.
@@ -700,6 +701,71 @@ mod tests {
                 .iter()
                 .all(|request| request.path.as_ref().ends_with(allowed_deletion.as_str())),
             "scoped union read another fragment's deletion file: {deletion_reads:?}"
+        );
+    }
+
+    /// A scalar child can still answer in row ids (a segment persisted before
+    /// its index type moved to addresses, or a plugin that declares no
+    /// `row_address_version`). Without a `missing` child the union translates
+    /// that whole mask to addresses and only then restricts it to `scope`.
+    #[tokio::test]
+    async fn row_id_scalar_child_without_missing_emits_scoped_addresses() {
+        let mut dataset = crate::Dataset::write(
+            arrow_array::RecordBatchIterator::new(
+                [record_batch!(("id", Int64, (0..12).collect::<Vec<_>>()))],
+                Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                    "id",
+                    arrow_schema::DataType::Int64,
+                    true,
+                )])),
+            ),
+            "memory://",
+            Some(crate::dataset::WriteParams {
+                max_rows_per_file: 4,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.delete("id = 5").await.unwrap();
+        let dataset = Arc::new(dataset);
+
+        // Stable ids 0..12 live at fragment (id / 4), offset (id % 4). The
+        // mask names ids in and out of scope; 4 and 6 are fragment 1's.
+        let format = IndexExprResultWireFormat::TwoMask;
+        let scope: RoaringBitmap = [1].into_iter().collect();
+        let mask = IndexExprResult::exact(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
+            1u64, 4, 6, 10,
+        ])))
+        .with_domain(MaskDomain::RowId)
+        .serialize(&scope, format)
+        .unwrap();
+        let scalar =
+            MemorySourceConfig::try_new_exec(&[vec![mask]], format.schema().clone(), None).unwrap();
+        let union = Arc::new(PrefilterUnionExec::new(
+            dataset,
+            scalar,
+            None,
+            scope.clone(),
+            scope,
+            format,
+        ));
+
+        let batches = union
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let (result, _) = IndexExprResult::deserialize(&batches[0]).unwrap();
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+        assert_eq!(
+            result.upper,
+            RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
+                u64::from(RowAddress::new_from_parts(1, 0)),
+                u64::from(RowAddress::new_from_parts(1, 2)),
+            ]))
         );
     }
 }
