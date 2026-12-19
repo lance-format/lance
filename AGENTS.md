@@ -81,6 +81,7 @@ Also see directory-specific guidelines: [rust/](rust/AGENTS.md) | [python/](pyth
 
 - **All bugfixes and features must have corresponding tests. We do not merge code without tests.**
 - Keep local unit tests lightweight: each test case should finish within one second on typical developer hardware. Split independent parameter matrices and use the smallest fixture or model that preserves the asserted behavior; do not relax assertions, coverage, or recall thresholds to meet the budget.
+- A crate's unit tests compile as one unit with its `src/`, so every test added there slows each check and clippy run of that crate. Run `python3 ci/check_crate_size.py origin/main HEAD`; if a crate grows by more than 100 KB, confirm the new tests belong in that crate and do not cover code that lives in another crate.
 - Use `rstest` (Rust) or `@pytest.mark.parametrize` (Python) for tests that differ only in inputs. Use `#[case::{name}(...)]` for readable case names.
 - Replace `print()` in tests with `assert` — prints don't catch regressions.
 - Extend existing tests instead of adding overlapping new ones. Add to existing test files.

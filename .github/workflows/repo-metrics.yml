@@ -1,0 +1,149 @@
+name: Repo metrics
+
+# Records repo-health metrics for commits on main and publishes the trend page
+# to https://lancedb.github.io/lance-benchmark-results/repo-health/ (see #13036).
+#
+# * After each Rust or Python run on main: source bytes per crate, plus that
+#   run's CI job durations, test times (nextest JUnit) or wheel size. This
+#   reuses the run's artifacts and adds no build work.
+# * Nightly: a cold `cargo check` of the workspace with per-unit rustc wall
+#   time and peak RSS.
+# * Manually, with `backfill_since`: source bytes for every first-parent
+#   commit on main since that date.
+
+on:
+  workflow_run:
+    workflows: [Rust, Python]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "0 8 * * *" # 8AM UTC = midnight PST
+  workflow_dispatch:
+    inputs:
+      backfill_since:
+        description: "Backfill source bytes since this date (YYYY-MM-DD); empty for none"
+        required: false
+        default: ""
+  pull_request:
+    paths:
+      - .github/workflows/repo-metrics.yml
+      - ci/repo_metrics.py
+      - ci/rustc_timing_wrapper.py
+      - ci/repo_health.html
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  RESULTS_DIR: results/repo-health
+  # Only collectors that apply to the triggering event run; see each step.
+  IS_RUST_RUN: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Rust' }}
+  IS_PYTHON_RUN: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Python' }}
+  IS_NIGHTLY: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.backfill_since == '') }}
+
+jobs:
+  collect:
+    # Only runs triggered by a push to main describe a main commit.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'
+    # The nightly cold check needs the bigger runner; everything else is light.
+    runs-on: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.backfill_since == '')) && 'ubuntu-24.04-8x' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    env:
+      COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ env.COMMIT }}
+          # A backfill walks first-parent history; everything else reads one commit.
+          fetch-depth: ${{ inputs.backfill_since != '' && '0' || '1' }}
+      - name: Checkout results
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: lancedb/lance-benchmark-results
+          ref: gh-pages
+          path: results
+          token: ${{ secrets.BENCHMARK_PUSH }}
+      - name: Source bytes
+        run: |
+          python3 ci/repo_metrics.py source --commit "$COMMIT" --out "$RESULTS_DIR/data" \
+            ${{ inputs.backfill_since != '' && format('--since {0}', inputs.backfill_since) || '' }}
+
+      - name: CI job durations
+        if: env.IS_RUST_RUN == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 ci/repo_metrics.py ci --commit "$COMMIT" --out "$RESULTS_DIR/data" \
+            --repo "${{ github.repository }}" --run-id "$RUN_ID" --jobs clippy linux-build linux-arm
+      - name: Test times
+        if: env.IS_RUST_RUN == 'true'
+        run: |
+          if gh run download "$RUN_ID" -R "${{ github.repository }}" -n nextest-junit-linux -D junit; then
+            python3 ci/repo_metrics.py tests junit/junit.xml --commit "$COMMIT" --out "$RESULTS_DIR/data"
+          else
+            echo "::notice::No nextest JUnit artifact on run $RUN_ID"
+          fi
+      - name: Wheel size
+        if: env.IS_PYTHON_RUN == 'true'
+        run: |
+          if gh run download "$RUN_ID" -R "${{ github.repository }}" -n linux-x86_64-wheel -D wheel; then
+            python3 ci/repo_metrics.py wheel wheel/*.whl --commit "$COMMIT" --out "$RESULTS_DIR/data"
+          else
+            echo "::notice::No Linux wheel artifact on run $RUN_ID"
+          fi
+
+      - name: Install protoc
+        if: env.IS_NIGHTLY == 'true'
+        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
+        with:
+          tool: protoc
+      - name: Cold check with per-unit timings
+        if: env.IS_NIGHTLY == 'true'
+        env:
+          RUSTC_WRAPPER: ${{ github.workspace }}/ci/rustc_timing_wrapper.py
+          REPO_METRICS_RUSTC_LOG: ${{ github.workspace }}/units.jsonl
+        # Deliberately no rust-cache: the metric is a cold check. Targets and
+        # features match the clippy job in rust.yml.
+        run: |
+          ALL_FEATURES=$(cargo metadata --format-version=1 --no-deps | jq -r '.packages[] | .features | keys | .[]' | grep -v -e protoc | sort | uniq | paste -s -d "," -)
+          cargo check --profile ci --locked --features "${ALL_FEATURES}" --all-targets --timings
+          python3 ci/repo_metrics.py units units.jsonl --commit "$COMMIT" --out "$RESULTS_DIR/data"
+      - name: Upload cargo timings
+        if: env.IS_NIGHTLY == 'true' && !cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cargo-timings
+          path: |
+            target/cargo-timings/cargo-timing.html
+            units.jsonl
+
+      - name: Render
+        if: github.event_name == 'pull_request'
+        run: python3 ci/repo_metrics.py render "$RESULTS_DIR/data" "$RESULTS_DIR/metrics.json"
+      - name: Publish
+        if: github.event_name != 'pull_request'
+        working-directory: results
+        # Runs are not serialized (a concurrency group would drop queued runs),
+        # so retry on a rejected push. Data files never conflict: each is
+        # per commit and collector, and a rewrite has the same content. The
+        # rendered files may, so keep ours while rebasing and render again.
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add repo-health/data
+          git diff --cached --quiet && exit 0
+          git commit -q -m "repo-health: ${{ github.event_name }} ${COMMIT::12}"
+          for attempt in 1 2 3 4 5; do
+            git pull --rebase -X theirs -q
+            python3 ../ci/repo_metrics.py render repo-health/data repo-health/metrics.json
+            cp ../ci/repo_health.html repo-health/index.html
+            git add repo-health
+            git commit -q --amend --no-edit
+            git push && exit 0
+          done
+          exit 1
