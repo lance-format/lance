@@ -108,6 +108,11 @@ message InvertedIndexDetails {
     LIST_ELEMENT = 1;
   }
 
+  enum JsonTokenizerMode {
+    SINGLE_DOCUMENT = 0;
+    FLATTENED_SUB_DOCS = 1;
+  }
+
   message CodeTokenizerConfig {
     /* Split one lexical identifier into subwords, e.g. getUserName ->
      * get/user/name.
@@ -166,4 +171,10 @@ message InvertedIndexDetails {
    * which identifies the overall inverted-index layout.
    */
   optional uint32 posting_format_version = 15;
+  /* Only JSON tokenizers may set this field. Absence preserves the
+   * SINGLE_DOCUMENT default for JSON. FLATTENED_SUB_DOCS requires ROW
+   * granularity, index_version 4 and FLAG_FLATTENED_JSON. Readers must
+   * reject unknown values and inconsistent declarations.
+   */
+  optional JsonTokenizerMode json_tokenizer_mode = 16;
 }
