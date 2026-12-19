@@ -204,6 +204,8 @@ async fn exact_hit_reads_only_matching_tag_body() {
 #[case::absent("absent")]
 #[case::empty("")]
 #[case::invalid_ref("bad/name")]
+#[case::invalid_utf8_escape("%FF")]
+#[case::unnecessary_escape("caf%65")]
 #[case::wrong_case("Release")]
 #[tokio::test]
 async fn exact_miss_lists_without_reading_bodies(#[case] wanted: &str) {
@@ -241,6 +243,7 @@ async fn zero_limit_fetch_page_skips_storage() {
 #[case::canonical_wins_decoded_key(ALL_THREE_SPELLINGS, "é", Some(("%C3%A9.json", 2)))]
 #[case::raw_keeps_once_escaped_alias(ALL_THREE_SPELLINGS, "%C3%A9", Some(("é.json", 1)))]
 #[case::double_escaped_keeps_alias(ALL_THREE_SPELLINGS, "%25C3%25A9", Some(("%25C3%25A9.json", 3)))]
+#[case::sole_raw_uses_decoded_key(&[("é.json", 1)], "é", Some(("é.json", 1)))]
 #[case::sole_double_escaped_uses_decoded_key(DOUBLE_ESCAPED_ONLY, "é", Some(("%25C3%25A9.json", 3)))]
 #[case::sole_double_escaped_misses_raw_stem(DOUBLE_ESCAPED_ONLY, "%25C3%25A9", None)]
 #[case::no_canonical_keeps_both_aliases(RAW_AND_DOUBLE_ESCAPED, "é", None)]
