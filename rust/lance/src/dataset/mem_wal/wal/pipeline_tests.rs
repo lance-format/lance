@@ -2890,3 +2890,73 @@ async fn test_custom_gc_pruned_boundary_allows_non_pipelined_replay_and_fails_cl
         "expected missing anchor error, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn test_non_pipelined_replay_does_not_read_boundary_entry() {
+    use lance_index::mem_wal::ShardManifest;
+
+    let (store, base, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let dir_id = "dir_lazy_boundary";
+    let schema = test_schema();
+    let manifest_store = ShardManifestStore::new(Arc::clone(&store), &base, dir_id, shard_id, 0);
+    let (e1, _) = manifest_store.claim_epoch(0).await.unwrap();
+
+    let wal_dir = shard_wal_path(&base, dir_id, &shard_id);
+    // Write a boundary entry at pos=2 (`replay_after = 2`) and a non-pipelined
+    // unflushed entry at pos=3 (`K = 1`).
+    let b2 = make_batch(&schema, 1, 2, 32);
+    let d2 = serialize_appender_batches(&[b2], e1, None, Some(1)).unwrap();
+    let boundary_path = wal_dir.clone().join(wal_entry_filename(2));
+    store.put(&boundary_path, &d2).await.unwrap();
+
+    let b3 = make_batch(&schema, 10, 4, 32);
+    let d3 = serialize_appender_batches(&[b3], e1, None, Some(2)).unwrap();
+    store
+        .put(&wal_dir.clone().join(wal_entry_filename(3)), &d3)
+        .await
+        .unwrap();
+
+    manifest_store
+        .commit_update(e1, |current| ShardManifest {
+            version: current.next_version(),
+            replay_after_wal_entry_position: 2,
+            wal_entry_position_last_seen: 2,
+            ..current.clone()
+        })
+        .await
+        .unwrap();
+
+    // Arm a blocking GET hook on the boundary entry (pos=2). If replay attempts
+    // to download/parse `boundary_pos` when replaying non-pipelined entries,
+    // `ShardWriter::open` will stall and time out.
+    let (mut boundary_get_started, _resume_boundary_get) =
+        controls.hold_next_full_get(boundary_path);
+
+    let w2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        ShardWriter::open(
+            Arc::clone(&store),
+            base.clone(),
+            "memory:///",
+            ShardWriterConfig {
+                shard_id,
+                dir_id: dir_id.to_string(),
+                durable_write: true,
+                max_wal_flush_interval: Some(Duration::from_millis(20)),
+                ..Default::default()
+            },
+            Arc::clone(&schema),
+            vec![],
+        ),
+    )
+    .await
+    .expect("non-pipelined replay must not read boundary_pos=2")
+    .unwrap();
+    assert_eq!(w2.memtable_stats().await.unwrap().row_count, 4);
+    assert!(
+        boundary_get_started.try_recv().is_err(),
+        "boundary_pos=2 must not receive any GET during non-pipelined replay"
+    );
+    w2.close().await.unwrap();
+}

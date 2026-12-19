@@ -99,49 +99,12 @@ pub(super) async fn replay_memtable_from_wal(
 
     let tailer = WalTailer::new(object_store, base_path, dir_id, shard_id);
 
-    // Seed `max_seen_epoch` from the flushed boundary entry when `replay_after > 0`
-    // so an older-epoch post-gap pipelined orphan sitting at `replay_after + 1`
-    // can never be replayed after an earlier SSTable flush. If external/custom
-    // GC pruned `replay_after`, fall back to the maximum surviving epoch
-    // `<= replay_after` (e.g., a preserved fence sentinel). When no anchor
-    // survives while higher entries exist, defer failing closed until an actual
-    // `pipelined` entry is encountered so pre-upgrade / `K = 1` custom-GC shards
-    // retain existing behavior.
-    let mut missing_boundary_anchor = false;
-    let mut max_seen_epoch: u64 = if manifest.replay_after_wal_entry_position > 0 {
-        let boundary_pos = manifest.replay_after_wal_entry_position;
-        if let Some(boundary) = tailer.read_entry(boundary_pos).await? {
-            if boundary.writer_epoch > our_epoch {
-                return Err(Error::fenced_by_peer(format!(
-                    "WAL replay aborted: boundary entry at position {} has writer_epoch {} > our claimed epoch {} for shard {} (writer was fenced during open)",
-                    boundary_pos, boundary.writer_epoch, our_epoch, shard_id
-                )));
-            }
-            boundary.writer_epoch
-        } else {
-            match tailer
-                .find_highest_epoch_at_or_below(boundary_pos, fence_position)
-                .await?
-            {
-                BoundaryEpochAnchor::Found(anchor_epoch) => {
-                    if anchor_epoch > our_epoch {
-                        return Err(Error::fenced_by_peer(format!(
-                            "WAL replay aborted: boundary anchor <= {} has writer_epoch {} > our claimed epoch {} for shard {} (writer was fenced during open)",
-                            boundary_pos, anchor_epoch, our_epoch, shard_id
-                        )));
-                    }
-                    anchor_epoch
-                }
-                BoundaryEpochAnchor::EmptyPostGc => 0,
-                BoundaryEpochAnchor::MissingAnchorWithHigherEntries => {
-                    missing_boundary_anchor = true;
-                    0
-                }
-            }
-        }
-    } else {
-        0
-    };
+    // Defer reading the flushed boundary epoch anchor (`replay_after`) until
+    // the first `entry.pipelined == true` entry is encountered. Non-pipelined
+    // (`K = 1` / pre-upgrade) replays never skip lower-epoch entries and pay
+    // zero extra recovery I/O to download or deserialize `replay_after`.
+    let mut boundary_anchor_loaded = manifest.replay_after_wal_entry_position == 0;
+    let mut max_seen_epoch: u64 = 0;
 
     let used_prefetch = AtomicBool::new(false);
     let mut reader = WalReplayReader::new(&tailer, start_position, fence_position, &used_prefetch);
@@ -187,11 +150,43 @@ pub(super) async fn replay_memtable_from_wal(
                 // post-discovery fencing during a rolling upgrade never set this
                 // marker, so their acknowledged writes are preserved verbatim.
                 if entry.pipelined {
-                    if missing_boundary_anchor {
-                        return Err(Error::io(format!(
-                            "WAL replay aborted for shard {}: boundary entry {} and all earlier epoch anchors were removed while pipelined WAL entry at position {} remains",
-                            shard_id, manifest.replay_after_wal_entry_position, position
-                        )));
+                    if !boundary_anchor_loaded {
+                        boundary_anchor_loaded = true;
+                        let boundary_pos = manifest.replay_after_wal_entry_position;
+                        let anchor_epoch = if let Some(boundary) =
+                            tailer.read_entry(boundary_pos).await?
+                        {
+                            if boundary.writer_epoch > our_epoch {
+                                return Err(Error::fenced_by_peer(format!(
+                                    "WAL replay aborted: boundary entry at position {} has writer_epoch {} > our claimed epoch {} for shard {} (writer was fenced during open)",
+                                    boundary_pos, boundary.writer_epoch, our_epoch, shard_id
+                                )));
+                            }
+                            boundary.writer_epoch
+                        } else {
+                            match tailer
+                                .find_highest_epoch_at_or_below(boundary_pos, fence_position)
+                                .await?
+                            {
+                                BoundaryEpochAnchor::Found(anchor_epoch) => {
+                                    if anchor_epoch > our_epoch {
+                                        return Err(Error::fenced_by_peer(format!(
+                                            "WAL replay aborted: boundary anchor <= {} has writer_epoch {} > our claimed epoch {} for shard {} (writer was fenced during open)",
+                                            boundary_pos, anchor_epoch, our_epoch, shard_id
+                                        )));
+                                    }
+                                    anchor_epoch
+                                }
+                                BoundaryEpochAnchor::EmptyPostGc => 0,
+                                BoundaryEpochAnchor::MissingAnchorWithHigherEntries => {
+                                    return Err(Error::io(format!(
+                                        "WAL replay aborted for shard {}: boundary entry {} and all earlier epoch anchors were removed while pipelined WAL entry at position {} remains",
+                                        shard_id, boundary_pos, position
+                                    )));
+                                }
+                            }
+                        };
+                        max_seen_epoch = max_seen_epoch.max(anchor_epoch);
                     }
                     if entry.writer_epoch < max_seen_epoch {
                         position = position.checked_add(1).ok_or_else(|| {
