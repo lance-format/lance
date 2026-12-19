@@ -6,6 +6,7 @@
 # PEP-585. Can be removed after deprecating python 3.8 support.
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -326,7 +327,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
             The following iterations will read from the cache.
             An interrupted first iteration discards its partial cache; the next
             iteration rebuilds it from the source. Interrupting a later iteration
-            preserves the completed cache.
+            preserves the completed cache. Blob lookups use the snapshot from
+            the pass that produced the cached rows.
         with_row_id : bool, optional
             If set true, the returned batch will have an additional column named
             `_rowid` that contains the row id of the batch.
@@ -410,6 +412,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
         self.cache = cache
         self.cached_ds: Optional[CachedDataset] = None
+        self._cached_blob_dataset: Optional[lance.LanceDataset] = None
         self._auto_detect_rank = auto_detect_rank
 
     def __repr__(self) -> str:
@@ -518,8 +521,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
         else:
             sampler = self.sampler
 
-        projected_columns = self.columns or self.dataset.schema.names
-        if self._blob_columns:
+        dataset = self.dataset
+        use_blob_api = bool(self._blob_columns)
+        projected_columns = self.columns or dataset.schema.names
+        if use_blob_api:
             if isinstance(projected_columns, dict):
                 projected_columns = {
                     name: expr
@@ -540,12 +545,20 @@ class LanceDataset(torch.utils.data.IterableDataset):
             # The first cache fill was cancelled and its partial files removed.
             # Build a new scanner rather than reuse the interrupted source stream.
             self.cached_ds = None
+            self._cached_blob_dataset = None
         if self.cached_ds:
             stream = self.cached_ds
+            # Older serialized loaders may not carry the source reader.
+            cached_blob_dataset = getattr(self, "_cached_blob_dataset", None)
+            if cached_blob_dataset is not None:
+                dataset = cached_blob_dataset
         else:
+            if use_blob_api:
+                # Row IDs from the sampler only resolve against its snapshot.
+                dataset = copy.copy(dataset)
             if self.samples:
                 raw_stream = maybe_sample(
-                    self.dataset,
+                    dataset,
                     n=self.samples,
                     columns=projected_columns,
                     batch_size=self.batch_size,
@@ -554,7 +567,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
                 )
             else:
                 raw_stream = sampler(
-                    self.dataset,
+                    dataset,
                     columns=projected_columns,
                     filter=self.filter,
                     batch_size=self.batch_size,
@@ -566,9 +579,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
             if self.cache:
                 self.cached_ds = CachedDataset(stream, cache=self.cache)
+                if use_blob_api:
+                    self._cached_blob_dataset = dataset
                 stream = self.cached_ds
 
-        use_blob_api = bool(self._blob_columns)
         for batch in stream:
             if use_blob_api:
                 dict_batch = {}
@@ -577,7 +591,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
                 for col in batch.column_names:
                     dict_batch[col] = batch[col]
                 for col, source in self._blob_columns.items():
-                    dict_batch[col] = self.dataset.take_blobs(
+                    dict_batch[col] = dataset.take_blobs(
                         ids=row_ids.to_pylist(), blob_column=source
                     )
                 batch = dict_batch
