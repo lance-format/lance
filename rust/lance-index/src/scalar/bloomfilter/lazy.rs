@@ -980,6 +980,34 @@ impl LazyBloomFilterData {
     // Maintenance Materialization (always materializes independent null_bitmap!)
     // -----------------------------------------------------------------------
 
+    pub(super) async fn emit_merge_zones(
+        &self,
+        fragments: &roaring::RoaringBitmap,
+        writer: &mut super::BloomFilterBatchWriter,
+        target_batch_bytes: usize,
+    ) -> Result<()> {
+        let index_file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let total_rows = index_file.num_rows();
+        let stream_rows = self.stream_batch_rows();
+        for start in (0..total_rows).step_by(self.read_batch_size) {
+            let end = (start + self.read_batch_size).min(total_rows);
+            let mut data = index_file
+                .read_range_stream(start..end, None, stream_rows as u64, 1)
+                .await?;
+            while let Some(batch) = data.try_next().await? {
+                for zone in BloomFilterIndex::try_from_serialized(batch, self.max_array_length)? {
+                    if u32::try_from(zone.bound.fragment_id).is_ok_and(|f| fragments.contains(f)) {
+                        writer.emit(zone).await?;
+                        if writer.current_bytes >= target_batch_bytes {
+                            writer.flush().await?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn materialize_for_maintenance(
         &self,
     ) -> Result<(Vec<BloomFilterStatistics>, Option<RowAddrTreeMap>)> {

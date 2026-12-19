@@ -413,11 +413,13 @@ impl TableBuilder {
     pub async fn build_object_store(
         mut self,
     ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
-        self.resolve_object_store().await
+        let namespace_options = self.storage_options_override.take().unwrap_or_default();
+        self.resolve_object_store(&namespace_options).await
     }
 
     async fn resolve_object_store(
         &mut self,
+        namespace_options: &HashMap<String, String>,
     ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
         let storage_options = self
             .options
@@ -465,11 +467,22 @@ impl TableBuilder {
         // the caller supplies a commit handler through read parameters.
         let commit_handler: Arc<dyn CommitHandler> =
             if let Some((namespace_client, table_id)) = self.namespace_managed.take() {
-                let catalog = LanceNamespaceExternalManifestStore::new(
+                let mut catalog = LanceNamespaceExternalManifestStore::new(
                     namespace_client,
                     table_id,
                     base_path.clone(),
                 );
+                // Preserve caller-only settings when checking a later catalog
+                // response. Never store another copy of credential values.
+                if let Some(options) = self.options.storage_options() {
+                    catalog = catalog.with_caller_option_keys(
+                        options
+                            .keys()
+                            .filter(|key| !namespace_options.contains_key(*key))
+                            .cloned()
+                            .collect(),
+                    );
+                }
                 if let Some(handler) = self.commit_handler.take() {
                     crate::table::validate_commit_handler(&catalog, handler.as_ref())?;
                     handler
@@ -577,11 +590,13 @@ impl TableBuilder {
         merged_params
     }
 
-    fn apply_storage_options_override(&mut self) {
-        if let Some(override_options) = self.storage_options_override.take() {
+    fn apply_storage_options_override(&mut self) -> HashMap<String, String> {
+        let override_options = self.storage_options_override.take().unwrap_or_default();
+        if !override_options.is_empty() {
             self.options =
                 Self::merge_store_params_with_storage_options(&self.options, &override_options);
         }
+        override_options
     }
 
     async fn load_tag(
@@ -723,9 +738,10 @@ impl TableBuilder {
     }
 
     async fn load_impl(mut self, session: Arc<TableSession>) -> Result<Table> {
-        self.apply_storage_options_override();
+        let namespace_options = self.apply_storage_options_override();
         let managed_store_active = self.namespace_managed.is_some();
-        let (object_store, base_path, commit_handler) = self.resolve_object_store().await?;
+        let (object_store, base_path, commit_handler) =
+            self.resolve_object_store(&namespace_options).await?;
         let (branch, version_number) = match self.version.take() {
             Some(Ref::Tag(name)) => {
                 return self

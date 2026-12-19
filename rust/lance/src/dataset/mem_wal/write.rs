@@ -30,6 +30,6 @@ pub use backpressure::{
     ShardMemory,
 };
 pub use buffer::WriteBatchBuffer;
-pub use config::ShardWriterConfig;
+pub use config::{MAX_WAL_FLUSH_INTERVAL, ShardWriterConfig};
 pub use stats::{MemTableStats, WalStats, WriteStats, WriteStatsSnapshot};
 pub use writer::{FreezeFence, ShardWriter, WriteResult};

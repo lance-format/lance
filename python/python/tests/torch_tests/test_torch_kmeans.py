@@ -214,6 +214,25 @@ def test_torch_kmeans_nans(tmp_path: Path):
             assert part_ids[idx] != -1
 
 
+def test_cosine_kmeans_with_non_unit_centroids():
+    centroids = torch.tensor([[10.0, 0.0], [0.0, 0.1]])
+    data = torch.tensor([[1.0, 0.0], [0.9, 0.1], [0.0, 1.0]])
+    model = KMeans(2, metric="cosine", centroids=centroids, max_iters=1, device="cpu")
+
+    model.fit(data)
+    assert model.centroids[1].tolist() == [0.0, 1.0]
+
+
+def test_cosine_kmeans_with_float16_zero_centroid():
+    data = torch.tensor([[0, 0], [1, 0], [0, 1], [0.8, 0.2]], dtype=torch.float16)
+    model = KMeans(2, metric="cosine", centroids=data[:2], max_iters=1, device="cpu")
+
+    model.fit(data)
+    assert model.centroids.dtype == torch.float16
+    assert torch.isfinite(model.centroids).all()
+    assert (model.transform(data[1:]) >= 0).all()
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
 def test_kmeans_transform_cpu_centroids_on_accelerator(metric):

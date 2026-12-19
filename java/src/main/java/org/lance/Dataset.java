@@ -206,6 +206,7 @@ public class Dataset implements Closeable {
               params.getMaxBytesPerFile(),
               params.getMode(),
               params.getEnableStableRowIds(),
+              params.getEnableTableUUID(),
               params.getDataStorageVersion(),
               params.getEnableV2ManifestPaths(),
               params.getStorageOptions(),
@@ -220,18 +221,6 @@ public class Dataset implements Closeable {
     }
   }
 
-  /**
-   * Create a dataset with given stream.
-   *
-   * @param allocator buffer allocator
-   * @param stream arrow stream
-   * @param path dataset uri
-   * @param params write parameters
-   * @return Dataset
-   * @deprecated Use {@link #write()} builder instead. For example: {@code
-   *     Dataset.write().allocator(allocator).stream(stream).uri(path)
-   *     .mode(WriteMode.CREATE).execute()}
-   */
   /**
    * Create a dataset with given stream.
    *
@@ -256,6 +245,7 @@ public class Dataset implements Closeable {
       Optional<Long> maxBytesPerFile,
       Optional<String> mode,
       Optional<Boolean> enableStableRowIds,
+      boolean enableTableUUID,
       Optional<String> dataStorageVersion,
       Optional<Boolean> enableV2ManifestPaths,
       Map<String, String> storageOptions,
@@ -276,6 +266,7 @@ public class Dataset implements Closeable {
    * @param maxBytesPerFile max bytes per file
    * @param mode write mode
    * @param enableStableRowIds whether to enable stable row ids
+   * @param enableTableUUID whether to assign a persistent UUID on creation
    * @param dataStorageVersion data storage version
    * @param enableV2ManifestPaths whether to enable v2 manifest paths
    * @param storageOptions storage options
@@ -295,6 +286,7 @@ public class Dataset implements Closeable {
       Optional<Long> maxBytesPerFile,
       Optional<String> mode,
       Optional<Boolean> enableStableRowIds,
+      boolean enableTableUUID,
       Optional<String> dataStorageVersion,
       Optional<Boolean> enableV2ManifestPaths,
       Map<String, String> storageOptions,
@@ -348,6 +340,7 @@ public class Dataset implements Closeable {
             params.getMaxBytesPerFile(),
             params.getMode(),
             params.getEnableStableRowIds(),
+            params.getEnableTableUUID(),
             params.getDataStorageVersion(),
             params.getEnableV2ManifestPaths(),
             params.getStorageOptions(),
@@ -1519,6 +1512,25 @@ public class Dataset implements Closeable {
   }
 
   private native Version nativeGetVersion();
+
+  /**
+   * Gets the table UUID from the opened snapshot without accessing storage. Versions and branches
+   * share a UUID. Independent clones have their own UUID.
+   *
+   * <pre>{@code
+   * Optional<UUID> tableUUID = dataset.uuid();
+   * }</pre>
+   *
+   * @return the table UUID, or empty if the table was created without one
+   */
+  public Optional<UUID> uuid() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return Optional.ofNullable(nativeGetUUID());
+    }
+  }
+
+  private native UUID nativeGetUUID();
 
   /**
    * Get the version history of the dataset.

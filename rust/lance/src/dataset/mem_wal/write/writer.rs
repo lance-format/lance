@@ -592,9 +592,15 @@ impl SharedWriterState {
             .as_ref()
             .map(|session| session.store_registry())
             .unwrap_or_default();
+        let unregistered_external_blob_policy = self
+            .config
+            .session
+            .as_ref()
+            .map(|session| session.unregistered_external_blob_policy())
+            .unwrap_or(lance_table_runtime::session::UnregisteredExternalBlobPolicy::Allow);
         let source_store_params = self.config.store_params.clone().unwrap_or_default();
         let new_preprocessor = || {
-            BlobPreprocessor::for_mem_wal(
+            Ok(BlobPreprocessor::for_mem_wal(
                 self.object_store.as_ref().clone(),
                 data_dir.clone(),
                 target.data_file_key().to_string(),
@@ -602,7 +608,8 @@ impl SharedWriterState {
                 source_store_registry,
                 source_store_params,
                 memtable.blob_id_allocator(),
-            )
+            )?
+            .with_unregistered_external_blob_policy(unregistered_external_blob_policy))
         };
 
         // A non-durable put becomes visible when its in-memory index apply
@@ -845,6 +852,7 @@ impl SharedWriterState {
         state: &mut WriterState,
         incoming_batches: usize,
         incoming_rows: usize,
+        before_freeze: impl FnOnce(&WriterSchema) -> Result<()>,
     ) -> Result<FreezeOutcome> {
         if state.flush_requested {
             return Ok(FreezeOutcome::Settled);
@@ -877,6 +885,8 @@ impl SharedWriterState {
             return Ok(FreezeOutcome::Blocked);
         }
 
+        // Only a write that would actually rotate needs a fresh-generation check.
+        before_freeze(&state.schema)?;
         state.flush_requested = true;
         let frozen = self.freeze_memtable(state);
         state.flush_requested = false;
@@ -1171,19 +1181,34 @@ impl ShardWriter {
             ));
         }
 
-        // A durable writer needs a flush ticker to make progress, in either
-        // mode. With `durable_write` on, a put becomes durable only once its WAL
-        // append lands, and neither mode self-triggers that append per put — the
-        // background ticker drives it. Without an interval (or with a zero one,
-        // which tokio cannot schedule), a small put that never fills the
-        // size-triggered buffer would block until close. Reject the config here
-        // rather than let a put hang.
-        if config.durable_write && config.max_wal_flush_interval.is_none_or(|d| d.is_zero()) {
-            return Err(Error::invalid_input(
-                "durable_write requires a positive max_wal_flush_interval: with no \
-                 flush ticker a durable put has nothing to drive its WAL append and \
-                 would block until close",
-            ));
+        // Every writer needs a flush ticker, in either mode. Neither mode
+        // self-triggers a WAL append per put — the background ticker drives it.
+        // Without an interval (or with a zero one, which tokio cannot schedule),
+        // a small put that never fills the size-triggered buffer has nothing to
+        // persist it. A durable put would block until close. A non-durable put
+        // is acknowledged anyway and can stay out of the WAL for an unbounded
+        // time, where base-table cleanup's MemWAL `CLOCK_SKEW_MARGIN` cannot
+        // protect the `_blobs/` payloads it references. Reject the config here
+        // rather than let a put hang or outlive its payload.
+        if config.max_wal_flush_interval.is_none_or(|d| d.is_zero()) {
+            return Err(Error::invalid_input(format!(
+                "max_wal_flush_interval ({:?}) must be a positive duration: with no \
+                 flush ticker nothing bounds how long a put waits for its WAL append",
+                config.max_wal_flush_interval,
+            )));
+        }
+
+        // Enforce the upper bound on `max_wal_flush_interval` so WAL persistence
+        // completes well within base-table cleanup's MemWAL `CLOCK_SKEW_MARGIN`.
+        if let Some(interval) = config.max_wal_flush_interval
+            && interval > super::MAX_WAL_FLUSH_INTERVAL
+        {
+            return Err(Error::invalid_input(format!(
+                "max_wal_flush_interval ({interval:?}) exceeds maximum allowed ({:?}): \
+                 it must remain strictly lower than base-table cleanup's MemWAL \
+                 CLOCK_SKEW_MARGIN",
+                super::MAX_WAL_FLUSH_INTERVAL,
+            )));
         }
 
         let shard_id = config.shard_id;
@@ -1717,6 +1742,11 @@ impl ShardWriter {
     /// This is more efficient than calling put() multiple times for Arrow IPC
     /// streams that contain multiple batches.
     ///
+    /// In memtable mode a single put or delete must fit in an empty memtable.
+    /// If it exceeds [`ShardWriterConfig::max_memtable_batches`], combine batches
+    /// or submit smaller writes. [`ShardWriterConfig::max_memtable_rows`] also
+    /// applies to the entire write.
+    ///
     /// In memtable mode, each narrow-key dictionary must fit its declared key
     /// capacity across the active generation's encoded values (including values
     /// stored under null keys). An overflowing write is rejected atomically.
@@ -1922,6 +1952,14 @@ impl ShardWriter {
         // nowhere — a fresh memtable overflows the same way. Deletes arrive here
         // as tombstone rows and are bounded the same way.
         let incoming_batches = incoming.batch_count();
+        if incoming_batches > self.config.max_memtable_batches {
+            return Err(Error::invalid_input(format!(
+                "write of {incoming_batches} batches exceeds max_memtable_batches={}: \
+                 a write is never split across memtables. Combine batches or raise \
+                 max_memtable_batches",
+                self.config.max_memtable_batches,
+            )));
+        }
         let incoming_rows = incoming.row_count();
         if incoming_rows > self.config.max_memtable_rows {
             return Err(Error::invalid_input(format!(
@@ -1947,8 +1985,9 @@ impl ShardWriter {
         {
             let mut state = state_lock.write().await;
             self.wal_flusher.check_poisoned()?;
-            if writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1)?
-                == FreezeOutcome::Blocked
+            if writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1, |schema| {
+                incoming.validate_before_freeze(schema)
+            })? == FreezeOutcome::Blocked
             {
                 return Err(freeze_blocked_error());
             }
@@ -1977,23 +2016,22 @@ impl ShardWriter {
             // and lock waits before preparing or inserting any more rows.
             self.wal_flusher.check_poisoned()?;
 
-            // 0. Freeze first if this put would not fit: the row cap is a hard
-            //    index capacity, so an overshoot cannot be undone afterwards.
-            //    A held-back freeze refuses the put; admission above catches
-            //    that first except when it read before the memtable filled.
+            // Validate against the schema current after admission. A capacity
+            // freeze keeps that schema, and a rejected write must not publish
+            // the rows already in the active memtable.
+            let batches = incoming.shape(&state.schema)?;
             if writer_state.maybe_trigger_memtable_flush(
                 &mut state,
                 incoming_batches,
                 incoming_rows,
+                |schema| schema.validate_before_freeze(&batches),
             )? == FreezeOutcome::Blocked
             {
                 return Err(freeze_blocked_error());
             }
 
-            // 1. Shape the batches to the memtable's schema, spill Blob v2
-            //    payloads into the active target, then keep only prepared
-            //    descriptors in the memtable and WAL.
-            let batches = incoming.shape(&state.schema)?;
+            // 1. Spill Blob v2 payloads only once the destination is known.
+            let write_started_millis = crate::utils::temporal::utc_now().timestamp_millis();
             let batch_store = state.memtable.batch_store();
             let (batches, mut blob_preprocessor, shared_blob_preprocessor) = writer_state
                 .prepare_batches(&state.memtable, &state.schema, batches)
@@ -2001,7 +2039,12 @@ impl ShardWriter {
 
             // 2. Insert all batches into memtable atomically
             let results = match state.memtable.insert_batches_only(batches).await {
-                Ok(results) => results,
+                Ok(results) => {
+                    state
+                        .memtable
+                        .record_oldest_write_millis(write_started_millis);
+                    results
+                }
                 Err(error) => {
                     if let Some(preprocessor) = blob_preprocessor.as_mut() {
                         preprocessor.abort();
@@ -2050,7 +2093,8 @@ impl ShardWriter {
             // 6. Check if memtable flush is needed (may freeze and rotate).
             //    `Blocked` is fine here: the rows already landed, and the next
             //    put is the one refused.
-            if let Err(e) = writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1) {
+            if let Err(e) = writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1, |_| Ok(()))
+            {
                 warn!("Failed to trigger memtable flush: {}", e);
             }
 

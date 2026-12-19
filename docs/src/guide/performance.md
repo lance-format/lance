@@ -115,17 +115,12 @@ explicitly stated otherwise. Users may create multiple tables and share tables b
 Operations may run in parallel on the same table, but some operations may lead to conflicts. For
 details see [conflict resolution](../format/table/transaction.md/#conflict-resolution).
 
-Most Lance operations will use multiple threads to perform work in parallel. There are two thread
-pools in lance: the IO thread pool and the compute thread pool. The IO thread pool is used for
-reading and writing data from disk. The compute thread pool is used for performing computations
-on data. The number of threads in each pool can be configured by the user.
-
-The IO thread pool is used for reading and writing data from disk. The number of threads in the IO
-thread pool is determined by the object store that the operation is working with. Local object stores
-will use 8 threads by default. Cloud object stores will use 64 threads by default. This is a fairly
-conservative default and you may need 128 or 256 threads to saturate network bandwidth on some cloud
-providers. The `LANCE_IO_THREADS` environment variable can be used to override the number of IO
-threads. If you increase this variable you may also want to increase the `io_buffer_size`.
+Tune storage request concurrency separately from the compute thread pool. An object store's default
+I/O parallelism is 8 for local storage and 64 for cloud storage. To change it, set
+`LANCE_IO_THREADS` to a positive integer before opening the dataset. Each store reads the
+environment at construction; an explicit Rust `ObjectStoreParams::io_parallelism` takes precedence.
+This setting controls how many I/O requests operations can issue in parallel, not how many OS
+threads Lance creates. When increasing concurrency, you may also need to increase `io_buffer_size`.
 
 The compute thread pool is used for performing computations on data. The number of threads in the
 compute thread pool is determined by the number of cores on the machine: it is the number of logical
@@ -364,9 +359,9 @@ the scan:
   Scans with unknown row counts or variable-width fields use the budget-based fallback. An explicit
   `fragment_readahead` takes precedence over `LANCE_DEFAULT_FRAGMENT_READAHEAD`; either overrides automatic
   window selection.
-* `LANCE_IO_THREADS` limits concurrent storage requests for the process. Cloud stores default to 64, which is
-  intended for high-bandwidth, in-region access and can be too aggressive across regions or over the public
-  internet.
+* `LANCE_IO_THREADS` sets the storage parallelism used by a scan. Separate scans do not share a
+  process-wide request budget through this setting. The cloud default of 64 can be too aggressive
+  across regions or over the public internet.
 * `io_buffer_size` limits buffered I/O bytes and applies backpressure when decoding falls behind.
 * `batch_readahead` limits concurrent batch decoding. It does not control the size of storage range requests.
 

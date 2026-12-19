@@ -3803,7 +3803,7 @@ async fn test_fts_docs_identity_column_matches_index_version(
 
 /// Without stable row ids a logical row id *is* a physical row address, so a
 /// whole-fragment (`Full`) allow or block mask is a legitimate shape rather
-/// than the mislabelled one `translate_treemap_to_row_addr_domain` reports.
+/// than the mislabelled one `translate_row_id_treemap_to_row_addrs` reports.
 /// Forcing it through translation regressed these queries, which pass on the
 /// base commit.
 #[rstest]

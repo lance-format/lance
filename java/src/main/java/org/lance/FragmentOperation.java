@@ -22,8 +22,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-@Deprecated
 /** Fragment related operations. Use {@link Transaction} instead */
+@Deprecated
 public abstract class FragmentOperation {
   protected static void validateFragments(List<FragmentMetadata> fragments) {
     if (fragments == null || fragments.isEmpty()) {

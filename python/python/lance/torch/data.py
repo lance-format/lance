@@ -609,19 +609,58 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
 
 class SafeLanceDataset(torch.utils.data.Dataset):
+    """A map-style dataset whose row count and reads use one Lance snapshot."""
+
     def __init__(self, uri, *, dataset_options=None, **kwargs):
         super().__init__(**kwargs)
         self.uri = uri
-        self.dataset_options = dataset_options or {}
-        self._len = self._safe_preload()
-        self._ds = None
-
-    def _safe_preload(self):
-        """Main-process safe metadata loading"""
+        self.dataset_options = dict(dataset_options or {})
         ds = lance.dataset(self.uri, **self.dataset_options)
-        length = ds.count_rows()
-        del ds
-        return length
+        self._snapshot_uri = ds.uri
+        self._version = ds.version
+        self._snapshot_identity = ds.snapshot_identity
+        self._len = ds.count_rows()
+        self._ds = None
+        selector = self.dataset_options.get("version")
+        self._namespace_ref = None
+        if self.uri is None and isinstance(selector, str):
+            self._namespace_ref = (ds.tags.get(selector)["branch"], self._version)
+
+    def __getstate__(self):
+        # Spawned workers reopen the snapshot with their own native handle,
+        # even if the dataset has already been read in the parent process.
+        state = super().__getstate__()
+        fields, slots = state if isinstance(state, tuple) else (state, None)
+        if not fields or "_ds" not in fields:
+            return state
+        fields = {**fields, "_ds": None}
+        return (fields, slots) if slots is not None else fields
+
+    def _open_snapshot(self):
+        options = {**self.dataset_options, "version": self._version}
+        if self.uri is not None:
+            # Tags can name another branch with the same version number.
+            ds = lance.dataset(self._snapshot_uri, **options)
+        else:
+            # Namespace opens must keep resolving credentials through the catalog.
+            # When a tag selected a branch, check out its concrete version there.
+            if self._namespace_ref is not None:
+                options.update(version=None, asof=None)
+                ds = lance.dataset(None, **options).checkout_version(
+                    self._namespace_ref
+                )
+            else:
+                ds = lance.dataset(None, **options)
+            if ds.uri != self._snapshot_uri:
+                raise RuntimeError(
+                    "The namespace resolved a different snapshot location"
+                )
+        if (
+            self._snapshot_identity is not None
+            and ds.snapshot_identity != self._snapshot_identity
+        ):
+            raise RuntimeError("The Lance dataset snapshot identity changed")
+        return ds
 
     def __len__(self):
         return self._len
@@ -640,7 +679,7 @@ class SafeLanceDataset(torch.utils.data.Dataset):
         """
         if self._ds is None:
             # Worker-process initialization
-            self._ds = lance.dataset(self.uri, **self.dataset_options)
+            self._ds = self._open_snapshot()
 
         # Leverage native batch reading
         batch = self._ds.take(indices)

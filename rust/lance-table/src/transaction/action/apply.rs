@@ -338,6 +338,9 @@ pub struct WorkingManifest {
     /// coverage is compared against. Only a table with a MemWAL index
     /// maintains coverage, so every other state holds nothing.
     mem_wal_segments_before: Option<Arc<LogicalIndexSegments>>,
+    /// Keep the original segment only on removal, in case a replacement
+    /// carries the same sharding spec through a metadata edit.
+    removed_mem_wal: Option<Arc<IndexMetadata>>,
     schema: Schema,
     /// Copy-on-write fragment working set over the manifest's base fragments,
     /// with lazy masking of fields dropped by [`DropField`](super::DropField).
@@ -566,6 +569,7 @@ impl WorkingManifest {
                 .iter()
                 .any(|index| index.name == MEM_WAL_INDEX_NAME)
                 .then(|| Arc::new(Transaction::logical_index_segments(&indices))),
+            removed_mem_wal: None,
             schema: manifest.schema.clone(),
             fragments,
             added_fragment_order: Default::default(),
@@ -777,13 +781,11 @@ impl WorkingManifest {
         newly_promoted_blobs: Option<&BTreeSet<i32>>,
     ) -> bool {
         let may_promote_a_blob = newly_promoted_blobs.is_none_or(|blobs| !blobs.is_empty());
-        let rewrote_the_mem_wal_entry = self.mem_wal_segments_before.is_some()
-            && self.touched_index_names.contains(MEM_WAL_INDEX_NAME);
         self.unvalidated.changed_schema
             || self.unvalidated.changed_config
             || self.unvalidated.changed_clustering
             || self.has_frag_reuse_history_work()
-            || rewrote_the_mem_wal_entry
+            || self.touched_index_names.contains(MEM_WAL_INDEX_NAME)
             || may_promote_a_blob
             || self.added_row_ids_without_counter
             // Every snapshot repeats activation while the base has reusable
@@ -854,6 +856,8 @@ impl WorkingManifest {
             updates_field_metadata,
             added_index_segments,
             mem_wal_segments_before,
+            removed_mem_wal,
+            unvalidated,
             build_config,
             ..
         } = self;
@@ -891,13 +895,29 @@ impl WorkingManifest {
         // indices this commit publishes rather than what any one action
         // intended. Same position as on the legacy path: after the index list
         // has been pruned, before the manifest is assembled.
-        if let Some(segments_before) = mem_wal_segments_before.as_deref()
+        let publishes_mem_wal = touched_index_names.contains(MEM_WAL_INDEX_NAME);
+        if (mem_wal_segments_before.is_some() || publishes_mem_wal)
             && let Some(pos) = indices
                 .iter()
                 .position(|index| index.name == MEM_WAL_INDEX_NAME)
         {
             let details = load_mem_wal_details(&indices[pos], &added_index_segments)?;
-            if details.tracks_coverage() {
+            if publishes_mem_wal || unvalidated.changed_schema {
+                let preserves_sharding = if let Some(removed) = removed_mem_wal {
+                    let previous = load_mem_wal_index_details(Arc::unwrap_or_clone(removed))
+                        .map_err(ApplyError::Internal)?;
+                    details.preserves_sharding(&previous)
+                } else {
+                    !publishes_mem_wal
+                };
+                let before = preserves_sharding.then_some(&current_manifest.schema);
+                details
+                    .check_sharding_sources(before, &schema)
+                    .map_err(ApplyError::rejection)?;
+            }
+            if let Some(segments_before) = mem_wal_segments_before.as_deref()
+                && details.tracks_coverage()
+            {
                 let read_details = read_version_state
                     .and_then(|read| {
                         read.indices
@@ -1115,7 +1135,13 @@ impl WorkingManifest {
                 "index segment {uuid} is not part of the dataset, so it cannot be removed"
             )));
         };
-        Arc::make_mut(&mut self.indices).remove(position);
+        let removed = Arc::make_mut(&mut self.indices).remove(position);
+        if name == MEM_WAL_INDEX_NAME
+            && !self.added_index_segments.contains(&uuid)
+            && self.removed_mem_wal.is_none()
+        {
+            self.removed_mem_wal = Some(Arc::new(removed));
+        }
         Ok(())
     }
 

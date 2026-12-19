@@ -289,6 +289,9 @@ pub fn get_write_params(
         {
             p.enable_stable_row_ids = enable_stable_row_ids;
         }
+        if let Some(enabled) = get_dict_opt::<bool>(options, "enable_table_uuid")? {
+            p.enable_table_uuid = enabled;
+        }
         if let Some(enable_non_reusable_field_ids) =
             get_dict_opt::<bool>(options, "enable_non_reusable_field_ids")?
         {

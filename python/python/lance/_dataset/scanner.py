@@ -166,6 +166,20 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
             return value
         if key == "_fragments":
             return tuple(value)
+        if (
+            key == "_fragment_slices"
+            and type(value) is list
+            and all(
+                type(span) is tuple
+                and len(span) == 3
+                and type(span[0]) is type(span[1]) is type(span[2]) is int
+                for span in value
+            )
+        ):
+            # The builder stores (fragment_id, row_offset, row_count) triples.
+            # Plain integer triples are immutable; only the outer list needs
+            # its own copy. Other field types keep the deepcopy fallback below.
+            return value.copy()
         try:
             if key == "_nearest":
                 # Arrow's deepcopy copies the whole backing buffer of a slice.
@@ -244,14 +258,22 @@ def _is_null_blob_description(description: Any) -> bool:
     return False
 
 
-def _descriptors_at_path(table: pa.Table, path: str) -> list[Optional[Dict[str, Any]]]:
+def _blob_null_mask(table: pa.Table, path: str) -> list[bool]:
     segments = _parse_field_path(path)
-    values = table.column(segments[0]).to_pylist()
+    column = table.column(segments[0])
+    # V2 descriptors use struct validity instead of a position/size sentinel.
+    if (
+        len(segments) == 1
+        and pa.types.is_struct(column.type)
+        and column.type.get_field_index("kind") >= 0
+    ):
+        return column.is_null().to_pylist()
 
+    values = column.to_pylist()
     for segment in segments[1:]:
         values = [value.get(segment) if value is not None else None for value in values]
 
-    return values
+    return [_is_null_blob_description(value) for value in values]
 
 
 def _replace_value_at_path(
@@ -303,11 +325,7 @@ def _fetch_blob_files_for_paths(
 ) -> dict[str, list[Optional[BlobFile]]]:
     blob_files: dict[str, list[Optional[BlobFile]]] = {}
     for path in blob_paths:
-        descriptors = _descriptors_at_path(table, path)
-
-        null_mask = [
-            _is_null_blob_description(descriptor) for descriptor in descriptors
-        ]
+        null_mask = _blob_null_mask(table, path)
 
         non_null_addresses = [
             row_addrs[index] for index, is_null in enumerate(null_mask) if not is_null
@@ -472,6 +490,12 @@ def _coerce_query_vector(
 ) -> tuple[pa.Array, int]:
     if isinstance(query, pa.ChunkedArray):
         query = query.combine_chunks()
+    # Int8 vector columns only accept Int8 queries. Their values are cast to Int8
+    # from the input's own precision, so that a safe cast rejects a fractional or
+    # out-of-range value that rounding to Float32 would hide.
+    is_int8_target = target_element_type is not None and pa.types.is_int8(
+        target_element_type
+    )
 
     if isinstance(query, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)):
         value_type = query.type.value_type
@@ -483,7 +507,9 @@ def _coerce_query_vector(
             raise TypeError(f"Query vectors must contain numbers, got {value_type}")
         value_field = query.type.value_field
         if value_type != target_element_type:
-            value_field = value_field.with_type(pa.float32())
+            value_field = value_field.with_type(
+                target_element_type if is_int8_target else pa.float32()
+            )
         if isinstance(query, pa.FixedSizeListArray):
             dim = query.type.list_size
             if value_type == value_field.type:
@@ -528,6 +554,7 @@ def _coerce_query_vector(
                 query.dtype in (np.float16, np.float32)
                 or (query.dtype == np.float64 and query.flags.c_contiguous)
             )
+            and not is_int8_target
             and dim > 0
             # The Arrow cast advances its int32 offset once past the last row.
             and query.size + dim <= np.iinfo(np.int32).max
@@ -553,21 +580,28 @@ def _coerce_query_vector(
                     "All query vectors must have the same length, "
                     f"but got {dim} and {len(q)}"
                 )
-            multivector_query.append(_coerce_query_vector(q)[0])
-        query = pa.array(multivector_query, type=pa.list_(pa.float32()))
+            multivector_query.append(
+                _coerce_query_vector(q, target_element_type=target_element_type)[0]
+            )
+        value_type = multivector_query[0].type if multivector_query else pa.float32()
+        query = pa.array(multivector_query, type=pa.list_(value_type))
         return (query, dim)
 
     if isinstance(query, pa.Scalar):
         if isinstance(query, pa.ExtensionScalar):
             # If it's an extension scalar then convert to storage
             query = query.value
-        if isinstance(query.type, pa.FixedSizeListType):
+        if isinstance(
+            query.type, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+        ):
             query = query.values
     elif isinstance(query, (list, tuple)):
-        query = pa.array(query, type=pa.float32(), from_pandas=True)
+        query_type = None if is_int8_target else pa.float32()
+        query = pa.array(query, type=query_type, from_pandas=True)
     elif _check_for_numpy(query) and isinstance(query, np.ndarray):
         query = np.array(query).astype("float64")  # workaround for GH-608
-        query = pa.FloatingPointArray.from_pandas(query, type=pa.float32())
+        query_type = pa.float64() if is_int8_target else pa.float32()
+        query = pa.FloatingPointArray.from_pandas(query, type=query_type)
     elif not isinstance(query, pa.Array):
         try:
             query = pa.array(query)
@@ -580,13 +614,16 @@ def _coerce_query_vector(
 
     # At this point `query` should be an arrow array
     if not isinstance(query, pa.FloatingPointArray):
-        if pa.types.is_integer(query.type):
-            query = query.cast(pa.float32())
-        else:
+        if not pa.types.is_integer(query.type):
             raise TypeError(
                 "query vector must be list-like or pa.FloatingPointArray "
                 f"but received {query.type}"
             )
+        if not is_int8_target:
+            query = query.cast(pa.float32())
+
+    if is_int8_target:
+        query = query.cast(target_element_type)
 
     return (query, len(query))
 
@@ -2045,6 +2082,8 @@ class LanceScanner(pa.dataset.Scanner):
         ):
             # Iterating the array would box every position as a NumPy scalar.
             indices = indices.tolist()
+        elif isinstance(indices, getattr(sys.modules.get("numpy"), "integer", ())):
+            indices = [operator.index(indices)]
         else:
             indices = list(indices)
         if not indices:

@@ -51,6 +51,7 @@ impl MemoryStoreProvider {
             // the directory does.
             paginated_lister: None,
             native_s3_lister_backend: None,
+            builtin_physical_store: None,
             commit_handler_type: None,
         })
     }

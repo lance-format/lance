@@ -273,7 +273,7 @@ impl<M: ManifestProvider + Send + Sync> FileWriter<M> {
             .metadata
             .batch_offsets
             .last()
-            .cloned()
+            .copied()
             .unwrap_or_default();
         Ok(FileWriteSummary {
             num_rows: num_rows as u64,

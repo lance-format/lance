@@ -78,6 +78,9 @@ struct Owner {
     mode: Mode,
     delete_unverified: bool,
     verification_threshold: DateTime<Utc>,
+    mem_wal_dir_id: Option<String>,
+    mem_wal_blobs_watermark: Option<DateTime<Utc>>,
+    mem_wal_skip_blobs_orphan_gc: bool,
 }
 
 /// Small, immutable broadcast state. Manifest locations and per-version
@@ -306,6 +309,7 @@ struct Safety {
     skip_fri: bool,
     skip_local: bool,
     skip_descriptors: bool,
+    skip_mem_wal_blobs_orphan_gc: bool,
     earliest_retained: Option<DateTime<Utc>>,
     latest_deleted: Option<DateTime<Utc>>,
     // Only local stores prune materialized directories.
@@ -408,7 +412,15 @@ impl DistributedCleanupPlan {
                 .header
                 .owners
                 .iter()
-                .map(|o| (o.id, Safety::default()))
+                .map(|o| {
+                    (
+                        o.id,
+                        Safety {
+                            skip_mem_wal_blobs_orphan_gc: o.mem_wal_skip_blobs_orphan_gc,
+                            ..Default::default()
+                        },
+                    )
+                })
                 .collect(),
             partitions: BTreeMap::new(),
         };
@@ -440,6 +452,7 @@ impl DistributedCleanupPlan {
             s.skip_local |= c.safety.skip_local;
             s.skip_descriptors |= c.safety.skip_descriptors;
             s.skip_fri |= c.safety.skip_fri;
+            s.skip_mem_wal_blobs_orphan_gc |= c.safety.skip_mem_wal_blobs_orphan_gc;
             s.earliest_retained = s
                 .earliest_retained
                 .into_iter()

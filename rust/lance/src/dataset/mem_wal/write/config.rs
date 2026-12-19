@@ -18,6 +18,22 @@ use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
 use crate::session::Session;
 
+/// Upper bound on [`ShardWriterConfig::max_wal_flush_interval`].
+///
+/// **CRITICAL INVARIANT:** This ceiling MUST remain strictly lower than
+/// base-table cleanup's MemWAL watermark margin
+/// (`crate::dataset::cleanup::mem_wal::CLOCK_SKEW_MARGIN`, currently 5 minutes),
+/// leaving enough headroom for writer/storage clock skew and WAL upload latency.
+///
+/// Base-table cleanup protects uncompacted `_blobs/` payloads by computing a
+/// watermark from the oldest live SSTable or unflushed WAL entry minus
+/// `CLOCK_SKEW_MARGIN`. A payload uploaded to `_blobs/` before its referencing
+/// WAL entry is persisted is only protected if WAL persistence completes within
+/// `CLOCK_SKEW_MARGIN`; raising this limit to or above `CLOCK_SKEW_MARGIN`
+/// would allow cleanup to delete live in-flight `_blobs/` payloads.
+/// A compile-time assertion in `dataset::cleanup::mem_wal` enforces this bound.
+pub const MAX_WAL_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Configuration for a shard writer.
 #[derive(Debug, Clone)]
 pub struct ShardWriterConfig {
@@ -57,6 +73,13 @@ pub struct ShardWriterConfig {
     /// WAL buffer will be flushed after this duration even if size threshold
     /// hasn't been reached. This ensures bounded data loss window in non-durable mode
     /// and prevents accumulating too much data before flushing to object storage.
+    ///
+    /// Must not exceed [`MAX_WAL_FLUSH_INTERVAL`] (60s), which MUST stay well
+    /// below base-table `_blobs/` cleanup's `CLOCK_SKEW_MARGIN` (5 minutes) so
+    /// WAL persistence completes within the cleanup watermark margin after any
+    /// `_blobs/` upload. `None` and a zero duration would disable the flush
+    /// timer and leave that delay unbounded, so `ShardWriter::open` rejects
+    /// both.
     /// Default: 100ms
     pub max_wal_flush_interval: Option<Duration>,
 
@@ -289,7 +312,7 @@ impl ShardWriterConfig {
         self
     }
 
-    /// Set maximum flush interval.
+    /// Set maximum flush interval (must not exceed [`MAX_WAL_FLUSH_INTERVAL`]).
     pub fn with_max_wal_flush_interval(mut self, interval: Duration) -> Self {
         self.max_wal_flush_interval = Some(interval);
         self

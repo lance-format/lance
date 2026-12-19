@@ -10,8 +10,7 @@ use crate::{
     dataset::{
         fragment::FileFragment,
         rowids::{
-            load_row_id_sequences, translate_addr_treemap_to_row_ids,
-            translate_row_id_mask_to_row_addrs, translate_row_id_plain_mask_to_row_addrs,
+            load_row_id_sequences, translate_mask_to_domain, translate_row_id_mask_to_row_addrs,
         },
     },
     index::{
@@ -322,7 +321,9 @@ pub(crate) async fn finalize_to_row_addrs(
         return Ok(result);
     }
     result
-        .try_map(|mask| translate_row_id_plain_mask_to_row_addrs(dataset, mask))
+        .try_map(|mask| async move {
+            translate_mask_to_domain(dataset, &mask, MaskDomain::RowAddress).await
+        })
         .await
         .map(|r| r.with_domain(MaskDomain::RowAddress))
 }
@@ -345,24 +346,11 @@ pub(crate) async fn finalize_to_row_ids(
         return Ok(result.with_domain(MaskDomain::RowId));
     }
     result
-        .try_map(|mask| translate_physical_mask_to_row_ids(dataset, mask))
+        .try_map(
+            |mask| async move { translate_mask_to_domain(dataset, &mask, MaskDomain::RowId).await },
+        )
         .await
         .map(|r| r.with_domain(MaskDomain::RowId))
-}
-
-// Translate only the named rows and preserve the polarity of the mask.
-async fn translate_physical_mask_to_row_ids(
-    dataset: &Dataset,
-    mask: RowAddrMask,
-) -> Result<RowAddrMask> {
-    match mask {
-        RowAddrMask::AllowList(set) => Ok(RowAddrMask::AllowList(
-            translate_addr_treemap_to_row_ids(dataset, &set).await?,
-        )),
-        RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
-            translate_addr_treemap_to_row_ids(dataset, &set).await?,
-        )),
-    }
 }
 
 /// Convert a physical-address upper bound to the row IDs used by vector indices.
@@ -378,7 +366,7 @@ pub(crate) async fn prefilter_upper_to_row_ids(
         set.retain_fragments(fragments_covered.iter());
     }
     if dataset.manifest.uses_stable_row_ids() {
-        translate_physical_mask_to_row_ids(dataset, upper).await
+        translate_mask_to_domain(dataset, &upper, MaskDomain::RowId).await
     } else {
         Ok(upper)
     }
@@ -620,7 +608,7 @@ impl ScalarIndexExec {
             // Match ScalarIndexExec's wire contract even if the leaf index uses
             // stable row IDs: the coverage bitmap is in physical fragments.
             let mask = if domain == MaskDomain::RowId {
-                translate_row_id_plain_mask_to_row_addrs(dataset.as_ref(), mask).await?
+                translate_mask_to_domain(dataset.as_ref(), &mask, MaskDomain::RowAddress).await?
             } else {
                 mask
             };
@@ -873,20 +861,23 @@ const MAP_INDEX_CANDIDATES_MEMORY_CONSUMER: &str = "MapIndexExecCandidates";
 const ROW_ADDR_INSERT_RESERVATION_BYTES: usize = 256;
 
 #[derive(Debug)]
-struct DistinctRowAddrs {
+pub(super) struct DistinctRowAddrs {
     emitted: RowAddrTreeMap,
     reservation: MemoryReservation,
 }
 
 impl DistinctRowAddrs {
-    fn new(reservation: MemoryReservation) -> Self {
+    pub(super) fn new(reservation: MemoryReservation) -> Self {
         Self {
             emitted: RowAddrTreeMap::new(),
             reservation,
         }
     }
 
-    fn retain_unseen(&mut self, row_addrs: &UInt64Array) -> datafusion::error::Result<UInt64Array> {
+    pub(super) fn retain_unseen(
+        &mut self,
+        row_addrs: &UInt64Array,
+    ) -> datafusion::error::Result<UInt64Array> {
         let initial_reservation_size = self.reservation.size();
         // The first batch also has to account for the empty map's inline size,
         // which is not part of the initially empty reservation.
@@ -1383,6 +1374,7 @@ impl MapIndexExec {
                 let deletion_mask_fut = DatasetPreFilter::create_restricted_deletion_mask(
                     dataset.clone(),
                     fragment_bitmap,
+                    /*address_domain=*/ false,
                 );
                 let deletion_mask = if let Some(fut) = deletion_mask_fut {
                     Some(fut.await?)
@@ -2407,9 +2399,10 @@ mod tests {
 
         let mut full_fragment = RowAddrTreeMap::new();
         full_fragment.insert_fragment(fragment_id);
-        let translated = super::translate_addr_treemap_to_row_ids(&dataset, &full_fragment)
-            .await
-            .unwrap();
+        let translated =
+            crate::dataset::rowids::translate_addr_treemap_to_row_ids(&dataset, &full_fragment)
+                .await
+                .unwrap();
         let row_ids = translated
             .get_fragment_bitmap(0)
             .unwrap()
@@ -2420,9 +2413,10 @@ mod tests {
         let mut partial_fragment = RowAddrTreeMap::new();
         partial_fragment.insert(RowAddress::new_from_parts(fragment_id, 1).into());
         partial_fragment.insert(RowAddress::new_from_parts(fragment_id, 3).into());
-        let translated = super::translate_addr_treemap_to_row_ids(&dataset, &partial_fragment)
-            .await
-            .unwrap();
+        let translated =
+            crate::dataset::rowids::translate_addr_treemap_to_row_ids(&dataset, &partial_fragment)
+                .await
+                .unwrap();
         let row_ids = translated
             .get_fragment_bitmap(0)
             .unwrap()
@@ -2513,9 +2507,10 @@ mod tests {
             .map(|offset| u64::from(RowAddress::new_from_parts(fragment_id, offset)))
             .collect::<RowAddrTreeMap>();
         for selection in [&full_fragment, &all_offsets] {
-            let live_ids = super::translate_addr_treemap_to_row_ids(&dataset, selection)
-                .await
-                .unwrap();
+            let live_ids =
+                crate::dataset::rowids::translate_addr_treemap_to_row_ids(&dataset, selection)
+                    .await
+                    .unwrap();
             assert_eq!(live_ids, [5, 6, 8, 9].into_iter().collect());
         }
     }

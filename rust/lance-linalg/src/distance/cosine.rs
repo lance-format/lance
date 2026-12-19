@@ -73,7 +73,7 @@ impl Cosine for u8 {
 }
 
 /// Cosine distance from `x`, whose L2 norm is `x_norm`, to `y`.
-type CosineKernel<T> = unsafe fn(&[T], f32, &[T]) -> f32;
+pub(super) type CosineKernel<T> = unsafe fn(&[T], f32, &[T]) -> f32;
 
 /// Cosine distance between `x` and `y` given both L2 norms, in the argument
 /// order of [`Cosine::cosine_with_norms`].
@@ -83,6 +83,11 @@ impl Cosine for bf16 {
     fn cosine_fast(x: &[Self], x_norm: f32, y: &[Self]) -> f32 {
         assert_equal_lengths(x.len(), y.len());
         COSINE_BF16.get().call(x, x_norm, y)
+    }
+
+    fn cosine_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        assert_batch_output_layout(x.len(), batch.len(), dimension, output.len());
+        COSINE_BF16_BATCH.get().call(x, batch, dimension, output);
     }
 }
 
@@ -143,15 +148,32 @@ lance_core::dispatch! {
     pub(super) static COSINE_BF16: Dispatch<CosineKernel<bf16>> = &[
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         half_c::COSINE_BF16_AVX512,
-        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
-        half_c::COSINE_BF16_AVX2,
-        #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
-        half_c::COSINE_BF16_NEON,
+        #[cfg(target_arch = "x86_64")]
+        super::bf16::x86::COSINE_BF16_AVX2,
+        #[cfg(target_arch = "aarch64")]
+        super::bf16::arm::COSINE_BF16_NEON,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
         half_c::COSINE_BF16_LASX,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
         half_c::COSINE_BF16_LSX,
         COSINE_BF16_SCALAR,
+    ];
+}
+
+lance_core::dispatch! {
+    /// Batch cosine dispatch for `bf16`, mirroring [`COSINE_BF16`].
+    pub(super) static COSINE_BF16_BATCH: Dispatch<BatchKernel<bf16>> = &[
+        #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+        half_c::COSINE_BF16_BATCH_AVX512,
+        #[cfg(target_arch = "x86_64")]
+        super::bf16::x86::COSINE_BF16_BATCH_AVX2,
+        #[cfg(target_arch = "aarch64")]
+        super::bf16::arm::COSINE_BF16_BATCH_NEON,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::COSINE_BF16_BATCH_LASX,
+        #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
+        half_c::COSINE_BF16_BATCH_LSX,
+        COSINE_BF16_BATCH_SCALAR,
     ];
 }
 
@@ -183,16 +205,56 @@ lance_core::target_kernel! {
     }
 }
 
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(COSINE_BF16_BATCH_SCALAR: BatchKernel<bf16>)]
+    fn cosine_batch_bf16_scalar(x: &[bf16], batch: &[bf16], dimension: usize, output: &mut [f32]) {
+        let (x, x_norm) = (&x[..dimension], norm_l2(&x[..dimension]));
+        for (distance, y) in output.iter_mut().zip(batch.chunks_exact(dimension)) {
+            *distance = cosine_scalar(x, x_norm, y);
+        }
+    }
+}
+
 /// The `cosine_f16` and `cosine_bf16` functions in f16.c and bf16.c. build.rs
 /// compiles each file once per SIMD level, suffixing the symbols with the level.
-#[cfg(kernel_support = "half")]
+#[cfg(any(
+    all(
+        kernel_support = "half",
+        any(target_arch = "aarch64", target_arch = "loongarch64")
+    ),
+    all(
+        target_arch = "x86_64",
+        any(kernel_support = "avx512_f16", kernel_support = "avx512_bf16")
+    )
+))]
 mod half_c {
-    use half::{bf16, f16};
+    #[cfg(any(
+        all(kernel_support = "avx512_bf16", target_arch = "x86_64"),
+        target_arch = "loongarch64"
+    ))]
+    use half::bf16;
+    #[cfg(any(
+        all(kernel_support = "avx512_f16", target_arch = "x86_64"),
+        target_arch = "aarch64",
+        target_arch = "loongarch64"
+    ))]
+    use half::f16;
 
     use super::CosineKernel;
 
     mod ffi {
-        use half::{bf16, f16};
+        #[cfg(any(
+            all(kernel_support = "avx512_bf16", target_arch = "x86_64"),
+            target_arch = "loongarch64"
+        ))]
+        use half::bf16;
+        #[cfg(any(
+            all(kernel_support = "avx512_f16", target_arch = "x86_64"),
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        ))]
+        use half::f16;
 
         unsafe extern "C" {
             #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
@@ -222,20 +284,6 @@ mod half_c {
 
             #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
             pub fn cosine_bf16_avx512(
-                x: *const bf16,
-                x_norm: f32,
-                y: *const bf16,
-                dimension: u32,
-            ) -> f32;
-            #[cfg(target_arch = "x86_64")]
-            pub fn cosine_bf16_avx2(
-                x: *const bf16,
-                x_norm: f32,
-                y: *const bf16,
-                dimension: u32,
-            ) -> f32;
-            #[cfg(target_arch = "aarch64")]
-            pub fn cosine_bf16_neon(
                 x: *const bf16,
                 x_norm: f32,
                 y: *const bf16,
@@ -288,22 +336,49 @@ mod half_c {
             => (x.as_ptr(), x_norm, y.as_ptr(), x.len().min(y.len()) as u32);
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         COSINE_BF16_AVX512: CosineKernel<bf16> = cosine_bf16_avx512("avx512fp16", "avx512bf16");
-        #[cfg(target_arch = "x86_64")]
-        COSINE_BF16_AVX2: CosineKernel<bf16> = cosine_bf16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
-        #[cfg(target_arch = "aarch64")]
-        COSINE_BF16_NEON: CosineKernel<bf16> = cosine_bf16_neon("neon", "fp16");
         #[cfg(target_arch = "loongarch64")]
         COSINE_BF16_LASX: CosineKernel<bf16> = cosine_bf16_lasx("lasx");
         #[cfg(target_arch = "loongarch64")]
         COSINE_BF16_LSX: CosineKernel<bf16> = cosine_bf16_lsx("lsx");
     }
 
+    #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
+    lance_core::target_kernel! {
+        #[target_features("avx512fp16", "avx512bf16")]
+        #[candidate(pub(super) COSINE_BF16_BATCH_AVX512: crate::distance::BatchKernel<bf16>)]
+        fn cosine_batch_bf16_avx512(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let (x, x_norm) = (&x[..dim], super::norm_l2(&x[..dim]));
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = cosine_bf16_avx512(x, x_norm, y);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    lance_core::target_kernel! {
+        #[target_features("lasx")]
+        #[candidate(pub(super) COSINE_BF16_BATCH_LASX: crate::distance::BatchKernel<bf16>)]
+        fn cosine_batch_bf16_lasx(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let (x, x_norm) = (&x[..dim], super::norm_l2(&x[..dim]));
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = cosine_bf16_lasx(x, x_norm, y);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    lance_core::target_kernel! {
+        #[target_features("lsx")]
+        #[candidate(pub(super) COSINE_BF16_BATCH_LSX: crate::distance::BatchKernel<bf16>)]
+        fn cosine_batch_bf16_lsx(x: &[bf16], batch: &[bf16], dim: usize, out: &mut [f32]) {
+            let (x, x_norm) = (&x[..dim], super::norm_l2(&x[..dim]));
+            for (slot, y) in out.iter_mut().zip(batch.chunks_exact(dim)) {
+                *slot = cosine_bf16_lsx(x, x_norm, y);
+            }
+        }
+    }
+
     // Each candidate must require what build.rs compiled its object for.
-    #[cfg(target_arch = "x86_64")]
-    const _: () = {
-        use crate::distance::half_c_objects::{HASWELL, same_features};
-        assert!(same_features(COSINE_BF16_AVX2.features(), HASWELL));
-    };
     #[cfg(all(target_arch = "x86_64", kernel_support = "avx512_f16"))]
     const _: () = {
         use crate::distance::half_c_objects::{SAPPHIRE_RAPIDS_F16, same_features};
@@ -319,20 +394,25 @@ mod half_c {
             COSINE_BF16_AVX512.features(),
             SAPPHIRE_RAPIDS_BF16
         ));
+        assert!(same_features(
+            COSINE_BF16_BATCH_AVX512.features(),
+            SAPPHIRE_RAPIDS_BF16
+        ));
     };
     #[cfg(target_arch = "aarch64")]
     const _: () = {
         use crate::distance::half_c_objects::{ARMV8_2_FP16, same_features};
         assert!(same_features(COSINE_F16_NEON.features(), ARMV8_2_FP16));
-        assert!(same_features(COSINE_BF16_NEON.features(), ARMV8_2_FP16));
     };
     #[cfg(target_arch = "loongarch64")]
     const _: () = {
         use crate::distance::half_c_objects::{LASX, LSX, same_features};
         assert!(same_features(COSINE_F16_LASX.features(), LASX));
         assert!(same_features(COSINE_BF16_LASX.features(), LASX));
+        assert!(same_features(COSINE_BF16_BATCH_LASX.features(), LASX));
         assert!(same_features(COSINE_F16_LSX.features(), LSX));
         assert!(same_features(COSINE_BF16_LSX.features(), LSX));
+        assert!(same_features(COSINE_BF16_BATCH_LSX.features(), LSX));
     };
 }
 
