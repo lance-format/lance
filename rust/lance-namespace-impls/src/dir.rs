@@ -230,6 +230,8 @@ impl TableDiscoveryMode {
 /// - `az://` locations use Azure SAS tokens
 pub struct DirectoryNamespace {
     root: String,
+    /// `root` resolved once at build time; the store and the catalog are opened from it.
+    manifest_root: String,
     storage_options: Option<HashMap<String, String>>,
     session: Option<Arc<Session>>,
     object_store: Arc<ObjectStore>,
