@@ -106,7 +106,8 @@ impl<'a> TransactionRebase<'a> {
                 // Then we do the rebase
 
                 // 1. Load the deletion files that need a rewrite.
-                // 2. Validate there is no overlap with the affected rows. (if there is, return retryable conflict error)
+                // 2. For an update, validate there is no overlap with the
+                //    affected rows; for a delete, overlap unions harmlessly.
                 // 3. Write out new deletion files with existing deletes | affected rows.
                 // 4. Update the transaction with the new deletion files.
 
@@ -148,26 +149,37 @@ impl<'a> TransactionRebase<'a> {
                     .try_collect::<Vec<_>>()
                     .await?;
 
-                // Check for row-level conflicts
+                // Rows the current version already deleted, by fragment.
                 let mut existing_deletions = RowAddrTreeMap::new();
                 for (fragment_id, deletion_vec) in existing_deletion_vecs {
                     existing_deletions
                         .insert_bitmap(fragment_id as u32, deletion_vec.as_ref().into());
                 }
-                let conflicting_rows = existing_deletions.clone() & affected_rows.clone();
-                if conflicting_rows.len().map(|v| v > 0).unwrap_or(true) {
-                    let sample_addressed = conflicting_rows
-                        .row_addrs()
-                        .unwrap()
-                        .take(5)
-                        .collect::<Vec<_>>();
-                    return Err(Error::retryable_commit_conflict_source(dataset.manifest.version, format!(
-                        "This {} transaction was preempted by concurrent transaction {} (both modified rows at addresses {:?}). Please retry",
-                        self.transaction.uuid,
-                        dataset.manifest.version,
-                        sample_addressed.as_slice()
-                    )
-                        .into()));
+
+                // Check for row-level conflicts. A delete only marks rows
+                // removed, so a row a concurrent delete already removed needs no
+                // conflict: the two deletion sets union, and deleting an
+                // already-deleted row is a no-op. A concurrent update may have
+                // moved or changed the row before this delete read it, so it
+                // keeps the check.
+                let deletion_only = matches!(&self.transaction.operation, Operation::Delete { .. })
+                    && !self.delete_row_overlap_requires_retry;
+                if !deletion_only {
+                    let conflicting_rows = existing_deletions.clone() & affected_rows.clone();
+                    if conflicting_rows.len().map(|v| v > 0).unwrap_or(true) {
+                        let sample_addressed = conflicting_rows
+                            .row_addrs()
+                            .unwrap()
+                            .take(5)
+                            .collect::<Vec<_>>();
+                        return Err(Error::retryable_commit_conflict_source(dataset.manifest.version, format!(
+                            "This {} transaction was preempted by concurrent transaction {} (both modified rows at addresses {:?}). Please retry",
+                            self.transaction.uuid,
+                            dataset.manifest.version,
+                            sample_addressed.as_slice()
+                        )
+                            .into()));
+                    }
                 }
 
                 let merged = existing_deletions.clone() | affected_rows.clone();
