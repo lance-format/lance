@@ -63,6 +63,28 @@ pub(super) fn validate_against_logical_schema(
     Ok(())
 }
 
+/// Reject a single WAL-only `put()` whose batches carry distinct Arrow
+/// schemas/metadata: Arrow IPC emits one Schema message per WAL entry, so
+/// mixing differing metadata inside one atomic WAL-only write cannot preserve
+/// both callers' metadata in a single entry. MemTable mode conforms every
+/// batch to one storage schema in [`Incoming::shape`] and does not need this
+/// restriction.
+pub(super) fn validate_wal_only_batch_schemas(batches: &[RecordBatch]) -> Result<()> {
+    let Some(first_schema) = batches.first().map(RecordBatch::schema_ref) else {
+        return Ok(());
+    };
+    for (i, batch) in batches.iter().enumerate().skip(1) {
+        let actual = batch.schema_ref();
+        if !Arc::ptr_eq(first_schema, actual) && first_schema.as_ref() != actual.as_ref() {
+            return Err(Error::invalid_input(format!(
+                "batch {i} has different Arrow schema/metadata from batch 0 within the same WAL-only put; \
+                 send batches with distinct metadata in separate put() calls"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_logical_batch(
     logical_schema: &Arc<ArrowSchema>,
     i: usize,

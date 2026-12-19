@@ -11,12 +11,12 @@
 mod backpressure;
 mod buffer;
 mod config;
-mod handlers;
+pub(super) mod handlers;
 mod replay;
 mod schema;
 pub mod stats;
 pub mod tasks;
-mod writer;
+pub(super) mod writer;
 
 #[cfg(test)]
 mod test_support;
