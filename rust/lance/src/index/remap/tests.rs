@@ -6,13 +6,15 @@ use crate::index::tests::support::*;
 use std::collections::HashMap;
 
 use arrow::datatypes::{Float32Type, Int32Type};
+use arrow_array::cast::AsArray;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
-use lance_index::scalar::BuiltinIndexType;
+use lance_index::scalar::{BuiltinIndexType, FullTextSearchQuery};
 use lance_linalg::distance::DistanceType;
 use lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS;
 use rstest::rstest;
 
+use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::DatasetIndexExt;
 use crate::index::segment::index_type_is_known;
@@ -376,4 +378,88 @@ async fn test_legacy_fts_index_survives_eager_compaction() {
         before.num_rows(),
         "legacy indexed rows must survive eager compaction"
     );
+}
+
+#[tokio::test]
+async fn test_legacy_fts_index_survives_deferred_remap_compaction() {
+    let dir = copy_test_data_to_tmp("0.27.0/legacy_fts_index").unwrap();
+    let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    dataset.delete("text = 'frodo was a puppy'").await.unwrap();
+
+    let run_query = |ds: &Dataset, query: &str| {
+        let ds = ds.clone();
+        let query = query.to_string();
+        async move {
+            let batch = ds
+                .scan()
+                .full_text_search(FullTextSearchQuery::new(query))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            let texts = batch["text"].as_string::<i32>();
+            let scores = batch["_score"].as_primitive::<Float32Type>();
+            let mut results: HashMap<String, f32> = HashMap::new();
+            for i in 0..batch.num_rows() {
+                results.insert(texts.value(i).to_string(), scores.value(i));
+            }
+            results
+        }
+    };
+
+    let queries = ["puppy", "happy", "tail", "frodo puppy"];
+    let mut before_scores = HashMap::new();
+    for query in queries {
+        let scores = run_query(&dataset, query).await;
+        assert!(
+            !scores.is_empty(),
+            "pre-compaction query '{query}' must match"
+        );
+        before_scores.insert(query, scores);
+    }
+
+    let pre_compaction_version = dataset.manifest.version;
+    let metrics = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            defer_index_remap: true,
+            materialize_deletions: true,
+            materialize_deletions_threshold: 0.1,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        metrics.fragments_removed > 0,
+        "compaction must rewrite the indexed fragment"
+    );
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+    assert!(
+        dataset.frag_reuse_index().await.unwrap().is_some(),
+        "deferred compaction must record a fragment reuse history"
+    );
+
+    for query in queries {
+        let after = run_query(&dataset, query).await;
+        assert_eq!(
+            after, before_scores[query],
+            "query '{query}' scores must match pre-compaction after deferred remap"
+        );
+    }
+
+    // Querying the pre-compaction snapshot through the same session cache must
+    // still return exact scores (cached postings must stay untranslated).
+    let pre_compaction = dataset
+        .checkout_version(pre_compaction_version)
+        .await
+        .unwrap();
+    for query in queries {
+        let historical = run_query(&pre_compaction, query).await;
+        assert_eq!(
+            historical, before_scores[query],
+            "historical query '{query}' must not see translated cache entries"
+        );
+    }
 }

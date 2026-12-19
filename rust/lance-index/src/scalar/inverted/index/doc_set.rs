@@ -540,6 +540,43 @@ impl DocSet {
         Ok(docs)
     }
 
+    /// Load a legacy (v1) `DocSet` and, when a remapper is present, also return
+    /// sorted `(built_with, translated)` pairs for surviving documents so
+    /// legacy plain posting lists can be translated at read time without
+    /// re-reading `DOCS_FILE`.
+    pub(crate) async fn load_legacy_with_row_id_map(
+        reader: Arc<dyn IndexReader>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    ) -> Result<(Self, Option<Arc<[(u64, u64)]>>)> {
+        let identity = docs_identity_column_of(reader.as_ref())?;
+        let batch = Self::read_scoring_columns(reader.as_ref(), identity).await?;
+        let row_id_col = batch[identity].as_primitive::<datatypes::UInt64Type>();
+        let num_tokens_col = batch[NUM_TOKEN_COL].as_primitive::<datatypes::UInt32Type>();
+        let row_id_map = frag_reuse_index.as_ref().map(|fri| {
+            let mut pairs: Vec<(u64, u64)> = row_id_col
+                .values()
+                .iter()
+                .filter_map(|&built_with| {
+                    fri.remap_row_id(built_with)
+                        .filter(|&translated| translated != RowAddress::TOMBSTONE_ROW)
+                        .map(|translated| (built_with, translated))
+                })
+                .collect();
+            pairs.sort_unstable_by_key(|&(built_with, _)| built_with);
+            pairs.dedup_by_key(|(built_with, _)| *built_with);
+            Arc::<[(u64, u64)]>::from(pairs)
+        });
+        let mut docs = Self::from_columns_with_doc_indices(
+            row_id_col,
+            num_tokens_col,
+            &[],
+            true,
+            frag_reuse_index,
+        )?;
+        docs.identity_column = identity;
+        Ok((docs, row_id_map))
+    }
+
     /// Additive sibling of [`Self::load`] for mappings that require
     /// asynchronous batch row-ID translation.
     pub(crate) async fn load_with_remapping(
@@ -649,19 +686,23 @@ impl DocSet {
             .iter()
             .map(|column| column.values().to_vec())
             .collect::<Vec<_>>();
-        // for legacy format, the row id is doc id; sorting keeps binary search viable
+        // For legacy format, the row id is the doc id; sorting keeps binary
+        // search viable. Pair each row id with its token count before remapping
+        // and keep deleted rows as tombstones so document lengths stay aligned
+        // and corpus totals (doc count, total tokens) match the untranslated
+        // postings and global BM25 stats.
         if is_legacy {
             let (row_ids, num_tokens): (Vec<_>, Vec<_>) = row_id_col
                 .values()
                 .iter()
-                .filter_map(|id| {
-                    if let Some(frag_reuse_index_ref) = frag_reuse_index.as_ref() {
-                        frag_reuse_index_ref.remap_row_id(*id)
-                    } else {
-                        Some(*id)
-                    }
-                })
                 .zip(num_tokens_col.values().iter())
+                .map(|(&id, &num_tokens)| {
+                    let mapped = frag_reuse_index
+                        .as_ref()
+                        .map(|fri| fri.remap_row_id(id).unwrap_or(RowAddress::TOMBSTONE_ROW))
+                        .unwrap_or(id);
+                    (mapped, num_tokens)
+                })
                 .sorted_unstable_by_key(|x| x.0)
                 .unzip();
 
