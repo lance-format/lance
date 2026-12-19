@@ -36,11 +36,11 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{self, Write};
 use std::ops::Range;
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(all(target_os = "linux", target_pointer_width = "64"))))]
 use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -50,7 +50,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use bytes::BytesMut;
 use futures::{StreamExt, future::BoxFuture};
 use lance_core::deepsize::{Context as DeepSizeContext, DeepSizeOf};
@@ -934,10 +934,13 @@ impl Spill for LocalSpill {
     }
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<libc::off_t>() == 8);
+
 /// Fills `buf` with `len` bytes read from `file` at `offset` without exposing
 /// uninitialized memory as a slice. The buffer length is only extended after
 /// every byte has been written by `pread`.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn read_exact_at_uninit(
     file: &File,
     offset: u64,
@@ -1044,7 +1047,7 @@ impl SpillReadFile {
             crate::local::join_local_io(tokio::task::spawn_blocking(move || {
                 // Keep both the file and quota in the blocking closure, whose
                 // lifetime can exceed the future awaiting its result.
-                #[cfg(target_os = "linux")]
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
                 {
                     let mut buf = BytesMut::with_capacity(len);
                     let start = Instant::now();
@@ -1055,7 +1058,7 @@ impl SpillReadFile {
                     self.record_read_bytes(len);
                     Ok(buf.freeze())
                 }
-                #[cfg(all(unix, not(target_os = "linux")))]
+                #[cfg(all(unix, not(all(target_os = "linux", target_pointer_width = "64"))))]
                 {
                     let mut bytes = vec![0; len];
                     let start = Instant::now();
@@ -2323,6 +2326,57 @@ mod tests {
                 .get_range_after_sync_miss_u64(reversed_start..reversed_end)
                 .await
                 .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_spill_reader_offset_past_2gib() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let store = LocalSpillStore::new().unwrap();
+        let (writer, spill) = store.new_spill_inner().await.unwrap();
+        finish_writer(writer, b"").await.unwrap();
+
+        let offset = (1u64 << 31) + 16;
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&spill.backing.fs_path)
+                .unwrap();
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            match Write::write_all(&mut file, b"data") {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::StorageFull | std::io::ErrorKind::FileTooLarge
+                    ) =>
+                {
+                    return;
+                }
+                Err(err) => panic!("failed to write sparse spill data: {err}"),
+            }
+            file.flush().unwrap();
+        }
+
+        let reader = spill.reader().await.unwrap();
+        assert_eq!(reader.size_u64().await.unwrap(), offset + 4);
+        assert_eq!(
+            reader
+                .get_range_u64(offset..offset + 4)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"data"
+        );
+        assert_eq!(
+            reader
+                .get_range_after_sync_miss_u64(offset..offset + 4)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"data"
         );
     }
 }
