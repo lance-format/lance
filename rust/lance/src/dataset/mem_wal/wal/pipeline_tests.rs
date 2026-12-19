@@ -2465,21 +2465,21 @@ async fn test_replay_boundary_fallback_uses_maximum_surviving_epoch_not_highest_
     // - pos 4: late epoch-1 orphan (must be skipped because max surviving epoch <= 3 is 2)
     let p1_sentinel = super::serialize_fence_sentinel(epoch2).unwrap();
     store
-        .put(&wal_dir.child(wal_entry_filename(1)), &p1_sentinel)
+        .put(&wal_dir.clone().join(wal_entry_filename(1)), &p1_sentinel)
         .await
         .unwrap();
 
     let b2 = make_batch(&schema, 10, 4, 32);
     let p2_orphan = serialize_appender_batches(&[b2], epoch1, None, Some(1)).unwrap();
     store
-        .put(&wal_dir.child(wal_entry_filename(2)), &p2_orphan)
+        .put(&wal_dir.clone().join(wal_entry_filename(2)), &p2_orphan)
         .await
         .unwrap();
 
     let b4 = make_batch(&schema, 20, 4, 32);
     let p4_orphan = serialize_appender_batches(&[b4], epoch1, None, Some(1)).unwrap();
     store
-        .put(&wal_dir.child(wal_entry_filename(4)), &p4_orphan)
+        .put(&wal_dir.clone().join(wal_entry_filename(4)), &p4_orphan)
         .await
         .unwrap();
 
@@ -2535,7 +2535,7 @@ async fn test_orphan_only_shard_takeover_advances_replay_after_for_empty_disable
     let b_orphan = make_batch(&schema, 1, 6, 32);
     let d_orphan = serialize_appender_batches(&[b_orphan], epoch1, None, Some(1)).unwrap();
     store
-        .put(&wal_dir.child(wal_entry_filename(2)), &d_orphan)
+        .put(&wal_dir.clone().join(wal_entry_filename(2)), &d_orphan)
         .await
         .unwrap();
 
@@ -2592,17 +2592,17 @@ async fn test_orphan_only_shard_takeover_advances_replay_after_for_empty_disable
     let wal_dir_b = shard_wal_path(&base, dir_id, &shard_b);
     let s2 = super::serialize_fence_sentinel(e2).unwrap();
     store
-        .put(&wal_dir_b.child(wal_entry_filename(1)), &s2)
+        .put(&wal_dir_b.clone().join(wal_entry_filename(1)), &s2)
         .await
         .unwrap();
     let b_orphan_b = make_batch(&schema, 10, 4, 32);
     let d_orphan_b = serialize_appender_batches(&[b_orphan_b], e1, None, Some(1)).unwrap();
     store
-        .put(&wal_dir_b.child(wal_entry_filename(2)), &d_orphan_b)
+        .put(&wal_dir_b.clone().join(wal_entry_filename(2)), &d_orphan_b)
         .await
         .unwrap();
     store
-        .put(&wal_dir_b.child(wal_entry_filename(3)), &s2)
+        .put(&wal_dir_b.clone().join(wal_entry_filename(3)), &s2)
         .await
         .unwrap();
 
