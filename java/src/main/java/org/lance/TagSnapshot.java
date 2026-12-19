@@ -15,6 +15,8 @@ package org.lance;
 
 import com.google.common.base.Preconditions;
 
+import java.util.Map;
+
 /** A process-local observation returned by {@link Dataset.Tags#observe(String)}. */
 public final class TagSnapshot implements AutoCloseable {
   private final Tag contents;
@@ -39,6 +41,29 @@ public final class TagSnapshot implements AutoCloseable {
     nativeUpdate(reference);
   }
 
+  /**
+   * Publish the checked-out target and replace all tag metadata in one conditional write. Keep the
+   * target unchanged from validation to publication. Use an empty map to clear metadata. This
+   * consumes the observation. If the response is lost, read the tag before retrying.
+   *
+   * <pre>{@code
+   * try (TagSnapshot release = dataset.tags().observe("release");
+   *      Dataset target = dataset.checkoutVersion(2)) {
+   *   if (validate(target)) {
+   *     release.publish(target, Map.of("qa", "passed"));
+   *   }
+   * }
+   * }</pre>
+   */
+  public synchronized void publish(Dataset target, Map<String, String> metadata) {
+    Preconditions.checkNotNull(target, "target");
+    Preconditions.checkNotNull(metadata, "metadata");
+    Preconditions.checkState(nativeSnapshotHandle != 0, "Tag observation is closed");
+    try (LockManager.ReadLock readLock = target.acquireReadLock()) {
+      nativePublish(target, metadata);
+    }
+  }
+
   /** Discard the observation, releasing any native file descriptor. */
   @Override
   public synchronized void close() {
@@ -48,6 +73,8 @@ public final class TagSnapshot implements AutoCloseable {
   }
 
   private native void nativeUpdate(Ref reference);
+
+  private native void nativePublish(Dataset target, Map<String, String> metadata);
 
   private native void nativeClose();
 }

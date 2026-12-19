@@ -293,6 +293,12 @@ pub struct Dataset {
     pub(crate) staged_indices: Option<Arc<staged::StagedIndices>>,
 }
 
+impl<'a> From<&'a Dataset> for TableView<'a> {
+    fn from(dataset: &'a Dataset) -> Self {
+        dataset.table_view()
+    }
+}
+
 impl std::fmt::Debug for Dataset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Dataset")

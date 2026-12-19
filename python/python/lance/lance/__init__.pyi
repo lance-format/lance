@@ -46,6 +46,7 @@ from .._dataset.transaction import (
     UpdateResult,
 )
 from ..commit import CommitLock
+from ..dataset import LanceDataset
 from ..fragment import (
     DataFile,
     FragmentMetadata,
@@ -528,6 +529,7 @@ class TagSnapshot:
     def update(
         self, reference: int | str | Tuple[Optional[str], Optional[int]]
     ) -> None: ...
+    def publish(self, target: LanceDataset, metadata: Dict[str, str]) -> None: ...
     def close(self) -> None: ...
 
 class _Dataset:

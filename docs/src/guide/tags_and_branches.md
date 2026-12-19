@@ -105,6 +105,34 @@ On Linux, a restricted process may be unable to identify the filesystem of an op
     To remove a version that has been tagged, you must first `LanceDataset.tags.delete()`
     the associated tag. 
 
+### Publish a validated snapshot
+
+`update` retains the old metadata. A later `replace_metadata` by name could
+apply the validation result to a different release. Use `publish` to replace the
+target and all metadata together if the observed tag is still current.
+
+```python
+release = ds.tags.observe("prod")
+try:
+    target = ds.checkout_version(("candidate", 2))
+    if validate(target):
+        release.publish(target, metadata={"qa": "passed", "run": "r17"})
+finally:
+    release.close()
+```
+
+Keep the checkout unchanged throughout validation and publication. An empty
+map clears all metadata. Lance rereads the committed manifest and checks the
+branch generation before writing the tag. After a conflict, observe the tag
+again and reconsider the release. If the response is lost, first read the tag
+to see whether publication succeeded.
+
+This requires a native write-once manifest with a transaction and timestamp.
+The same storage limits as `observe` apply. Use native memory, supported local
+Unix filesystems with Lance coordination, or native GCS or Azure with the
+default HTTP transport. Cloud writes must fit a single PUT. Coordinate cleanup
+and table deletion separately while validating and publishing a version.
+
 ## Branches
 
 Branches manage parallel lines of dataset evolution. You can create a branch from an existing version or tag, read and write to it independently, and checkout different branches. You can `create`, `delete`, `list`, and `checkout` branches.

@@ -655,6 +655,16 @@ public class DatasetTest {
           assertThrows(IllegalStateException.class, () -> peer.update(Ref.ofMain(1)));
         }
         assertEquals(1, dataset.tags().getVersion("release"));
+        try (TagSnapshot release = dataset.tags().observe("release");
+            TagSnapshot stale = dataset.tags().observe("release");
+            Dataset target = data.write(1, 5)) {
+          release.publish(target, Map.of("qa", "passed"));
+          assertThrows(IllegalStateException.class, () -> release.publish(dataset, Map.of()));
+          assertThrows(RuntimeException.class, () -> stale.publish(dataset, Map.of()));
+          Tag published = dataset.tags().list().get(0);
+          assertEquals(2, published.getVersion());
+          assertEquals(Map.of("qa", "passed"), published.getMetadata());
+        }
       }
     }
   }
