@@ -1304,7 +1304,18 @@ impl Scanner {
                 .data_storage_format
                 .lance_file_format()
                 != ConcreteFileVersion::V1;
+        // An empty selection has no rows to recheck. Still plan the expression
+        // to validate it and preserve the normal projection and aggregate semantics.
+        let require_full = self.scalar_index_policy == ScalarIndexPolicy::RequireFull;
+        let empty_scope = require_full
+            && self.filter.expr_filter.is_some()
+            && self
+                .fragments
+                .as_ref()
+                .unwrap_or_else(|| self.dataset.fragments())
+                .is_empty();
         let use_scalar_index = self.use_scalar_index
+            && !empty_scope
             && !scan_deleted_storage_rows
             && (self.prefilter || self.nearest.is_none());
         let mut filter_plan = self
@@ -1312,7 +1323,8 @@ impl Scanner {
             .await?;
 
         let has_deferred_filter = filter_plan.post_materialization_expr().is_some();
-        if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
+        if require_full
+            && !empty_scope
             && (has_deferred_filter || !filter_plan.expr_filter_plan.is_exact_index_search())
         {
             return Err(Error::invalid_input(
@@ -2395,6 +2407,9 @@ mod tests {
                     .any(|r| r.path.as_ref().ends_with(&file.path))
             );
         }
+
+        scan.with_fragments(vec![]);
+        assert_eq!(scan.try_into_batch().await?.num_rows(), 0);
 
         scan.with_fragments(vec![stale]);
         let error = scan.create_plan().await.unwrap_err();

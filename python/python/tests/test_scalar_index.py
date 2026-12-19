@@ -9017,6 +9017,12 @@ def test_require_full_scalar_index_zonemap_nulls(tmp_path, bitmaps):
     assert ds.to_table(filter="v IS NOT NULL").equals(
         ds.to_table(filter="v IS NOT NULL", use_scalar_index=False)
     )
+    empty = ds.scanner(
+        fragments=[], filter="v IS NULL", scalar_index_policy="require_full"
+    )
+    assert empty.count_rows() == 0
+    assert empty.to_table().equals(expected.slice(0, 0))
+
     for fragment, bitmap in zip(ds.get_fragments(), bitmaps):
         subset = dict(fragments=[fragment], filter="v IS NULL")
         scan = ds.scanner(**subset, scalar_index_policy="require_full")
