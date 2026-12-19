@@ -2385,3 +2385,59 @@ async fn test_put_encoded_at_position_lost_ack_transient_fence_read_poisons_with
     assert!(tailer.read_entry(1).await.unwrap().is_some());
     assert!(tailer.read_entry(2).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_standalone_wal_appender_fences_after_discovery_if_successor_wrote_sentinel() {
+    use crate::dataset::mem_wal::util::{manifest_filename, shard_manifest_path};
+
+    let (store, base, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let schema = test_schema();
+
+    // Stale standalone `WalAppender` claims epoch 1 with `Undiscovered` position.
+    let stale_a1 = WalAppender::open(Arc::clone(&store), base.clone(), "", shard_id, 0)
+        .await
+        .unwrap();
+    assert_eq!(stale_a1.writer_epoch(), 1);
+
+    // Pause `stale_a1` inside `discover_fence_position`'s `refresh_latest()`
+    // right after it listed `manifest_v1` and begins reading `manifest_v1`.
+    let manifest_v1 = shard_manifest_path(&base, "", &shard_id).join(manifest_filename(1));
+    let (v1_get_started, resume_v1_get) = controls.hold_next_full_get(manifest_v1);
+    let batch = make_batch(&schema, 1, 4, 32);
+
+    let (append_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(stale_a1.append(vec![batch]), async {
+            v1_get_started.await.unwrap();
+            // While `stale_a1` still holds a snapshot of epoch 1, successor
+            // `a2` claims epoch 2 and places its fence sentinel at pos=1.
+            let successor_a2 = WalAppender::open(Arc::clone(&store), base.clone(), "", shard_id, 0)
+                .await
+                .unwrap();
+            assert_eq!(successor_a2.writer_epoch(), 2);
+            let fence_pos = successor_a2.write_fence_sentinel().await.unwrap();
+            assert_eq!(fence_pos, 1);
+            // Resume `stale_a1`: it reads `manifest_v1` (epoch 1), scans WAL,
+            // sees pos=1 occupied by `successor_a2`, gets `first_gap = 2`,
+            // and MUST run post-discovery `check_fenced()` before returning 2.
+            resume_v1_get.send(false).unwrap();
+        })
+    })
+    .await
+    .unwrap();
+
+    let err = append_res.expect_err(
+        "stale standalone WalAppender must be fenced after discovery instead of writing epoch-1 data at pos=2 past an epoch-2 sentinel",
+    );
+    assert_eq!(
+        err.fence_reason(),
+        Some(lance_core::FenceReason::PeerClaimedEpoch),
+        "expected PeerClaimedEpoch, got: {err}"
+    );
+    let tailer = WalTailer::new(store, base, "", shard_id);
+    assert!(tailer.read_entry(1).await.unwrap().is_some());
+    assert!(
+        tailer.read_entry(2).await.unwrap().is_none(),
+        "stale epoch-1 writer must not land an entry at pos=2 beyond epoch-2 sentinel"
+    );
+}

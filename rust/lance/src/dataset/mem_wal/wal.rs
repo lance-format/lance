@@ -1942,6 +1942,13 @@ impl WalAppender {
             .find_highest_post_gap_entry(first_gap, existing.as_ref())
             .await?
         else {
+            // Linearizable post-discovery fence check: if a successor claimed a
+            // higher epoch and wrote a sentinel/entry that caused discovery to
+            // advance `first_gap` past it, our uncached manifest refresh is
+            // guaranteed to see the higher epoch and abort before we write an
+            // acknowledged lower-epoch entry beyond it (which epoch-monotonic
+            // replay would drop).
+            self.check_fenced().await?;
             return Ok(first_gap);
         };
         let sentinel = Bytes::from(serialize_fence_sentinel(self.writer_epoch)?);
