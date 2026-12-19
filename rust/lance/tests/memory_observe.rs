@@ -26,7 +26,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::fragment::FileFragment;
 use lance::dataset::index::DatasetIndexRemapperOptions;
 use lance::dataset::mem_wal::scanner::SsTableWarmer;
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+use lance::dataset::mem_wal::{DatasetMemWalExt, WriterOptions};
 use lance::dataset::optimize::{
     CompactionOptions, commit_compaction, compact_files, plan_compaction,
 };
@@ -1035,21 +1035,18 @@ async fn run_maintenance() {
         .execute()
         .await
         .unwrap();
-    let config = ShardWriterConfig {
-        durable_write: true,
-        max_wal_flush_interval: Some(Duration::from_millis(10)),
-        ..Default::default()
-    };
     let shard_id = Uuid::new_v4();
     let batch = small_fragments().next().unwrap().unwrap();
-    let warmer: Arc<dyn SsTableWarmer> = Arc::new(TestWarmer { fail: false });
-    let warmed = ShardWriterConfig {
-        warmer: Some(warmer),
-        ..config.clone()
+    let options = WriterOptions {
+        durable_write: Some(true),
+        max_wal_flush_interval: Some(Some(Duration::from_millis(10))),
+        ..Default::default()
     };
+    let warmer: Arc<dyn SsTableWarmer> = Arc::new(TestWarmer { fail: false });
     let writer = base
         .mem_wal_writer_builder(shard_id)
-        .with_full_config(warmed)
+        .with_options(options.clone())
+        .with_warmer(warmer)
         .open()
         .await
         .unwrap();
@@ -1069,13 +1066,10 @@ async fn run_maintenance() {
         .await
         .unwrap();
     let warmer: Arc<dyn SsTableWarmer> = Arc::new(TestWarmer { fail: true });
-    let cold = ShardWriterConfig {
-        warmer: Some(warmer),
-        ..config.clone()
-    };
     let writer = plain
         .mem_wal_writer_builder(Uuid::new_v4())
-        .with_full_config(cold)
+        .with_options(options.clone())
+        .with_warmer(warmer)
         .open()
         .await
         .unwrap();
@@ -1087,13 +1081,10 @@ async fn run_maintenance() {
     // flushes twice, each time before an entry that no longer fits, and
     // flushes the fifth on close.
     let replayed_shard = Uuid::new_v4();
-    let wal_only = ShardWriterConfig {
-        enable_memtable: false,
-        ..config.clone()
-    };
     let writer = plain
         .mem_wal_writer_builder(replayed_shard)
-        .with_full_config(wal_only)
+        .with_options(options.clone())
+        .with_enable_memtable(false)
         .open()
         .await
         .unwrap();
@@ -1101,13 +1092,10 @@ async fn run_maintenance() {
         writer.put(vec![batch.clone()]).await.unwrap();
     }
     writer.close().await.unwrap();
-    let two_batches = ShardWriterConfig {
-        max_memtable_batches: 2,
-        ..config.clone()
-    };
     let writer = plain
         .mem_wal_writer_builder(replayed_shard)
-        .with_full_config(two_batches)
+        .with_options(options.clone())
+        .with_max_memtable_batches(2)
         .open()
         .await
         .unwrap();
@@ -1117,14 +1105,14 @@ async fn run_maintenance() {
 
     let fenced = base
         .mem_wal_writer_builder(shard_id)
-        .with_full_config(config.clone())
+        .with_options(options.clone())
         .open()
         .await
         .unwrap();
     fenced.put(vec![batch]).await.unwrap();
     let peer = base
         .mem_wal_writer_builder(shard_id)
-        .with_full_config(config)
+        .with_options(options)
         .open()
         .await
         .unwrap();
@@ -1205,14 +1193,10 @@ async fn run_retried_flush() {
         .load()
         .await
         .unwrap();
-    let config = ShardWriterConfig {
-        durable_write: true,
-        max_wal_flush_interval: Some(Duration::from_millis(10)),
-        ..Default::default()
-    };
     let writer = failing
         .mem_wal_writer_builder(Uuid::new_v4())
-        .with_full_config(config)
+        .with_durable_write(true)
+        .with_max_wal_flush_interval(Some(Duration::from_millis(10)))
         .open()
         .await
         .unwrap();

@@ -41,8 +41,8 @@ use arrow_array::{
     RecordBatchIterator, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::mem_wal::write::{MemTableStats, WriteStatsSnapshot};
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
 use lance::dataset::{Dataset, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
@@ -338,18 +338,15 @@ async fn run(args: Args) -> Result<()> {
         .await?;
 
     let shard_id = Uuid::new_v4();
-    let config = ShardWriterConfig::new(shard_id)
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
         .with_durable_write(args.mode.durable_write())
         .with_max_memtable_size(args.max_memtable_size)
         .with_max_unflushed_memtable_bytes(args.max_unflushed_memtable_bytes)
         .with_max_wal_buffer_size(args.max_wal_buffer_size)
         .with_max_memtable_rows(memtable_limits.rows)
         .with_max_memtable_batches(memtable_limits.batches)
-        .with_max_wal_flush_interval(Duration::from_millis(args.max_wal_flush_interval_ms));
-
-    let writer = dataset
-        .mem_wal_writer_builder(shard_id)
-        .with_full_config(config)
+        .with_max_wal_flush_interval(Some(Duration::from_millis(args.max_wal_flush_interval_ms)))
         .open()
         .await?;
     let setup_s = setup_start.elapsed().as_secs_f64();

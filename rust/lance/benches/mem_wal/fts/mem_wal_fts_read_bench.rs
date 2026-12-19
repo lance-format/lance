@@ -53,10 +53,10 @@ use arrow_array::{Array, Int64Array, RecordBatch, RecordBatchIterator, StringArr
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
+use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::mem_wal::scanner::{
     LsmDataSourceCollector, LsmFtsSearchPlanner, ShardSnapshot,
 };
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
 use lance::dataset::{Dataset, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_core::Result;
@@ -680,22 +680,17 @@ async fn run_search(args: &Args) -> Result<serde_json::Value> {
     // `max_memtable_batches` is sized to that same boundary, and
     // `max_memtable_size` kept high so the byte threshold never pre-empts it.
     let batches_per_gen = (args.max_memtable_rows / args.batch_rows).max(1);
-    let config = ShardWriterConfig {
-        shard_id,
-        max_wal_persist_retries: 3,
-        wal_persist_retry_base_delay: std::time::Duration::from_millis(50),
-        shard_spec_id: 0,
-        durable_write: false,
-        max_memtable_size: args.max_memtable_rows * row_bytes * 100,
-        max_memtable_rows: args.max_memtable_rows,
-        max_memtable_batches: batches_per_gen,
-        max_unflushed_memtable_bytes: args.max_memtable_rows * row_bytes * 20,
-        max_wal_flush_interval: Some(Duration::from_secs(60)),
-        ..ShardWriterConfig::default()
-    };
     let writer = dataset
         .mem_wal_writer_builder(shard_id)
-        .with_full_config(config)
+        .with_max_wal_persist_retries(3)
+        .with_wal_persist_retry_base_delay(Duration::from_millis(50))
+        .with_shard_spec_id(0)
+        .with_durable_write(false)
+        .with_max_memtable_size(args.max_memtable_rows * row_bytes * 100)
+        .with_max_memtable_rows(args.max_memtable_rows)
+        .with_max_memtable_batches(batches_per_gen)
+        .with_max_unflushed_memtable_bytes(args.max_memtable_rows * row_bytes * 20)
+        .with_max_wal_flush_interval(Some(Duration::from_secs(60)))
         .open()
         .await?;
 

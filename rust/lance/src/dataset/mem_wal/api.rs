@@ -67,12 +67,13 @@ use super::index::{
 };
 use super::manifest::ShardManifestStore;
 use super::nested_btree::NestedBTree;
+use super::observer::WalObserver;
 use super::scanner::exec::validate_pk_types;
 use super::scanner::sstable_cache::open_sstable;
-use super::scanner::{DatasetCache, ShardSnapshot};
+use super::scanner::{DatasetCache, ShardSnapshot, SsTableWarmer};
 use super::schema_with_tombstone;
 use super::util::{derived_store_params, generate_mem_wal_dir_id, mem_wal_path, sstable_uri};
-use super::write::ShardWriter;
+use super::write::{BackpressureController, ShardWriter};
 use super::{FreezeFence, ShardWriterConfig, WriterOptions};
 
 /// Spec id of the sole sharding spec installed by [`InitializeMemWalBuilder`].
@@ -549,23 +550,16 @@ impl Dataset {
         MemWalWriterBuilder {
             dataset: self,
             shard_id,
-            source: WriterConfigSource::Table {
-                include_unversioned: false,
-                shard_spec_id: 0,
-                registry: None,
-            },
+            shard_spec_id: MANUAL_SHARD_SPEC_ID,
+            include_unversioned: false,
+            registry: None,
+            index_overrides: HashMap::new(),
+            warmer: None,
+            observer: None,
+            backpressure: None,
             options: WriterOptions::default(),
         }
     }
-}
-
-enum WriterConfigSource {
-    Table {
-        include_unversioned: bool,
-        shard_spec_id: u32,
-        registry: Option<MemIndexRegistry>,
-    },
-    Full(Box<ShardWriterConfig>),
 }
 
 /// Configure one writer. See [`Dataset::mem_wal_writer_builder`].
@@ -573,74 +567,76 @@ enum WriterConfigSource {
 pub struct MemWalWriterBuilder<'a> {
     dataset: &'a Dataset,
     shard_id: Uuid,
-    source: WriterConfigSource,
+    shard_spec_id: u32,
+    include_unversioned: bool,
+    registry: Option<MemIndexRegistry>,
+    index_overrides: HashMap<String, Arc<dyn Any + Send + Sync>>,
+    warmer: Option<Arc<dyn SsTableWarmer>>,
+    observer: Option<Arc<dyn WalObserver>>,
+    backpressure: Option<Arc<dyn BackpressureController>>,
     pub(super) options: WriterOptions,
 }
 
 impl MemWalWriterBuilder<'_> {
-    /// Use a complete configuration, bypassing table defaults. The dataset
-    /// and builder still determine the directory and shard ID. This resets
-    /// earlier overrides. Subsequent options apply on top of this configuration.
-    pub fn with_full_config(self, config: ShardWriterConfig) -> Self {
-        Self {
-            source: WriterConfigSource::Full(Box::new(config)),
-            options: WriterOptions::default(),
-            ..self
-        }
-    }
-
     /// Also inherit settings saved before Lance applied writer defaults.
     /// Use this when migrating a client that already honored those settings.
-    /// They can disable durability. A full configuration always takes precedence.
+    /// They can disable durability.
     pub fn with_unversioned_defaults(mut self) -> Self {
-        if let WriterConfigSource::Table {
-            include_unversioned,
-            ..
-        } = &mut self.source
-        {
-            *include_unversioned = true;
-        }
+        self.include_unversioned = true;
         self
     }
 
     /// Resolve the writer against a specific sharding spec.
     pub fn with_shard_spec_id(mut self, id: u32) -> Self {
-        match &mut self.source {
-            WriterConfigSource::Table { shard_spec_id, .. } => *shard_spec_id = id,
-            WriterConfigSource::Full(config) => config.shard_spec_id = id,
-        }
+        self.shard_spec_id = id;
         self
     }
 
     /// Select the plugins available to maintain this writer's indexes.
     pub fn with_mem_index_registry(mut self, registry: MemIndexRegistry) -> Self {
-        match &mut self.source {
-            WriterConfigSource::Table { registry: slot, .. } => *slot = Some(registry),
-            WriterConfigSource::Full(config) => config.mem_index_registry = registry,
-        }
+        self.registry = Some(registry);
+        self
+    }
+
+    /// Supply plugin settings for one index. See [`ShardWriterConfig::index_overrides`].
+    pub fn with_index_override(
+        mut self,
+        index_name: impl Into<String>,
+        settings: impl Any + Send + Sync,
+    ) -> Self {
+        self.index_overrides
+            .insert(index_name.into(), Arc::new(settings));
+        self
+    }
+
+    /// Warm new SSTables before commit. See [`ShardWriterConfig::warmer`].
+    pub fn with_warmer(mut self, warmer: Arc<dyn SsTableWarmer>) -> Self {
+        self.warmer = Some(warmer);
+        self
+    }
+
+    /// Receive flush events for this writer. See [`ShardWriterConfig::observer`].
+    pub fn with_observer(mut self, observer: Arc<dyn WalObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Replace the built-in admission policy. See [`ShardWriterConfig::backpressure`].
+    pub fn with_backpressure(mut self, controller: Arc<dyn BackpressureController>) -> Self {
+        self.backpressure = Some(controller);
         self
     }
 
     fn resolve_config(self, defaults: &HashMap<String, String>) -> Result<ShardWriterConfig> {
-        let config = match self.source {
-            WriterConfigSource::Full(mut config) => {
-                config.shard_id = self.shard_id;
-                *config
-            }
-            WriterConfigSource::Table {
-                include_unversioned,
-                shard_spec_id,
-                registry,
-            } => {
-                let mut config = ShardWriterConfig::new_with_registry(
-                    self.shard_id,
-                    registry.unwrap_or_default(),
-                )
-                .with_shard_spec_id(shard_spec_id);
-                config.apply_table_defaults(defaults, include_unversioned)?;
-                config
-            }
+        let mut config = ShardWriterConfig {
+            shard_spec_id: self.shard_spec_id,
+            index_overrides: self.index_overrides,
+            warmer: self.warmer,
+            observer: self.observer,
+            backpressure: self.backpressure,
+            ..ShardWriterConfig::new_with_registry(self.shard_id, self.registry.unwrap_or_default())
         };
+        config.apply_table_defaults(defaults, self.include_unversioned)?;
         Ok(self.options.resolve(config))
     }
 
@@ -649,12 +645,21 @@ impl MemWalWriterBuilder<'_> {
     pub async fn open(self) -> Result<ShardWriter> {
         let dataset = self.dataset;
         let details = require_mem_wal_details(dataset).await?;
-        let mut config = self.resolve_config(&details.writer_config_defaults)?;
-        config.shard_spec_id = resolve_writer_shard_spec_id(&details, config.shard_spec_id)?;
-        let index_specs = maintained_index_specs(dataset, &details, &config).await?;
-        config.dir_id = details.dir_id;
+        let config = self.resolve_config(&details.writer_config_defaults)?;
+        let (config, index_specs) = prepare_shard_writer(dataset, details, config).await?;
         ShardWriter::open_with_dataset(dataset, config, index_specs).await
     }
+}
+
+async fn prepare_shard_writer(
+    dataset: &Dataset,
+    details: MemWalIndexDetails,
+    mut config: ShardWriterConfig,
+) -> Result<(ShardWriterConfig, Vec<MemIndexSpec>)> {
+    config.shard_spec_id = resolve_writer_shard_spec_id(&details, config.shard_spec_id)?;
+    let index_specs = maintained_index_specs(dataset, &details, &config).await?;
+    config.dir_id = details.dir_id;
+    Ok((config, index_specs))
 }
 
 /// Extension trait for Dataset to support MemWAL operations.
@@ -761,10 +766,7 @@ pub trait DatasetMemWalExt {
     ///
     /// A writer with a memtable is refused with an invalid-input error while
     /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean.
-    ///
-    #[deprecated(
-        note = "Use Dataset::mem_wal_writer_builder(shard_id).with_full_config(config).open()"
-    )]
+    #[deprecated(note = "Use Dataset::mem_wal_writer_builder(shard_id) and set explicit overrides")]
     async fn mem_wal_writer(
         &self,
         shard_id: Uuid,
@@ -982,12 +984,12 @@ impl DatasetMemWalExt for Dataset {
     async fn mem_wal_writer(
         &self,
         shard_id: Uuid,
-        config: ShardWriterConfig,
+        mut config: ShardWriterConfig,
     ) -> Result<ShardWriter> {
-        self.mem_wal_writer_builder(shard_id)
-            .with_full_config(config)
-            .open()
-            .await
+        let details = require_mem_wal_details(self).await?;
+        config.shard_id = shard_id;
+        let (config, index_specs) = prepare_shard_writer(self, details, config).await?;
+        ShardWriter::open_with_dataset(self, config, index_specs).await
     }
 
     async fn refresh_mem_wal_index_configs(
@@ -2936,10 +2938,9 @@ mod tests {
             .unwrap();
         let shard_id = Uuid::new_v4();
 
-        let config = ShardWriterConfig::new(shard_id).with_index_override("vector_idx", 7u32);
         let Err(error) = dataset
             .mem_wal_writer_builder(shard_id)
-            .with_full_config(config)
+            .with_index_override("vector_idx", 7u32)
             .open()
             .await
         else {
@@ -2948,10 +2949,9 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(error.to_string().contains("vector_idx"), "{error}");
 
-        let config = ShardWriterConfig::new(shard_id).with_index_override("id_idx", 7u32);
         let writer = dataset
             .mem_wal_writer_builder(shard_id)
-            .with_full_config(config)
+            .with_index_override("id_idx", 7u32)
             .open()
             .await
             .unwrap();
@@ -2970,12 +2970,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dataset = vector_table_maintaining_all(&format!("{}/base", tmp.path().display())).await;
         let shard_id = Uuid::new_v4();
-        let config = ShardWriterConfig::new(shard_id)
-            .with_hnsw_params("vector_idx", HnswBuildParams::default())
-            .with_index_override("vector_idx", HnswBuildParams::default());
         let Err(error) = dataset
             .mem_wal_writer_builder(shard_id)
-            .with_full_config(config)
+            .with_options(WriterOptions {
+                hnsw_params: HashMap::from([("vector_idx".into(), HnswBuildParams::default())]),
+                ..Default::default()
+            })
+            .with_index_override("vector_idx", HnswBuildParams::default())
             .open()
             .await
         else {

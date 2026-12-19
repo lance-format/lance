@@ -18,7 +18,7 @@ use lance_index::scalar::ScalarIndexParams;
 use uuid::Uuid;
 
 use crate::dataset::fragment::FileFragment;
-use crate::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::optimize::{CompactionOptions, compact_files, plan_compaction};
 use crate::dataset::{
     DeleteBuilder, InsertBuilder, MergeInsertBuilder, UpdateBuilder, WhenMatched, WriteMode,
@@ -209,14 +209,10 @@ async fn test_an_invalid_memory_switch_fails_observed_operations_child() {
     // flushes none and keeps writing. That writer only checks the epoch when
     // a WAL write collides, so the check below reads it.
     let shard_id = Uuid::new_v4();
-    let wal_only = ShardWriterConfig {
-        enable_memtable: false,
-        durable_write: true,
-        ..Default::default()
-    };
     let holder = dataset
         .mem_wal_writer_builder(shard_id)
-        .with_full_config(wal_only)
+        .with_enable_memtable(false)
+        .with_durable_write(true)
         .open()
         .await
         .unwrap();

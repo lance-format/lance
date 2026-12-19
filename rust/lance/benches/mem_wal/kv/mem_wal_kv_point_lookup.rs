@@ -45,7 +45,7 @@ use futures::TryStreamExt;
 use lance::dataset::mem_wal::scanner::{
     InMemoryMemTableRef, LsmDataSourceCollector, LsmPointLookupPlanner, ShardSnapshot, SsTableCache,
 };
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::{Dataset, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance::index::DatasetIndexInternalExt;
@@ -784,20 +784,19 @@ async fn run_lance(
     // `--rocksdb-disable-wal`) so the write comparison is apples-to-apples.
     let shard_id = Uuid::new_v4();
     let big = args.rows.saturating_mul(args.value_size + 256).max(1 << 30);
-    let config = ShardWriterConfig {
-        shard_id,
-        max_wal_persist_retries: 3,
-        wal_persist_retry_base_delay: std::time::Duration::from_millis(50),
-        shard_spec_id: 0,
-        durable_write: true,
-        max_memtable_size: big,
-        max_memtable_rows: args.rows * 4 + 1_000_000,
-        max_memtable_batches: args.rows / args.batch_rows + 1_000_000,
-        max_unflushed_memtable_bytes: big,
-        max_wal_flush_interval: Some(Duration::from_millis(100)),
-        ..ShardWriterConfig::default()
-    };
-    let writer = dataset.mem_wal_writer_builder(shard_id).with_full_config(config).open().await?;
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
+        .with_max_wal_persist_retries(3)
+        .with_wal_persist_retry_base_delay(Duration::from_millis(50))
+        .with_shard_spec_id(0)
+        .with_durable_write(true)
+        .with_max_memtable_size(big)
+        .with_max_memtable_rows(args.rows * 4 + 1_000_000)
+        .with_max_memtable_batches(args.rows / args.batch_rows + 1_000_000)
+        .with_max_unflushed_memtable_bytes(big)
+        .with_max_wal_flush_interval(Some(Duration::from_millis(100)))
+        .open()
+        .await?;
 
     // --- write phase ---
     // LSM: split rows into `generations+1` parts; freeze+flush after each of the

@@ -183,10 +183,10 @@ async fn test_initialize_mem_wal_records_writer_config_defaults() {
     // The original API still treats the supplied config as complete.
     let config = ShardWriterConfig::default();
     let builtin_size = config.max_memtable_size;
-    let writer = dataset
-        .mem_wal_writer(Uuid::new_v4(), config)
-        .await
-        .unwrap();
+    let shard_id = Uuid::new_v4();
+    let writer = dataset.mem_wal_writer(shard_id, config).await.unwrap();
+    assert_eq!(writer.config().shard_id, shard_id);
+    assert_eq!(writer.config().dir_id, details.dir_id);
     assert!(writer.config().durable_write);
     assert_eq!(writer.config().max_memtable_size, builtin_size);
     writer.close().await.unwrap();

@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use futures::TryStreamExt;
-use lance::dataset::mem_wal::{DatasetMemWalExt, MemTableScanner, ShardWriterConfig};
+use lance::dataset::mem_wal::{DatasetMemWalExt, MemTableScanner, MemWalWriterBuilder};
 use lance::dataset::{Dataset, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_core::Result;
@@ -408,7 +408,12 @@ async fn build_seed_dataset(
     Ok(start.elapsed().as_secs_f64())
 }
 
-fn shard_writer_config(args: &Args, shard_id: Uuid, disable_auto_flush: bool) -> ShardWriterConfig {
+fn shard_writer_builder<'a>(
+    dataset: &'a Dataset,
+    args: &Args,
+    shard_id: Uuid,
+    disable_auto_flush: bool,
+) -> MemWalWriterBuilder<'a> {
     let max_rows = if disable_auto_flush {
         args.read_rows.saturating_mul(4).max(4_000_000)
     } else {
@@ -420,13 +425,14 @@ fn shard_writer_config(args: &Args, shard_id: Uuid, disable_auto_flush: bool) ->
             (args.max_memtable_size / 2048).clamp(args.batch_rows.max(1), 16_000_000)
         })
     };
-    ShardWriterConfig::new(shard_id)
+    dataset
+        .mem_wal_writer_builder(shard_id)
         .with_durable_write(args.mode.durable_write())
         .with_max_memtable_size(args.max_memtable_size)
         .with_max_unflushed_memtable_bytes(args.max_unflushed_memtable_bytes)
         .with_max_memtable_rows(max_rows)
         .with_max_memtable_batches(max_rows.div_ceil(args.batch_rows).saturating_add(64))
-        .with_max_wal_flush_interval(Duration::from_millis(args.max_wal_flush_interval_ms))
+        .with_max_wal_flush_interval(Some(Duration::from_millis(args.max_wal_flush_interval_ms)))
 }
 
 fn percentile(values: &[f64], pct: f64) -> f64 {
@@ -519,10 +525,7 @@ async fn run_write(args: &Args, uri: &str, corpus: &[String]) -> Result<serde_js
 
     let dataset = Dataset::open(uri).await?;
     let shard_id = Uuid::new_v4();
-    let config = shard_writer_config(args, shard_id, false);
-    let writer = dataset
-        .mem_wal_writer_builder(shard_id)
-        .with_full_config(config)
+    let writer = shard_writer_builder(&dataset, args, shard_id, false)
         .open()
         .await?;
 
@@ -637,10 +640,8 @@ async fn run_read(args: &Args, uri: &str, corpus: &[String]) -> Result<serde_jso
     // would query a partially-visible MemTable and report garbage. Both
     // are properties of ingestion, not of the read path, so forcing them
     // does not bias the latency/consistency measurement.
-    let config = shard_writer_config(args, shard_id, true).with_durable_write(true);
-    let writer = dataset
-        .mem_wal_writer_builder(shard_id)
-        .with_full_config(config)
+    let writer = shard_writer_builder(&dataset, args, shard_id, true)
+        .with_durable_write(true)
         .open()
         .await?;
 
