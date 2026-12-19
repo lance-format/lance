@@ -3,6 +3,8 @@
 
 use super::*;
 
+use lance_io::object_store::ObjectStoreProvider;
+
 mod table_stats;
 mod transaction_lookup;
 
@@ -689,6 +691,265 @@ async fn test_drop_table() {
 
     // Verify it no longer exists
     assert!(namespace.table_exists(exists_request).await.is_err());
+}
+
+/// The namespace must find a table under the directory the writer created,
+/// whether the store keeps the name as written (local) or percent-encodes it
+/// (in-memory).
+#[rstest]
+#[case::non_ascii("caf\u{e9}")]
+#[case::bracket("t[1]")]
+#[case::tilde("a~b")]
+#[tokio::test]
+async fn test_table_name_with_path_escaped_characters(
+    #[case] table_name: &str,
+    #[values(false, true)] manifest_enabled: bool,
+    #[values(false, true)] in_memory: bool,
+) {
+    let temp_dir = TempStdDir::default();
+    let root = if in_memory {
+        "memory:///catalog"
+    } else {
+        temp_dir.to_str().unwrap()
+    };
+    let namespace = DirectoryNamespaceBuilder::new(root)
+        .session(Arc::new(Session::default()))
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+    let id = Some(vec![table_name.to_string()]);
+
+    let mut create_request = CreateTableRequest::new();
+    create_request.id = id.clone();
+    namespace
+        .create_table(
+            create_request,
+            bytes::Bytes::from(create_non_empty_test_ipc_data()),
+        )
+        .await
+        .unwrap();
+    if !in_memory {
+        assert!(temp_dir.join(format!("{table_name}.lance")).is_dir());
+    }
+
+    let mut describe_request = DescribeTableRequest::new();
+    describe_request.id = id.clone();
+    let location = namespace
+        .describe_table(describe_request)
+        .await
+        .unwrap()
+        .location
+        .unwrap();
+    let dataset = namespace
+        .configured_builder(&location)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+
+    let mut exists_request = TableExistsRequest::new();
+    exists_request.id = id.clone();
+    namespace
+        .table_exists(exists_request.clone())
+        .await
+        .unwrap();
+
+    // A listing reports the directory name as the store keeps it, which is the
+    // raw name on a local store and percent-encoded in memory.
+    let table_dir = namespace.table_path(table_name);
+    let listed_name = table_dir
+        .filename()
+        .unwrap()
+        .strip_suffix(".lance")
+        .unwrap()
+        .to_string();
+    assert_eq!(listed_name == table_name, !in_memory);
+    let mut list_request = ListTablesRequest::new();
+    list_request.id = Some(vec![]);
+    let tables = namespace.list_tables(list_request).await.unwrap().tables;
+    assert_eq!(tables, vec![listed_name]);
+
+    let mut drop_request = DropTableRequest::new();
+    drop_request.id = id;
+    namespace.drop_table(drop_request).await.unwrap();
+    // With a manifest, the drop deletes the directory at `join_location`, which
+    // keeps the raw name and so misses the percent-encoded in-memory directory
+    // (as on main). Directory listing then still finds that directory.
+    if !(in_memory && manifest_enabled) {
+        assert!(namespace.table_exists(exists_request).await.is_err());
+    }
+    if !in_memory {
+        assert!(!temp_dir.join(format!("{table_name}.lance")).exists());
+    }
+}
+
+/// Releases before the provider-derived table path wrote the markers of `t[1]`
+/// to `t%5B1%5D.lance`. A table declared there before an upgrade must stay
+/// declared: it exists, cannot be declared again, and is gone after a drop,
+/// which leaves other files under the legacy name alone. With only the marker
+/// there, as 15.0.0 leaves it, the drop leaves an empty directory that must not
+/// be listed as a table.
+#[rstest]
+#[case::marker_only(false)]
+#[case::with_other_files(true)]
+#[tokio::test]
+async fn test_table_declared_by_an_earlier_release_stays_declared(#[case] other_files: bool) {
+    let temp_dir = TempStdDir::default();
+    let legacy_dir = temp_dir.join("t%5B1%5D.lance");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join(".lance-reserved"), b"").unwrap();
+    if other_files {
+        std::fs::write(legacy_dir.join("sentinel"), b"keep").unwrap();
+    }
+
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .session(Arc::new(Session::default()))
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    let id = Some(vec!["t[1]".to_string()]);
+
+    let mut exists_request = TableExistsRequest::new();
+    exists_request.id = id.clone();
+    namespace
+        .table_exists(exists_request.clone())
+        .await
+        .unwrap();
+
+    let mut declare_request = DeclareTableRequest::new();
+    declare_request.id = id.clone();
+    let msg = namespace
+        .declare_table(declare_request)
+        .await
+        .expect_err("a table declared by an earlier release must not be declared again")
+        .to_string();
+    assert!(msg.contains("already exists"), "{msg}");
+    assert!(!temp_dir.join("t[1].lance").exists());
+
+    let mut drop_request = DropTableRequest::new();
+    drop_request.id = id;
+    namespace.drop_table(drop_request).await.unwrap();
+    assert!(namespace.table_exists(exists_request).await.is_err());
+    assert!(!legacy_dir.join(".lance-reserved").exists());
+
+    let mut list_request = ListTablesRequest::new();
+    list_request.id = Some(vec![]);
+    let tables = namespace.list_tables(list_request).await.unwrap().tables;
+    if other_files {
+        assert_eq!(std::fs::read(legacy_dir.join("sentinel")).unwrap(), b"keep");
+        assert_eq!(tables, vec!["t%5B1%5D".to_string()]);
+    } else {
+        assert!(tables.is_empty(), "{tables:?}");
+    }
+}
+
+/// A relative root resolves against the current directory each time it is
+/// read. Pointing `root` at another relative path after the build stands in
+/// for a change of directory: a table's path, which drop deletes, must stay
+/// under the base path captured when the namespace was built.
+#[rstest]
+#[case::local(false, "t[1].lance")]
+#[case::in_memory(true, "t%5B1%5D.lance")]
+#[tokio::test]
+async fn test_table_path_stays_under_build_time_base_path(
+    #[case] in_memory: bool,
+    #[case] expected_dir: &str,
+) {
+    let temp_dir = TempStdDir::default();
+    let root = if in_memory {
+        "memory:///catalog"
+    } else {
+        temp_dir.to_str().unwrap()
+    };
+    let mut namespace = DirectoryNamespaceBuilder::new(root)
+        .session(Arc::new(Session::default()))
+        .build()
+        .await
+        .unwrap();
+    let base_path = namespace.base_path.clone();
+    namespace.root = if in_memory {
+        "memory:///elsewhere".to_string()
+    } else {
+        "elsewhere/catalog".to_string()
+    };
+
+    assert_eq!(
+        namespace.table_path("t[1]"),
+        Path::parse(format!("{base_path}/{expected_dir}")).unwrap()
+    );
+}
+
+/// Moves the working directory the first time a path is extracted, the way
+/// another thread's `chdir` could land between two resolutions of a relative
+/// root.
+#[derive(Debug)]
+struct ChdirOnFirstExtractProvider {
+    next_dir: std::path::PathBuf,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ObjectStoreProvider for ChdirOnFirstExtractProvider {
+    async fn new_store(&self, url: Url, params: &ObjectStoreParams) -> Result<ObjectStore> {
+        ObjectStoreProvider::new_store(&FileStoreProvider, url, params).await
+    }
+
+    fn extract_path(&self, url: &Url) -> Result<Path> {
+        let path = ObjectStoreProvider::extract_path(&FileStoreProvider, url)?;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            std::env::set_current_dir(&self.next_dir).unwrap();
+        }
+        Ok(path)
+    }
+}
+
+/// A change of directory while a table path is derived must not mix two roots:
+/// with a relative root `db` built in `a`, resolving the table under `a/db/nested`
+/// would still match the root prefix and drop `a/db/nested/db/t.lance`.
+#[tokio::test]
+async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
+    struct RestoreDir(std::path::PathBuf);
+    impl Drop for RestoreDir {
+        fn drop(&mut self) {
+            std::env::set_current_dir(&self.0).unwrap();
+        }
+    }
+
+    let temp_dir = TempStdDir::default();
+    let first = temp_dir.join("a");
+    let second = first.join("db").join("nested");
+    for dir in [&first, &second] {
+        let sentinel = dir.join("db").join("t.lance").join("sentinel");
+        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        std::fs::write(sentinel, b"keep").unwrap();
+    }
+
+    // Restored before `temp_dir` is removed, since it is dropped first.
+    let _restore = RestoreDir(std::env::current_dir().unwrap());
+    std::env::set_current_dir(&first).unwrap();
+    let session = Arc::new(Session::default());
+    let namespace = DirectoryNamespaceBuilder::new("db")
+        .session(session.clone())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    session.store_registry().insert(
+        "file",
+        Arc::new(ChdirOnFirstExtractProvider {
+            next_dir: second.clone(),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        }),
+    );
+
+    let mut request = DropTableRequest::new();
+    request.id = Some(vec!["t".to_string()]);
+    namespace.drop_table(request).await.unwrap();
+
+    assert!(!first.join("db").join("t.lance").exists());
+    assert!(second.join("db").join("t.lance").join("sentinel").exists());
 }
 
 #[tokio::test]
