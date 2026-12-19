@@ -433,20 +433,26 @@ async fn index_replayed_batches(memtable: &MemTable) -> Result<()> {
 
 /// Flush a frozen replay memtable to a generation, with its indexes if any.
 /// `covered` becomes the generation's `replay_after_wal_entry_position`.
-async fn flush_replayed_memtable(
-    flusher: &MemTableFlusher,
-    memtable: &MemTable,
+///
+/// Type-erased via `Pin<Box<dyn Future + Send>>` so downstream crates (`pylance`)
+/// checking `ShardWriter::open: Send` do not recurse through `InsertBuilder` and
+/// `aws-sdk-dynamodb` future types (`E0275`).
+fn flush_replayed_memtable<'a>(
+    flusher: &'a MemTableFlusher,
+    memtable: &'a MemTable,
     epoch: u64,
     covered: u64,
     durable: usize,
-    index_specs: &[MemIndexSpec],
-) -> Result<()> {
-    index_replayed_batches(memtable).await?;
-    if index_specs.is_empty() {
-        flusher.flush(memtable, epoch, covered, durable).await?;
-    } else {
-        Box::pin(flusher.flush_with_indexes(memtable, epoch, index_specs, covered, durable))
-            .await?;
-    }
-    Ok(())
+    index_specs: &'a [MemIndexSpec],
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        index_replayed_batches(memtable).await?;
+        if index_specs.is_empty() {
+            flusher.flush(memtable, epoch, covered, durable).await?;
+        } else {
+            Box::pin(flusher.flush_with_indexes(memtable, epoch, index_specs, covered, durable))
+                .await?;
+        }
+        Ok(())
+    })
 }
