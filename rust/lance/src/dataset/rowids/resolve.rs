@@ -1083,7 +1083,9 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::dataset::rowids::{RowLineage, get_row_id_index, place_row_lineage};
+    use crate::dataset::rowids::{
+        RowLineage, get_row_id_index, place_row_lineage, row_ids_to_row_addrs,
+    };
     use crate::dataset::write::CommitBuilder;
     use crate::dataset::{DatasetRuntimeConfig, ProjectionRequest, WriteParams};
     use crate::session::Session;
@@ -2829,6 +2831,11 @@ mod tests {
 
         // Corrupt cross-fragment duplicate: both copies live -> Error::Internal.
         let dup = build_ds(false);
+        let err = row_ids_to_row_addrs(&dup, &[42, 42]).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Internal { .. }) && err.to_string().contains("multiple"),
+            "expected public lookup to reject two live copies, got {err:?}"
+        );
         let err = resolve_row_ids(&dup, &[42], true).await.unwrap_err();
         assert!(
             matches!(err, Error::Internal { .. })
@@ -2884,6 +2891,22 @@ mod tests {
         sf.deletion_file = Some(missing_del.clone());
         Arc::make_mut(&mut ds_valid_base.manifest).fragments = Arc::new(vec![sf.clone()]);
         Arc::make_mut(&mut ds_valid_base.manifest).next_row_id = 100;
+        assert_eq!(
+            row_ids_to_row_addrs(&ds_valid_base, &[50; 256])
+                .await
+                .unwrap(),
+            [None; 256]
+        );
+        // The bulk fallback reads all deletion metadata when building the complete index.
+        assert!(
+            row_ids_to_row_addrs(&ds_valid_base, &[50; 257])
+                .await
+                .is_err()
+        );
+        let err = row_ids_to_row_addrs(&ds_valid_base, &[5])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("_deletions"), "{err:?}");
         assert_eq!(
             resolve_row_ids(&ds_valid_base, &[50], true)
                 .await
