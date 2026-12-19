@@ -377,7 +377,7 @@ async fn test_wide_local_btree_search_and_lookup() -> Result<()> {
     // Lower only the child test's descriptor limit; sibling tests share this process.
     #[cfg(unix)]
     if std::env::var_os("LANCE_TEST_WIDE_BTREE_CHILD").is_none() {
-        const TEST: &str = "index::scalar_logical::tests::test_wide_local_btree_search_and_lookup";
+        const TEST: &str = "scalar_logical_tests::test_wide_local_btree_search_and_lookup";
         let output = std::process::Command::new("sh")
             .args([
                 "-c",
