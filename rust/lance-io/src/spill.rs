@@ -36,8 +36,12 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{self, Write};
 use std::ops::Range;
+#[cfg(all(unix, not(target_os = "linux")))]
+use std::os::unix::fs::FileExt;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,7 +49,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+#[cfg(target_os = "linux")]
+use bytes::BytesMut;
 use futures::{StreamExt, future::BoxFuture};
 use lance_core::deepsize::{Context as DeepSizeContext, DeepSizeOf};
 use lance_core::utils::io_stats::IoStatsRecorder;
@@ -889,10 +895,10 @@ struct LocalSpill {
 }
 
 impl LocalSpill {
-    async fn open_reader_inner(
+    async fn open_spill_reader(
         &self,
         #[allow(unused_variables)] disable_nowait: bool,
-    ) -> Result<Box<dyn Reader>> {
+    ) -> Result<SpillReader> {
         if !self.backing.finished.load(Ordering::Relaxed) {
             return Err(Error::invalid_input(
                 "spill reader requested before the writer was shut down",
@@ -904,7 +910,7 @@ impl LocalSpill {
         tokio::task::spawn_blocking(move || {
             let file = File::open(&backing.fs_path)?;
             let size = file.metadata()?.len();
-            Ok(Box::new(SpillReader {
+            Ok::<_, Error>(SpillReader {
                 file: Arc::new(SpillReadFile {
                     file: Arc::new(file),
                     _backing: backing,
@@ -913,7 +919,7 @@ impl LocalSpill {
                 }),
                 path,
                 size,
-            }) as Box<dyn Reader>)
+            })
         })
         .await?
     }
@@ -922,8 +928,64 @@ impl LocalSpill {
 #[async_trait]
 impl Spill for LocalSpill {
     async fn reader(&self) -> Result<Box<dyn Reader>> {
-        self.open_reader_inner(false).await
+        self.open_spill_reader(false)
+            .await
+            .map(|reader| Box::new(reader) as Box<dyn Reader>)
     }
+}
+
+/// Fills `buf` with `len` bytes read from `file` at `offset` without exposing
+/// uninitialized memory as a slice. The buffer length is only extended after
+/// every byte has been written by `pread`.
+#[cfg(target_os = "linux")]
+fn read_exact_at_uninit(
+    file: &File,
+    offset: u64,
+    len: usize,
+    buf: &mut BytesMut,
+) -> io::Result<()> {
+    debug_assert!(buf.is_empty() && buf.capacity() >= len);
+    if len == 0 {
+        return Ok(());
+    }
+    let mut filled = 0usize;
+    while filled < len {
+        let position = offset
+            .checked_add(filled as u64)
+            .and_then(|position| libc::off_t::try_from(position).ok())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "spill read offset overflow")
+            })?;
+        let remaining = len - filled;
+        let dst = buf.spare_capacity_mut()[filled..len]
+            .as_mut_ptr()
+            .cast::<libc::c_void>();
+        // SAFETY: `file` stays open for the call, `dst` points into the
+        // buffer's spare capacity for at least `remaining` bytes, and the
+        // buffer length stays 0 until the whole range is initialized.
+        let read = unsafe { libc::pread(file.as_raw_fd(), dst, remaining, position) };
+        if read < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "failed to fill whole buffer: read {filled} of {len} bytes at offset {offset}"
+                ),
+            ));
+        }
+        filled += read as usize;
+    }
+    debug_assert_eq!(filled, len);
+    // SAFETY: `filled == len`, and every byte in `0..len` was initialized by
+    // `pread` into the buffer's spare capacity.
+    unsafe { buf.set_len(len) };
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -982,22 +1044,40 @@ impl SpillReadFile {
             crate::local::join_local_io(tokio::task::spawn_blocking(move || {
                 // Keep both the file and quota in the blocking closure, whose
                 // lifetime can exceed the future awaiting its result.
-                let mut buf = BytesMut::with_capacity(len);
-                // SAFETY: `buf` has capacity for `len` bytes and `read_exact_at`
-                // initializes all of them before the buffer is exposed. On error
-                // the buffer is dropped without reading its contents.
-                unsafe { buf.set_len(len) };
-                let start = Instant::now();
-                #[cfg(unix)]
-                let result = self.file.read_exact_at(buf.as_mut(), range.start);
+                #[cfg(target_os = "linux")]
+                {
+                    let mut buf = BytesMut::with_capacity(len);
+                    let start = Instant::now();
+                    let result = read_exact_at_uninit(&self.file, range.start, len, &mut buf);
+                    let elapsed = start.elapsed();
+                    self.record_read_time(elapsed);
+                    result?;
+                    self.record_read_bytes(len);
+                    Ok(buf.freeze())
+                }
+                #[cfg(all(unix, not(target_os = "linux")))]
+                {
+                    let mut bytes = vec![0; len];
+                    let start = Instant::now();
+                    let result = self.file.read_exact_at(&mut bytes, range.start);
+                    let elapsed = start.elapsed();
+                    self.record_read_time(elapsed);
+                    result?;
+                    self.record_read_bytes(len);
+                    Ok(Bytes::from(bytes))
+                }
                 #[cfg(windows)]
-                let result =
-                    crate::local::read_exact_at(self.file.clone(), buf.as_mut(), range.start);
-                let elapsed = start.elapsed();
-                self.record_read_time(elapsed);
-                result?;
-                self.record_read_bytes(len);
-                Ok(buf.freeze())
+                {
+                    let mut bytes = vec![0; len];
+                    let start = Instant::now();
+                    let result =
+                        crate::local::read_exact_at(self.file.clone(), &mut bytes, range.start);
+                    let elapsed = start.elapsed();
+                    self.record_read_time(elapsed);
+                    result?;
+                    self.record_read_bytes(len);
+                    Ok(Bytes::from(bytes))
+                }
             }))
             .await
         })
@@ -1792,7 +1872,7 @@ mod tests {
             finish_writer(writer, &[0; 100]).await.unwrap();
             // Disable the RWF_NOWAIT probe so this freshly written, page-cache
             // hot file deterministically queues on the blocked worker.
-            let reader = spill.open_reader_inner(true).await.unwrap();
+            let reader: Box<dyn Reader> = Box::new(spill.open_spill_reader(true).await.unwrap());
             let (release, wait) = std::sync::mpsc::channel();
             let (started, ready) = tokio::sync::oneshot::channel();
             let blocker = tokio::task::spawn_blocking(move || {
@@ -2023,16 +2103,23 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let store = LocalSpillStore::new().unwrap();
-            let (writer, spill) = store.new_spill().await.unwrap();
+            let (writer, spill) = store.new_spill_inner().await.unwrap();
             let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
             finish_writer(writer, &data).await.unwrap();
-            let reader: Arc<dyn Reader> = spill.reader().await.unwrap().into();
+            let reader = Arc::new(spill.open_spill_reader(false).await.unwrap());
 
             // Warm the probe state and confirm RWF_NOWAIT is usable here.
-            let probe = reader
-                .try_get_range_sync(0..16)
-                .expect("RWF_NOWAIT should serve a warm page-cache read")
-                .unwrap();
+            let probe = match reader.try_get_range_sync(0..16) {
+                Some(Ok(bytes)) => bytes,
+                Some(Err(err)) => panic!("warm page-cache read failed: {err}"),
+                None => {
+                    assert!(
+                        reader.file.nowait_unsupported.load(Ordering::Relaxed),
+                        "a cache-path miss must only happen when RWF_NOWAIT is unsupported"
+                    );
+                    return;
+                }
+            };
             assert_eq!(probe.as_ref(), &data[..16]);
             // A read extending past EOF is a cache-path miss, not a partial hit.
             let past_eof_start = data.len() as u64 - 50;
@@ -2080,7 +2167,8 @@ mod tests {
                     Arc::new(ObjectStore::memory()),
                     SchedulerConfig::default_for_testing(),
                 );
-                let file = scheduler.open_reader(reader.clone());
+                let dyn_reader: Arc<dyn Reader> = reader.clone();
+                let file = scheduler.open_reader(dyn_reader);
                 match file.submit_request_or_sync(vec![10..110], 0) {
                     SubmittedRequest::Ready(Ok(bufs), reservation) => {
                         assert_eq!(bufs.len(), 1);
@@ -2118,19 +2206,22 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let store = LocalSpillStore::new().unwrap();
-            let (writer, spill) = store.new_spill().await.unwrap();
+            let (writer, spill) = store.new_spill_inner().await.unwrap();
             let len = MAX_INLINE_NOWAIT_BYTES + 1;
             let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             finish_writer(writer, &data).await.unwrap();
-            let reader: Arc<dyn Reader> = spill.reader().await.unwrap().into();
+            let reader = Arc::new(spill.open_spill_reader(false).await.unwrap());
 
             // A range exactly at the cap is still eligible for the inline probe.
             let cap = MAX_INLINE_NOWAIT_BYTES;
-            let at_cap = reader
-                .try_get_range_sync(0..cap as u64)
-                .expect("range at the inline cap should still be probed")
-                .unwrap();
-            assert_eq!(at_cap.as_ref(), &data[..cap]);
+            match reader.try_get_range_sync(0..cap as u64) {
+                Some(Ok(at_cap)) => assert_eq!(at_cap.as_ref(), &data[..cap]),
+                Some(Err(err)) => panic!("range at the inline cap failed: {err}"),
+                None => assert!(
+                    reader.file.nowait_unsupported.load(Ordering::Relaxed),
+                    "a cache-path miss must only happen when RWF_NOWAIT is unsupported"
+                ),
+            }
 
             let before = store.metrics().snapshot();
             assert!(reader.try_get_range_sync(0..len as u64).is_none());
@@ -2175,7 +2266,7 @@ mod tests {
         finish_writer(writer, &data).await.unwrap();
         // Deterministically force the blocking fallback even though the file
         // was just written and is page-cache hot.
-        let reader = spill.open_reader_inner(true).await.unwrap();
+        let reader: Box<dyn Reader> = Box::new(spill.open_spill_reader(true).await.unwrap());
 
         assert!(reader.try_get_range_sync(0..100).is_none());
         let reversed_start = 10u64;
