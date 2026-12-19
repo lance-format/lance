@@ -1283,8 +1283,10 @@ class LanceDataset(pa.dataset.Dataset):
         """
         if self._default_scan_options is None:
             return self._ds.schema
-        else:
-            return self.scanner().projected_schema
+        if "scalar_index_policy" in self._default_scan_options:
+            # The view schema has no caller predicate to check for index coverage.
+            return self.scanner(scalar_index_policy="auto").projected_schema
+        return self.scanner().projected_schema
 
     @property
     def lance_schema(self) -> "LanceSchema":
@@ -2824,17 +2826,25 @@ class LanceDataset(pa.dataset.Dataset):
         return self.scanner(offset=start, limit=end - start, columns=columns).to_table()
 
     def count_rows(
-        self, filter: Optional[Union[str, Expression]] = None, **kwargs: Any
+        self,
+        filter: Optional[Union[str, Expression]] = None,
+        *,
+        scalar_index_policy: Optional[str] = None,
+        **kwargs: Any,
     ) -> int:
         """Count rows in the dataset matching the filter.
 
-        Arrow-filtered counts on ordinary scans ignore saved ``limit``,
-        ``offset``, and ``order_by``.
+        Ordinary scans with an Arrow filter or a scalar index policy ignore
+        saved ``limit``, ``offset``, and ``order_by``.
 
         Parameters
         ----------
         filter : str or pyarrow.compute.Expression, optional
             Count only rows matching this predicate.
+        scalar_index_policy : str, optional
+            Override the saved policy for this count. For example,
+            ``ds.count_rows(filter="id = 42", scalar_index_policy="require_full")``
+            requires full index coverage. See ``ScannerBuilder.scalar_index_policy``.
         **kwargs : dict, optional
             PyArrow scan tuning arguments are accepted for compatibility.
             To count rows in a selected fragment, use :meth:`LanceFragment.count_rows`.
@@ -2850,9 +2860,19 @@ class LanceDataset(pa.dataset.Dataset):
                 "LanceDataset.count_rows() does not support fragments. "
                 "Call LanceFragment.count_rows() on the selected fragments."
             )
-        if isinstance(filter, pa.compute.Expression):
-            # TODO: consolidate all to use scanner
-            scanner = self.scanner(columns=[], with_row_id=True, filter=filter)
+        # Native SQL counts create a fresh scanner without the saved scan scope.
+        defaults = self._default_scan_options or {}
+        if (
+            isinstance(filter, pa.compute.Expression)
+            or scalar_index_policy is not None
+            or (filter is not None and defaults.get("scalar_index_policy") is not None)
+        ):
+            scanner = self.scanner(
+                columns=[],
+                with_row_id=True,
+                filter=filter,
+                scalar_index_policy=scalar_index_policy,
+            )
             return _without_pagination_and_ordering(scanner).count_rows()
 
         return self._ds.count_rows(filter)

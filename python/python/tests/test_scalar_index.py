@@ -8973,6 +8973,14 @@ def test_require_full_scalar_index(tmp_path):
         pa.table({"id": [0, None, 2, 3]}), tmp_path, max_rows_per_file=2
     )
     ds.create_scalar_index("id", "BTREE")
+    defaults = {"scalar_index_policy": "require_full", "with_row_id": True}
+    saved = lance.dataset(tmp_path, default_scan_options=defaults)
+    covered = saved.scanner(filter="id IS NULL")
+    assert saved.schema.names == ["id", "_rowid"]
+    assert covered.dataset_schema == covered.to_table().schema
+    with pytest.raises(ValueError, match="require_full.*exact"):
+        saved.to_table()
+
     ds = lance.write_dataset(pa.table({"id": [4, None]}), ds, mode="append")
     opts = dict(filter="id IS NULL", scalar_index_policy="require_full")
     assert ds.to_table(filter="id IS NULL").num_rows == 2
@@ -9040,6 +9048,25 @@ def test_require_full_scalar_index_zonemap_nulls(tmp_path, bitmaps):
     else:
         with pytest.raises(ValueError, match="require_full.*exact"):
             strict.explain_plan()
+
+
+@pytest.mark.parametrize(
+    "predicate", ["id >= 0", pa.compute.field("id") >= 0], ids=["sql", "arrow"]
+)
+def test_require_full_scalar_index_count_rows(tmp_path, predicate):
+    ds = lance.write_dataset(pa.table({"id": [0, 1]}), tmp_path)
+    ds.create_scalar_index("id", "BTREE")
+    ds = lance.write_dataset(pa.table({"id": [2]}), ds, mode="append")
+    strict = {"scalar_index_policy": "require_full"}
+    saved = lance.dataset(tmp_path, default_scan_options=strict)
+    with pytest.raises(ValueError, match="require_full.*1 of 2 fragments"):
+        ds.count_rows(filter=predicate, **strict)
+    with pytest.raises(ValueError, match="require_full.*1 of 2 fragments"):
+        saved.count_rows(filter=predicate)
+    assert saved.count_rows(filter=predicate, scalar_index_policy="auto") == 3
+
+    empty = lance.dataset(tmp_path, default_scan_options={**strict, "fragments": []})
+    assert empty.count_rows(filter=predicate) == 0
 
 
 def test_scalar_index_policy_validation(ts_index_dataset):
