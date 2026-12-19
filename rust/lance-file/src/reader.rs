@@ -1214,7 +1214,7 @@ impl FileReader {
         }
 
         let mut offsets = Vec::with_capacity(footer.num_columns as usize);
-        for (col_idx, entry) in cmo_table.chunks_exact(16).enumerate() {
+        for (col_idx, entry) in cmo_table.as_chunks::<16>().0.iter().enumerate() {
             let position = LittleEndian::read_u64(&entry[..8]);
             let length = LittleEndian::read_u64(&entry[8..]);
             let end = position.checked_add(length).ok_or_else(|| {

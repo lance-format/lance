@@ -551,6 +551,118 @@ impl FullZipScheduler {
             .collect()
     }
 
+    /// Return coalesced repetition-index file byte ranges needed to bound `ranges`
+    /// without reading the entire page, or `None` when the whole data buffer is read.
+    #[doc(hidden)]
+    pub fn rep_index_prefetch_ranges(
+        buffers: &[(u64, u64)],
+        page_rows: u64,
+        ranges: &[Range<u64>],
+    ) -> Result<Option<Vec<Range<u64>>>> {
+        let invalid_page =
+            || Error::corrupt_file_named("variable_full_zip", "invalid flat page framing");
+        let _ = buffers.first().ok_or_else(invalid_page)?;
+        if ranges == [0..page_rows] {
+            return Ok(None);
+        }
+        let Some(&(index_start, index_size)) = buffers.get(1) else {
+            return Ok(None);
+        };
+        let entries = page_rows.checked_add(1).ok_or_else(invalid_page)?;
+        let width = index_size / entries;
+        if !matches!(width, 1 | 2 | 4 | 8) || index_size % entries != 0 {
+            return Err(invalid_page());
+        }
+        let mut out: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            if r.start >= r.end {
+                continue;
+            }
+            if r.end > page_rows {
+                return Err(invalid_page());
+            }
+            let start = index_start
+                .checked_add(r.start.checked_mul(width).ok_or_else(invalid_page)?)
+                .ok_or_else(invalid_page)?;
+            let end = index_start
+                .checked_add(
+                    r.end
+                        .checked_add(1)
+                        .and_then(|e| e.checked_mul(width))
+                        .ok_or_else(invalid_page)?,
+                )
+                .ok_or_else(invalid_page)?;
+            if let Some(prev) = out.last_mut()
+                && prev.end >= start
+            {
+                prev.end = prev.end.max(end);
+            } else {
+                out.push(start..end);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Return coalesced data-buffer file byte ranges for `ranges` using already-read
+    /// repetition-index slices, or the whole data buffer when `ranges` covers the page.
+    #[doc(hidden)]
+    pub fn value_prefetch_ranges(
+        buffers: &[(u64, u64)],
+        page_rows: u64,
+        ranges: &[Range<u64>],
+        read: impl Fn(Range<u64>) -> Result<Bytes>,
+    ) -> Result<Vec<Range<u64>>> {
+        let invalid_page =
+            || Error::corrupt_file_named("variable_full_zip", "invalid flat page framing");
+        let &(start, size) = buffers.first().ok_or_else(invalid_page)?;
+        let full_end = start.checked_add(size).ok_or_else(invalid_page)?;
+        if ranges == [0..page_rows] {
+            return Ok(vec![start..full_end]);
+        }
+        let Some(&(index_start, index_size)) = buffers.get(1) else {
+            return Ok(vec![start..full_end]);
+        };
+        let entries = page_rows.checked_add(1).ok_or_else(invalid_page)?;
+        let width = index_size / entries;
+        if !matches!(width, 1 | 2 | 4 | 8) || index_size % entries != 0 {
+            return Err(invalid_page());
+        }
+        let rep_index = FullZipRepIndexDetails {
+            buf_position: index_start,
+            bytes_per_value: width,
+        };
+        let non_empty: Vec<Range<u64>> =
+            ranges.iter().filter(|r| r.start < r.end).cloned().collect();
+        if non_empty.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pair_ranges = Self::compute_rep_index_ranges(&non_empty, &rep_index);
+        let pair_buffers = pair_ranges
+            .into_iter()
+            .map(|r| Ok(LanceBuffer::from_bytes(read(r)?, 1)))
+            .collect::<Result<Vec<_>>>()?;
+        let raw = Self::extract_byte_ranges_from_pairs(
+            LanceBuffer::concat(&pair_buffers),
+            width,
+            start,
+            size,
+        )?;
+        let mut coalesced: Vec<Range<u64>> = Vec::with_capacity(raw.len());
+        for next in raw {
+            if next.is_empty() {
+                continue;
+            }
+            if let Some(prev) = coalesced.last_mut()
+                && prev.end >= next.start
+            {
+                prev.end = prev.end.max(next.end);
+            } else {
+                coalesced.push(next);
+            }
+        }
+        Ok(coalesced)
+    }
+
     /// Splits `ranges` into the rows each task loads.
     ///
     /// A page larger than `split_threshold_bytes` is loaded about `load_bytes`
@@ -1846,7 +1958,7 @@ pub(super) fn inspect_fullzip_frames(
     layout: &metadata::FullZipLayout,
     buffers: &[(u64, u64)],
     page_rows: u64,
-    rows: Range<u64>,
+    ranges: &[Range<u64>],
     read: &impl Fn(Range<u64>) -> Result<Bytes>,
     mut visit: impl FnMut(&[u8]) -> Result<(u64, u64)>,
     check_caller: &impl Fn() -> Result<()>,
@@ -1870,83 +1982,126 @@ pub(super) fn inspect_fullzip_frames(
     let max_visible = max_visible_level(&meanings);
     let invalid_page =
         || Error::corrupt_file_named("variable_full_zip", "invalid flat page framing");
+    struct InspectionSlice<'a> {
+        data: Bytes,
+        expected_rows: u64,
+        filter_ranges: Option<&'a [Range<u64>]>,
+    }
+
     let &(start, size) = buffers.first().ok_or_else(invalid_page)?;
-    let (data, expected_rows, rows) = if rows == (0..page_rows) {
-        (read(start..start + size)?, page_rows, rows)
+    let slices: Vec<InspectionSlice<'_>> = if ranges == [0..page_rows] || buffers.get(1).is_none() {
+        vec![InspectionSlice {
+            data: read(start..start + size)?,
+            expected_rows: page_rows,
+            filter_ranges: Some(ranges),
+        }]
     } else if let Some(&(index_start, index_size)) = buffers.get(1) {
         let entries = page_rows.checked_add(1).ok_or_else(invalid_page)?;
         let width = index_size / entries;
         if !matches!(width, 1 | 2 | 4 | 8) || index_size % entries != 0 {
             return Err(invalid_page());
         }
-        let offsets = LanceBuffer::from_bytes(read(index_start..index_start + index_size)?, 1);
-        let [range] = FullZipScheduler::extract_byte_ranges_from_cached(
-            &offsets,
-            std::slice::from_ref(&rows),
+        let rep_index = FullZipRepIndexDetails {
+            buf_position: index_start,
+            bytes_per_value: width,
+        };
+        let non_empty: Vec<Range<u64>> =
+            ranges.iter().filter(|r| r.start < r.end).cloned().collect();
+        let pair_ranges = FullZipScheduler::compute_rep_index_ranges(&non_empty, &rep_index);
+        let pair_buffers = pair_ranges
+            .into_iter()
+            .map(|r| Ok(LanceBuffer::from_bytes(read(r)?, 1)))
+            .collect::<Result<Vec<_>>>()?;
+        let byte_ranges = FullZipScheduler::extract_byte_ranges_from_pairs(
+            LanceBuffer::concat(&pair_buffers),
             width,
             start,
             size,
-        )?
-        .try_into()
-        .map_err(|_| invalid_page())?;
-        let selected = rows.end - rows.start;
-        (read(range)?, selected, 0..selected)
+        )?;
+        non_empty
+            .into_iter()
+            .zip(byte_ranges)
+            .map(|(rows, byte_range)| {
+                Ok(InspectionSlice {
+                    data: read(byte_range)?,
+                    expected_rows: rows.end - rows.start,
+                    filter_ranges: None,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?
     } else {
-        (read(start..start + size)?, page_rows, rows)
+        unreachable!()
     };
-    let mut walk = |padded, measure| {
-        let mut data = data.as_ref();
-        let mut row = 0;
-        let mut decoded = 0u64;
-        let mut workspace = 0u64;
-        let mut rep = Vec::new();
-        let mut def = Vec::new();
-        while !data.is_empty() {
-            check_caller()?;
-            if row >= expected_rows || (padded && data[0] != 0) {
+
+    let mut total_decoded = 0u64;
+    let mut max_workspace = 0u64;
+    for InspectionSlice {
+        data,
+        expected_rows,
+        filter_ranges,
+    } in slices
+    {
+        let mut walk = |padded, measure| {
+            let mut data = data.as_ref();
+            let mut row = 0;
+            let mut decoded = 0u64;
+            let mut workspace = 0u64;
+            let mut rep = Vec::new();
+            let mut def = Vec::new();
+            while !data.is_empty() {
+                check_caller()?;
+                if row >= expected_rows || (padded && data[0] != 0) {
+                    return Err(invalid_page());
+                }
+                let (control_bytes, flags) = VariableFullZipDecoder::parse_control_word(
+                    &parser,
+                    data,
+                    0,
+                    max_visible,
+                    &mut rep,
+                    &mut def,
+                )?;
+                rep.clear();
+                def.clear();
+                data = &data[control_bytes + usize::from(padded)..];
+                if flags.is_visible && flags.is_valid_item {
+                    let length = VariableFullZipDecoder::parse_length(data, bits as u8)?;
+                    data = &data[bits as usize / 8..];
+                    let length = usize::try_from(length).map_err(|_| invalid_page())?;
+                    let value = data.get(..length).ok_or_else(invalid_page)?;
+                    data = &data[length..];
+                    let selected = match filter_ranges {
+                        Some(filter) => filter.iter().any(|r| r.contains(&row)),
+                        None => true,
+                    };
+                    if measure && selected {
+                        let (bytes, scratch) = visit(value)?;
+                        decoded = decoded.saturating_add(bytes);
+                        workspace = workspace.max(scratch);
+                    }
+                }
+                row += 1;
+            }
+            if row != expected_rows {
                 return Err(invalid_page());
             }
-            let (control_bytes, flags) = VariableFullZipDecoder::parse_control_word(
-                &parser,
-                data,
-                0,
-                max_visible,
-                &mut rep,
-                &mut def,
-            )?;
-            rep.clear();
-            def.clear();
-            data = &data[control_bytes + usize::from(padded)..];
-            if flags.is_visible && flags.is_valid_item {
-                let length = VariableFullZipDecoder::parse_length(data, bits as u8)?;
-                data = &data[bits as usize / 8..];
-                let length = usize::try_from(length).map_err(|_| invalid_page())?;
-                let value = data.get(..length).ok_or_else(invalid_page)?;
-                data = &data[length..];
-                if measure && rows.contains(&row) {
-                    let (bytes, scratch) = visit(value)?;
-                    decoded = decoded.saturating_add(bytes);
-                    workspace = workspace.max(scratch);
-                }
-            }
-            row += 1;
-        }
-        if row != expected_rows {
-            return Err(invalid_page());
-        }
-        Ok((decoded, workspace))
-    };
-    if matches!(parser, ControlWordParser::NIL) {
-        // A failed framing probe must not retry a budget or cancellation
-        // error raised by inspecting an actual value.
-        match walk(false, false) {
-            Ok(_) => walk(false, true),
-            Err(Error::CorruptFile { .. }) => walk(true, true),
-            Err(error) => Err(error),
-        }
-    } else {
-        walk(false, true)
+            Ok((decoded, workspace))
+        };
+        let (decoded, workspace) = if matches!(parser, ControlWordParser::NIL) {
+            // A failed framing probe must not retry a budget or cancellation
+            // error raised by inspecting an actual value.
+            match walk(false, false) {
+                Ok(_) => walk(false, true),
+                Err(Error::CorruptFile { .. }) => walk(true, true),
+                Err(error) => Err(error),
+            }?
+        } else {
+            walk(false, true)?
+        };
+        total_decoded = total_decoded.saturating_add(decoded);
+        max_workspace = max_workspace.max(workspace);
     }
+    Ok((total_decoded, max_workspace))
 }
 
 impl VariableFullZipDecoder {

@@ -63,6 +63,7 @@ pub(super) fn index_schema_workspace(wire: &[u8]) -> Result<u64> {
     // vectors can coexist. Child/root Vec allocations can use four slots per
     // element when reserved from empty. Include traversal and child rosters
     // and two field copies when constructing the reader's base projection.
+    #[allow(clippy::manual_bits)]
     let arena_per_field = (7 * size_of::<Field>()
         + size_of::<Option<Field>>()
         + size_of::<Vec<usize>>()

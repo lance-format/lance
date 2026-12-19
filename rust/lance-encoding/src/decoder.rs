@@ -539,7 +539,9 @@ impl PageEncoding {
 }
 
 #[doc(hidden)]
-pub use crate::encodings::logical::primitive::bounded_count::bounded_page_decode_bytes;
+pub use crate::encodings::logical::primitive::bounded_count::{
+    bounded_page_decode_bytes, bounded_page_ranges_decode_bytes,
+};
 
 /// Metadata describing a page in a file
 ///

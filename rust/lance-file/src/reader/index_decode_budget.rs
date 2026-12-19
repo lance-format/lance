@@ -1,24 +1,243 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use arrow_schema::DataType;
-use lance_core::{Error, Result};
+use bytes::Bytes;
+use futures::{FutureExt, future::BoxFuture};
+use lance_core::{
+    Error, Result, cache::LanceCache, utils::io_stats::IoStatsRecorder,
+    utils::request_planner::RequestPlanner,
+};
 use lance_encoding::{
-    decoder::{PageEncoding, PageInfo, bounded_page_decode_bytes},
+    EncodingsIo, SubmittedIoRequest,
+    decoder::{
+        PageEncoding, PageInfo, bounded_page_decode_bytes, bounded_page_ranges_decode_bytes,
+    },
+    encodings::logical::primitive::{FullZipScheduler, MiniBlockBuffers},
     format::metadata::{
         CompressiveEncoding, RepDefLayer, compressive_encoding::Compression,
         full_zip_layout::Details, page_layout::Layout,
     },
 };
 
-use super::{FileReader, ReaderProjection};
+use super::{FileReader, ReaderProjection, StructuralPageSchedulerPool};
+use crate::version::ConcreteFileVersion;
+
+#[derive(Default)]
+struct PrefetchedBuffers {
+    entries: Vec<(Range<u64>, Bytes)>,
+    holds: Vec<Arc<dyn EncodingsIo>>,
+}
+
+impl PrefetchedBuffers {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn contains(&self, target: &Range<u64>) -> bool {
+        target.is_empty()
+            || self
+                .entries
+                .iter()
+                .any(|(stored, _)| target.start >= stored.start && target.end <= stored.end)
+    }
+
+    fn slice(&self, target: Range<u64>) -> Result<Bytes> {
+        if target.is_empty() {
+            return Ok(Bytes::new());
+        }
+        for (stored, bytes) in &self.entries {
+            if target.start >= stored.start && target.end <= stored.end {
+                let start = (target.start - stored.start) as usize;
+                let end = (target.end - stored.start) as usize;
+                return Ok(bytes.slice(start..end));
+            }
+        }
+        Err(Error::internal(format!(
+            "admitted index inspection requested unprefetched byte range {target:?}"
+        )))
+    }
+
+    fn into_io(self, inner: Arc<dyn EncodingsIo>) -> Arc<dyn EncodingsIo> {
+        Arc::new(PrefetchedRangesIo {
+            inner,
+            entries: self.entries.into(),
+            holds: self.holds.into(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct PrefetchedRangesIo {
+    inner: Arc<dyn EncodingsIo>,
+    entries: Arc<[(Range<u64>, Bytes)]>,
+    holds: Arc<[Arc<dyn EncodingsIo>]>,
+}
+
+impl std::fmt::Debug for PrefetchedRangesIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrefetchedRangesIo")
+            .field("inner", &self.inner)
+            .field("prefetched_ranges", &self.entries.len())
+            .finish()
+    }
+}
+
+impl PrefetchedRangesIo {
+    fn slice_cached(&self, target: &Range<u64>) -> Option<Bytes> {
+        if target.is_empty() {
+            return Some(Bytes::new());
+        }
+        for (stored, bytes) in self.entries.iter() {
+            if target.start >= stored.start && target.end <= stored.end {
+                let start = (target.start - stored.start) as usize;
+                let end = (target.end - stored.start) as usize;
+                return Some(bytes.slice(start..end));
+            }
+        }
+        None
+    }
+
+    fn rewrap(&self, inner: Arc<dyn EncodingsIo>) -> Arc<dyn EncodingsIo> {
+        Arc::new(Self {
+            inner,
+            entries: self.entries.clone(),
+            holds: self.holds.clone(),
+        })
+    }
+}
+
+impl EncodingsIo for PrefetchedRangesIo {
+    fn has_payload_read_budget(&self) -> bool {
+        self.inner.has_payload_read_budget()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        Some(Arc::new((
+            self.inner.decode_reservation(),
+            self.holds.clone(),
+        )))
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        Ok(self
+            .inner
+            .with_decode_budget(bytes)?
+            .map(|inner| self.rewrap(inner)))
+    }
+
+    fn scoped_io_stats(&self) -> Option<Arc<dyn IoStatsRecorder>> {
+        self.inner.scoped_io_stats()
+    }
+
+    fn submit_request_or_sync(&self, ranges: Vec<Range<u64>>, priority: u64) -> SubmittedIoRequest {
+        for range in &ranges {
+            if range.start > range.end {
+                return SubmittedIoRequest::Ready(
+                    Err(Error::invalid_input(format!(
+                        "Invalid read range {}..{}: start is after end",
+                        range.start, range.end
+                    ))),
+                    None,
+                );
+            }
+        }
+        let mut resolved = Vec::with_capacity(ranges.len());
+        for range in &ranges {
+            let Some(bytes) = self.slice_cached(range) else {
+                return SubmittedIoRequest::Pending(self.submit_request(ranges, priority));
+            };
+            resolved.push(bytes);
+        }
+        SubmittedIoRequest::Ready(Ok(resolved), self.decode_reservation())
+    }
+
+    fn submit_request(
+        &self,
+        ranges: Vec<Range<u64>>,
+        priority: u64,
+    ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+        let mut results = vec![Bytes::new(); ranges.len()];
+        let mut miss_indices = Vec::new();
+        let mut miss_ranges = Vec::new();
+        for (idx, range) in ranges.into_iter().enumerate() {
+            if range.start > range.end {
+                return std::future::ready(Err(Error::invalid_input(format!(
+                    "Invalid read range {}..{}: start is after end",
+                    range.start, range.end
+                ))))
+                .boxed();
+            }
+            if let Some(bytes) = self.slice_cached(&range) {
+                results[idx] = bytes;
+            } else {
+                miss_indices.push(idx);
+                miss_ranges.push(range);
+            }
+        }
+        if miss_ranges.is_empty() {
+            return std::future::ready(Ok(results)).boxed();
+        }
+        let inner = self.inner.clone();
+        async move {
+            let fetched = inner.submit_request(miss_ranges, priority).await?;
+            for (idx, bytes) in miss_indices.into_iter().zip(fetched) {
+                results[idx] = bytes;
+            }
+            Ok(results)
+        }
+        .boxed()
+    }
+
+    fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.inner
+            .with_bypass_backpressure()
+            .map(|inner| self.rewrap(inner))
+    }
+
+    fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Option<Arc<dyn EncodingsIo>> {
+        self.inner
+            .with_io_stats(stats)
+            .map(|inner| self.rewrap(inner))
+    }
+
+    fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
+        self.inner
+            .with_coalesce_gap(gap)
+            .map(|inner| self.rewrap(inner))
+    }
+
+    fn with_request_planner(&self, planner: Arc<RequestPlanner>) -> Option<Arc<dyn EncodingsIo>> {
+        self.inner
+            .with_request_planner(planner)
+            .map(|inner| self.rewrap(inner))
+    }
+
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.inner
+            .with_cloud_burst_coalescing()
+            .map(|inner| self.rewrap(inner))
+    }
+
+    fn io_buffer_size(&self) -> Option<u64> {
+        self.inner.io_buffer_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.inner.max_single_prefetch_size()
+    }
+
+    fn coalesce_gap(&self) -> u64 {
+        self.inner.coalesce_gap()
+    }
+}
 
 impl FileReader {
     /// Admit supported scalar, binary, or one-level list index pages before decoding.
     #[doc(hidden)]
-    pub fn admit_flat_index_ranges(
+    pub async fn admit_flat_index_ranges(
         &self,
         ranges: &[Range<usize>],
         projection: &ReaderProjection,
@@ -27,6 +246,12 @@ impl FileReader {
             || self.core.scheduler.decode_reservation().is_some()
         {
             return Ok(None);
+        }
+        if matches!(
+            self.version(),
+            ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
+        ) {
+            return Err(unsupported_layout());
         }
         let fields = &projection.schema.fields;
         if fields.len() != projection.column_indices.len() {
@@ -55,6 +280,24 @@ impl FileReader {
             .map(|range| range.end as u64)
             .max()
             .unwrap_or(0);
+        let mut coalesced_ranges: Vec<Range<u64>> = ranges
+            .iter()
+            .filter(|r| !r.is_empty())
+            .map(|r| r.start as u64..r.end as u64)
+            .collect();
+        coalesced_ranges.sort_by_key(|r| r.start);
+        let mut disjoint_ranges: Vec<Range<u64>> = Vec::with_capacity(coalesced_ranges.len());
+        for next in coalesced_ranges {
+            if let Some(prev) = disjoint_ranges.last_mut()
+                && prev.end >= next.start
+            {
+                prev.end = prev.end.max(next.end);
+            } else {
+                disjoint_ranges.push(next);
+            }
+        }
+
+        let mut prefetched = PrefetchedBuffers::default();
         for (field, &physical) in fields.iter().zip(&projection.column_indices) {
             let (leaf, list) = match (field.logical_type.as_str(), field.children.as_slice()) {
                 ("list" | "large_list", [leaf]) if leaf.children.is_empty() => (leaf, true),
@@ -79,13 +322,33 @@ impl FileReader {
                 let end = start
                     .checked_add(page.num_rows)
                     .ok_or_else(unsupported_layout)?;
-                if ranges.iter().any(|range| {
-                    !range.is_empty() && (range.start as u64) < end && start < range.end as u64
-                }) {
+                let page_ranges: Vec<Range<u64>> = disjoint_ranges
+                    .iter()
+                    .filter_map(|range| {
+                        let lo = range.start.max(start);
+                        let hi = range.end.min(end);
+                        (lo < hi).then_some((lo - start)..(hi - start))
+                    })
+                    .collect();
+                if !page_ranges.is_empty() {
+                    let page_selected_rows = ranges.iter().fold(0u64, |sum, range| {
+                        let lo = (range.start as u64).max(start);
+                        let hi = (range.end as u64).min(end);
+                        sum.saturating_add(hi.saturating_sub(lo))
+                    });
                     let bytes = if list {
                         list_page_workspace(page, &data_type)?
+                    } else if let Some(plain_bytes) = try_plain_page_workspace(page, &data_type)? {
+                        plain_bytes
                     } else {
-                        page_workspace(page, &data_type)?
+                        self.admit_compressed_flat_page(
+                            page,
+                            &data_type,
+                            &page_ranges,
+                            page_selected_rows,
+                            &mut prefetched,
+                        )
+                        .await?
                     };
                     workspace = workspace
                         .checked_add(bytes)
@@ -100,14 +363,364 @@ impl FileReader {
                 return Err(Error::invalid_input("flat index read exceeds the column"));
             }
         }
-        let reader = self
+        let mut reader = self
             .with_decode_budget(workspace)?
             .ok_or_else(unsupported_layout)?;
+        if !prefetched.is_empty() {
+            let no_cache = Arc::new(LanceCache::no_cache());
+            reader.core.cache = no_cache.clone();
+            reader.core.options.decoder_config.cache_repetition_index = false;
+            reader.core.page_pool = Arc::new(
+                StructuralPageSchedulerPool::new_with_file_scoped_cache(no_cache),
+            );
+            let scheduler = prefetched.into_io(reader.core.scheduler.clone());
+            reader = reader.with_scheduler(scheduler);
+        }
         Ok(Some(reader))
+    }
+
+    async fn prefetch_admitted_ranges(
+        &self,
+        prefetched: &mut PrefetchedBuffers,
+        ranges: &[Range<u64>],
+        priority: u64,
+    ) -> Result<()> {
+        let mut needed: Vec<Range<u64>> = ranges
+            .iter()
+            .filter(|r| !prefetched.contains(r))
+            .cloned()
+            .collect();
+        if needed.is_empty() {
+            return Ok(());
+        }
+        needed.sort_by_key(|r| r.start);
+        let mut to_fetch: Vec<Range<u64>> = Vec::with_capacity(needed.len());
+        for next in needed {
+            if let Some(prev) = to_fetch.last_mut()
+                && prev.end >= next.start
+            {
+                prev.end = prev.end.max(next.end);
+            } else {
+                to_fetch.push(next);
+            }
+        }
+        let total_bytes = to_fetch
+            .iter()
+            .try_fold(0u64, |acc, r| acc.checked_add(r.end - r.start))
+            .ok_or_else(unsupported_layout)?;
+        let hold = self
+            .core
+            .scheduler
+            .with_decode_budget(total_bytes)?
+            .ok_or_else(unsupported_layout)?;
+        let buffers = self
+            .core
+            .scheduler
+            .submit_request(to_fetch.clone(), priority)
+            .await?;
+        if buffers.len() != to_fetch.len() {
+            return Err(Error::internal(
+                "admitted index range read returned mismatched buffer count",
+            ));
+        }
+        for (range, bytes) in to_fetch.into_iter().zip(buffers) {
+            if bytes.len() as u64 != range.end - range.start {
+                return Err(Error::corrupt_file_named(
+                    "index_page",
+                    "short read during admitted index inspection",
+                ));
+            }
+            prefetched.entries.push((range, bytes));
+        }
+        prefetched.holds.push(hold);
+        Ok(())
+    }
+
+    async fn admit_compressed_flat_page(
+        &self,
+        page: &PageInfo,
+        data_type: &DataType,
+        page_ranges: &[Range<u64>],
+        page_selected_rows: u64,
+        prefetched: &mut PrefetchedBuffers,
+    ) -> Result<u64> {
+        let PageEncoding::Structural(layout) = &page.encoding else {
+            return Err(unsupported_layout());
+        };
+        let width = data_type.primitive_width();
+        let bits = width.map(|w| w as u64 * 8);
+        let all_valid = |layers: &[i32]| layers == [RepDefLayer::RepdefAllValidItem as i32];
+        match &layout.layout {
+            Some(Layout::MiniBlockLayout(layout))
+                if layout.num_items == page.num_rows
+                    && layout.rep_compression.is_none()
+                    && layout.def_compression.is_none()
+                    && layout.repetition_index_depth == 0
+                    && all_valid(&layout.layers) =>
+            {
+                let buffers = MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, layout)?;
+                if buffers.num_chunks() > page.num_rows {
+                    return Err(unsupported_layout());
+                }
+                let is_general_values = matches!(
+                    layout
+                        .value_compression
+                        .as_ref()
+                        .and_then(|codec| codec.compression.as_ref()),
+                    Some(Compression::General(_))
+                );
+                let is_dict_plain_indices = layout.dictionary.is_some()
+                    && layout
+                        .value_compression
+                        .as_ref()
+                        .is_some_and(|codec| miniblock_values(codec, Some(32), layout.num_buffers));
+                if !is_general_values && !is_dict_plain_indices {
+                    return Err(unsupported_layout());
+                }
+                if is_general_values {
+                    let (meta_start, meta_size) = buffers.chunk_metadata;
+                    let meta_end = meta_start
+                        .checked_add(meta_size)
+                        .ok_or_else(unsupported_layout)?;
+                    let mut init_ranges = vec![meta_start..meta_end];
+                    let dict_size = if let Some((d_start, d_size)) = buffers.dictionary {
+                        let d_end = d_start.checked_add(d_size).ok_or_else(unsupported_layout)?;
+                        init_ranges.push(d_start..d_end);
+                        d_size
+                    } else {
+                        0
+                    };
+                    self.prefetch_admitted_ranges(prefetched, &init_ranges, page.priority)
+                        .await?;
+                    let meta_bytes = prefetched.slice(meta_start..meta_end)?;
+                    let data_ranges =
+                        buffers.touched_data_ranges(layout, meta_bytes, page_ranges)?;
+                    self.prefetch_admitted_ranges(prefetched, &data_ranges, page.priority)
+                        .await?;
+                    let data_bytes = data_ranges
+                        .iter()
+                        .try_fold(0u64, |sum, r| sum.checked_add(r.end - r.start))
+                        .ok_or_else(unsupported_layout)?;
+                    let encoded = meta_size
+                        .checked_add(dict_size)
+                        .and_then(|sum| sum.checked_add(data_bytes))
+                        .ok_or_else(unsupported_layout)?;
+                    let codec_workspace =
+                        chunk_workspace(buffers.num_chunks()).ok_or_else(unsupported_layout)?;
+                    let (scratch, output) = self.measure_page_with_budget(
+                        data_type,
+                        page,
+                        page_ranges,
+                        encoded,
+                        prefetched,
+                    )?;
+                    scratch
+                        .checked_add(output)
+                        .and_then(|bytes| bytes.checked_add(codec_workspace))
+                        .ok_or_else(unsupported_layout)
+                } else {
+                    let (dict_start, dict_size) =
+                        buffers.dictionary.ok_or_else(unsupported_layout)?;
+                    let dict_end = dict_start
+                        .checked_add(dict_size)
+                        .ok_or_else(unsupported_layout)?;
+                    self.prefetch_admitted_ranges(
+                        prefetched,
+                        std::slice::from_ref(&(dict_start..dict_end)),
+                        page.priority,
+                    )
+                    .await?;
+                    let encoded = page
+                        .buffer_offsets_and_sizes
+                        .iter()
+                        .try_fold(0u64, |total, &(_, size)| {
+                            total.checked_add(size).ok_or_else(unsupported_layout)
+                        })?;
+                    let index_workspace = page
+                        .num_rows
+                        .checked_mul(std::mem::size_of::<u32>() as u64)
+                        .and_then(|bytes| bytes.checked_add(chunk_workspace(buffers.num_chunks())?))
+                        .ok_or_else(unsupported_layout)?;
+                    let bounded_rows = page_selected_rows.min(page.num_rows).max(1);
+                    let (scratch, output) = self.measure_page_with_budget(
+                        data_type,
+                        page,
+                        std::slice::from_ref(&(0..bounded_rows)),
+                        encoded,
+                        prefetched,
+                    )?;
+                    scratch
+                        .checked_add(output)
+                        .and_then(|bytes| bytes.checked_add(index_workspace))
+                        .ok_or_else(unsupported_layout)
+                }
+            }
+            Some(Layout::FullZipLayout(layout))
+                if layout.bits_rep == 0
+                    && layout.bits_def == 0
+                    && match (&layout.details, bits) {
+                        (Some(Details::BitsPerValue(actual)), Some(bits)) => {
+                            u64::from(*actual) == bits
+                        }
+                        (Some(Details::BitsPerOffset(32 | 64)), None) => true,
+                        _ => false,
+                    }
+                    && u64::from(layout.num_items) == page.num_rows
+                    && all_valid(&layout.layers)
+                    && matches!(
+                        layout
+                            .value_compression
+                            .as_ref()
+                            .and_then(|codec| codec.compression.as_ref()),
+                        Some(Compression::General(_))
+                    ) =>
+            {
+                let encoded = if let Some(rep_ranges) = FullZipScheduler::rep_index_prefetch_ranges(
+                    &page.buffer_offsets_and_sizes,
+                    page.num_rows,
+                    page_ranges,
+                )? {
+                    self.prefetch_admitted_ranges(prefetched, &rep_ranges, page.priority)
+                        .await?;
+                    let val_ranges = FullZipScheduler::value_prefetch_ranges(
+                        &page.buffer_offsets_and_sizes,
+                        page.num_rows,
+                        page_ranges,
+                        |r| prefetched.slice(r),
+                    )?;
+                    self.prefetch_admitted_ranges(prefetched, &val_ranges, page.priority)
+                        .await?;
+                    rep_ranges
+                        .iter()
+                        .chain(val_ranges.iter())
+                        .try_fold(0u64, |sum, r| sum.checked_add(r.end - r.start))
+                        .ok_or_else(unsupported_layout)?
+                } else {
+                    let &(start, size) = page
+                        .buffer_offsets_and_sizes
+                        .first()
+                        .ok_or_else(unsupported_layout)?;
+                    let end = start.checked_add(size).ok_or_else(unsupported_layout)?;
+                    self.prefetch_admitted_ranges(
+                        prefetched,
+                        std::slice::from_ref(&(start..end)),
+                        page.priority,
+                    )
+                    .await?;
+                    size
+                };
+                let (scratch, output) = self.measure_page_with_budget(
+                    data_type,
+                    page,
+                    page_ranges,
+                    encoded,
+                    prefetched,
+                )?;
+                scratch.checked_add(output).ok_or_else(unsupported_layout)
+            }
+            _ => Err(unsupported_layout()),
+        }
+    }
+
+    fn measure_page_with_budget(
+        &self,
+        data_type: &DataType,
+        page: &PageInfo,
+        page_ranges: &[Range<u64>],
+        encoded: u64,
+        prefetched: &PrefetchedBuffers,
+    ) -> Result<(u64, u64)> {
+        let row_bytes = data_type.primitive_width().map_or(24, |w| w as u64 + 1);
+        let base_workspace = page
+            .num_rows
+            .saturating_mul(row_bytes)
+            .saturating_mul(3)
+            .saturating_add(page.num_rows.saturating_mul(24))
+            .saturating_add(encoded.saturating_mul(2));
+        let mut prev_trial = 0u64;
+        let mut trial = base_workspace.max(1);
+        loop {
+            match self.core.scheduler.with_decode_budget(trial) {
+                Ok(Some(guard)) => {
+                    let measured = bounded_page_ranges_decode_bytes(
+                        data_type,
+                        page,
+                        page_ranges,
+                        encoded,
+                        trial,
+                        |range| prefetched.slice(range),
+                        || Ok(()),
+                    );
+                    drop(guard);
+                    match measured {
+                        Ok(bounds) => return Ok(bounds),
+                        Err(err)
+                            if is_inspection_budget_error(&err, trial) && trial < u64::MAX / 4 =>
+                        {
+                            prev_trial = trial;
+                            trial = trial.saturating_mul(4);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(None) => return Err(unsupported_layout()),
+                Err(pool_err) => {
+                    if prev_trial == 0 {
+                        return Err(pool_err);
+                    }
+                    let mut low = prev_trial;
+                    let mut high = trial;
+                    for _ in 0..10 {
+                        let mid = low + (high - low) / 2;
+                        if mid <= low {
+                            break;
+                        }
+                        match self.core.scheduler.with_decode_budget(mid) {
+                            Ok(Some(guard)) => {
+                                drop(guard);
+                                low = mid;
+                            }
+                            _ => high = mid,
+                        }
+                    }
+                    let Some(guard) = self.core.scheduler.with_decode_budget(low)? else {
+                        return Err(unsupported_layout());
+                    };
+                    let measured = bounded_page_ranges_decode_bytes(
+                        data_type,
+                        page,
+                        page_ranges,
+                        encoded,
+                        low,
+                        |range| prefetched.slice(range),
+                        || Ok(()),
+                    );
+                    drop(guard);
+                    return match measured {
+                        Ok(bounds) => Ok(bounds),
+                        Err(err) if is_inspection_budget_error(&err, low) => Err(pool_err),
+                        Err(err) => Err(err),
+                    };
+                }
+            }
+        }
     }
 }
 
-fn page_workspace(page: &PageInfo, data_type: &DataType) -> Result<u64> {
+fn is_inspection_budget_error(err: &Error, trial: u64) -> bool {
+    let Error::Backpressure { message, .. } = err else {
+        return false;
+    };
+    if message.contains(" bytes available") {
+        return true;
+    }
+    if trial < (130 << 20) && message.contains("Zstd") && message.contains("window") {
+        return true;
+    }
+    false
+}
+
+fn try_plain_page_workspace(page: &PageInfo, data_type: &DataType) -> Result<Option<u64>> {
     let PageEncoding::Structural(layout) = &page.encoding else {
         return Err(unsupported_layout());
     };
@@ -127,10 +740,7 @@ fn page_workspace(page: &PageInfo, data_type: &DataType) -> Result<u64> {
                     .as_ref()
                     .is_some_and(|codec| miniblock_values(codec, bits, layout.num_buffers)) =>
         {
-            let buffers = lance_encoding::encodings::logical::primitive::MiniBlockBuffers::try_new(
-                &page.buffer_offsets_and_sizes,
-                layout,
-            )?;
+            let buffers = MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, layout)?;
             if buffers.num_chunks() > page.num_rows {
                 return Err(unsupported_layout());
             }
@@ -178,7 +788,7 @@ fn page_workspace(page: &PageInfo, data_type: &DataType) -> Result<u64> {
         {
             0
         }
-        _ => return Err(unsupported_layout()),
+        _ => return Ok(None),
     };
 
     let encoded = page
@@ -199,10 +809,11 @@ fn page_workspace(page: &PageInfo, data_type: &DataType) -> Result<u64> {
         |_| Err(unsupported_layout()),
         || Ok(()),
     )?;
-    scratch
+    let total = scratch
         .checked_add(output)
         .and_then(|bytes| bytes.checked_add(codec_workspace))
-        .ok_or_else(unsupported_layout)
+        .ok_or_else(unsupported_layout)?;
+    Ok(Some(total))
 }
 
 fn list_page_workspace(page: &PageInfo, data_type: &DataType) -> Result<u64> {
@@ -227,10 +838,7 @@ fn list_page_workspace(page: &PageInfo, data_type: &DataType) -> Result<u64> {
                     miniblock_values(codec, width.map(|width| width * 8), layout.num_buffers)
                 }) =>
         {
-            let buffers = lance_encoding::encodings::logical::primitive::MiniBlockBuffers::try_new(
-                &page.buffer_offsets_and_sizes,
-                layout,
-            )?;
+            let buffers = MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, layout)?;
             if buffers.num_chunks() > layout.num_items {
                 return Err(unsupported_layout());
             }
@@ -347,4 +955,315 @@ fn plain_codec(codec: &CompressiveEncoding, bits: Option<u64>) -> bool {
 
 fn unsupported_layout() -> Error {
     Error::backpressure("cannot size the flat index page before decoding")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+
+    use arrow_array::{
+        ArrayRef, LargeBinaryArray, RecordBatch, RecordBatchIterator, UInt32Array, cast::AsArray,
+        types::UInt32Type,
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::TryStreamExt;
+    use lance_encoding::{
+        constants::{
+            COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+        },
+        decoder::{DecoderPlugins, FilterExpression},
+    };
+    use lance_io::{
+        ReadBatchParams,
+        scheduler::{PayloadReadBudget, ScanScheduler, SchedulerConfig},
+        utils::CachedFileSize,
+    };
+
+    use super::*;
+    use crate::{
+        reader::FileReaderOptions,
+        testing::{FsFixture, write_lance_file},
+        writer::FileWriterOptions,
+    };
+
+    #[derive(Debug)]
+    struct CountingBudget {
+        limit: u64,
+        used: Arc<AtomicU64>,
+    }
+
+    struct BudgetLease {
+        bytes: u64,
+        used: Arc<AtomicU64>,
+    }
+
+    impl Drop for BudgetLease {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+    }
+
+    impl CountingBudget {
+        fn new(limit: u64) -> Arc<Self> {
+            Arc::new(Self {
+                limit,
+                used: Arc::new(AtomicU64::new(0)),
+            })
+        }
+
+        fn used(&self) -> u64 {
+            self.used.load(Ordering::SeqCst)
+        }
+    }
+
+    impl PayloadReadBudget for CountingBudget {
+        fn reserve(&self, bytes: u64) -> Result<Box<dyn Send + Sync>> {
+            let mut cur = self.used.load(Ordering::SeqCst);
+            loop {
+                let next = cur
+                    .checked_add(bytes)
+                    .filter(|&next| next <= self.limit)
+                    .ok_or_else(|| Error::backpressure("test payload budget exhausted"))?;
+                match self
+                    .used
+                    .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+                {
+                    Ok(_) => {
+                        return Ok(Box::new(BudgetLease {
+                            bytes,
+                            used: self.used.clone(),
+                        }));
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn admits_dictionary_encoded_miniblock_uint32_index_page() {
+        let fs = FsFixture::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "_num_tokens",
+            DataType::UInt32,
+            false,
+        )]));
+        // Low cardinality (16 distinct values across 8192 rows) triggers V2.2
+        // MiniBlock dictionary encoding with LZ4 dictionary compression.
+        let values: Vec<u32> = (0..8192_u32).map(|i| 100 + (i % 16) * 7).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt32Array::from(values.clone())) as ArrayRef],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let budget = CountingBudget::new(8 << 20);
+        let scan = ScanScheduler::new(
+            fs.object_store.clone(),
+            SchedulerConfig::max_bandwidth(&fs.object_store),
+        );
+        let file = scan
+            .open_file_with_payload_read_budget(
+                &fs.tmp_path,
+                0,
+                &CachedFileSize::unknown(),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        let PageEncoding::Structural(layout) = &page.encoding else {
+            panic!("expected structural page");
+        };
+        let Some(Layout::MiniBlockLayout(mb)) = &layout.layout else {
+            panic!("expected miniblock page");
+        };
+        assert!(mb.dictionary.is_some(), "expected dictionary encoding");
+
+        let projection = ReaderProjection {
+            schema: reader.schema().clone(),
+            column_indices: vec![0],
+        };
+        let admitted = reader
+            .admit_flat_index_ranges(&[100..220], &projection)
+            .await
+            .unwrap()
+            .unwrap();
+        let batches: Vec<RecordBatch> = admitted
+            .read_stream_projected(
+                ReadBatchParams::Range(100..220),
+                120,
+                1,
+                projection.clone(),
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let col = batches[0].column(0).as_primitive::<UInt32Type>();
+        assert_eq!(col.values(), &values[100..220]);
+        drop(reader);
+        drop(admitted);
+        assert!(
+            budget.used() > 0,
+            "batch must retain decode reservation until drop"
+        );
+        drop(batches);
+        assert_eq!(budget.used(), 0);
+
+        // Verify tight budget opens metadata (~64 KiB) but refuses 8192-row decode before decoding.
+        let tight = CountingBudget::new(128 * 1024);
+        let tight_file = scan
+            .open_file_with_payload_read_budget(&fs.tmp_path, 0, &CachedFileSize::unknown(), tight)
+            .await
+            .unwrap();
+        let tight_reader = FileReader::try_open(
+            tight_file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tight_reader
+                .admit_flat_index_ranges(&[0..8192], &projection)
+                .await
+                .unwrap_err()
+                .is_backpressure()
+        );
+    }
+
+    #[tokio::test]
+    async fn admits_zstd_fullzip_large_binary_scattered_ranges_without_full_page_read() {
+        let fs = FsFixture::default();
+        let mut meta = HashMap::new();
+        meta.insert(
+            STRUCTURAL_ENCODING_META_KEY.to_owned(),
+            STRUCTURAL_ENCODING_FULLZIP.to_owned(),
+        );
+        meta.insert(COMPRESSION_META_KEY.to_owned(), "zstd".to_owned());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_compressed_position", DataType::LargeBinary, false).with_metadata(meta),
+        ]));
+        let payloads: Vec<Vec<u8>> = (0..64_u64)
+            .map(|row| {
+                let mut state = row.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+                (0..16 * 1024)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state as u8
+                    })
+                    .collect()
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(LargeBinaryArray::from_iter_values(&payloads)) as ArrayRef],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let budget = CountingBudget::new(8 << 20);
+        let scan = ScanScheduler::new(
+            fs.object_store.clone(),
+            SchedulerConfig::max_bandwidth(&fs.object_store),
+        );
+        let file = scan
+            .open_file_with_payload_read_budget(
+                &fs.tmp_path,
+                0,
+                &CachedFileSize::unknown(),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        let PageEncoding::Structural(layout) = &page.encoding else {
+            panic!("expected structural page");
+        };
+        assert!(matches!(layout.layout, Some(Layout::FullZipLayout(_))));
+
+        let before = scan.stats();
+        let projection = ReaderProjection {
+            schema: reader.schema().clone(),
+            column_indices: vec![0],
+        };
+        let admitted = reader
+            .admit_flat_index_ranges(&[5..6, 42..43], &projection)
+            .await
+            .unwrap()
+            .unwrap();
+        let sorted_ranges: Arc<[Range<u64>]> = Arc::from([5..6, 42..43]);
+        let batches: Vec<RecordBatch> = admitted
+            .read_stream_projected(
+                ReadBatchParams::Ranges(sorted_ranges),
+                2,
+                1,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let after = scan.stats();
+        // Ensure we read only the two selected rows' slices rather than all 64 rows.
+        let full_data_bytes = page.buffer_offsets_and_sizes[0].1;
+        assert!(
+            after.bytes_read - before.bytes_read < full_data_bytes / 4,
+            "expected selective range read, read {} of {} bytes",
+            after.bytes_read - before.bytes_read,
+            full_data_bytes
+        );
+        let col = batches[0].column(0).as_binary::<i64>();
+        assert_eq!(col.value(0), payloads[5].as_slice());
+        assert_eq!(col.value(1), payloads[42].as_slice());
+        drop((reader, admitted, batches));
+        assert_eq!(budget.used(), 0);
+    }
 }

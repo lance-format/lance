@@ -86,6 +86,41 @@ impl MiniBlockBuffers {
     pub fn num_chunks(&self) -> u64 {
         (self.chunk_metadata.1 / self.metadata_word_bytes).max(1)
     }
+
+    /// Return coalesced file byte ranges in `chunk_data` touched by `ranges`.
+    #[doc(hidden)]
+    pub fn touched_data_ranges(
+        &self,
+        layout: &metadata::MiniBlockLayout,
+        chunk_metadata: Bytes,
+        ranges: &[Range<u64>],
+    ) -> Result<Vec<Range<u64>>> {
+        let words = Words::from_bytes(chunk_metadata, layout.has_large_chunk)?;
+        let (data_start, data_size) = self.chunk_data;
+        let index = build_chunk_index(&words, layout.num_items, data_start, data_size, None)?;
+        let mut chunks = Vec::new();
+        for rows in ranges {
+            if rows.start < rows.end {
+                for chunk in index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1) {
+                    chunks.push(chunk);
+                }
+            }
+        }
+        chunks.sort_unstable();
+        chunks.dedup();
+        let mut byte_ranges: Vec<Range<u64>> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let next = index.byte_range(chunk);
+            if let Some(prev) = byte_ranges.last_mut()
+                && prev.end >= next.start
+            {
+                prev.end = prev.end.max(next.end);
+            } else {
+                byte_ranges.push(next);
+            }
+        }
+        Ok(byte_ranges)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -872,24 +907,35 @@ pub(super) fn build_chunk_index(
     Ok(MiniBlockChunkIndex::new(base, byte_starts, rows))
 }
 
-/// Visit the full first buffer of each mini-block touched by a flat range.
+/// Visit the full first buffer of each mini-block touched by flat row ranges.
 pub(in super::super) fn inspect_miniblock_frames(
     layout: &metadata::MiniBlockLayout,
     buffers: MiniBlockBuffers,
-    rows: Range<u64>,
+    ranges: &[Range<u64>],
     read: &impl Fn(Range<u64>) -> Result<Bytes>,
     mut visit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let (start, size) = buffers.chunk_metadata;
-    let words = Words::from_bytes(read(start..start + size)?, layout.has_large_chunk)?;
-    let (start, size) = buffers.chunk_data;
-    let data = LanceBuffer::from_bytes(read(start..start + size)?, 1);
-    let index = build_chunk_index(&words, layout.num_items, 0, size, None)?;
+    let (meta_start, meta_size) = buffers.chunk_metadata;
+    let words = Words::from_bytes(
+        read(meta_start..meta_start + meta_size)?,
+        layout.has_large_chunk,
+    )?;
+    let (data_start, data_size) = buffers.chunk_data;
+    let index = build_chunk_index(&words, layout.num_items, data_start, data_size, None)?;
 
-    for chunk in index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1) {
+    let mut chunks = Vec::new();
+    for rows in ranges {
+        if rows.start < rows.end {
+            for chunk in index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1) {
+                chunks.push(chunk);
+            }
+        }
+    }
+    chunks.sort_unstable();
+    chunks.dedup();
+    for chunk in chunks {
         let range = index.byte_range(chunk);
-        let buffer =
-            data.slice_with_length(range.start as usize, (range.end - range.start) as usize);
+        let buffer = LanceBuffer::from_bytes(read(range)?, 1);
         let sections = DecodeMiniBlockTask::split_miniblock_chunk(
             &buffer,
             layout.rep_compression.is_some(),
