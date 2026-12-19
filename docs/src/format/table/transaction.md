@@ -142,19 +142,19 @@ These operations conflict with delete but can be retried:
 - Rewrite (only if there are overlapping fragments)
 - DataReplacement (only if there are overlapping fragments)
 
-These operations conflict with delete but can potentially be rebased. The deletion
-masks from the two operations are merged. Overlapping rows are a retryable conflict
-unless both operations are Deletes that keep the fragment.
+These operations conflict with delete but can potentially be rebased. Two Deletes
+may merge their deletion vectors; overlapping rows are a retryable conflict for
+every other pair of operations.
 
-- Delete: when the concurrent operation is also a Delete and both keep the fragment,
-  the masks merge even when both delete the same rows. Deleting a row the other
-  operation already deleted is a no-op, so the merged deletion vector contains the
-  row once and the transaction commits without a retry. If either operation removes
-  the fragment outright, no deletion vector remains to merge and the conflict is
-  retryable.
-- Update: when the concurrent operation is an Update and both modified the same rows,
-  the conflict becomes a retryable conflict, because the update may have moved or
-  changed the rows the delete predicate selected on.
+- Delete: two Deletes that modify the same fragment may merge their deletion
+  vectors even when both delete the same rows. The merged vector must be the
+  union of the two, so each row appears once. A Delete keeps the fragment when the
+  fragment remains in the manifest with a deletion vector, even if that vector
+  covers every row. If the union covers every physical row, the rebased Delete may
+  remove the fragment. An implementation may return a retryable conflict instead.
+- Update: a Delete and an Update that modified the same rows must not merge. The
+  conflict is retryable, because the Update may have moved or changed the rows the
+  Delete predicate selected on.
 
 ### Overwrite
 
@@ -455,9 +455,11 @@ are rebaseable conflicts with Update:
 - Delete
 - Update
 
-When an Update overlaps another operation on the same rows, the conflict is
-retryable. Only a Delete rebasing over a Delete on a retained fragment merges
-overlapping rows; see [Delete Compatibility](#delete-compatibility).
+An Update must not merge with a concurrent Delete or Update that modified the same
+rows; the conflict is retryable. An Update writes the new version of each row it
+changes into a new fragment. Rebased over a Delete of that row, it would bring a
+deleted row back. Over another Update, the row would appear twice, once per Update.
+Two Deletes may merge; see [Delete Compatibility](#delete-compatibility).
 
 ### UpdateConfig
 
@@ -888,11 +890,9 @@ The `TransactionRebase` structure tracks the state necessary to rebase a transac
 When a concurrent transaction is detected, the rebase process:
 
 1. Compares fragment modifications to determine if there is overlap
-2. On overlapping rows, rejects the rebase unless both operations are Deletes that
-   keep the fragment: a Delete unions its affected rows into the deletion vector,
-   while an Update on either side compares `affected_rows` and retries. Removing the
-   fragment outright leaves no vector to merge and is retryable.
-3. Merges deletion vectors when both transactions delete rows from the same retained fragment, including rows both delete
+2. On overlapping rows, applies the [Delete Compatibility](#delete-compatibility) and
+   [Update Compatibility](#update-compatibility) rules
+3. Merges deletion vectors when both transactions delete rows from the same fragment, including rows both delete
 4. Accumulates fragment reuse index updates when concurrent Rewrites change fragment IDs
 5. Modifies the transaction if rebasable, or returns a retryable/incompatible conflict error
 
