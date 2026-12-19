@@ -1456,6 +1456,18 @@ mod tests {
         );
         let remapped = &dataset.load_indices_by_name("i_idx").await.unwrap()[0];
         assert_eq!(remapped.fragment_bitmap.as_ref(), Some(&indexed_fragments));
+        if index_type == IndexType::BloomFilter {
+            assert!(
+                crate::index::frag_reuse::open_row_id_remapping(
+                    &dataset,
+                    remapped,
+                    &NoOpMetricsCollector,
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
         let remapped_params = dataset
             .open_scalar_index("i", &remapped.uuid, &NoOpMetricsCollector)
             .await

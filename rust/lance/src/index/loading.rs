@@ -516,6 +516,26 @@ pub(crate) async fn find_frag_reuse_index_meta(dataset: &Dataset) -> Result<Opti
         .cloned())
 }
 
+/// Open a legacy fragment-reuse index from the caller's stored manifest entry.
+pub(super) async fn open_legacy_frag_reuse_index_from_metadata(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<CompactFragReuseIndex>> {
+    let identity = frag_reuse::v0_cache_identity(dataset, index);
+    let key = FragReuseIndexKey { uuid: &identity };
+    dataset
+        .index_cache
+        .get_or_insert_with_key(key, || async move {
+            let details = load_frag_reuse_index_details(dataset, index).await?;
+            let remapping = open_frag_reuse_index(index.uuid, details.as_ref()).await?;
+            info!(target: TRACE_IO_EVENTS, index_uuid=%index.uuid, r#type=IO_TYPE_OPEN_FRAG_REUSE);
+            metrics.record_index_load();
+            Ok(remapping)
+        })
+        .await
+}
+
 /// A trait for internal dataset utilities
 ///
 /// Internal use only. No API stability guarantees.
@@ -2508,27 +2528,9 @@ impl DatasetIndexInternalExt for Dataset {
                     ))),
                 };
             }
-            let frag_reuse_uuid = frag_reuse_index_meta.uuid;
-            let identity = frag_reuse::v0_cache_identity(self, &frag_reuse_index_meta);
-            let frag_reuse_key = FragReuseIndexKey { uuid: &identity };
-
-            let index = self
-                .index_cache
-                .get_or_insert_with_key(frag_reuse_key, || async move {
-                    let index_details =
-                        load_frag_reuse_index_details(self, &frag_reuse_index_meta).await?;
-                    let index =
-                        open_frag_reuse_index(frag_reuse_index_meta.uuid, index_details.as_ref())
-                            .await?;
-
-                    info!(target: TRACE_IO_EVENTS, index_uuid=%frag_reuse_uuid, r#type=IO_TYPE_OPEN_FRAG_REUSE);
-                    metrics.record_index_load();
-
-                    Ok(index)
-                })
-                .await?;
-
-            Ok(Some(index))
+            open_legacy_frag_reuse_index_from_metadata(self, &frag_reuse_index_meta, metrics)
+                .await
+                .map(Some)
         } else {
             Ok(None)
         }

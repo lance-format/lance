@@ -6,7 +6,7 @@ use crate::index::frag_reuse_reader::{CoverageMembership, SegmentOwnership, Segm
 use crate::index::frag_reuse_v0_cache::{
     V0HistoryDigests, V0HistoryDigestsKey, v0_segment_cache_id,
 };
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::loading::{DatasetIndexInternalExt, open_legacy_frag_reuse_index_from_metadata};
 use lance_core::Error;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::deepsize::DeepSizeOf;
@@ -17,12 +17,12 @@ use lance_index::frag_reuse::{
 #[cfg(test)]
 use lance_index::frag_reuse::{FragReuseGroup, FragReuseVersion};
 use lance_index::scalar::{BatchRowIdRemapper, MetricsCollector, RowIdRemapper};
-use lance_table::format::IndexMetadata;
 #[cfg(test)]
 use lance_table::format::pb::FragmentReuseIndexDetails;
 use lance_table::format::pb::fragment_reuse_index_details::{self as pb_fri};
 #[cfg(test)]
 use lance_table::format::pb::fragment_reuse_index_details::{Content, InlineContent};
+use lance_table::format::{IndexDetailsType, IndexMetadata};
 use lance_table_runtime::frag_reuse as table_fri;
 #[cfg(test)]
 use table_fri::{AddedRecords, encode_length_delimited_field, records_added_since};
@@ -1141,9 +1141,21 @@ pub(super) async fn open_row_id_remapping_from_metadata(
         index,
     )?;
     if fri.index_version == 0 {
-        let Some(legacy) = dataset.open_frag_reuse_index(metrics).await? else {
+        let legacy = open_legacy_frag_reuse_index_from_metadata(dataset, fri, metrics).await?;
+        // A cleared v0 history leaves its manifest entry in place. Bloom
+        // queries can use the physical summaries directly and keep the
+        // existing plain cache namespace when there is no remapping.
+        if purpose == OpenPurpose::Query
+            && staged.is_none()
+            && index.fragment_bitmap.is_some()
+            && legacy.details.versions.is_empty()
+            && legacy.is_empty()
+            && index.index_details.as_ref().is_some_and(|details| {
+                IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::BloomFilter)
+            })
+        {
             return Ok(None);
-        };
+        }
         let history = v0_cache_identity(dataset, fri);
         if let Some(SegmentRemappingPlan::V0Merge(physical)) = staged {
             return Ok(Some((
