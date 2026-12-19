@@ -47,8 +47,11 @@ class DatasetOptimizer:
         excluded_fragment_ids: Optional[list[int]] = None,
         data_storage_version: Optional[str] = None,
         max_data_files_per_fragment: Optional[int] = None,
+        reclaim_dead_columns: bool = False,
         scope: Optional[Literal["all", "rewrite_fragments", "repack_columns"]] = None,
         data_cache_bytes: Optional[int] = None,
+        commit_message: Optional[str] = None,
+        transaction_properties: Optional[dict[str, str]] = None,
     ) -> CompactionMetrics:
         """Compacts small files in the dataset, reducing total number of files.
 
@@ -194,13 +197,16 @@ class DatasetOptimizer:
             backfill adds one file per fragment. A repack rewrites only the
             columns that move and keeps rows, fragment ids and indices as they
             are. If not specified, uses the manifest config value, or no limit.
-            The file count is the only repack trigger.
+        reclaim_dead_columns: bool, default False
+            Repack one eligible V2 file per fragment that holds both live and
+            dead columns. Whole-fragment rewrites take precedence. Requires a
+            scope that allows repacks and a mode that allows re-encoding.
         scope: str, optional
             Which tasks to plan: ``"rewrite_fragments"`` only rewrites
             fragments, ``"repack_columns"`` only repacks columns, and
             ``"all"`` (the default) does both. ``"repack_columns"`` requires
-            ``max_data_files_per_fragment``, as an argument or from the table
-            config, and refuses the ``"force_binary_copy"`` mode. A run that
+            ``max_data_files_per_fragment`` or ``reclaim_dead_columns=True``
+            and refuses the ``"force_binary_copy"`` mode. A run that
             does both commits the rewrites and the repacks separately; if the
             repack commit fails, the rewrites stay committed and the dataset is
             left at their version, or at its previous version if another thread
@@ -213,6 +219,14 @@ class DatasetOptimizer:
             non-negative; zero is allowed. Does not affect binary copy or the
             input scanner's buffers.
             For example, ``compact_files(data_cache_bytes=4 * 1024 * 1024)``.
+        commit_message: str, optional
+            Message to store as ``__lance_commit_message`` in the transaction
+            properties of the compaction commit(s). If both ``commit_message``
+            and ``transaction_properties`` contain ``__lance_commit_message``,
+            ``commit_message`` takes precedence.
+        transaction_properties: dict[str, str], optional
+            Optional key-value pairs to store on the compaction transaction(s),
+            readable via :meth:`~lance.LanceDataset.read_transaction`.
 
         Returns
         -------
@@ -244,8 +258,11 @@ class DatasetOptimizer:
                 excluded_fragment_ids=excluded_fragment_ids,
                 data_storage_version=data_storage_version,
                 max_data_files_per_fragment=max_data_files_per_fragment,
+                reclaim_dead_columns=reclaim_dead_columns,
                 scope=scope,
                 data_cache_bytes=data_cache_bytes,
+                commit_message=commit_message,
+                transaction_properties=transaction_properties,
             ).items()
             if v is not None
         }
@@ -302,6 +319,9 @@ class DatasetOptimizer:
         max_rows_per_segment: Optional[int] = None,
         max_rows_to_consolidate: Optional[int] = None,
         segments_to_consolidate: Optional[Iterable[str | uuid.UUID]] = None,
+        max_rows_to_upgrade: Optional[int] = None,
+        commit_message: Optional[str] = None,
+        transaction_properties: Optional[dict[str, str]] = None,
     ) -> None:
         """Optimizes index performance.
 
@@ -383,6 +403,20 @@ class DatasetOptimizer:
             segments and splitting a selected segment larger than the limit.
             Cannot be combined with `max_rows_to_consolidate`, `retrain`,
             `num_indices_to_merge` or `enable_partition_rebalancing`.
+        max_rows_to_upgrade: optional, int, default None
+            Rebuild segments behind their type's current minor version from
+            their source rows, oldest first, within this budget of physical
+            rows per index; a segment over the remaining budget waits.
+            Only a dataset that tracks minor versions has segments behind (see
+            :py:meth:`lance.LanceDataset.start_tracking_index_minor_versions`).
+        commit_message: optional, str, default None
+            Optional commit message to store in the transaction properties as
+            ``__lance_commit_message``. If both ``commit_message`` and
+            ``transaction_properties`` specify ``__lance_commit_message``,
+            ``commit_message`` takes precedence.
+        transaction_properties: optional, dict[str, str], default None
+            Additional key-value pairs to store in the transaction properties
+            for the commit.
 
         See :py:class:`lance.optimize.OptimizeIndices` to run the same
         optimization as a plan whose tasks execute on several workers. Options
@@ -400,9 +434,12 @@ class DatasetOptimizer:
             max_rows_per_segment=max_rows_per_segment,
             max_rows_to_consolidate=max_rows_to_consolidate,
             segments_to_consolidate=segments_to_consolidate,
+            max_rows_to_upgrade=max_rows_to_upgrade,
+            commit_message=commit_message,
+            transaction_properties=transaction_properties,
         )
 
-    def cleanup_frag_reuse_index(self) -> None:
+    def cleanup_frag_reuse_index(self, *, commit_message: Optional[str] = None) -> None:
         """Prune obsolete generations from the fragment-reuse system index.
 
         Compaction with ``defer_index_remap=True`` records row-address
@@ -415,6 +452,11 @@ class DatasetOptimizer:
 
         This is a no-op if the dataset has no fragment-reuse index or if every
         recorded generation is still required by at least one index.
+
+        Parameters
+        ----------
+        commit_message: optional, str, default None
+            Optional commit message to store with the transaction metadata.
 
         Raises
         ------
@@ -445,7 +487,7 @@ class DatasetOptimizer:
         >>> ds.stats.index_stats("__lance_frag_reuse")["num_versions"]
         0
         """
-        self._dataset._ds.cleanup_frag_reuse_index()
+        self._dataset._ds.cleanup_frag_reuse_index(commit_message=commit_message)
 
     def enable_auto_cleanup(self, auto_cleanup_config: AutoCleanupConfig, **kwargs):
         """Enable autocleaning for an existing dataset.

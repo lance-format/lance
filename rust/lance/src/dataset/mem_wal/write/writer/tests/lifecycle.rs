@@ -7,6 +7,7 @@ use super::super::*;
 use super::support::*;
 use crate::Dataset;
 use crate::dataset::mem_wal::memtable::CacheConfig;
+use crate::dataset::mem_wal::scanner::{FreshTierWatermark, LsmScanner, ShardSnapshot};
 use crate::dataset::mem_wal::test_util::{failing_memory_store, observable_store_params};
 use crate::dataset::mem_wal::wal::apply_index_range;
 use crate::dataset::mem_wal::write::backpressure::{
@@ -14,11 +15,105 @@ use crate::dataset::mem_wal::write::backpressure::{
 };
 use crate::dataset::mem_wal::write::tasks::MessageHandler;
 use crate::dataset::mem_wal::write::test_support::*;
-use arrow_array::{Array, FixedSizeListArray, Float32Array, Int32Array, StringArray};
+use arrow_array::types::Int8Type;
+use arrow_array::{
+    Array, DictionaryArray, FixedSizeListArray, Float32Array, Int32Array, StringArray,
+};
 use arrow_schema::{DataType, Field};
 use lance_core::FenceReason;
 use lance_io::object_store::ObjectStoreRegistry;
 use rstest::rstest;
+
+#[tokio::test]
+async fn count_and_membership_follow_the_published_prefix_after_flush() {
+    let (store, base_path, base_uri, _temp) = create_local_store().await;
+    let schema = create_pk_test_schema();
+    let shard = Uuid::new_v4();
+    let config = freeze_fence_test_config(shard);
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri.clone(),
+        config,
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let make_batch = |ids: Vec<i32>, names: Vec<Option<&str>>| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(names)),
+            ],
+        )
+        .unwrap()
+    };
+    writer
+        .put(vec![make_batch(vec![1, 2, 3], vec![Some("match"); 3])])
+        .await
+        .unwrap();
+    writer
+        .put(vec![make_batch(
+            vec![1, 3, 4],
+            vec![Some("other"), None, Some("match")],
+        )])
+        .await
+        .unwrap();
+    writer.delete(vec![id_only_keys(&[2])]).await.unwrap();
+    let refs = writer.in_memory_memtable_refs().await.unwrap();
+    let watermark = FreshTierWatermark {
+        active_generation: refs.active.generation,
+        active_batch_count: refs.active.index_store.visible_count() as u64,
+    };
+
+    for flush in [false, true] {
+        if flush {
+            writer
+                .put(vec![make_batch(vec![1, 7], vec![Some("match"); 2])])
+                .await
+                .unwrap();
+            writer.delete(vec![id_only_keys(&[4])]).await.unwrap();
+            writer
+                .force_freeze_active()
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            writer.wait_for_flush_drain().await.unwrap();
+        }
+        let manifest = writer.manifest().await.unwrap().unwrap();
+        let mut snapshot =
+            ShardSnapshot::new(shard).with_current_generation(manifest.current_generation);
+        for sstable in manifest.sstables {
+            snapshot = snapshot.with_sstable(sstable.generation, sstable.path);
+        }
+        let scanner = LsmScanner::without_base_table(
+            schema.clone(),
+            base_uri.clone(),
+            vec![snapshot],
+            vec!["id".into()],
+        )
+        .with_in_memory_memtables(shard, refs.clone())
+        .with_fresh_tier_watermark(shard, watermark)
+        .filter("name = 'match'")
+        .unwrap();
+        let count = scanner.count_rows().await.unwrap();
+        let mask = scanner
+            .contains_pks(&id_only_keys(&[1, 2, 3, 7]))
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(mask, [true, true, true, false]);
+        assert_eq!(
+            count + mask.iter().filter(|&&shadowed| !shadowed).count() as u64,
+            2
+        );
+    }
+    writer.close().await.unwrap();
+}
 
 /// A PK-only flush must wait for the asynchronous index apply before it
 /// publishes the SSTable. Otherwise the manifest can name a generation
@@ -119,7 +214,7 @@ async fn test_abort_wakes_flush_waiting_for_index_apply() {
         started: Arc<tokio::sync::Notify>,
     }
 
-    #[async_trait::async_trait]
+    #[lance_derive::async_trait]
     impl MessageHandler<TriggerMemTableFlush> for NotifyWhenEntered {
         async fn handle(&mut self, message: TriggerMemTableFlush) -> Result<()> {
             let pending = self.handler.handle(message);
@@ -401,7 +496,7 @@ async fn test_close_propagates_final_wal_persistence_failure(#[case] enable_memt
         durable_write: false,
         enable_memtable,
         max_wal_buffer_size: usize::MAX,
-        max_wal_flush_interval: None,
+        max_wal_flush_interval: Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL),
         max_wal_persist_retries: 0,
         max_memtable_size: usize::MAX,
         max_unflushed_memtable_bytes: usize::MAX,
@@ -1333,13 +1428,14 @@ async fn test_put_freezes_on_max_memtable_rows() {
 /// A put is never split across memtables, so one larger than the cap is
 /// rejected as invalid input rather than overflowing a fresh memtable.
 #[tokio::test]
-async fn test_put_rejects_more_rows_than_a_memtable_holds() {
+async fn test_rejected_writes_preserve_memtable_capacity() {
     let (store, base_path, base_uri, _t) = create_local_store().await;
-    let schema = create_test_schema();
+    let schema = create_pk_test_schema();
     let config = ShardWriterConfig {
         shard_id: Uuid::new_v4(),
         durable_write: false,
         max_memtable_rows: 8,
+        max_memtable_batches: 2,
         ..Default::default()
     };
     let writer = ShardWriter::open(store, base_path, base_uri, config, schema.clone(), vec![])
@@ -1363,11 +1459,75 @@ async fn test_put_rejects_more_rows_than_a_memtable_holds() {
         "the error must name the knob and its value, got: {err}"
     );
 
-    // Exactly the cap still goes through, and the writer is unharmed.
-    writer
-        .put(vec![create_test_batch(&schema, 0, 8)])
+    // One slot remains. An invalid last batch must not cause a rotation.
+    let batch = create_test_batch(&schema, 0, 1);
+    writer.put(vec![batch.clone()]).await.unwrap();
+    let before = writer.memtable_stats().await.unwrap();
+    let invalid = batch.project(&[1]).unwrap();
+    let err = writer.put(vec![batch, invalid.clone()]).await.unwrap_err();
+    assert!(err.to_string().contains("batch 1 column 0"));
+    let err = writer
+        .delete(vec![id_only_keys(&[0]), invalid])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("missing primary key column 'id'"));
+    let after = writer.memtable_stats().await.unwrap();
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.row_count, 1);
+
+    // Exactly both caps still go through on a fresh memtable.
+    let write = writer
+        .put(vec![
+            create_test_batch(&schema, 1, 4),
+            create_test_batch(&schema, 5, 4),
+        ])
         .await
         .unwrap();
+    assert_eq!(write.batch_positions, 0..2);
+    writer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_dictionary_capacity_before_rotation() {
+    let (store, base_path, base_uri, _temp) = create_local_store().await;
+    let batch = |start: usize, count: usize| {
+        let values = (start..start + count)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>();
+        let names = values
+            .iter()
+            .map(String::as_str)
+            .collect::<DictionaryArray<Int8Type>>();
+        RecordBatch::try_from_iter([("name", Arc::new(names) as ArrayRef)]).unwrap()
+    };
+    let first = batch(0, 1);
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        ShardWriterConfig {
+            max_memtable_batches: 2,
+            max_wal_buffer_size: 1,
+            ..Default::default()
+        },
+        first.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    writer.put(vec![first]).await.unwrap();
+    let before = writer.memtable_stats().await.unwrap();
+
+    // Both requests need a new generation. Only the first overflows it.
+    let overflow = vec![batch(1, 64), batch(65, 65)];
+    let err = writer.put(overflow).await.unwrap_err();
+    assert!(err.to_string().contains("129 distinct encoded values"));
+    let after = writer.memtable_stats().await.unwrap();
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.row_count, 1);
+
+    // Including the outgoing generation's value would incorrectly reject this write.
+    writer.put(vec![batch(1, 64), batch(65, 64)]).await.unwrap();
     writer.close().await.unwrap();
 }
 
@@ -1493,6 +1653,16 @@ async fn test_index_growth_after_the_freeze_check_still_drains() {
     assert!(
         writer.memory().index_bytes() > writer.memory().row_bytes(),
         "the fixture must be index-dominated, or it is not testing this path"
+    );
+
+    // Even the freeze that relieves pressure before admission needs valid input.
+    assert!(writer.memory().unflushed_bytes() >= ceiling);
+    let generation = writer.memtable_stats().await.unwrap().generation;
+    let err = writer.put(vec![id_only_keys(&[0])]).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert_eq!(
+        writer.memtable_stats().await.unwrap().generation,
+        generation
     );
 
     writer.close().await.unwrap();

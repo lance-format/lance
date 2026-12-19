@@ -17,8 +17,8 @@ use super::report::OperationReport;
 pub enum ObservedOperation {
     /// Building one index, through `create_index`.
     CreateIndex,
-    /// Joining the segments of an index built across workers, through
-    /// `merge_index_metadata`.
+    /// Historical label for the retired shared UUID workflow.
+    #[deprecated(note = "The shared UUID workflow no longer emits memory metrics")]
     MergeIndexMetadata,
     /// Compacting fragments, in one process or as distributed tasks and their
     /// commit.
@@ -45,6 +45,7 @@ impl ObservedOperation {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CreateIndex => "create_index",
+            #[allow(deprecated)]
             Self::MergeIndexMetadata => "merge_index_metadata",
             Self::Compaction => "compaction",
             Self::OptimizeIndices => "optimize_indices",

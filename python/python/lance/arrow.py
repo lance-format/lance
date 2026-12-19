@@ -52,6 +52,40 @@ def _is_pyarrow_binary_type(t: pa.DataType) -> bool:
     return pa.types.is_binary(t) or pa.types.is_large_binary(t)
 
 
+def _to_logical_order(
+    tensors: pa.FixedShapeTensorArray,
+) -> tuple[pa.FixedSizeListArray, list[int]]:
+    """Return the storage of permuted tensors in their logical order, and its shape.
+
+    ``shape`` is the physical shape of each tensor, and logical axis ``j`` is the
+    physical axis ``permutation[j]``.
+    """
+    tensor_type = tensors.type
+    shape = list(tensor_type.shape)
+    permutation = list(tensor_type.permutation)
+    storage = tensors.storage
+    num_tensors = len(storage)
+    list_size = storage.type.list_size
+    indices = (
+        np.arange(num_tensors * list_size)
+        .reshape((num_tensors, *shape))
+        .transpose(0, *(np.array(permutation) + 1))
+        .reshape(-1)
+    )
+    values = storage.values.slice(storage.offset * list_size, num_tensors * list_size)
+    validity = None
+    if storage.null_count:
+        validity = storage.is_valid().buffers()[1]
+    logical_storage = pa.Array.from_buffers(
+        storage.type,
+        num_tensors,
+        [validity],
+        null_count=storage.null_count,
+        children=[values.take(pa.array(indices))],
+    )
+    return logical_storage, [shape[axis] for axis in permutation]
+
+
 class ImageURIType(pa.ExtensionType):
     def __init__(self, storage_type: pa.DataType = pa.string()):
         # TODO: allow string_view once available?
@@ -183,10 +217,16 @@ class ImageArray(pa.ExtensionArray):
         elif isinstance(images, (pa.BinaryArray, pa.LargeBinaryArray)):
             return pa.ExtensionArray.from_storage(EncodedImageType(images.type), images)
         elif isinstance(images, pa.FixedShapeTensorArray):
-            shape = images.type.shape
+            permutation = images.type.permutation
+            if permutation is not None and list(permutation) != sorted(permutation):
+                # The image type has no permutation, so store each tensor in
+                # its logical order rather than reinterpreting the physical one.
+                storage, shape = _to_logical_order(images)
+            else:
+                storage, shape = images.storage, images.type.shape
             value_type = images.type.value_type
             typ = FixedShapeImageTensorType(value_type, shape)
-            return pa.ExtensionArray.from_storage(typ, images.storage)
+            return pa.ExtensionArray.from_storage(typ, storage)
         elif isinstance(
             images, (ImageURIArray, EncodedImageArray, FixedShapeImageTensorArray)
         ):
@@ -225,16 +265,18 @@ class ImageURIArray(ImageArray):
 
         Examples
         --------
-        >>> uris = ["file::///tmp/1.png"]
+        >>> uris = ["file:///tmp/1.png"]
         >>> ImageURIArray.from_uris(uris)
         <lance.arrow.ImageURIArray object at 0x...>
-        ['file::///tmp/1.png']
+        ['file:///tmp/1.png']
         """
         storage: pa.Array
         if isinstance(uris, (pa.StringArray, pa.LargeStringArray)):
             storage = uris
         elif isinstance(uris, Iterable):
-            storage = pa.array((str(uri) for uri in uris), type=pa.string())
+            storage = pa.array(
+                (None if uri is None else str(uri) for uri in uris), type=pa.string()
+            )
         else:
             raise TypeError("Cannot build a ImageURIArray from {}".format(type(uris)))
 
@@ -286,14 +328,15 @@ class ImageURIArray(ImageArray):
                     )
 
         images = []
-        for uri in self.storage:
-            parsed_uri = urlparse(uri.as_py())
+        for uri in self.storage.to_pylist():
+            if uri is None:
+                images.append(None)
+                continue
+            parsed_uri = urlparse(uri)
             if parsed_uri.scheme in ("http", "https"):
                 images.append(download(uri))
             else:
-                filesystem, path = fs.FileSystem.from_uri(  # pyright: ignore[reportPrivateImportUsage]
-                    uri.as_py()
-                )
+                filesystem, path = fs.FileSystem.from_uri(uri)
                 with filesystem.open_input_stream(path) as f:
                     images.append(f.read())
 
@@ -321,7 +364,7 @@ class EncodedImageArray(ImageArray):
         def pillow_metadata_decoder(image):
             import io
 
-            from PIL import Image  # pyright: ignore[reportMissingImports]
+            from PIL import Image
 
             return Image.open(io.BytesIO(image))
 
@@ -342,7 +385,10 @@ class EncodedImageArray(ImageArray):
     def to_tensor(
         self,
         decoder: Optional[
-            Callable[[Union[pa.BinaryArray, pa.LargeBinaryArray]], np.ndarray]
+            Callable[
+                [Union[pa.BinaryArray, pa.LargeBinaryArray]],
+                Union[np.ndarray, pa.FixedShapeTensorArray],
+            ]
         ] = None,
     ):
         """
@@ -377,17 +423,40 @@ class EncodedImageArray(ImageArray):
 
         if not decoder:
 
-            def pillow_decoder(images) -> "np.ndarray":
+            def pillow_decoder(
+                images,
+            ) -> Union["np.ndarray", pa.FixedShapeTensorArray]:
                 import io
 
-                from PIL import Image  # pyright: ignore[reportMissingImports]
+                from PIL import Image
 
-                return np.stack(
-                    [
-                        np.asarray(Image.open(io.BytesIO(img)))
-                        for img in images.to_pylist()
-                    ]
+                decoded = [
+                    None if img is None else np.asarray(Image.open(io.BytesIO(img)))
+                    for img in images.to_pylist()
+                ]
+                present = [pixels for pixels in decoded if pixels is not None]
+                if len(present) == len(decoded):
+                    return np.stack(present)
+                if not present:
+                    raise ValueError(
+                        "Cannot infer the image shape because every image is null"
+                    )
+                # Keep null images null: give them zero pixels of the decoded
+                # shape and mark their slots invalid.
+                filler = np.zeros_like(present[0])
+                pixels = np.ascontiguousarray(
+                    np.stack([filler if p is None else p for p in decoded])
                 )
+                shape = list(pixels.shape[1:])
+                storage = pa.Array.from_buffers(
+                    pa.list_(pa.from_numpy_dtype(pixels.dtype), int(np.prod(shape))),
+                    len(decoded),
+                    [images.is_valid().buffers()[1]],
+                    null_count=len(decoded) - len(present),
+                    children=[pa.array(pixels.reshape(-1))],
+                )
+                tensor_type = pa.fixed_shape_tensor(storage.type.value_type, shape)
+                return pa.ExtensionArray.from_storage(tensor_type, storage)
 
             decoders = [("PIL", pillow_decoder)]
             for libname, decoder_function in decoders:
@@ -404,18 +473,28 @@ class EncodedImageArray(ImageArray):
                 )
 
         image_array = decoder(self.storage)
-        if isinstance(image_array, pa.FixedShapeTensorType):
-            tensor = typing.cast("pa.Array", image_array)
-            shape = tensor.shape
-            arrow_type = tensor.storage_type
-            tensor_array = tensor
+        if isinstance(image_array, pa.FixedShapeTensorArray):
+            tensor_array = typing.cast("pa.FixedShapeTensorArray", image_array)
+            permutation = tensor_array.type.permutation
+            if permutation is not None and list(permutation) != sorted(permutation):
+                # The image tensor type keeps only the storage, which holds each
+                # tensor in its physical order. Reordering the storage itself, rather
+                # than converting through NumPy, keeps null images.
+                storage, shape = _to_logical_order(tensor_array)
+            else:
+                storage, shape = tensor_array.storage, list(tensor_array.type.shape)
         else:
-            shape = image_array.shape[1:]
-            arrow_type = pa.from_numpy_dtype(image_array.dtype)
-            tensor_array = pa.FixedShapeTensorArray.from_numpy_ndarray(image_array)
+            # Building the storage directly keeps the decoder's shape:
+            # FixedShapeTensorArray.from_numpy_ndarray may record a singleton axis in
+            # a different position, or the physical order of a non-contiguous array.
+            pixels = np.ascontiguousarray(image_array)
+            shape = list(pixels.shape[1:])
+            storage = pa.FixedSizeListArray.from_arrays(
+                pa.array(pixels.reshape(-1)), int(np.prod(shape))
+            )
 
         return pa.ExtensionArray.from_storage(
-            FixedShapeImageTensorType(arrow_type, shape), tensor_array.storage
+            FixedShapeImageTensorType(storage.type.value_type, shape), storage
         )
 
 
@@ -483,7 +562,7 @@ class FixedShapeImageTensorArray(ImageArray):
         def pillow_encoder(x):
             import io
 
-            from PIL import Image  # pyright: ignore[reportMissingImports]
+            from PIL import Image
 
             encoded_images = []
             for y in x:
@@ -514,6 +593,8 @@ class FixedShapeImageTensorArray(ImageArray):
 
 class ImageScalar(pa.ExtensionScalar):
     def as_py(self, **kwargs):
+        if self.value is None:
+            return None
         return self.value.as_py(**kwargs)
 
 
@@ -561,24 +642,44 @@ def cast(
 
     if isinstance(arr.type, BFloat16Type):
         # Casting bf16 to other float types
-        if not pa.types.is_floating(target_type):
+        float_type = (
+            pa.type_for_alias(target_type)
+            if isinstance(target_type, str)
+            else target_type
+        )
+        if not pa.types.is_floating(float_type):
             raise ValueError(
                 "Only support casting bfloat16 array to floating array,"
                 + f"got: {target_type}"
             )
-        np_arr = arr.to_numpy()
-        float_type = typing.cast("pa.DataType", target_type)
+        # Read the values directly so null slots do not make the conversion
+        # fail; they are masked out again below.
+        storage = arr.storage
+        np_arr = np.frombuffer(
+            storage.buffers()[1],
+            dtype=bfloat16,
+            count=len(storage),
+            offset=storage.offset * 2,
+        )
         float_arr = np_arr.astype(float_type.to_pandas_dtype())
-        return pa.array(float_arr)
+        mask = arr.is_null().to_numpy(zero_copy_only=False) if arr.null_count else None
+        return pa.array(float_arr, mask=mask)
     elif isinstance(target_type, BFloat16Type) or target_type in ["bfloat16", "bf16"]:
         if not pa.types.is_floating(arr.type):
             raise ValueError(
                 "Only support casting floating array to bfloat16 array,"
                 + f"got: {arr.type}"
             )
-        np_arr = arr.to_numpy()
-        bf16_arr = np_arr.astype(bfloat16)
-        return BFloat16Array.from_numpy(bf16_arr)
+        np_arr = arr.to_numpy(zero_copy_only=False)
+        bf16_arr = BFloat16Array.from_numpy(np_arr.astype(bfloat16))
+        if arr.null_count == 0:
+            return bf16_arr
+        return pa.Array.from_buffers(
+            BFloat16Type(),
+            len(arr),
+            [arr.is_valid().buffers()[1], bf16_arr.storage.buffers()[1]],
+            null_count=arr.null_count,
+        )
     elif pa.types.is_fixed_size_list(arr.type) and pa.types.is_fixed_size_list(
         target_type
     ):

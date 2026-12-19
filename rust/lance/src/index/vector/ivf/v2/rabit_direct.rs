@@ -20,7 +20,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, stream};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, ROW_ID, Result};
-use lance_index::metrics::{IndexTimer, IndexTiming, MetricsCollector};
+use lance_index::metrics::{IndexTimer, IndexTiming, MetricsCollector, get_cached};
 use lance_index::prefilter::PreFilter;
 use lance_index::vector::bq::partition_codes::{PartitionCodes, PartitionCodesKey};
 use lance_index::vector::bq::planes::PlaneBatch;
@@ -36,6 +36,7 @@ use lance_index::vector::storage::{
     RabitRawQueryContext, ResidentColumnStore, ResidentColumns, TranslatedRowAddresses,
 };
 use lance_index::vector::{ApproxMode, Query, VECTOR_RESULT_SCHEMA};
+use lance_io::read_budget::Reservation;
 use lance_linalg::simd::dist_table::BATCH_SIZE;
 use lance_select::RowAddrMask;
 use tracing::info;
@@ -52,6 +53,9 @@ const DIRECT_INLINE_ROWS: usize = 4096;
 
 /// Minimum rows per parallel scoring shard (aligned to `BATCH_SIZE = 32`).
 const MIN_SHARD_ROWS: usize = 2048;
+
+/// Reserve space for small top-k searches and let larger heaps grow with hits.
+const MAX_INITIAL_HEAP_CAPACITY: usize = 128;
 
 /// Number of concurrent direct RaBitQ searches currently in flight.
 /// Used to adapt per-query intra-partition fan-out so single queries can use
@@ -121,6 +125,8 @@ struct LoadedDirectPart {
     row_range: Range<usize>,
     codes: CodeSource,
     translated_row_ids: Option<Arc<TranslatedRowAddresses>>,
+    /// The charge for codes no cache keeps, held until they are scanned.
+    _read_reservation: Option<Reservation>,
 }
 
 struct ResidentSlices<'a> {
@@ -277,6 +283,7 @@ fn try_load_direct_part_immediate(
         row_range: index.storage.partition_row_range(partition_id),
         codes,
         translated_row_ids,
+        _read_reservation: None,
     })
 }
 
@@ -292,16 +299,17 @@ async fn load_direct_part(
     let row_range = index.storage.partition_row_range(partition_id);
     let io_stats = metrics.io_stats();
 
-    let codes = if sign_only {
+    let (codes, reservation) = if sign_only {
         let key = PartitionCodesKey {
             partition: partition_id,
         };
-        if let Some(full_codes) = index.raw_cache.get_with_key(&key).await {
+        if let Some(full_codes) = get_cached(&index.raw_cache, &key, metrics).await {
             metrics.record_index_cache_hit();
-            CodeSource::Partition(full_codes)
+            (CodeSource::Partition(full_codes), None)
         } else {
             let plane_key = index.storage.plane_key(partition_id, 0);
             let was_cached = index.raw_cache.peek_resident_with_key(&plane_key).await;
+            let reservation = index.reserve_planes(partition_id, &[0], metrics).await;
             let plane = index
                 .storage
                 .load_plane_entry(partition_id, 0, &index.raw_cache, io_stats)
@@ -318,12 +326,14 @@ async fn load_direct_part(
                 );
                 metrics.record_part_load();
             }
-            CodeSource::SignPlane(plane)
+            let reservation = index
+                .unless_planes_resident(partition_id, &[0], reservation)
+                .await;
+            (CodeSource::SignPlane(plane), reservation)
         }
     } else {
-        let (full_codes, hit) = index
-            .storage
-            .load_partition_codes_cached(partition_id, &index.raw_cache, true, io_stats)
+        let (full_codes, hit, reservation) = index
+            .load_partition_codes(partition_id, true, metrics)
             .await?;
         if hit {
             metrics.record_index_cache_hit();
@@ -337,7 +347,7 @@ async fn load_direct_part(
             );
             metrics.record_part_load();
         }
-        CodeSource::Partition(full_codes)
+        (CodeSource::Partition(full_codes), reservation)
     };
 
     let translated_row_ids = if index.storage.is_remapped() {
@@ -359,6 +369,7 @@ async fn load_direct_part(
         row_range,
         codes,
         translated_row_ids,
+        _read_reservation: reservation,
     })
 }
 
@@ -430,9 +441,9 @@ pub(super) async fn search_rabit_direct(
             stream::empty(),
         ))));
     }
-    if pre_filter.needs_partition_row_ids()
-        || (!pre_filter.is_empty() && !pre_filter.is_mask_equivalent())
-    {
+    // Partition row coverage is only needed to prove a partition can skip filtering.
+    // The direct scorer can apply an equivalent mask without that proof.
+    if !pre_filter.is_empty() && !pre_filter.is_mask_equivalent() {
         return Ok(None);
     }
 
@@ -478,6 +489,9 @@ pub(super) async fn search_rabit_direct(
         return Ok(None);
     }
 
+    #[cfg(test)]
+    tests::record_direct_search();
+
     let _active_guard = ActiveSearchGuard::enter();
     let mask: Option<Arc<RowAddrMask>> = (!pre_filter.is_empty()).then(|| pre_filter.mask());
     let max_scoring_tasks = match query.query_parallelism {
@@ -510,7 +524,9 @@ pub(super) async fn search_rabit_direct(
             cached_slots.push(hit);
         }
 
-        let mut heap = BinaryHeap::<OrderedNode<u64>>::with_capacity(heap_capacity);
+        let mut heap = BinaryHeap::<OrderedNode<u64>>::with_capacity(
+            heap_capacity.min(MAX_INITIAL_HEAP_CAPACITY),
+        );
         if all_cached {
             let loaded_parts: Vec<LoadedDirectPart> = cached_slots.into_iter().flatten().collect();
             heap = score_direct_parts(
@@ -847,9 +863,9 @@ async fn score_direct_parts(
             let mask_clone = mask.clone();
             let bound_clone = shared_bound.clone();
             let metrics_clone = metrics.clone();
-            let mut local_heap = first_heap
-                .take()
-                .unwrap_or_else(|| BinaryHeap::with_capacity(heap_capacity));
+            let mut local_heap = first_heap.take().unwrap_or_else(|| {
+                BinaryHeap::with_capacity(heap_capacity.min(MAX_INITIAL_HEAP_CAPACITY))
+            });
             let queued = Instant::now();
             spawn_cpu(move || -> Result<BinaryHeap<OrderedNode<u64>>> {
                 metrics_clone.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
@@ -967,9 +983,7 @@ pub(super) async fn search_rabit_direct_batch(
         let empty = RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone());
         return Ok(Some(vec![empty; query_count]));
     }
-    if pre_filter.needs_partition_row_ids()
-        || (!pre_filter.is_empty() && !pre_filter.is_mask_equivalent())
-    {
+    if !pre_filter.is_empty() && !pre_filter.is_mask_equivalent() {
         return Ok(None);
     }
 
@@ -1018,6 +1032,9 @@ pub(super) async fn search_rabit_direct_batch(
         return Ok(Some(vec![empty; query_count]));
     }
 
+    #[cfg(test)]
+    tests::record_direct_search();
+
     let sign_only = query.approx_mode == ApproxMode::Fast;
     let need_ex = !sign_only;
     let approx_mode = query.approx_mode;
@@ -1059,7 +1076,7 @@ pub(super) async fn search_rabit_direct_batch(
     let upper_bound = query.upper_bound;
 
     let mut heaps: Vec<BinaryHeap<OrderedNode<u64>>> = (0..query_count)
-        .map(|_| BinaryHeap::with_capacity(heap_capacity))
+        .map(|_| BinaryHeap::with_capacity(heap_capacity.min(MAX_INITIAL_HEAP_CAPACITY)))
         .collect();
 
     let mut cursor = 0usize;
@@ -1269,24 +1286,51 @@ pub(super) async fn search_rabit_direct_batch(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::collections::HashSet;
+
     use super::*;
     use arrow_array::types::Float32Type;
     use arrow_array::{ArrayRef, Float32Array};
-    use async_trait::async_trait;
-    use futures::TryStreamExt;
-    use lance_datagen::{Dimension, array, gen_batch};
+    use futures::{FutureExt, TryStreamExt, future};
+    use lance_core::ROW_ADDR;
+    use lance_core::utils::address::RowAddress;
+    use lance_datagen::{Dimension, Seed, array, gen_batch};
+    use lance_derive::async_trait;
     use lance_index::IndexType;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::prefilter::NoFilter;
-    use lance_index::vector::VectorIndex;
     use lance_index::vector::bq::RQBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
+    use lance_index::vector::{DIST_COL, VectorIndex};
     use lance_linalg::distance::DistanceType;
+    use lance_select::RowAddrTreeMap;
 
-    use crate::dataset::Dataset;
-    use crate::index::vector::VectorIndexParams;
+    use super::super::partition_search::test_observation::SearchTrace;
+    use crate::dataset::{Dataset, WriteParams};
+    use crate::index::prefilter::DatasetPreFilter;
+    use crate::index::vector::{VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, VectorIndexParams};
     use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+    use crate::io::exec::knn::{SegmentPreFilter, segment_ownership_mask};
+    use crate::session::{ResidentColumnsSetting, Session};
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    tokio::task_local! {
+        static DIRECT_SEARCHES: Cell<usize>;
+    }
+
+    pub(super) fn record_direct_search() {
+        let _ = DIRECT_SEARCHES.try_with(|count| count.set(count.get() + 1));
+    }
+
+    async fn count_direct_searches<T>(search: impl Future<Output = T>) -> (T, usize) {
+        DIRECT_SEARCHES
+            .scope(Cell::new(0), async {
+                let result = search.await;
+                (result, DIRECT_SEARCHES.with(Cell::get))
+            })
+            .await
+    }
 
     struct EvenOnlyCustomFilter;
 
@@ -1328,7 +1372,17 @@ mod tests {
                 "vector",
                 array::rand_vec::<Float32Type>(Dimension::from(32)),
             )
-            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(64))
+            .into_ram_dataset_with_params(
+                FragmentCount::from(2),
+                FragmentRowCount::from(64),
+                Some(WriteParams {
+                    max_rows_per_file: 64,
+                    session: Some(Arc::new(
+                        Session::default().with_index_resident_columns(ResidentColumnsSetting::On),
+                    )),
+                    ..Default::default()
+                }),
+            )
             .await
             .unwrap();
         let ivf = IvfBuildParams::new(4);
@@ -1380,6 +1434,212 @@ mod tests {
         }
     }
 
+    fn ranked_hits(batches: &[RecordBatch]) -> Vec<(u64, u32)> {
+        let mut hits: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch[ROW_ID].as_primitive::<UInt64Type>().values();
+                let distances = batch[DIST_COL].as_primitive::<Float32Type>().values();
+                ids.iter().copied().zip(distances.iter().copied())
+            })
+            .collect();
+        hits.sort_unstable_by(|(lhs_id, lhs_dist), (rhs_id, rhs_dist)| {
+            lhs_dist
+                .total_cmp(rhs_dist)
+                .then_with(|| lhs_id.cmp(rhs_id))
+        });
+        hits.into_iter()
+            .map(|(id, dist)| (id, dist.to_bits()))
+            .collect()
+    }
+
+    #[rstest::rstest]
+    #[case::row_addresses(false, false, 256, 10)]
+    #[case::stable_row_ids(true, false, 256, 10)]
+    #[case::stable_row_addresses(true, true, 256, 10)]
+    #[case::large_k(true, true, 4352, (isize::MAX as usize / size_of::<u64>()) + 1)]
+    #[tokio::test]
+    async fn test_rabit_direct_segment_prefilter(
+        #[case] stable_row_ids: bool,
+        #[case] use_row_addrs: bool,
+        #[case] rows_per_fragment: u32,
+        #[case] k: usize,
+    ) {
+        const DIM: usize = 32;
+        let mut dataset = gen_batch()
+            .with_seed(Seed::from(42))
+            .col("id", array::step::<UInt64Type>())
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
+            )
+            .into_ram_dataset_with_params(
+                FragmentCount::from(2),
+                FragmentRowCount::from(rows_per_fragment),
+                Some(WriteParams {
+                    max_rows_per_file: rows_per_fragment as usize,
+                    enable_stable_row_ids: stable_row_ids,
+                    session: Some(Arc::new(
+                        Session::default().with_index_resident_columns(ResidentColumnsSetting::On),
+                    )),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        if use_row_addrs {
+            dataset
+                .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "true")])
+                .await
+                .unwrap();
+        }
+        let params = VectorIndexParams::with_ivf_rq_params(
+            DistanceType::L2,
+            IvfBuildParams::new(1),
+            RQBuildParams::new(5),
+        );
+        let mut segments = Vec::new();
+        for fragment in dataset.get_fragments() {
+            segments.push(
+                dataset
+                    .create_index_builder(&["vector"], IndexType::Vector, &params)
+                    .name("worker_idx".to_owned())
+                    .fragments(vec![fragment.id() as u32])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        dataset
+            .commit_existing_index_segments("vec_idx", "vector", segments)
+            .await
+            .unwrap();
+
+        for (delete, scalar) in [(false, false), (true, false), (false, true)] {
+            if delete {
+                dataset
+                    .delete(&format!("id % {rows_per_fragment} = 0"))
+                    .await
+                    .unwrap();
+            }
+            let dataset = Arc::new(dataset.clone());
+            let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+            assert_eq!(segments.len(), 2);
+            assert!(
+                segments
+                    .iter()
+                    .all(|segment| segment.results_are_row_addrs() == use_row_addrs)
+            );
+
+            let mut scan = dataset.scan();
+            scan.project(&["id"])
+                .unwrap()
+                .with_row_address()
+                .with_row_id();
+            if scalar {
+                scan.filter("id % 2 = 0").unwrap();
+            }
+            let live = scan.try_into_batch().await.unwrap();
+            let addresses = live[ROW_ADDR].as_primitive::<UInt64Type>().values();
+            let id_column = if use_row_addrs { ROW_ADDR } else { ROW_ID };
+            let ids = live[id_column].as_primitive::<UInt64Type>().values();
+            let scalar_mask = scalar.then(|| {
+                let allowed = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(ids.iter()));
+                future::ready(Ok(Arc::new(allowed))).boxed()
+            });
+            let base = Arc::new(DatasetPreFilter::new_with_filter_future(
+                dataset.clone(),
+                &segments,
+                scalar_mask,
+                use_row_addrs,
+            ));
+            for segment in &segments {
+                let ownership = segment_ownership_mask(&dataset, segment)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let filter = Arc::new(SegmentPreFilter::new(base.clone(), ownership));
+                assert_eq!(filter.needs_partition_row_ids(), !scalar);
+                let index = dataset
+                    .open_vector_index_for_query("vector", &segment.uuid, &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+                let q1 = make_query(DIM, k, ApproxMode::Normal, 2);
+                let mut q2 = q1.clone();
+                q2.key = Arc::new(Float32Array::from(vec![0.2; DIM]));
+                let (p1, d1) = index.find_partitions(&q1).unwrap();
+                let (p2, d2) = index.find_partitions(&q2).unwrap();
+                let mut batch_query = q1.clone();
+                batch_query.key = Arc::new(Float32Array::from([[0.1; DIM], [0.2; DIM]].concat()));
+                let (p1, d1, p2, d2) = (Arc::new(p1), Arc::new(d1), Arc::new(p2), Arc::new(d2));
+                let run = || async {
+                    let single = index
+                        .clone()
+                        .search_partitions(
+                            q1.clone(),
+                            p1.clone(),
+                            d1.clone(),
+                            0,
+                            p1.len(),
+                            filter.clone(),
+                            None,
+                            Arc::new(NoOpMetricsCollector),
+                        )
+                        .await
+                        .unwrap()
+                        .try_collect::<Vec<_>>()
+                        .await
+                        .unwrap();
+                    let batch = index
+                        .clone()
+                        .search_partitions_batch(
+                            batch_query.clone(),
+                            vec![p1.clone(), p2.clone()],
+                            vec![d1.clone(), d2.clone()],
+                            filter.clone(),
+                            Arc::new(NoOpMetricsCollector),
+                        )
+                        .await
+                        .unwrap();
+                    (single, batch)
+                };
+                let ((single, batch), direct_searches) = count_direct_searches(run()).await;
+                assert_eq!(
+                    direct_searches, 2,
+                    "delete={delete}, scalar={scalar}, segment {}",
+                    segment.uuid
+                );
+                // The task-local partition trace forces the generic search on the same index.
+                let (generic_single, generic_batch) =
+                    Arc::new(SearchTrace::default()).scope(run()).await;
+                assert_eq!(batch.len(), 2);
+                assert_eq!(generic_batch.len(), 2);
+                let owned = segment.fragment_bitmap.as_ref().unwrap();
+                let eligible: HashSet<_> = addresses
+                    .iter()
+                    .zip(ids.iter())
+                    .filter_map(|(&addr, &id)| {
+                        owned
+                            .contains(RowAddress::from(addr).fragment_id())
+                            .then_some(id)
+                    })
+                    .collect();
+                let compare = |actual: &[(u64, u32)], expected: &[(u64, u32)]| {
+                    assert_eq!(actual.len(), k.min(eligible.len()));
+                    assert!(actual.iter().all(|(id, _)| eligible.contains(id)));
+                    assert_eq!(actual, expected);
+                };
+                compare(&ranked_hits(&single), &ranked_hits(&generic_single));
+                for (direct, generic) in batch.iter().zip(&generic_batch) {
+                    compare(
+                        &ranked_hits(std::slice::from_ref(direct)),
+                        &ranked_hits(std::slice::from_ref(generic)),
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_rabit_direct_falls_back_for_custom_non_mask_equivalent_prefilter() {
         let (_ds, _uuid, index) = build_rq_dataset().await;
@@ -1391,23 +1651,19 @@ mod tests {
         let metrics: Arc<dyn MetricsCollector> = Arc::new(NoOpMetricsCollector);
 
         // Single search must fall back and honor the custom non-mask-equivalent filter.
-        let batches: Vec<RecordBatch> = index
-            .clone()
-            .search_partitions(
-                query.clone(),
-                parts.clone(),
-                dists.clone(),
-                0,
-                parts.len(),
-                filter.clone(),
-                None,
-                metrics.clone(),
-            )
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
+        let (stream, direct_searches) = count_direct_searches(index.clone().search_partitions(
+            query.clone(),
+            parts.clone(),
+            dists.clone(),
+            0,
+            parts.len(),
+            filter.clone(),
+            None,
+            metrics.clone(),
+        ))
+        .await;
+        assert_eq!(direct_searches, 0);
+        let batches: Vec<RecordBatch> = stream.unwrap().try_collect().await.unwrap();
         let rids: Vec<u64> = batches
             .iter()
             .flat_map(|b| {
@@ -1426,10 +1682,16 @@ mod tests {
         );
 
         // Batch search must also fall back and honor the custom filter.
-        let batch_res = index
-            .search_partitions_batch(query, vec![parts], vec![dists], filter, metrics)
-            .await
-            .unwrap();
+        let (batch_res, direct_searches) = count_direct_searches(index.search_partitions_batch(
+            query,
+            vec![parts],
+            vec![dists],
+            filter,
+            metrics,
+        ))
+        .await;
+        assert_eq!(direct_searches, 0);
+        let batch_res = batch_res.unwrap();
         let batch_rids: Vec<u64> = batch_res[0]
             .column_by_name(ROW_ID)
             .unwrap()

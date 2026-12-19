@@ -39,6 +39,7 @@ use lance_io::{
     utils::CachedFileSize,
 };
 use object_store::{ObjectStoreExt, path::Path};
+use percent_encoding::percent_decode_str;
 use pyo3::{
     Bound, IntoPyObjectExt, Py, PyErr, PyResult, Python,
     exceptions::{PyIOError, PyRuntimeError, PyValueError},
@@ -464,6 +465,45 @@ pub async fn object_store_from_uri_or_path_with_provider(
     Ok((object_store, path))
 }
 
+/// The path of `location` relative to `base_path`, as the session's methods take it.
+///
+/// The session's methods encode the paths they are given with `Path::from`,
+/// which percent-encodes characters such as `#` and `%` in each part. The
+/// decoded parts are returned only when that encoding maps them back to
+/// `location`. Otherwise, as for a file created outside the session with a
+/// literal escape such as `a%2Fb`, no session path names the object: the
+/// decoded name would address a different file and the stored spelling can be
+/// the name of a sibling the session wrote, so listing it is an error.
+fn relative_display_path(location: &Path, base_path: &Path) -> PyResult<String> {
+    let relative_parts = location
+        .prefix_match(base_path)
+        .ok_or_else(|| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "Path '{}' does not start with base path '{}'",
+                location.as_ref(),
+                base_path.as_ref()
+            ))
+        })?
+        .collect::<Vec<_>>();
+    let decoded = relative_parts
+        .iter()
+        .map(|part| percent_decode_str(part.as_ref()).decode_utf8().ok())
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("/"));
+    if let Some(decoded) = decoded
+        && Path::from(decoded.as_str())
+            .parts()
+            .eq(relative_parts.iter().cloned())
+    {
+        return Ok(decoded);
+    }
+    Err(PyErr::new::<pyo3::exceptions::PyOSError, _>(format!(
+        "Cannot list '{}': its name has no session path, so a listed name \
+         would address a different file",
+        location.as_ref()
+    )))
+}
+
 #[pyclass]
 pub struct LanceFileSession {
     object_store: Arc<ObjectStore>,
@@ -574,8 +614,10 @@ impl LanceFileSession {
     ///
     /// Open the session at the table root, or at a registered base's root and
     /// pass its ``base_id``. Finish the upload before writing its descriptors
-    /// with ``lance.write_dataset`` and schema metadata
-    /// ``lance.blob.managed=true``. Reuse descriptors with
+    /// with ``lance.write_dataset`` (newly created v2.2+ Blob v2 tables enable
+    /// ``lance.blob.managed=true`` automatically unless opted out with ``false``;
+    /// existing unflagged tables must opt in with ``lance.blob.managed=true``).
+    /// Reuse descriptors with
     /// ``BlobDescriptorArrayBuilder.append`` to share payloads across rows and
     /// fragments. This does not register bases or commit a dataset version.
     #[pyo3(signature=(*, base_id=None))]
@@ -645,19 +687,7 @@ impl LanceFileSession {
                     PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e))
                 })?;
 
-                // Strip the base_path prefix to make it relative
-                // Use prefix_match which handles path separators correctly across platforms
-                let relative_parts =
-                    meta.location.prefix_match(&self.base_path).ok_or_else(|| {
-                        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                            "Path '{}' does not start with base path '{}'",
-                            meta.location.as_ref(),
-                            self.base_path.as_ref()
-                        ))
-                    })?;
-                let relative = Path::from_iter(relative_parts).as_ref().to_string();
-
-                paths.push(relative);
+                paths.push(relative_display_path(&meta.location, &self.base_path)?);
             }
 
             Ok(paths)
@@ -682,26 +712,15 @@ impl LanceFileSession {
                 self.base_path.clone()
             };
 
-            // The Python API returns display paths relative to the session.
+            // The outer store restores listed files to the paths that reopen them;
+            // the inner OpenDAL store can return decoded display names instead.
             let result = self
                 .object_store
-                .inner
                 .list_with_delimiter(Some(&list_path))
                 .await
-                .map_err(lance_core::Error::from)
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("{}", e)))?;
 
-            // Strip the base_path prefix to make each path relative to the session.
-            let relativize = |location: &Path| -> PyResult<String> {
-                let relative_parts = location.prefix_match(&self.base_path).ok_or_else(|| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                        "Path '{}' does not start with base path '{}'",
-                        location.as_ref(),
-                        self.base_path.as_ref()
-                    ))
-                })?;
-                Ok(Path::from_iter(relative_parts).as_ref().to_string())
-            };
+            let relativize = |location: &Path| relative_display_path(location, &self.base_path);
 
             let common_prefixes = result
                 .common_prefixes

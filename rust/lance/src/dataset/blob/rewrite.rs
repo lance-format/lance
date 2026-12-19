@@ -35,6 +35,25 @@ impl BlobV2BatchRewritePlan {
         RuntimeRewritePlan::try_new(schema, input_schema, keep_row_addr, preserve_managed).map(Self)
     }
 
+    /// Build a plan converting scanned descriptor batches (with `_rowaddr`) from `source`
+    /// into writer-prepared batches for `target`, rebinding matching managed bases zero-copy.
+    pub fn try_new_for_target(
+        source: &Dataset,
+        target: &Dataset,
+        input_schema: &ArrowSchema,
+        keep_row_addr: bool,
+    ) -> Result<Self> {
+        let source_table = source.table_view().to_table();
+        let target_table = target.table_view().to_table();
+        RuntimeRewritePlan::try_new_for_target(
+            &source_table,
+            &target_table,
+            input_schema,
+            keep_row_addr,
+        )
+        .map(Self)
+    }
+
     #[cfg(test)]
     pub(in crate::dataset) fn with_sidecar_rewrite(
         self,

@@ -3,7 +3,7 @@
 
 //! Record a compaction's row moves in the fragment reuse history.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{Footprint, Ref};
 use crate::format::pb::fragment_reuse_index_details as pb_fri;
@@ -90,11 +90,11 @@ impl AppendFragReuseTransition {
         &self.mapping
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let resolve = |refs: &[Ref]| {
             refs.iter()
                 .map(|fragment| state.resolve_fragment(*fragment))
-                .collect::<Result<Vec<_>>>()
+                .collect::<ApplyResult<Vec<_>>>()
         };
         let sources = resolve(&self.sources)?;
         let destinations = resolve(&self.destinations)?;
@@ -171,11 +171,11 @@ mod tests {
     use crate::feature_flags::{FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS, FLAG_FRAGMENT_REUSE_INDEX};
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
     use crate::format::{DataFile, DeletionFile, DeletionFileType, IndexMetadata, Manifest};
+    use crate::transaction::action::test_support::apply_with_indices;
     use crate::transaction::action::test_support::frag_reuse::{
         ROWS, compaction, digest, history, ordered, read_history, recorded, stable_partition,
-        survivors, table, transition,
+        survivors, table, transition, vector_details,
     };
-    use crate::transaction::action::test_support::{apply_with_indices, footprint};
     use crate::transaction::action::{
         Action, AddDataFile, AddFragment, AddFragmentParts, AddOverlays, RemoveFragment,
         SetDeletionFile,
@@ -571,23 +571,37 @@ mod tests {
 
     /// The history translates row addresses, so it cannot record moves on a
     /// table holding an index of stable row ids.
-    #[test]
-    fn test_a_transition_is_rejected_beside_a_row_id_index() {
+    #[rstest]
+    #[case::legacy_without_details(None, 1, false)]
+    #[case::legacy_vector(vector_details(), 3, false)]
+    #[case::vector(vector_details(), 4, true)]
+    fn test_a_transition_needs_every_index_to_store_row_addresses(
+        #[case] index_details: Option<Arc<prost_types::Any>>,
+        #[case] index_version: i32,
+        #[case] is_allowed: bool,
+    ) {
         let manifest = table(3, true);
-        let mut row_id_index = sample_index_metadata("by_id");
-        row_id_index.index_details = None;
+        let index = IndexMetadata {
+            index_details,
+            index_version,
+            ..sample_index_metadata("idx")
+        };
 
-        let error = commit(
+        let result = commit(
             &manifest,
             compaction(&[0], 0, true, Some(ordered(survivors(&[0], &[])))),
-            vec![row_id_index],
-        )
-        .unwrap_err();
-
-        assert!(
-            error.to_string().contains("stores stable row ids"),
-            "{error}"
+            vec![index],
         );
+
+        if is_allowed {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("stores stable row ids"),
+                "{error}"
+            );
+        }
     }
 
     /// A compaction may move covered rows without recording a transition:
@@ -605,23 +619,6 @@ mod tests {
         assert!(read_history(&indices).is_none());
         assert!(next.fragments.iter().all(|fragment| fragment.id != 0));
         assert!(indices.iter().any(|index| index.uuid == segment.uuid));
-    }
-
-    /// The sources' `RemoveFragment`s carry the conflict: two compactions of
-    /// one fragment collide, and compactions of disjoint fragments commute.
-    #[rstest]
-    #[case::disjoint_sources(&[0], &[1], false)]
-    #[case::shared_source(&[0, 1], &[1, 2], true)]
-    fn test_two_compactions_recording_transitions(
-        #[case] ours: &[u64],
-        #[case] theirs: &[u64],
-        #[case] expected: bool,
-    ) {
-        let mapping = |sources: &[u64]| Some(ordered(survivors(sources, &[])));
-        let ours = footprint(compaction(ours, 0, false, mapping(ours)));
-        let theirs = footprint(compaction(theirs, 0, false, mapping(theirs)));
-        assert_eq!(ours.conflicts_with(&theirs), expected);
-        assert_eq!(theirs.conflicts_with(&ours), expected);
     }
 
     #[test]

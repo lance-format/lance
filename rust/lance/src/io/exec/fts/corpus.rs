@@ -90,7 +90,7 @@ impl<S: Send + Sync + 'static> SharedFtsScorer<S> {
         Ok(self.wait_with_prepared().await?.0)
     }
 
-    pub(super) async fn wait_with_prepared(&self) -> DataFusionResult<SharedScorerPayload<S>> {
+    pub(crate) async fn wait_with_prepared(&self) -> DataFusionResult<SharedScorerPayload<S>> {
         let mut receiver = self.sender.subscribe();
         loop {
             let result = receiver.borrow_and_update().clone();
@@ -276,7 +276,7 @@ impl SharedFtsCorpus {
             if producer.query().terms != consumer.query().terms
                 || producer.query().column != consumer.query().column
                 || producer.query().operator != Operator::And
-                || producer.query().fuzziness != Some(0)
+                || producer.query().expands_vocabulary()
                 || producer.query().boost != 1.0
                 || producer.document_granularity() != consumer.document_granularity()
                 || producer.params().phrase_slop != consumer.params().phrase_slop
@@ -794,7 +794,7 @@ mod tests {
     use datafusion::physical_plan::union::UnionExec;
     use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
     use futures::{FutureExt, TryStreamExt};
-    use lance_core::ROW_ID;
+    use lance_core::ROW_ADDR;
     use lance_datafusion::exec::{ExecutionSummaryCounts, collect_execution_metrics};
     use lance_datafusion::utils::PARTITIONS_SEARCHED_METRIC;
     use lance_index::scalar::inverted::query::{FtsSearchParams, MatchQuery};
@@ -824,7 +824,7 @@ mod tests {
             memory_input(
                 record_batch!(
                     ("text", Utf8, vec!["alpha"; 10]),
-                    (ROW_ID, UInt64, (100..110).collect::<Vec<u64>>())
+                    (ROW_ADDR, UInt64, (100..110).collect::<Vec<u64>>())
                 )
                 .unwrap(),
             ),
@@ -977,7 +977,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            result[ROW_ID]
+            result[ROW_ADDR]
                 .as_any()
                 .downcast_ref::<UInt64Array>()
                 .unwrap()
@@ -998,7 +998,7 @@ mod tests {
         .unwrap();
         assert_eq!(result.num_rows(), 1);
         assert_eq!(
-            result[ROW_ID]
+            result[ROW_ADDR]
                 .as_any()
                 .downcast_ref::<UInt64Array>()
                 .unwrap()

@@ -3,8 +3,8 @@
 
 use arrow_array::FixedSizeListArray;
 use arrow_schema::DataType;
-use async_trait::async_trait;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_linalg::distance::MetricType;
 
 use crate::dataset::Dataset;

@@ -112,9 +112,7 @@ fn validate_compressive_encoding(
             }
             EncodingPosition::MiniBlock => {
                 match encoding.compression.as_ref() {
-                    Some(Compression::Flat(flat))
-                        if flat.bits_per_value > 0 && flat.data.is_none() =>
-                    {
+                    Some(Compression::Flat(flat)) if flat.bits_per_value > 0 => {
                         return Ok(());
                     }
                     Some(Compression::IntegerBitpacking(desc))
@@ -167,21 +165,23 @@ fn validate_compressive_encoding(
                     }
                     Some(Compression::VariablePackedStruct(packed)) => {
                         for field in &packed.fields {
-                            let child_position = match required(
-                                field.layout.as_ref(),
-                                "packed-struct field layout",
-                            )? {
-                                PackedFieldLayout::BitsPerValue(_) => {
-                                    EncodingPosition::FixedPerValue
+                            let field_value =
+                                required(field.value.as_ref(), "variable packed-struct field")?;
+                            match required(field.layout.as_ref(), "packed-struct field layout")? {
+                                PackedFieldLayout::BitsPerValue(bits) => {
+                                    strategy
+                                        .validate_fixed_zip_width(field_value, *bits)
+                                        .map_err(|error| {
+                                            EncodingPosition::FixedPerValue.invalid_encoding(error)
+                                        })?;
                                 }
                                 PackedFieldLayout::BitsPerLength(_) => {
-                                    EncodingPosition::VariablePerValue
+                                    validate_compressive_encoding(
+                                        field_value,
+                                        EncodingPosition::VariablePerValue,
+                                    )?;
                                 }
-                            };
-                            validate_compressive_encoding(
-                                required(field.value.as_ref(), "variable packed-struct field")?,
-                                child_position,
-                            )?;
+                            }
                         }
                     }
                     _ => {}
@@ -197,12 +197,11 @@ fn validate_compressive_encoding(
 
 fn validate_variable_encoding(variable: &metadata::Variable) -> Result<()> {
     let offsets = required(variable.offsets.as_deref(), "variable offsets")?;
-    if variable.values.is_some()
-        || !matches!(offsets.compression.as_ref(), Some(Compression::Flat(flat))
-            if matches!(flat.bits_per_value, 32 | 64) && flat.data.is_none())
+    if !matches!(offsets.compression.as_ref(), Some(Compression::Flat(flat))
+            if matches!(flat.bits_per_value, 32 | 64))
     {
         return Err(Error::invalid_input(
-            "Variable block and per-value encodings require plain 32 or 64-bit Flat offsets and no values compression",
+            "Variable block and per-value encodings require plain 32 or 64-bit Flat offsets",
         ));
     }
     Ok(())
@@ -332,11 +331,13 @@ fn validate_dense_planar_layout(layout: &pb23::PlanarLayout) -> Result<()> {
                     ));
                 }
             }
-            if let Some(rep) = levels.repetition.as_ref() {
-                validate_compressive_encoding(rep, EncodingPosition::BufferBackedBlock)?;
-            }
-            if let Some(def) = levels.definition.as_ref() {
-                validate_compressive_encoding(def, EncodingPosition::BufferBackedBlock)?;
+            for level in levels.repetition.iter().chain(&levels.definition) {
+                if matches!(level.compression, Some(Compression::Fsst(_))) {
+                    return Err(Error::invalid_input(
+                        "FSST blocks cannot encode structural levels",
+                    ));
+                }
+                validate_compressive_encoding(level, EncodingPosition::BufferBackedBlock)?;
             }
             let value_compression = values.compression.as_ref().ok_or_else(|| {
                 Error::invalid_input("Planar page is missing chunked value compression")
@@ -364,12 +365,6 @@ fn validate_dense_planar_layout(layout: &pb23::PlanarLayout) -> Result<()> {
                 return Err(Error::invalid_input(
                     "Planar page is missing dense zip levels",
                 ));
-            }
-            if u32::try_from(values.num_items).is_err() {
-                return Err(Error::invalid_input("Zipped item count exceeds u32"));
-            }
-            if u32::try_from(values.num_visible_items).is_err() {
-                return Err(Error::invalid_input("Zipped leaf count exceeds u32"));
             }
             validate_zipped_values(values)
         }
@@ -469,8 +464,7 @@ fn validate_zipped_encoding(
             && bits.is_multiple_of(8)
             && matches!(
                 encoding.compression.as_ref(),
-                Some(Compression::Flat(flat))
-                    if flat.bits_per_value == u64::from(bits) && flat.data.is_none()
+                Some(Compression::Flat(flat)) if flat.bits_per_value == u64::from(bits)
             )
         {
             return Ok(());
@@ -602,7 +596,14 @@ mod grammar_tests {
     use metadata::{CompressiveEncoding, compressive_encoding::Compression};
 
     fn flat(bits_per_value: u64) -> CompressiveEncoding {
-        EncodingUtils::flat(bits_per_value, None)
+        EncodingUtils::flat(bits_per_value)
+    }
+
+    fn fsst_block(values: CompressiveEncoding) -> CompressiveEncoding {
+        // A disabled table stores the item bytes verbatim.
+        let mut table = vec![0; 2312];
+        table[4..8].copy_from_slice(&0x46535354_u32.to_le_bytes());
+        EncodingUtils::fsst(values, table)
     }
 
     fn general(values: CompressiveEncoding) -> CompressiveEncoding {
@@ -622,6 +623,10 @@ mod grammar_tests {
 
     fn bitpacked_fsl() -> CompressiveEncoding {
         EncodingUtils::fsl(2, false, EncodingUtils::out_of_line_bitpacking(32, 4))
+    }
+
+    fn shifted() -> CompressiveEncoding {
+        EncodingUtils::shifted_bitpacking(32, 16, 16)
     }
 
     #[test]
@@ -679,26 +684,41 @@ mod grammar_tests {
     #[rstest::rstest]
     #[case::flat(flat(32), [true, true, true, true, false])]
     #[case::constant(EncodingUtils::constant(Some(0_u32.to_le_bytes().to_vec().into())), [true, false, false, true, false])]
-    #[case::variable(EncodingUtils::variable(flat(32), None), [false, true, true, false, true])]
-    #[case::inline(EncodingUtils::inline_bitpacking(32, None), [true, true, true, false, false])]
+    #[case::constant_none(EncodingUtils::constant(None), [true, false, false, false, false])]
+    #[case::variable(EncodingUtils::variable(flat(32)), [false, true, true, false, true])]
+    #[case::variable_range(EncodingUtils::variable(EncodingUtils::range(32, 0, 48)), [false, false, true, true, false])]
+    #[case::inline(EncodingUtils::inline_bitpacking(32), [true, true, true, false, false])]
     #[case::out_of_line(EncodingUtils::out_of_line_bitpacking(32, 4), [true, true, false, false, false])]
-    #[case::fsst(EncodingUtils::fsst(EncodingUtils::variable(flat(32), None), vec![1]), [false, false, true, false, true])]
+    #[case::fsst(fsst_block(EncodingUtils::variable(flat(32))), [false, true, true, false, true])]
+    #[case::truncated_fsst_table(EncodingUtils::fsst(EncodingUtils::variable(flat(32)), vec![1]), [false, false, true, false, true])]
     #[case::dictionary(EncodingUtils::dictionary(flat(32), flat(32), 1), [true, false, false, false, false])]
     #[case::rle(EncodingUtils::rle(flat(32), flat(32)), [true, true, true, false, false])]
     #[case::byte_stream_split(EncodingUtils::byte_stream_split(32), [false, false, true, false, false])]
+    #[case::byte_stream_split_16(EncodingUtils::byte_stream_split(16), [false, false, true, false, false])]
     #[case::alp(EncodingUtils::alp(32), [false, false, true, false, false])]
     #[case::pcodec(EncodingUtils::pcodec(flat(32)), [false, false, true, false, false])]
     #[case::general_flat(general(flat(32)), [true, true, true, false, false])]
-    #[case::general_variable(general(EncodingUtils::variable(flat(32), None)), [false, true, true, false, true])]
+    #[case::general_variable(general(EncodingUtils::variable(flat(32))), [false, true, true, false, true])]
     #[case::fixed_size_list(EncodingUtils::fsl(2, false, flat(32)), [false, true, true, true, false])]
     #[case::fsl_rle(EncodingUtils::fsl(2, false, EncodingUtils::rle(flat(32), flat(16))), [false, false, true, false, false])]
     #[case::fsl_bitpacking(bitpacked_fsl(), [false, false, true, true, false])]
     #[case::general_fsl_bitpacking(general(bitpacked_fsl()), [false, false, false, false, true])]
+    #[case::shifted_bitpacking(shifted(), [false, false, false, false, false])]
+    #[case::general_shifted_bitpacking(general(shifted()), [false, false, false, false, false])]
+    #[case::fsl_shifted_bitpacking(EncodingUtils::fsl(2, false, shifted()), [false, false, true, true, false])]
+    #[case::nested_fsl_shifted_bitpacking(EncodingUtils::fsl(3, true, EncodingUtils::fsl(2, true, shifted())), [false, false, true, true, false])]
+    #[case::fsl_general_shifted_bitpacking(EncodingUtils::fsl(2, false, general(shifted())), [false, false, false, false, false])]
+    #[case::general_fsl_shifted_bitpacking(general(EncodingUtils::fsl(2, false, shifted())), [false, false, false, false, false])]
     #[case::packed_struct(EncodingUtils::packed_struct(flat(32), vec![32]), [false, false, true, true, false])]
     #[case::variable_packed_struct(EncodingUtils::packed_struct_variable(vec![
         EncodingUtils::packed_struct_field_fixed(flat(32), 32),
-        EncodingUtils::packed_struct_field_variable(EncodingUtils::variable(flat(32), None), 32),
+        EncodingUtils::packed_struct_field_variable(EncodingUtils::variable(flat(32)), 32),
     ]), [false, false, false, false, true])]
+    #[case::variable_packed_struct_fixed(EncodingUtils::packed_struct_variable(vec![
+        EncodingUtils::packed_struct_field_fixed(EncodingUtils::constant(Some(vec![4_u8].into())), 0),
+        EncodingUtils::packed_struct_field_fixed(flat(64), 64),
+        EncodingUtils::packed_struct_field_fixed(EncodingUtils::variable(EncodingUtils::range(32, 0, 48)), 384),
+    ]), [false, false, false, true, true])]
     #[case::range(EncodingUtils::range(32, 0, 1), [true, false, false, false, false])]
     #[case::monotonic_delta(EncodingUtils::delta(32, 0, flat(32)), [true, false, false, false, false])]
     #[case::monotonic_delta_range(EncodingUtils::delta(32, 0, EncodingUtils::range(32, 0, 1)), [true, false, false, false, false])]
@@ -735,7 +755,7 @@ mod grammar_tests {
 
     #[test]
     fn rejects_inline_bitpacking_with_invalid_width() {
-        let encoding = EncodingUtils::inline_bitpacking(7, None);
+        let encoding = EncodingUtils::inline_bitpacking(7);
         for position in [
             EncodingPosition::BufferBackedBlock,
             EncodingPosition::MiniBlock,
@@ -744,7 +764,7 @@ mod grammar_tests {
             assert!(matches!(error, Error::InvalidInput { .. }));
             assert!(error.to_string().contains("got 7"), "{error}");
         }
-        let encoding = EncodingUtils::inline_bitpacking(128, None);
+        let encoding = EncodingUtils::inline_bitpacking(128);
         validate_compressive_encoding(&encoding, EncodingPosition::MiniBlock).unwrap();
     }
 
@@ -764,22 +784,20 @@ mod grammar_tests {
 
     #[rstest::rstest]
     #[case::dictionary_offsets(
-        EncodingUtils::variable(EncodingUtils::dictionary(flat(32), flat(32), 1), None),
+        EncodingUtils::variable(EncodingUtils::dictionary(flat(32), flat(32), 1)),
         true
     )]
-    #[case::rle_offsets(
-        EncodingUtils::variable(EncodingUtils::rle(flat(32), flat(32)), None),
-        true
-    )]
+    #[case::rle_offsets(EncodingUtils::variable(EncodingUtils::rle(flat(32), flat(32))), true)]
     #[case::monotonic_delta_offsets(
-        EncodingUtils::variable(EncodingUtils::delta(32, 0, flat(32)), None),
+        EncodingUtils::variable(EncodingUtils::delta(32, 0, flat(32))),
         true
     )]
     #[case::dictionary_rle_offsets(
-        EncodingUtils::variable(
-            EncodingUtils::dictionary(EncodingUtils::rle(flat(32), flat(32)), flat(32), 1),
-            None
-        ),
+        EncodingUtils::variable(EncodingUtils::dictionary(
+            EncodingUtils::rle(flat(32), flat(32)),
+            flat(32),
+            1
+        )),
         false
     )]
     fn variable_miniblocks_use_typed_offset_grammar(
@@ -898,11 +916,44 @@ mod grammar_tests {
         EncodingPosition::BufferBackedBlock,
         EncodingUtils::fsl(1, false, EncodingUtils::range(32, 0, 1))
     )]
+    #[case::block_fsst_flat(EncodingPosition::BufferBackedBlock, fsst_block(flat(32)))]
+    #[case::block_fsst_offsets(
+        EncodingPosition::BufferBackedBlock,
+        fsst_block(EncodingUtils::variable(flat(16)))
+    )]
     #[case::miniblock_fsst(EncodingPosition::MiniBlock, EncodingUtils::fsst(flat(32), vec![1]))]
-    #[case::miniblock_split(EncodingPosition::MiniBlock, EncodingUtils::byte_stream_split(16))]
+    #[case::miniblock_split(EncodingPosition::MiniBlock, EncodingUtils::byte_stream_split(8))]
+    #[case::miniblock_fsl_shifted_zero_shift(
+        EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(32, 16, 0))
+    )]
+    #[case::miniblock_fsl_shifted_zero_width(
+        EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(32, 0, 16))
+    )]
+    #[case::miniblock_fsl_shifted_past_word(
+        EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(32, 17, 16))
+    )]
+    #[case::miniblock_fsl_shifted_overflow(
+        EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(64, u64::MAX, u64::MAX))
+    )]
+    #[case::miniblock_fsl_shifted_width_8(
+        EncodingPosition::MiniBlock,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(8, 4, 2))
+    )]
+    #[case::per_value_fsl_shifted_zero_shift(
+        EncodingPosition::FixedPerValue,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(16, 8, 0))
+    )]
+    #[case::per_value_fsl_shifted_past_word(
+        EncodingPosition::FixedPerValue,
+        EncodingUtils::fsl(2, false, EncodingUtils::shifted_bitpacking(64, 60, 5))
+    )]
     #[case::miniblock_rle(
         EncodingPosition::MiniBlock,
-        EncodingUtils::rle(EncodingUtils::inline_bitpacking(32, None), flat(16))
+        EncodingUtils::rle(EncodingUtils::inline_bitpacking(32), flat(16))
     )]
     #[case::miniblock_fsl_invalid_rle_width(
         EncodingPosition::MiniBlock,
@@ -918,7 +969,7 @@ mod grammar_tests {
     )]
     #[case::per_value_offsets(
         EncodingPosition::VariablePerValue,
-        EncodingUtils::variable(EncodingUtils::rle(flat(32), flat(16)), None)
+        EncodingUtils::variable(EncodingUtils::rle(flat(32), flat(16)))
     )]
     #[case::per_value_fsst(EncodingPosition::VariablePerValue, EncodingUtils::fsst(flat(32), vec![1]))]
     #[case::per_value_general(
@@ -926,7 +977,7 @@ mod grammar_tests {
         general(EncodingUtils::rle(flat(32), flat(16)))
     )]
     #[case::packed_fixed_field(EncodingPosition::VariablePerValue, EncodingUtils::packed_struct_variable(vec![
-        EncodingUtils::packed_struct_field_fixed(EncodingUtils::variable(flat(32), None), 32),
+        EncodingUtils::packed_struct_field_fixed(EncodingUtils::variable(flat(32)), 32),
     ]))]
     #[case::packed_variable_field(EncodingPosition::VariablePerValue, EncodingUtils::packed_struct_variable(vec![
         EncodingUtils::packed_struct_field_variable(flat(32), 32),
@@ -943,8 +994,8 @@ mod grammar_tests {
     #[rstest::rstest]
     #[case::flat_fixed(flat(32), false, true)]
     #[case::flat_variable(flat(32), true, false)]
-    #[case::variable_fixed(EncodingUtils::variable(flat(32), None), false, false)]
-    #[case::variable_variable(EncodingUtils::variable(flat(32), None), true, true)]
+    #[case::variable_fixed(EncodingUtils::variable(flat(32)), false, false)]
+    #[case::variable_variable(EncodingUtils::variable(flat(32)), true, true)]
     #[case::general_tensor(general(EncodingUtils::fsl(2, false, flat(32))), true, true)]
     #[case::general_axis_delta(general(axis_delta()), true, true)]
     #[case::rle(EncodingUtils::rle(flat(32), flat(16)), false, false)]
@@ -988,23 +1039,23 @@ mod grammar_tests {
     }
 
     #[rstest::rstest]
-    #[case::flat(flat(32), EncodingUtils::variable(flat(32), None), true)]
+    #[case::flat(flat(32), EncodingUtils::variable(flat(32)), true)]
     #[case::range(
         EncodingUtils::range(32, 0, 1),
-        EncodingUtils::variable(flat(32), None),
+        EncodingUtils::variable(flat(32)),
         true
     )]
     #[case::dictionary(
         EncodingUtils::dictionary(flat(32), flat(32), 1),
-        EncodingUtils::variable(flat(32), None),
+        EncodingUtils::variable(flat(32)),
         true
     )]
     #[case::nested_dictionary(
         EncodingUtils::dictionary(EncodingUtils::rle(flat(32), flat(32)), flat(32), 1),
-        EncodingUtils::variable(flat(32), None),
+        EncodingUtils::variable(flat(32)),
         false
     )]
-    #[case::wrong_index_width(flat(64), EncodingUtils::variable(flat(32), None), false)]
+    #[case::wrong_index_width(flat(64), EncodingUtils::variable(flat(32)), false)]
     #[case::invalid_items(flat(32), EncodingUtils::dictionary(flat(32), flat(32), 1), false)]
     fn planar_indexed_values_use_typed_indices_and_variable_items(
         #[case] indices: CompressiveEncoding,
@@ -1036,6 +1087,91 @@ mod grammar_tests {
             let error = validate_planar_layout(&layout).unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }));
             assert!(error.to_string().contains("positions"));
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::all_constant_packed_struct(
+        0,
+        EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::constant(Some(vec![1_u8].into())), 0),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::constant(Some(b"".to_vec().into())), 0),
+        ]),
+        true
+    )]
+    #[case::top_level_constant(
+        0,
+        EncodingUtils::constant(Some(42_u32.to_le_bytes().to_vec().into())),
+        true
+    )]
+    #[case::promoted_fixed_packed_struct(
+        448,
+        EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::constant(Some(vec![4_u8].into())), 0),
+            EncodingUtils::packed_struct_field_fixed(flat(64), 64),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::variable(EncodingUtils::range(32, 0, 48)),
+                384,
+            ),
+        ]),
+        true
+    )]
+    #[case::flat_zero_rejected(0, flat(0), false)]
+    #[case::constant_none_rejected(0, EncodingUtils::constant(None), false)]
+    #[case::width_mismatch_rejected(
+        64,
+        EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(flat(32), 32),
+        ]),
+        false
+    )]
+    #[case::range_nonzero_start_rejected(
+        384,
+        EncodingUtils::variable(EncodingUtils::range(32, 1, 48)),
+        false
+    )]
+    #[case::range_zero_step_rejected(
+        0,
+        EncodingUtils::variable(EncodingUtils::range(32, 0, 0)),
+        false
+    )]
+    #[case::variable_child_in_fixed_packed_rejected(
+        64,
+        EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(flat(64), 64),
+            EncodingUtils::packed_struct_field_variable(EncodingUtils::variable(flat(32)), 32),
+        ]),
+        false
+    )]
+    #[case::empty_packed_struct_rejected(0, EncodingUtils::packed_struct_variable(vec![]), false)]
+    fn zipped_fixed_width_per_value_grammar_validation(
+        #[case] bits_per_value: u32,
+        #[case] compression: CompressiveEncoding,
+        #[case] supported: bool,
+    ) {
+        let layout = pb23::PlanarLayout {
+            structure: Some(pb23::StructuralPlane {
+                codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                    layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+                })),
+            }),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
+                    compression: Some(compression),
+                    levels: Some(pb23::DenseZipLevels::default()),
+                    addressing: Some(pb23::zipped_values::Addressing::BitsPerValue(
+                        bits_per_value,
+                    )),
+                    num_items: 4,
+                    num_visible_items: 4,
+                })),
+            }),
+        };
+        if supported {
+            validate_planar_layout(&layout).unwrap();
+        } else {
+            let error = validate_planar_layout(&layout).unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         }
     }
 }

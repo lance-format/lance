@@ -22,6 +22,7 @@ import org.lance.expire.ExpireVersionsPlan;
 import org.lance.expire.ExpireVersionsPolicy;
 import org.lance.expire.ExpireVersionsStats;
 import org.lance.file.FileWriteOptions;
+import org.lance.index.DistanceType;
 import org.lance.index.Index;
 import org.lance.index.IndexBuildProgress;
 import org.lance.index.IndexCriteria;
@@ -32,6 +33,9 @@ import org.lance.index.IndexSegmentStatistics;
 import org.lance.index.IndexType;
 import org.lance.index.OptimizeOptions;
 import org.lance.index.scalar.ZoneStats;
+import org.lance.index.vector.IvfPartitionAssignments;
+import org.lance.index.vector.RefinedVectorCandidate;
+import org.lance.index.vector.VectorIndexCandidates;
 import org.lance.ipc.DataStatistics;
 import org.lance.ipc.FtsGlobalStatistics;
 import org.lance.ipc.FtsQueryOptions;
@@ -49,6 +53,8 @@ import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.namespace.LanceNamespace;
 import org.lance.operation.UpdateConfig;
 import org.lance.operation.UpdateMap;
+import org.lance.schema.BatchUdf;
+import org.lance.schema.BatchUdfBridge;
 import org.lance.schema.ColumnAlteration;
 import org.lance.schema.LanceSchema;
 import org.lance.schema.SqlExpressions;
@@ -64,6 +70,7 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -74,6 +81,8 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -93,8 +102,14 @@ import java.util.stream.Collectors;
  *
  * <p>Arrow Java has no 32 or 64-bit decimal vector. Data read from Lance (scans, take, sample,
  * namespace queries) carries Decimal32 and Decimal64 columns as Decimal128 with the same precision
- * and scale, and writing data that declares a Decimal32 or Decimal64 field throws {@link
- * UnsupportedOperationException} (https://github.com/lance-format/lance/issues/11681).
+ * and scale. Appending to an existing dataset, merge insert, and fragment column updates accept
+ * Decimal128 values for top-level Decimal32 and Decimal64 columns of the same scale. Fragment
+ * writes also accept these values when the target schema is supplied through {@link
+ * WriteFragmentBuilder#schema(LanceSchema)}. Adding columns from an Arrow stream accepts the same
+ * values when the new column types are declared through {@link #addColumns(ArrowArrayStream,
+ * Schema, Optional)}. A value outside the target precision throws {@link IllegalArgumentException}.
+ * Input data that declares a Decimal32 or Decimal64 field throws {@link
+ * UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
   static {
@@ -111,8 +126,8 @@ public class Dataset implements Closeable {
   private boolean ownsSession = false;
 
   /**
-   * Serializes create/merge index builds on this Dataset handle. Always acquire the lifecycle read
-   * lock first so a queued close cannot deadlock a reentrant read-lock owner.
+   * Serializes index builds that commit on this handle. Acquire the lifecycle read lock first so a
+   * queued close cannot deadlock a reentrant read-lock owner.
    */
   private final ReentrantLock indexBuildLock = new ReentrantLock();
 
@@ -181,8 +196,7 @@ public class Dataset implements Closeable {
     Preconditions.checkNotNull(path);
     Preconditions.checkNotNull(schema);
     Preconditions.checkNotNull(params);
-    try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-      Data.exportSchema(allocator, schema, null, arrowSchema);
+    try (ArrowSchema arrowSchema = Utils.toFfi(schema, allocator)) {
       Dataset dataset =
           createWithFfiSchema(
               arrowSchema.memoryAddress(),
@@ -192,6 +206,7 @@ public class Dataset implements Closeable {
               params.getMaxBytesPerFile(),
               params.getMode(),
               params.getEnableStableRowIds(),
+              params.getEnableTableUUID(),
               params.getDataStorageVersion(),
               params.getEnableV2ManifestPaths(),
               params.getStorageOptions(),
@@ -206,18 +221,6 @@ public class Dataset implements Closeable {
     }
   }
 
-  /**
-   * Create a dataset with given stream.
-   *
-   * @param allocator buffer allocator
-   * @param stream arrow stream
-   * @param path dataset uri
-   * @param params write parameters
-   * @return Dataset
-   * @deprecated Use {@link #write()} builder instead. For example: {@code
-   *     Dataset.write().allocator(allocator).stream(stream).uri(path)
-   *     .mode(WriteMode.CREATE).execute()}
-   */
   /**
    * Create a dataset with given stream.
    *
@@ -242,6 +245,7 @@ public class Dataset implements Closeable {
       Optional<Long> maxBytesPerFile,
       Optional<String> mode,
       Optional<Boolean> enableStableRowIds,
+      boolean enableTableUUID,
       Optional<String> dataStorageVersion,
       Optional<Boolean> enableV2ManifestPaths,
       Map<String, String> storageOptions,
@@ -262,6 +266,7 @@ public class Dataset implements Closeable {
    * @param maxBytesPerFile max bytes per file
    * @param mode write mode
    * @param enableStableRowIds whether to enable stable row ids
+   * @param enableTableUUID whether to assign a persistent UUID on creation
    * @param dataStorageVersion data storage version
    * @param enableV2ManifestPaths whether to enable v2 manifest paths
    * @param storageOptions storage options
@@ -281,6 +286,7 @@ public class Dataset implements Closeable {
       Optional<Long> maxBytesPerFile,
       Optional<String> mode,
       Optional<Boolean> enableStableRowIds,
+      boolean enableTableUUID,
       Optional<String> dataStorageVersion,
       Optional<Boolean> enableV2ManifestPaths,
       Map<String, String> storageOptions,
@@ -334,6 +340,7 @@ public class Dataset implements Closeable {
             params.getMaxBytesPerFile(),
             params.getMode(),
             params.getEnableStableRowIds(),
+            params.getEnableTableUUID(),
             params.getDataStorageVersion(),
             params.getEnableV2ManifestPaths(),
             params.getStorageOptions(),
@@ -476,23 +483,26 @@ public class Dataset implements Closeable {
     if (effectiveSession == null && options.getSession().isPresent()) {
       effectiveSession = options.getSession().get();
     }
-    long sessionHandle = effectiveSession != null ? effectiveSession.getNativeHandle() : 0;
-
-    Dataset dataset =
-        openNative(
-            path,
-            options.getVersion(),
-            options.getRef(),
-            options.getBlockSize(),
-            options.getIndexCacheSizeBytes(),
-            options.getMetadataCacheSizeBytes(),
-            options.getStorageOptions(),
-            baseStoreParams,
-            options.getSerializedManifest(),
-            sessionHandle,
-            namespaceClient,
-            tableId,
-            namespaceClientManagedVersioning);
+    Dataset dataset;
+    // Pin the session so a concurrent close() cannot free the handle during the native call.
+    try (Session pinnedSession = effectiveSession == null ? null : effectiveSession.pin()) {
+      long sessionHandle = pinnedSession != null ? pinnedSession.getNativeHandle() : 0;
+      dataset =
+          openNative(
+              path,
+              options.getVersion(),
+              options.getRef(),
+              options.getBlockSize(),
+              options.getIndexCacheSizeBytes(),
+              options.getMetadataCacheSizeBytes(),
+              options.getStorageOptions(),
+              baseStoreParams,
+              options.getSerializedManifest(),
+              sessionHandle,
+              namespaceClient,
+              tableId,
+              namespaceClientManagedVersioning);
+    }
     dataset.separateDerivedAllocators = selfManagedAllocator;
     if (selfManagedAllocator) {
       dataset.ownAllocator(allocator == null ? new RootAllocator(Long.MAX_VALUE) : allocator);
@@ -969,14 +979,90 @@ public class Dataset implements Closeable {
    *     transform.
    */
   public void addColumns(ArrowArrayStream stream, Optional<Long> batchSize) {
+    addColumnsFromStream(stream, null, batchSize);
+  }
+
+  /**
+   * Add columns, for example {@code dataset.addColumns(values, target, Optional.empty())}. The
+   * target schema declares a subset of new top-level Decimal32 or Decimal64 columns and the stream
+   * supplies same-scale Decimal128 values. Empty targets infer all types from the input. Narrow
+   * decimals require data storage version 2.3 or later.
+   *
+   * <p>The caller owns the Arrow C stream until JNI imports it. If the call fails before import,
+   * the caller must release the stream. In a {@code finally} block before closing the wrapper, call
+   * {@link ArrowArrayStream#release()} if {@code stream.snapshot().release != 0}.
+   *
+   * @param stream one row per live row in fragment order, then row address order
+   * @param targetDecimalSchema names and types of the new narrow decimal columns
+   * @param batchSize read batch size, or empty for the default
+   * @throws IllegalArgumentException if the target is invalid or a value cannot be narrowed
+   */
+  public void addColumns(
+      ArrowArrayStream stream, Schema targetDecimalSchema, Optional<Long> batchSize) {
+    addColumnsFromStream(stream, validateTargetDecimalSchema(targetDecimalSchema), batchSize);
+  }
+
+  private void addColumnsFromStream(
+      ArrowArrayStream stream, Schema targetDecimalSchema, Optional<Long> batchSize) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      nativeAddColumnsByReader(stream.memoryAddress(), batchSize);
+      nativeAddColumnsByReader(stream.memoryAddress(), batchSize, targetDecimalSchema);
     }
   }
 
   private native void nativeAddColumnsByReader(
-      long arrowStreamMemoryAddress, Optional<Long> batchSize);
+      long arrowStreamMemoryAddress, Optional<Long> batchSize, Schema targetDecimalSchema);
+
+  static Schema validateTargetDecimalSchema(Schema targetDecimalSchema) {
+    Preconditions.checkArgument(targetDecimalSchema != null, "targetDecimalSchema is required");
+    CharsetEncoder utf8 = StandardCharsets.UTF_8.newEncoder();
+    for (Field field : targetDecimalSchema.getFields()) {
+      String name = field.getName();
+      Preconditions.checkArgument(
+          name != null && name.indexOf(0) < 0 && utf8.canEncode(name),
+          "Target decimal field names must be valid UTF-8 without NUL");
+      Preconditions.checkArgument(
+          field.getType() instanceof ArrowType.Decimal
+              && field.getDictionary() == null
+              && field.getChildren().isEmpty(),
+          "Target decimal field '" + name + "' must be a plain top-level decimal");
+    }
+    return targetDecimalSchema;
+  }
+
+  /**
+   * Add columns computed by a user-defined function applied to each batch of existing rows.
+   *
+   * @param udf The function mapping a batch of input rows to the new columns
+   * @param outputSchema The schema of the batches returned by {@code udf}
+   * @param readColumns The columns passed to {@code udf}; all columns if empty
+   * @param batchSize The number of rows to read at a time from the source dataset
+   */
+  public void addColumns(
+      BatchUdf udf,
+      Schema outputSchema,
+      Optional<List<String>> readColumns,
+      Optional<Long> batchSize) {
+    Preconditions.checkNotNull(udf, "udf cannot be null");
+    Preconditions.checkNotNull(outputSchema, "outputSchema cannot be null");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
+        Data.exportSchema(allocator, outputSchema, null, arrowSchema);
+        nativeAddColumnsByBatchUdf(
+            new BatchUdfBridge(udf, allocator),
+            arrowSchema.memoryAddress(),
+            readColumns,
+            batchSize);
+      }
+    }
+  }
+
+  private native void nativeAddColumnsByBatchUdf(
+      BatchUdfBridge bridge,
+      long outputSchemaAddress,
+      Optional<List<String>> readColumns,
+      Optional<Long> batchSize);
 
   /**
    * Add columns to the dataset.
@@ -987,8 +1073,7 @@ public class Dataset implements Closeable {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
       Preconditions.checkArgument(schema != null, "Schema is empty");
-      try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, schema, null, arrowSchema);
+      try (ArrowSchema arrowSchema = Utils.toFfi(schema, allocator)) {
         nativeAddColumnsBySchema(arrowSchema.memoryAddress());
       }
     }
@@ -1040,8 +1125,7 @@ public class Dataset implements Closeable {
           castFields.add(new Field("f" + castIndex++, castFieldType(alteration), null));
         }
       }
-      try (ArrowSchema castSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, new Schema(castFields), null, castSchema);
+      try (ArrowSchema castSchema = Utils.toFfi(new Schema(castFields), allocator)) {
         nativeAlterColumns(columnAlterations, castSchema.memoryAddress());
       }
     }
@@ -1176,6 +1260,145 @@ public class Dataset implements Closeable {
   private native long[] nativeGetRowAddresses(List<Long> rowIds);
 
   /**
+   * Rank IVF partitions for a batch of queries on one index segment in this dataset snapshot.
+   *
+   * <p>The assignments carry Lance's query-to-centroid distances along with the partition IDs. A
+   * distributed caller can assign a subset of each query's partitions to each worker, retaining the
+   * matching distances and using the same numbered snapshot to search them.
+   *
+   * <pre>{@code
+   * IvfPartitionAssignments assignments =
+   *     dataset.planVectorIndexPartitions("embedding", segmentId, queryVectors, 8);
+   * }</pre>
+   *
+   * @param column the fixed-size Float32 vector column
+   * @param segmentId the UUID of the committed index segment
+   * @param queryVectors a nonempty batch of vectors matching the column dimension
+   * @param nprobes the positive maximum number of partitions to select per query
+   * @return ranked assignments in query order, bound to the dataset's current numbered snapshot
+   * @throws IllegalArgumentException if the segment, query shape, or probe count is invalid
+   * @throws IOException if reading the index fails
+   */
+  public IvfPartitionAssignments planVectorIndexPartitions(
+      String column, UUID segmentId, float[][] queryVectors, int nprobes) throws IOException {
+    Preconditions.checkArgument(column != null && !column.isEmpty(), "column cannot be empty");
+    Preconditions.checkNotNull(segmentId, "segmentId cannot be null");
+    Preconditions.checkArgument(
+        queryVectors != null && queryVectors.length > 0, "queryVectors cannot be empty");
+    Preconditions.checkArgument(nprobes > 0, "nprobes must be positive");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativePlanVectorIndexPartitions(column, segmentId.toString(), queryVectors, nprobes);
+    }
+  }
+
+  private native IvfPartitionAssignments nativePlanVectorIndexPartitions(
+      String column, String segmentId, float[][] queryVectors, int nprobes) throws IOException;
+
+  /**
+   * Search preselected IVF partitions in one index segment on this dataset snapshot.
+   *
+   * <p>This is a candidate search for callers that assign partitions to separate workers. Each
+   * assignment belongs to one query and carries that query's centroid distances. An empty
+   * assignment produces an empty result for that query. The result carries distances in native
+   * index units and retains logical row IDs for refinement.
+   *
+   * <pre>{@code
+   * IvfPartitionAssignments assignments =
+   *     new IvfPartitionAssignments(version, segmentId, partitionIds, centroidDistances);
+   * VectorIndexCandidates candidates =
+   *     dataset.searchVectorIndexPartitions("embedding", queryVectors, assignments, 32);
+   * }</pre>
+   *
+   * @param column the fixed-size Float32 vector column
+   * @param queryVectors a nonempty batch of vectors matching the column dimension
+   * @param assignments the snapshot, index segment, and partition assignments in query order
+   * @param k the positive candidate limit per query
+   * @return candidate row IDs and distances grouped in input query order
+   * @throws IllegalArgumentException if the snapshot, segment, query shape, or assignments are
+   *     invalid
+   * @throws IOException if reading the index fails
+   */
+  public VectorIndexCandidates searchVectorIndexPartitions(
+      String column, float[][] queryVectors, IvfPartitionAssignments assignments, int k)
+      throws IOException {
+    Preconditions.checkArgument(column != null && !column.isEmpty(), "column cannot be empty");
+    Preconditions.checkArgument(
+        queryVectors != null && queryVectors.length > 0, "queryVectors cannot be empty");
+    Preconditions.checkNotNull(assignments, "assignments cannot be null");
+    Preconditions.checkArgument(k > 0, "k must be positive");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeSearchVectorIndexPartitions(
+          column,
+          queryVectors,
+          assignments.getVersion(),
+          assignments.getSegmentId().toString(),
+          assignments.getPartitionIds(),
+          assignments.getCentroidDistances(),
+          k);
+    }
+  }
+
+  private native VectorIndexCandidates nativeSearchVectorIndexPartitions(
+      String column,
+      float[][] queryVectors,
+      long version,
+      String segmentId,
+      int[][] partitionIds,
+      float[][] centroidDistances,
+      int k)
+      throws IOException;
+
+  /**
+   * Refine a batch of vector queries against their supplied candidate row IDs on this snapshot.
+   *
+   * <p>The queries must match the dimension of the fixed-size Float32 vector column. Candidate rows
+   * shared between queries are fetched once per call. Unresolved stable row IDs, deleted rows, null
+   * stored vectors, and candidates with non-finite computed distances are omitted. A non-finite
+   * distance can occur even when the stored vector contains only finite values. Invalid physical
+   * row addresses can cause a read error. Each query's results are sorted by distance, with ties
+   * broken by unsigned row ID. Duplicate candidate IDs within a query appear at most once.
+   *
+   * <pre>{@code
+   * RefinedVectorCandidate[][] results = dataset.refineVectorCandidates(
+   *     "vector", DistanceType.L2,
+   *     new float[][] {{1.0f, 2.0f}, {3.0f, 4.0f}},
+   *     new long[][] {{firstRowId, secondRowId}, {secondRowId}}, 10);
+   * }</pre>
+   *
+   * @param column the vector column
+   * @param metric the exact distance metric, one of L2, Cosine, or Dot
+   * @param queryVectors the nonempty batch of query vectors
+   * @param rowIds one array of logical row IDs per query, which may be empty
+   * @param k the positive maximum number of results per query
+   * @return one result array per input query in the original query order, each containing between
+   *     zero and {@code k} results
+   * @throws IllegalArgumentException if the metric, query shape, or result limit is invalid
+   * @throws IOException if reading the candidate vectors fails
+   */
+  public RefinedVectorCandidate[][] refineVectorCandidates(
+      String column, DistanceType metric, float[][] queryVectors, long[][] rowIds, int k)
+      throws IOException {
+    Preconditions.checkArgument(column != null && !column.isEmpty(), "column cannot be empty");
+    Preconditions.checkArgument(metric != null, "metric cannot be null");
+    Preconditions.checkArgument(
+        queryVectors != null && queryVectors.length > 0, "queryVectors cannot be empty");
+    Preconditions.checkArgument(
+        rowIds != null && rowIds.length == queryVectors.length,
+        "rowIds must have one array per query vector");
+    Preconditions.checkArgument(k > 0, "k must be positive");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeRefineVectorCandidates(column, metric.name(), queryVectors, rowIds, k);
+    }
+  }
+
+  private native RefinedVectorCandidate[][] nativeRefineVectorCandidates(
+      String column, String metric, float[][] queryVectors, long[][] rowIds, int k)
+      throws IOException;
+
+  /**
    * Randomly sample n rows from the dataset.
    *
    * <p>The returned rows are in row-id order (not random order), which allows the underlying take
@@ -1289,6 +1512,25 @@ public class Dataset implements Closeable {
   }
 
   private native Version nativeGetVersion();
+
+  /**
+   * Gets the table UUID from the opened snapshot without accessing storage. Versions and branches
+   * share a UUID. Independent clones have their own UUID.
+   *
+   * <pre>{@code
+   * Optional<UUID> tableUUID = dataset.uuid();
+   * }</pre>
+   *
+   * @return the table UUID, or empty if the table was created without one
+   */
+  public Optional<UUID> uuid() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return Optional.ofNullable(nativeGetUUID());
+    }
+  }
+
+  private native UUID nativeGetUUID();
 
   /**
    * Get the version history of the dataset.
@@ -1531,9 +1773,9 @@ public class Dataset implements Closeable {
   /**
    * Creates a new index on the dataset.
    *
-   * <p>Concurrent {@link #createIndex} / {@link #mergeIndexMetadata} calls that commit on the same
-   * Dataset handle are serialized. Uncommitted builds (with fragment ids, or a BTree build from
-   * preprocessed data) only read this handle's snapshot and may run concurrently.
+   * <p>Concurrent {@link #createIndex} calls that commit on the same Dataset handle are serialized.
+   * Uncommitted builds (with fragment ids, or a BTree build from preprocessed data) only read this
+   * handle's snapshot and may run concurrently.
    *
    * @param options options for building index
    * @return the metadata of the created index
@@ -1550,8 +1792,8 @@ public class Dataset implements Closeable {
    * callback must be thread-safe because Lance may invoke it concurrently from native runtime
    * threads. Callbacks may re-enter read-only methods on this Dataset. Conflicting write re-entry
    * from a callback is rejected; unrelated concurrent callers keep their normal wait behavior.
-   * Concurrent {@link #createIndex} / {@link #mergeIndexMetadata} calls that commit on the same
-   * Dataset handle are serialized; uncommitted builds may run concurrently.
+   * Concurrent {@link #createIndex} calls that commit on the same Dataset handle are serialized;
+   * uncommitted builds may run concurrently.
    *
    * <pre>{@code
    * Index index = dataset.createIndex(options, new IndexBuildProgress() {
@@ -1670,69 +1912,39 @@ public class Dataset implements Closeable {
 
   private native void nativeDropIndex(String name);
 
+  /**
+   * @deprecated Call {@link #createIndex(IndexOptions)} with {@link
+   *     IndexOptions.Builder#withFragmentIds(List)} to build each uncommitted segment. Optionally
+   *     combine segments with {@link #mergeExistingIndexSegments}, then publish them with {@link
+   *     #commitExistingIndexSegments}.
+   */
+  @Deprecated
   public void mergeIndexMetadata(
       String indexUUID, IndexType indexType, Optional<Integer> batchReadHead) {
-    mergeIndexMetadataInternal(indexUUID, indexType, batchReadHead, null);
+    throw new IllegalArgumentException(
+        indexType
+            + " distributed indexing no longer supports merge_index_metadata. "
+            + "Use createIndex with IndexOptions.Builder.withFragmentIds to build segments, "
+            + "optionally merge them with mergeExistingIndexSegments, then call "
+            + "commitExistingIndexSegments.");
   }
 
-  private native void innerMergeIndexMetadata(
-      String indexUUID, int indexType, Optional<Integer> batchReadHead);
-
   /**
-   * Merge distributed index metadata while reporting stage-level progress.
-   *
-   * <p>Callback re-entry semantics match {@link #createIndex(IndexOptions, IndexBuildProgress)}:
-   * read-only Dataset methods are allowed, conflicting write re-entry is rejected, and concurrent
-   * committing create/merge builds on this handle are serialized.
-   *
-   * @param indexUUID shared UUID used by the distributed index parts
-   * @param indexType type of index metadata to merge
-   * @param batchReadHead optional limit for metadata read concurrency
-   * @param progress thread-safe progress callback
+   * @deprecated Call {@link #createIndex(IndexOptions, IndexBuildProgress)} with {@link
+   *     IndexOptions.Builder#withFragmentIds(List)} to build each uncommitted segment. Optionally
+   *     combine segments with {@link #mergeExistingIndexSegments}, then publish them with {@link
+   *     #commitExistingIndexSegments}.
    */
+  @Deprecated
   public void mergeIndexMetadata(
       String indexUUID,
       IndexType indexType,
       Optional<Integer> batchReadHead,
       IndexBuildProgress progress) {
-    Preconditions.checkNotNull(progress, "progress cannot be null");
-    mergeIndexMetadataInternal(indexUUID, indexType, batchReadHead, progress);
+    mergeIndexMetadata(indexUUID, indexType, batchReadHead);
   }
 
-  private void mergeIndexMetadataInternal(
-      String indexUUID,
-      IndexType indexType,
-      Optional<Integer> batchReadHead,
-      IndexBuildProgress progress) {
-    if (ContextIndexBuildProgress.isActive(this)) {
-      throw new IllegalStateException("Dataset is busy in an index progress callback");
-    }
-    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
-      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      acquireIndexBuildLock();
-      try {
-        if (progress == null) {
-          innerMergeIndexMetadata(indexUUID, indexType.getValue(), batchReadHead);
-        } else {
-          innerMergeIndexMetadataWithProgress(
-              indexUUID,
-              indexType.getValue(),
-              batchReadHead,
-              new ContextIndexBuildProgress(this, progress));
-        }
-      } finally {
-        indexBuildLock.unlock();
-      }
-    }
-  }
-
-  private native void innerMergeIndexMetadataWithProgress(
-      String indexUUID,
-      int indexType,
-      Optional<Integer> batchReadHead,
-      IndexBuildProgress progress);
-
-  /** Merge one caller-defined group of existing uncommitted vector index segments. */
+  /** Merge uncommitted index segments into one segment. */
   public Index mergeExistingIndexSegments(List<Index> segments) {
     Preconditions.checkNotNull(segments, "segments cannot be null");
     Preconditions.checkArgument(!segments.isEmpty(), "segments cannot be empty");
@@ -2022,6 +2234,22 @@ public class Dataset implements Closeable {
   private native FragmentStatistics nativeGetFragmentStatistics();
 
   /**
+   * Get per-fragment physical row counts, base data-file sizes, and row slicing eligibility for
+   * scan planning. Like {@link #getFragmentStatistics()}, this reads only the open snapshot's
+   * metadata and returns arrays in manifest order.
+   *
+   * @return planning statistics including the basic fragment statistics from the same snapshot
+   */
+  public FragmentPlanningStatistics getFragmentPlanningStatistics() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetFragmentPlanningStatistics();
+    }
+  }
+
+  private native FragmentPlanningStatistics nativeGetFragmentPlanningStatistics();
+
+  /**
    * Get per-fragment column-layout statistics for this dataset version: how many data files hold a
    * column of the schema, each file's size and schema field count, the share of dead field slots,
    * and how many overlay files each fragment carries. Only manifest metadata is read.
@@ -2043,6 +2271,10 @@ public class Dataset implements Closeable {
    * Gets the arrow schema of the dataset. Decimal32 and Decimal64 fields keep their stored type
    * here, while data read from them arrives as Decimal128 (see {@link Dataset}).
    *
+   * <p>Dictionary fields use Arrow's message format. For example, a string dictionary with 16-bit
+   * indices has {@code field.getType()} equal to {@code Utf8} and {@code
+   * field.getDictionary().getIndexType()} equal to {@code Int16}.
+   *
    * @return the arrow schema
    */
   public Schema getSchema() {
@@ -2050,7 +2282,7 @@ public class Dataset implements Closeable {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
       try (ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
         importFfiSchema(ffiArrowSchema.memoryAddress());
-        return Data.importSchema(allocator, ffiArrowSchema, null);
+        return Utils.fromFfi(ffiArrowSchema, allocator);
       }
     }
   }
@@ -2058,7 +2290,8 @@ public class Dataset implements Closeable {
   private native void importFfiSchema(long arrowSchemaMemoryAddress);
 
   /**
-   * Get the {@link org.lance.schema.LanceSchema} of the dataset with field ids.
+   * Get the {@link org.lance.schema.LanceSchema} of the dataset with field ids. Dictionary fields
+   * expose the same value and index types as {@link #getSchema()}.
    *
    * @return the LanceSchema
    */
@@ -2099,6 +2332,20 @@ public class Dataset implements Closeable {
   }
 
   private native void nativeOptimizeIndices(OptimizeOptions options);
+
+  /**
+   * Record the minor version of the layout each new index segment is written in, so {@link
+   * OptimizeOptions.Builder#maxRowsToUpgrade(long)} can rebuild segments that are behind. This
+   * refuses writers that do not record minor versions, and cannot be undone.
+   */
+  public void startTrackingIndexMinorVersions() {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeStartTrackingIndexMinorVersions();
+    }
+  }
+
+  private native void nativeStartTrackingIndexMinorVersions();
 
   /**
    * @return all the created indexes names
@@ -2861,8 +3108,65 @@ public class Dataset implements Closeable {
 
   private native Map<String, String> nativeGetTableMetadata();
 
+  /**
+   * Get the clustering definitions recorded in the manifest of this version.
+   *
+   * <p>Change them with {@link CommitBuilder#clusteringDefinitions(List)}.
+   *
+   * @return the clustering definitions, in manifest order; empty if the table has none
+   */
+  public List<ClusteringDefinition> getClusteringDefinitions() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetClusteringDefinitions();
+    }
+  }
+
+  private native List<ClusteringDefinition> nativeGetClusteringDefinitions();
+
+  /**
+   * Get the highest clustering definition id ever allocated in this table's lineage.
+   *
+   * <p>A new definition takes an id above this value. Ids are never reused, so the value stays when
+   * definitions are removed.
+   *
+   * @return the highest allocated clustering id, within the unsigned 32-bit range; 0 if the table
+   *     never had a definition
+   */
+  public long getMaxClusteringId() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetMaxClusteringId();
+    }
+  }
+
+  private native long nativeGetMaxClusteringId();
+
   /** Tag operations of the dataset. */
   public class Tags {
+
+    /**
+     * Observe a canonical tag for a later generation-checked update. Supported by native memory,
+     * supported Unix filesystems, and native GCS and Azure stores using the default HTTP transport.
+     * Local writers must use Lance's inode coordination. Cloud updates must fit the single PUT
+     * threshold (LANCE_INITIAL_UPLOAD_SIZE). Keep the observation in a try-with-resources block to
+     * release any local file descriptor.
+     *
+     * <pre>{@code
+     * try (TagSnapshot release = dataset.tags().observe("release")) {
+     *   if (release.getContents().getVersion() == 1) {
+     *     release.update(Ref.ofMain(2));
+     *   }
+     * }
+     * }</pre>
+     */
+    public TagSnapshot observe(String tag) {
+      Preconditions.checkNotNull(tag, "tag");
+      try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+        Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+        return nativeObserveTag(tag);
+      }
+    }
 
     /**
      * Create a new tag on the default branch. This is left for compatibility. We should use {@link
@@ -3241,6 +3545,8 @@ public class Dataset implements Closeable {
   private native void nativeDeleteTag(String tag);
 
   private native void nativeUpdateTag(String tag, Ref ref);
+
+  private native TagSnapshot nativeObserveTag(String tag);
 
   private native void nativeReplaceTagMetadata(String tag, Map<String, String> metadata);
 

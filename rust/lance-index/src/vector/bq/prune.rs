@@ -86,9 +86,17 @@ lance_core::dispatch! {
         {
             &[x86::PRUNE_MASKS_AVX512, x86::PRUNE_MASKS_AVX2, PRUNE_MASKS_PORTABLE]
         }
-        // On aarch64 the plain 16-wide loop auto-vectorizes to NEON (part of
-        // the baseline), so no dedicated kernel is needed.
-        #[cfg(not(target_arch = "x86_64"))]
+        // On little-endian aarch64 the arithmetic auto-vectorizes, but the
+        // 16-lane comparison and bit-mask packing lowers to scalar
+        // fcmp/csel/orr chains.
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            &[aarch64::PRUNE_MASKS_NEON, PRUNE_MASKS_PORTABLE]
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             &[PRUNE_MASKS_PORTABLE]
         }
@@ -270,6 +278,8 @@ mod x86 {
                     query_error,
                 )
             };
+            // SAFETY: each array contains 16 floats, so its second eight-float
+            // half is readable. This function enables AVX2 for the AVX helper.
             let lower_bounds_hi = unsafe {
                 lower_bounds_avx(
                     _mm256_loadu_ps(dists.as_ptr().add(8)),
@@ -355,6 +365,8 @@ mod x86 {
             let vs = _mm512_set1_ps(sum_min);
             let mut i = 0;
             while i + 16 <= n {
+                // SAFETY: n is bounded by both slice lengths and the loop leaves
+                // 16 elements for these unaligned loads and exclusive stores.
                 unsafe {
                     let raw = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
                     let f = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(raw));
@@ -380,6 +392,8 @@ mod x86 {
             let vs = _mm256_set1_ps(sum_min);
             let mut i = 0;
             while i + 8 <= n {
+                // SAFETY: n is bounded by both slice lengths and the loop leaves
+                // 8 elements for these unaligned loads and exclusive stores.
                 unsafe {
                     let raw = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
                     let f = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(raw));
@@ -405,6 +419,8 @@ mod x86 {
             let vs = _mm512_set1_ps(sum_min);
             let mut i = 0;
             while i + 16 <= n {
+                // SAFETY: n is bounded by both slice lengths and the loop leaves
+                // 16 elements for these unaligned loads and exclusive stores.
                 unsafe {
                     let raw = _mm512_loadu_si512(src.as_ptr().add(i) as *const __m512i);
                     let f = _mm512_cvtepu32_ps(raw);
@@ -417,6 +433,169 @@ mod x86 {
                 dst[i] = (src[i] as f32) * range + sum_min;
                 i += 1;
             }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod aarch64 {
+    use super::{PRUNE_LANES, ScaledLowerBoundTerms, ScaledPruneMaskFn};
+    use std::arch::aarch64::*;
+
+    /// Lower bounds for 4 lanes with the scalar operation order (no FMA).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    fn lower_bounds_neon(
+        dists: float32x4_t,
+        scale_factors: float32x4_t,
+        add_factors: float32x4_t,
+        error_factors: float32x4_t,
+        half_sum_q: float32x4_t,
+        add_factor_scale: float32x4_t,
+        add_factor_offset: float32x4_t,
+        query_factor: float32x4_t,
+        query_error: float32x4_t,
+    ) -> float32x4_t {
+        let binary_distance = vaddq_f32(
+            vaddq_f32(
+                vmulq_f32(vsubq_f32(dists, half_sum_q), scale_factors),
+                vmulq_f32(add_factor_scale, vsubq_f32(add_factors, add_factor_offset)),
+            ),
+            query_factor,
+        );
+        vsubq_f32(binary_distance, vmulq_f32(error_factors, query_error))
+    }
+
+    /// Ordered-quiet `>=` bitmask over 16 lanes matching scalar `>=`
+    /// (`NaN` lanes clear).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn ge_mask_neon(
+        lb0: float32x4_t,
+        lb1: float32x4_t,
+        lb2: float32x4_t,
+        lb3: float32x4_t,
+        bound: float32x4_t,
+        weights_lo: uint16x8_t,
+        weights_hi: uint16x8_t,
+    ) -> u16 {
+        let m01 = vuzp1q_u16(
+            vreinterpretq_u16_u32(vcgeq_f32(lb0, bound)),
+            vreinterpretq_u16_u32(vcgeq_f32(lb1, bound)),
+        );
+        let m23 = vuzp1q_u16(
+            vreinterpretq_u16_u32(vcgeq_f32(lb2, bound)),
+            vreinterpretq_u16_u32(vcgeq_f32(lb3, bound)),
+        );
+        vaddvq_u16(vorrq_u16(
+            vandq_u16(m01, weights_lo),
+            vandq_u16(m23, weights_hi),
+        ))
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) PRUNE_MASKS_NEON: ScaledPruneMaskFn)]
+        fn prune_masks_neon(
+            dists: &[f32; PRUNE_LANES],
+            scale_factors: &[f32; PRUNE_LANES],
+            add_factors: &[f32; PRUNE_LANES],
+            error_factors: &[f32; PRUNE_LANES],
+            terms: &ScaledLowerBoundTerms,
+            upper_bound: f32,
+            heap_threshold: Option<f32>,
+        ) -> (u16, u16) {
+            const WEIGHTS_LO: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+            const WEIGHTS_HI: [u16; 8] = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+
+            let half_sum_q = vdupq_n_f32(terms.half_sum_q);
+            let add_factor_scale = vdupq_n_f32(terms.add_factor_scale);
+            let add_factor_offset = vdupq_n_f32(terms.add_factor_offset);
+            let query_factor = vdupq_n_f32(terms.query_factor);
+            let query_error = vdupq_n_f32(terms.query_error);
+
+            // SAFETY: each array reference guarantees 16 readable floats, so
+            // all four 4-float chunks are in bounds.
+            let (lb0, lb1, lb2, lb3) = unsafe {
+                (
+                    lower_bounds_neon(
+                        vld1q_f32(dists.as_ptr()),
+                        vld1q_f32(scale_factors.as_ptr()),
+                        vld1q_f32(add_factors.as_ptr()),
+                        vld1q_f32(error_factors.as_ptr()),
+                        half_sum_q,
+                        add_factor_scale,
+                        add_factor_offset,
+                        query_factor,
+                        query_error,
+                    ),
+                    lower_bounds_neon(
+                        vld1q_f32(dists.as_ptr().add(4)),
+                        vld1q_f32(scale_factors.as_ptr().add(4)),
+                        vld1q_f32(add_factors.as_ptr().add(4)),
+                        vld1q_f32(error_factors.as_ptr().add(4)),
+                        half_sum_q,
+                        add_factor_scale,
+                        add_factor_offset,
+                        query_factor,
+                        query_error,
+                    ),
+                    lower_bounds_neon(
+                        vld1q_f32(dists.as_ptr().add(8)),
+                        vld1q_f32(scale_factors.as_ptr().add(8)),
+                        vld1q_f32(add_factors.as_ptr().add(8)),
+                        vld1q_f32(error_factors.as_ptr().add(8)),
+                        half_sum_q,
+                        add_factor_scale,
+                        add_factor_offset,
+                        query_factor,
+                        query_error,
+                    ),
+                    lower_bounds_neon(
+                        vld1q_f32(dists.as_ptr().add(12)),
+                        vld1q_f32(scale_factors.as_ptr().add(12)),
+                        vld1q_f32(add_factors.as_ptr().add(12)),
+                        vld1q_f32(error_factors.as_ptr().add(12)),
+                        half_sum_q,
+                        add_factor_scale,
+                        add_factor_offset,
+                        query_factor,
+                        query_error,
+                    ),
+                )
+            };
+            // SAFETY: WEIGHTS_LO and WEIGHTS_HI each contain 8 readable u16s.
+            let (weights_lo, weights_hi) = unsafe {
+                (
+                    vld1q_u16(WEIGHTS_LO.as_ptr()),
+                    vld1q_u16(WEIGHTS_HI.as_ptr()),
+                )
+            };
+            let pruned_upper_bound = ge_mask_neon(
+                lb0,
+                lb1,
+                lb2,
+                lb3,
+                vdupq_n_f32(upper_bound),
+                weights_lo,
+                weights_hi,
+            );
+            let pruned_heap = match heap_threshold {
+                Some(threshold) => {
+                    ge_mask_neon(
+                        lb0,
+                        lb1,
+                        lb2,
+                        lb3,
+                        vdupq_n_f32(threshold),
+                        weights_lo,
+                        weights_hi,
+                    ) & !pruned_upper_bound
+                }
+                None => 0,
+            };
+            (pruned_upper_bound, pruned_heap)
         }
     }
 }
@@ -495,6 +674,206 @@ mod tests {
                 actual, expected,
                 "kernel={name} case={case}: masks {actual:04x?} != {expected:04x?}"
             );
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_prune_masks_selects_neon_on_aarch64() {
+        assert_eq!(SCALED_PRUNE_MASKS.selected().name(), "prune_masks_neon");
+        assert!(std::ptr::fn_addr_eq(
+            scaled_prune_mask_kernel().as_fn(),
+            aarch64::PRUNE_MASKS_NEON.kernel().unwrap().as_fn(),
+        ));
+    }
+
+    #[test]
+    fn test_prune_masks_edge_floats_lanes_and_no_fma() {
+        // Every lane individually triggers upper-bound or heap pruning, so any
+        // lane-order or bit-weight mistake fails immediately.
+        let identity_terms = ScaledLowerBoundTerms {
+            half_sum_q: 0.0,
+            add_factor_scale: 1.0,
+            add_factor_offset: 0.0,
+            query_factor: 0.0,
+            query_error: 0.0,
+        };
+        let ones = [1.0f32; PRUNE_LANES];
+        let zeros = [0.0f32; PRUNE_LANES];
+        for lane in 0..PRUNE_LANES {
+            let mut dists = [-1.0f32; PRUNE_LANES];
+            dists[lane] = 2.0;
+            assert_eq!(
+                reference_masks(
+                    &dists,
+                    &ones,
+                    &zeros,
+                    &zeros,
+                    identity_terms,
+                    2.0,
+                    Some(0.0)
+                ),
+                (1u16 << lane, 0)
+            );
+            assert_kernels_match_reference(
+                &dists,
+                &ones,
+                &zeros,
+                &zeros,
+                identity_terms,
+                2.0,
+                Some(0.0),
+                &format!("single upper lane {lane}"),
+            );
+
+            dists[lane] = 0.0;
+            assert_eq!(
+                reference_masks(
+                    &dists,
+                    &ones,
+                    &zeros,
+                    &zeros,
+                    identity_terms,
+                    2.0,
+                    Some(0.0)
+                ),
+                (0, 1u16 << lane)
+            );
+            assert_kernels_match_reference(
+                &dists,
+                &ones,
+                &zeros,
+                &zeros,
+                identity_terms,
+                2.0,
+                Some(0.0),
+                &format!("single heap lane {lane}"),
+            );
+        }
+
+        // Special IEEE 754 values: quiet/negative/signaling NaN, ±Inf, ±0.0,
+        // subnormals, and extreme finite values.
+        let special: [f32; PRUNE_LANES] = [
+            f32::NAN,
+            -f32::NAN,
+            f32::from_bits(0x7f80_0001), // signaling NaN
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            f32::from_bits(1),           // smallest positive subnormal
+            f32::from_bits(0x8000_0001), // smallest negative subnormal
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::MAX,
+            -1.0,
+            1.0,
+        ];
+        for (upper_bound, heap_threshold) in [
+            (0.0, Some(-0.0)),
+            (-0.0, Some(0.0)),
+            (f32::from_bits(1), Some(0.0)),
+            (f32::MAX, Some(f32::MIN)),
+            (f32::INFINITY, Some(f32::NEG_INFINITY)),
+            (f32::NAN, Some(f32::NAN)),
+            (0.0, None),
+        ] {
+            assert_kernels_match_reference(
+                &special,
+                &ones,
+                &zeros,
+                &zeros,
+                identity_terms,
+                upper_bound,
+                heap_threshold,
+                &format!("special ub={upper_bound} thr={heap_threshold:?}"),
+            );
+        }
+        // Check `Inf - Inf` NaN via error term and NaN via `add_factors`.
+        let mut add_factors = zeros;
+        add_factors[3] = f32::NAN;
+        let mut error_factors = zeros;
+        error_factors[4] = f32::INFINITY;
+        assert_kernels_match_reference(
+            &special,
+            &ones,
+            &add_factors,
+            &error_factors,
+            ScaledLowerBoundTerms {
+                half_sum_q: 0.0,
+                add_factor_scale: 1.0,
+                add_factor_offset: 0.0,
+                query_factor: 0.0,
+                query_error: 1.0,
+            },
+            0.0,
+            Some(-1.0),
+            "inf-inf and nan add_factor",
+        );
+
+        // No-FMA discriminators: `(1 + eps) * (1 - eps)` rounds to `1.0` in
+        // IEEE 754 `mul` + `add`/`sub`, whereas FMA preserves `-eps^2 < 0.0`.
+        let a = 1.0f32 + f32::EPSILON;
+        let b = 1.0f32 - f32::EPSILON;
+        let fma_cases = [
+            (
+                "mul_add_binary",
+                [a; PRUNE_LANES],
+                [b; PRUNE_LANES],
+                ones,
+                zeros,
+                ScaledLowerBoundTerms {
+                    half_sum_q: 0.0,
+                    add_factor_scale: -1.0,
+                    add_factor_offset: 0.0,
+                    query_factor: 0.0,
+                    query_error: 0.0,
+                },
+            ),
+            (
+                "mul_add_offset",
+                [-1.0; PRUNE_LANES],
+                ones,
+                [a; PRUNE_LANES],
+                zeros,
+                ScaledLowerBoundTerms {
+                    half_sum_q: 0.0,
+                    add_factor_scale: b,
+                    add_factor_offset: 0.0,
+                    query_factor: 0.0,
+                    query_error: 0.0,
+                },
+            ),
+            (
+                "mul_sub_error",
+                zeros,
+                zeros,
+                zeros,
+                [-a; PRUNE_LANES],
+                ScaledLowerBoundTerms {
+                    half_sum_q: 0.0,
+                    add_factor_scale: 0.0,
+                    add_factor_offset: 0.0,
+                    query_factor: -1.0,
+                    query_error: b,
+                },
+            ),
+        ];
+        for (name, dists, scale, add, err, terms) in fma_cases {
+            assert_kernels_match_reference(
+                &dists,
+                &scale,
+                &add,
+                &err,
+                terms,
+                0.0,
+                Some(-1.0),
+                name,
+            );
+            let (ub, heap) = prune_masks_portable(&dists, &scale, &add, &err, &terms, 0.0, None);
+            assert_eq!((ub, heap), (u16::MAX, 0), "{name}");
         }
     }
 

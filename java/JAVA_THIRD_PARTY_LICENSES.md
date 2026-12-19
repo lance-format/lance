@@ -26,7 +26,6 @@ List of third-party dependencies grouped by their license type.
     Apache-2.0:
 
         * Apache Commons Codec (commons-codec:commons-codec:1.18.0 - https://commons.apache.org/proper/commons-codec/)
-        * Apache Commons Lang (org.apache.commons:commons-lang3:3.18.0 - https://commons.apache.org/proper/commons-lang/)
         * Arrow Format (org.apache.arrow:arrow-format:18.3.0 - https://arrow.apache.org/)
         * Arrow Java C Data Interface (org.apache.arrow:arrow-c-data:18.3.0 - https://arrow.apache.org/)
         * Arrow Java Dataset (org.apache.arrow:arrow-dataset:18.3.0 - https://arrow.apache.org/)

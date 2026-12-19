@@ -39,6 +39,7 @@ public class WriteParams {
   private final FileWriteOptions fileWriteOptions;
   private final Optional<WriteMode> mode;
   private final Optional<Boolean> enableStableRowIds;
+  private final boolean enableTableUUID;
   private final Optional<String> dataStorageVersion;
   private final Optional<Boolean> enableV2ManifestPaths;
   private Map<String, String> storageOptions = new HashMap<>();
@@ -55,6 +56,7 @@ public class WriteParams {
       FileWriteOptions fileWriteOptions,
       Optional<WriteMode> mode,
       Optional<Boolean> enableStableRowIds,
+      boolean enableTableUUID,
       Optional<String> dataStorageVersion,
       Optional<Boolean> enableV2ManifestPaths,
       Map<String, String> storageOptions,
@@ -69,6 +71,7 @@ public class WriteParams {
     this.fileWriteOptions = fileWriteOptions;
     this.mode = mode;
     this.enableStableRowIds = enableStableRowIds;
+    this.enableTableUUID = enableTableUUID;
     this.dataStorageVersion = dataStorageVersion;
     this.enableV2ManifestPaths = enableV2ManifestPaths;
     this.storageOptions = storageOptions;
@@ -106,6 +109,11 @@ public class WriteParams {
 
   public Optional<Boolean> getEnableStableRowIds() {
     return enableStableRowIds;
+  }
+
+  /** Whether to assign a UUID when creating a table. Defaults to false. */
+  public boolean getEnableTableUUID() {
+    return enableTableUUID;
   }
 
   public Optional<String> getDataStorageVersion() {
@@ -176,6 +184,7 @@ public class WriteParams {
     private FileWriteOptions fileWriteOptions = FileWriteOptions.builder().build();
     private Optional<WriteMode> mode = Optional.empty();
     private Optional<Boolean> enableStableRowIds = Optional.empty();
+    private boolean enableTableUUID;
     private Optional<String> dataStorageVersion = Optional.empty();
     private Optional<Boolean> enableV2ManifestPaths;
     private Map<String, String> storageOptions = new HashMap<>();
@@ -272,6 +281,17 @@ public class WriteParams {
       return this;
     }
 
+    /**
+     * Assign a persistent UUID on creation. Existing tables keep their setting. Defaults to false.
+     * Upgrade all writers before enabling this feature.
+     *
+     * <p>Example: {@code new WriteParams.Builder().withEnableTableUUID(true).build()}
+     */
+    public Builder withEnableTableUUID(boolean enabled) {
+      this.enableTableUUID = enabled;
+      return this;
+    }
+
     public Builder withEnableV2ManifestPaths(boolean enableV2ManifestPaths) {
       this.enableV2ManifestPaths = Optional.of(enableV2ManifestPaths);
       return this;
@@ -323,6 +343,7 @@ public class WriteParams {
           fileWriteOptions,
           mode,
           enableStableRowIds,
+          enableTableUUID,
           dataStorageVersion,
           enableV2ManifestPaths,
           storageOptions,

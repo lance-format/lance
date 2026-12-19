@@ -53,7 +53,10 @@ public class ShardWriterConfig {
     return this;
   }
 
-  /** Maximum interval between WAL flushes, in milliseconds. */
+  /**
+   * Maximum interval between WAL flushes, in milliseconds. Must be between 1 and 60000; opening the
+   * writer fails otherwise.
+   */
   public ShardWriterConfig withMaxWalFlushIntervalMs(long maxWalFlushIntervalMs) {
     Preconditions.checkArgument(
         maxWalFlushIntervalMs >= 0,

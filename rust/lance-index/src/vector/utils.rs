@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::vector::storage::VectorStore;
 use arrow::{
     array::{ArrayData, make_array},
     buffer::Buffer,
@@ -14,6 +15,7 @@ use lance_arrow::{BufferExt, DataTypeExt, FixedSizeListArrayExt};
 use lance_core::{Error, Result};
 use lance_linalg::distance::DistanceType;
 use lance_linalg::distance::dot_f16::amx_fp16_available;
+use lance_linalg::distance::l2::F32L2Kernel;
 use num_traits::Float;
 use prost::bytes;
 use rayon::prelude::*;
@@ -131,6 +133,15 @@ impl SimpleIndex {
         dimension: usize,
         distance_type: DistanceType,
     ) -> Result<Option<Self>> {
+        Self::may_train_index_with_l2(centroids, dimension, distance_type, F32L2Kernel::Standard)
+    }
+
+    pub(crate) fn may_train_index_with_l2(
+        centroids: ArrayRef,
+        dimension: usize,
+        distance_type: DistanceType,
+        f32_l2: F32L2Kernel,
+    ) -> Result<Option<Self>> {
         match *USE_HNSW_SPEEDUP_INDEXING {
             SimpleIndexStatus::Auto => {
                 if centroids.len() < 1_000_000 {
@@ -152,7 +163,7 @@ impl SimpleIndex {
         let store = match (centroids.data_type(), distance_type) {
             (DataType::Float16 | DataType::Float32 | DataType::Float64, _) => {
                 let fsl = FixedSizeListArray::try_new_from_values(centroids, dimension as i32)?;
-                SimpleStore::Float(FlatFloatStorage::new(fsl, distance_type))
+                SimpleStore::Float(FlatFloatStorage::new(fsl, distance_type).with_f32_l2(f32_l2))
             }
             (DataType::UInt8, DistanceType::Hamming) => {
                 let fsl = FixedSizeListArray::try_new_from_values(centroids, dimension as i32)?;
@@ -219,6 +230,8 @@ const PREFETCH_MAX_CACHE_LINES: usize = 8;
 pub(crate) fn do_prefetch<T>(ptrs: Range<*const T>) {
     // TODO use rust intrinsics instead of x86 intrinsics
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: all callers pass as_ptr_range() from a live slice. The capped
+    // offsets stay inside that allocation, and SSE is baseline on x86_64.
     unsafe {
         use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         const CACHE_LINE_SIZE: usize = 64;

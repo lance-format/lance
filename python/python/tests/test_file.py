@@ -41,6 +41,27 @@ def test_write_no_schema(tmp_path):
     assert reader.read_all().to_table() == pa.table({"a": [1, 2, 3]})
 
 
+def test_write_empty_table_no_schema(tmp_path):
+    table = pa.table({"a": [1, 2, 3], "b": ["x", "y", "z"]})
+    empty = table.filter(pc.field("a") > 10)
+    assert empty.num_rows == 0
+
+    path = tmp_path / "foo.lance"
+    with LanceFileWriter(str(path)) as writer:
+        writer.write_batch(empty)
+
+    reader = LanceFileReader(str(path))
+    assert reader.metadata().schema == table.schema
+    assert reader.read_all().to_table() == empty
+
+    # Writing the empty table first does not stop later batches from being written.
+    path = tmp_path / "bar.lance"
+    with LanceFileWriter(str(path)) as writer:
+        writer.write_batch(empty)
+        writer.write_batch(table)
+    assert LanceFileReader(str(path)).read_all().to_table() == table
+
+
 def test_write_arrow_json_no_schema(tmp_path):
     path = tmp_path / "foo.lance"
     json_type = pa.json_()
@@ -925,6 +946,60 @@ def test_session_list_with_delimiter(tmp_path):
     empty = session.list_with_delimiter("nonexistent")
     assert empty.common_prefixes == []
     assert empty.objects == []
+
+
+def test_session_list_returns_usable_paths(tmp_path):
+    # Listed paths must name the same files when passed back to the session,
+    # including characters that object store paths percent-encode.
+    session = LanceFileSession(str(tmp_path))
+    schema = pa.schema([pa.field("x", pa.int64())])
+    names = ["a#1.lance", "b%20c.lance", "d[0]/e~f.lance"]
+    for name in names:
+        with session.open_writer(name, schema=schema) as writer:
+            writer.write_batch(pa.table({"x": [1]}))
+
+    listed = sorted(session.list())
+    assert listed == sorted(names)
+    for name in listed:
+        assert session.contains(name)
+        assert session.open_reader(name).read_all().to_table().num_rows == 1
+
+    result = session.list_with_delimiter()
+    assert result.common_prefixes == ["d[0]"]
+    assert sorted(result.objects) == ["a#1.lance", "b%20c.lance"]
+    assert session.list_with_delimiter("d[0]").objects == ["d[0]/e~f.lance"]
+
+
+def test_session_list_rejects_names_without_a_session_path(tmp_path):
+    # A file created outside the session with a literal escape in its name has
+    # no session path. Its decoded name is the nested file `a/b.lance`, and its
+    # stored spelling is the name of the sibling the session writes for
+    # "a%2Fb.lance", so listing it fails instead of returning an aliased name.
+    schema = pa.schema([pa.field("x", pa.int64())])
+    session = LanceFileSession(str(tmp_path))
+    with session.open_writer("a/b.lance", schema=schema) as writer:
+        writer.write_batch(pa.table({"x": [1]}))
+    with session.open_writer("a%2Fb.lance", schema=schema) as writer:
+        writer.write_batch(pa.table({"x": [2]}))
+    assert sorted(session.list()) == ["a%2Fb.lance", "a/b.lance"]
+    assert session.list_with_delimiter().objects == ["a%2Fb.lance"]
+
+    (tmp_path / "a%2Fb.lance").write_bytes(b"literal")
+    with pytest.raises(OSError, match="no session path"):
+        session.list()
+    with pytest.raises(OSError, match="no session path"):
+        session.list_with_delimiter()
+
+    # Each session name still addresses its own file.
+    assert session.open_reader("a/b.lance").read_all().to_table()["x"].to_pylist() == [
+        1
+    ]
+    assert session.open_reader("a%2Fb.lance").read_all().to_table()[
+        "x"
+    ].to_pylist() == [2]
+    session.delete_file("a%2Fb.lance")
+    assert (tmp_path / "a%2Fb.lance").read_bytes() == b"literal"
+    assert (tmp_path / "a" / "b.lance").exists()
 
 
 def test_session_contains(tmp_path):

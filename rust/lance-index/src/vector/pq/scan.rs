@@ -6,13 +6,10 @@
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use lance_core::assume_eq;
-
 const NUM_CENTROIDS: usize = 256;
 // Four code columns, four LUTs and this distance block occupy 20 KiB.
 // Keeping that working set in L1 avoids streaming the full distance array
 // once per sub-vector, without changing the persisted code layout.
-#[cfg(target_arch = "x86_64")]
 const BLOCK_ROWS: usize = 2048;
 // Checking all LUT entries costs more than gathers save for short columns.
 #[cfg(target_arch = "x86_64")]
@@ -58,22 +55,148 @@ fn check_code_bounds(codes: &[u8], num_sub_vectors: usize, num_rows: usize) {
     );
 }
 
+#[inline(always)]
+fn add_table_8(sum: &mut [f32; 8], table: &[f32; NUM_CENTROIDS], bytes: &[u8; 8]) {
+    let w = u64::from_le_bytes(*bytes);
+    let v = [
+        table[(w & 0xff) as usize],
+        table[((w >> 8) & 0xff) as usize],
+        table[((w >> 16) & 0xff) as usize],
+        table[((w >> 24) & 0xff) as usize],
+        table[((w >> 32) & 0xff) as usize],
+        table[((w >> 40) & 0xff) as usize],
+        table[((w >> 48) & 0xff) as usize],
+        table[(w >> 56) as usize],
+    ];
+    for k in 0..8 {
+        sum[k] += v[k];
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_4_subvectors<const INIT: bool>(
+    dist_block: &mut [f32],
+    t0: &[f32; NUM_CENTROIDS],
+    t1: &[f32; NUM_CENTROIDS],
+    t2: &[f32; NUM_CENTROIDS],
+    t3: &[f32; NUM_CENTROIDS],
+    c0: &[u8],
+    c1: &[u8],
+    c2: &[u8],
+    c3: &[u8],
+) {
+    let (d_chunks, d_rem) = dist_block.as_chunks_mut::<8>();
+    let (c0_chunks, c0_rem) = c0.as_chunks::<8>();
+    let (c1_chunks, c1_rem) = c1.as_chunks::<8>();
+    let (c2_chunks, c2_rem) = c2.as_chunks::<8>();
+    let (c3_chunks, c3_rem) = c3.as_chunks::<8>();
+
+    for ((((d, b0), b1), b2), b3) in d_chunks
+        .iter_mut()
+        .zip(c0_chunks)
+        .zip(c1_chunks)
+        .zip(c2_chunks)
+        .zip(c3_chunks)
+    {
+        let mut sum = if INIT { [0.0f32; 8] } else { *d };
+        add_table_8(&mut sum, t0, b0);
+        add_table_8(&mut sum, t1, b1);
+        add_table_8(&mut sum, t2, b2);
+        add_table_8(&mut sum, t3, b3);
+        *d = sum;
+    }
+
+    for ((((dst, &i0), &i1), &i2), &i3) in d_rem
+        .iter_mut()
+        .zip(c0_rem)
+        .zip(c1_rem)
+        .zip(c2_rem)
+        .zip(c3_rem)
+    {
+        let sum = if INIT { 0.0f32 } else { *dst };
+        *dst = (((sum + t0[i0 as usize]) + t1[i1 as usize]) + t2[i2 as usize]) + t3[i3 as usize];
+    }
+}
+
 lance_core::target_kernel! {
     #[target_features()]
     #[candidate(SCAN_PORTABLE: ScanFn)]
     fn scan_portable(codes: &[u8], tables: &[[f32; NUM_CENTROIDS]], distances: &mut [f32]) {
         check_code_bounds(codes, tables.len(), distances.len());
-        distances.fill(0.0);
-        if distances.is_empty() {
+        let num_rows = distances.len();
+        if num_rows == 0 {
             return;
         }
-        // Keep the existing column-at-a-time loop for hosts without AVX-512,
-        // short partitions and exceptional LUT entries.
-        for (table, indices) in tables.iter().zip(codes.chunks_exact(distances.len())) {
-            assume_eq!(indices.len(), distances.len());
-            indices.iter().zip(distances.iter_mut()).for_each(|(&index, sum)| {
-                *sum += table[index as usize];
-            });
+        if tables.is_empty() {
+            distances.fill(0.0);
+            return;
+        }
+
+        // Tile across BLOCK_ROWS and accumulate 4 sub-vectors per pass so the
+        // distance block and active LUTs stay L1-resident without changing
+        // IEEE-754 left-to-right summation order.
+        for start in (0..num_rows).step_by(BLOCK_ROWS) {
+            let end = num_rows.min(start + BLOCK_ROWS);
+            let dist_block = &mut distances[start..end];
+            let mut sub = 0;
+
+            while sub + 4 <= tables.len() {
+                let c0 = &codes[sub * num_rows + start..sub * num_rows + end];
+                let c1 = &codes[(sub + 1) * num_rows + start..(sub + 1) * num_rows + end];
+                let c2 = &codes[(sub + 2) * num_rows + start..(sub + 2) * num_rows + end];
+                let c3 = &codes[(sub + 3) * num_rows + start..(sub + 3) * num_rows + end];
+                if sub == 0 {
+                    accumulate_4_subvectors::<true>(
+                        dist_block,
+                        &tables[sub],
+                        &tables[sub + 1],
+                        &tables[sub + 2],
+                        &tables[sub + 3],
+                        c0,
+                        c1,
+                        c2,
+                        c3,
+                    );
+                } else {
+                    accumulate_4_subvectors::<false>(
+                        dist_block,
+                        &tables[sub],
+                        &tables[sub + 1],
+                        &tables[sub + 2],
+                        &tables[sub + 3],
+                        c0,
+                        c1,
+                        c2,
+                        c3,
+                    );
+                }
+                sub += 4;
+            }
+
+            for (offset, table) in tables[sub..].iter().enumerate() {
+                let col_idx = sub + offset;
+                let indices = &codes[col_idx * num_rows + start..col_idx * num_rows + end];
+                let (d_chunks, d_rem) = dist_block.as_chunks_mut::<8>();
+                let (c_chunks, c_rem) = indices.as_chunks::<8>();
+                if col_idx == 0 {
+                    for (d, b) in d_chunks.iter_mut().zip(c_chunks) {
+                        let mut sum = [0.0f32; 8];
+                        add_table_8(&mut sum, table, b);
+                        *d = sum;
+                    }
+                    for (dst, &index) in d_rem.iter_mut().zip(c_rem) {
+                        *dst = 0.0f32 + table[index as usize];
+                    }
+                } else {
+                    for (d, b) in d_chunks.iter_mut().zip(c_chunks) {
+                        add_table_8(d, table, b);
+                    }
+                    for (dst, &index) in d_rem.iter_mut().zip(c_rem) {
+                        *dst += table[index as usize];
+                    }
+                }
+            }
         }
     }
 }
@@ -268,23 +391,119 @@ mod tests {
     #[rstest]
     #[case::finite(&[0.0, -0.0, f32::MAX, -f32::MAX, f32::MIN_POSITIVE, -f32::MIN_POSITIVE, f32::from_bits(1), -f32::from_bits(1)])]
     #[case::nonfinite(&[0.0, -0.0, f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(0x7fc01234), f32::from_bits(0xffc05678)])]
-    fn test_exceptional_values(#[case] values: &[f32]) {
-        let (rows, sub_vectors) = (2051, 7);
+    fn test_exceptional_values(#[case] values: &[f32], #[values(1, 3, 4, 7)] sub_vectors: usize) {
+        let rows = 2051;
         let tables = (0..sub_vectors)
             .map(|sub| std::array::from_fn(|i| values[(i + sub) % values.len()]))
             .collect::<Vec<[f32; 256]>>();
         let codes = (0..rows * sub_vectors)
             .map(|i| (i * 127) as u8)
             .collect::<Vec<_>>();
-        let mut expected = vec![0.0; rows];
-        scan_portable(&codes, &tables, &mut expected);
+        let expected = (0..rows)
+            .map(|row| {
+                tables.iter().enumerate().fold(0.0f32, |sum, (sub, table)| {
+                    sum + table[codes[sub * rows + row] as usize]
+                })
+            })
+            .collect::<Vec<_>>();
         for candidate in SCAN.candidates() {
             if let Some(kernel) = candidate.kernel() {
                 let mut actual = vec![f32::NAN; rows];
                 kernel.call(&codes, &tables, &mut actual);
-                for (a, b) in actual.iter().zip(&expected) {
-                    assert_eq!(a.to_bits(), b.to_bits(), "{}", candidate.name());
+                for (&a, &b) in actual.iter().zip(&expected) {
+                    if b.is_nan() {
+                        assert!(a.is_nan(), "{}", candidate.name());
+                    } else {
+                        assert_eq!(a.to_bits(), b.to_bits(), "{}", candidate.name());
+                    }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_signed_zero_and_colliding_nans() {
+        // Starting from +0.0 turns all-negative-zero sums into +0.0 (IEEE-754: +0.0 + -0.0 = +0.0).
+        for sub_vectors in [1usize, 4, 5] {
+            let rows = 9;
+            let tables = vec![[-0.0f32; NUM_CENTROIDS]; sub_vectors];
+            let codes = vec![0u8; rows * sub_vectors];
+            for candidate in SCAN.candidates() {
+                if let Some(kernel) = candidate.kernel() {
+                    let mut actual = vec![f32::NAN; rows];
+                    kernel.call(&codes, &tables, &mut actual);
+                    assert!(
+                        actual.iter().all(|v| v.to_bits() == 0.0f32.to_bits()),
+                        "{} (sub_vectors={sub_vectors})",
+                        candidate.name()
+                    );
+                }
+            }
+        }
+
+        // Colliding NaN payloads and +Inf + -Inf in the same row must stay NaN.
+        let rows = 9;
+        let tables = [
+            [f32::from_bits(0x7fc01234); NUM_CENTROIDS],
+            [0.0f32; NUM_CENTROIDS],
+            [f32::INFINITY; NUM_CENTROIDS],
+            [f32::NEG_INFINITY; NUM_CENTROIDS],
+            [f32::from_bits(0xffc05678); NUM_CENTROIDS],
+        ];
+        let codes = vec![0u8; rows * tables.len()];
+        for candidate in SCAN.candidates() {
+            if let Some(kernel) = candidate.kernel() {
+                let mut actual = vec![0.0f32; rows];
+                kernel.call(&codes, &tables, &mut actual);
+                assert!(actual.iter().all(|v| v.is_nan()), "{}", candidate.name());
+            }
+        }
+    }
+
+    #[test]
+    fn test_empty_tables_and_trailing_code_bytes() {
+        for candidate in SCAN.candidates() {
+            if let Some(kernel) = candidate.kernel() {
+                let mut dists = vec![f32::NAN; 17];
+                kernel.call(&[], &[], &mut dists);
+                assert!(
+                    dists.iter().all(|v| v.to_bits() == 0.0f32.to_bits()),
+                    "{}",
+                    candidate.name()
+                );
+
+                // Extra trailing bytes in `codes` past `rows * sub_vectors` must be ignored.
+                let rows = 11;
+                let tables = [
+                    std::array::from_fn::<f32, NUM_CENTROIDS, _>(|i| i as f32 * 0.25),
+                    std::array::from_fn::<f32, NUM_CENTROIDS, _>(|i| -(i as f32) * 0.125),
+                    std::array::from_fn::<f32, NUM_CENTROIDS, _>(|i| i as f32 * 0.5),
+                    std::array::from_fn::<f32, NUM_CENTROIDS, _>(|i| i as f32 * 0.75),
+                    std::array::from_fn::<f32, NUM_CENTROIDS, _>(|i| i as f32 * 0.0625),
+                ];
+                let mut codes = (0..rows * tables.len())
+                    .map(|i| ((i * 29 + 7) & 0xff) as u8)
+                    .collect::<Vec<_>>();
+                codes.extend_from_slice(&[0xff; 37]);
+                let expected = (0..rows)
+                    .map(|row| {
+                        tables
+                            .iter()
+                            .enumerate()
+                            .fold(0.0f32, |sum, (sub, table)| {
+                                sum + table[codes[sub * rows + row] as usize]
+                            })
+                            .to_bits()
+                    })
+                    .collect::<Vec<_>>();
+                let mut actual = vec![f32::NAN; rows];
+                kernel.call(&codes, &tables, &mut actual);
+                assert_eq!(
+                    actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected,
+                    "{}",
+                    candidate.name()
+                );
             }
         }
     }

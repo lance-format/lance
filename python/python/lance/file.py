@@ -304,7 +304,7 @@ class LanceFileSession:
         The path will be appended to the base path of the session.
         """
         return LanceFileReader(
-            None,  # pyright: ignore[reportArgumentType]
+            None,  # ty: ignore[invalid-argument-type]
             _inner_reader=self._session.open_reader(path, columns),
         )
 
@@ -352,7 +352,8 @@ class LanceFileSession:
             max_page_bytes,
         )
         return LanceFileWriter(
-            None,  # pyright: ignore[reportArgumentType]
+            None,  # ty: ignore[invalid-argument-type]
+            schema,
             _inner_writer=inner,
         )
 
@@ -363,7 +364,10 @@ class LanceFileSession:
 
         Open this session at the table root, or at a registered base's root and
         supply its ``base_id``. The dataset write must use the same base registry
-        and schema metadata ``lance.blob.managed=true``. With ``base_id=None``,
+        and have Managed Blobs enabled (automatic for newly created v2.2+ Blob v2
+        tables unless opted out via ``lance.blob.managed=false``; existing
+        unflagged tables must opt in with ``lance.blob.managed=true``). With
+        ``base_id=None``,
         write the referencing data files in primary storage. Supply a registered
         payload base ID when writing data files to other bases. This method does not
         register bases or commit a dataset version. Finish the upload before
@@ -627,6 +631,8 @@ class LanceFileWriter:
             )
         self.closed = False
         self.size_bytes: Optional[int] = None
+        # A writer opened without a schema takes it from the first batch.
+        self._schema_known = schema is not None
 
     def write_batch(self, batch: Union[pa.RecordBatch, pa.Table]) -> None:
         """
@@ -638,10 +644,17 @@ class LanceFileWriter:
             The data to write to the file
         """
         if isinstance(batch, pa.Table):
-            for batch in batch.to_batches():
-                self._writer.write_batch(batch)
+            batches = batch.to_batches()
+            if not batches and not self._schema_known:
+                # An empty table can have no batches. Still pass its schema to
+                # a writer that has none yet, or the file cannot be created.
+                batches = [pa.RecordBatch.from_pylist([], schema=batch.schema)]
+            for record_batch in batches:
+                self._writer.write_batch(record_batch)
+                self._schema_known = True
         else:
             self._writer.write_batch(batch)
+            self._schema_known = True
 
     def close(self) -> Optional[int]:
         """

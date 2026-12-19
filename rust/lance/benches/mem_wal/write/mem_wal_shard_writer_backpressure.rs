@@ -338,19 +338,14 @@ async fn run(args: Args) -> Result<()> {
         .await?;
 
     let shard_id = Uuid::new_v4();
-    let mut config = ShardWriterConfig::new(shard_id)
+    let config = ShardWriterConfig::new(shard_id)
         .with_durable_write(args.mode.durable_write())
         .with_max_memtable_size(args.max_memtable_size)
         .with_max_unflushed_memtable_bytes(args.max_unflushed_memtable_bytes)
         .with_max_wal_buffer_size(args.max_wal_buffer_size)
         .with_max_memtable_rows(memtable_limits.rows)
-        .with_max_memtable_batches(memtable_limits.batches);
-    if args.max_wal_flush_interval_ms == 0 {
-        config.max_wal_flush_interval = None;
-    } else {
-        config = config
-            .with_max_wal_flush_interval(Duration::from_millis(args.max_wal_flush_interval_ms));
-    }
+        .with_max_memtable_batches(memtable_limits.batches)
+        .with_max_wal_flush_interval(Duration::from_millis(args.max_wal_flush_interval_ms));
 
     let writer = dataset.mem_wal_writer(shard_id, config).await?;
     let setup_s = setup_start.elapsed().as_secs_f64();

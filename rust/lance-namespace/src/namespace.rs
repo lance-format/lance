@@ -3,9 +3,9 @@
 
 //! Lance Namespace base interface and implementations.
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 
 use lance_namespace_reqwest_client::models::{
     AlterTableAddColumnsRequest, AlterTableAddColumnsResponse, AlterTableAlterColumnsRequest,
@@ -495,6 +495,10 @@ pub trait LanceNamespace: Send + Sync + std::fmt::Debug {
     }
 
     /// List all tags for a table.
+    ///
+    /// Cleanup and expiry of namespace-managed versions require a complete tag
+    /// listing. Return an empty tag map with no next page when the table has no
+    /// catalog tags. An unsupported operation or a failed page stops maintenance.
     async fn list_table_tags(
         &self,
         _request: ListTableTagsRequest,
@@ -588,4 +592,20 @@ pub trait LanceNamespace: Send + Sync + std::fmt::Debug {
     /// Implementations should include all configuration that uniquely identifies
     /// the namespace to provide semantic equality.
     fn namespace_id(&self) -> String;
+
+    /// Whether the table's version history is entirely derived from storage.
+    ///
+    /// Return true only if removing a manifest also retires the version and
+    /// there are no independent records referencing files outside that history.
+    /// Clients that cannot establish this (including proxies) should keep the default.
+    ///
+    /// ```
+    /// use lance_namespace::LanceNamespace;
+    /// fn can_retire_by_deleting_manifest(ns: &dyn LanceNamespace) -> bool {
+    ///     ns.versions_derived_from_storage()
+    /// }
+    /// ```
+    fn versions_derived_from_storage(&self) -> bool {
+        false
+    }
 }

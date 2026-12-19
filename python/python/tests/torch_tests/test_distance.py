@@ -79,6 +79,35 @@ def test_l2_distance():
     assert np.allclose(part_ids.cpu(), expect_part_ids)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("autocast", [False, True])
+@pytest.mark.parametrize(
+    "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+)
+def test_l2_distance_small_batch(dtype, autocast, device):
+    from lance.torch.distance import l2_distance
+
+    vectors = torch.tensor([[256.0, 0.0], [253.0, 0.0]], dtype=dtype, device=device)
+    centroids = torch.tensor([[252.0, 0.0], [258.0, 0.0]], dtype=dtype, device=device)
+    with torch.autocast(device, enabled=autocast):
+        ids, distances = l2_distance(vectors, centroids)
+
+    assert ids.tolist() == [1, 0]
+    assert distances.dtype == (torch.float32 if autocast else dtype)
+    assert distances.tolist() == [4.0, 1.0]
+
+
+def test_l2_distance_empty_vectors():
+    from lance.torch.distance import l2_distance
+
+    vectors = torch.empty((0, 2))
+    ids, distances = l2_distance(vectors, torch.eye(2))
+
+    assert ids.shape == distances.shape == (0,)
+    assert ids.dtype == torch.int64
+    assert distances.dtype == vectors.dtype
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="torch.cuda is not available")
 def test_large_cosine_distance_cuda():
     """Test CUDA Out of memory.

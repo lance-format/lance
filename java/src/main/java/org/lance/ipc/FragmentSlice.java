@@ -13,6 +13,8 @@
  */
 package org.lance.ipc;
 
+import org.lance.Dataset;
+
 import com.google.common.base.MoreObjects;
 import org.apache.arrow.util.Preconditions;
 
@@ -34,13 +36,12 @@ public final class FragmentSlice implements Serializable {
    * and deleted rows in the range are omitted by a normal scan. The slice must be used with the
    * same dataset snapshot from which it was planned.
    *
-   * @param fragmentId fragment ID in the dataset snapshot
+   * @param fragmentId fragment ID in the dataset snapshot; IDs at or above 2^31 are negative ints
+   *     with the same bit pattern, as returned by {@link Dataset#candidateFragmentIds}
    * @param rowOffset starting physical row offset in the fragment
    * @param rowCount number of physical row offsets covered; zero represents an empty slice
    */
   public FragmentSlice(int fragmentId, long rowOffset, long rowCount) {
-    Preconditions.checkArgument(
-        fragmentId >= 0, "fragmentId must be non-negative, got %s", fragmentId);
     Preconditions.checkArgument(
         rowOffset >= 0, "rowOffset must be non-negative, got %s", rowOffset);
     Preconditions.checkArgument(rowCount >= 0, "rowCount must be non-negative, got %s", rowCount);

@@ -48,6 +48,9 @@ mod hnsw;
 pub mod index;
 mod manifest;
 pub mod memtable;
+mod nested_btree;
+#[cfg(test)]
+mod nested_btree_tests;
 pub mod observer;
 pub(crate) mod reconcile;
 pub mod scanner;
@@ -89,10 +92,9 @@ pub const TOMBSTONE: &str = "_tombstone";
 ///
 /// Managed Blob v2 payloads are written beneath `data_file_name` before the
 /// corresponding Lance data file exists, so this identity follows the
-/// MemTable through WAL persistence, recovery, and SSTable flush. A successor
-/// writer may continue a recovered target after reserving its persisted Blob
-/// IDs; `creator_epoch` identifies the writer that originally created the
-/// target, not necessarily the writer currently appending to it.
+/// MemTable through WAL persistence, recovery, and SSTable flush. The
+/// `creator_epoch` tells a successor to flush recovered rows with their
+/// original target before appending new rows to the next generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemTableDataTarget {
     pub generation: u64,
@@ -293,13 +295,14 @@ pub use memtable::scanner::MemTableScanner;
 pub use scanner::{LsmDataSource, LsmGeneration, LsmScanner, ShardSnapshot};
 pub use sharding::{
     evaluate_sharding_spec, evaluate_sharding_spec_with_embedded_columns,
-    evaluate_sharding_spec_with_source_columns,
+    evaluate_sharding_spec_with_source_columns, evaluate_sharding_spec_with_source_paths,
 };
 pub use wal::{
     BatchDurableWatcher, WalAppendResult, WalAppender, WalEntry, WalEntryData, WalFlushFailure,
     WalFlushResult, WalFlusher, WalReadEntry, WalTailer, fence_shard,
 };
 pub use write::FreezeFence;
+pub use write::MAX_WAL_FLUSH_INTERVAL;
 pub use write::ShardWriter;
 pub use write::ShardWriterConfig;
 pub use write::WriteResult;

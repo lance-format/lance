@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use arrow_array::FixedSizeListArray;
-use async_trait::async_trait;
 use lance_core::Result;
+use lance_derive::async_trait;
 use lance_linalg::distance::MetricType;
 
 use crate::dataset::Dataset;
@@ -135,7 +135,7 @@ impl<T: StreamingKMeansArrowType> StreamingCoresetAlgorithm for FloatCoresetAlgo
     ) -> Result<FixedSizeListArray> {
         refine_streaming_kmeans_with_sampler::<T>(
             sampler,
-            self.metric_policy.metric_type(),
+            self.metric_policy,
             streaming_sample_size,
             sample_ranges,
             initial_centroids,
@@ -160,7 +160,7 @@ impl<T: StreamingKMeansArrowType> StreamingCoresetAlgorithm for FloatCoresetAlgo
         refine_streaming_kmeans_with_resampling::<T>(
             dataset,
             column,
-            self.metric_policy.metric_type(),
+            self.metric_policy,
             total_sample_rate,
             streaming_sample_rate,
             num_partitions,

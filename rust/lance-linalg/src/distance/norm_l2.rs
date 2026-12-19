@@ -23,7 +23,7 @@ impl Normalize for u8 {
 }
 
 /// L2 norm of one vector.
-type NormKernel<T> = unsafe fn(&[T]) -> f32;
+pub(super) type NormKernel<T> = unsafe fn(&[T]) -> f32;
 
 impl Normalize for f16 {
     #[inline]
@@ -40,11 +40,11 @@ impl Normalize for bf16 {
 }
 
 lance_core::dispatch! {
-    static NORM_L2_F16: Dispatch<NormKernel<f16>> = &[
+    pub(super) static NORM_L2_F16: Dispatch<NormKernel<f16>> = &[
         #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
         half_c::NORM_L2_F16_AVX512,
-        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
-        half_c::NORM_L2_F16_AVX2,
+        #[cfg(target_arch = "x86_64")]
+        x86::NORM_L2_F16_F16C,
         #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
         half_c::NORM_L2_F16_NEON,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
@@ -56,13 +56,13 @@ lance_core::dispatch! {
 }
 
 lance_core::dispatch! {
-    static NORM_L2_BF16: Dispatch<NormKernel<bf16>> = &[
+    pub(super) static NORM_L2_BF16: Dispatch<NormKernel<bf16>> = &[
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         half_c::NORM_L2_BF16_AVX512,
-        #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
-        half_c::NORM_L2_BF16_AVX2,
-        #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
-        half_c::NORM_L2_BF16_NEON,
+        #[cfg(target_arch = "x86_64")]
+        super::bf16::x86::NORM_L2_BF16_AVX2,
+        #[cfg(target_arch = "aarch64")]
+        super::bf16::arm::NORM_L2_BF16_NEON,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
         half_c::NORM_L2_BF16_LASX,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
@@ -90,20 +90,47 @@ lance_core::target_kernel! {
 /// The `norm_l2_f16` and `norm_l2_bf16` functions in f16.c and bf16.c.
 /// build.rs compiles each file once per SIMD level, suffixing the symbols with
 /// the level.
-#[cfg(kernel_support = "half")]
+#[cfg(any(
+    all(
+        kernel_support = "half",
+        any(target_arch = "aarch64", target_arch = "loongarch64")
+    ),
+    all(
+        target_arch = "x86_64",
+        any(kernel_support = "avx512_f16", kernel_support = "avx512_bf16")
+    )
+))]
 mod half_c {
-    use half::{bf16, f16};
+    #[cfg(any(
+        all(kernel_support = "avx512_bf16", target_arch = "x86_64"),
+        target_arch = "loongarch64"
+    ))]
+    use half::bf16;
+    #[cfg(any(
+        all(kernel_support = "avx512_f16", target_arch = "x86_64"),
+        target_arch = "aarch64",
+        target_arch = "loongarch64"
+    ))]
+    use half::f16;
 
     use super::NormKernel;
 
     mod ffi {
-        use half::{bf16, f16};
+        #[cfg(any(
+            all(kernel_support = "avx512_bf16", target_arch = "x86_64"),
+            target_arch = "loongarch64"
+        ))]
+        use half::bf16;
+        #[cfg(any(
+            all(kernel_support = "avx512_f16", target_arch = "x86_64"),
+            target_arch = "aarch64",
+            target_arch = "loongarch64"
+        ))]
+        use half::f16;
 
         unsafe extern "C" {
             #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
             pub fn norm_l2_f16_avx512(ptr: *const f16, len: u32) -> f32;
-            #[cfg(target_arch = "x86_64")]
-            pub fn norm_l2_f16_avx2(ptr: *const f16, len: u32) -> f32;
             #[cfg(target_arch = "aarch64")]
             pub fn norm_l2_f16_neon(ptr: *const f16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
@@ -113,10 +140,6 @@ mod half_c {
 
             #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
             pub fn norm_l2_bf16_avx512(ptr: *const bf16, len: u32) -> f32;
-            #[cfg(target_arch = "x86_64")]
-            pub fn norm_l2_bf16_avx2(ptr: *const bf16, len: u32) -> f32;
-            #[cfg(target_arch = "aarch64")]
-            pub fn norm_l2_bf16_neon(ptr: *const bf16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
             pub fn norm_l2_bf16_lasx(ptr: *const bf16, len: u32) -> f32;
             #[cfg(target_arch = "loongarch64")]
@@ -128,8 +151,6 @@ mod half_c {
         fn (vector: &[f16]) -> f32 => (vector.as_ptr(), vector.len() as u32);
         #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
         NORM_L2_F16_AVX512: NormKernel<f16> = norm_l2_f16_avx512("avx512fp16");
-        #[cfg(target_arch = "x86_64")]
-        NORM_L2_F16_AVX2: NormKernel<f16> = norm_l2_f16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
         #[cfg(target_arch = "aarch64")]
         NORM_L2_F16_NEON: NormKernel<f16> = norm_l2_f16_neon("neon", "fp16");
         #[cfg(target_arch = "loongarch64")]
@@ -142,10 +163,6 @@ mod half_c {
         fn (vector: &[bf16]) -> f32 => (vector.as_ptr(), vector.len() as u32);
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         NORM_L2_BF16_AVX512: NormKernel<bf16> = norm_l2_bf16_avx512("avx512fp16", "avx512bf16");
-        #[cfg(target_arch = "x86_64")]
-        NORM_L2_BF16_AVX2: NormKernel<bf16> = norm_l2_bf16_avx2("avx2", "fma", "f16c", "bmi1", "bmi2");
-        #[cfg(target_arch = "aarch64")]
-        NORM_L2_BF16_NEON: NormKernel<bf16> = norm_l2_bf16_neon("neon", "fp16");
         #[cfg(target_arch = "loongarch64")]
         NORM_L2_BF16_LASX: NormKernel<bf16> = norm_l2_bf16_lasx("lasx");
         #[cfg(target_arch = "loongarch64")]
@@ -153,12 +170,6 @@ mod half_c {
     }
 
     // Each candidate must require what build.rs compiled its object for.
-    #[cfg(target_arch = "x86_64")]
-    const _: () = {
-        use crate::distance::half_c_objects::{HASWELL, same_features};
-        assert!(same_features(NORM_L2_F16_AVX2.features(), HASWELL));
-        assert!(same_features(NORM_L2_BF16_AVX2.features(), HASWELL));
-    };
     #[cfg(all(target_arch = "x86_64", kernel_support = "avx512_f16"))]
     const _: () = {
         use crate::distance::half_c_objects::{SAPPHIRE_RAPIDS_F16, same_features};
@@ -179,7 +190,6 @@ mod half_c {
     const _: () = {
         use crate::distance::half_c_objects::{ARMV8_2_FP16, same_features};
         assert!(same_features(NORM_L2_F16_NEON.features(), ARMV8_2_FP16));
-        assert!(same_features(NORM_L2_BF16_NEON.features(), ARMV8_2_FP16));
     };
     #[cfg(target_arch = "loongarch64")]
     const _: () = {
@@ -306,9 +316,11 @@ lance_core::target_kernel! {
 mod x86 {
     use std::arch::x86_64::*;
 
+    use half::f16;
+
     use super::NormKernel;
     use crate::simd::f64::{f64x4, f64x8};
-    use crate::simd::x86::hsum256_ps;
+    use crate::simd::x86::{hsum256_ps, load_f16x8};
     use crate::simd::{FloatSimd, SIMD};
 
     lance_core::target_kernel! {
@@ -451,6 +463,61 @@ mod x86 {
             let tail: f32 = vector[unrolled_len..].iter().map(|&v| v * v).sum();
             // SAFETY: AVX is enabled for this function.
             (unsafe { hsum256_ps(acc) } + tail).sqrt()
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx", "fma", "f16c")]
+        #[candidate(pub(super) NORM_L2_F16_F16C: NormKernel<f16>)]
+        /// F16C + FMA f16 L2 norm with 4×-unrolled 256-element two-level `f64`
+        /// block accumulation (<= 8 FMAs/lane per block, `< 1e-6` rel error).
+        #[inline]
+        pub(super) fn norm_l2_f16_f16c(vector: &[f16]) -> f32 {
+            let (dim, ptr) = (vector.len(), vector.as_ptr());
+            // SAFETY: AVX, FMA, and F16C are enabled; all loads are bounded by `dim`.
+            unsafe {
+                if matches!(dim, 8 | 16 | 32) {
+                    macro_rules! sq {
+                        ($o:expr) => {{
+                            let v = load_f16x8(ptr.add($o));
+                            _mm256_mul_ps(v, v)
+                        }};
+                    }
+                    let sum = match dim {
+                        8 => sq!(0),
+                        16 => _mm256_add_ps(sq!(0), sq!(8)),
+                        _ => _mm256_add_ps(_mm256_add_ps(sq!(0), sq!(16)), _mm256_add_ps(sq!(8), sq!(24))),
+                    };
+                    return hsum256_ps(sum).sqrt();
+                }
+                let (mut total, vec_end, mut i) = (0.0f64, dim & !31, 0);
+                while i < vec_end {
+                    let block_end = (i + 256).min(vec_end);
+                    let mut a = [_mm256_setzero_ps(); 4];
+                    while i < block_end {
+                        for (u, slot) in a.iter_mut().enumerate() {
+                            let v = load_f16x8(ptr.add(i + u * 8));
+                            *slot = _mm256_fmadd_ps(v, v, *slot);
+                        }
+                        i += 32;
+                    }
+                    total += hsum256_ps(_mm256_add_ps(_mm256_add_ps(a[0], a[1]), _mm256_add_ps(a[2], a[3]))) as f64;
+                }
+                if i + 8 <= dim {
+                    let mut rem = _mm256_setzero_ps();
+                    while i + 8 <= dim {
+                        let v = load_f16x8(ptr.add(i));
+                        rem = _mm256_fmadd_ps(v, v, rem);
+                        i += 8;
+                    }
+                    total += hsum256_ps(rem) as f64;
+                }
+                for v in &vector[i..] {
+                    let vf = v.to_f32() as f64;
+                    total += vf * vf;
+                }
+                total.sqrt() as f32
+            }
         }
     }
 }

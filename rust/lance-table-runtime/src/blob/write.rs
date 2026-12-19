@@ -3,8 +3,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::{Future, ready},
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use arrow_array::cast::AsArray;
@@ -13,8 +17,8 @@ use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatc
 use arrow_buffer::{OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField};
 use bytes::Bytes;
-use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::{FieldExt, list::ListArrayExt, r#struct::StructArrayExt};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use object_store::path::Path;
@@ -23,6 +27,7 @@ use super::BlobWriteSources;
 use super::external::{
     ExternalBaseResolver, collect_external_blob_uris, normalize_external_absolute_uri,
 };
+use super::ref_summary::RefSummaryBuilder;
 use super::types::{BlobObjectWriter, ManagedBlobLocation};
 use super::write_sources::BlobWriteObject;
 use crate::blob::{
@@ -46,6 +51,12 @@ use crate::blob::thresholds::{
 // Some Reader implementations buffer a whole requested range.
 const BLOB_SOURCE_MAX_REQUEST_SIZE: usize = 8 * 1024 * 1024;
 
+#[derive(Debug, Default)]
+struct BlobPayloadInventoryState {
+    payloads: Mutex<Vec<(ObjectStore, Path)>>,
+    cleanup_on_write_error: bool,
+}
+
 /// The `_blobs/<uuid>.blob` payload objects a write created.
 ///
 /// Nothing else records them: they are not part of any fragment's file list,
@@ -54,49 +65,71 @@ const BLOB_SOURCE_MAX_REQUEST_SIZE: usize = 8 * 1024 * 1024;
 /// A caller that discards the write's result uses this inventory to delete
 /// exactly what the write created. Clones share the same inventory.
 #[derive(Debug, Clone, Default)]
-pub struct BlobPayloadInventory(Arc<Mutex<Vec<(ObjectStore, Path)>>>);
+pub struct BlobPayloadInventory(Arc<BlobPayloadInventoryState>);
 
 impl BlobPayloadInventory {
-    fn record(&self, object_store: &ObjectStore, path: &Path) {
+    /// Use when the caller deletes the inventory after a failed write.
+    pub(crate) fn for_write_failure_cleanup() -> Self {
+        Self(Arc::new(BlobPayloadInventoryState {
+            payloads: Mutex::new(Vec::new()),
+            cleanup_on_write_error: true,
+        }))
+    }
+
+    fn cleanup_on_write_error(&self) -> bool {
+        self.0.cleanup_on_write_error
+    }
+
+    pub(super) fn record(&self, object_store: &ObjectStore, path: &Path) {
         self.0
+            .payloads
             .lock()
             .unwrap()
             .push((object_store.clone(), path.clone()));
     }
 
+    /// Returns `true` when no payloads have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.0.payloads.lock().unwrap().is_empty()
+    }
+
+    /// Append all payloads currently recorded in `other` into `self`.
+    pub fn extend_from(&self, other: &Self) {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return;
+        }
+        let entries = other.0.payloads.lock().unwrap().clone();
+        self.0.payloads.lock().unwrap().extend(entries);
+    }
+
     /// Delete every recorded payload and clear the inventory.
     ///
-    /// Failures are logged rather than returned: the payloads are unreferenced
-    /// either way, so ordinary garbage collection still reclaims them.
+    /// Deletion failures are logged so the caller can preserve the original error.
     pub async fn delete_all(&self) {
-        let payloads = std::mem::take(&mut *self.0.lock().unwrap());
-        for (object_store, path) in payloads {
-            match object_store.delete(&path).await {
-                // A path is recorded before its writer opens, so a writer that
-                // failed to open leaves nothing behind.
-                Ok(()) | Err(Error::NotFound { .. }) => {}
-                Err(e) => {
-                    log::warn!("Failed to clean up orphaned blob payload '{}': {}", path, e);
+        let payloads = std::mem::take(&mut *self.0.payloads.lock().unwrap());
+        let parallelism = if self.cleanup_on_write_error() {
+            payloads
+                .iter()
+                .map(|(store, _)| store.io_parallelism())
+                .min()
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        Box::pin(futures::stream::iter(payloads).for_each_concurrent(
+            parallelism,
+            |(object_store, path)| async move {
+                match object_store.delete(&path).await {
+                    // A writer that failed to open may have left nothing behind.
+                    Ok(()) | Err(Error::NotFound { .. }) => {}
+                    Err(e) => {
+                        log::warn!("Failed to clean up orphaned blob payload '{}': {}", path, e);
+                    }
                 }
-            }
-        }
+            },
+        ))
+        .await;
     }
-}
-
-/// Allocate a fresh managed payload under `root`, recording it before any bytes
-/// are written so a partially uploaded payload is still accounted for.
-fn new_managed_payload(
-    base_id: Option<u32>,
-    root: &Path,
-    object_store: &ObjectStore,
-    created_payloads: Option<&BlobPayloadInventory>,
-) -> (ManagedBlobLocation, Path) {
-    let location = ManagedBlobLocation::new(base_id);
-    let path = location.path(root);
-    if let Some(created_payloads) = created_payloads {
-        created_payloads.record(object_store, &path);
-    }
-    (location, path)
 }
 
 enum BlobPackAddress {
@@ -135,6 +168,86 @@ impl BlobPack {
     }
 }
 
+enum DedicatedTarget {
+    Sidecar(u32),
+    Managed(ManagedBlobLocation),
+}
+
+/// A reserved dedicated blob object whose upload borrows nothing from the
+/// preprocessor.
+struct DedicatedUpload {
+    object_store: ObjectStore,
+    path: Path,
+    target: DedicatedTarget,
+    created_payloads: Option<BlobPayloadInventory>,
+}
+
+impl DedicatedUpload {
+    async fn write(self, source: BlobWriteSource<'_>) -> Result<BlobDescriptor> {
+        // Record on first poll so cleanup only visits paths whose writes were attempted.
+        if let Some(payloads) = self.created_payloads {
+            payloads.record(&self.object_store, &self.path);
+        }
+        let mut writer = BlobObjectWriter::try_new(self.object_store, self.path).await?;
+        let range = match source {
+            BlobWriteSource::Bytes(data) => writer.write_blob(data).await?,
+            BlobWriteSource::Reader(source) => {
+                writer
+                    .write_blob_from_reader(
+                        source.reader.as_ref(),
+                        source.reader_range()?,
+                        source.max_request_size,
+                    )
+                    .await?
+            }
+        };
+        let size = writer.finish().await?;
+        Ok(match self.target {
+            DedicatedTarget::Sidecar(blob_id) => BlobDescriptor::Dedicated { blob_id, size },
+            DedicatedTarget::Managed(location) => location.descriptor(range),
+        })
+    }
+}
+
+async fn collect_dedicated_uploads(
+    uploads: Vec<impl Future<Output = Result<BlobDescriptor>>>,
+    parallelism: usize,
+    created_payloads: Option<&BlobPayloadInventory>,
+) -> Result<Vec<BlobDescriptor>> {
+    let uploads = futures::stream::iter(uploads);
+    if !created_payloads.is_some_and(BlobPayloadInventory::cleanup_on_write_error) {
+        return uploads.buffered(parallelism).try_collect().await;
+    }
+
+    let stop_starting_uploads = AtomicBool::new(false);
+    let mut uploads = uploads
+        .map(|upload| async {
+            // Buffered futures can enter the queue before their first poll.
+            if stop_starting_uploads.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let descriptor = upload.await;
+            if descriptor.is_err() {
+                // An ordered buffer can hold this error behind an earlier upload.
+                stop_starting_uploads.store(true, Ordering::Relaxed);
+            }
+            descriptor.map(Some)
+        })
+        .buffered(parallelism);
+    let descriptors: Result<Vec<_>> = uploads
+        .by_ref()
+        .try_filter_map(|descriptor| ready(Ok(descriptor)))
+        .try_collect()
+        .await;
+    if descriptors.is_err() {
+        // A started upload can publish after its future is dropped. Wait for
+        // those uploads before deleting their paths from the inventory.
+        *uploads.get_mut().get_mut() = futures::stream::iter(Vec::new());
+        uploads.for_each(|_| ready(())).await;
+    }
+    descriptors
+}
+
 /// Preprocesses blob v2 columns on the write path so the encoder sees bounded inline values and
 /// lightweight descriptors for larger payloads:
 ///
@@ -142,6 +255,7 @@ impl BlobPack {
 /// - Emits relative Managed addresses for dataset writes; low-level sidecar writers retain their existing descriptors.
 /// - Leaves small inline blobs and URI rows unchanged for compatibility.
 pub struct BlobPreprocessor {
+    summary: Option<RefSummaryBuilder>,
     sidecar_rewrite: Option<Arc<super::SidecarRewrite>>,
     copied_dedicated: HashMap<u32, BlobDescriptor>,
     managed_base: Option<(Option<u32>, Path)>,
@@ -151,13 +265,16 @@ pub struct BlobPreprocessor {
     data_file_key: String,
     blob_id_allocator: BlobIdAllocator,
     is_part: bool,
+    /// True when the caller preassigned the data file name (allowing prepared Packed/Dedicated sidecars).
+    preassigned_data_file: bool,
     current_pack: Option<BlobPack>,
     /// Write-param override for the pack-file roll size. When set, it takes
     /// precedence over each field's `blob-pack-file-size-threshold` metadata for
     /// this write job only; it is not persisted into the dataset schema.
     pack_file_size_override: Option<usize>,
-    field_processors: Vec<BlobPreprocessField>,
+    field_processors: Arc<[(String, BlobPreprocessField)]>,
     external_base_resolver: Option<Arc<ExternalBaseResolver>>,
+    unregistered_external_blob_policy: crate::session::UnregisteredExternalBlobPolicy,
     allow_external_blob_outside_bases: bool,
     external_blob_mode: ExternalBlobMode,
     source_store_registry: Arc<ObjectStoreRegistry>,
@@ -181,6 +298,7 @@ enum BlobWriteSource<'a> {
 
 #[derive(Clone, Debug)]
 struct BlobPreprocessField {
+    field_id: i32,
     kind: BlobPreprocessFieldKind,
 }
 
@@ -202,10 +320,12 @@ enum BlobPreprocessFieldKind {
 }
 
 impl BlobPreprocessField {
-    fn new(field: &ArrowField) -> Result<Self> {
+    fn new(field: &ArrowField, lance_field: &lance_core::datatypes::Field) -> Result<Self> {
+        let field_id = lance_field.id;
         if field.is_blob_v2() {
             return match blob_v2_layout(field) {
                 Some(BlobV2Layout::Prepared | BlobV2Layout::Logical) => Ok(Self {
+                    field_id,
                     kind: BlobPreprocessFieldKind::BlobV2 {
                         inline_threshold: blob_inline_threshold_from_metadata(
                             field.metadata(),
@@ -232,19 +352,22 @@ impl BlobPreprocessField {
         if let ArrowDataType::Struct(children) = field.data_type() {
             let children = children
                 .iter()
-                .map(|child| Self::new(child.as_ref()))
+                .zip(&lance_field.children)
+                .map(|(child, field)| Self::new(child.as_ref(), field))
                 .collect::<Result<Vec<_>>>()?;
             if children.iter().any(|child| child.requires_preprocessing()) {
                 return Ok(Self {
+                    field_id,
                     kind: BlobPreprocessFieldKind::Struct { children },
                 });
             }
         }
 
         if let ArrowDataType::List(child) | ArrowDataType::LargeList(child) = field.data_type() {
-            let child = Self::new(child.as_ref())?;
+            let child = Self::new(child.as_ref(), &lance_field.children[0])?;
             if child.requires_preprocessing() {
                 return Ok(Self {
+                    field_id,
                     kind: BlobPreprocessFieldKind::List {
                         child: Box::new(child),
                     },
@@ -253,6 +376,7 @@ impl BlobPreprocessField {
         }
 
         Ok(Self {
+            field_id,
             kind: BlobPreprocessFieldKind::Passthrough,
         })
     }
@@ -343,9 +467,16 @@ impl BlobPreprocessor {
         let field_processors = arrow_schema
             .fields()
             .iter()
-            .map(|field| BlobPreprocessField::new(field.as_ref()))
+            .zip(&schema.fields)
+            .map(|(field, lance_field)| {
+                Ok((
+                    field.name().clone(),
+                    BlobPreprocessField::new(field, lance_field)?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            summary: Some(RefSummaryBuilder::new(4096)),
             sidecar_rewrite: None,
             copied_dedicated: HashMap::new(),
             managed_base: None,
@@ -355,9 +486,14 @@ impl BlobPreprocessor {
             data_file_key,
             blob_id_allocator: BlobIdAllocator::new(1),
             is_part: false,
+            preassigned_data_file: false,
             current_pack: None,
             pack_file_size_override,
-            field_processors,
+            field_processors: field_processors.into(),
+            unregistered_external_blob_policy: external_base_resolver
+                .as_ref()
+                .map(|resolver| resolver.unregistered_external_blob_policy)
+                .unwrap_or(crate::session::UnregisteredExternalBlobPolicy::Allow),
             external_base_resolver,
             allow_external_blob_outside_bases,
             external_blob_mode,
@@ -372,6 +508,16 @@ impl BlobPreprocessor {
     ) -> Self {
         self.sidecar_rewrite = context;
         self
+    }
+
+    fn validate_managed_base(&self, base_id: Option<u32>) -> Result<()> {
+        if let Some(id) = base_id
+            && let Some(resolver) = &self.external_base_resolver
+            && let Some(reason) = resolver.nested_managed_bases.get(&id)
+        {
+            return Err(Error::invalid_input(reason.clone()));
+        }
+        Ok(())
     }
 
     pub(crate) fn with_managed_base(mut self, base_id: Option<u32>, root: Path) -> Self {
@@ -389,15 +535,33 @@ impl BlobPreprocessor {
         self
     }
 
+    pub(crate) fn with_preassigned_data_file(mut self) -> Self {
+        self.preassigned_data_file = true;
+        self
+    }
+
     pub(crate) fn with_part_blob_ids(mut self, blob_ids: Option<Range<u32>>) -> Result<Self> {
         if let Some(blob_ids) = blob_ids {
             self.blob_id_allocator = BlobIdAllocator::from_range(blob_ids)?;
         }
+        // Concat accepts only the schema global buffer in intermediate parts.
+        self.summary = None;
         self.is_part = true;
-        for processor in &mut self.field_processors {
+        self.preassigned_data_file = true;
+        for (_, processor) in Arc::make_mut(&mut self.field_processors) {
             processor.force_non_empty_inline_to_sidecar();
         }
         Ok(self)
+    }
+
+    /// Override unregistered external blob policy when no base resolver is attached (e.g. MemWAL).
+    #[doc(hidden)]
+    pub fn with_unregistered_external_blob_policy(
+        mut self,
+        policy: crate::session::UnregisteredExternalBlobPolicy,
+    ) -> Self {
+        self.unregistered_external_blob_policy = policy;
+        self
     }
 
     /// Create a preprocessor using a MemWAL generation's shared blob IDs.
@@ -423,6 +587,7 @@ impl BlobPreprocessor {
             source_store_params,
             None,
         )?;
+        preprocessor.summary = None;
         preprocessor.blob_id_allocator = blob_id_allocator;
         Ok(preprocessor)
     }
@@ -436,54 +601,41 @@ impl BlobPreprocessor {
             .with_field_ids_of(field)
     }
 
-    async fn write_dedicated(&mut self, source: BlobWriteSource<'_>) -> Result<BlobDescriptor> {
-        if let Some((base_id, root)) = &self.managed_base {
-            let (location, path) = new_managed_payload(
-                *base_id,
-                root,
-                &self.object_store,
-                self.created_payloads.as_ref(),
-            );
-            let mut writer = BlobObjectWriter::try_new(self.object_store.clone(), path).await?;
-            let range = match source {
-                BlobWriteSource::Bytes(data) => writer.write_blob(data).await?,
-                BlobWriteSource::Reader(source) => {
-                    writer
-                        .write_blob_from_reader(
-                            source.reader.as_ref(),
-                            source.reader_range()?,
-                            source.max_request_size,
-                        )
-                        .await?
-                }
-            };
-            writer.finish().await?;
-            return Ok(location.descriptor(range));
-        }
+    /// Reserve the object a dedicated blob will be written to.
+    ///
+    /// Reserve in row order so sidecar IDs follow the input even when uploads run concurrently.
+    fn reserve_dedicated(&mut self) -> Result<DedicatedUpload> {
+        let (target, path, created_payloads) = if let Some((base_id, root)) = &self.managed_base {
+            self.validate_managed_base(*base_id)?;
+            let location = ManagedBlobLocation::new(*base_id);
+            let path = location.path(root);
+            (
+                DedicatedTarget::Managed(location),
+                path,
+                self.created_payloads.clone(),
+            )
+        } else {
+            let blob_id = self.blob_id_allocator.next()?;
+            let data_file_path = self
+                .data_dir
+                .clone()
+                .join(format!("{}.lance", self.data_file_key));
+            (
+                DedicatedTarget::Sidecar(blob_id),
+                sidecar_path_for_data_file(&data_file_path, blob_id)?,
+                None,
+            )
+        };
+        Ok(DedicatedUpload {
+            object_store: self.object_store.clone(),
+            path,
+            target,
+            created_payloads,
+        })
+    }
 
-        let data_file_path = self
-            .data_dir
-            .clone()
-            .join(format!("{}.lance", self.data_file_key));
-        let mut writer = crate::blob::DedicatedBlobWriter::try_new(
-            self.object_store.clone(),
-            data_file_path,
-            self.blob_id_allocator.next()?,
-        )
-        .await?;
-        match source {
-            BlobWriteSource::Bytes(data) => writer.write(data).await?,
-            BlobWriteSource::Reader(source) => {
-                writer
-                    .write_from_reader(
-                        source.reader.as_ref(),
-                        source.reader_range()?,
-                        source.max_request_size,
-                    )
-                    .await?;
-            }
-        }
-        writer.finish().await
+    async fn write_dedicated(&mut self, source: BlobWriteSource<'_>) -> Result<BlobDescriptor> {
+        self.reserve_dedicated()?.write(source).await
     }
 
     async fn write_packed(
@@ -508,12 +660,12 @@ impl BlobPreprocessor {
                 pack.writer.finish().await?;
             }
             let (address, path) = if let Some((base_id, root)) = &self.managed_base {
-                let (location, path) = new_managed_payload(
-                    *base_id,
-                    root,
-                    &self.object_store,
-                    self.created_payloads.as_ref(),
-                );
+                self.validate_managed_base(*base_id)?;
+                let location = ManagedBlobLocation::new(*base_id);
+                let path = location.path(root);
+                if let Some(payloads) = &self.created_payloads {
+                    payloads.record(&self.object_store, &path);
+                }
                 (BlobPackAddress::Managed(location), path)
             } else {
                 let blob_id = self.blob_id_allocator.next()?;
@@ -659,9 +811,14 @@ impl BlobPreprocessor {
                     })?;
                 }
                 BlobKind::External => {
+                    let base_id = blob_ids.value(row);
+                    let uri = uris.value(row);
+                    if base_id == 0 {
+                        self.ensure_prepared_unregistered_external_allowed(field.name(), uri)?;
+                    }
                     output.push(BlobDescriptor::External {
-                        base_id: blob_ids.value(row),
-                        uri: uris.value(row).to_string(),
+                        base_id,
+                        uri: uri.to_string(),
                         offset: positions.value(row),
                         size: sizes.value(row),
                     })?;
@@ -692,6 +849,9 @@ impl BlobPreprocessor {
                 relative_path,
                 size,
             } => {
+                if let Some((id, _)) = &self.managed_base {
+                    self.validate_managed_base(*id)?;
+                }
                 let path = root.parts().chain(relative_path.parts()).collect();
                 if !check_length_with_get {
                     let actual_size = self.object_store.size(&path).await?;
@@ -868,13 +1028,8 @@ impl BlobPreprocessor {
             return Ok((mapped.base_id, mapped.relative_path));
         }
 
-        if self
-            .external_base_resolver
-            .as_ref()
-            .is_some_and(|resolver| {
-                resolver.unregistered_external_blob_policy
-                    == crate::session::UnregisteredExternalBlobPolicy::Deny
-            })
+        if self.unregistered_external_blob_policy
+            == crate::session::UnregisteredExternalBlobPolicy::Deny
         {
             return Err(Error::invalid_input(
                 "Remote tables only support external blobs under registered storage bases",
@@ -892,8 +1047,32 @@ impl BlobPreprocessor {
         )))
     }
 
-    #[doc(hidden)]
-    pub async fn validate_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+    fn ensure_prepared_unregistered_external_allowed(
+        &self,
+        field_name: &str,
+        uri: &str,
+    ) -> Result<()> {
+        if self.unregistered_external_blob_policy
+            == crate::session::UnregisteredExternalBlobPolicy::Deny
+        {
+            return Err(Error::invalid_input(
+                "Remote tables only support external blobs under registered storage bases",
+            ));
+        }
+        if !self.allow_external_blob_outside_bases {
+            return Err(Error::invalid_input(format!(
+                "External blob URI '{uri}' in field '{field_name}' has base_id=0 (outside \
+                 registered external bases). Set allow_external_blob_outside_bases=true to store \
+                 it as an absolute external URI."
+            )));
+        }
+        Ok(())
+    }
+
+    fn batch_external_uris(
+        batch: &RecordBatch,
+        mut unregistered_prepared: Option<&mut Vec<(String, String)>>,
+    ) -> Result<Vec<(String, String)>> {
         let selected_rows = vec![true; batch.num_rows()];
         let mut external_uris = Vec::new();
         for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
@@ -903,9 +1082,29 @@ impl BlobPreprocessor {
                 &selected_rows,
                 field.name(),
                 &mut external_uris,
+                unregistered_prepared.as_deref_mut(),
             )?;
         }
+        Ok(external_uris)
+    }
 
+    /// Check a batch before assigning a MemWAL generation. Like
+    /// [`Self::for_mem_wal`], this accepts absolute references without a base resolver.
+    #[doc(hidden)]
+    pub fn validate_mem_wal_batch(batch: &RecordBatch) -> Result<()> {
+        for (_, uri) in Self::batch_external_uris(batch, None)? {
+            normalize_external_absolute_uri(&uri)?;
+        }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub async fn validate_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        let mut unregistered_prepared = Vec::new();
+        let external_uris = Self::batch_external_uris(batch, Some(&mut unregistered_prepared))?;
+        for (field_path, uri) in unregistered_prepared {
+            self.ensure_prepared_unregistered_external_allowed(&field_path, &uri)?;
+        }
         if self.external_blob_mode == ExternalBlobMode::Reference {
             let mut validated_uris = HashSet::new();
             for (_, uri) in external_uris {
@@ -988,11 +1187,16 @@ impl BlobPreprocessor {
         let mut new_columns = Vec::with_capacity(batch.num_columns());
         let mut new_fields = Vec::with_capacity(batch.num_columns());
 
-        for ((processor, array), field) in field_processors
-            .iter()
-            .zip(batch.columns().iter())
-            .zip(batch_fields.iter())
-        {
+        // Match the encoder's first occurrence by name at the top level.
+        // Struct children are positional in both paths.
+        let mut by_name = HashMap::with_capacity(batch.num_columns());
+        for (field, array) in batch_fields.iter().zip(batch.columns()) {
+            by_name.entry(field.name()).or_insert((field, array));
+        }
+        for (name, processor) in field_processors.iter() {
+            let &(field, array) = by_name
+                .get(name)
+                .ok_or_else(|| Error::invalid_input(format!("Missing writer column '{name}'")))?;
             let (new_column, new_field) = self
                 .preprocess_field(processor, array.clone(), field, write_sources)
                 .await?;
@@ -1012,7 +1216,35 @@ impl BlobPreprocessor {
             .map_err(|e| Error::invalid_input(e.to_string()))
     }
 
-    fn preprocess_field<'a>(
+    pub(crate) fn take_ref_summary(
+        &mut self,
+    ) -> Option<lance_file::blob_ref_summary::ManagedBlobRefSummary> {
+        self.summary.take().map(RefSummaryBuilder::finish)
+    }
+
+    async fn preprocess_field(
+        &mut self,
+        processor: &BlobPreprocessField,
+        array: ArrayRef,
+        field: &Arc<ArrowField>,
+        write_sources: Option<(&Path, &BlobWriteSources)>,
+    ) -> Result<(ArrayRef, Arc<ArrowField>)> {
+        let input =
+            matches!(processor.kind, BlobPreprocessFieldKind::BlobV2 { .. }).then(|| array.clone());
+        let result = self
+            .preprocess_field_inner(processor, array, field, write_sources)
+            .await?;
+        if let (Some(summary), Some(input)) = (&mut self.summary, input) {
+            summary.observe(
+                processor.field_id,
+                input.as_struct_opt(),
+                result.0.as_struct(),
+            )?;
+        }
+        Ok(result)
+    }
+
+    fn preprocess_field_inner<'a>(
         &'a mut self,
         processor: &'a BlobPreprocessField,
         array: ArrayRef,
@@ -1031,34 +1263,93 @@ impl BlobPreprocessor {
                     .column_by_name("blob_id")
                     .expect("validated prepared base")
                     .as_primitive::<UInt32Type>();
+                let uris = values
+                    .column_by_name("uri")
+                    .expect("validated prepared URI")
+                    .as_string::<i32>();
                 for row in 0..values.len() {
-                    if !values.is_null(row)
-                        && matches!(
-                            BlobKind::try_from(kinds.value(row))?,
-                            BlobKind::Managed | BlobKind::ManagedWithBase
-                        )
-                        && self.managed_base.is_none()
-                    {
-                        return Err(Error::invalid_input(format!(
-                            "Managed blob field '{}' row {row} requires schema metadata {}=true",
-                            field.name(),
-                            MANAGED_BLOBS_META_KEY,
-                        )));
+                    if values.is_null(row) {
+                        continue;
                     }
-                    if !values.is_null(row)
-                        && kinds.is_valid(row)
-                        && kinds.value(row) == BlobKind::ManagedWithBase as u8
-                    {
-                        let id = ids.value(row);
-                        if !self
-                            .external_base_resolver
-                            .as_ref()
-                            .is_some_and(|resolver| resolver.registered_base_ids.contains(id))
+                    match BlobKind::try_from(kinds.value(row))? {
+                        kind @ (BlobKind::Managed | BlobKind::ManagedWithBase) => {
+                            let base_id = if kind == BlobKind::ManagedWithBase {
+                                Some(ids.value(row))
+                            } else {
+                                self.managed_base.as_ref().and_then(|(id, _)| *id)
+                            };
+                            self.validate_managed_base(base_id)?;
+                            let is_dataset_root = base_id.is_none_or(|id| {
+                                self.external_base_resolver
+                                    .as_ref()
+                                    .is_none_or(|resolver| resolver.is_dataset_root(id))
+                            });
+                            lance_core::utils::blob::validate_managed_payload_path(
+                                uris.value(row),
+                                Some(is_dataset_root),
+                            )?;
+                            if self.managed_base.is_none() {
+                                return Err(Error::invalid_input(format!(
+                                    "Managed blob field '{}' row {row} requires schema metadata {}=true",
+                                    field.name(),
+                                    MANAGED_BLOBS_META_KEY,
+                                )));
+                            }
+                            if kind == BlobKind::Managed
+                                && matches!(self.managed_base, Some((Some(_), _)))
+                                && field
+                                    .metadata()
+                                    .contains_key(super::managed::ADOPTED_PRIMARY_BASE_META_KEY)
+                            {
+                                let dest_base_id = self
+                                    .managed_base
+                                    .as_ref()
+                                    .and_then(|(id, _)| *id)
+                                    .expect("matched Some((Some(_), _))");
+                                return Err(Error::invalid_input(format!(
+                                    "Blob v2 field '{}' row {row} is a prepared Managed blob with no \
+                                     explicit base_id, which cannot be written into registered target \
+                                     base {dest_base_id} because the stored descriptor would resolve \
+                                     against base {dest_base_id} instead of primary storage; register \
+                                     the primary root as a base and pass ManagedWithBase, or write to \
+                                     primary storage",
+                                    field.name(),
+                                )));
+                            }
+                            if kind == BlobKind::ManagedWithBase {
+                                let id = ids.value(row);
+                                if !self
+                                    .external_base_resolver
+                                    .as_ref()
+                                    .is_some_and(|resolver| resolver.registered_base_ids.contains(id))
+                                {
+                                    return Err(Error::invalid_input(format!(
+                                        "Managed blob references unknown base_id {id}"
+                                    )));
+                                }
+                            }
+                        }
+                        BlobKind::External if ids.value(row) == 0 => {
+                            self.ensure_prepared_unregistered_external_allowed(
+                                field.name(),
+                                uris.value(row),
+                            )?;
+                        }
+                        kind @ (BlobKind::Packed | BlobKind::Dedicated)
+                            if !self.preassigned_data_file
+                                && self.sidecar_rewrite.is_none()
+                                && write_sources.is_none() =>
                         {
                             return Err(Error::invalid_input(format!(
-                                "Managed blob references unknown base_id {id}"
+                                "Blob v2 field '{}' row {row} is a prepared {kind:?} blob, \
+                                 whose blob_id {} names a sidecar of a data file this write \
+                                 names itself; pass the bytes, or a Managed reference to the \
+                                 object, instead",
+                                field.name(),
+                                ids.value(row),
                             )));
                         }
+                        _ => {}
                     }
                 }
 
@@ -1089,7 +1380,17 @@ impl BlobPreprocessor {
                         )
                         .await;
                 }
-                return Ok((array, field.clone()));
+                let cleaned_field = if field
+                    .metadata()
+                    .contains_key(super::managed::ADOPTED_PRIMARY_BASE_META_KEY)
+                {
+                    let mut metadata = field.metadata().clone();
+                    metadata.remove(super::managed::ADOPTED_PRIMARY_BASE_META_KEY);
+                    Arc::new(field.as_ref().clone().with_metadata(metadata))
+                } else {
+                    field.clone()
+                };
+                return Ok((array, cleaned_field));
             }
 
             match &processor.kind {
@@ -1324,6 +1625,12 @@ impl BlobPreprocessor {
             .map(|col| col.as_primitive::<UInt64Type>());
 
         let mut blob_writer = self.blob_writer_with_metadata(field, writer_metadata.clone())?;
+        // In-memory payloads above the dedicated threshold each get their own
+        // object. Uploading them one at a time leaves large-blob ingest bound by
+        // per-object latency, so reserve them in row order and upload them
+        // concurrently once the batch has been walked.
+        let mut dedicated_rows = Vec::new();
+        let mut dedicated_uploads = Vec::new();
 
         for i in 0..struct_arr.len() {
             if struct_arr.is_null(i) {
@@ -1370,10 +1677,12 @@ impl BlobPreprocessor {
             let data_len = if has_data { data_col.value(i).len() } else { 0 };
 
             if has_data && data_len > dedicated_threshold {
-                let value = self
-                    .write_dedicated(BlobWriteSource::Bytes(data_col.value(i)))
-                    .await?;
-                blob_writer.push(value)?;
+                dedicated_rows.push(blob_writer.len());
+                dedicated_uploads.push(
+                    self.reserve_dedicated()?
+                        .write(BlobWriteSource::Bytes(data_col.value(i))),
+                );
+                blob_writer.push(BlobDescriptor::Null)?;
                 continue;
             }
 
@@ -1459,6 +1768,17 @@ impl BlobPreprocessor {
             }
         }
 
+        let parallelism = self.object_store.io_parallelism().max(1);
+        let descriptors = collect_dedicated_uploads(
+            dedicated_uploads,
+            parallelism,
+            self.created_payloads.as_ref(),
+        )
+        .await?;
+        for (row, descriptor) in dedicated_rows.into_iter().zip(descriptors) {
+            blob_writer.set(row, descriptor)?;
+        }
+
         let column = blob_writer.finish()?;
         let (field, array) = column.into_parts();
         Ok((array, Arc::new(field)))
@@ -1492,6 +1812,194 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use tokio::sync::{Semaphore, oneshot};
+
+    #[tokio::test]
+    async fn write_failure_cleanup_bounds_concurrent_payload_deletions() {
+        let gate = Arc::new(Semaphore::new(0));
+        let backend = Arc::new(RecordingRangeObjectStore::with_gate(
+            Bytes::new(),
+            gate.clone(),
+        ));
+        let store = ObjectStore::new(
+            backend.clone(),
+            url::Url::parse("memory://").unwrap(),
+            None,
+            None,
+            false,
+            true,
+            2,
+            0,
+            None,
+        )
+        .with_io_parallelism(2)
+        .unwrap();
+        let inventory = BlobPayloadInventory::for_write_failure_cleanup();
+        for name in ["first", "second", "third"] {
+            inventory.record(&store, &Path::from(name));
+        }
+        let mut cleanup = std::pin::pin!(inventory.delete_all());
+        assert!(futures::poll!(&mut cleanup).is_pending());
+        assert_eq!(backend.started_blob_requests.load(Ordering::Relaxed), 2);
+        gate.add_permits(3);
+        cleanup.await;
+        assert_eq!(backend.started_blob_requests.load(Ordering::Relaxed), 3);
+        assert!(inventory.0.payloads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dedicated_upload_error_skips_unstarted_buffered_uploads() {
+        let uploads = vec![
+            ready(Err(Error::io("first blob upload failed"))).boxed(),
+            async { panic!("an unstarted upload was polled after the first error") }.boxed(),
+        ];
+        let inventory = BlobPayloadInventory::for_write_failure_cleanup();
+        let error = collect_dedicated_uploads(uploads, 2, Some(&inventory))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }));
+        assert!(
+            error.to_string().contains("first blob upload failed"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_order_upload_error_stops_unstarted_uploads() {
+        let (finish_first, wait_to_finish) = oneshot::channel();
+        let (second_failed, wait_for_error) = oneshot::channel();
+        let uploads = vec![
+            async move {
+                wait_to_finish.await.unwrap();
+                Err(Error::io("first row upload failed"))
+            }
+            .boxed(),
+            async move {
+                second_failed.send(()).unwrap();
+                Err(Error::io("second row upload failed"))
+            }
+            .boxed(),
+            async { panic!("an upload started after the second row failed") }.boxed(),
+        ];
+        let inventory = BlobPayloadInventory::for_write_failure_cleanup();
+        let mut result = std::pin::pin!(collect_dedicated_uploads(uploads, 3, Some(&inventory)));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                biased;
+                result = &mut result => panic!("returned before the first row finished: {result:?}"),
+                error = wait_for_error => error.unwrap(),
+            }
+        })
+        .await
+        .expect("the second row should fail while the first upload is pending");
+        finish_first.send(()).unwrap();
+
+        let error = result.await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }));
+        assert!(
+            error.to_string().contains("first row upload failed"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dedicated_upload_only_records_started_payloads() {
+        let field = blob_field("blob", true);
+        let schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![field])).unwrap();
+        let inventory = BlobPayloadInventory::default();
+        let mut preprocessor = BlobPreprocessor::new(
+            ObjectStore::memory(),
+            Path::from("table/data"),
+            "output".into(),
+            &schema,
+            None,
+            false,
+            ExternalBlobMode::Reference,
+            Arc::new(ObjectStoreRegistry::default()),
+            ObjectStoreParams::default(),
+            None,
+        )
+        .unwrap()
+        .with_managed_base(None, Path::from("table"))
+        .with_created_payloads(Some(inventory.clone()));
+
+        let unstarted = preprocessor
+            .reserve_dedicated()
+            .unwrap()
+            .write(BlobWriteSource::Bytes(b"never uploaded"));
+        let started = preprocessor.reserve_dedicated().unwrap();
+        let started_path = started.path.clone();
+        started
+            .write(BlobWriteSource::Bytes(b"uploaded"))
+            .await
+            .unwrap();
+        drop(unstarted);
+
+        let entries = inventory.0.payloads.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1, started_path);
+    }
+
+    #[tokio::test]
+    async fn dedicated_upload_error_without_write_failure_cleanup_returns_immediately() {
+        let uploads = vec![
+            ready(Err(Error::io("first blob upload failed"))).boxed(),
+            std::future::pending().boxed(),
+        ];
+        let inventory = BlobPayloadInventory::default();
+        let error = collect_dedicated_uploads(uploads, 2, Some(&inventory))
+            .now_or_never()
+            .expect("commit cleanup does not wait for other uploads after a write failure")
+            .unwrap_err();
+
+        assert!(matches!(error, Error::IO { .. }));
+        assert!(
+            error.to_string().contains("first blob upload failed"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dedicated_upload_error_drains_in_flight_uploads() {
+        let (second_started, wait_for_second) = oneshot::channel();
+        let (first_failed, wait_for_error) = oneshot::channel();
+        let (finish_second, wait_to_finish) = oneshot::channel();
+        let uploads = vec![
+            async move {
+                wait_for_second.await.unwrap();
+                first_failed.send(()).unwrap();
+                Err(Error::io("first blob upload failed"))
+            }
+            .boxed(),
+            async move {
+                second_started.send(()).unwrap();
+                wait_to_finish.await.unwrap();
+                Ok(BlobDescriptor::Null)
+            }
+            .boxed(),
+            async { panic!("an upload was scheduled after the first error") }.boxed(),
+        ];
+        let inventory = BlobPayloadInventory::for_write_failure_cleanup();
+        let mut result = std::pin::pin!(collect_dedicated_uploads(uploads, 2, Some(&inventory)));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                biased;
+                result = &mut result => panic!("returned before the second upload finished: {result:?}"),
+                error = wait_for_error => error.unwrap(),
+            }
+        })
+        .await
+        .expect("both uploads should start before the first error is observed");
+        finish_second.send(()).unwrap();
+
+        let error = result.await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }));
+        assert!(
+            error.to_string().contains("first blob upload failed"),
+            "{error}"
+        );
+    }
 
     #[rstest]
     #[case::exact(4096)]
@@ -1668,6 +2176,58 @@ mod tests {
         assert!(source.read_all().await.unwrap().is_empty());
     }
 
+    #[rstest]
+    #[case::binary(ArrowDataType::Binary)]
+    #[case::large_binary(ArrowDataType::LargeBinary)]
+    #[tokio::test]
+    async fn managed_blob_summary_promotes_legacy_binary(
+        #[case] data_type: ArrowDataType,
+    ) -> Result<()> {
+        let field = blob_field("blob", true);
+        let mut metadata = field.metadata().clone();
+        metadata.insert(BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "1".into());
+        let schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![
+            field.with_metadata(metadata),
+        ]))?;
+        let mut preprocessor = BlobPreprocessor::new(
+            ObjectStore::memory(),
+            Path::from("data"),
+            "file".into(),
+            &schema,
+            None,
+            false,
+            ExternalBlobMode::Reference,
+            Arc::new(ObjectStoreRegistry::default()),
+            Default::default(),
+            None,
+        )?
+        .with_managed_base(None, Path::from("root"));
+        let bytes = arrow_array::BinaryArray::from(vec![Some(b"pack".as_slice()), None]);
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "blob",
+                data_type.clone(),
+                true,
+            )])),
+            vec![arrow_cast::cast(&bytes, &data_type)?],
+        )?;
+        let output = preprocessor.preprocess_batch(&batch).await?;
+        preprocessor.finish().await?;
+        let summary = preprocessor.take_ref_summary().unwrap();
+        let objects = &summary[&schema.fields[0].id];
+        assert_eq!(objects.len(), 1);
+        let (object, extent) = objects.first_key_value().unwrap();
+        let uris = output["blob"]
+            .as_struct()
+            .column_by_name("uri")
+            .unwrap()
+            .as_string::<i32>();
+        assert_eq!(object.blob_uri, uris.value(0));
+        assert_eq!(extent.object_size, Some(4));
+        assert_eq!(extent.max_end, 4);
+        Ok(())
+    }
+
     async fn try_preprocess_blobs_with_blob_metadata(
         metadata_entries: Vec<(&'static str, String)>,
         pack_file_size_override: Option<usize>,
@@ -1819,6 +2379,91 @@ mod tests {
         )
         .await;
         assert_eq!(kind, lance_core::datatypes::BlobKind::Packed as u8);
+    }
+
+    #[tokio::test]
+    async fn dedicated_blobs_in_one_batch_keep_row_order() {
+        // Dedicated uploads run concurrently; descriptors must still follow row
+        // order, with interleaved inline and null rows left in place.
+        let (object_store, base_path) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "memory://blob_dedicated_order",
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+        let object_store = object_store.as_ref().clone();
+        let data_dir = base_path.clone().join("data");
+        let field = blob_field("blob", true);
+        let writer_schema =
+            lance_core::datatypes::Schema::try_from(&Schema::new(vec![field.clone()])).unwrap();
+        let mut preprocessor = BlobPreprocessor::new(
+            object_store.clone(),
+            data_dir.clone(),
+            "data_file_key".to_string(),
+            &writer_schema,
+            None,
+            false,
+            ExternalBlobMode::Reference,
+            Arc::new(ObjectStoreRegistry::default()),
+            ObjectStoreParams::default(),
+            None,
+        )
+        .unwrap();
+
+        let dedicated = |fill: u8| vec![fill; DEDICATED_THRESHOLD + 1 + fill as usize];
+        let rows: Vec<Option<Vec<u8>>> = vec![
+            Some(dedicated(1)),
+            Some(b"inline".to_vec()),
+            None,
+            Some(dedicated(2)),
+            Some(dedicated(3)),
+        ];
+        let mut builder = BlobArrayBuilder::new(rows.len());
+        for row in &rows {
+            match row {
+                Some(bytes) => builder.push_bytes(bytes).unwrap(),
+                None => builder.push_null().unwrap(),
+            }
+        }
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "blob",
+                field.data_type().clone(),
+                true,
+            )])),
+            vec![builder.finish().unwrap()],
+        )
+        .unwrap();
+
+        let out = preprocessor.preprocess_batch(&batch).await.unwrap();
+        preprocessor.finish().await.unwrap();
+        let prepared = out.column(0).as_struct();
+        let kinds = prepared
+            .column_by_name("kind")
+            .unwrap()
+            .as_primitive::<UInt8Type>();
+        let blob_ids = prepared
+            .column_by_name("blob_id")
+            .unwrap()
+            .as_primitive::<UInt32Type>();
+        let data_file_path = data_dir.join("data_file_key.lance");
+        let mut previous_blob_id = 0;
+        for (row, expected) in rows.iter().enumerate() {
+            match expected {
+                None => assert!(prepared.is_null(row), "row {row} should be null"),
+                Some(bytes) if bytes.len() > DEDICATED_THRESHOLD => {
+                    assert_eq!(kinds.value(row), BlobKind::Dedicated as u8, "row {row}");
+                    let blob_id = blob_ids.value(row);
+                    assert!(blob_id > previous_blob_id, "row {row} blob id {blob_id}");
+                    previous_blob_id = blob_id;
+                    let path = sidecar_path_for_data_file(&data_file_path, blob_id).unwrap();
+                    let written = object_store.read_one_all(&path).await.unwrap();
+                    assert_eq!(written.as_ref(), bytes.as_slice(), "row {row}");
+                }
+                Some(_) => assert_eq!(kinds.value(row), BlobKind::Inline as u8, "row {row}"),
+            }
+        }
     }
 
     #[tokio::test]

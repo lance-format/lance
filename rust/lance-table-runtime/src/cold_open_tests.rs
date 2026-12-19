@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::record_batch;
-use async_trait::async_trait;
 use futures::stream::BoxStream;
 use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, CacheLoader, CacheMetricsKind, InternalCacheKey,
@@ -15,6 +14,7 @@ use lance_core::cache::{
 };
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
+use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
 use lance_table::format::{DataStorageFormat, IndexMetadata, Manifest};
@@ -326,6 +326,8 @@ async fn write_table_with_index(
         files: None,
         clustering_id: None,
         metadata: HashMap::new(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     let manifest_path = ManifestNamingScheme::V2.manifest_path(&base, 1);
     let write_res = write_manifest_file_to_path(
@@ -404,6 +406,42 @@ async fn test_a1_explicit_cold_open_single_suffix_get_and_warm_zero_body_bytes()
     assert_eq!(counters.suffix_gets(), 0);
     assert_eq!(counters.manifest_gets(), 0);
     assert_eq!(counters.manifest_bytes(), 0);
+}
+
+#[tokio::test]
+async fn pinned_open_can_reload_over_budget_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    write_table_with_index(uri, 128 << 10).await;
+
+    let counters = Arc::new(RequestCounters::default());
+    // A shared backend takes the HEAD path and cannot retain the decoded manifest.
+    let session = Arc::new(TableSession::with_caches(
+        LanceCache::no_cache(),
+        LanceCache::no_cache(),
+        Default::default(),
+    ));
+    let params = ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(CountingWrapper(counters.clone()))),
+        block_size: Some(4096),
+        ..Default::default()
+    };
+    let open = || {
+        TableBuilder::from_uri(uri)
+            .with_session(session.clone())
+            .with_store_params(params.clone())
+            .with_version(1)
+            .load()
+    };
+
+    let first = open().await.unwrap();
+    let first_read = counters.manifest_bytes();
+    assert!(first_read > 0);
+
+    counters.reset();
+    let later = open().await.unwrap();
+    assert!(!std::ptr::eq(first.manifest(), later.manifest()));
+    assert_eq!(counters.manifest_bytes(), first_read);
 }
 
 #[tokio::test]
@@ -948,6 +986,8 @@ async fn test_opt_b_cache_zero_out_of_tail_precondition_propagates_conflict() {
         files: None,
         clustering_id: None,
         metadata: HashMap::new(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
     };
     write_manifest_file_to_path(
         &store,

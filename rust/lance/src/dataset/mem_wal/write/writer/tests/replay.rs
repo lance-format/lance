@@ -9,6 +9,7 @@ use crate::Dataset;
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
 use crate::dataset::mem_wal::test_util::failing_memory_store;
+use crate::dataset::mem_wal::util::{manifest_filename, shard_manifest_path};
 use crate::dataset::mem_wal::write::test_support::*;
 use crate::index::DatasetIndexExt;
 use arrow_array::cast::AsArray;
@@ -367,12 +368,12 @@ async fn test_freeze_dispatch_failure_retains_rows_and_poisons() {
     let schema = schema_with_pk();
     let shard_id = Uuid::new_v4();
 
-    // Non-durable + no ticker: the put is read-your-writes (waits for its
-    // index apply) but nothing is WAL-flushed, so the freeze below still owes
-    // a WAL append.
+    // Non-durable + a ticker that does not fire during the test: the put is
+    // read-your-writes (waits for its index apply) but nothing is WAL-flushed,
+    // so the freeze below still owes a WAL append.
     let config = ShardWriterConfig {
         durable_write: false,
-        max_wal_flush_interval: None,
+        max_wal_flush_interval: Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL),
         ..memtable_config_with_pk(shard_id)
     };
     let writer = ShardWriter::open(store, base_path, base_uri, config, schema.clone(), vec![])
@@ -955,32 +956,68 @@ async fn test_replay_does_not_reappend_or_reindex() {
     writer_b.close().await.unwrap();
 }
 
-/// A durable writer with no flush interval cannot guarantee progress in
-/// either mode: a small put may not cross the size threshold, and without an
-/// interval neither the write path nor ticker drives its WAL append.
+/// A writer with no flush interval cannot bound when a put reaches the WAL,
+/// in either mode: a small put may not cross the size threshold, and without
+/// an interval neither the write path nor ticker drives its WAL append. A
+/// durable put would hang; a non-durable put would sit outside the WAL longer
+/// than cleanup's MemWAL `_blobs/` margin.
 #[rstest]
-#[case::memtable(true)]
-#[case::wal_only(false)]
+#[case::durable_memtable(true, true, None)]
+#[case::durable_wal_only(true, false, None)]
+#[case::non_durable_memtable(false, true, None)]
+#[case::non_durable_wal_only(false, false, None)]
+#[case::zero_interval(false, true, Some(Duration::ZERO))]
 #[tokio::test]
-async fn test_open_rejects_durable_write_without_a_ticker(#[case] enable_memtable: bool) {
+async fn test_open_rejects_writer_without_a_ticker(
+    #[case] durable_write: bool,
+    #[case] enable_memtable: bool,
+    #[case] max_wal_flush_interval: Option<Duration>,
+) {
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let schema = schema_with_pk();
     let shard_id = Uuid::new_v4();
 
     let config = ShardWriterConfig {
-        durable_write: true,
+        durable_write,
         enable_memtable,
-        max_wal_flush_interval: None,
+        max_wal_flush_interval,
         ..memtable_config_with_pk(shard_id)
     };
 
     let Err(err) = ShardWriter::open(store, base_path, base_uri, config, schema, vec![]).await
     else {
-        panic!("durable_write with no ticker must be rejected");
+        panic!("a writer with no flush ticker must be rejected");
     };
     assert!(
         err.to_string().contains("max_wal_flush_interval"),
         "the error must name the knob, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_open_rejects_max_wal_flush_interval_above_limit() {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+
+    let too_long = crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL + Duration::from_secs(1);
+    let config = ShardWriterConfig {
+        max_wal_flush_interval: Some(too_long),
+        ..memtable_config_with_pk(shard_id)
+    };
+
+    let Err(err) = ShardWriter::open(store, base_path, base_uri, config, schema, vec![]).await
+    else {
+        panic!("max_wal_flush_interval above MAX_WAL_FLUSH_INTERVAL must be rejected");
+    };
+    assert!(
+        matches!(err, lance_core::Error::InvalidInput { .. }),
+        "expected InvalidInput, got: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("max_wal_flush_interval")
+            && err.to_string().contains("CLOCK_SKEW_MARGIN"),
+        "expected error to explain the cap and CLOCK_SKEW_MARGIN, got: {err}"
     );
 }
 
@@ -1248,10 +1285,11 @@ async fn test_reopen_after_flush_with_stale_covered_position() {
     let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
     let schema = schema_with_pk();
     let shard_id = Uuid::new_v4();
-    // Appends happen only when the test drives them.
+    // Appends happen only when the test drives them: the ticker does not
+    // fire during the test.
     let config = ShardWriterConfig {
         durable_write: false,
-        max_wal_flush_interval: None,
+        max_wal_flush_interval: Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL),
         max_memtable_rows: COVERED_TEST_ROW_CAP,
         ..memtable_config_with_pk(shard_id)
     };
@@ -1470,6 +1508,43 @@ async fn test_memtable_replay_fenced_aborts_open() {
     );
 }
 
+#[tokio::test]
+async fn prefetched_replay_cursor_rejects_claim_after_final_fence_check() {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let writer = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2);
+    let successor = ShardManifestStore::new(store, &base_path, "", shard_id, 2);
+    let (epoch, manifest) = writer.claim_epoch(0).await.unwrap();
+
+    writer.check_fenced(epoch).await.unwrap();
+    let cursor_path = shard_manifest_path(&base_path, "", &shard_id)
+        .join(manifest_filename(manifest.next_version()));
+    let (entered, release) = controls.hold_next_put(cursor_path);
+    let publish = ShardWriter::publish_replay_cursor(&writer, &manifest, epoch, 4, true);
+    tokio::pin!(publish);
+    tokio::select! {
+        result = &mut publish => panic!("cursor CAS was not held: {result:?}"),
+        result = entered => result.unwrap(),
+    }
+    let (next_epoch, _) = successor.claim_epoch(0).await.unwrap();
+    assert!(next_epoch > epoch);
+    release.send(()).unwrap();
+
+    // The old writer still holds its local manifest. Publishing the cursor
+    // loses the CAS and must surface the successor's epoch to the open path.
+    let error = publish.await.unwrap_err();
+    assert_eq!(error.fence_reason(), Some(FenceReason::PeerClaimedEpoch));
+    assert_eq!(
+        successor
+            .latest()
+            .await
+            .unwrap()
+            .unwrap()
+            .wal_entry_position_last_seen,
+        manifest.wal_entry_position_last_seen
+    );
+}
+
 /// Regression: `wal_stats().next_wal_entry_position` must reflect the
 /// post-recovery cursor immediately on reopen, not 0 until the first
 /// append discovers the tip. Pre-fix the appender's hint was seeded at
@@ -1518,4 +1593,74 @@ async fn test_wal_stats_seeded_from_manifest_on_reopen() {
     );
 
     writer2.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_replay_recovers_oldest_write_millis_from_wal_entry() {
+    use crate::dataset::mem_wal::manifest::ShardManifestStore;
+    use crate::dataset::mem_wal::wal::WalTailer;
+    use mock_instant::thread_local::MockClock;
+
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = create_test_schema();
+    let shard_id = Uuid::new_v4();
+    let config = ShardWriterConfig {
+        shard_id,
+        durable_write: true,
+        max_wal_buffer_size: 1,
+        max_wal_flush_interval: Some(Duration::from_secs(60)),
+        ..Default::default()
+    };
+
+    let writer1 = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        base_uri.clone(),
+        config.clone(),
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    writer1
+        .put(vec![create_test_batch(&schema, 0, 2)])
+        .await
+        .unwrap();
+    // Simulate a crash before flushing the memtable to an SSTable.
+    drop(writer1);
+
+    let wal_entry = WalTailer::new(store.clone(), base_path.clone(), "", shard_id)
+        .read_entry(1)
+        .await
+        .unwrap()
+        .expect("WAL entry 1 should exist");
+
+    // Advance the writer clock far past the WAL entry's write time before replay.
+    let five_days_later = Duration::from_millis(wal_entry.last_modified_millis as u64)
+        + Duration::from_secs(5 * 86_400);
+    MockClock::set_system_time(five_days_later);
+
+    let writer2 = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        base_uri,
+        config,
+        schema,
+        vec![],
+    )
+    .await
+    .unwrap();
+    let flushed = writer2.force_freeze_active().await.unwrap();
+    flushed.wait().await.unwrap();
+    writer2.close().await.unwrap();
+
+    // Read through `read_version` so the timestamp is verified on persisted protobuf.
+    let manifest_store = ShardManifestStore::new(store, &base_path, "", shard_id, 2);
+    let latest_version = manifest_store.latest().await.unwrap().unwrap().version;
+    let persisted = manifest_store.read_version(latest_version).await.unwrap();
+    assert_eq!(persisted.sstables.len(), 1);
+    assert_eq!(
+        persisted.sstables[0].oldest_write_millis,
+        Some(wal_entry.last_modified_millis),
+    );
 }
