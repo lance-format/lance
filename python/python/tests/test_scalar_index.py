@@ -4890,6 +4890,82 @@ def test_null_handling():
     check()
 
 
+def test_bitmap_in_coalesces_adjacent_postings():
+    session = lance.Session(index_cache_size_bytes=0)
+    keys = np.arange(32768, dtype=np.int32) % 128
+    ds = lance.write_dataset(
+        pa.table({"key": keys, "id": np.arange(len(keys))}),
+        f"memory://bitmap-in-{uuid.uuid4()}",
+        session=session,
+    )
+    ds.create_scalar_index("key", "BITMAP")
+
+    def read(predicate):
+        scanner = ds.scanner(filter=predicate, columns=["id"], scan_in_order=True)
+        assert "ScalarIndexQuery" in scanner.explain_plan()
+        ds.io_stats_incremental()
+        data = scanner.to_table()
+        return data, ds.io_stats_incremental()
+
+    keys_in_reverse = ", ".join(str(key) for key in reversed(range(16, 80)))
+    expected, range_io = read("key >= 16 AND key < 80")
+    actual, in_io = read(f"key IN ({keys_in_reverse})")
+    assert actual.equals(expected)
+    assert in_io.read_iops <= range_io.read_iops + 2
+
+
+@pytest.mark.parametrize("read_memory_limit", [None, 8 * 1024 * 1024])
+def test_bitmap_in_posting_runs_with_partial_coverage(tmp_path, read_memory_limit):
+    indexed = [value % 64 for value in range(512)] + [None]
+    appended = [60, None, 5, 23, 50]
+    session = lance.Session(
+        index_cache_size_bytes=0, read_memory_limit=read_memory_limit
+    )
+    ds = lance.write_dataset(
+        pa.table({"key": indexed, "id": range(len(indexed))}),
+        tmp_path,
+        session=session,
+    )
+    ds.create_scalar_index("key", "BITMAP")
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "key": appended,
+                "id": range(len(indexed), len(indexed) + len(appended)),
+            }
+        ),
+        ds,
+        mode="append",
+    )
+
+    assert ds.session().read_memory_limit() == read_memory_limit
+    assert ds.describe_indices()[0].num_rows_indexed == len(indexed)
+
+    cases = [
+        (list(range(5, 17)) + list(range(22, 40)), False, False),
+        (list(range(5, 40, 2)), False, False),
+        (list(range(5, 17)) + list(range(22, 40)), True, False),
+        (list(range(5, 17)) + list(range(22, 40)), False, True),
+    ]
+    for keys, with_null, negate in cases:
+        literals = ", ".join(map(str, [*reversed(keys), keys[0], 999]))
+        if with_null:
+            literals += ", NULL"
+        predicate = f"key IN ({literals})"
+        if negate:
+            predicate = f"NOT ({predicate})"
+        scanner = ds.scanner(columns=["id"], filter=predicate, scan_in_order=True)
+        if not (with_null or negate):
+            assert "ScalarIndexQuery" in scanner.explain_plan()
+        wanted = set(keys)
+        expected = [
+            row
+            for row, key in enumerate(indexed + appended)
+            if key is not None and (key not in wanted if negate else key in wanted)
+        ]
+        assert scanner.to_table()["id"].to_pylist() == expected
+
+
 def test_nan_handling(tmp_path: Path):
     tbl = pa.table(
         {

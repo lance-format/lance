@@ -114,6 +114,8 @@ const MAX_ROWS_PER_CHUNK: usize = 2 * 1024;
 
 /// Bound the rows submitted together, independently of the size of their payload.
 const RANGE_READ_ROWS: usize = 512;
+/// Only take the batched path when a run can amortize planning and decoding.
+const MIN_IN_LIST_POSTING_RUN: usize = 8;
 /// Limit transient posting I/O and decode memory even with no user read budget.
 const POSTING_READ_BYTES: u64 = 128 * 1024 * 1024;
 const BITMAP_PROJECTION: &[&str] = &["bitmaps"];
@@ -1043,7 +1045,7 @@ impl BitmapIndex {
                 estimate
             },
             || async {
-                self.union_postings(&offsets, metrics, admitted_plan.get().cloned())
+                self.union_postings(&offsets, metrics, admitted_plan.get().cloned(), false)
                     .await
             },
         )
@@ -1054,6 +1056,48 @@ impl BitmapIndex {
             metrics.record_index_cache_miss();
         }
         Ok(bitmap.into_owned())
+    }
+
+    async fn load_in_list(
+        &self,
+        values: &dyn Array,
+        has_null: bool,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<RowAddrTreeMap> {
+        let mut offsets = (0..values.len())
+            .filter_map(|row| in_list_offset(&self.index_map, values, row).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        // Reuse range decoding only for exact runs of physical posting offsets.
+        // Do not reuse the range result cache: equal endpoints can describe
+        // different IN sets. Explicitly budgeted reads retain their existing
+        // per-posting admission.
+        if offsets.len() >= MIN_IN_LIST_POSTING_RUN && metrics.read_budget().is_none() {
+            offsets.sort_unstable();
+            offsets.dedup();
+            if offsets
+                .chunk_by(|left, right| *left + 1 == *right)
+                .any(|run| run.len() >= MIN_IN_LIST_POSTING_RUN)
+            {
+                let mut result = self.union_postings(&offsets, metrics, None, true).await?;
+                if has_null {
+                    result |= self.null_map.as_ref();
+                }
+                return Ok(result);
+            }
+        }
+
+        let mut bitmaps: Vec<_> =
+            stream::iter(offsets.into_iter().map(|offset| async move {
+                self.load_bitmap_at(offset, Some(metrics), true).await
+            }))
+            .buffer_unordered(get_num_compute_intensive_cpus())
+            .try_collect()
+            .await?;
+        if has_null && !self.null_map.is_empty() {
+            bitmaps.push(Held::unheld(self.null_map.clone()));
+        }
+        let bitmap_refs: Vec<_> = bitmaps.iter().map(|bitmap| bitmap.as_ref()).collect();
+        Ok(RowAddrTreeMap::union_all(&bitmap_refs))
     }
 
     fn posting_range_plan(
@@ -1087,6 +1131,7 @@ impl BitmapIndex {
         offsets: &[usize],
         metrics: &dyn MetricsCollector,
         admitted_plan: Option<AdmittedRangeRead>,
+        merge_cached_hits: bool,
     ) -> Result<RowAddrTreeMap> {
         let mut result = RowAddrTreeMap::default();
         let budgeted = metrics.read_budget().is_some();
@@ -1105,6 +1150,7 @@ impl BitmapIndex {
         let cache_enabled = self.index_cache.is_enabled();
         let mut misses = Vec::with_capacity(offsets.len().min(RANGE_READ_ROWS));
         let mut points = Vec::with_capacity(misses.capacity());
+        let mut cached_hits = Vec::new();
         for chunk in offsets.chunks(RANGE_READ_ROWS) {
             for &row in chunk {
                 // The outer range reservation covers both cold reads and cache
@@ -1112,10 +1158,27 @@ impl BitmapIndex {
                 let key = BitmapKey::try_new(row)?;
                 if let Some(value) = self.index_cache.get_with_key(&key).await {
                     metrics.record_index_cache_hit();
-                    result |= value.as_ref();
+                    if merge_cached_hits {
+                        cached_hits.push(value);
+                    } else {
+                        result |= value.as_ref();
+                    }
                 } else {
                     misses.push(row);
                 }
+            }
+            if !cached_hits.is_empty() {
+                // Keep the IN path's multiway union for resident postings. On
+                // warm queries it avoids repeatedly folding individual bitmaps
+                // into a growing result. A chunk bounds the retained hits.
+                let hits: Vec<_> = cached_hits.iter().map(Arc::as_ref).collect();
+                let merged = RowAddrTreeMap::union_all(&hits);
+                if result.is_empty() {
+                    result = merged;
+                } else {
+                    result |= merged;
+                }
+                cached_hits.clear();
             }
             for run in misses.chunk_by(|left, right| *left + 1 == *right) {
                 if let [first, .., last] = run {
@@ -1551,28 +1614,9 @@ impl ScalarIndex for BitmapIndex {
                 metrics.record_comparisons(values.len());
 
                 let has_null = values.logical_null_count() > 0;
-                let row_offsets = (0..values.len()).filter_map(|row| {
-                    in_list_offset(&self.index_map, values.as_ref(), row).transpose()
-                });
-                let mut bitmaps: Vec<_> = stream::iter(row_offsets.map(|offset| async move {
-                    self.load_bitmap_at(offset?, Some(metrics), true).await
-                }))
-                .buffer_unordered(get_num_compute_intensive_cpus())
-                .try_collect()
-                .await?;
-
-                // Add null bitmap if needed
-                if has_null && !self.null_map.is_empty() {
-                    bitmaps.push(Held::unheld(self.null_map.clone()));
-                }
-
-                let result = if bitmaps.is_empty() {
-                    RowAddrTreeMap::default()
-                } else {
-                    // Convert Arc<RowAddrTreeMap> to &RowAddrTreeMap for union_all
-                    let bitmap_refs: Vec<_> = bitmaps.iter().map(|b| b.as_ref()).collect();
-                    RowAddrTreeMap::union_all(&bitmap_refs)
-                };
+                let result = self
+                    .load_in_list(values.as_ref(), has_null, metrics)
+                    .await?;
 
                 // If the query explicitly includes null, then nulls are TRUE (not NULL)
                 // Otherwise, nulls remain NULL (unknown)
@@ -4104,6 +4148,71 @@ mod tests {
             actual.sort();
             assert_eq!(actual, expected_in_rows);
         }
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_in_batches_only_selected_posting_runs() {
+        let (_dir, store) = test_util::index_store();
+        let mut writer =
+            new_bitmap_batch_writer(store.as_ref(), BITMAP_LOOKUP_NAME, &DataType::Int32)
+                .await
+                .unwrap();
+        // A null inside the posting file and a reversed physical key order
+        // ensure the scan groups by posting position, not by key order.
+        for key in (16..40)
+            .rev()
+            .map(Some)
+            .chain([None])
+            .chain((0..16).rev().map(Some))
+        {
+            let mut rows = RowAddrTreeMap::default();
+            rows.insert(key.map_or(100, |value| value as u64));
+            writer.emit(ScalarValue::Int32(key), &rows).await.unwrap();
+        }
+        writer.finish().await.unwrap();
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let index = BitmapIndex::load(store, None, &cache, true).await.unwrap();
+
+        let selected = (1..10).chain(20..29).collect::<Vec<_>>();
+        let mut keys = selected.iter().copied().rev().map(Some).collect::<Vec<_>>();
+        keys.extend([Some(1), Some(99), None]);
+        let query = SargableQuery::IsIn(Arc::new(Int32Array::from(keys)));
+        for batches in [2, 0] {
+            let metrics = LocalMetricsCollector::default();
+            let SearchResult::Exact(rows) = index.search(&query, &metrics).await.unwrap() else {
+                panic!("expected exact IN result");
+            };
+            assert_eq!(
+                test_util::row_addrs(&rows.true_rows()),
+                selected
+                    .iter()
+                    .map(|&key| key as u64)
+                    .chain([100])
+                    .collect::<Vec<_>>()
+            );
+            assert!(rows.null_rows().is_empty());
+            assert_eq!(metrics.batch_reads(), batches);
+        }
+
+        // Same endpoints, different interior. Reuse point postings if cached,
+        // but never reuse the previous union.
+        let scattered = (1..29).step_by(3).collect::<Vec<_>>();
+        let query = SargableQuery::IsIn(Arc::new(Int32Array::from_iter_values(
+            scattered.iter().copied(),
+        )));
+        let metrics = LocalMetricsCollector::default();
+        let SearchResult::Exact(rows) = index.search(&query, &metrics).await.unwrap() else {
+            panic!("expected exact IN result");
+        };
+        assert_eq!(
+            test_util::row_addrs(&rows.true_rows()),
+            scattered
+                .into_iter()
+                .map(|key| key as u64)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(test_util::row_addrs(rows.null_rows()), vec![100]);
+        assert_eq!(metrics.batch_reads(), 0);
     }
 
     #[tokio::test]
