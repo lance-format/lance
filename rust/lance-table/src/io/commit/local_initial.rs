@@ -249,7 +249,7 @@ impl InitialHistoryLock {
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<CloneReceipt>(&bytes).ok());
                     Ok(receipt.is_some_and(|receipt| {
-                        &*snapshot == receipt.snapshot
+                        *snapshot == receipt.snapshot
                             && from == receipt.source_path
                             && generation == receipt.generation
                             && clone_file_digest(&destination)
