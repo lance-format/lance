@@ -31,6 +31,7 @@ def test_bf16_value():
     val = BFloat16(1.124565)
     assert val == BFloat16(1.124565)
     assert str(val) == "1.125"
+    assert float(val) == val.as_float() == 1.125
 
     should_be_true = [
         BFloat16(1.1) > BFloat16(1.0),
@@ -136,6 +137,9 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
     pos = df["i"].to_numpy().argmax()
     assert df["x"].iloc[pos] == BFloat16(4.0)
     assert df["x"].iloc[np.int64(-2)] is None
+    converted = df["x"].astype("float32")
+    assert converted.dtype == np.float32
+    np.testing.assert_array_equal(converted.to_numpy(), [1.0, 2.5, np.nan, 4.0])
     assert df.head(2)["x"].tolist() == [BFloat16(1.0), BFloat16(2.5)]
     assert df.copy()["x"].tolist() == [
         BFloat16(1.0),
