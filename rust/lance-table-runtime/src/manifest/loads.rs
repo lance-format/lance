@@ -181,11 +181,19 @@ mod tests {
         fixture.location.naming_scheme = ManifestNamingScheme::V1;
         let location = &fixture.location;
         let (send, receive) = oneshot::channel();
-        let mut first = pin!(session.manifest_loads.load(&store, location, uri, None, || async {
-            receive.await.unwrap();
-            Ok(fixture.clone())
-        }));
-        let mut waiter = pin!(session.manifest_loads.load(&store, location, uri, None, pending));
+        let mut first = pin!(
+            session
+                .manifest_loads
+                .load(&store, location, uri, None, || async {
+                    receive.await.unwrap();
+                    Ok(fixture.clone())
+                })
+        );
+        let mut waiter = pin!(
+            session
+                .manifest_loads
+                .load(&store, location, uri, None, pending)
+        );
         assert!(poll!(&mut first).is_pending());
         assert!(poll!(&mut waiter).is_pending());
         send.send(()).unwrap();
