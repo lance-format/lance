@@ -345,6 +345,7 @@ async fn stale_owner_can_publish_after_a_non_key_column_drop(
         .await
         .unwrap();
     fixture.config.dir_id = first.config().dir_id.clone();
+    fixture.config.shard_spec_id = first.config().shard_spec_id;
     first
         .put(vec![row(1, b"packed".as_slice(), "keep")])
         .await
