@@ -151,25 +151,31 @@ On [type promotion](../table/schema.md#table-level-type-promotion), check
 each existing segment that declares the field as a [key or covering
 field](#covering-field-contracts). A segment can keep its coverage only
 if the coverage is known, the writer supports its type, version and
-feature flags, and the index format explicitly supports the conversion
-for that segment. The format must define how to identify and interpret
-source-typed keys, carried values and statistics under the target type.
+feature flags, and the index format explicitly supports conversion from
+the segment's stored type to the new target. Check this on every promotion,
+including when the segment stores an intermediate decimal precision.
+The format must define how to identify and interpret the segment's keys,
+carried values and statistics under the target type.
 See [Bitmap](scalar/bitmap.md#promoted-integer-keys) for an example.
 
 Otherwise, withdraw the segment's entire coverage in the promotion commit.
 All its entries were built under the old schema, even for fragments where
-the field was missing. Store a serialized empty Roaring bitmap in
-`fragment_bitmap`. Zero bytes mean unknown coverage. If the writer does
-not recognize every set bit in `index_feature_flags`, it must drop the
-segment from the new snapshot because it cannot modify it. Leave
-unrelated segments unchanged.
+the field was missing. If the writer does not recognize every set bit in
+`index_feature_flags`, it must drop the segment because it cannot modify it.
+Leave unrelated segments unchanged.
+
+The index definition and configuration live in the segments. If no other
+segment preserves them, keep one of the segments the writer can modify
+with empty coverage for a rebuild. The writer may drop redundant segments.
+For each retained segment whose coverage was withdrawn, store a serialized
+empty Roaring bitmap in `fragment_bitmap`. Zero bytes mean unknown coverage.
 
 Never extend or reuse a segment whose coverage was withdrawn, including
 through merges or fragment reuse. Rebuild from the data in the target
-type. While a field has a promotion entry, readers may use a dependent
-segment only if they can verify that it uses the target type or apply
-the index format's conversion. Skip empty or unusable segments and scan
-the fragments left uncovered.
+type and replace the empty segment. While a field has a promotion entry,
+readers may use a dependent segment only if they can verify that it uses
+the target type or apply the index format's conversion. Skip empty or
+unusable segments and scan the fragments left uncovered.
 
 ### Index feature flags
 

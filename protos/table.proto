@@ -42,10 +42,9 @@ message Manifest {
   // Schema metadata.
   map<string, bytes> schema_metadata = 5;
 
-  /* At most one entry per live field. Order is immaterial. An entry permits
-   * the source type in existing data files and index segments for this ID.
-   * It may be removed once neither retains the source type. A nonempty
-   * list requires bit 27 in both feature words.
+  /* At most one entry per live field, in any order. An entry permits
+   * narrower types in existing data files and index segments until all
+   * use the current type. A nonempty list requires bit 27 in both feature words.
    */
   repeated FieldPromotion field_promotions = 28;
 
@@ -357,17 +356,6 @@ message Manifest {
   optional UUID table_uuid = 27;
 } // Manifest
 
-/* A widening that preserves field identity. Readers and writers must reject
- * unspecified or unknown conversions.
- */
-enum TypePromotion {
-  TYPE_PROMOTION_UNSPECIFIED = 0;
-  TYPE_PROMOTION_INT32_TO_INT64 = 1;
-  TYPE_PROMOTION_FLOAT32_TO_FLOAT64 = 2;
-  // Increase precision within the same decimal bit width and scale.
-  TYPE_PROMOTION_DECIMAL_PRECISION_INCREASE = 3;
-}
-
 /* Snapshot state for one promoted field. Together with the file schema,
  * this entry lets readers interpret existing values without reading the
  * transaction that promoted the field.
@@ -375,12 +363,11 @@ enum TypePromotion {
 message FieldPromotion {
   // Required live top-level field ID. Zero is valid, absence is invalid.
   optional int32 field_id = 1;
-  // The target must match the field's logical type in this manifest.
-  TypePromotion promotion = 2;
-  /* Required only for a decimal precision increase and absent otherwise.
-   * The manifest field supplies the target precision, bit width and scale.
+  /* Original type in the same encoding as lance.file.Field.logical_type.
+   * Together with the manifest field's current type it must form a supported
+   * pair. Further decimal widening preserves this lower bound on precision.
    */
-  optional uint32 source_precision = 3;
+  string source_logical_type = 2;
 }
 
 // external dataset base path

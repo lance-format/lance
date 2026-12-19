@@ -820,10 +820,9 @@ pub struct Manifest {
     #[prost(map = "string, bytes", tag = "5")]
     pub schema_metadata:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::vec::Vec<u8>>,
-    /// At most one entry per live field. Order is immaterial. An entry permits
-    /// the source type in existing data files and index segments for this ID.
-    /// It may be removed once neither retains the source type. A nonempty
-    /// list requires bit 27 in both feature words.
+    /// At most one entry per live field, in any order. An entry permits
+    /// narrower types in existing data files and index segments until all
+    /// use the current type. A nonempty list requires bit 27 in both feature words.
     #[prost(message, repeated, tag = "28")]
     pub field_promotions: ::prost::alloc::vec::Vec<FieldPromotion>,
     /// Fragments of the dataset.
@@ -1152,18 +1151,16 @@ impl ::prost::Name for Manifest {
 /// Snapshot state for one promoted field. Together with the file schema,
 /// this entry lets readers interpret existing values without reading the
 /// transaction that promoted the field.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct FieldPromotion {
     /// Required live top-level field ID. Zero is valid, absence is invalid.
     #[prost(int32, optional, tag = "1")]
     pub field_id: ::core::option::Option<i32>,
-    /// The target must match the field's logical type in this manifest.
-    #[prost(enumeration = "TypePromotion", tag = "2")]
-    pub promotion: i32,
-    /// Required only for a decimal precision increase and absent otherwise.
-    /// The manifest field supplies the target precision, bit width and scale.
-    #[prost(uint32, optional, tag = "3")]
-    pub source_precision: ::core::option::Option<u32>,
+    /// Original type in the same encoding as lance.file.Field.logical_type.
+    /// Together with the manifest field's current type it must form a supported
+    /// pair. Further decimal widening preserves this lower bound on precision.
+    #[prost(string, tag = "2")]
+    pub source_logical_type: ::prost::alloc::string::String,
 }
 impl ::prost::Name for FieldPromotion {
     const NAME: &'static str = "FieldPromotion";
@@ -2003,41 +2000,6 @@ impl ::prost::Name for ShardingField {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.table.ShardingField".into()
-    }
-}
-/// A widening that preserves field identity. Readers and writers must reject
-/// unspecified or unknown conversions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
-#[repr(i32)]
-pub enum TypePromotion {
-    Unspecified = 0,
-    Int32ToInt64 = 1,
-    Float32ToFloat64 = 2,
-    /// Increase precision within the same decimal bit width and scale.
-    DecimalPrecisionIncrease = 3,
-}
-impl TypePromotion {
-    /// String value of the enum field names used in the ProtoBuf definition.
-    ///
-    /// The values are not transformed in any way and thus are considered stable
-    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
-    pub fn as_str_name(&self) -> &'static str {
-        match self {
-            Self::Unspecified => "TYPE_PROMOTION_UNSPECIFIED",
-            Self::Int32ToInt64 => "TYPE_PROMOTION_INT32_TO_INT64",
-            Self::Float32ToFloat64 => "TYPE_PROMOTION_FLOAT32_TO_FLOAT64",
-            Self::DecimalPrecisionIncrease => "TYPE_PROMOTION_DECIMAL_PRECISION_INCREASE",
-        }
-    }
-    /// Creates an enum from field names used in the ProtoBuf definition.
-    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
-        match value {
-            "TYPE_PROMOTION_UNSPECIFIED" => Some(Self::Unspecified),
-            "TYPE_PROMOTION_INT32_TO_INT64" => Some(Self::Int32ToInt64),
-            "TYPE_PROMOTION_FLOAT32_TO_FLOAT64" => Some(Self::Float32ToFloat64),
-            "TYPE_PROMOTION_DECIMAL_PRECISION_INCREASE" => Some(Self::DecimalPrecisionIncrease),
-            _ => None,
-        }
     }
 }
 /// Lifecycle status of a WAL shard. Drives drop-table two-phase commit:

@@ -1648,18 +1648,16 @@ mod tests {
     use roaring::RoaringBitmap;
 
     #[rstest::rstest]
-    #[case::integer(pb::TypePromotion::Int32ToInt64, None)]
-    #[case::float(pb::TypePromotion::Float32ToFloat64, None)]
-    #[case::decimal(pb::TypePromotion::DecimalPrecisionIncrease, Some(9))]
-    fn field_promotions_cannot_be_silently_discarded(
-        #[case] promotion: pb::TypePromotion,
-        #[case] source_precision: Option<u32>,
-    ) {
+    #[case::integer("int32")]
+    #[case::float("float")]
+    #[case::decimal("decimal:64:9:2")]
+    #[case::unspecified("")]
+    #[case::unknown("future_type")]
+    fn field_promotions_cannot_be_silently_discarded(#[case] source_logical_type: &str) {
         let manifest = pb::Manifest {
             field_promotions: vec![pb::FieldPromotion {
                 field_id: Some(0),
-                promotion: promotion as i32,
-                source_precision,
+                source_logical_type: source_logical_type.into(),
             }],
             ..Default::default()
         };

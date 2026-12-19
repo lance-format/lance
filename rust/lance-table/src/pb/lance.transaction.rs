@@ -908,18 +908,16 @@ impl ::prost::Name for AlterField {
 /// On each replay, resolve the committed field after preceding actions and
 /// apply the table schema's type promotion rules. Subsequent actions see the
 /// promoted type. An unsupported action invalidates the whole operation.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PromoteField {
     /// Required committed field. Local and reserved references are invalid.
     #[prost(message, optional, tag = "1")]
     pub field: ::core::option::Option<FieldRef>,
-    /// Required conversion. The source type must match at read and at apply.
-    #[prost(enumeration = "crate::format::pb::TypePromotion", tag = "2")]
-    pub promotion: i32,
-    /// Required only for a decimal precision increase and absent otherwise.
-    /// Must exceed the read precision and fit the same decimal bit width.
-    #[prost(uint32, optional, tag = "3")]
-    pub target_precision: ::core::option::Option<u32>,
+    /// Required target in the same encoding as lance.file.Field.logical_type.
+    /// The field's type must match at read and at apply and form a supported
+    /// pair with this target.
+    #[prost(string, tag = "2")]
+    pub target_logical_type: ::prost::alloc::string::String,
 }
 impl ::prost::Name for PromoteField {
     const NAME: &'static str = "PromoteField";

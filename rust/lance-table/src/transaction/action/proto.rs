@@ -207,7 +207,6 @@ mod tests {
     use super::*;
     use crate::format::key_existence::{FilterType, KeyExistenceFilter};
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
-    use crate::format::pb::TypePromotion;
     use crate::format::{BasePath, DataFile, DeletionFile, DeletionFileType, IndexFile, RowIdMeta};
     use crate::rowids::version::RowDatasetVersionMeta;
     use crate::system_index::mem_wal::CompactedSsTable;
@@ -508,19 +507,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::integer(TypePromotion::Int32ToInt64, None)]
-    #[case::float(TypePromotion::Float32ToFloat64, None)]
-    #[case::decimal(TypePromotion::DecimalPrecisionIncrease, Some(18))]
-    fn test_promote_field_is_rejected_until_implemented(
-        #[case] promotion: TypePromotion,
-        #[case] target_precision: Option<u32>,
-    ) {
+    #[case::integer("int64")]
+    #[case::float("double")]
+    #[case::decimal("decimal:64:15:2")]
+    #[case::unspecified("")]
+    #[case::unknown("future_type")]
+    fn test_promote_field_is_rejected_until_implemented(#[case] target_logical_type: &str) {
         let message = pb_actions::Action {
             action: Some(pb_actions::action::Action::PromoteField(
                 pb_actions::PromoteField {
                     field: Some(FieldRef::Committed(0).into()),
-                    promotion: promotion as i32,
-                    target_precision,
+                    target_logical_type: target_logical_type.into(),
                 },
             )),
         };

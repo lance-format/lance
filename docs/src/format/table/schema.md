@@ -409,45 +409,51 @@ transaction history expires.
 
 #### Supported conversions
 
-Each conversion in the initial set of `TypePromotion` values accepts
-every value of its source type.
+Both types use the [`Field.logical_type` encoding](#data-types).
+Readers and writers must reject empty or malformed types and any pair
+outside this table.
 
-- `TYPE_PROMOTION_INT32_TO_INT64` (1). Sign-extend each `int32` value to `int64`.
-- `TYPE_PROMOTION_FLOAT32_TO_FLOAT64` (2). Convert each finite `float` exactly
-  to `double`, including subnormal values. Preserve the sign of zero and
-  infinity. Convert a NaN to a NaN with the same sign.
-- `TYPE_PROMOTION_DECIMAL_PRECISION_INCREASE` (3). Widen
-  `decimal:W:P:S` to `decimal:W:Q:S` with `1 <= P < Q`. Both types must meet
-  the [decimal rules](#decimal-types), including the version and flag
-  requirements for Decimal32 and Decimal64. Keep the unscaled integer,
-  bit width and scale unchanged.
+| Source | Target | Conversion |
+|---|---|---|
+| `int32` | `int64` | Sign-extend the value. |
+| `float` | `double` | Convert finite values exactly, including subnormals. Preserve the sign of zero and infinity. Convert a NaN to a NaN with the same sign. |
+| `decimal:W:P:S` | `decimal:W:Q:S` | Require `1 <= P < Q`. Keep the unscaled integer, bit width and scale unchanged. |
 
+Both decimal types must meet the [decimal rules](#decimal-types),
+including the version and flag requirements for Decimal32 and Decimal64.
 All conversions preserve nulls. They produce no row changes. A promotion
 does not advance the field ID allocator or change row versions.
 
 Changing timestamp resolution is not a promotion. Finer units can
 overflow the timestamp's integer range and coarser units can lose precision.
-Each new conversion needs a distinct enum value and conversion rules.
-Unknown values must be rejected, so a new conversion alone needs no new
-feature flag. A change to how existing values are interpreted requires
-a separate compatibility flag.
+Adding a pair and its conversion rules needs no new feature flag because
+older readers and writers reject unknown pairs. Changing the meaning of
+an existing pair requires a separate compatibility flag.
 
 #### Publishing a promotion
 
 The table must already use [non-reusable field IDs](#field-id-assignment).
-The writer must verify that the field has the source logical type and
-no active promotion entry. Check each fragment using the
-[file mapping rules](#reading-and-writing-files) below. Every live
-binding of this field must select a top-level primitive of the source
-type in a data file of version 2.1 or later. Files that do not bind
-the field impose no version requirement on the promotion.
+The field's current logical type and the requested target must form a
+[supported pair](#supported-conversions). With no active entry, record
+the current type as `FieldPromotion.source_logical_type`. With an active
+entry, only a further decimal precision increase is allowed. Keep the
+original source type in that entry. For example, after widening
+`decimal:64:9:2` to `decimal:64:12:2` and then to `decimal:64:15:2`,
+the entry still records `decimal:64:9:2`. Files at all three precisions
+remain readable.
+
+Check each live binding against the [file mapping and type rules](#reading-and-writing-files)
+using the field's type and any existing entry before the promotion.
+Each binding must select a top-level primitive in a data file of version
+2.1 or later. Without an entry, its stored type must match the current
+type. Files that do not bind the field impose no version requirement.
 
 In one atomic commit, the writer must change the logical type to the
-target, add the field's entry to `Manifest.field_promotions`, set
+target, publish the entry in `Manifest.field_promotions`, set
 `FLAG_TYPE_PROMOTION` in both [feature words](versioning.md#current-feature-flags)
 and apply the [index coverage rules](../index/index.md#type-promotion).
 Only files and segments carried over from the preceding snapshot may
-use the source type. New data and index segments must use the field's
+use a narrower type. New data and index segments must use the field's
 logical type in the resulting snapshot. Reject writes to the field
 prepared before an intervening promotion, even if the entry has since
 been removed and the field ID and file paths are unchanged.
@@ -455,12 +461,10 @@ been removed and the field ID and file paths are unchanged.
 #### Manifest invariants
 
 Each `FieldPromotion` requires a distinct, present, nonnegative `field_id`
-and a known, nonzero `promotion`. The ID must name a top-level primitive
-of the target type in the manifest. A decimal precision increase requires
-`source_precision` (`P`). The manifest field supplies `W`, `Q` and `S`.
-The two types must form a [supported conversion](#supported-conversions).
-For all other conversions, `source_precision` must be absent. Readers
-and writers must reject a manifest that violates these rules or the
+that names a top-level primitive in the manifest. Its `source_logical_type`
+and the field's current `logical_type` must form a
+[supported pair](#supported-conversions), with the latter as the target.
+Readers and writers must reject a manifest that violates these rules or the
 [feature flag requirements](versioning.md#current-feature-flags).
 
 <details>
@@ -482,12 +486,17 @@ or live overlay mapping may reference it. Readers must not reject a
 manifest solely for violating these writer restrictions.
 
 Track the entry by ID across renames, reordering and rewrites. A writer
-may remove it once it verifies that no live data file binding or retained
-index segment for that field still uses the source type. This includes
-segments with empty coverage. If the writer cannot verify a segment,
-it must keep the entry or drop the segment. Removing the entry lifts
-these writer restrictions for the field. The MemWAL restriction ends
-when the last entry is removed. Both feature bits remain set.
+may remove it only after verifying that every live data file binding uses
+the target type and no retained index segment stores narrower keys,
+carried values or statistics for the field. This includes intermediate
+decimal precisions and segments with empty coverage. A
+[covering declaration](../index/index.md#serving-carried-columns) alone
+does not imply that the segment stores the field. If the writer cannot
+verify a segment, it must keep the entry or drop the segment.
+
+Removing the entry lifts these writer restrictions for the field.
+The MemWAL restriction ends when the last entry is removed. Both feature
+bits remain set.
 
 Remove the entry when dropping or replacing the field, including on
 overwrite. Never transfer it by name. A clone or restore inherits the
@@ -506,11 +515,12 @@ Apply the following steps to each entry in `Manifest.field_promotions`.
 2. For a bound field, require a data file of version 2.1 or later.
    Reject the binding unless the [field-to-column mapping](index.md#field-to-column-mapping)
    unambiguously selects a top-level primitive.
-3. Decode using the stored type. Widen source values as specified above
-   and use target values directly. Reject any other type or an invalid
-   mapping. Without an entry, no such widening is permitted. Files with
-   identical mappings can have different stored types.
-4. Evaluate predicates and return values in the target type. Use source
+3. Accept the source and target types. For a decimal pair, accept any
+   `decimal:W:R:S` with `P <= R <= Q`, including intermediate precisions.
+   Reject any other stored type. Decode each file using its own stored
+   type. Use target values directly and convert all others to the target
+   as specified above. Without an entry, no such widening is permitted.
+4. Evaluate predicates and return values in the target type. Use file
    statistics for pruning only when their interpretation in the target
    type proves that no matching row can be skipped. Otherwise read the
    candidate rows. Never narrow a predicate operand to the source type.
@@ -530,7 +540,7 @@ apply the [index coverage rules](../index/index.md#type-promotion).
 
 For new and rewritten segments, use the field's target type when
 computing keys, carried values and statistics, even when a data file
-still stores the source type. Reuse source statistics such as
+still stores a narrower type. Reuse statistics such as
 [zone write seeds](../index/scalar/zone_write_seeds.md) only if the
 writer can verify that the converted statistics satisfy the index
 format's rules for the target type. Otherwise recompute them from the

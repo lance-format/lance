@@ -86,6 +86,10 @@ Overwrite has already been committed (since we started the Append), then the App
 Overwrite operation, we say that it does not conflict with Append. This is because, if we are trying to commit an Overwrite, and an
 Append operation has occurred in the meantime, we still allow the Overwrite to proceed.
 
+The [type promotion conflict rules](#conflicts-on-replay) apply to every
+transaction in addition to the compatibility rules below. For example, an
+append prepared for a field's old type conflicts with a promotion of that field.
+
 ### Append
 
 Adds new fragments to the table without modifying existing data.
@@ -799,13 +803,13 @@ fields) conflicts with it, because a reader cannot tell from the metadata that
 the indexed values changed. Removing a whole fragment does not conflict with
 that requirement. Like a deletion or an overlay, a removal is visible in the
 metadata: a segment naming a removed fragment either reaches its rows through
-the fragment reuse history or loses that coverage. So neither a removal nor a
-compaction conflicts with building an index, whether or not the compaction
-records a transition, and this does not depend on what else the removing
-operation contains. A data file written into a committed fragment still
-conflicts with that fragment's removal, which destroys the written cells, and
-an `AdjustIndexCoverage` still requires each committed fragment it adds to
-exist.
+the fragment reuse history or loses that coverage. A removal or compaction
+alone does not conflict with building an index, whether or not it records a
+transition. Check other actions in the same operation independently, including
+[`PromoteField`](#conflicts-on-replay). A data file written into a committed
+fragment still conflicts with that fragment's removal, which destroys the
+written cells, and an `AdjustIndexCoverage` still requires each committed
+fragment it adds to exist.
 
 After such a race, an index can hold two segments whose coverage overlaps once
 the history is applied: one built late over a compacted source, and one built
@@ -819,10 +823,9 @@ and it only ever loses coverage; it is never a conflict.
 
 `PromoteField` requests a [table-level type promotion](schema.md#table-level-type-promotion)
 in a `CompositeOperation`. Its `field` identifies the column and
-`promotion` selects a [supported conversion](schema.md#supported-conversions).
-For a decimal precision increase, require `target_precision` and record
-the precision at the read version in `FieldPromotion.source_precision`.
-For other conversions, `target_precision` must be absent.
+`target_logical_type` specifies the requested type using the same encoding
+as `Field.logical_type`. The field's type at the read version and the
+requested target must form a [supported pair](schema.md#supported-conversions).
 A decoder that does not recognize this action must reject the entire
 operation. An optional facet of `AlterField` could be silently ignored.
 
@@ -838,10 +841,12 @@ operation. An optional facet of `AlterField` could be silently ignored.
 #### Applying the action
 
 The read version must already use non-reusable field IDs. Require a
-committed reference to the same live top-level field with the same source
-type at read and at apply, including any decimal width, precision and
-scale. Reject local or reserved references, a missing field, an unknown or
-unspecified conversion, and a second promotion while an entry is active.
+committed reference to the same live top-level field with the same logical
+type at read and at apply, including decimal width, precision and scale.
+Reject local or reserved references and missing fields. A further decimal
+precision increase must exceed the current precision and preserve the
+original `source_logical_type` in the manifest. A second promotion of the
+same field in one operation fails the read-version check.
 
 On each commit attempt, resolve the field in the target snapshot as
 modified by preceding actions. Apply the [table's promotion rules](schema.md#publishing-a-promotion)
@@ -852,9 +857,9 @@ type and updated coverage. An `AddIndexSegment` can immediately publish
 a [replacement built for the target type](schema.md#indexing-a-promoted-field).
 
 Validate the entire operation before publishing its manifest. Reject
-any action that introduces a source-typed file or index segment for the
-promoted field, including an action preceding `PromoteField`. Later actions
-must satisfy the [manifest invariants](schema.md#manifest-invariants)
+any action that introduces a file or index segment for the promoted
+field with a type other than the target, even before `PromoteField`.
+Later actions must satisfy the [manifest invariants](schema.md#manifest-invariants)
 and [writer restrictions](schema.md#writer-restrictions-and-entry-lifetime).
 
 #### Conflicts on replay
@@ -872,7 +877,7 @@ the segment declares the field as a key or covering field. This includes
 rewrites marked `data_unchanged`. Check intervening versions even when
 paths and IDs match.
 Conversely, a promotion can follow an append if the newly committed files
-also satisfy the source requirements. A concurrent drop, replacement or
+also satisfy the file requirements. A concurrent drop, replacement or
 promotion of the same field conflicts. A rename or move alone preserves
 identity. Promotion leaves the order of field IDs unchanged and does not
 conflict with a move.
