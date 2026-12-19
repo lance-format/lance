@@ -7,8 +7,8 @@ pub mod batch_store;
 pub mod flush;
 pub mod scanner;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{ops::RangeInclusive, sync::Arc};
 
 use arrow_array::{Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::Schema as ArrowSchema;
@@ -138,7 +138,7 @@ pub struct MemTable {
 }
 
 pub(super) struct ReplayedDataTarget {
-    pub(super) positions: RangeInclusive<u64>,
+    pub(super) positions: Vec<u64>,
     pub(super) schemas: Vec<Arc<ArrowSchema>>,
 }
 
@@ -843,13 +843,13 @@ impl MemTable {
 
     pub(super) fn record_replayed_target(&mut self, position: u64, schema: Arc<ArrowSchema>) {
         if let Some(replay) = self.replayed_target.as_mut() {
-            replay.positions = *replay.positions.start()..=position;
+            replay.positions.push(position);
             if !replay.schemas.contains(&schema) {
                 replay.schemas.push(schema);
             }
         } else {
             self.replayed_target = Some(ReplayedDataTarget {
-                positions: position..=position,
+                positions: vec![position],
                 schemas: vec![schema],
             });
         }

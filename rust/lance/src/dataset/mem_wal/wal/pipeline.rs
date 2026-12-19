@@ -7,7 +7,7 @@
 //! WAL entry with the in-flight object-store PUT of the current entry, under
 //! explicit per-shard and process-wide speculative memory budgets.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use bytes::Bytes;
-use futures::FutureExt;
 use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
 use lance_core::{Error, Result};
 use log::{debug, error};
 #[cfg(test)]
@@ -26,10 +27,10 @@ use tokio::time::{Interval, MissedTickBehavior, Sleep, interval_at};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    MAX_IPC_PREALLOC_BYTES, TriggerWalFlush, WalAppendResult, WalEntry, WalFlushFailure,
-    WalFlushResult, WalFlushSource, WalFlusher, WalOnlyState, empty_flush_result,
-    estimate_ipc_bytes, is_terminal_failure, serialize_appender_batches_into,
-    validate_appender_batches,
+    FIRST_WAL_ENTRY_POSITION, MAX_IN_FLIGHT_WAL_PUTS, MAX_IPC_PREALLOC_BYTES, TriggerWalFlush,
+    WalAppendResult, WalEntry, WalFlushFailure, WalFlushResult, WalFlushSource, WalFlusher,
+    WalOnlyState, empty_flush_result, estimate_ipc_bytes, is_terminal_failure,
+    serialize_appender_batches_into, validate_appender_batches,
 };
 use crate::dataset::mem_wal::MemTableDataTarget;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
@@ -76,9 +77,19 @@ pub(super) static GLOBAL_WAL_ENCODE_BUFFER_POOL: LazyLock<Arc<WalEncodeBufferPoo
     });
 
 /// Minimum and maximum per-shard in-flight serialized byte caps for the
-/// double-buffered pipeline (`16 MiB`..=`64 MiB`).
+/// double-buffered / pipelined WAL writer (`16 MiB`..=`64 MiB`).
 const MIN_PER_SHARD_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+const MIN_PIPELINED_SHARD_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PER_SHARD_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default maximum concurrent in-flight conditional WAL PUTs per shard
+/// (`ENT-5633`). Bounded by [`MAX_IN_FLIGHT_WAL_PUTS`].
+///
+/// Kept at `1` for Phase 1 rollout so all WAL nodes run the epoch-monotonic
+/// replay and multi-gap sentinel bridging binary before flipping the default to
+/// [`MAX_IN_FLIGHT_WAL_PUTS`] (`4`) in a follow-up PR (zero mixed-version or
+/// rolling-upgrade/rollback hazard).
+pub const DEFAULT_MAX_IN_FLIGHT_WAL_PUTS: usize = 1;
 
 /// Default single-entry coalescing cap (`32 MiB`) when `K = 1` PUT is in flight.
 /// Preserves S3 PUT RTT amortization (avoiding chopping a 32 MiB group-commit
@@ -181,6 +192,28 @@ pub struct WalPipelineMemoryBudget {
 }
 
 impl WalPipelineMemoryBudget {
+    /// Derive the default pipeline budget for `max_in_flight_puts` (`K = 1..=4`).
+    pub fn for_pipeline(
+        max_in_flight_puts: usize,
+        max_wal_buffer_size: usize,
+        max_unflushed_memtable_bytes: usize,
+    ) -> Self {
+        if max_in_flight_puts <= 1 {
+            return Self::for_double_buffer(max_wal_buffer_size, max_unflushed_memtable_bytes);
+        }
+        let k = max_in_flight_puts.min(MAX_IN_FLIGHT_WAL_PUTS);
+        let per_shard_budget_bytes = max_wal_buffer_size
+            .saturating_mul(k)
+            .clamp(MIN_PIPELINED_SHARD_BUDGET_BYTES, MAX_PER_SHARD_BUDGET_BYTES)
+            .min(max_unflushed_memtable_bytes / 4);
+        Self {
+            per_shard_budget_bytes,
+            shard_in_flight_bytes: Arc::new(AtomicUsize::new(0)),
+            pool: SpeculativePool::Global,
+            encode_pool: Arc::clone(&GLOBAL_WAL_ENCODE_BUFFER_POOL),
+        }
+    }
+
     /// Derive the default double-buffer (`K_buf = 2`) budget from shard config.
     pub fn for_double_buffer(
         max_wal_buffer_size: usize,
@@ -743,6 +776,19 @@ struct EncodedWalSlice {
 /// before returning this struct so transient memory frees immediately).
 struct PutOutcome {
     result: Result<WalAppendResult>,
+    assigned_pos: u64,
+    allow_conflict_advance: bool,
+    source: SliceSource,
+    global_end: usize,
+    num_batches: usize,
+    wal_io_duration: Duration,
+    started_at: Instant,
+}
+
+/// Completed Stage-2 PUT buffered out-of-order until every strictly lower WAL
+/// position has committed contiguously.
+struct CompletedSlot {
+    append_result: WalAppendResult,
     source: SliceSource,
     global_end: usize,
     num_batches: usize,
@@ -759,6 +805,9 @@ struct DoneWaiter {
 pub struct WalPipelineConfig {
     pub flush_interval: Option<Duration>,
     pub max_wal_buffer_size: usize,
+    pub max_in_flight_puts: usize,
+    pub fence_position: Option<u64>,
+    pub initial_next_wal_position: u64,
     pub memory_budget: WalPipelineMemoryBudget,
 }
 
@@ -802,11 +851,21 @@ pub struct WalFlushLoop {
     retired_stage1: Vec<tokio::task::JoinHandle<(Result<Option<EncodedWalSlice>>, usize)>>,
     /// Second buffer holding an encoded slice ready for immediate PUT handoff.
     ready_encoded: Option<EncodedWalSlice>,
-    /// Active network PUT future (Stage A: `max_in_flight_puts = 1`).
-    in_flight_put: Option<BoxFuture<'static, PutOutcome>>,
-    /// `global_end` of the currently running `in_flight_put`, if any.
-    in_flight_put_global_end: Option<usize>,
-    /// Start timestamp of the currently running `in_flight_put`.
+    /// Active network PUT futures (up to `config.max_in_flight_puts`, bounded
+    /// by `MAX_IN_FLIGHT_WAL_PUTS`).
+    in_flight_puts: FuturesUnordered<BoxFuture<'static, PutOutcome>>,
+    /// Out-of-order completed PUTs buffered until `next_commit_pos` catches up
+    /// contiguously (guarantees strict prefix durability & PK LWW ordering).
+    completed_puts: BTreeMap<u64, CompletedSlot>,
+    /// Next WAL entry position to allocate to a Stage-2 PUT.
+    next_pos: u64,
+    /// Next contiguous WAL entry position required to advance `durable`.
+    next_commit_pos: u64,
+    /// `assigned_pos -> global_end` for every slot currently in `in_flight_puts`
+    /// (combined with `completed_puts` for exact rollback).
+    uncommitted_global_ends: BTreeMap<u64, usize>,
+    /// Start timestamp of the most recently launched PUT (used for `K = 1` JIT
+    /// double-buffering).
     in_flight_put_started_at: Option<Instant>,
     /// Smoothed Stage-1 encode duration (used for just-in-time speculative
     /// double-buffering so active stores keep full group-commit coalescing).
@@ -828,6 +887,9 @@ pub struct WalFlushLoop {
     /// concurrently in flight (verifying true double-buffered overlap).
     #[cfg(test)]
     overlapped_encodes: Option<Arc<AtomicUsize>>,
+    /// Test hook: records the peak concurrent in-flight PUT count observed.
+    #[cfg(test)]
+    max_observed_in_flight_puts: Option<Arc<AtomicUsize>>,
 }
 
 impl WalFlushLoop {
@@ -842,6 +904,9 @@ impl WalFlushLoop {
         flush_rx: mpsc::UnboundedReceiver<TriggerWalFlush>,
     ) -> Self {
         let initial_durable = wal_flusher.durable();
+        let initial_wal_pos = config
+            .initial_next_wal_position
+            .max(FIRST_WAL_ENTRY_POSITION);
         let buffer_pool = config.memory_budget.encode_buffer_pool();
         Self {
             wal_flusher,
@@ -857,8 +922,11 @@ impl WalFlushLoop {
             stage1: None,
             retired_stage1: Vec::new(),
             ready_encoded: None,
-            in_flight_put: None,
-            in_flight_put_global_end: None,
+            in_flight_puts: FuturesUnordered::new(),
+            completed_puts: BTreeMap::new(),
+            next_pos: initial_wal_pos,
+            next_commit_pos: initial_wal_pos,
+            uncommitted_global_ends: BTreeMap::new(),
             in_flight_put_started_at: None,
             ewma_encode_duration: Duration::ZERO,
             ewma_io_duration: Duration::ZERO,
@@ -868,12 +936,20 @@ impl WalFlushLoop {
             speculative_deferred_until_put_completes: false,
             #[cfg(test)]
             overlapped_encodes: None,
+            #[cfg(test)]
+            max_observed_in_flight_puts: None,
         }
     }
 
     #[cfg(test)]
     pub fn with_overlap_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
         self.overlapped_encodes = Some(counter);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_max_in_flight_tracker(mut self, tracker: Arc<AtomicUsize>) -> Self {
+        self.max_observed_in_flight_puts = Some(tracker);
         self
     }
 
@@ -904,16 +980,11 @@ impl WalFlushLoop {
                 err = cursors.wait_for_failure(), if !self.poisoned => {
                     self.poison_and_drain_waiters(&err);
                 }
-                put_outcome = async {
-                    self.in_flight_put
-                        .as_mut()
-                        .expect("guarded by is_some")
-                        .await
-                }, if self.in_flight_put.is_some() => {
-                    self.in_flight_put = None;
-                    self.in_flight_put_global_end = None;
-                    self.in_flight_put_started_at = None;
-                    self.jit_wakeup = None;
+                Some(put_outcome) = self.in_flight_puts.next(), if !self.in_flight_puts.is_empty() => {
+                    if self.in_flight_puts.is_empty() {
+                        self.in_flight_put_started_at = None;
+                        self.jit_wakeup = None;
+                    }
                     self.handle_put_outcome(put_outcome);
                 }
                 stage1_join = async {
@@ -972,7 +1043,8 @@ impl WalFlushLoop {
                     self.advance_trigger_to_latest().await;
                     if self.stage1.is_none()
                         && self.ready_encoded.is_none()
-                        && self.in_flight_put.is_none()
+                        && self.in_flight_puts.is_empty()
+                        && self.completed_puts.is_empty()
                         && self.triggered_target_global_end <= self.submitted_global
                     {
                         self.buffer_pool.evict_stale(GLOBAL_ENCODE_POOL_IDLE_TTL);
@@ -984,8 +1056,9 @@ impl WalFlushLoop {
         // Abort and join all spawned Stage-1 tasks before returning so no
         // in-flight Blob v2 pack upload can outlive `ShardWriter::abort()`.
         self.ready_encoded = None;
-        self.in_flight_put = None;
-        self.in_flight_put_global_end = None;
+        self.in_flight_puts.clear();
+        self.completed_puts.clear();
+        self.uncommitted_global_ends.clear();
         self.in_flight_put_started_at = None;
         self.jit_wakeup = None;
         self.speculative_deferred_until_put_completes = false;
@@ -1126,11 +1199,48 @@ impl WalFlushLoop {
         }
     }
 
-    /// Per-slice byte ceiling for `K = 1` double-buffering: coalesce up to
-    /// `max(max_wal_buffer_size, min(32 MiB, per_shard_budget / 2))` so
-    /// high-concurrency bursts do not fragment into extra sequential S3 PUTs
-    /// while staying bounded inside the shard's double-buffer memory cap.
-    fn single_put_coalesce_cap(&self) -> usize {
+    /// Whether this writer is still in Zone-1 serial warm-up after writing a
+    /// startup fence sentinel (`[p_fence + 1, p_fence + MAX_IN_FLIGHT_WAL_PUTS)`).
+    ///
+    /// Keeping concurrency at 1 until `next_commit_pos >= p_fence + K` ensures
+    /// any late predecessor orphan landing inside Zone 1 can be safely skipped
+    /// serially without colliding with a concurrently allocated Zone-2 slot.
+    fn in_zone1(&self) -> bool {
+        self.config.fence_position.is_some_and(|p_fence| {
+            let zone2_start = p_fence.saturating_add(MAX_IN_FLIGHT_WAL_PUTS as u64);
+            self.next_commit_pos < zone2_start || self.next_pos < zone2_start
+        })
+    }
+
+    /// Current active concurrency cap (`1` in Stage A / Zone 1; up to
+    /// `config.max_in_flight_puts <= MAX_IN_FLIGHT_WAL_PUTS` in Zone 2).
+    fn effective_max_in_flight(&self) -> usize {
+        let configured = self
+            .config
+            .max_in_flight_puts
+            .clamp(1, MAX_IN_FLIGHT_WAL_PUTS);
+        if configured <= 1 || self.in_zone1() {
+            1
+        } else {
+            configured
+        }
+    }
+
+    /// Number of uncommitted WAL positions spanning `[next_commit_pos, next_pos)`.
+    fn uncommitted_position_span(&self) -> u64 {
+        self.next_pos.saturating_sub(self.next_commit_pos)
+    }
+
+    /// Per-slice byte ceiling:
+    /// - When `effective_max_in_flight == 1`: coalesce up to
+    ///   `min(32 MiB, per_shard_budget / 2).max(max_wal_buffer_size)` so
+    ///   high-concurrency bursts do not fragment into extra sequential S3 PUTs.
+    /// - When `effective_max_in_flight > 1` (pipelined `K > 1`): slice at
+    ///   `max_wal_buffer_size` so bursts fill all `K` concurrent PUT pipes.
+    fn active_slice_byte_cap(&self) -> usize {
+        if self.effective_max_in_flight() > 1 {
+            return self.config.max_wal_buffer_size;
+        }
         let half_budget = self.config.memory_budget.per_shard_budget_bytes() / 2;
         if half_budget == 0 {
             return self.config.max_wal_buffer_size;
@@ -1156,8 +1266,16 @@ impl WalFlushLoop {
             return;
         }
 
-        let is_primary = self.in_flight_put.is_none();
-        if !is_primary && !self.should_start_speculative_encode().await {
+        let is_primary = self.in_flight_puts.is_empty() && self.completed_puts.is_empty();
+        if !is_primary && self.speculative_deferred_until_put_completes {
+            return;
+        }
+        let has_open_put_slot =
+            self.uncommitted_position_span() < self.effective_max_in_flight() as u64;
+        // When `K > 1` and a PUT slot is open right now, encode immediately so
+        // concurrent PUT pipes stay saturated. When `K == 1` and a PUT is
+        // already in flight, apply group-commit-preserving JIT scheduling.
+        if !is_primary && !has_open_put_slot && !self.should_start_speculative_encode().await {
             return;
         }
         self.jit_wakeup = None;
@@ -1174,7 +1292,13 @@ impl WalFlushLoop {
         // `finish_blob_pack().await` and IPC encoding keep progressing even
         // while `WalFlushLoop` awaits `WriterState.read()`.
         let pool = Arc::clone(&self.buffer_pool);
-        self.stage1 = Some(tokio::spawn(encode_slice_future(slice, writer_epoch, pool)));
+        let pipelined = self.config.max_in_flight_puts > 1;
+        self.stage1 = Some(tokio::spawn(encode_slice_future(
+            slice,
+            writer_epoch,
+            pipelined,
+            pool,
+        )));
     }
 
     /// Decide whether to start speculative Stage-1 encoding while a single
@@ -1201,7 +1325,7 @@ impl WalFlushLoop {
             return true;
         }
 
-        let coalesce_cap = self.single_put_coalesce_cap();
+        let coalesce_cap = self.active_slice_byte_cap();
 
         // Check if the oldest pending store is frozen (immutable) or already
         // reached `coalesce_cap`.
@@ -1268,7 +1392,7 @@ impl WalFlushLoop {
     }
 
     async fn snapshot_next_slice(&mut self, is_primary: bool) -> Option<PendingSlice> {
-        let max_bytes = self.single_put_coalesce_cap();
+        let max_bytes = self.active_slice_byte_cap();
 
         if let Some(state_lock) = &self.memtable_state {
             let store = {
@@ -1390,7 +1514,7 @@ impl WalFlushLoop {
                 self.ewma_encode_duration =
                     update_ewma(self.ewma_encode_duration, encoded.encode_duration);
                 #[cfg(test)]
-                if self.in_flight_put.is_some()
+                if !self.in_flight_puts.is_empty()
                     && let Some(counter) = &self.overlapped_encodes
                 {
                     counter.fetch_add(1, Ordering::Relaxed);
@@ -1404,7 +1528,11 @@ impl WalFlushLoop {
                 // `submitted_global` and wait for the active PUT to finish
                 // before encoding this slice as primary.
                 self.submitted_global = self
-                    .in_flight_put_global_end
+                    .uncommitted_global_ends
+                    .values()
+                    .copied()
+                    .chain(self.completed_puts.values().map(|slot| slot.global_end))
+                    .max()
                     .unwrap_or_else(|| self.wal_flusher.durable());
                 self.speculative_deferred_until_put_completes = true;
             }
@@ -1416,17 +1544,32 @@ impl WalFlushLoop {
     }
 
     fn maybe_start_put(&mut self) {
-        if self.poisoned || self.in_flight_put.is_some() {
+        if self.poisoned {
+            return;
+        }
+        let limit = self.effective_max_in_flight() as u64;
+        if self.uncommitted_position_span() >= limit {
             return;
         }
         let Some(encoded) = self.ready_encoded.take() else {
             return;
         };
 
+        let assigned_pos = self.next_pos;
+        let Some(next) = assigned_pos.checked_add(1) else {
+            let err = Error::writer_poisoned("WAL position overflow during pipelined allocation");
+            self.wal_flusher.mark_terminal_failure(&err);
+            self.poison_and_drain_waiters(&err);
+            return;
+        };
+        self.next_pos = next;
+        let allow_conflict_advance = self.in_zone1() || limit <= 1;
+
         let appender = Arc::clone(self.wal_flusher.wal_appender());
-        self.in_flight_put_global_end = Some(encoded.global_end);
+        self.uncommitted_global_ends
+            .insert(assigned_pos, encoded.global_end);
         self.in_flight_put_started_at = Some(Instant::now());
-        self.in_flight_put = Some(
+        self.in_flight_puts.push(
             async move {
                 let EncodedWalSlice {
                     source,
@@ -1441,15 +1584,23 @@ impl WalFlushLoop {
 
                 let io_start = Instant::now();
                 let result = appender
-                    .append_encoded(wal_data, num_batches, num_rows)
+                    .put_encoded_at_position(
+                        assigned_pos,
+                        wal_data,
+                        num_batches,
+                        num_rows,
+                        allow_conflict_advance,
+                    )
                     .await;
                 let wal_io_duration = io_start.elapsed();
                 // Drop reservation immediately upon PUT completion (`wal_data`
-                // was already consumed and dropped inside `append_encoded`).
+                // was already consumed and dropped inside `put_encoded_at_position`).
                 drop(reservation);
 
                 PutOutcome {
                     result,
+                    assigned_pos,
+                    allow_conflict_advance,
                     source,
                     global_end,
                     num_batches,
@@ -1459,12 +1610,19 @@ impl WalFlushLoop {
             }
             .boxed(),
         );
+
+        #[cfg(test)]
+        if let Some(tracker) = &self.max_observed_in_flight_puts {
+            tracker.fetch_max(self.in_flight_puts.len(), Ordering::Relaxed);
+        }
     }
 
     fn handle_put_outcome(&mut self, outcome: PutOutcome) {
         self.speculative_deferred_until_put_completes = false;
         let PutOutcome {
             result,
+            assigned_pos,
+            allow_conflict_advance,
             source,
             global_end,
             num_batches,
@@ -1472,58 +1630,125 @@ impl WalFlushLoop {
             started_at,
         } = outcome;
 
+        self.uncommitted_global_ends.remove(&assigned_pos);
+
         match result {
             Ok(append_result) => {
                 self.ewma_io_duration = update_ewma(self.ewma_io_duration, wal_io_duration);
-                // Record durable WAL positions BEFORE advancing `cursors.durable`
-                // so any waiter waking on `durable` immediately observes the new
-                // WAL entry position without acquiring `WriterState`.
-                match &source {
-                    SliceSource::BatchStore(store) => {
-                        store.record_wal_entry_position(append_result.entry_position);
-                    }
-                    SliceSource::WalOnly(state) => {
-                        state.commit_flushed(num_batches);
-                    }
-                }
-                self.wal_flusher
-                    .record_flushed_wal_entry_position(append_result.entry_position);
-                self.wal_flusher.advance_durable(global_end);
-                self.wal_flusher.signal_wal_flush_complete();
-
-                let elapsed = started_at.elapsed();
-                self.stats
-                    .record_wal_flush(elapsed, append_result.wal_bytes);
-                self.stats.record_wal_io(wal_io_duration);
-                if let Some(observer) = &self.observer {
-                    observer.on_wal_flush(elapsed, append_result.wal_bytes);
+                let actual_pos = append_result.entry_position;
+                // Zone-1 / single-slot orphan skip: when a serial slot skipped
+                // past a predecessor's late orphan (`actual_pos > assigned_pos`),
+                // advance both cursors past the orphan before committing.
+                if allow_conflict_advance && actual_pos > assigned_pos {
+                    debug_assert!(self.in_flight_puts.is_empty() && self.completed_puts.is_empty());
+                    self.next_commit_pos = actual_pos;
+                    self.next_pos = actual_pos.saturating_add(1);
                 }
 
-                let flush_result = WalFlushResult {
-                    entry: Some(WalEntry {
-                        position: append_result.entry_position,
-                        writer_epoch: self.wal_flusher.writer_epoch(),
-                        num_batches: append_result.num_batches,
-                    }),
-                    wal_io_duration,
-                    wal_bytes: append_result.wal_bytes,
-                };
-
-                // Resolve all completion waiters covered by this committed slot.
-                let mut remaining = VecDeque::with_capacity(self.pending_done_waiters.len());
-                while let Some(waiter) = self.pending_done_waiters.pop_front() {
-                    if waiter.target_global_end <= global_end {
-                        waiter.cell.write(Ok(flush_result.clone()));
-                    } else {
-                        remaining.push_back(waiter);
-                    }
-                }
-                self.pending_done_waiters = remaining;
+                self.completed_puts.insert(
+                    actual_pos,
+                    CompletedSlot {
+                        append_result,
+                        source,
+                        global_end,
+                        num_batches,
+                        wal_io_duration,
+                        started_at,
+                    },
+                );
+                self.drain_committed_prefix();
             }
             Err(err) => {
-                error!("WAL Stage-2 PUT failed: {err}");
+                error!("WAL Stage-2 PUT at position {assigned_pos} failed: {err}");
+                // When multiple positions are uncommitted (`K > 1`), any failed
+                // slot can leave a hole beneath higher in-flight/completed slots.
+                // Self-fence & poison immediately without ever advancing durable
+                // past the gap.
+                let has_pipelined_peers =
+                    !self.in_flight_puts.is_empty() || !self.completed_puts.is_empty();
+                let err = if has_pipelined_peers && !is_terminal_failure(&err) {
+                    Error::writer_poisoned(format!(
+                        "pipelined WAL PUT failed at position {assigned_pos} with concurrent slots in flight; \
+                         self-fencing to prevent gap advancement: {err}"
+                    ))
+                } else {
+                    // Roll `next_pos` back on non-terminal single-slot error so
+                    // the next retry targets the same position.
+                    if !is_terminal_failure(&err) && !has_pipelined_peers {
+                        self.next_pos = self.next_commit_pos;
+                    }
+                    err
+                };
                 self.handle_failure(err);
             }
+        }
+    }
+
+    /// Advance durability strictly across the contiguous completed prefix
+    /// starting at `next_commit_pos`, preserving WAL position order, PK LWW
+    /// recency, and per-generation `covered_wal_entry_position` accuracy.
+    fn drain_committed_prefix(&mut self) {
+        while let Some(slot) = self.completed_puts.remove(&self.next_commit_pos) {
+            let CompletedSlot {
+                append_result,
+                source,
+                global_end,
+                num_batches,
+                wal_io_duration,
+                started_at,
+            } = slot;
+
+            self.next_commit_pos = self.next_commit_pos.saturating_add(1);
+
+            // Record durable WAL positions BEFORE advancing `cursors.durable`
+            // so any waiter waking on `durable` immediately observes the new
+            // WAL entry position without acquiring `WriterState`.
+            match &source {
+                SliceSource::BatchStore(store) => {
+                    store.record_wal_entry_position(append_result.entry_position);
+                }
+                SliceSource::WalOnly(state) => {
+                    state.commit_flushed(num_batches);
+                }
+            }
+            self.wal_flusher
+                .record_flushed_wal_entry_position(append_result.entry_position);
+            self.wal_flusher
+                .wal_appender()
+                .update_next_entry_position_hint(self.next_commit_pos);
+            self.wal_flusher.advance_durable(global_end);
+            self.wal_flusher.signal_wal_flush_complete();
+
+            let elapsed = started_at.elapsed();
+            self.stats
+                .record_wal_flush(elapsed, append_result.wal_bytes);
+            self.stats.record_wal_io(wal_io_duration);
+            if let Some(observer) = &self.observer {
+                observer.on_wal_flush(elapsed, append_result.wal_bytes);
+            }
+
+            let flush_result = WalFlushResult {
+                entry: Some(WalEntry {
+                    position: append_result.entry_position,
+                    writer_epoch: self.wal_flusher.writer_epoch(),
+                    num_batches: append_result.num_batches,
+                }),
+                wal_io_duration,
+                wal_bytes: append_result.wal_bytes,
+            };
+
+            // Resolve completion waiters per committed slot so a frozen
+            // generation's `done` cell gets its exact covered WAL entry
+            // position and never leaks a later generation's position.
+            let mut remaining = VecDeque::with_capacity(self.pending_done_waiters.len());
+            while let Some(waiter) = self.pending_done_waiters.pop_front() {
+                if waiter.target_global_end <= global_end {
+                    waiter.cell.write(Ok(flush_result.clone()));
+                } else {
+                    remaining.push_back(waiter);
+                }
+            }
+            self.pending_done_waiters = remaining;
         }
     }
 
@@ -1535,8 +1760,9 @@ impl WalFlushLoop {
         // staged buffers / PUT futures; no cursor can advance after poison.
         self.cancel_stage1();
         self.ready_encoded = None;
-        self.in_flight_put = None;
-        self.in_flight_put_global_end = None;
+        self.in_flight_puts.clear();
+        self.completed_puts.clear();
+        self.uncommitted_global_ends.clear();
         self.in_flight_put_started_at = None;
         self.jit_wakeup = None;
         self.speculative_deferred_until_put_completes = false;
@@ -1558,7 +1784,11 @@ impl WalFlushLoop {
             self.cancel_stage1();
             self.ready_encoded = None;
             let rollback_global = self
-                .in_flight_put_global_end
+                .uncommitted_global_ends
+                .values()
+                .copied()
+                .chain(self.completed_puts.values().map(|slot| slot.global_end))
+                .max()
                 .unwrap_or_else(|| self.wal_flusher.durable());
             self.submitted_global = rollback_global;
             self.triggered_target_global_end = rollback_global;
@@ -1580,6 +1810,7 @@ impl WalFlushLoop {
 async fn encode_slice_future(
     slice: PendingSlice,
     writer_epoch: u64,
+    pipelined: bool,
     pool: Arc<WalEncodeBufferPool>,
 ) -> (Result<Option<EncodedWalSlice>>, usize) {
     let PendingSlice {
@@ -1626,6 +1857,7 @@ async fn encode_slice_future(
             writer_epoch,
             target.as_ref(),
             generation,
+            pipelined,
         )?;
         let encode_duration = encode_start.elapsed();
         // Charge the full allocated `Vec::capacity()` (not just `.len()`) so
