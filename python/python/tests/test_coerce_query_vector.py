@@ -90,6 +90,7 @@ QUERIES = [[1, 0], [0, 1]]
             (pa.list_(pa.int32()), "list"),
             (pa.large_list(pa.float32()), "large_list"),
             (pa.list_(pa.float64(), 2), "fixed_size_list"),
+            (pa.fixed_shape_tensor(pa.float32(), [2]), "tensor"),
         ]
         for layout in ("array", "slice", "chunked")
     ]
@@ -118,6 +119,8 @@ def arrow_queries(request):
 def test_coerce_arrow_query_vectors(arrow_queries):
     result, dim = _coerce_query_vector(arrow_queries)
     reference = pa.array(QUERIES, type=arrow_queries.type)
+    if isinstance(reference, pa.FixedShapeTensorArray):
+        reference = reference.storage
     assert result.type.value_type == pa.float32()
     assert type(result.type) is type(reference.type)
     if isinstance(reference, pa.FixedSizeListArray):
@@ -126,6 +129,12 @@ def test_coerce_arrow_query_vectors(arrow_queries):
     assert len(result) == 2
     assert result.to_pylist() == reference.to_pylist()
     assert dim == 2
+
+
+def test_coerce_query_vector_rejects_matrix_tensors():
+    matrices = pa.array(QUERIES, type=pa.fixed_shape_tensor(pa.float32(), [1, 2]))
+    with pytest.raises(TypeError, match="query vector must be list-like"):
+        _coerce_query_vector(matrices)
 
 
 def test_coerce_fixed_size_list_slice_rejects_inexact_float32():

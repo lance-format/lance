@@ -490,6 +490,9 @@ def _coerce_query_vector(
 ) -> tuple[pa.Array, int]:
     if isinstance(query, pa.ChunkedArray):
         query = query.combine_chunks()
+    if isinstance(query, pa.FixedShapeTensorArray) and len(query.type.shape) == 1:
+        query = query.storage
+
     # Int8 vector columns only accept Int8 queries. Their values are cast to Int8
     # from the input's own precision, so that a safe cast rejects a fractional or
     # out-of-range value that rounding to Float32 would hide.
@@ -661,7 +664,8 @@ def _build_vector_search_query(
     q: QueryVectorLike
         The query vector. For fixed-size vector columns, this may be a 2-D
         array-like or an Arrow list, large-list, or fixed-size-list array of query
-        vectors. Arrow inputs may be chunked. Nested Arrow inputs keep their
+        vectors. Arrow arrays of one-dimensional fixed-shape tensors are also
+        accepted. Arrow inputs may be chunked. Nested Arrow inputs keep their
         element type when it matches the search column and use Float32 otherwise.
         Batch queries return up to ``k`` rows per query vector and include a
         non-null Int32 ``query_index`` as the first output column.
