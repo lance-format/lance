@@ -10239,6 +10239,75 @@ def test_update_dataset(tmp_path: Path):
     check_update_stats(update_dict, (100,))
 
 
+@pytest.mark.parametrize("make_list", [pa.list_, pa.large_list], ids=["list", "large"])
+@pytest.mark.parametrize("where", ["id = 1", pc.field("id") == 1], ids=["sql", "arrow"])
+@pytest.mark.parametrize("data_storage_version", ["2.1", "2.2"])
+def test_update_list_literal_preserves_item_metadata(
+    tmp_path, make_list, where, data_storage_version
+):
+    dtype = make_list(
+        pa.field("price", pa.int32(), nullable=False, metadata={b"unit": b"cents"})
+    )
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "price": pa.array([[1, 2], [3, 4]], type=dtype),
+            "copy_from": pa.array([[51, 52], [53, 54]], type=dtype),
+            "incompatible": pa.array([[{"amount": 5}], [{"amount": 6}]]),
+        }
+    )
+    dataset = lance.write_dataset(
+        data, tmp_path, max_rows_per_file=1, data_storage_version=data_storage_version
+    )
+
+    initial_version = dataset.version
+    assert dataset.update({"price": "[17, 19]"}, where=where) == {"num_rows_updated": 1}
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == initial_version + 1
+    assert reopened.schema.equals(data.schema, check_metadata=True)
+    assert reopened.to_table().sort_by("id")["price"].to_pylist() == [[17, 19], [3, 4]]
+
+    with pytest.raises((OSError, ValueError), match="Cannot automatically convert"):
+        reopened.update({"price": "incompatible"}, where=where)
+    with pytest.raises((OSError, ValueError), match="[Nn]ull"):
+        reopened.update({"price": "[17, NULL]"}, where=where)
+    assert lance.dataset(tmp_path).version == initial_version + 1
+    assert reopened.to_table().sort_by("id")["price"].to_pylist() == [[17, 19], [3, 4]]
+
+    assert reopened.update({"price": "copy_from"}, where="id = 2") == {
+        "num_rows_updated": 1
+    }
+    assert reopened.to_table().sort_by("id")["price"].to_pylist() == [
+        [17, 19],
+        [53, 54],
+    ]
+
+
+def test_update_list_literal_into_nested_struct_field(tmp_path):
+    prices = pa.field(
+        "prices", pa.list_(pa.field("item", pa.int32(), metadata={b"unit": b"cents"}))
+    )
+    details = pa.struct([prices, ("label", pa.string())])
+    data = pa.table(
+        {
+            "id": [0, 1],
+            "details": pa.array(
+                [{"prices": [1], "label": "keep"}, {"prices": [], "label": "other"}],
+                type=details,
+            ),
+        }
+    )
+    dataset = lance.write_dataset(data, tmp_path)
+    assert dataset.update({"details.prices": "[5, 6]"}, where="id = 0") == {
+        "num_rows_updated": 1
+    }
+    assert dataset.schema.equals(data.schema, check_metadata=True)
+    assert dataset.to_table().sort_by("id")["details"].to_pylist() == [
+        {"prices": [5, 6], "label": "keep"},
+        {"prices": [], "label": "other"},
+    ]
+
+
 @pytest.mark.parametrize(
     "where",
     [
